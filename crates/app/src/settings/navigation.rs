@@ -168,7 +168,7 @@ static INDEX: &[Entry] = {
         Entry::setting(Filters, "Import filter list", IMPORT_FILTER_LIST, "adblock abp ublock domains blocklist"),
         Entry::setting(Extensions, "Enable extensions", EXTENSIONS, "addons restart"),
         Entry::setting(Extensions, "Manage extensions", MANAGE_EXTENSIONS, "addons install unpacked developer"),
-        Entry::setting(About, "About Astra and updates", ABOUT_UPDATES, "version build release check update"),
+        Entry::setting(About, "About Astra and updates", ABOUT_UPDATES, "version build release check update downloads automatic github"),
         Entry::setting(About, "Help", ABOUT_HELP, "documentation support guide"),
     ]
 };

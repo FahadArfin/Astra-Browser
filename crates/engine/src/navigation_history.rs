@@ -20,6 +20,7 @@ const MAX_LABEL_CHARS: usize = 120;
 pub struct Entry {
     id: i32,
     pub label: String,
+    pub origin: String,
     allowed_in_https_only: bool,
 }
 
@@ -125,11 +126,12 @@ impl ProtocolEntry {
         if https_only && !allowed_in_https_only {
             return None;
         }
+        let origin = url.origin().ascii_serialization();
         let fallback = if url.host_str() == Some(player::HOST) {
             player::local(&self.url)?;
-            "Lightweight player".to_owned()
+            "Lightweight player"
         } else {
-            url.origin().ascii_serialization()
+            &origin
         };
         let title = if navigation::storable_url(&self.url).is_some()
             && !navigation::credentials::sensitive_title(&self.title)
@@ -141,10 +143,11 @@ impl ProtocolEntry {
         Some(Entry {
             id: self.id,
             label: if title.is_empty() {
-                clean_label(&fallback)
+                clean_label(fallback)
             } else {
                 title
             },
+            origin,
             allowed_in_https_only,
         })
     }
@@ -188,4 +191,63 @@ fn clean_label(value: &str) -> String {
         label.push('…');
     }
     label.trim().to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn page(id: i32) -> serde_json::Value {
+        json!({"id": id, "url": format!("https://example.test/p/{id}"), "title": format!("Page {id}")})
+    }
+
+    #[test]
+    fn history_starts_at_the_nearest_neighbor_and_limits_each_direction() {
+        let source = json!({
+            "currentIndex": 10,
+            "entries": (0..21).map(page).collect::<Vec<_>>(),
+        })
+        .to_string();
+        for (back, step) in [(true, -1), (false, 1)] {
+            let rows = parse(&source, back, false).unwrap();
+            assert_eq!(rows.len(), MAX_ENTRIES);
+            for (i, row) in rows.iter().enumerate() {
+                assert_eq!(row.id, 10 + step * (i as i32 + 1));
+                assert_eq!(row.origin, "https://example.test");
+            }
+        }
+    }
+
+    #[test]
+    fn menu_keeps_titles_literal_and_hides_sensitive_redirect_text() {
+        let mut entry = page(1);
+        entry["title"] = json!("  Sun\t&\nMoon\u{202e} ");
+        let mut redirect = page(2);
+        redirect["url"] = json!("https://accounts.example.test:8443/login?access_token=example");
+        redirect["title"] = json!("Sign-in result");
+        let source = json!({"currentIndex":0, "entries":[page(0),entry,redirect]}).to_string();
+        let rows = parse(&source, false, true).unwrap();
+        assert_eq!(rows[0].label, "Sun & Moon");
+        assert_eq!(rows[1].label, "https://accounts.example.test:8443");
+        assert_eq!(rows[1].origin, rows[1].label);
+    }
+
+    #[test]
+    fn history_filters_internal_and_disallowed_destinations() {
+        let mut plain = page(1);
+        plain["url"] = json!("http://example.test/news");
+        let mut internal = page(2);
+        internal["url"] = json!("astra://settings");
+        let source =
+            json!({"currentIndex":0, "entries":[page(0),plain,internal,page(3)]}).to_string();
+        let all = parse(&source, false, false).unwrap();
+        assert_eq!(all.len(), 2);
+        assert!(!all[0].allowed_in_https_only);
+        let secure = parse(&source, false, true).unwrap();
+        assert_eq!(secure.len(), 1);
+        assert_eq!(secure[0].id, 3);
+        assert!(parse(&source, true, true).unwrap().is_empty());
+        assert!(parse(r#"{"currentIndex":0,"entries":[]}"#, true, false).is_none());
+    }
 }

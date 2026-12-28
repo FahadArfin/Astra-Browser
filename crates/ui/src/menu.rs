@@ -127,6 +127,24 @@ fn show<T: Copy>(
     icon: impl Fn(T) -> Option<Icon>,
     fill: impl FnOnce(&mut Menu<'_, T>),
 ) -> Option<T> {
+    let mut anchor = POINT {
+        x: anchor.0,
+        y: anchor.1,
+    };
+    if unsafe { ClientToScreen(hwnd, &mut anchor) } == 0 {
+        return None;
+    }
+    show_at_screen(hwnd, anchor, align, shortcut, icon, fill)
+}
+
+fn show_at_screen<T: Copy>(
+    hwnd: HWND,
+    anchor: POINT,
+    align: u32,
+    shortcut: impl Fn(T) -> Option<String>,
+    icon: impl Fn(T) -> Option<Icon>,
+    fill: impl FnOnce(&mut Menu<'_, T>),
+) -> Option<T> {
     let mut commands = Vec::new();
     let mut menu = Menu {
         popup: Popup::new()?,
@@ -135,13 +153,6 @@ fn show<T: Copy>(
     };
     fill(&mut menu);
     if menu.commands.is_empty() {
-        return None;
-    }
-    let mut anchor = POINT {
-        x: anchor.0,
-        y: anchor.1,
-    };
-    if unsafe { ClientToScreen(hwnd, &mut anchor) } == 0 {
         return None;
     }
     let selected = unsafe {
@@ -158,6 +169,59 @@ fn show<T: Copy>(
     let selected = selected.checked_sub(1)?;
     let command = menu.commands.get(selected as usize)?;
     command.enabled.then_some(command.value)
+}
+
+pub struct HistoryRow<'a> {
+    pub title: &'a str,
+    pub icon_tab: Option<u64>,
+}
+
+#[derive(Clone, Copy)]
+pub enum HistoryChoice {
+    Visit(usize),
+    Manage,
+}
+
+/// The anchor is the lower left of the Back or Forward button in screen pixels.
+pub fn history_menu(
+    hwnd: HWND,
+    anchor: POINT,
+    entries: Option<&[HistoryRow<'_>]>,
+    back: bool,
+    private: bool,
+) -> Option<HistoryChoice> {
+    use HistoryChoice::{Manage, Visit};
+    show_at_screen(
+        hwnd,
+        anchor,
+        TPM_LEFTALIGN,
+        |_| None,
+        |choice| match choice {
+            Manage => glyphs::action(Action::History),
+            Visit(i) => Some(
+                entries?
+                    .get(i)?
+                    .icon_tab
+                    .map_or(Icon::Glyph(0xe774), Icon::Site),
+            ),
+        },
+        |menu| {
+            if entries.is_none_or(|list| list.is_empty()) {
+                let label = match entries {
+                    None => "Page history is unavailable",
+                    Some(_) if back => "No earlier pages",
+                    Some(_) => "No later pages",
+                };
+                menu.when(label, Visit(0), false);
+            }
+            for (i, row) in entries.unwrap_or_default().iter().enumerate() {
+                // Page titles are literal text, never keyboard accelerators or icon names.
+                menu.item(&row.title.replace('&', "&&"), Visit(i));
+            }
+            menu.separator();
+            menu.when("Manage history", Manage, !private);
+        },
+    )
 }
 
 /// Whether the requested tab can enter or leave split view from a browser menu.
@@ -369,7 +433,7 @@ pub fn main_menu(
             menu.item("H&elp", Help);
             menu.item(
                 if runtime_update {
-                    "&About Astra — WebView2 update ready…"
+                    "&About Astra — Update ready…"
                 } else {
                     "&About Astra and updates…"
                 },

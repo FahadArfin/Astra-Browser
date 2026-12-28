@@ -2,6 +2,7 @@ use crate::{queue, App, Live, Msg};
 use engine::navigation_history::{Entry, Watch};
 use model::Action;
 use std::{mem::size_of_val, ptr, time::Instant};
+use ui::menu::{history_menu, HistoryChoice, HistoryRow};
 use windows_sys::Win32::{
     Foundation::{HWND, POINT},
     System::{
@@ -9,14 +10,8 @@ use windows_sys::Win32::{
         Threading::GetCurrentThreadId,
     },
     UI::Input::KeyboardAndMouse::GetActiveWindow,
-    UI::WindowsAndMessaging::{
-        AppendMenuW, CreatePopupMenu, DestroyMenu, GetForegroundWindow, HMENU, MF_GRAYED,
-        MF_SEPARATOR, MF_STRING, TPM_LEFTALIGN,
-    },
+    UI::WindowsAndMessaging::GetForegroundWindow,
 };
-
-const MANAGE: u32 = 1;
-const FIRST_ENTRY: u32 = 2;
 
 #[derive(Default)]
 pub(super) struct Pending {
@@ -126,11 +121,37 @@ impl App {
             x: anchor.left,
             y: anchor.bottom,
         };
+        // Borrow only icons that already belong to a live page of the same
+        // origin in this profile. Never fetch or retain a history favicon.
+        let rows = entries.as_deref().map(|entries| {
+            entries
+                .iter()
+                .map(|entry| {
+                    let matches = |id: u64, live: &Live| {
+                        live.origin == entry.origin && ui::icons::contains(id)
+                    };
+                    let icon_tab = self
+                        .live
+                        .get(&request.tab)
+                        .filter(|live| matches(request.tab, live))
+                        .map(|_| request.tab)
+                        .or_else(|| {
+                            self.live
+                                .iter()
+                                .find_map(|(&id, live)| matches(id, live).then_some(id))
+                        });
+                    HistoryRow {
+                        title: &entry.label,
+                        icon_tab,
+                    }
+                })
+                .collect::<Vec<_>>()
+        });
         let Some(command) = self.frames[&request.window].track_chrome_menu(|| {
-            navigation_menu(
+            history_menu(
                 request.hwnd,
                 point,
-                entries.as_deref(),
+                rows.as_deref(),
                 request.back,
                 self.profile.private,
             )
@@ -140,19 +161,20 @@ impl App {
         if !request.current(self) {
             return;
         }
-        if command == MANAGE {
-            if !self.profile.private {
-                queue(Msg::Act(request.window, Action::History));
+        match command {
+            HistoryChoice::Manage => {
+                if !self.profile.private {
+                    queue(Msg::Act(request.window, Action::History));
+                }
             }
-            return;
-        }
-        if let Some((watch, entry)) = watch.zip(
-            command
-                .checked_sub(FIRST_ENTRY)
-                .and_then(|index| entries.as_ref()?.get(index as usize)),
-        ) {
-            if watch.navigate(entry).is_ok() {
-                self.focus_view(request.window);
+            HistoryChoice::Visit(index) => {
+                if let Some((watch, entry)) =
+                    watch.zip(entries.as_ref().and_then(|list| list.get(index)))
+                {
+                    if watch.navigate(entry).is_ok() {
+                        self.focus_view(request.window);
+                    }
+                }
             }
         }
     }
@@ -181,61 +203,4 @@ fn visible_live(app: &App, tab: u64, hwnd: HWND) -> Option<&Live> {
     app.live
         .get(&tab)
         .filter(|live| live.shown && live.parent == hwnd && live.suspended_at.is_none())
-}
-
-fn navigation_menu(
-    hwnd: HWND,
-    anchor: POINT,
-    entries: Option<&[Entry]>,
-    back: bool,
-    private: bool,
-) -> Option<u32> {
-    let menu = Popup::new()?;
-    let rows = entries.unwrap_or_default();
-    if rows.is_empty() {
-        let label = match entries {
-            None => "Page history is unavailable",
-            Some(_) if back => "No earlier pages",
-            Some(_) => "No later pages",
-        };
-        menu.add(MF_GRAYED, 0, label)?;
-    }
-    for (index, entry) in rows.iter().enumerate() {
-        // Treat page titles as literal labels in the native menu.
-        menu.add(
-            MF_STRING,
-            FIRST_ENTRY + index as u32,
-            &entry.label.replace('&', "&&"),
-        )?;
-    }
-    if unsafe { AppendMenuW(menu.0, MF_SEPARATOR, 0, ptr::null()) } == 0 {
-        return None;
-    }
-    menu.add(
-        if private { MF_GRAYED } else { MF_STRING },
-        MANAGE,
-        "Manage history",
-    )?;
-    let selected = unsafe { ui::menu::track_popup(hwnd, menu.0, anchor, TPM_LEFTALIGN) };
-    (selected != 0).then_some(selected)
-}
-
-struct Popup(HMENU);
-
-impl Popup {
-    fn new() -> Option<Self> {
-        let handle = unsafe { CreatePopupMenu() };
-        (!handle.is_null()).then(|| Self(handle))
-    }
-
-    fn add(&self, flags: u32, id: u32, label: &str) -> Option<()> {
-        let label: Vec<u16> = label.encode_utf16().chain([0]).collect();
-        (unsafe { AppendMenuW(self.0, flags, id as usize, label.as_ptr()) } != 0).then_some(())
-    }
-}
-
-impl Drop for Popup {
-    fn drop(&mut self) {
-        unsafe { DestroyMenu(self.0) };
-    }
 }

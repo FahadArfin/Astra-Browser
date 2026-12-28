@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 
+from hosted_gestures import loopback_webview, verify_candidate
 from isolated_checks import check_desktop
 from keyboard_nav import GuiThreadInfo
 from msaa_live import (
@@ -398,7 +399,17 @@ class TabsLive(TabFlows):
     def audio_indicator(self):
         title = self.tab_name(AUDIO_PAGE)
         quiet_title = self.tab_name(1)
-        isolated = IsolatedWheel()
+        hosted = self.args.hosted_display
+        if hosted:
+            from permissions_live import HostedPermissionInput
+
+            input_target = HostedPermissionInput()
+            self.browser.require_owned(self.frame)
+            if input_target.foreground() != self.frame:
+                input_target.activate(self.frame)
+            self.wait("the owned audio fixture to gain foreground", lambda: input_target.foreground() == self.frame)
+        else:
+            input_target = IsolatedWheel()
 
         def selected():
             role, state = self.layout().get(title, (0, 0))
@@ -408,7 +419,10 @@ class TabsLive(TabFlows):
 
         def click_fixture():
             target, point = self.wait("the fixture's owned WebView2 render widget",
-                                      lambda: isolated.target(self.browser, self.frame))
+                                      lambda: input_target.target(self.browser, self.frame))
+            if hosted:
+                require(input_target.foreground() == self.frame, "The audio fixture lost its owned foreground frame")
+                self.check_drag_point(self.frame, (point.x, point.y))
             if not self.screen_to_client(target, byref(point)):
                 raise win_error("ScreenToClient(audio fixture)")
             coords = mouse_coordinates((point.x, point.y))
@@ -1339,18 +1353,24 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--hosted-display", action="store_true")
     args = parser.parse_args()
     args.exe, args.out = args.exe.resolve(), args.out.resolve()
     if sys.platform != "win32" or ctypes.sizeof(Pointer) != 8 or not args.exe.is_file():
         parser.error("Provide an Astra executable and run with 64-bit Python on Windows")
-    check_desktop()
-    args.timeout = 3
+    args.timeout = 5 if args.hosted_display else 3
     args.out.mkdir(parents=True, exist_ok=True)
     with args.exe.open("rb") as executable:
         report = {"exe": str(args.exe), "sha256": hashlib.file_digest(executable, "sha256").hexdigest()}
+    if args.hosted_display:
+        verify_candidate(args.exe, report["sha256"])
+        report["desktop"] = "hosted_input"
+    else:
+        check_desktop()
     with (
         tempfile.TemporaryDirectory(prefix="astra-tabs-live-", ignore_cleanup_errors=True) as root,
         local_tabs() as server,
+        loopback_webview(server, args.hosted_display),
     ):
         suite = TabsLive(args, Path(root).resolve(), server)
         report.update(status="failed", checks=suite.checks)
@@ -1362,6 +1382,9 @@ def main():
             report["failure"] = str(error)
             print(f"FAIL  {error}", file=sys.stderr, flush=True)
         finally:
+            if args.hosted_display:
+                with server.lock:
+                    report["fixture"] = {"requests": sum(server.documents.values()), "ready": len(server.ready)}
             (args.out / "results.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     return int(report["status"] != "passed")
 

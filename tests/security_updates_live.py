@@ -86,6 +86,7 @@ class UpdateRun(FeatureRun):
         actions = {
             **RELEASE_LINKS,
             CHECK_ID: CHECK_ACTION,
+            106: "Turn on automatic downloads",
             EXIT_ID: EXIT_ACTION,
             RESTART_ID: RESTART_ACTION,
         }
@@ -173,6 +174,7 @@ ConvertTo-Json -Compress -InputObject $found
             expected = {control: (label, True) for control, label in RELEASE_LINKS.items()}
             if not private:
                 expected[CHECK_ID] = (CHECK_ACTION, True)
+                expected[106] = ("Turn on automatic downloads", True)
             if restart:
                 expected[EXIT_ID] = (EXIT_ACTION, True)
                 if not private:

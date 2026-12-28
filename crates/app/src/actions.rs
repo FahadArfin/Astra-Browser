@@ -2,7 +2,7 @@
 mod astra_updates;
 pub(crate) mod downloads;
 mod media_controls;
-pub(crate) use astra_updates::command as update_check_command;
+pub(crate) use astra_updates::{check_automatic_updates, command as update_check_command};
 pub(crate) use media_controls::MediaControlsReady;
 
 use super::*;
@@ -24,6 +24,7 @@ fn about_astra(
     environment: Option<&Environment>,
     private: bool,
     can_restart: bool,
+    dir: &std::path::Path,
 ) -> AboutOutcome {
     use engine::runtime_updates::InstalledVersion;
     use windows_sys::Win32::UI::WindowsAndMessaging::IDCLOSE;
@@ -39,6 +40,7 @@ fn about_astra(
     const CHECK_ASTRA_RELEASE: i32 = 103;
     const EXIT_FOR_WEBVIEW2_UPDATE: i32 = 104;
     const RESTART_FOR_WEBVIEW2_UPDATE: i32 = 105;
+    const TOGGLE_DOWNLOADS: i32 = 106;
 
     let report = engine::runtime_updates::report(environment);
     let guidance = if report.restart {
@@ -92,9 +94,31 @@ fn about_astra(
     if !private {
         footer.push_str(
             "\n\nChoosing “Check for Astra updates” requests public release metadata from GitHub. \
-             The check covers stable releases only.",
+             Astra downloads newer stable versions and asks before opening them.",
         );
-        buttons.push((CHECK_ASTRA_RELEASE, "Check for Astra updates"));
+        let ready = astra_updates::ready();
+        buttons.insert(
+            0,
+            (
+                CHECK_ASTRA_RELEASE,
+                if ready {
+                    "Open downloaded update"
+                } else {
+                    "Check for Astra updates"
+                },
+            ),
+        );
+        buttons.insert(
+            1,
+            (
+                TOGGLE_DOWNLOADS,
+                if astra_updates::automatic(dir) {
+                    "Turn off automatic downloads"
+                } else {
+                    "Turn on automatic downloads"
+                },
+            ),
+        );
     }
     if report.restart {
         buttons.push((EXIT_FOR_WEBVIEW2_UPDATE, "Close this Astra session"));
@@ -139,7 +163,13 @@ fn about_astra(
         OPEN_ASTRA_RELEASES => ASTRA_RELEASES,
         OPEN_WEBRUST2_RELEASES => WEBRUST2_RELEASES,
         CHECK_ASTRA_RELEASE if !private => {
-            astra_updates::check(hwnd);
+            if astra_updates::check(hwnd, dir) {
+                return AboutOutcome::ExitRequested;
+            }
+            return AboutOutcome::Dismissed;
+        }
+        TOGGLE_DOWNLOADS if !private => {
+            astra_updates::toggle(hwnd, dir);
             return AboutOutcome::Dismissed;
         }
         EXIT_FOR_WEBVIEW2_UPDATE if report.restart => return AboutOutcome::ExitRequested,
@@ -419,7 +449,8 @@ impl App {
                     &reddit_commands,
                     self.env
                         .as_ref()
-                        .is_some_and(Environment::runtime_update_pending),
+                        .is_some_and(Environment::runtime_update_pending)
+                        || (!private && astra_updates::ready()),
                 )
             }) {
                 return self.action(wid, action, None, None);
@@ -726,7 +757,13 @@ impl App {
             }
             About => {
                 let can_restart = self.restart_options.is_some() && self.state.settings.restore;
-                match about_astra(hwnd, self.env.as_ref(), private, can_restart) {
+                match about_astra(
+                    hwnd,
+                    self.env.as_ref(),
+                    private,
+                    can_restart,
+                    &self.profile.dir,
+                ) {
                     AboutOutcome::Dismissed => {}
                     AboutOutcome::ExitRequested => return self.request_close(wid, Operation::Exit),
                     AboutOutcome::RestartRequested => {

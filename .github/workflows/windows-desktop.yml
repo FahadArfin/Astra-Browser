@@ -132,7 +132,14 @@ jobs:
             if ($exitCode) { $failed += $item }
           }
           if ($failed.Count) { throw "Incomplete interface checks $($failed -join ', ')" }
-          python -B tests/isolated_checks.py --exe candidate/astra.exe --out out/gestures --seconds 55 titlebar tabs_live sidebar_live
+      - name: Check native gestures and both right-click regressions
+        if: ${{ !cancelled() && matrix.scope == 'interface' }}
+        timeout-minutes: 5
+        env:
+          ASTRA_DESKTOP_SCOPE: interface
+          PYTHONUTF8: '1'
+        run: |
+          python -B tests/isolated_checks.py --hosted-interface-input --exe candidate/astra.exe --out out/gestures --seconds 65 titlebar tabs_live sidebar_live context_live travel_history_live
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Check foreground or private clipboard behavior
         if: matrix.scope == 'foreground' || matrix.scope == 'clipboard'

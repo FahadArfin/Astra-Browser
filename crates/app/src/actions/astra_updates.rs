@@ -1,5 +1,8 @@
-//! A user-initiated, anonymous check of the official Astra release metadata.
+//! Anonymous checks of official Astra releases, with opt-in background downloads.
+mod staging;
 use serde::Deserialize;
+pub(crate) use staging::tick as check_automatic_updates;
+pub(super) use staging::{automatic, ready, toggle};
 use std::{
     cell::Cell,
     cmp::Ordering,
@@ -20,8 +23,9 @@ use windows_sys::{
     Win32::{Foundation::HWND, Networking::WinHttp::*},
 };
 
+use crate::dialog;
 use crate::wizard::task_page::TaskPage;
-use crate::{dialog, platform};
+use std::path::{Path, PathBuf};
 
 const TITLE: &str = "Astra updates";
 pub(super) const RELEASES_PAGE: &str = "https://github.com/FahadArfin/Astra-Browser/releases";
@@ -98,10 +102,11 @@ impl ComparedRelease {
 struct Check {
     receive: Receiver<Reply>,
     cancelled: Arc<AtomicBool>,
+    automatic: bool,
 }
 
 impl Check {
-    fn start() -> Result<Self, &'static str> {
+    fn start(destination: Option<PathBuf>, automatic: bool) -> Result<Self, &'static str> {
         if CHECK_RUNNING.swap(true, AtomicOrdering::AcqRel) {
             return Err("An Astra update check is still finishing.");
         }
@@ -111,7 +116,13 @@ impl Check {
         let worker = thread::Builder::new().name("astra-update-check".into());
         if worker
             .spawn(move || {
-                let reply = fetch_metadata(&stop).and_then(|body| compare_release(&body, VERSION));
+                let reply = fetch_metadata(&stop).and_then(|body| {
+                    let release = compare_release(&body, VERSION)?;
+                    if let Some(dir) = destination {
+                        staging::prepare(&dir, &release, &stop, automatic)?;
+                    }
+                    Ok(release)
+                });
                 CHECK_RUNNING.store(false, AtomicOrdering::Release);
                 let _ = send.send(reply);
             })
@@ -120,13 +131,19 @@ impl Check {
             CHECK_RUNNING.store(false, AtomicOrdering::Release);
             return Err("Could not start the Astra update check.");
         }
-        Ok(Self { receive, cancelled })
+        Ok(Self {
+            receive,
+            cancelled,
+            automatic,
+        })
     }
 }
 
 impl Drop for Check {
     fn drop(&mut self) {
-        self.cancelled.store(true, AtomicOrdering::Release);
+        if !self.automatic {
+            self.cancelled.store(true, AtomicOrdering::Release);
+        }
     }
 }
 
@@ -139,7 +156,7 @@ pub(crate) fn command() -> Option<i32> {
     let result = if args.next().is_some() {
         Err("Use --check-for-updates without other launch options.")
     } else {
-        Check::start().and_then(|check| match check.receive.recv_timeout(CHECK_BUDGET) {
+        Check::start(None, false).and_then(|check| match check.receive.recv_timeout(CHECK_BUDGET) {
             Ok(reply) => reply,
             Err(RecvTimeoutError::Timeout) => Err(TIMED_OUT),
             Err(RecvTimeoutError::Disconnected) => {
@@ -161,12 +178,15 @@ pub(crate) fn command() -> Option<i32> {
     }
 }
 
-pub(super) fn check(owner: HWND) {
-    let check = match Check::start() {
+pub(super) fn check(owner: HWND, dir: &Path) -> bool {
+    if ready() {
+        return staging::offer(owner);
+    }
+    let check = match Check::start(Some(dir.to_owned()), false) {
         Ok(check) => check,
         Err(message) => {
             dialog::info(owner, TITLE, message);
-            return;
+            return false;
         }
     };
     let progress = Progress {
@@ -176,47 +196,27 @@ pub(super) fn check(owner: HWND) {
     };
     let status = TaskPage {
         title: TITLE,
-        instruction: "Checking Astra releases on GitHub",
+        instruction: "Checking for updates",
+        content: "Astra will download a newer stable release from GitHub and verify the file before offering to open it.",
         progress: Some(&|| progress.poll()),
         ..TaskPage::default()
-    }
-    .show(owner);
+    }.show(owner);
     let reply = progress.reply.take();
     drop(progress);
     if status.is_none() {
         dialog::info(owner, TITLE, "Could not show the Astra update check.");
-        return;
+        return false;
     }
-    let Some(reply) = reply else {
-        return;
-    };
-    let release = match reply {
-        Ok(result) => result,
-        Err(message) => {
-            dialog::info(owner, TITLE, message);
-            return;
+    match reply {
+        Some(Ok(release)) if release.order == Ordering::Greater => return staging::offer(owner),
+        Some(Ok(release)) => {
+            let [major, minor, patch] = release.version;
+            dialog::info(owner,TITLE,&format!("Astra {VERSION} is up to date.\\n\\nLatest stable release on GitHub    {major}.{minor}.{patch}"));
         }
-    };
-    let report = release.report(VERSION);
-    if release.order == Ordering::Greater {
-        let message = format!(
-            "Open the official GitHub release in your default browser to review the downloads?\n\n{report}"
-        );
-        if dialog::confirm(owner, TITLE, &message)
-            && !platform::open_external(owner, &release.page())
-        {
-            dialog::info(
-                owner,
-                TITLE,
-                &format!(
-                    "Windows could not open the default browser.\n\n{}",
-                    release.page()
-                ),
-            );
-        }
-    } else {
-        dialog::report(owner, TITLE, &report);
+        Some(Err(message)) => dialog::info(owner, TITLE, message),
+        None => {}
     }
+    false
 }
 
 struct Progress {
@@ -229,7 +229,11 @@ impl Progress {
     fn poll(&self) -> bool {
         let reply = match self.check.receive.try_recv() {
             Ok(reply) => reply,
-            Err(TryRecvError::Empty) if self.started.elapsed() >= CHECK_BUDGET => Err(TIMED_OUT),
+            Err(TryRecvError::Empty)
+                if self.started.elapsed() >= staging::TRANSFER_BUDGET + CHECK_BUDGET =>
+            {
+                Err(TIMED_OUT)
+            }
             Err(TryRecvError::Empty) => return false,
             Err(TryRecvError::Disconnected) => Err("The Astra update check stopped unexpectedly."),
         };
@@ -370,18 +374,7 @@ impl Drop for Handle {
     }
 }
 
-fn fetch_metadata(cancelled: &AtomicBool) -> Result<Vec<u8>, &'static str> {
-    let started = Instant::now();
-    let budget = || {
-        if cancelled.load(AtomicOrdering::Acquire) {
-            Err("Astra update check cancelled.")
-        } else if started.elapsed() >= CHECK_BUDGET {
-            Err(TIMED_OUT)
-        } else {
-            Ok(())
-        }
-    };
-    budget()?;
+fn session() -> Result<Handle, &'static str> {
     let session = Handle::new(unsafe {
         WinHttpOpen(
             w!("Astra"),
@@ -403,20 +396,37 @@ fn fetch_metadata(cancelled: &AtomicBool) -> Result<Vec<u8>, &'static str> {
             | WINHTTP_PROXY_DISABLE_SCHEME_KERBEROS
             | WINHTTP_PROXY_DISABLE_SCHEME_NEGOTIATE,
     )?;
+    Ok(session)
+}
+
+fn request(
+    session: &Handle,
+    server: &str,
+    path: &str,
+    budget: &dyn Fn() -> Result<(), &'static str>,
+) -> Result<(Handle, Handle), &'static str> {
+    budget()?;
+    let accept = if server == "api.github.com" {
+        w!("application/vnd.github+json")
+    } else {
+        w!("application/octet-stream")
+    };
+    let server: Vec<u16> = server.encode_utf16().chain([0]).collect();
+    let path: Vec<u16> = path.encode_utf16().chain([0]).collect();
     let host = Handle::new(unsafe {
         WinHttpConnect(
             session.raw(),
-            w!("api.github.com"),
+            server.as_ptr(),
             INTERNET_DEFAULT_HTTPS_PORT,
             0,
         )
     })?;
-    let accept = [w!("application/vnd.github+json"), null()];
+    let accept = [accept, null()];
     let request = Handle::new(unsafe {
         WinHttpOpenRequest(
             host.raw(),
             w!("GET"),
-            w!("/repos/FahadArfin/Astra-Browser/releases/latest"),
+            path.as_ptr(),
             null(),
             null(),
             accept.as_ptr(),
@@ -449,6 +459,28 @@ fn fetch_metadata(cancelled: &AtomicBool) -> Result<Vec<u8>, &'static str> {
     if unsafe { WinHttpReceiveResponse(request.raw(), null_mut()) } == 0 {
         return Err(NETWORK_ERROR);
     }
+    Ok((host, request))
+}
+
+fn fetch_metadata(cancelled: &AtomicBool) -> Result<Vec<u8>, &'static str> {
+    let started = Instant::now();
+    let budget = || {
+        if cancelled.load(AtomicOrdering::Acquire) {
+            Err("Astra update check cancelled.")
+        } else if started.elapsed() >= CHECK_BUDGET {
+            Err(TIMED_OUT)
+        } else {
+            Ok(())
+        }
+    };
+    budget()?;
+    let session = session()?;
+    let (_host, request) = request(
+        &session,
+        "api.github.com",
+        "/repos/FahadArfin/Astra-Browser/releases/latest",
+        &budget,
+    )?;
     match request.status()? {
         200 => {}
         404 => return Err("GitHub did not find a stable Astra release."),

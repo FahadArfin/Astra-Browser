@@ -9,6 +9,7 @@ from pathlib import Path
 import sys
 
 from frame_effects_live import physical_pixels
+from hosted_gestures import post_right_click, verify_candidate
 from isolated_desktop import run_on_desktop
 from keyboard_nav import VK_ESCAPE
 from msaa_live import ROLE_MENU_BUTTON, ROLE_PAGE_TAB, client_for, require
@@ -24,10 +25,11 @@ CWP_SKIPINVISIBLE = 0x0001
 
 
 class ContextProbe(Review):
-    def __init__(self, job, frame, out):
+    def __init__(self, job, frame, out, *, hosted=False):
         super().__init__(job, frame, out, {})
         self.native = self.browser.native
         self.title = TitleBar(self, frame)
+        self.hosted = hosted
         user = ctypes.WinDLL("user32", use_last_error=True)
         self.to_client = bind(user, "ScreenToClient", w.BOOL, w.HWND, ctypes.POINTER(w.POINT))
         self.child_at = bind(user, "ChildWindowFromPointEx", w.HWND, w.HWND, w.POINT, w.UINT)
@@ -60,7 +62,10 @@ class ContextProbe(Review):
         client = self.client_point(hwnd, point)
         require(self.child_at(hwnd, client, CWP_SKIPINVISIBLE) == hwnd,
                 f"Context-menu point {point} did not hit the intended window")
-        self.browser.post(hwnd, WM_CONTEXTMENU, hwnd, packed_point(*point))
+        if self.hosted:
+            post_right_click(self.browser, hwnd, point)
+        else:
+            self.browser.post(hwnd, WM_CONTEXTMENU, hwnd, packed_point(*point))
 
     def expect_no_popup(self, name, hwnd, point, checks):
         require(not self.popup(), f"A menu was already open before checking {name}")
@@ -138,7 +143,7 @@ def run(exe, out, desktop, report):
         )
         with physical_pixels(), runner.Job(runner.Windows(), argv, env, desktop=desktop) as job:
             frame = wait_for("the owned Astra frame", lambda: job.main_window("Astra"))
-            probe = ContextProbe(job, frame, out)
+            probe = ContextProbe(job, frame, out, hosted=desktop is None)
             try:
                 probe.run(report["checks"])
             finally:
@@ -157,6 +162,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--hosted-display", action="store_true")
     args = parser.parse_args()
     exe, out = args.exe.resolve(), args.out.resolve()
     if sys.platform != "win32" or ctypes.sizeof(ctypes.c_void_p) != 8 or exe.name.lower() != "astra.exe" or not exe.is_file():
@@ -166,7 +172,12 @@ def main():
         report = {"exe": str(exe), "sha256": hashlib.file_digest(executable, "sha256").hexdigest(),
                   "desktop": "isolated_non_input", "status": "failed", "checks": {}}
     try:
-        run_on_desktop(lambda desktop: run(exe, out, desktop, report))
+        if args.hosted_display:
+            verify_candidate(exe, report["sha256"])
+            report["desktop"] = "hosted_input"
+            run(exe, out, None, report)
+        else:
+            run_on_desktop(lambda desktop: run(exe, out, desktop, report))
         report["status"] = "passed"
     except (OSError, RuntimeError) as error:
         report["error"] = str(error)

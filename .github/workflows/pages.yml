@@ -1,0 +1,59 @@
+name: Publish Astra website
+on:
+  push:
+    branches: [main]
+    paths: ["site/**", "assets/**", ".github/workflows/pages.yml"]
+  release:
+    types: [published]
+  workflow_dispatch:
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: astra-pages
+  cancel-in-progress: false
+jobs:
+  website:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Assemble the static site and link the latest stable downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p _site/assets
+          cp site/{index.html,style.css,app.js} _site/
+          cp assets/{astra.svg,alpine-night.png,alpine-dawn.png,new-tab.png,settings.png,performance.png} _site/assets/
+          gh api repos/FahadArfin/Astra-Browser/releases/latest > release.json
+          python3 - <<'PY'
+          import json, re
+          from pathlib import Path
+          release = json.loads(Path('release.json').read_text())
+          tag = release['tag_name']
+          assert re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+', tag)
+          assert not release['draft'] and not release['prerelease']
+          page = Path('_site/index.html')
+          html = page.read_text()
+          root = 'https://github.com/FahadArfin/Astra-Browser/releases'
+          for suffix in ['Setup.exe','portable.zip']:
+              name = f'Astra-Browser-{tag[1:]}-win-x64-{suffix}'
+              url = f'{root}/download/{tag}/{name}'
+              assert any(a['name']==name and a['state']=='uploaded' and a['browser_download_url']==url for a in release['assets'])
+              old = f'data-asset="{suffix}" href="{root}/latest"'
+              assert html.count(old)==1
+              html=html.replace(old, f'data-asset="{suffix}" href="{url}"')
+          page.write_text(html.replace('id="version">Windows x64',f'id="version">{tag} · Windows x64'))
+          PY
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: _site
+      - id: deploy
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

@@ -302,6 +302,23 @@ impl Style {
             match mark {
                 Icon::Glyph(glyph) => self.draw_glyph(dc, glyph, icon, bounds, subtle),
                 Icon::ColorDot(rgb) => self.draw_dot(dc, icon, middle, rgb, subtle),
+                Icon::Site(tab) => {
+                    let half = self.px(8);
+                    let rect = RECT {
+                        left: icon - half,
+                        top: middle - half,
+                        right: icon + half,
+                        bottom: middle + half,
+                    };
+                    let bg = if highlighted {
+                        self.colors.hover
+                    } else {
+                        self.colors.surface
+                    };
+                    if !crate::icons::draw(dc, tab, rect, self.px(16), bg.swap_bytes() >> 8) {
+                        self.draw_glyph(dc, 0xe774, icon, bounds, subtle);
+                    }
+                }
             }
         }
         if item.submenu {

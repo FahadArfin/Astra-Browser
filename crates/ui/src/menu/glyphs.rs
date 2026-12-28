@@ -3,6 +3,7 @@ use model::Action;
 #[derive(Clone, Copy)]
 pub(super) enum Icon {
     Glyph(u16),
+    Site(u64),
     ColorDot(Option<u32>),
 }
 

@@ -428,14 +428,23 @@ def matches_case(case, report, digest):
         ))
     if case != "reduced_motion_live":
         return False
+    from reduced_motion_live import immediate_change
+
     expected = {"animation_effects": False, "high_contrast": False}
-    return all(report[key] == expected for key in (
-        "preference_before", "preference_after_startup", "preference_after",
-    )) and any(
-        attempt.get("status") == "verified"
-        and [row["direction"] for row in attempt["transitions"]] == ["focus", "blur"] * 2
-        for attempt in report["attempts"]
-    )
+    if any(report[key] != expected for key in ("preference_before", "preference_after_startup", "preference_after")):
+        return False
+    for attempt in report["attempts"]:
+        rows = attempt["transitions"]
+        if attempt.get("status") != "verified" or [row["direction"] for row in rows] != ["focus", "blur"] * 2:
+            continue
+        endpoints = [row["settled"] for row in rows]
+        if endpoints[:2] == endpoints[2:] and all(
+            row["baseline"] == endpoints[index - 1]
+            and immediate_change(row["baseline"], row["settled"], row["samples"]) is None
+            for index, row in enumerate(rows)
+        ):
+            return True
+    return False
 
 
 def run_candidate(exe, digest, out, case):

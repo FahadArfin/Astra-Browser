@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Astra Browser — A native Windows browser built in Rust</title>
+<meta name="description" content="Organize tabs, float a stream and put idle pages to sleep with Astra, a native Rust browser for Windows x64.">
+<meta name="theme-color" content="#080c1c">
+<meta property="og:title" content="Astra Browser">
+<meta property="og:description" content="A native Windows browser for busy tabs and live video.">
+<meta property="og:image" content="https://fahadarfin.github.io/Astra-Browser/assets/new-tab.png">
+<link rel="icon" href="assets/astra.svg" type="image/svg+xml">
+<link rel="preload" as="image" href="assets/alpine-night.png">
+<link rel="stylesheet" href="style.css">
+<script src="app.js" defer></script>
+</head>
+<body>
+<svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+<symbol id="arrow" viewBox="0 0 24 24"><path d="M6 18 18 6M6 6h12v12"/></symbol>
+<symbol id="download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></symbol>
+<symbol id="sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4M2 12h2m16 0h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></symbol>
+<symbol id="moon" viewBox="0 0 24 24"><path d="M21 13A9 9 0 0 1 11 3a9 9 0 1 0 10 10Z"/></symbol>
+</svg>
+<main>
+<section class="hero">
+<header class="wrap">
+<a class="brand" href="./" aria-label="Astra home"><img src="assets/astra.svg" alt="" width="38" height="38">Astra</a>
+<nav aria-label="Main"><a href="#tour">Tour</a><a href="#updates">Updates</a><a class="guide" href="https://github.com/FahadArfin/Astra-Browser/blob/main/USER_GUIDE.md">Guide</a></nav>
+<a class="github" href="https://github.com/FahadArfin/Astra-Browser">GitHub <svg><use href="#arrow"/></svg></a>
+</header>
+<div class="intro">
+<h1>Astra Browser</h1>
+<p>A native Windows browser for busy tabs and live video. <br>Built in Rust, with a little more room to breathe.</p>
+<div class="actions">
+<a class="primary" data-asset="Setup.exe" href="https://github.com/FahadArfin/Astra-Browser/releases/latest"><svg viewBox="0 0 20 20" aria-hidden="true"><path fill="currentColor" stroke="none" d="M1 1h8v8H1zm10 0h8v8h-8zM1 11h8v8H1zm10 0h8v8h-8z"/></svg>Download for Windows</a>
+<a class="secondary" data-asset="portable.zip" href="https://github.com/FahadArfin/Astra-Browser/releases/latest">Portable ZIP <svg><use href="#download"/></svg></a>
+</div>
+<a class="version" href="https://github.com/FahadArfin/Astra-Browser/releases/latest"><span id="version">Windows x64</span> &nbsp;·&nbsp; Unsigned preview &nbsp;·&nbsp; Release notes <svg><use href="#arrow"/></svg></a>
+</div>
+<div class="wrap hero-bottom"><a href="#tour"><span>↓</span> Explore Astra</a>
+<button type="button" id="scene" aria-label="Switch to Alpine dawn" aria-pressed="false"><svg><use href="#sun"/></svg><span>Alpine night</span></button></div>
+</section>
+<section class="tour wrap" id="tour">
+<div class="bar"><h2>Inside Astra</h2><div class="switch" role="group" aria-label="Browser preview"><button aria-pressed="true" data-view="new-tab">New tab</button><button aria-pressed="false" data-view="settings">Appearance</button><button aria-pressed="false" data-view="performance">Performance</button></div></div>
+<figure><img id="preview" loading="lazy" width="1250" height="833" src="assets/new-tab.png" alt="Astra's new tab page with a mountain lake and quick links"></figure>
+<div class="features">
+<article><svg viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="M12 4v16M2 9h10"/></svg><h3>Split your view</h3><p>Drag a tab to the edge to see two pages side by side. Name and color groups to find them again.</p></article>
+<article><svg viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="m10 9 5 3-5 3Z"/></svg><h3>Keep a stream in sight</h3><p>Float a video across tabs or press <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>K</kbd> for a lightweight player on supported YouTube and Twitch pages.</p></article>
+<article><svg viewBox="0 0 24 24"><use href="#moon"/></svg><h3>Let idle tabs sleep</h3><p>Pick a sleep delay and keep important sites awake. See what each process uses in Astra’s Task Manager.</p></article>
+</div>
+</section>
+<section class="updates" id="updates"><div class="wrap split">
+<div><h2>Keep Astra current</h2><p>Open <strong>… → About Astra and updates</strong> to check now or enable automatic downloads. Astra checks GitHub after startup and every six hours while open. You choose when to install.</p>
+<a class="text-link" href="https://github.com/FahadArfin/Astra-Browser/releases/latest">Latest release and checksums <svg><use href="#arrow"/></svg></a></div>
+<div class="faq">
+<details open><summary>Which download should I use?</summary><p>Choose Setup for a Start menu shortcut. To keep Astra in one folder, extract the portable ZIP and run <strong>Launch Astra Portable.cmd</strong>. Share the original ZIP, since a used folder contains your profile.</p></details>
+<details><summary>What does Astra require?</summary><p>Astra is built for Windows x64 and tested on Windows 11. Its native interface uses Rust and Win32. Websites use <a href="https://developer.microsoft.com/microsoft-edge/webview2/">WebView2 Evergreen</a>.</p></details>
+<details><summary>Is this a signed release?</summary><p>Astra is an unsigned evaluation build. The updater compares the downloaded file with GitHub’s SHA-256 digest. This checks file integrity. It cannot authenticate the publisher. Keep your usual browser available while testing.</p></details>
+</div></div></section>
+</main>
+<footer class="wrap"><a class="brand" href="./"><img src="assets/astra.svg" alt="" width="32" height="32">Astra</a><a href="https://github.com/FahadArfin/Astra-Browser/blob/main/SECURITY.md">Privacy &amp; security</a><a href="https://github.com/FahadArfin/Astra-Browser/blob/main/KNOWN_LIMITATIONS.md">Limitations</a><a href="https://github.com/FahadArfin/WebRust2">WebRust2 <svg><use href="#arrow"/></svg></a></footer>
+</body></html>

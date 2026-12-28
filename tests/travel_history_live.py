@@ -8,7 +8,9 @@ import json
 from pathlib import Path
 import sys
 
+from caption_paint_live import fixture_environment
 from frame_effects_live import physical_pixels
+from hosted_gestures import post_right_click, verify_candidate
 from isolated_desktop import run_on_desktop
 from keyboard_nav import GuiThreadInfo, VK_ESCAPE
 from msaa_live import ROLE_PUSH_BUTTON, VK_DOWN, client_for, require
@@ -27,10 +29,11 @@ def title(page):
 
 
 class TravelHistory(Review):
-    def __init__(self, job, frame, out):
+    def __init__(self, job, frame, out, *, hosted=False):
         super().__init__(job, frame, out, {})
         self.native = self.browser.native
         self.titlebar = TitleBar(self, frame)
+        self.hosted = hosted
         user = ctypes.WinDLL("user32", use_last_error=True)
         self.foreground = bind(user, "GetForegroundWindow", w.HWND)
         self.item_id = bind(user, "GetMenuItemID", w.UINT, w.HMENU, ctypes.c_int)
@@ -52,7 +55,10 @@ class TravelHistory(Review):
         evidence.update(button_bounds=(left, top, width, height), click=point,
                         frame_foreground=self.foreground() == self.frame, frame_active=active)
         require(not self.menus(), "A menu was already open before requesting navigation history")
-        self.browser.post(self.frame, WM_CONTEXTMENU, self.frame, packed_point(*point))
+        if self.hosted:
+            post_right_click(self.browser, self.frame, point)
+        else:
+            self.browser.post(self.frame, WM_CONTEXTMENU, self.frame, packed_point(*point))
         popup = runner.wait_for(lambda: next(iter(self.menus()), None), 3, 0.02)
         require(popup, f"Right-clicking {name} did not open a native history menu")
 
@@ -122,14 +128,11 @@ def run(exe, out, desktop, report):
     profile = runner.disposable_profile()
     try:
         argv, env = runner.browser_command(candidate, profile, (), "fresh")
-        env["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = (
-            "--disable-background-networking --proxy-server=http://127.0.0.1:9 --proxy-bypass-list=127.0.0.1"
-        )
         with physical_pixels(), loopback_fixture() as server, runner.Job(
-            runner.Windows(), argv, env, desktop=desktop
+            runner.Windows(), argv, fixture_environment(env, server), desktop=desktop
         ) as job:
             frame = wait_for("the owned Astra frame", lambda: job.main_window("Astra"))
-            probe = TravelHistory(job, frame, out)
+            probe = TravelHistory(job, frame, out, hosted=desktop is None)
             try:
                 probe.run(server, report["checks"])
             finally:
@@ -138,6 +141,9 @@ def run(exe, out, desktop, report):
                         probe.browser.stroke(menus[0], VK_ESCAPE, True)
                         runner.wait_for(lambda: not probe.menus(), 2, 0.02)
                 finally:
+                    with server.lock:
+                        report["fixture"] = {"requests": sum(server.documents.values()),
+                                             "ready": sum(server.ready.values())}
                     report["graceful_exit"] = job.graceful_exit("Astra")
             require(report["graceful_exit"], "The disposable Astra process did not exit gracefully")
     finally:
@@ -149,6 +155,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--hosted-display", action="store_true")
     args = parser.parse_args()
     exe, out = args.exe.resolve(), args.out.resolve()
     if sys.platform != "win32" or ctypes.sizeof(ctypes.c_void_p) != 8 or exe.name.lower() != "astra.exe" or not exe.is_file():
@@ -158,7 +165,12 @@ def main():
         report = {"exe": str(exe), "sha256": hashlib.file_digest(executable, "sha256").hexdigest(),
                   "desktop": "isolated_non_input", "status": "failed", "checks": {}}
     try:
-        run_on_desktop(lambda desktop: run(exe, out, desktop, report))
+        if args.hosted_display:
+            verify_candidate(exe, report["sha256"])
+            report["desktop"] = "hosted_input"
+            run(exe, out, None, report)
+        else:
+            run_on_desktop(lambda desktop: run(exe, out, desktop, report))
         report["status"] = "passed"
     except (OSError, RuntimeError) as error:
         report["error"] = str(error)

@@ -10,6 +10,7 @@ mod color_swatch;
 mod dislikes;
 mod emotes;
 mod filter_import;
+mod hash;
 mod multi_import;
 mod page_theme;
 mod recovery;
@@ -763,6 +764,9 @@ impl App {
                 if self.last_sweep.elapsed().as_secs() >= 15 {
                     self.last_sweep = Instant::now();
                     self.sweep();
+                    if !self.profile.private && self.closing.is_none() {
+                        actions::check_automatic_updates(&self.profile.dir);
+                    }
                 }
             } else if !segments::dialog_message(&m)
                 && !self.keyboard(&m)

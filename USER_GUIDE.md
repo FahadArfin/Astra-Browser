@@ -1,0 +1,321 @@
+# Astra Browser 0.1.23 user guide
+
+Astra is a local Windows x64 browser built in Rust. Its frame, address field, tabs, start page, menus, preferences, import wizard and task manager use Win32. Microsoft Edge WebView2 Evergreen renders websites. A new empty window starts without a web renderer.
+
+**This is an unsigned evaluation build.** Keep your current browser installed. Try Astra with a separate profile and review the [known limitations](KNOWN_LIMITATIONS.md) before entrusting important sessions to it. Read [security and privacy](SECURITY.md). WebView2 uses Microsoft Defender SmartScreen and sends required diagnostic data to Microsoft. Astra has no first-party analytics.
+
+[Download the latest Windows release](https://github.com/FahadArfin/Astra-Browser/releases/latest) · [Privacy and security](SECURITY.md) · [Limitations](KNOWN_LIMITATIONS.md)
+
+This guide covers Astra 0.1.23. Check the version on the release page before following the WebRust2 setup steps.
+
+![Astra 0.1.23 on Windows with the Alpine night new tab page](https://raw.githubusercontent.com/FahadArfin/Astra-Browser/main/assets/new-tab.png)
+
+[How Astra uses RAM and VRAM, including YouTube and Twitch measurements](https://github.com/FahadArfin/Astra-Browser/blob/main/docs/RAM-AND-VIDEO.md)
+
+## Browse in Windows Sandbox
+
+With Windows Sandbox already installed, run these commands in PowerShell 7 from the verified Astra installation or portable folder. This experimental route requires a compatible Windows Sandbox client and guest runtime.
+
+~~~powershell
+$configuration = & '.\Prepare Astra Sandbox.ps1'
+Invoke-Item -LiteralPath $configuration
+~~~
+
+Astra and WebView2 run in a disposable Windows guest with a fresh private profile. The guest needs its own WebView2 Evergreen Runtime. Only a read-only copy of `astra.exe` is shared with the guest. The launcher requests Protected Client mode and disables host clipboard, camera, microphone, printer and GPU sharing. The guest uses software rendering. It has network access by default, including your local network. To disable guest networking, add `-Offline` to the preparation command. This requires the guest to have WebView2 Evergreen at startup.
+
+Reuse the same configuration to start a fresh session with the same Astra build. Close Windows Sandbox to discard the profile and downloads. After the guest is closed, you can delete the configuration's parent folder to remove the staged binary. Prepare a new configuration after updating Astra. [Windows Sandbox requirements and setup](https://learn.microsoft.com/windows/security/application-security/application-isolation/windows-sandbox/windows-sandbox-install/)
+
+## Play a public stream without WebView2
+
+**Experimental, for public test videos only.** WebRust2 MSE runs official YouTube and Twitch embeds in a separate player built with Servo and GStreamer. The standard launch uses the current Windows user token with process and image controls. Avoid private URLs, sign-ins and credentials. Your URL appears in process arguments.
+
+1. Locate the Astra 0.1.23 installation or extract its portable ZIP into a fresh writable folder on a local drive. This version requires WebRust2 MSE 0.1.8. If you upgraded an existing installation, close Astra and the Servo player, then move the old `WebRust2\mse` folder out of that installation for rollback. The MSE installer requires that target folder to be absent.
+2. Verify the MSE ZIP before extracting it. Use the installer from x64 PowerShell 7.3 or later. Pass `-AstraDirectory` with the folder containing astra.exe. The installer checks the required GStreamer packages and puts the private runtime under `WebRust2\mse`. [MSE 0.1.8 download and checksum](https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.8) · [Verification and setup](https://github.com/FahadArfin/WebRust2/blob/mse-v0.1.8/mse/package/INSTALL.md)
+3. From the folder containing astra.exe, run one of these commands.
+
+~~~powershell
+.\astra.exe --webrust2-mse "https://www.youtube.com/watch?v=8aGhZQkoFbQ"
+.\astra.exe --webrust2-mse "https://www.twitch.tv/crittervision"
+~~~
+
+Click Play if prompted. The command starts only the selected host and its launcher. The focused player uses compact JavaScript, D3D11 video and ANGLE composition on supported systems. The site chooses playback quality.
+
+On compatible hardware the WebRust2 MSE 0.1.8 player samples D3D11 converter textures directly. To compare the older GPU copy path, set `$env:WEBRUST2_ANGLE_CONVERTER_SHARE = '0'` in PowerShell before launching Astra. Focused playback limits each cache to 32 MiB of completed response bodies. Eligible scripts release the extra replay buffer when a response exceeds 512 KiB. Eligible streamed media responses skip the replay buffer entirely. These limits exclude active media buffers and JavaScript.
+
+Astra requests one shrinking JavaScript garbage collection per eligible runtime after focused playback begins. For troubleshooting, close Astra and set `$env:WEBRUST2_STARTUP_GC = '0'` in PowerShell before launching Astra from that prompt. In a standalone MSE launch, set `$env:WEBRUST2_COMPACT_CACHE = '0'` before starting `webrust2-mse.exe --lightweight` to restore standard cache admission. Astra uses the compact cache for focused MSE playback.
+
+- **From a blank Astra window**, press **Ctrl+Shift+F9** or choose **Tools → WebRust2 · Servo MSE** and paste a public link. You can also type the link in the address bar and press the shortcut before pressing Enter. Review the proposed address. The video opens without first loading the site in a WebView2 tab.
+- **On a supported YouTube or Twitch link**, right-click and choose **Open video in WebRust2**. Review the public address and confirm. This option is unavailable in a private window.
+- **From an open video page**, check that the separate player works. Then choose **Tools → Unload this video tab** in Astra to release the original page. This stops playback and chat in that tab, clears its back history and retains the link. Select the tab to load the site again.
+- **In the Servo player**, press **F8** to display private system RAM, private commit, dedicated VRAM and shared GPU memory for its process. The first reading can take a few seconds. Press F8 again to switch it off. See [earlier memory and graphics measurements](https://github.com/FahadArfin/Astra-Browser/blob/main/docs/RAM-AND-VIDEO.md).
+
+### Release the browser page while the player is open
+
+On a direct public YouTube or Twitch video or channel, **Tools → Move video to WebRust2 and unload tab** offers to open the separate default Servo MSE player and unload that tab. Use an unpinned tab in a regular window with split view and **Keep awake** off. Save any work first. If the source tab is muted in Astra, the player starts with a request to mute playback. Playback can restart and you may need to click Play. When the verified player's window comes to the front within 20 seconds, Astra checks the original tab for changes, edits, downloads and capture activity before releasing the page. A player window does not guarantee that the provider will play a given video.
+
+The original tab keeps its link and reloads when selected. Its live chat and in-tab back history close. Use the ordinary separate-window action to keep the original page open. Use the manual **Unload this video tab** command if you want to verify playback yourself first.
+
+### Experimental AppContainer launch
+
+Choose **Tools → WebRust2 · Servo MSE in AppContainer (experimental)** in a regular window to use the restricted player. The usual MSE launch uses your Windows user permissions.
+
+Install the same pinned WebRust2 MSE 0.1.8 bundle. From the folder containing `astra.exe`, first try a public document.
+
+~~~powershell
+.\astra.exe --webrust2-mse-sandboxed 'https://example.org/'
+~~~
+
+Windows restricts the full Servo player in a disposable AppContainer. Astra copies the verified runtime to a session directory that the player can read and execute, then checks the sandbox token and process restrictions before starting Servo. Use public HTTPS links. To try video, pass a direct public YouTube watch URL to the same command. Direct YouTube links use the lightweight player. Twitch opens its public site because the lightweight Twitch wrapper uses loopback. The AppContainer route requires compatible Windows desktop, audio and graphics drivers, and playback depends on the provider and device.
+
+**Another option** is the [Gecko launcher](https://github.com/FahadArfin/WebRust2/releases/tag/gecko-v0.1.0). Put the verified executable at `WebRust2\gecko\webrust2-gecko.exe` relative to astra.exe. It needs the standard Windows installation of Firefox. Select **Tools → WebRust2 · Firefox Gecko** or use --webrust2-gecko with a public video URL. Both optional launchers require the matching pinned versions. They never silently switch to WebView2.
+
+## WebRust2 Player with WebView2
+
+Astra includes the [WebRust2 Media library](https://github.com/FahadArfin/WebRust2/tree/0898cdbd1c7b69cdece91b4e15f18b2769344299/media). It creates a local, script-free page with one official YouTube or Twitch player. The media backend uses WebView2 with the standard Windows D3D11 path. It starts without loading Servo. No separate engine installation is required for this mode.
+
+Open **Tools → Open in WebRust2 (experimental)**, review the public video or channel URL, and choose playback. Switching the current full page asks first, then releases its old controller. Inside Astra this uses the current browser profile. Use the command line for a single fresh private session without extensions, preview captures or restored tabs.
+
+~~~powershell
+.\astra.exe --webrust2-player "https://www.youtube.com/watch?v=8aGhZQkoFbQ"
+.\astra.exe --webrust2-player "https://www.twitch.tv/crittervision" --compact-js
+.\astra.exe --webrust2-player "https://www.twitch.tv/crittervision" --memory-saver
+~~~
+
+Use plain public HTTPS links without extra parameters. The last option requests V8 memory saver in addition to size optimization for that private session. It may increase CPU use or stutter, and Evergreen can ignore it. The app never changes stream resolution to save memory. Leave out both flags to use runtime defaults. **Ctrl+Shift+U** shows playback and decoder details. **Ctrl+Shift+G** shows memory and the requested mode.
+
+## Stock Servo preview
+
+Astra can open a public page in a dedicated [WebRust2](https://github.com/FahadArfin/WebRust2) window. This uses [Servo 0.9.0](https://github.com/servo/servo/releases/tag/v0.9.0). It is an optional experiment. Ordinary browser tabs and WebRust2 Player use WebView2. The separate MSE build above adds streaming support to Servo.
+
+1. Extract the portable Astra ZIP. Extract [WebRust2-win-x64.zip](https://github.com/FahadArfin/WebRust2/releases/download/v0.1.0/WebRust2-win-x64.zip) beside astra.exe. The archive adds a WebRust2 folder.
+2. In PowerShell 7, from the directory with astra.exe, run the setup helper once. It fetches the official Windows runtime and verifies the archive before unpacking it.
+
+~~~powershell
+.\WebRust2\scripts\runtime.ps1 -Destination .\WebRust2\servo
+.\astra.exe --webrust2 https://example.org/
+~~~
+
+Direct launch bypasses Astra profiles and WebView2. Choosing Servo in **Tools → Open in WebRust2 (experimental)** keeps your original tab open and lets you review the URL. Both engines can then use memory. The command is unavailable in private windows.
+
+Use public test pages only. Servo has a separate session and different security properties. Avoid passwords, private links and accounts. Stock Servo 0.9.0 lacks Media Source Extensions. Choose the separate WebRust2 MSE build above for native streaming. Close the Servo window to end its session. To remove this preview, remove the optional WebRust2 folder after closing all Servo windows.
+
+## Lightweight player
+
+Open a YouTube video or a Twitch channel or recording, then choose **Tools → Lightweight player** or press **Ctrl+Shift+K**. Confirm to close the page and start the provider's embedded player in the same tab. Astra releases the old WebView, including its back history and unsaved edits. The player may start from the beginning. The usual chat, comments and surrounding feed are absent. You can also launch directly.
+
+```powershell
+.\astra.exe --lightweight-player "https://www.youtube.com/watch?v=8aGhZQkoFbQ"
+.\astra.exe --lightweight-player "https://www.twitch.tv/crittervision"
+```
+
+Press **Ctrl+Shift+K** again to return to the full site. Use this if the provider blocks embedding, the stream requires login or you need chat. Some players require a click to play. The lightweight view uses a local HTTPS document and a normal provider iframe. The site controls ads, playback eligibility, quality and buffering. **Ctrl+Shift+U** opens playback diagnostics. Astra does not extract stream URLs.
+
+## Compact JavaScript
+
+Choose **Tools → Compact JavaScript (experimental)** before loading the first site. If a site is already open, close all windows for that profile and reopen Astra. The checkmark shows your saved choice. **Ctrl+Shift+G** shows what Astra requested for the current session. Turn the option off the same way.
+
+For one launch without changing the saved preference, start a separate profile or close the current one first.
+
+~~~powershell
+.\astra.exe --compact-js --lightweight-player "https://www.twitch.tv/crittervision"
+~~~
+
+This experiment applies to all sites in that WebView2 environment. It can increase CPU use or slow down scripts. It leaves the graphics backend and video quality selection unchanged. Microsoft may change or remove experimental flags. The option is off by default.
+
+## Using less memory on video sites
+
+Turn on **Tools → Lean streaming** and reload a YouTube watch page or Twitch channel. This opt-in setting skips recommendation thumbnails and channel preview artwork on those pages. Some cards will look blank. It leaves player video, audio, captions, scripts and chat on their normal paths. **Ctrl+Shift+G** shows how many artwork requests the filter skipped across loaded tabs. Counts describe requests, not bytes saved.
+
+Lean streaming also defers extra launch URLs until you select them, lowers the native preview budget and allows quiet hidden pages to request lower memory after 15 seconds. Activity checks, sleep delays and exclusions still apply. **Tools → Free memory now** checks for idle tabs it can unload. Disable Lean streaming and reload to restore artwork. The launch option `--lean-streaming` turns it on for the selected profile. Use `--lazy` for a single launch with deferred background URLs only.
+
+## New in 0.1.23
+
+- Open **Settings** from the menu, type `astra://settings` in the address bar or start Astra with `--settings`. Settings stays in a browser tab. Search all 12 sections from the top of the page. Narrow windows replace the sidebar with a category picker. Save and Reset appear when you have pending edits.
+- Choose System, Light or Dark and select an accent in **Appearance**. The browser preview updates as you make changes. Select the hex value to pick another color. Choose **Alpine night**, **Alpine dawn** or **Solid color** for new tabs, or let the landscape follow your browser theme. **Preview in new tab** opens the actual start page. Press Ctrl+W to return. The artwork is bundled locally.
+- Drag a tab along the strip to reorder it or pull it away from the strip to create a window. To color-code related tabs, right-click a tab and choose **Add tab to group → New group**. Click the group name to collapse or expand it. Right-click the name to edit the group.
+- Right-click **Back** or **Forward** to revisit a page in the current tab. Right-clicking an empty area no longer opens the browser menu. Click the three dots or press Alt+F for that menu.
+- Bookmarks, Extensions, Downloads and Site information open next to their toolbar controls. Press Esc or click outside to dismiss them. The rounded panels follow the Windows animation preference.
+- Closing tabs and windows no longer raises the generic unsaved-page warning. Save drafts before closing. Astra still checks for active downloads.
+
+- Drag a tab to the left or right edge of a page. Release when the preview appears to place the tab on that side. Press Esc to cancel. To switch split view on or off without dragging, use **View → Split view** or `Ctrl+\`. Drag an empty part of the tab strip to snap the whole window with Windows.
+- Native menus, the address suggestions, Settings, the new tab page and browser dialogs now follow the same appearance. Short lists open directly. Longer lists keep their search field.
+- Open Bookmarks, Extensions or Downloads from a blank tab. **Extension settings** takes you directly to the enable option in **Settings → Extensions**. Enabling extensions still requires saving and restarting Astra.
+- Fixed the white edges of restored windows and a frame painting issue that could cover the tab strip with a second title bar until you moved the pointer.
+
+![Astra Settings with the live browser preview, accent colors and layout controls](https://raw.githubusercontent.com/FahadArfin/Astra-Browser/main/assets/settings.png)
+
+## Changes in 0.1.20
+
+- A sleeping tab can be unloaded from its **Tab memory** menu. Astra checks for unsaved edits after confirmation. With split view open, you can release a third tab without closing either visible pane.
+- **Ctrl+Shift+F9** accepts public YouTube and Twitch links without the scheme. Hidden Twitch chat releases Astra's optional emote display copies. The player window must belong to the pinned Servo host before a handoff can unload a page.
+- Bookmarks and history remember the current list page. If you recover a single window after a crash, that window comes to the front. The Page menu keeps navigation available in narrow windows.
+- The browser releases idle thumbnail decoding resources and uses smaller history and profile snapshots. **--require-unelevated** lets you refuse a browser launch with administrator privileges.
+
+## Changes in 0.1.19
+
+- On a Twitch popout chat, use **Media controls → Streaming tools → Show emote images in Twitch chat** to opt in to still BetterTTV or 7TV images. The dialog explains which channel information each service receives. Turn the feature off in the same menu.
+- In the SponsorBlock panel, use **Jump to segment start** to watch a segment or **Undo last jump** to return to the previous position. Both commands turn off automatic skipping.
+- Assign a shortcut to **Open password manager extension** to open the picker for supported extension actions.
+- When closing with eligible downloads in progress, wait for completion or save a reference to a source tab for up to seven days. **Downloads** can reopen that page after session restoration. Start a new download from the site. Partial bytes do not transfer to the new request.
+- Launch the optional WebRust2 MSE 0.1.8 player with direct sampling of shared D3D11 textures on supported hardware. Try the experimental AppContainer route for public HTTPS pages.
+- Open an eligible public video in the separate Servo MSE player and [unload the original tab](#release-the-browser-page-while-the-player-is-open) when the player window comes to the front.
+- Run `astra.exe --check-for-updates` with redirected output to compare versions, inspect file digests and check for a publisher signature. The command only reads release metadata.
+- **Ctrl+Shift+G** now includes an on-demand D3D12 heap residency check and the current desktop color signal. Video playback stays on D3D11.
+
+## Introduced in 0.1.18
+
+- Launch the optional pinned WebRust2 MSE 0.1.5 player with stricter Windows process controls.
+- View network response activity by tab. Check the list of duplicate tabs before closing them.
+- Open supported extension actions from Astra, including a chooser for password manager action pages.
+- Open eligible Reddit links in Old Reddit. On supported YouTube links, request a dislike estimate after reviewing the disclosure.
+- Choose which SponsorBlock categories to skip for the current video. Close the segments window to stop automatic skipping.
+
+## Introduced in 0.1.17
+
+- Play public streams with the optional pinned WebRust2 MSE 0.1.3 host. Astra verifies its native libraries, enforces image-load and child-process policies and can show the player in Task Manager.
+- Focused playback uses a bounded HTTP body cache and requests a one-time JavaScript collection. [Measured memory](https://github.com/FahadArfin/Astra-Browser/blob/main/docs/RAM-AND-VIDEO.md) and [the D3D11 and D3D12 comparison](https://github.com/FahadArfin/Astra-Browser/blob/main/benchmarks/D3D-DECODE.md) explain the scope and trade-offs.
+- Review changed extension permissions, manage action and settings panels, and inspect extension renderer memory. Video statistics track recent resolution changes.
+- Automatic floating video can keep the original page in a resizable companion. The source tab reuses its existing WebView. Page compatibility varies.
+- Use **Copy clean link** in the page menu on supported links. Astra preserves the original command and suppresses cleanup for links it identifies as sensitive or signed.
+
+## Introduced in 0.1.16
+
+- **Task Manager** tracks the separate WebRust2 Servo player launched from Astra. The row covers the whole player process, including its scripts, graphics and media. Closing the player removes it.
+- **HTTPS-only** intercepts HTTP document requests during redirects as well as checking navigation. The setting is optional and allows numeric loopback for local applications. [Scope and limits](SECURITY.md#https-only-navigation).
+- **Hover and focus** follow the active monitor refresh rate. The frame disables fades in high contrast or when Windows animations are off.
+
+## Also available
+
+- **Tab memory → Unload tab** releases the page while preserving its URL, title and tab position. It opens a blank native tab when you unload the active page. Save edits first. Pinned tabs, Keep awake tabs, split views and pending transfers are protected.
+- **Extensions** opens settings and action pages declared by reviewed unpacked extensions. These are separate windows. Disabling or removing an extension closes its panels. Keep the installed folder intact.
+- **Media controls** lets you choose a playing tab and share playback with Windows. It can send its title and artist to the system and respond to Play and Pause. Disconnect from the same menu. Sharing is off by default and unavailable in private windows.
+- **Downloads** can keep Astra open while transfers are progressing. Cancel stops waiting and leaves your tabs open. If only paused, interrupted or unconfirmed transfers remain, Astra asks you to review them.
+- In **About Astra and updates**, choose **Check for Astra updates** to fetch a newer stable package now, or **Turn on automatic downloads**. Checks run shortly after launch and every six hours while Astra stays open. You decide when to install.
+
+## Launch on Windows
+
+Use Windows 11 x64 with the [WebView2 Evergreen Runtime](https://developer.microsoft.com/microsoft-edge/webview2/). Windows 10 compatibility is unverified. Regular Astra pages use the installed runtime. The optional MSE host runs separately.
+
+- Run **astra.exe** to use regular storage in `%LOCALAPPDATA%\Astra`. A first-run dialog offers import or a fresh start.
+- For portable use, extract the entire ZIP to a writable directory and open **Launch Astra Portable.cmd**. This launcher keeps the data root in the adjacent `profile` folder. Opening the EXE directly uses regular local storage. Keep portable profiles private. Website sessions protected by Windows may not transfer between computers.
+- For a per-user installation, run **Astra-Browser-0.1.23-win-x64-Setup.exe**. Remove Astra from Windows **Settings → Apps → Installed apps**. The uninstaller leaves browsing data intact. Setup does not change the default browser.
+
+For an isolated trial from a PowerShell prompt in the extracted folder, run
+
+```powershell
+$trial = Join-Path $env:TEMP ("Astra-Trial-" + [guid]::NewGuid())
+.\astra.exe --data-dir $trial
+```
+
+Supply a new empty directory or a previously initialized Astra root. Never use an Edge or Chrome profile as the data directory. Keep the same trial path to reopen that session. Use **Ctrl+N** for a second window in the same profile. A second process cannot concurrently write the same regular profile.
+
+Use `astra.exe --require-unelevated` to require a browser launch under an unelevated Windows token. Profile windows and browser restarts started by Astra inherit this requirement.
+
+Use `astra.exe --help` to see launch options and `astra.exe --version` to identify a copy of Astra. Both open a native dialog when standard output is unavailable. Pipe the output in PowerShell with `.\astra.exe --version | Out-String`.
+
+## Import from a running Edge or Chrome profile
+
+1. In the source profile open `edge://extensions` or `chrome://extensions`. Choose **Developer mode → Load unpacked** and select the package's **extensions\companion** folder. This is a manual change in the source browser. Astra does not edit its profile files.
+2. Open **Astra Migration Companion** from the extensions menu. Windows, tabs and groups are included by default. You can label each source profile and choose individual windows. Optionally choose bookmarks, history or the extension list. Optionally choose **Search engine in Astra**, type your **Home page in Astra** and select **Default web zoom**. The companion asks Chromium for its default zoom, separate from individual site zoom levels. It never reads protected browser files. Review any requested permissions and select **Download export**.
+3. In Astra choose **Import from Chrome or Edge** on a new tab or **… → Import browser data**. Select up to eight companion JSON exports together, or choose **Add exports from different folders**. For bookmarks alone, choose the separate **Edge Favorites** HTML option. Review the source windows, counts and categories, then merge or choose a fresh profile. Select the search engine, home page and default zoom preferences you want to apply. Each starts unchecked. Existing per-site zoom overrides take precedence. Conflicting source preferences are skipped. One import supports at most 16 MiB of JSON in total and the resulting session can contain at most 32 windows.
+4. Check the transfer report and **Transfer details** for per-window counts and skipped items. Select a background tab to load it. A merge creates a local rollback point. The import wizard can return to that snapshot, replacing later changes to Astra's native state. Clearing browsing data removes that rollback point.
+
+The export contains sensitive URLs, titles and optional history. Keep the JSON local, remove it after verifying the import, and remove the companion if you no longer use it. It skips private windows, unsupported links and recognized credential parameters. It cannot identify every secret in arbitrary URLs. Passwords, keys, cookies and live logins are outside the migration. Extension inventory records names and IDs. It does not install or enable extensions. See the [companion guide](extensions/companion/README.md).
+
+### Sign in after importing
+
+Restored tabs carry page addresses. Existing sign-ins stay in their original browser profile.
+
+- **Sign in to a website.** In a regular Astra window, choose **… → Sign in to open sites** and select the site. Open its home page and use the site's own sign-in flow, including its passkey prompt when supported. If the provider rejects sign-in in Astra, choose the organizer's default-browser option to open only the site's home address. A session created there stays in that browser. A session created in Astra stays in the active Astra profile, subject to the site's sign-in rules.
+- **Use Edge or Chrome account sync in the source browser.** If you need bookmarks from another device, use the source browser's sync controls. Once the bookmarks appear in the source profile, include them in the companion export. Astra imports the selected local file and keeps its profiles local. [Edge sync settings](https://support.microsoft.com/en-us/edge/change-and-customize-sync-settings-in-microsoft-edge) · [Chrome bookmarks and history](https://support.google.com/chrome/answer/165139?hl=en)
+- **Use your password manager's official app or web vault.** If your manager supports an unpacked Chromium extension in WebView2, enable **Settings → Extensions → Enable extensions**, save, and restart Astra. Use **Tools → Extensions** to review and install the publisher's package. Use **Tools → Open extension action** if it provides an action. Vault and autofill compatibility depend on the package and runtime. In a regular profile, choose **Tools → Passwords and autofill → View built-in password and autofill status** to check the runtime's settings. [Sign-in and extension security](SECURITY.md#sign-in-migration-and-extensions)
+
+## Browse
+
+- Right-click the address field to check the spelling of a search using Windows dictionaries.
+- **Page → Print to PDF** creates a new file. Pick a different name if the destination already exists.
+- Under **Settings → Appearance**, set a separate light or dark preference for websites. Each site chooses how to honor it.
+- **Settings → Privacy and security** includes an optional tracker preset and exceptions. **Settings → Content filters** can import a limited subset of local domain-blocking rules after review.
+- **Settings → Start, home and search** can require HTTPS for public top-level navigations. **Site information** shows origin details, storage estimates, site permissions and cookie scope.
+- **About Astra** distinguishes the app version from WebView2. Restart to adopt an available runtime update. Updating Astra itself still requires a new package.
+
+Tabs and window controls share the top row. Drop one HTTPS link on the tab strip and confirm the displayed origin to open a new tab. File drops are excluded. Drag the empty space beside the tabs to move the window, or double-click it to maximize or restore. With vertical tabs, use the gap between the menu and the window controls. Press F11 for fullscreen.
+
+| Task | Control |
+| --- | --- |
+| Search or enter a URL | Ctrl+L. Suggestions use local history, recent searches, bookmarks and open tabs. |
+| Open, close, reopen | Ctrl+T, Ctrl+W, Ctrl+Shift+T |
+| Change tabs | Ctrl+Tab, Ctrl+Shift+Tab, Ctrl+1 through Ctrl+9 |
+| Search tabs | Ctrl+Shift+A |
+| Open a private window | Ctrl+Shift+N |
+| Find, next match, previous match | Ctrl+F, F3 or Ctrl+G, Shift+F3 |
+| Reload, hard reload | F5, Ctrl+F5 |
+| History, downloads, bookmark, bookmarks | Ctrl+H, Ctrl+J, Ctrl+D, Ctrl+Shift+O |
+| Print preview, Windows print dialog | Ctrl+P, Ctrl+Shift+P |
+| Fullscreen, developer tools | F11, F12 |
+| Inspect processes and tabs | Shift+Escape. Select a loaded tab and choose **Playback** for decoder details. |
+| Inspect the current video | Ctrl+Shift+U |
+| View GPU memory and 4K60 codec estimates | Ctrl+Shift+G or **Tools → GPU and memory** |
+| Release eligible background pages | Ctrl+Shift+F8 or **Tools → Free memory now** |
+| Play or pause the current page | Ctrl+Shift+Space or the media play/pause key |
+| Change the largest visible image | Alt+Plus to enlarge, Alt+Minus to shrink, Alt+0 to reset |
+| Move between page, address bar and browser controls | F6 or Shift+F6. Use Tab or arrow keys, Enter or Space to activate, and Escape to leave. |
+| Translate selected text | Ctrl+Shift+Y or **Page → Translate text** |
+| Change the default zoom | **Settings → Appearance**. Ctrl+0 removes the current site’s override. |
+| Clear browsing data from a new tab | Ctrl+Shift+Delete |
+| View shortcuts and customize them | F1 and **… → Settings** |
+
+**Settings → Content filters** accepts up to 256 hosts, one per line. Domain rules also cover subdomains. IP addresses match exactly. Save and reload to block matching scripts, images and other page resources. Remove all rules to turn filtering off. Navigation remains available. Current runtimes support dedicated, shared and service worker requests. Older runtimes have narrower coverage.
+
+**Translate text** lets you review or edit text before you press **Translate**. That button sends up to 500 UTF-8 bytes and the language pair to [MyMemory](https://mymemory.translated.net/doc/spec.php). Use public text and avoid personal information. Translation is unavailable in private windows.
+
+**Site information → Passkeys and Windows Hello** checks whether the site can use a platform authenticator. Use the website’s own sign-in flow for a passkey. **Site permissions → Screen sharing** can block new capture requests from a top-level site. Ask keeps the Windows and WebView2 prompt. Block does not stop an existing share.
+
+**Site information → Cookies** lists matching cookies for the current page. Select a cookie to review its domain and path before deleting it. A cookie shared by subdomains can affect multiple sites.
+
+For a website you trust, open **Site information → Site permissions → Notifications** to review or change its permission. Non-persistent notifications can appear as an eight-second native banner in the browser. **Open** returns to the originating tab and reports the click to the site. **Dismiss** closes the banner. Astra hides its banners in private browsing and while the source window is minimized or fullscreen.
+
+Use **Find renderer** in Task Manager to select the largest measured renderer for the selected tab. Task Manager lets you sort the tab list by column, including **Hidden for** and **Playback**. Live audio indicators update while the dialog is open. The selected and foreground tabs can also report quiet playback. Use **Playback** or **DevTools** to inspect a live tab. Task Manager can identify WebView2 network services and dedicated extension renderers when Windows exposes their roles. Allow a refresh for CPU, GPU and process details. Task Manager's TCP column counts established IPv4 and IPv6 connections per process. The details show rates only where Windows supplies continuous counters. The **Renderer PID(s)** and **Renderer RAM** columns join active frames to the same process sample. RAM here means working set, including shared pages. A process serving multiple tabs shows **Shared**. A dash means the association or sample is unavailable. Inspect a process for UDP endpoint counts. The heading shows private commit, peak and the recent 15-minute change when enough samples exist. It flags sustained growth at a steady tab count when the process history meets the warning thresholds. Memory history stays in RAM for at most one hour. A warning is a reason to investigate.
+
+Right-click a tab to pin, group, mute, suspend, move or duplicate it. Drag between Astra windows in the same profile. **… → View** controls vertical tabs, split view, compact mode and always-on-top. Use the streaming workspace in **Tabs and workspaces** to choose a player and a second page. Moving an existing tab retains its live controller. **Tools → Float tab above other windows** keeps a page visible in a resizable browser window. The website's own picture-in-picture API depends on its player and user-activation rules.
+
+For automatic floating, select **Settings → Appearance → Float playing videos on tab switch**. With a video playing in the main page, switch tabs or open a new tab. Astra moves the live tab into a resizable window near the lower right of the monitor. This setting starts off. It skips split views, fullscreen, minimized windows and players inside embedded frames. Hold Shift while resizing to retain the current window proportions. Closing a detached single-tab float returns the live tab to its original window when that window still exists. This works for manual and automatic floating. Floating a single existing window in place keeps normal close behavior.
+
+On this machine, ordinary muted file video paused in hidden WebViews even before the sleep timer. Keep video visible in a split or floating window when continuity matters. Tab-level **Keep awake** prevents Astra's automatic suspension. It cannot override a site's playback rules. Some authenticated Google flows, Twitch and extension features remain limited. The engine accepts supported unpacked extensions after opt-in and restart. No Web Store installation or extension toolbar compatibility is promised.
+
+**Downloads** shows progress and offers pause or resume when WebView2 supports the action. If closing a tab or window could interrupt a download, you can review transfers or leave the page open. Resuming after restarting the browser is not guaranteed.
+
+## Streaming tools
+
+Use **Media controls** to pause main-page players across loaded tabs, mute one tab or mute other loaded tabs. Muting persists until you unmute the tab. Sleeping tabs stay asleep. Windows next and previous commands can follow visible YouTube playlist links when there is a single matching player.
+
+Press **Ctrl+Shift+M** to set up a player and a companion page. On resume, choose which panes to keep awake. With **Tools → Media controls**, select a live tab to manage playback, switch to it or pause other tabs reporting audio. The encrypted media check reports capabilities only.
+
+**Streaming tools** is available from that player menu in regular profiles. Each optional network lookup asks first. On supported YouTube watch pages, SponsorBlock can look up community segments for manual or opt-in automatic skipping. Automatic skipping applies only to the selected categories while the segments window is open for that video. Return YouTube Dislike can provide an estimate from a watch page or a supported link. The emote picker searches global codes from BetterTTV, FrankerFaceZ or 7TV. For a Twitch channel, enter its login, channel link or numeric Twitch ID. The picker copies the selected code when requested. It never posts to chat. These native tools do not install the named extensions. Read [what leaves the computer](SECURITY.md#what-leaves-the-computer) before using them.
+
+## GPU playback and memory
+
+**Free memory now** releases the live WebView for eligible background articles. Right-click a background tab and choose **Show preview** to inspect its cached image without opening the page. A down arrow means the page will reload on selection. A moon means the existing page is suspended. The command keeps selected tabs, split panes, pinned tabs, pages with navigation history and **Keep awake** tabs. It skips detected media, forms, downloads and other activity. A quiet page with scripts may get a [lower WebView2 memory target](https://learn.microsoft.com/en-us/microsoft-edge/webview2/reference/winrt/microsoft_web_webview2_core/corewebview2?view=webview2-winrt-1.0.3351.48#memoryusagetargetlevel) while its scripts continue. Selecting it restores the normal target.
+
+**Settings → System and performance** lets you switch off previews and opt into releasing already suspended tabs after sustained memory pressure. This option starts off. Astra waits for the configured idle delay, at least a minute of suspension and at least 30 seconds of elevated pressure. It rechecks one eligible sleeper per sweep. Critical pressure can still unload eligible awake pages at their sleep deadline. Reloading requires site access and may lose in-page state. Exclude sites with important unsaved work.
+
+**GPU and memory** shows WebView2 GPU process memory and a short sample of engine activity on demand. The busiest instance of each engine type is shown separately. A combined video codec reading can include both encoding and decoding. Dedicated GPU memory and shared system memory have different costs. The separate DXGI section describes adapter capabilities and the host process budget. Do not add logical adapter capacities together. The 4K60 checks estimate codec support, smoothness and power efficiency. Use **Playback statistics** to check the path your current player actually selected.
+
+Leave video format selection on automatic. On the tested Radeon RX 9070 XT, WebView2 selected hardware decoding for AV1, VP9 and H.264. See the [measurements with and without hardware decoding](GPU_VIDEO.md). The measurements cover short local playback. Websites choose from their own available streams.
+
+To favor lower RAM use, open **… → Settings → System and performance**, choose **Maximum Memory Savings**, set **Sleep delay in minutes** to **5**, then save. Eligible background pages can enter low-memory mode before the sleep deadline. A five-minute delay is a suggested starting point. Use **Keep awake** for tabs that must stay active. Keep important video visible in split view or a floating window.
+
+**Shift+Escape** opens Task Manager. Compare the private working set with dedicated and shared GPU memory separately. **Ctrl+Shift+U** shows page-reported dimensions, dropped frames, elapsed time, contiguous buffer duration and, when WebView2 can identify one player, its decoder, codec and texture format. The separate canPlayType list describes playback capabilities. **Tools → Media controls** can also target another live tab and seek by ten seconds within its available playback range. **Set volume** accepts a whole number from 0 to 100 for the selected media player. Browser tab mute remains independent.
+
+## Build and inspect
+
+The source tree requires Rust 1.101.0 (pinned in `rust-toolchain.toml`) for `x86_64-pc-windows-msvc`, rustfmt, Clippy, Visual Studio C++ build tools, Windows SDK, PowerShell 7, Node.js 20+ and Python 3.11+ for automation. The PowerShell script uses the locked Cargo dependency graph, two build jobs by default, and a hash-checked NSIS compiler for packaging.
+
+```powershell
+.\scripts\build.ps1 -Jobs 2
+python tests/smoke.py --exe dist/astra.exe --out out/smoke
+python tests/wizard.py --exe dist/astra.exe --out out/wizard
+python tests/private.py --exe dist/astra.exe --out out/private
+```
+
+The public source includes the benchmark harness, native runtime tests and packaging scripts. See the [test guide](https://github.com/FahadArfin/Astra-Browser/blob/main/tests/README.md) in the source tree. Development profiles, screenshots and raw browsing traces stay local.

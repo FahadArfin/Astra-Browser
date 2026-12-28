@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 
+from hosted_gestures import loopback_webview, verify_candidate
 from isolated_checks import check_desktop
 from msaa_live import Pointer, STATE_PRESSED, require
 from smoke import Browser, SmokeFailure
@@ -137,18 +138,24 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--hosted-display", action="store_true")
     args = parser.parse_args()
     args.exe, args.out = args.exe.resolve(), args.out.resolve()
     if sys.platform != "win32" or ctypes.sizeof(Pointer) != 8 or not args.exe.is_file():
         parser.error("Provide an Astra executable and run with 64-bit Python on Windows")
-    check_desktop()
     args.timeout = 5
     args.out.mkdir(parents=True, exist_ok=False)
     with args.exe.open("rb") as executable:
         report = {"sha256": hashlib.file_digest(executable, "sha256").hexdigest()}
+    if args.hosted_display:
+        verify_candidate(args.exe, report["sha256"])
+        report["desktop"] = "hosted_input"
+    else:
+        check_desktop()
     with (
         tempfile.TemporaryDirectory(prefix="astra-sidebar-live-", ignore_cleanup_errors=True) as root,
         loopback_tabs() as server,
+        loopback_webview(server, args.hosted_display),
     ):
         suite = SidebarLive(args, Path(root).resolve(), server)
         report.update(status="failed", checks=suite.checks)
@@ -159,6 +166,9 @@ def main():
             report["failure"] = str(error)
             print(f"FAIL  {error}", file=sys.stderr, flush=True)
         finally:
+            if args.hosted_display:
+                with server.lock:
+                    report["fixture"] = {"requests": sum(server.documents.values()), "ready": len(server.ready)}
             (args.out / "results.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     return int(report["status"] != "passed")
 

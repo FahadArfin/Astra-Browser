@@ -8,6 +8,7 @@ cases require an explicit selection.
 """
 
 import argparse
+from contextlib import nullcontext
 import ctypes
 from ctypes import wintypes as wt
 import hashlib
@@ -32,6 +33,8 @@ CHECKS = {
     ],
     "msaa_live": [],
     "tabs_live": [],
+    "context_live": [],
+    "travel_history_live": [],
     "visual": [],
     "titlebar": [],
     "local_suggestions": [],
@@ -119,6 +122,14 @@ CHECKS = {
     "smartscreen_demo_live": ["--vendor-url-demos"],
 }
 
+HOSTED_INTERFACE = {
+    "titlebar": (35, "titlebar-result.json"),
+    "tabs_live": (65, "results.json"),
+    "sidebar_live": (35, "results.json"),
+    "context_live": (25, "report.json"),
+    "travel_history_live": (35, "report.json"),
+}
+
 
 def check_desktop():
     expected = os.environ["ASTRA_DIAGNOSTIC_DESKTOP"]
@@ -142,7 +153,7 @@ def check_desktop():
 
 
 def child(options, case):
-    if not options.hosted_edge_input:
+    if not (options.hosted_edge_input or options.hosted_interface_input):
         check_desktop()
     os.chdir(ROOT)
     name = {
@@ -169,6 +180,8 @@ def child(options, case):
     sys.argv = [str(script), "--exe", str(options.exe), "--out", str(options.out / case), *CHECKS[case]]
     if options.hosted_edge_input:
         sys.argv.append("--hosted-edge-input")
+    if options.hosted_interface_input:
+        sys.argv.append("--hosted-display")
     with (options.out / f"{case}.log").open("x", encoding="utf-8") as log:
         sys.stdout = sys.stderr = log
         try:
@@ -187,19 +200,25 @@ def child(options, case):
     return 0
 
 
-def execute(desktop, options, case):
+def execute(desktop, options, case, profile_root=None):
     sys.path.insert(0, str(ROOT / "benchmarks"))
     from runner import Job, Windows
 
     cmd = [sys.executable, "-B", str(Path(__file__).resolve()), "--child", "--exe",
            str(options.exe), "--out", str(options.out), case]
     env = {**os.environ, "PYTHONUTF8": "1"}
+    seconds = options.seconds
     if options.hosted_edge_input:
         cmd.append("--hosted-edge-input")
+    elif options.hosted_interface_input:
+        cmd.append("--hosted-interface-input")
+        env = {key: value for key, value in env.items() if not key.upper().startswith("WEBVIEW2_")}
+        env.update(TEMP=str(profile_root), TMP=str(profile_root))
+        seconds = min(seconds, HOSTED_INTERFACE[case][0])
     else:
         env["ASTRA_DIAGNOSTIC_DESKTOP"] = desktop
     with Job(Windows(), cmd, env, desktop=desktop) as job:
-        wait = job.api.wait_handle(job.process.process, int(1000 * options.seconds))
+        wait = job.api.wait_handle(job.process.process, int(1000 * seconds))
         if wait == 258:
             return "deadline"
         if wait != 0:
@@ -212,14 +231,54 @@ def execute(desktop, options, case):
         return result.value
 
 
+def hosted_interface_case(options, case, digest):
+    from site_efficiency import runner
+
+    profile_root = runner.disposable_profile()
+    try:
+        code = execute(None, options, case, profile_root)
+    finally:
+        removed = runner.remove_profile(profile_root)
+    path = options.out / case / HOSTED_INTERFACE[case][1]
+    if not path.is_file():
+        message = "Exceeded the live check deadline" if code == "deadline" else "No structured report was produced"
+        return {"exit": code or 1, "error": message, "profile_removed": removed}
+    try:
+        result = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"exit": code or 1, "error": "The live check report could not be read", "profile_removed": removed}
+    errors = [result.get("error") or result.get("failure")]
+    checks = result.get("checks", {})
+    if isinstance(checks, dict):
+        errors.extend(f"{name}: {check.get('detail', 'failed')}" for name, check in checks.items()
+                      if check.get("status") == "failed")
+    if result.get("sha256") != digest or result.get("desktop") != "hosted_input":
+        errors.append("The report did not verify the candidate and hosted desktop")
+    if not removed or result.get("profile_removed") is False:
+        errors.append("The disposable profile could not be removed")
+    status = result.get("status", "missing")
+    if status != "passed" and not any(errors):
+        errors.append(f"Complete live evidence was unavailable ({status})")
+    entry = {"exit": code or int(any(errors)), "status": status, "profile_removed": removed}
+    details = [re.sub(r"https?://[^\s'\"]+", "[fixture URL]", str(error)) for error in errors if error]
+    if details:
+        entry["errors"] = [" ".join(detail.split())[:350] for detail in details[:8]]
+    if "fixture" in result:
+        entry["fixture"] = result["fixture"]
+    return entry
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--seconds", type=float, default=32, help="per-check time limit")
     parser.add_argument("--child", action="store_true", help=argparse.SUPPRESS)
-    parser.add_argument("--hosted-edge-input", action="store_true",
-                        help="Use the input desktop of the dedicated hosted Edge VM")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--hosted-edge-input", action="store_true",
+                       help="Use the input desktop of the dedicated hosted Edge VM")
+    modes.add_argument("--hosted-interface-input", action="store_true",
+                       help="Use the input desktop of the exact-candidate interface workflow")
     parser.add_argument("cases", choices=tuple(CHECKS), nargs="+")
     options = parser.parse_args()
     options.exe, options.out = options.exe.resolve(), options.out.resolve()
@@ -228,6 +287,8 @@ def main():
         parser.error("Use Windows, an Astra executable, 1–90 seconds and unique checks")
     if options.hosted_edge_input and options.cases != ["roundtrip_edge"]:
         parser.error("The hosted Edge input job runs only the Edge round trip")
+    if options.hosted_interface_input and set(options.cases) - HOSTED_INTERFACE.keys():
+        parser.error("The hosted interface job accepts only titlebar, tabs, sidebar, context and travel-history probes")
     if options.child:
         return child(options, options.cases[0])
     if options.hosted_edge_input:
@@ -237,16 +298,24 @@ def main():
     options.out.mkdir(parents=True, exist_ok=False)
     with options.exe.open("rb") as src:
         report = {"sha256": hashlib.file_digest(src, "sha256").hexdigest(), "cases": {}}
-    for case in options.cases:
-        start = time.monotonic()
-        if options.hosted_edge_input:
-            code = execute(None, options, case)
-        else:
-            code = run_on_desktop(lambda desktop: execute(desktop, options, case))
-        entry = {"exit": code, "elapsed_seconds": round(time.monotonic() - start, 2)}
-        print(case, entry, flush=True)
-        report["cases"][case] = entry
-        (options.out / "summary.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    display = nullcontext()
+    if options.hosted_interface_input:
+        from hosted_gestures import gesture_display
+
+        display = gesture_display(options.exe, report["sha256"])
+    with display:
+        for case in options.cases:
+            start = time.monotonic()
+            if options.hosted_interface_input:
+                entry = hosted_interface_case(options, case, report["sha256"])
+            elif options.hosted_edge_input:
+                entry = {"exit": execute(None, options, case)}
+            else:
+                entry = {"exit": run_on_desktop(lambda desktop: execute(desktop, options, case))}
+            entry["elapsed_seconds"] = round(time.monotonic() - start, 2)
+            print(case, entry, flush=True)
+            report["cases"][case] = entry
+            (options.out / "summary.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     return int(any(row["exit"] != 0 for row in report["cases"].values()))
 
 

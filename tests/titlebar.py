@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 
+from hosted_gestures import loopback_webview, verify_candidate
 from smoke import Smoke, SmokeFailure, bind, loopback_fixture, win_error
 
 
@@ -340,6 +341,7 @@ def main():
     parser.add_argument("--exe", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--timeout", type=float, default=12)
+    parser.add_argument("--hosted-display", action="store_true")
     args = parser.parse_args()
     args.exe, args.out = args.exe.resolve(), args.out.resolve()
     if (
@@ -354,10 +356,13 @@ def main():
             "executable": str(args.exe),
             "sha256": hashlib.file_digest(executable, "sha256").hexdigest(),
         }
+    if args.hosted_display:
+        verify_candidate(args.exe, report["sha256"])
+        report["desktop"] = "hosted_input"
     with tempfile.TemporaryDirectory(
         prefix="astra-titlebar-", ignore_cleanup_errors=True
     ) as profile:
-        with loopback_fixture() as server:
+        with loopback_fixture() as server, loopback_webview(server, args.hosted_display):
             smoke = Smoke(args, Path(profile).resolve(), server)
             report.update(checks=smoke.checks, screenshots=smoke.captures)
             try:
@@ -370,6 +375,10 @@ def main():
             finally:
                 if smoke.browser:
                     smoke.browser.cleanup()
+                if args.hosted_display:
+                    with server.lock:
+                        report["fixture"] = {"requests": sum(server.documents.values()),
+                                             "ready": sum(server.ready.values())}
     (args.out / "titlebar-result.json").write_text(
         json.dumps(report, indent=2) + "\n", encoding="utf-8"
     )

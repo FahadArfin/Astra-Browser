@@ -70,10 +70,13 @@ Right-click Back or Forward for this tab's navigation history. Right-click a
 tab to see tab commands. Use the three dots or Alt+F for the browser menu.
 Choose Profiles in the menu to create or open a separate local profile.
 
-To check for Astra releases, choose About Astra and updates > Check for
-Astra updates in the Astra menu. This checks GitHub for stable releases.
-For preview releases, choose Open Astra releases on GitHub. Download the
-Setup executable or portable ZIP and follow the matching steps above.
+In the three-dot menu, select About Astra and updates.
+Choose Check for Astra updates to download a newer stable package now.
+Turn on automatic downloads checks GitHub shortly after launch and every
+six hours while Astra stays open. Private windows skip the check.
+When Update ready appears, choose Open downloaded update. Save work first.
+Astra compares the file with GitHub's SHA-256 digest. The download is
+unsigned. You decide when to start Setup or extract the portable ZIP.
 
 Windows Sandbox browsing
 

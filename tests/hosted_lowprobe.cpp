@@ -689,6 +689,8 @@ void check_image_copy(HANDLE reviewed, HANDLE staged) {
     } while (original_size);
 }
 
+void report_startup_dialog(HWND dialog, DWORD expected_pid);
+
 struct WindowObservation {
     DWORD pid;
     std::wstring title;
@@ -699,6 +701,8 @@ struct WindowObservation {
     bool dialog_created = false;
     HWND diagnostic_dialog = nullptr;
     HWND startup_error = nullptr;
+    bool read_dialogs = false;
+    unsigned dialogs_read = 0;
 };
 
 BOOL CALLBACK inspect_window(HWND window, LPARAM data) {
@@ -719,6 +723,12 @@ BOOL CALLBACK inspect_window(HWND window, LPARAM data) {
         }
     } else if (std::wcscmp(window_class, L"#32770") == 0) {
         observation.dialog_created = true;
+        if (observation.read_dialogs && observation.dialogs_read < 2) {
+            // An owned dialog may be hidden or may disappear before a second
+            // lookup. Attempt the bounded read while this enumeration has it.
+            ++observation.dialogs_read;
+            report_startup_dialog(window, observation.pid);
+        }
         wchar_t title[256]{};
         GetWindowTextW(window, title, _countof(title));
         const bool astra_title = std::wcscmp(title, L"Astra Browser") == 0 || std::wcscmp(title, L"Astra") == 0;
@@ -750,6 +760,11 @@ void report_profile_stage(const std::wstring& profile) {
     std::wprintf(L"DIAG profile root %u default %u marker %u lock %u database %u\n",
                  static_cast<unsigned>(root), static_cast<unsigned>(default_dir), static_cast<unsigned>(marker),
                  static_cast<unsigned>(lock), static_cast<unsigned>(database));
+    const auto webview = primary + L"\\WebView2";
+    const bool webview_dir = default_dir && ordinary_path(webview, true);
+    const bool runtime_dir = webview_dir && ordinary_path(webview + L"\\EBWebView", true);
+    std::wprintf(L"DIAG webview profile root %u runtime %u\n",
+                 static_cast<unsigned>(webview_dir), static_cast<unsigned>(runtime_dir));
 }
 
 PCWSTR startup_dialog_title(HWND dialog) {
@@ -833,6 +848,7 @@ StartupMessage startup_dialog_message(HWND dialog, HWND control, DWORD expected_
 }
 
 void report_startup_dialog(HWND dialog, DWORD expected_pid) {
+    progress(L"DIAG startup dialog read attempted.");
     DWORD dialog_pid = 0;
     SetLastError(ERROR_SUCCESS);
     const DWORD thread = GetWindowThreadProcessId(dialog, &dialog_pid);
@@ -887,6 +903,7 @@ void report_primary_thread(HANDLE thread, DWORD thread_id, const WindowObservati
     }
 
     WindowObservation thread_windows{window.pid, window.title};
+    thread_windows.read_dialogs = true;
     SetLastError(ERROR_SUCCESS);
     const BOOL enumerated = EnumThreadWindows(thread_id, inspect_window, reinterpret_cast<LPARAM>(&thread_windows));
     const DWORD error = enumerated ? ERROR_SUCCESS : GetLastError();
@@ -896,9 +913,12 @@ void report_primary_thread(HANDLE thread, DWORD thread_id, const WindowObservati
         std::wprintf(L"DIAG thread windows frame %u dialog %u\n",
                      static_cast<unsigned>(thread_windows.frame_created), static_cast<unsigned>(thread_windows.dialog_created));
     }
-    const HWND desktop_dialog = window.startup_error ? window.startup_error : window.diagnostic_dialog;
-    const HWND dialog = desktop_dialog ? desktop_dialog : thread_windows.diagnostic_dialog;
-    if (dialog) report_startup_dialog(dialog, window.pid);
+    if (!thread_windows.dialogs_read) {
+        const HWND desktop_dialog = window.startup_error ? window.startup_error : window.diagnostic_dialog;
+        if (desktop_dialog) report_startup_dialog(desktop_dialog, window.pid);
+    }
+    std::wprintf(L"DIAG startup dialog enumeration primary %u desktop %u\n", thread_windows.dialogs_read,
+                 static_cast<unsigned>(window.diagnostic_dialog != nullptr));
 }
 
 void report_startup(const Job& job, const Server& server, const WindowObservation& window,

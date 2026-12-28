@@ -5,6 +5,7 @@ from collections import Counter
 from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes as w
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -20,7 +21,7 @@ from hosted_clipboard import require_hosted_candidate
 from ime_live import EM_SETSEL, INITIAL_TITLE, SUGGESTIONS_CLASS, TARGET_TITLE, input_layout_inventory
 from keyboard_nav import GuiThreadInfo, VK_SPACE
 from permissions_live import HostedPermissionInput
-from smoke import Browser, FixtureHandler, SmokeFailure, VK_RETURN, WM_SETTEXT, bind, loopback_fixture, win_error
+from smoke import BitmapHeader, Browser, FixtureHandler, SmokeFailure, VK_RETURN, WM_SETTEXT, bind, loopback_fixture, win_error
 from wheel_live import Input, MouseInput, WheelInput
 from wizard import assert_equal, disposable_workspace
 
@@ -28,8 +29,10 @@ from wizard import assert_equal, disposable_workspace
 JAPANESE = re.compile(r"[\u3005\u3040-\u30ff\u3400-\u9fff]+")
 KANJI = re.compile(r"[\u3400-\u9fff]")
 ROMAJI = "kanji"
+KANA_PREEDIT = "\u304b\u3093\u3058"
 WEB_EVENTS = {"pointerdown", "compositionstart", "compositionupdate", "compositionend", "input"}
 VK_DOWN = 0x28
+VK_UP = 0x26
 VK_LWIN = 0x5B
 VK_LCONTROL = 0xA2
 VK_LALT = 0xA4
@@ -41,7 +44,16 @@ KEYEVENTF_KEYUP = 0x02
 KEYEVENTF_SCANCODE = 0x08
 UOI_IO = 6
 GA_ROOTOWNER = 3
-LEGACY_CANDIDATE_CLASSES = {"mscanduiwindow_candidate", "mscandui21.candidate"}
+VISUAL_CANDIDATE_CLASS = "mscandui40.candidate"
+LEGACY_CANDIDATE_CLASSES = {"mscanduiwindow_candidate", "mscandui21.candidate", VISUAL_CANDIDATE_CLASS}
+
+
+def is_converted_kanji(text, selected, preedit):
+    return (
+        bool(JAPANESE.fullmatch(text) and KANJI.search(text))
+        and text not in (preedit, KANA_PREEDIT, ROMAJI)
+        and (selected is None or text == selected)
+    )
 
 
 class ImePage(FixtureHandler):
@@ -127,6 +139,13 @@ class HostedInput:
         self.get_thread = bind(user, "GetWindowThreadProcessId", w.DWORD, w.HWND, ctypes.POINTER(w.DWORD))
         self.map_key = bind(user, "MapVirtualKeyW", w.UINT, w.UINT, w.UINT)
         self.send_keys = bind(user, "SendInput", w.UINT, w.UINT, ctypes.POINTER(KeyInput), ctypes.c_int)
+        self.screen_dc = bind(user, "GetDC", w.HDC, w.HWND)
+        self.release_dc = bind(user, "ReleaseDC", ctypes.c_int, w.HWND, w.HDC)
+        self.copy_screen = bind(
+            ctypes.WinDLL("gdi32", use_last_error=True), "BitBlt", w.BOOL,
+            w.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            w.HDC, ctypes.c_int, ctypes.c_int, w.DWORD,
+        )
 
     def focus(self, frame):
         info = GuiThreadInfo(size=ctypes.sizeof(GuiThreadInfo))
@@ -250,6 +269,7 @@ $panels = @(foreach ($menu in $allMenus) {
         $snapshot = [pscustomobject]@{
             automation_id = $menu.Current.AutomationId
             legacy_owned_popup = $legacyHandles -contains $menu.Current.NativeWindowHandle
+            native_window = $menu.Current.NativeWindowHandle
             menu_offscreen = $menu.Current.IsOffscreen
             panel_overlaps_astra = $panel.Current.BoundingRectangle.IntersectsWith($bounds)
             selected = $null
@@ -284,6 +304,53 @@ $panels = @(foreach ($menu in $allMenus) {
         $snapshot
     } catch [Windows.Automation.ElementNotAvailableException] {}
 })
+if ($legacyHandles.Count -and -not @($panels | Where-Object selected).Count) {
+    Add-Type -AssemblyName Accessibility
+    Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public static class ImeMsaa {
+    [DllImport("oleacc.dll")]
+    public static extern int AccessibleObjectFromWindow(IntPtr hwnd, uint id, ref Guid iid,
+        [MarshalAs(UnmanagedType.Interface)] out object result);
+}
+'@
+    $iid = [Accessibility.IAccessible].GUID
+    $panels += @(foreach ($handle in $legacyHandles) {
+        $acc = $null
+        if ([ImeMsaa]::AccessibleObjectFromWindow([IntPtr]$handle, 4294967292, [ref]$iid, [ref]$acc) -ne 0 -or -not $acc) {
+            continue
+        }
+        try { $count = [int]$acc.accChildCount } catch { continue }
+        if ($count -lt 0 -or $count -gt 32) { continue }
+        # Some legacy IMEs undercount by one. Treat an invalid slot as absent.
+        $choices = @(for ($child = 1; $child -le $count + 1; ++$child) {
+            try {
+                $role = [int]$acc.accRole($child)
+                $state = [int]$acc.accState($child)
+                # List item or push button, selected, neither invisible nor offscreen.
+                if ($role -notin 34, 43 -or -not ($state -band 0x2) -or ($state -band 0x18000)) { continue }
+                $text = $null
+                try { $text = $acc.accValue($child) } catch {}
+                if (-not $text) { $text = $acc.accName($child) }
+                if ($text) { [string]$text }
+            } catch {}
+        })
+        if ($choices.Count -eq 1) {
+            [pscustomobject]@{
+                automation_id = ''
+                legacy_owned_popup = $true
+                native_window = $handle
+                menu_offscreen = $false
+                panel_overlaps_astra = $true
+                selected = $choices[0]
+                selection_source = 'MSAA selected state'
+                item_offscreen = $false
+                item_overlaps_astra = $null
+            }
+        }
+    })
+}
 [pscustomobject]@{
     input_processes = @($inputHosts | ForEach-Object ProcessName)
     input_window_classes = $inputWindows.ToArray()
@@ -364,12 +431,16 @@ class HostedIme(FeatureRun):
             raise win_error("EnumWindows candidate popups")
         return windows
 
-    def candidate(self, focus, evidence, *, first_conversion=False):
-        if self.inputs.focus(self.frame) != focus:
-            raise SmokeFailure("Astra lost focus while Windows was displaying a candidate")
+    def frame_bounds(self):
         bounds = w.RECT()
         if not self.native.window_rect(self.frame, ctypes.byref(bounds)):
             raise win_error("GetWindowRect Astra")
+        return bounds
+
+    def candidate(self, focus, evidence, *, first_conversion=False):
+        if self.inputs.focus(self.frame) != focus:
+            raise SmokeFailure("Astra lost focus while Windows was displaying a candidate")
+        bounds = self.frame_bounds()
         popups = self.overlapping_popups(bounds)
         known_popups = [
             hwnd for hwnd, name, owned in popups
@@ -393,9 +464,14 @@ class HostedIme(FeatureRun):
             {"class": name, "astra_owned": owned} for _, name, owned in popups[:16]
         ]
         evidence["after_first_conversion" if first_conversion else "candidate_probe"] = probe
+        live_legacy = {
+            hwnd for hwnd, name, owned in self.overlapping_popups(bounds)
+            if owned and name.lower() in LEGACY_CANDIDATE_CLASSES
+        } if legacy else set()
         matches = [
             item for item in probe["panels"]
-            if (item["automation_id"] == "IME_Candidate_Window" or item["legacy_owned_popup"])
+            if (item["automation_id"] == "IME_Candidate_Window"
+                or item["legacy_owned_popup"] and item["native_window"] in live_legacy)
             and item["menu_offscreen"] is False
             and item["item_offscreen"] is False
             and (item["item_overlaps_astra"] or item["panel_overlaps_astra"])
@@ -403,15 +479,116 @@ class HostedIme(FeatureRun):
         ]
         return matches[0] if len(matches) == 1 else None
 
+    def visual_candidate_window(self):
+        popups = [
+            hwnd for hwnd, name, owned in self.overlapping_popups(self.frame_bounds())
+            if owned and name.lower() == VISUAL_CANDIDATE_CLASS
+        ]
+        return popups[0] if len(popups) == 1 else None
+
+    def popup_pixels(self, focus, hwnd):
+        if self.inputs.focus(self.frame) != focus or self.visual_candidate_window() != hwnd:
+            return None
+        rect = w.RECT()
+        if not self.native.window_rect(hwnd, ctypes.byref(rect)):
+            return None
+        width, height = rect.right - rect.left, rect.bottom - rect.top
+        if not (width > 0 and height > 0 and width * height <= 1_000_000):
+            return None
+        # Sample the real desktop surface only if the candidate owns an
+        # interior screen point. A second check follows the bounded copy.
+        points = [w.POINT(rect.left + width // 2, rect.top + height * row // 4) for row in (1, 2, 3)]
+        def on_screen():
+            return any(self.inputs.native.root(self.inputs.native.hit(point), 2) == hwnd for point in points)
+
+        if not on_screen():
+            return None
+        screen = self.inputs.screen_dc(None)
+        if not screen:
+            raise win_error("GetDC IME candidate")
+        memory = bitmap = previous = None
+        try:
+            memory = self.native.create_dc(screen)
+            data = ctypes.c_void_p()
+            header = BitmapHeader(ctypes.sizeof(BitmapHeader), width, -height, 1, 32)
+            if not memory:
+                raise win_error("CreateCompatibleDC IME candidate")
+            bitmap = self.native.create_dib(memory, ctypes.byref(header), 0, ctypes.byref(data), None, 0)
+            if not bitmap or not data:
+                raise win_error("CreateDIBSection IME candidate")
+            previous = self.native.select_object(memory, bitmap)
+            if not previous or previous == ctypes.c_void_p(-1).value:
+                previous = None
+                raise win_error("SelectObject IME candidate")
+            if not self.inputs.copy_screen(memory, 0, 0, width, height, screen, rect.left, rect.top, 0x40CC0020):
+                raise win_error("BitBlt IME candidate screen pixels")
+            self.native.flush()
+            pixels = ctypes.string_at(data, width * height * 4)
+        finally:
+            if previous:
+                self.native.select_object(memory, previous)
+            if bitmap:
+                self.native.delete_object(bitmap)
+            if memory:
+                self.native.delete_dc(memory)
+            self.inputs.release_dc(None, screen)
+
+        same_rect = w.RECT()
+        if (
+            self.inputs.focus(self.frame) != focus or self.visual_candidate_window() != hwnd
+            or not self.native.window_rect(hwnd, ctypes.byref(same_rect)) or bytes(same_rect) != bytes(rect)
+            or not on_screen()
+        ):
+            return None
+        rgb = pixels[0::4] + pixels[1::4] + pixels[2::4]
+        return (rect.left, rect.top, width, height), hashlib.sha256(rgb).digest()
+
+    def verify_visual_movement(self, focus, hwnd, evidence):
+        def stable(description, accept):
+            prior = None
+
+            def sampled():
+                nonlocal prior
+                sample = self.popup_pixels(focus, hwnd)
+                same = sample is not None and sample == prior
+                prior = sample
+                return sample if same and accept(sample) else None
+
+            return self.wait(description, sampled)
+
+        before = stable("the owned native candidate popup to settle", lambda _: True)
+        self.inputs.key(self.frame, focus, VK_DOWN)
+        down = stable("Down to change the owned candidate popup pixels",
+                      lambda sample: sample[0] == before[0] and sample != before)
+        self.inputs.key(self.frame, focus, VK_UP)
+        stable("Up to restore the original candidate popup pixels", lambda sample: sample == before)
+        self.inputs.key(self.frame, focus, VK_DOWN)
+        stable("Down to reproduce the candidate popup change", lambda sample: sample == down)
+        evidence["candidate_navigation"] = {
+            "source": "visible native popup pixels",
+            "window_class": VISUAL_CANDIDATE_CLASS,
+            "down_up_down_replayed": True,
+            "selected_text_read_before_commit": False,
+        }
+
     def select_candidate(self, focus, evidence):
         self.inputs.key(self.frame, focus, VK_SPACE)
         # The first Space converts the preedit. Observe that stage before the
         # second physical keypress requests the conversion list.
         self.candidate(focus, evidence, first_conversion=True)
         self.inputs.key(self.frame, focus, VK_SPACE)
-        current = self.wait(
-            "the Windows conversion candidate list and selected row", lambda: self.candidate(focus, evidence),
-        )
+
+        def observe():
+            row = self.candidate(focus, evidence)
+            if row:
+                return row, None
+            hwnd = self.visual_candidate_window()
+            return (None, hwnd) if hwnd else None
+
+        current, visual = self.wait("a Windows conversion candidate list", observe)
+        if visual:
+            self.verify_visual_movement(focus, visual, evidence)
+            return None
         evidence["initial_candidate"] = current
         for _ in range(5):
             self.inputs.key(self.frame, focus, VK_DOWN)
@@ -489,22 +666,36 @@ class HostedIme(FeatureRun):
         reset_prefix()
         self.begin_composition(edit, classify, reset_prefix)
         evidence["suggestions_hidden_during_preedit"] = True
+        _, draft = self.browser.state(self.frame)
+        preedit = draft.removeprefix(prefix) if draft.startswith(prefix) else ""
+        if JAPANESE.fullmatch(preedit):
+            evidence["native_edit_preedit"] = preedit
         selected = self.select_candidate(edit, evidence)
         assert_equal(self.suggestions(), False, "Astra suggestions while Windows candidates are open")
         assert_equal(self.queries(), {}, "URL requests with an open candidate list")
         self.inputs.key(self.frame, edit, VK_RETURN)
-        self.wait("candidate commit into the native address edit", lambda: (
-            self.browser.state(self.frame) == (INITIAL_TITLE, prefix + selected)
-            and self.inputs.focus(self.frame) == edit and self.suggestions()
-        ))
+
+        def committed_address():
+            title, value = self.browser.state(self.frame)
+            if (
+                title == INITIAL_TITLE and value.startswith(prefix)
+                and self.inputs.focus(self.frame) == edit and self.suggestions()
+                and (selected is not None or self.visual_candidate_window() is None)
+            ):
+                text = value[len(prefix):]
+                if is_converted_kanji(text, selected, preedit):
+                    return text
+            return None
+
+        committed = self.wait("converted Kanji committed into the native address edit", committed_address)
         assert_equal(self.queries(), {}, "URL requests after the first Enter")
-        evidence.update(committed_text=selected, suggestions_restored=True, url_requests_before_submit=0)
+        evidence.update(committed_text=committed, suggestions_restored=True, url_requests_before_submit=0)
         self.inputs.key(self.frame, edit, VK_RETURN)
         self.wait("navigation after a second Enter", lambda: (
             self.fixture.beacons("two") and self.browser.state(self.frame)[0] == TARGET_TITLE
         ))
-        assert_equal(self.queries(), {(selected,): 1}, "Separate navigation with the committed address text")
-        evidence["submitted_query"] = selected
+        assert_equal(self.queries(), {(committed,): 1}, "Separate navigation with the committed address text")
+        evidence["submitted_query"] = committed
 
     def exercise_page(self):
         evidence = self.report.setdefault("webview2", {})
@@ -525,7 +716,7 @@ class HostedIme(FeatureRun):
 
         def classify():
             events = self.events(after_sequence=after_sequence)
-            if any(event["type"] == "compositionupdate" and JAPANESE.fullmatch(event["data"]) for event in events):
+            if any(event["type"] == "compositionupdate" and event["data"] == KANA_PREEDIT for event in events):
                 return "preedit"
             if any(event["type"] == "input" and event["value"] == ROMAJI for event in events):
                 return "ascii"
@@ -546,6 +737,7 @@ class HostedIme(FeatureRun):
             after_sequence = self.wait("deletion of the ASCII mode check", deletion_sequence)
 
         self.begin_composition(focus, classify, reset_ascii)
+        evidence["observed_web_preedit"] = KANA_PREEDIT
         selected = self.select_candidate(focus, evidence)
         requests_before = self.queries()
         self.inputs.key(self.frame, focus, VK_RETURN)
@@ -556,17 +748,22 @@ class HostedIme(FeatureRun):
             updates = [event for event in events if event["type"] == "compositionupdate"]
             ends = [event for event in events if event["type"] == "compositionend"]
             writes = [event for event in events if event["type"] == "input"]
-            if (len(starts) == len(ends) == 1 and updates and writes and ends[0]["data"] == selected
+            if len(starts) == len(ends) == 1 and updates and writes:
+                committed = ends[0]["data"]
+                if (
+                    is_converted_kanji(committed, selected, KANA_PREEDIT)
                     and any(starts[0]["sequence"] < event["sequence"] < ends[0]["sequence"]
-                            and JAPANESE.fullmatch(event["data"]) for event in updates)
-                    and writes[-1]["value"] == selected):
-                return events
+                            and event["data"] == KANA_PREEDIT for event in updates)
+                    and writes[-1]["value"] == committed
+                    and (selected is not None or self.visual_candidate_window() is None)
+                ):
+                    return committed, events
             return None
 
-        events = self.wait("trusted WebView2 composition and committed textarea value", trusted_commit)
+        committed, events = self.wait("trusted WebView2 composition and committed textarea value", trusted_commit)
         assert_equal(self.queries(), requests_before, "URL requests during WebView2 candidate commit")
         assert_equal(self.browser.state(self.frame)[0], TARGET_TITLE, "Page after WebView2 candidate commit")
-        evidence.update(committed_text=selected, trusted_events=events)
+        evidence.update(committed_text=committed, trusted_events=events)
 
 
 def provision_ime(powershell_path, report):

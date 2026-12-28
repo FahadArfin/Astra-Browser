@@ -194,22 +194,27 @@ try {
             'Reapplied the reviewed DACL to the assigned Astra token.'
             'Suspended Astra host token, object labels and job verified.'
             'Observed the scripted Astra caption on the private desktop.'
+            'DIAG startup dialog read attempted.'
         )
         $diagnosticPattern = '^DIAG (' + (@(
             'windows (created )?frame [01] dialog [01]'
             'loopback connections [0-9]{1,10} requests [0-9]{1,10} matching [0-9]{1,10} served [01]'
             'job active [0-9]{1,10} total [0-9]{1,10}'
             'profile root [01] default [01] marker [01] lock [01] database [01]'
+            'webview profile root [01] runtime [01]'
             'restricted profile depth [0-9]{1,10} error [0-9]{1,10}'
             'thread desktop (fixture-name|other-name|error [0-9]{1,10})'
             'thread cpu (kernel-ms [0-9]{1,20} user-ms [0-9]{1,20}|error [0-9]{1,10})'
             'thread windows (frame [01] dialog [01]|error [0-9]{1,10})'
             'startup dialog title [a-z-]{1,32} message [a-z-]{1,32} status (none|[a-f0-9]{8})'
             'startup dialog identity (changed|unreadable) error [0-9]{1,10}'
+            'startup dialog enumeration primary [0-2] desktop [01]'
         ) -join '|') + ')$'
         foreach ($line in $lines) {
             if ($line -cin $diagnostics -or $line -cmatch $diagnosticPattern) {
                 Write-Host "Fixture $line"
+            } elseif ($line.StartsWith('DIAG startup dialog ', [StringComparison]::Ordinal)) {
+                Write-Host 'Fixture DIAG startup dialog record rejected by the diagnostic format.'
             }
         }
         $failure = $lines | Where-Object { $_ -cmatch '^[a-zA-Z][a-zA-Z0-9 ._-]{1,95} \([0-9]{1,10}\)$' } |
