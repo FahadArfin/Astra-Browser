@@ -25,6 +25,7 @@ NETWORK_BUFFER_COUNTERS = (
     "streamedResponses", "streamedBytes", "discardedOversizedReplays",
     "skippedMediaReplays", "skippedMediaReplayBytes",
 )
+APPEND_MEMORY_COUNTERS = ("retainedBytes", "peakRetainedBytes", "limitBytes", "rejectedAppends")
 SUSTAINED_BUFFER_OUTPUT = "sustained_buffer_output"
 HEAP_OPTIMIZATION_MIN_ELAPSED_MS = 8000
 
@@ -111,6 +112,16 @@ def normalize(row, gecko, observed):
     }
     if network_buffers:
         result["network_buffers"] = network_buffers
+    append = row.get("appendMemory") if not gecko else None
+    if isinstance(append, dict):
+        append_memory = {
+            key: value for key in APPEND_MEMORY_COUNTERS
+            if (value := count(append.get(key))) is not None
+        }
+        if append_memory:
+            if "limitBytes" in append and append["limitBytes"] is None:
+                append_memory["limitBytes"] = None
+            result["append_memory"] = append_memory
     return result
 
 

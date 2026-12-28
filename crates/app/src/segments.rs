@@ -216,7 +216,7 @@ enum SegmentAction {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-struct Video {
+pub(super) struct Video {
     id: String,
     page: VideoPage,
 }
@@ -231,7 +231,7 @@ enum VideoPage {
     Lightweight,
 }
 
-fn youtube_video(source: &str) -> Option<Video> {
+pub(super) fn youtube_video(source: &str) -> Option<Video> {
     let url = Url::parse(source).ok()?;
     if url.scheme() != "https"
         || !matches!(url.host_str(), Some("www.youtube.com" | "youtube.com"))
@@ -268,7 +268,7 @@ fn youtube_video(source: &str) -> Option<Video> {
     })
 }
 
-fn current_video(core: &ICoreWebView2) -> Option<Video> {
+pub(super) fn current_video(core: &ICoreWebView2) -> Option<Video> {
     let mut raw = PWSTR::null();
     // SAFETY: Source writes the current top-level URL to a COM-owned string.
     unsafe { core.Source(&mut raw) }.ok()?;
@@ -282,19 +282,11 @@ fn current_video(core: &ICoreWebView2) -> Option<Video> {
     youtube_video(&source)
 }
 
-pub(super) fn available(core: &ICoreWebView2) -> bool {
-    current_video(core).is_some()
-}
-
-pub(super) fn open(hwnd: HWND, core: &ICoreWebView2, document: DocumentStamp) {
-    let Some(video) = current_video(core).filter(|_| document.is_current()) else {
-        dialog::info(
-            hwnd,
-            TITLE,
-            "Open a supported YouTube video to look up segments.",
-        );
+pub(super) fn open(hwnd: HWND, core: &ICoreWebView2, document: DocumentStamp, video: Video) {
+    if current_video(core).as_ref() != Some(&video) || !document.is_current() {
+        dialog::info(hwnd, TITLE, PAGE_CHANGED);
         return;
-    };
+    }
     let existing = PANEL.get();
     if !existing.is_null() {
         let reuse = unsafe {
@@ -323,7 +315,7 @@ pub(super) fn open(hwnd: HWND, core: &ICoreWebView2, document: DocumentStamp) {
     if !approved {
         return;
     }
-    if !document.is_current() || current_video(core).as_ref() != Some(&video) {
+    if current_video(core).as_ref() != Some(&video) || !document.is_current() {
         dialog::info(hwnd, TITLE, PAGE_CHANGED);
         return;
     }

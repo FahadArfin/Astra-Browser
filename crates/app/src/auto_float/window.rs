@@ -86,7 +86,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 queue(Msg::Close(id));
                 return 0;
             }
-            WM_WINDOWPOSCHANGED => queue(Msg::Resize(id)),
+            // Refresh the controller's output context on display changes even
+            // when this floating window keeps its position and bounds.
+            WM_WINDOWPOSCHANGED | WM_DISPLAYCHANGE | WM_DWMCOMPOSITIONCHANGED => {
+                queue(Msg::Resize(id));
+            }
             WM_DPICHANGED => {
                 let rect = &*(l as *const RECT);
                 SetWindowPos(

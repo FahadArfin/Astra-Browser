@@ -27,8 +27,8 @@ Reuse the same configuration to start a fresh session with the same Astra build.
 
 **Experimental, for public test videos only.** WebRust2 MSE runs official YouTube and Twitch embeds in a separate player built with Servo and GStreamer. The standard launch uses the current Windows user token with process and image controls. Avoid private URLs, sign-ins and credentials. Your URL appears in process arguments.
 
-1. Extract the portable Astra 0.1.19 ZIP into a fresh user-writable directory on a local drive. This version requires WebRust2 MSE 0.1.5 for optional native playback. Keep older installations separate.
-2. Verify the MSE ZIP and use the installer from x64 PowerShell 7.3 or later. Pass `-AstraDirectory` with the folder containing astra.exe. The installer checks the required GStreamer packages and puts the private runtime under `WebRust2\mse`. [MSE 0.1.5 download and checksum](https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.5) · [Verification and setup](https://github.com/FahadArfin/WebRust2/blob/mse-v0.1.5/mse/package/INSTALL.md)
+1. Extract the portable Astra 0.1.19 ZIP into a fresh user-writable directory on a local drive. This version requires WebRust2 MSE 0.1.8 for optional native playback. Keep older installations separate.
+2. Verify the MSE ZIP and use the installer from x64 PowerShell 7.3 or later. Pass `-AstraDirectory` with the folder containing astra.exe. The installer checks the required GStreamer packages and puts the private runtime under `WebRust2\mse`. [MSE 0.1.8 download and checksum](https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.8) · [Verification and setup](https://github.com/FahadArfin/WebRust2/blob/mse-v0.1.8/mse/package/INSTALL.md)
 3. From the folder containing astra.exe, run one of these commands.
 
 ~~~powershell
@@ -38,7 +38,7 @@ Reuse the same configuration to start a fresh session with the same Astra build.
 
 Click Play if prompted. The command starts only the selected host and its launcher. The focused player uses compact JavaScript, D3D11 video and ANGLE composition on supported systems. The site chooses playback quality.
 
-WebRust2 MSE 0.1.5 uses direct ANGLE sampling on compatible D3D11 devices. Focused playback limits each cache to 32 MiB of completed response bodies. Eligible scripts release the extra replay buffer when a response exceeds 512 KiB. These limits exclude active media buffers and JavaScript.
+On compatible hardware the WebRust2 MSE 0.1.8 player samples D3D11 converter textures directly. To compare the older GPU copy path, set `$env:WEBRUST2_ANGLE_CONVERTER_SHARE = '0'` in PowerShell before launching Astra. Focused playback limits each cache to 32 MiB of completed response bodies. Eligible scripts release the extra replay buffer when a response exceeds 512 KiB. Eligible streamed media responses skip the replay buffer entirely. These limits exclude active media buffers and JavaScript.
 
 Astra requests one shrinking JavaScript garbage collection per eligible runtime after focused playback begins. For troubleshooting, close Astra and set `$env:WEBRUST2_STARTUP_GC = '0'` in PowerShell before launching Astra from that prompt. In a standalone MSE launch, set `$env:WEBRUST2_COMPACT_CACHE = '0'` before starting `webrust2-mse.exe --lightweight` to restore standard cache admission. Astra uses the compact cache for focused MSE playback.
 
@@ -129,7 +129,7 @@ Lean streaming also defers extra launch URLs until you select them, lowers the n
 
 ## Introduced in 0.1.18
 
-- Launch the optional WebRust2 MSE 0.1.5 player with stricter Windows process controls and direct sampling of shared D3D11 textures on supported hardware.
+- Launch the optional WebRust2 MSE 0.1.8 player with stricter Windows process controls and direct sampling of shared D3D11 textures on supported hardware.
 - View network response activity by tab. Check the list of duplicate tabs before closing them.
 - Open supported extension actions from Astra, including a chooser for password manager action pages.
 - Open eligible Reddit links in Old Reddit. On supported YouTube links, request a dislike estimate after reviewing the disclosure.

@@ -227,14 +227,36 @@ try {
     $logPath = Join-Path $raw 'roundtrip_edge.log'
     [string]$log = if (Test-Path -LiteralPath $logPath) { Get-Content -Raw -LiteralPath $logPath } else { '' }
     if ($exitCode -ne 0) {
-        $stage = switch -Regex ($log) {
-            'PASS  edge downloaded' { 'Astra import after Edge export'; break }
-            'disposable Edge profile contained account state' { 'unsigned Edge profile verification'; break }
-            'native (Edge new tab|new-tab address)' { 'stock Edge native new-tab fixture'; break }
-            '(?m)^FAIL  .*?(folder dialog|Select Folder)' { 'stock Edge Load unpacked folder picker'; break }
-            'dev-mode|dev-switch|disabled its developer mode' { 'Edge developer-mode UI'; break }
-            'serviceworker|load-unpacked|Load unpacked' { 'loading the companion into Edge'; break }
-            default { 'isolated Edge round trip, before verified export' }
+        # Publish only known fixture phases. The raw browser log remains in scratch.
+        $fixtureStages = @{
+            fixture_workspace = 'preparing the disposable workspace'
+            launch_preflight = 'verifying the installed Edge launch'
+            installed_browser_launch = 'launching the installed browser'
+            disposable_profile = 'verifying the disposable Edge profile path'
+            extension_install = 'loading the companion through Edge extensions'
+            extension_worker = 'verifying the loaded companion service worker'
+            primary_window = 'preparing the primary fixture window'
+            native_tab = 'probing the stock Edge New Tab page'
+            secondary_window = 'preparing the excluded fixture window'
+            native_tab_retention = 'verifying the retained stock Edge New Tab page'
+            export_window = 'opening the companion export window'
+            export_selection = 'selecting export windows and preferences'
+            export_download = 'downloading the companion export'
+            workspace_after_export = 'verifying the source workspace after export'
+            export_contents = 'verifying the downloaded export contents'
+            astra_startup = 'starting Astra for the import'
+            astra_preview = 'previewing the Edge export in Astra'
+            astra_restore = 'restoring the Edge export in Astra'
+            workspace_after_import = 'verifying the source workspace after import'
+            source_shutdown = 'closing the source and releasing its profile'
+            unsigned_profile = 'verifying the unsigned Edge profile'
+            export_integrity = 'verifying the exported file after import'
+        }
+        $markers = [regex]::Matches($log, '(?m)^ASTRA_EDGE_STAGE ([a-z_]+)\r?$')
+        $stage = 'starting the isolated Edge round trip'
+        if ($markers.Count -gt 0) {
+            $key = $markers[$markers.Count - 1].Groups[1].Value
+            if ($fixtureStages.ContainsKey($key)) { $stage = $fixtureStages[$key] }
         }
         throw 'The isolated fixture did not pass.'
     }

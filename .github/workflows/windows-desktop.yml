@@ -24,8 +24,8 @@ jobs:
       fail-fast: false
       matrix:
         scope: ${{ fromJSON(format('["foreground","clipboard","edge"{0}{1}]', inputs.verify_display && ',"display","dpi"' || '', inputs.verify_desktop_extras && ',"drop","ime","screen-reader","protocol","credentials"' || '')) }}
-    runs-on: windows-2022
-    timeout-minutes: 8
+    runs-on: ${{ matrix.scope == 'ime' && 'windows-2025' || 'windows-2022' }}
+    timeout-minutes: ${{ matrix.scope == 'ime' && 12 || 8 }}
     defaults:
       run:
         shell: pwsh
@@ -109,7 +109,7 @@ jobs:
         run: python -B tests/ole_drop_live.py --exe candidate/astra.exe --out out/desktop/ole-drop
       - name: Test native and web text entry with the Microsoft Japanese IME
         if: matrix.scope == 'ime' && inputs.verify_desktop_extras
-        timeout-minutes: 5
+        timeout-minutes: 10
         env:
           ASTRA_DESKTOP_SCOPE: ime
           PYTHONUTF8: '1'

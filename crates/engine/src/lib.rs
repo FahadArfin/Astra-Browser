@@ -383,14 +383,18 @@ impl View {
     /// Track the document through native dialogs, which can pump COM callbacks
     /// before the shell processes its queued navigation events.
     pub fn document_stamp(&self) -> Option<DocumentStamp> {
-        self.navigation
-            .pending
-            .get()
-            .is_none()
-            .then(|| DocumentStamp {
-                navigation: Rc::downgrade(&self.navigation),
-                revision: self.navigation.revision.get(),
-            })
+        self.navigation.stamp(false)
+    }
+
+    /// Read the top-level source of a committed document, including while
+    /// its subresources are still loading. A provisional or error page
+    /// cannot provide this stamp.
+    pub fn committed_document_source(&self) -> Option<(String, DocumentStamp)> {
+        let document = self.navigation.stamp(true)?;
+        let source =
+            unsafe { read_page_text(|out| self.core.Source(out), String::from_utf16_lossy) }
+                .ok()?;
+        document.is_current().then_some((source, document))
     }
 
     /// Bind a fresh stamp to a source already reflected in the shell.
@@ -544,7 +548,7 @@ impl View {
                             args.SetCancel(true)?;
                             let mut nav = 0;
                             if args.NavigationId(&mut nav).is_ok() {
-                                started.finish(nav);
+                                started.finish(nav, false);
                             }
                             if started.pending.get().is_none() {
                                 loading(Event::Loading(id, false));
@@ -598,7 +602,10 @@ impl View {
                     let args = args.ok_or(E_POINTER)?;
                     let mut nav = 0;
                     args.NavigationId(&mut nav)?;
-                    capture_navigation.content_loading(nav);
+                    let mut error_page = BOOL::default();
+                    let committed =
+                        args.IsErrorPage(&mut error_page).is_ok() && !error_page.as_bool();
+                    capture_navigation.content_loading(nav, committed);
                     Ok(())
                 })),
                 &mut token,
@@ -608,12 +615,16 @@ impl View {
                     let args = args.ok_or(E_POINTER)?;
                     let mut nav = 0;
                     args.NavigationId(&mut nav)?;
-                    if !pending.finish(nav) {
+                    if pending.pending.get() != Some(nav) {
+                        return Ok(());
+                    }
+                    let mut success = BOOL::default();
+                    let status = args.IsSuccess(&mut success);
+                    if !pending.finish(nav, status.is_ok() && success.as_bool()) {
                         return Ok(());
                     }
                     send(Event::Loading(id, false));
-                    let mut success = BOOL::default();
-                    args.IsSuccess(&mut success)?;
+                    status?;
                     if !success.as_bool() {
                         let mut status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
                         args.WebErrorStatus(&mut status)?;
@@ -823,6 +834,7 @@ fn key_binding(
 struct Navigation {
     link_menu_placement: Cell<u64>,
     pending: Cell<Option<u64>>,
+    committed_content: Cell<bool>,
     revision: Cell<u64>,
     closed: Cell<bool>,
     display_share_requested: Cell<bool>,
@@ -832,45 +844,64 @@ struct Navigation {
 pub struct DocumentStamp {
     navigation: Weak<Navigation>,
     revision: u64,
+    committed: bool,
 }
 
 impl DocumentStamp {
     pub fn is_current(&self) -> bool {
         self.navigation.upgrade().is_some_and(|navigation| {
             !navigation.closed.get()
-                && navigation.pending.get().is_none()
                 && navigation.revision.get() == self.revision
+                && if self.committed {
+                    navigation.committed_content.get()
+                } else {
+                    navigation.pending.get().is_none()
+                }
         })
     }
 }
 
 impl Navigation {
+    fn stamp(self: &Rc<Self>, committed: bool) -> Option<DocumentStamp> {
+        let document = DocumentStamp {
+            navigation: Rc::downgrade(self),
+            revision: self.revision.get(),
+            committed,
+        };
+        document.is_current().then_some(document)
+    }
+
     fn advance_revision(&self) {
         self.revision.set(self.revision.get().wrapping_add(1));
     }
 
     fn start(&self, id: u64, canceled: bool) -> Option<bool> {
         if canceled {
-            return self.finish(id).then_some(false);
+            return self.finish(id, false).then_some(false);
         }
         let changed = self.pending.replace(Some(id)) != Some(id);
         if changed {
+            self.committed_content.set(false);
             self.advance_revision();
         }
         changed.then_some(true)
     }
 
-    fn content_loading(&self, id: u64) {
+    fn content_loading(&self, id: u64, committed: bool) {
         if self.pending.get() == Some(id) {
             self.display_share_requested.set(false);
+            self.committed_content.set(committed);
         }
     }
 
-    fn finish(&self, id: u64) -> bool {
+    fn finish(&self, id: u64, success: bool) -> bool {
         if self.pending.get() != Some(id) {
             return false;
         }
         self.pending.set(None);
+        if !success {
+            self.committed_content.set(false);
+        }
         true
     }
 }
@@ -1022,20 +1053,20 @@ mod tests {
         let nav = Navigation::default();
         assert_eq!(nav.start(5, false), Some(true));
         assert_eq!(nav.start(6, false), Some(true));
-        assert!(!nav.finish(5));
-        assert!(nav.finish(6));
-        assert!(!nav.finish(6));
+        assert!(!nav.finish(5, true));
+        assert!(nav.finish(6, true));
+        assert!(!nav.finish(6, true));
     }
 
     #[test]
     fn redirects_and_policy_cancellations() {
         let nav = Navigation::default();
         assert_eq!(nav.start(1, true), None);
-        assert!(!nav.finish(1));
+        assert!(!nav.finish(1, true));
         assert_eq!(nav.start(2, false), Some(true));
         assert_eq!(nav.start(2, false), None);
         assert_eq!(nav.start(2, true), Some(false));
-        assert!(!nav.finish(2));
+        assert!(!nav.finish(2, true));
     }
 
     #[test]
@@ -1048,15 +1079,46 @@ mod tests {
         assert!(navigation.display_share_requested.get());
         assert_eq!(navigation.start(1, false), Some(true));
         assert_eq!(navigation.start(1, true), Some(false));
-        navigation.content_loading(1);
+        navigation.content_loading(1, true);
         assert!(navigation.display_share_requested.get());
         assert!(!other_tab.display_share_requested.get());
 
         assert_eq!(navigation.start(2, false), Some(true));
-        navigation.content_loading(1);
+        navigation.content_loading(1, true);
         assert!(navigation.display_share_requested.get());
-        navigation.content_loading(2);
+        navigation.content_loading(2, true);
         assert!(!navigation.display_share_requested.get());
+    }
+
+    #[test]
+    fn committed_stamps_track_the_loaded_main_document() {
+        let nav = Rc::new(Navigation::default());
+        assert!(nav.stamp(true).is_none());
+
+        nav.start(1, false);
+        nav.content_loading(0, true);
+        assert!(nav.stamp(true).is_none());
+        nav.content_loading(1, false);
+        assert!(nav.stamp(true).is_none());
+
+        nav.start(2, false);
+        nav.content_loading(2, true);
+        let committed = nav.stamp(true).unwrap();
+        assert!(nav.stamp(false).is_none());
+        assert!(nav.finish(2, true));
+        assert!(committed.is_current());
+        assert!(nav.stamp(false).is_some());
+
+        nav.advance_revision();
+        assert!(!committed.is_current());
+        let history = nav.stamp(true).unwrap();
+        nav.start(3, false);
+        assert!(!history.is_current());
+        nav.content_loading(3, true);
+        let interrupted = nav.stamp(true).unwrap();
+        assert!(nav.finish(3, false));
+        assert!(!interrupted.is_current());
+        assert!(nav.stamp(true).is_none());
     }
 
     #[test]

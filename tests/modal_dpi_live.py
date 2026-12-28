@@ -129,7 +129,9 @@ class ModalProbe:
             previous = current
             return current if complete else None
 
-        return self.browser.wait(f"stable native Settings layout at {dpi} DPI", sample)
+        settled = self.browser.wait(f"stable native Settings layout at {dpi} DPI", sample)
+        row["settled"] = settled
+        return settled
 
     def measure_controls(self, sample):
         area = w.RECT()
@@ -186,10 +188,10 @@ def exercise(smoke, browser, isolated, report):
         move = {"monitor_rect": rect, "expected_dpi": dpi}
         moves.append(move)
         probe.center_on(rect)
-        move["settled"] = probe.wait_for(monitor, dpi, move, lambda sample: has_scaled(baseline, sample))
+        probe.wait_for(monitor, dpi, move, lambda sample: has_scaled(baseline, sample))
         returned = move["return_to_origin"] = {"monitor_rect": bounds[origin], "expected_dpi": origin_dpi}
         probe.move(*origin_position)
-        returned["settled"] = probe.wait_for(origin, origin_dpi, returned, lambda sample: has_returned(baseline, sample))
+        probe.wait_for(origin, origin_dpi, returned, lambda sample: has_returned(baseline, sample))
     if monitor_bounds(isolated.user) != bounds or reference_dpis(isolated.user, bounds) != references:
         raise SmokeFailure("Windows display topology or effective DPI changed while measuring Settings")
     browser.post(probe.controls["cancel"], BM_CLICK)

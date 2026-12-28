@@ -37,7 +37,7 @@ from origin_live import client_for
 from smoke import Browser, FixtureHandler, SmokeFailure, WM_CLOSE, WM_GETTEXT, bind, loopback_fixture, win_error
 from tabflows import mouse_coordinates
 from wheel_live import IsolatedWheel, close
-from wizard import TDM_CLICK_BUTTON, disposable_workspace
+from wizard import BM_CLICK, TDM_CLICK_BUTTON, disposable_workspace
 
 
 TITLE = "Astra local permission fixture"
@@ -677,14 +677,28 @@ class PermissionRun(FeatureRun):
         enum_children = bind(self.input.user, "EnumChildWindows", wintypes.BOOL, wintypes.HWND,
                              self.native.enumerator, wintypes.LPARAM)
         enum_children(dialog, visit, 0)
-        labels = [self.control_text(control) for control in controls if self.class_name(control) == "Static"]
-        button = self.get_item(dialog, button_id)
+        labels = []
+        native_buttons = []
+        matching_buttons = []
         enabled = bind(self.input.user, "IsWindowEnabled", wintypes.BOOL, wintypes.HWND)
-        native_button = (button and self.browser.owns(button) and self.native.visible(button)
-                         and enabled(button) and self.control_text(button).replace("&", "") == choice)
+        for control in controls:
+            name = self.class_name(control)
+            if name == "Static":
+                labels.append(self.control_text(control))
+            elif name == "Button":
+                caption = self.control_text(control).replace("&", "")
+                is_enabled = bool(enabled(control))
+                native_buttons.append({"text": caption, "enabled": is_enabled})
+                if is_enabled and caption == choice:
+                    matching_buttons.append(control)
+        require(len(matching_buttons) <= 1, f"The notification prompt exposed duplicate {choice} buttons")
         origin_seen = self.fixture.origin in labels
-        button_seen = bool(native_button)
-        action = "native-button-id"
+        button = matching_buttons[0] if matching_buttons else None
+        button_seen = button is not None
+        action = "native-button-caption"
+        evidence["notification_prompt_controls"] = {
+            "origin_seen": origin_seen, "native_buttons": native_buttons, "uia_buttons": [],
+        }
         if not origin_seen or not button_seen:
             # The themed TaskDialog can present controls without stable HWNDs
             # or automation IDs. Use UIA only to observe the visible dialog.
@@ -715,11 +729,8 @@ ConvertTo-Json -InputObject $result -Compress
             buttons = [item for item in entries if item["role"] == "ControlType.Button"]
             matches = [item for item in buttons if item["enabled"] and not item["offscreen"]
                        and item["text"].replace("&", "") == choice]
-            evidence["notification_prompt_controls"] = {
-                "origin_seen": origin_seen, "native_button": button_seen, "uia_buttons": buttons,
-            }
+            evidence["notification_prompt_controls"].update(origin_seen=origin_seen, uia_buttons=buttons)
             button_seen = button_seen or len(matches) == 1
-            action = "ui-automation-assisted-button-id"
 
         require(origin_seen, "The native notification prompt did not name the exact loopback origin")
         require(button_seen,
@@ -727,9 +738,17 @@ ConvertTo-Json -InputObject $result -Compress
         require(find_prompt() == dialog and self.class_name(dialog) == "#32770"
                 and self.get_window(dialog, GW_OWNER) == self.frame,
                 f"The notification prompt changed before the {choice} decision")
-        # TaskDialog receives the ID assigned by Astra, independent of the
-        # accessibility provider's AutomationId or supported action patterns.
-        self.browser.post(dialog, TDM_CLICK_BUTTON, button_id)
+        if button is not None:
+            is_child = bind(self.input.user, "IsChild", wintypes.BOOL, wintypes.HWND, wintypes.HWND)
+            require(self.browser.owns(button) and is_child(dialog, button) and self.native.visible(button)
+                    and enabled(button) and self.control_text(button).replace("&", "") == choice,
+                    f"The observed {choice} button changed before activation")
+            self.browser.post(button, BM_CLICK)
+        else:
+            # TaskDialog's command IDs are independent of its child HWNDs.
+            # A matching visible UIA button is required before using the command ID.
+            self.browser.post(dialog, TDM_CLICK_BUTTON, button_id)
+            action = "ui-automation-assisted-button-id"
         evidence["native_prompt_action"] = action
         evidence["native_prompt"] = {"title": NOTIFICATION_DIALOG, "origin": self.fixture.origin, "button": choice}
 

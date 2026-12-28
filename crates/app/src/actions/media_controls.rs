@@ -17,6 +17,7 @@ struct Target {
     audio: bool,
     lightweight: bool,
     player: Player,
+    segments_only: Option<crate::segments::Video>,
 }
 
 impl Target {
@@ -29,7 +30,15 @@ impl Target {
             audio: tab.audio && !tab.muted && !live.muted,
             lightweight: model::player::local(&tab.url).is_some(),
             player: Player::Unknown,
+            segments_only: None,
         }
+    }
+
+    fn for_committed_video(tab: &model::Tab, live: &Live) -> Option<Self> {
+        let (source, document) = live.view.committed_document_source()?;
+        let mut target = Self::capture(tab, live, document);
+        target.segments_only = Some(crate::segments::youtube_video(&source)?);
+        Some(target)
     }
 
     fn eligible(tab: &model::Tab, live: &Live) -> bool {
@@ -37,6 +46,9 @@ impl Target {
     }
 
     fn core<'a>(&self, app: &'a App) -> Option<&'a ICoreWebView2> {
+        if self.segments_only.is_some() {
+            return None;
+        }
         self.current(app).map(|(_, live)| &live.view.core)
     }
 
@@ -385,27 +397,41 @@ impl App {
             target.audio = tab.audio && !tab.muted && !live.muted;
             target.is_current(tab, live)
         });
-        if result.targets.is_empty() {
-            // A source change may invalidate the only target while its
-            // asynchronous player probe runs. Rebind the selected controller
-            // to the current document without carrying over the old result.
-            let selected = loaded.get(&id).filter(|(_, tab, live)| {
-                result.selected_generation == Some(live.generation)
-                    && Target::eligible(tab, live)
-                    && self.state.session.window_for_tab(id) == Some(wid)
-            });
-            if let Some(&(_, tab, live)) = selected {
+        let selected = loaded.get(&id).filter(|(_, tab, live)| {
+            result.selected_generation == Some(live.generation)
+                && Target::eligible(tab, live)
+                && self.state.session.window_for_tab(id) == Some(wid)
+        });
+        if let Some(&(_, tab, live)) = selected {
+            if result.targets.is_empty() {
+                // A source change can invalidate a probe. Bind any replacement
+                // to the current document without carrying over the old result.
                 if let Some(document) = live.view.document_stamp_for_source(&tab.url) {
                     result.targets.push(Target::capture(tab, live, document));
-                } else if !result.waited_for_document {
-                    // Give a crossing navigation or queued source event one
-                    // bounded interval to settle before opening the picker.
-                    result.waited_for_document = true;
-                    let Err(retry) = Discovery::start(result, 0) else {
-                        return Ok(());
-                    };
-                    result = retry;
                 }
+            }
+            // A committed public video can provide its ID while subresources
+            // load or a preroll plays. Only its lookup needs this early target.
+            if !self.profile.private
+                && live.shown
+                && self
+                    .state
+                    .session
+                    .window(wid)
+                    .is_some_and(|w| w.active == id)
+                && !result.targets.iter().any(|target| target.id == id)
+            {
+                result
+                    .targets
+                    .extend(Target::for_committed_video(tab, live));
+            }
+            if result.targets.is_empty() && !result.waited_for_document {
+                // Give a crossing navigation one bounded interval to commit.
+                result.waited_for_document = true;
+                let Err(retry) = Discovery::start(result, 0) else {
+                    return Ok(());
+                };
+                result = retry;
             }
         }
         let mut targets = result.targets;
@@ -446,12 +472,14 @@ impl App {
                 format!("{prefix}{title}")
             }
         };
-        let mut global = Vec::with_capacity(4);
-        if targets.len() > 1 {
-            if targets
+        let loaded_targets = || {
+            targets
                 .iter()
-                .any(|target| target.detected_playback(loaded[&target.id].1))
-            {
+                .filter(|target| target.segments_only.is_none())
+        };
+        let mut global = Vec::with_capacity(4);
+        if loaded_targets().count() > 1 {
+            if loaded_targets().any(|target| target.detected_playback(loaded[&target.id].1)) {
                 global.push((
                     "Pause detected playback",
                     GlobalControl::Pause(PauseScope::Detected),
@@ -461,10 +489,10 @@ impl App {
                 "Pause playback in all loaded tabs",
                 GlobalControl::Pause(PauseScope::All),
             ));
-            if targets.iter().any(|target| target.audio) {
+            if loaded_targets().any(|target| target.audio) {
                 global.push(("Mute loaded tabs with audio", GlobalControl::MuteAudible));
             }
-            if targets.iter().any(|target| loaded[&target.id].1.muted) {
+            if loaded_targets().any(|target| loaded[&target.id].1.muted) {
                 global.push((
                     "Clear individual mute on loaded tabs",
                     GlobalControl::ClearMute,
@@ -525,6 +553,31 @@ impl App {
         target: &Target,
     ) -> Result<(), String> {
         use media::Command;
+        if let Some(video) = &target.segments_only {
+            if pick(hwnd, TITLE, &[("Streaming tools…", ())]).is_some()
+                && pick(hwnd, "Streaming tools", &[("SponsorBlock segments…", ())]).is_some()
+            {
+                if let Some((_, live)) = target.current(self) {
+                    crate::segments::open(
+                        hwnd,
+                        &live.view.core,
+                        target.document.clone(),
+                        video.clone(),
+                    );
+                } else {
+                    dialog::info(
+                        hwnd,
+                        TITLE,
+                        "The selected page changed. Open media controls again.",
+                    );
+                }
+            }
+            return Ok(());
+        }
+
+        let has_other_loaded_target = targets
+            .iter()
+            .any(|other| other.id != target.id && other.segments_only.is_none());
         let mut choices = vec![
             ("Play or pause", Control::Transport(Command::PlayPause)),
             ("Pause playback in this tab", Control::PauseTab),
@@ -556,7 +609,7 @@ impl App {
                 ),
             ]);
         }
-        if targets.len() > 1 {
+        if has_other_loaded_target {
             choices.push((
                 "Pause playback in other loaded tabs",
                 Control::PauseOtherTabs,
@@ -572,7 +625,7 @@ impl App {
                 ("Mute this tab", Control::SetTabMute(true))
             });
         }
-        if targets.len() > 1 {
+        if has_other_loaded_target {
             choices.push(("Mute other loaded tabs", Control::MuteOtherTabs));
         }
         if !self.profile.private {
@@ -700,6 +753,9 @@ impl App {
             .iter()
             .filter(|target| !matches!(scope, PauseScope::Except(id) if target.id == id))
             .filter_map(|target| {
+                if target.segments_only.is_some() {
+                    return None;
+                }
                 let (tab, live) = target.current(self)?;
                 if matches!(scope, PauseScope::Detected) && !target.detected_playback(tab) {
                     return None;
@@ -796,7 +852,8 @@ impl App {
             .window_for_tab(target.id)
             .zip(twitch_chat_url(&tab.url));
         let mut choices = Vec::with_capacity(5);
-        if crate::segments::available(core) {
+        let video = crate::segments::current_video(core);
+        if video.is_some() {
             choices.push(("SponsorBlock segments…", StreamingTool::Segments));
         }
         if let Some(video) = crate::dislikes::video_id(&tab.url) {
@@ -825,7 +882,9 @@ impl App {
             return None;
         }
         match tool {
-            StreamingTool::Segments => crate::segments::open(hwnd, core, target.document.clone()),
+            StreamingTool::Segments => {
+                crate::segments::open(hwnd, core, target.document.clone(), video?);
+            }
             StreamingTool::Dislikes(video) => {
                 // The media picker can target a tab in another window.
                 if let Some(window) = self.state.session.window_for_tab(target.id) {

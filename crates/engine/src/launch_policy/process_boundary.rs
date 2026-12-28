@@ -26,32 +26,46 @@ const REQUIRED: u32 = SYSTEM_MANDATORY_LABEL_NO_READ_UP
     | SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP;
 
 pub(super) fn harden() -> Result<()> {
-    // SAFETY: The process pseudo-handle is borrowed. The new token handle
-    // has only the rights needed to read and write its mandatory label.
-    let (process, token) = unsafe {
-        let process = GetCurrentProcess();
-        let mut token = HANDLE::default();
-        OpenProcessToken(
-            process,
-            TOKEN_ACCESS_MASK(READ_CONTROL | WRITE_OWNER),
-            &mut token,
-        )?;
-        (process, Owned::new(token))
-    };
-    strengthen_label(process)?;
-    strengthen_label(*token)
+    // SAFETY: The process pseudo-handle is borrowed.
+    let process = unsafe { GetCurrentProcess() };
+    let token = open_self_token(process, READ_CONTROL)?;
+    strengthen_label(process, || Ok(None))?;
+    strengthen_label(*token, || open_self_token(process, WRITE_OWNER).map(Some))
 }
 
-fn strengthen_label(handle: HANDLE) -> Result<()> {
+fn open_self_token(process: HANDLE, access: u32) -> Result<Owned<HANDLE>> {
+    let mut token = HANDLE::default();
+    // SAFETY: On success OpenProcessToken fills the empty output with a new owned handle.
+    unsafe {
+        OpenProcessToken(process, TOKEN_ACCESS_MASK(access), &mut token)?;
+        Ok(Owned::new(token))
+    }
+}
+
+fn strengthen_label(
+    handle: HANDLE,
+    open_writer: impl FnOnce() -> Result<Option<Owned<HANDLE>>>,
+) -> Result<()> {
     let mut label = LabelDescriptor::query(handle)?;
     let mask = label.mask()?;
     if *mask & REQUIRED == REQUIRED {
         return Ok(());
     }
     *mask |= REQUIRED;
-    // SAFETY: Supply the live descriptor from this object. Only the
-    // mandatory label is written. Its SID and the object's DACL are retained.
-    unsafe { SetKernelObjectSecurity(handle, LABEL_SECURITY_INFORMATION, label.descriptor())? };
+    {
+        let writer = open_writer()?;
+        let writable_handle = writer.as_ref().map_or(handle, |writer| **writer);
+        // SAFETY: Supply the live descriptor from the original object. Only
+        // the mandatory label is written. Its SID and the object's DACL are retained.
+        unsafe {
+            SetKernelObjectSecurity(
+                writable_handle,
+                LABEL_SECURITY_INFORMATION,
+                label.descriptor(),
+            )?;
+        }
+    }
+    // Read back through the original handle before the browser continues.
     if *LabelDescriptor::query(handle)?.mask()? & REQUIRED != REQUIRED {
         return Err(Error::new(
             E_ACCESSDENIED,
@@ -123,5 +137,50 @@ impl LabelDescriptor {
             E_ACCESSDENIED,
             "Windows returned no mandatory access label",
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::{
+        Foundation::{DuplicateHandle, DUPLICATE_HANDLE_OPTIONS},
+        Security::{DuplicateTokenEx, SecurityImpersonation, TokenPrimary, TOKEN_DUPLICATE},
+    };
+
+    #[test]
+    fn verifies_a_strong_token_label_without_opening_a_writer() -> Result<()> {
+        // SAFETY: Duplicate a primary token that will never be assigned to a
+        // process or thread. Both test handles use explicit access masks.
+        let (readable, writable) = unsafe {
+            let process = GetCurrentProcess();
+            let source = open_self_token(process, TOKEN_DUPLICATE.0)?;
+            let mut writable = HANDLE::default();
+            DuplicateTokenEx(
+                *source,
+                TOKEN_ACCESS_MASK(READ_CONTROL | WRITE_OWNER),
+                None,
+                SecurityImpersonation,
+                TokenPrimary,
+                &mut writable,
+            )?;
+            let writable = Owned::new(writable);
+            let mut readable = HANDLE::default();
+            DuplicateHandle(
+                process,
+                *writable,
+                process,
+                &mut readable,
+                READ_CONTROL,
+                false,
+                DUPLICATE_HANDLE_OPTIONS(0),
+            )?;
+            (Owned::new(readable), writable)
+        };
+
+        strengthen_label(*readable, || Ok(Some(writable)))?;
+        strengthen_label(*readable, || {
+            panic!("already protected token requested WRITE_OWNER")
+        })
     }
 }

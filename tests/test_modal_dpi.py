@@ -76,7 +76,9 @@ class ModalReadbackTests(unittest.TestCase):
         probe.measure_controls = Mock(side_effect=lambda row: row.update(
             controls_usable=probe.measure_controls.call_count > 2))
         row = {}
-        self.assertIs(probe.wait_for(2, 144, row, lambda _sample: True), row["last_observed"])
+        settled = probe.wait_for(2, 144, row, lambda _sample: True)
+        self.assertIs(settled, row["last_observed"])
+        self.assertIs(settled, row["settled"])
         self.assertEqual(accepted[:-1], [None] * 5)
         self.assertEqual(probe.require_modal.call_count, 6)
         self.assertEqual(probe.measure_controls.call_count, 4)

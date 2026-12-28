@@ -64,6 +64,7 @@ pub fn register(
             document: DocumentStamp {
                 navigation: navigation.clone(),
                 revision: current.revision.get(),
+                committed: false,
             },
             placement: current.link_menu_placement.get(),
         };
@@ -245,6 +246,7 @@ mod tests {
             document: DocumentStamp {
                 navigation: Rc::downgrade(&navigation),
                 revision: navigation.revision.get(),
+                committed: false,
             },
             placement: navigation.link_menu_placement.get(),
         };

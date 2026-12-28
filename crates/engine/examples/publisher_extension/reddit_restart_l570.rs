@@ -53,11 +53,15 @@ pub(super) fn check(
             .map(str::to_owned);
         let pages = Pages::restore(&[options, None]);
         content::reddit_enhancement_suite::prepare(view)?;
-        return with_options(view, &item, &pages, deadline, |panel| {
-            content::reddit_enhancement_suite::verify_keyboard_after_restart(
-                view, panel, id, &pages, deadline,
-            )
-        });
+        // Start this worker's primary document before creating the options controller.
+        content::reddit_enhancement_suite::verify_keyboard_disabled_after_restart(
+            view, id, deadline,
+        )?;
+        let host = HiddenHost::new()?;
+        let panel = open_options(view, &host, &item, &pages, deadline)?;
+        return content::reddit_enhancement_suite::restore_keyboard_after_restart(
+            view, panel, id, &pages, deadline,
+        );
     }
 
     let items = await_result(deadline, "initial RES extension inventory", |done| {
@@ -77,11 +81,13 @@ pub(super) fn check(
     let item = inventory(view, deadline, &id, true)?;
     println!("Installed and enabled reviewed RES extension {id}.");
     probe.check(view, Visit::Installed, deadline)?;
-    with_options(view, &item, &pages, deadline, |panel| {
+    {
+        let host = HiddenHost::new()?;
+        let panel = open_options(view, &host, &item, &pages, deadline)?;
         content::reddit_enhancement_suite::disable_keyboard_for_restart(
             view, panel, &id, &pages, deadline,
-        )
-    })?;
+        )?;
+    }
     OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -90,15 +96,14 @@ pub(super) fn check(
         .map_err(|error| format!("Record the initial RES session identity: {error}"))
 }
 
-fn with_options(
+fn open_options(
     view: &View,
+    host: &HiddenHost,
     item: &Item,
     pages: &Pages,
     deadline: Instant,
-    apply: impl FnOnce(Panel) -> Result<(), String>,
-) -> Result<(), String> {
-    let host = HiddenHost::new()?;
-    let panel = await_result(
+) -> Result<Panel, String> {
+    await_result(
         deadline.min(Instant::now() + PAGE_TIMEOUT),
         "RES options panel",
         |done| {
@@ -112,8 +117,7 @@ fn with_options(
                 done,
             );
         },
-    )?;
-    apply(panel)
+    )
 }
 
 fn valid_id(id: &str) -> bool {

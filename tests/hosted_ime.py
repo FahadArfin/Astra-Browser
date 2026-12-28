@@ -396,11 +396,11 @@ def main():
               "scope": "Microsoft Japanese IME on the hosted input desktop", "stage": "active desktop"}
     try:
         inputs = HostedInput()
-        report["stage"] = "install Japanese Basic Typing and register the Microsoft IME"
+        report["stage"] = "install the Japanese language pack and Basic Typing, then register the Microsoft IME"
         setup = subprocess.run(
             [str(powershell_path), "-NoProfile", "-NonInteractive", "-File",
              str(Path(__file__).with_name("hosted_ime_setup.ps1"))],
-            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=150, check=True,
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=420, check=True,
             creationflags=subprocess.CREATE_NO_WINDOW,
         )
         report["setup"] = json.loads(setup.stdout)

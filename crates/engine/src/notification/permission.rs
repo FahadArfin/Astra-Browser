@@ -101,6 +101,7 @@ pub(crate) fn install_permission_prompt(
         let document = DocumentStamp {
             navigation: Rc::downgrade(&navigation),
             revision: navigation.revision.get(),
+            committed: false,
         };
         if !document.is_current() {
             return Ok(());

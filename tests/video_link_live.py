@@ -18,13 +18,14 @@ from unittest.mock import patch
 from features import GW_OWNER, powershell
 from hosted_clipboard import HOSTED_CLIPBOARD, require_hosted_candidate
 from isolated_checks import check_desktop
+from keyboard_nav import GuiThreadInfo
 from msaa_live import ROLE_PAGE_TAB, client_for
 from smoke import (
     Browser, FixtureHandler, SmokeFailure, VK_CONTROL, VK_SHIFT, WM_GETTEXT, WM_KEYDOWN, WM_SETTEXT,
     bind, loopback_fixture, win_error,
 )
 from tabflows import VK_ESCAPE, WM_MOUSEMOVE, mouse_coordinates
-from wheel_live import IsolatedWheel, close, wait
+from wheel_live import GA_ROOT, Input, IsolatedWheel, MouseInput, WheelInput, close, wait
 from wizard import BM_CLICK
 
 
@@ -52,6 +53,8 @@ OLD_REDDIT_AUTHORITY = "old.reddit.com:443"
 REDDIT_LOOKALIKE = "www.reddit.com.invalid:443"
 REDDIT_AUTHORITIES = (REDDIT_AUTHORITY, OLD_REDDIT_AUTHORITY, REDDIT_LOOKALIKE)
 WM_RBUTTONDOWN, WM_RBUTTONUP, MK_RBUTTON = 0x0204, 0x0205, 0x0002
+MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP = 0x0008, 0x0010
+VK_RBUTTON = 0x02
 EDIT_ID, IDCANCEL = 100, 2
 VK_F9 = 0x78
 WM_PASTE = 0x0302
@@ -619,6 +622,9 @@ class HostedLinkInput:
 
         desktop = HostedInput()
         self.user = desktop.user
+        self.pointer = WheelInput()
+        self.is_child = bind(self.user, "IsChild", w.BOOL, w.HWND, w.HWND)
+        self.key_state = bind(self.user, "GetAsyncKeyState", w.SHORT, ctypes.c_int)
         self.foreground = desktop.foreground
         self.root_owner = bind(self.user, "GetAncestor", w.HWND, w.HWND, w.UINT)
         self.activate = desktop.activate
@@ -645,6 +651,7 @@ class HostedLinkCheck(LinkCheck):
         self.source = (f"{HOSTED_LINK_TITLE} — Astra", self.origin + HOSTED_LINK_PATH)
         self.renderer_pid = None
         self.menu_windows = {}
+        self.click_position = None
 
     def related_window(self, frame, window, pid):
         return bool(window and pid and self.native.pid(window) == pid
@@ -663,7 +670,34 @@ class HostedLinkCheck(LinkCheck):
     def right_click(self, frame, target, point):
         if not self.related_window(frame, target, self.renderer_pid) or self.isolated.foreground() != frame:
             raise SmokeFailure("The hosted link fixture lost its WebView or foreground before the right-click")
-        super().right_click(frame, target, point)
+        self.browser.require_owned(frame)
+        self.isolated.window_thread(self.browser, target)
+        pointer = self.isolated.pointer
+        position = (point.x, point.y)
+        if not pointer.move(*position):
+            raise win_error("SetCursorPos(WebView2 link fixture)")
+        self.click_position = position
+
+        # WindowFromPoint can report the render widget or its WebView host.
+        hit = pointer.hit(point)
+        info = GuiThreadInfo(size=ctypes.sizeof(GuiThreadInfo))
+        if (not hit or hit == frame or pointer.root(hit, GA_ROOT) != frame
+                or not (hit == target or self.isolated.is_child(target, hit)
+                        or self.isolated.is_child(hit, target))
+                or pointer.foreground() != frame or pointer.cursor() != position
+                or not pointer.gui(0, ctypes.byref(info)) or info.active != frame
+                or info.capture or info.menu_owner or info.move_size
+                or self.isolated.key_state(VK_RBUTTON) & 0x8000):
+            raise SmokeFailure("The hosted pointer is outside the fixture or another window controls input")
+
+        clicks = (Input * 2)(Input(mouse=MouseInput(flags=MOUSEEVENTF_RIGHTDOWN)),
+                             Input(mouse=MouseInput(flags=MOUSEEVENTF_RIGHTUP)))
+        sent = pointer.send(len(clicks), clicks, ctypes.sizeof(Input))
+        if sent != len(clicks):
+            failure = win_error("SendInput(WebView2 link fixture right-click)")
+            if sent == 1 and pointer.send(1, ctypes.byref(clicks[1]), ctypes.sizeof(Input)) != 1:
+                raise win_error("SendInput(release WebView2 link fixture button)") from failure
+            raise failure
 
     def inspect_menu(self, frame, target, windows, invoke):
         frame_pid = self.browser.process.pid
@@ -727,6 +761,8 @@ class HostedLinkCheck(LinkCheck):
     def run(self, report, clipboard):
         if not clipboard or not isinstance(self.isolated, HostedLinkInput):
             raise SmokeFailure("The startup link fixture requires the admitted hosted clipboard worker")
+        pointer = self.isolated.pointer
+        original_position = pointer.cursor()
         try:
             frame = self.wait("the hosted Astra frame", lambda: next(iter(self.browser.frames()), None))
             self.focus_frame(frame)
@@ -749,6 +785,8 @@ class HostedLinkCheck(LinkCheck):
             report["destination_requests"] = {
                 "loopback": self.fixture.beacons("/unvisited"), "youtube": self.fixture.beacons("video_connects"),
             }
+            if self.click_position and pointer.cursor() == self.click_position and not pointer.move(*original_position):
+                raise win_error("Restore cursor after hosted link fixture")
         document = report["fixture_document"]
         if (document["get"] != 1 or document["ready"] != 1
                 or any(count != 1 for count in document["trusted_contexts"].values())):

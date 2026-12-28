@@ -134,9 +134,47 @@ def source_workspace_state(extension_context, window_ids):
     )
 
 
+def report_stage(browser, stage):
+    if browser == "edge":
+        print(f"ASTRA_EDGE_STAGE {stage}", flush=True)
+
+
+def open_source_window(worker, url, timeout_ms):
+    return worker.evaluate(
+        """async ({url, timeout}) => {
+            const {id} = await chrome.windows.create({url, type: 'normal', focused: false});
+            const deadline = performance.now() + timeout;
+            do {
+                const tabs = await chrome.tabs.query({windowId: id});
+                if (tabs.length === 1 && tabs[0].url === url && tabs[0].status === 'complete') {
+                    return id;
+                }
+                await new Promise(resolve => setTimeout(resolve, 50));
+            } while (performance.now() < deadline);
+            throw new Error('The source window did not finish loading its fixture tab');
+        }""",
+        {"url": url, "timeout": timeout_ms},
+    )
+
+
+def wait_for_export_page(context, source_page, export_url, timeout):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        matches = [candidate for candidate in context.pages if candidate.url == export_url]
+        if len(matches) > 1:
+            raise SmokeFailure("More than one page matched the companion export window")
+        if matches:
+            matches[0].wait_for_load_state("domcontentloaded")
+            return matches[0]
+        # Let Playwright process page and navigation events while waiting for this exact URL.
+        source_page.wait_for_timeout(50)
+    raise SmokeFailure("The companion export window did not finish opening")
+
+
 @contextmanager
 def export_from_running_source(profile, destination, fixture_urls, home_url, port, timeout,
                                browser, secondary_url, source, set_zoom):
+    report_stage(browser, "launch_preflight")
     edge_options = source.launch_options() if browser == "edge" else {}
     if source:
         if "ASTRA_DIAGNOSTIC_DESKTOP" not in os.environ:
@@ -168,6 +206,7 @@ def export_from_running_source(profile, destination, fixture_urls, home_url, por
                              f"--load-extension={COMPANION}"],
                 }
             )
+            report_stage(browser, "installed_browser_launch")
             context = playwright.chromium.launch_persistent_context(
                 profile,
                 chromium_sandbox=True,
@@ -183,7 +222,9 @@ def export_from_running_source(profile, destination, fixture_urls, home_url, por
                 install_type = None
                 brands = None
                 if source:
+                    report_stage(browser, "disposable_profile")
                     installed_version = verify_disposable_profile(page, source, profile)
+                    report_stage(browser, "extension_install")
                     install_companion(page, source, COMPANION, timeout)
                     for extra in context.pages:
                         if extra != page:
@@ -192,6 +233,7 @@ def export_from_running_source(profile, destination, fixture_urls, home_url, por
                 def is_companion(worker):
                     return worker.url.startswith("chrome-extension://") and worker.url.endswith("/background.js")
 
+                report_stage(browser, "extension_worker")
                 worker = next((item for item in context.service_workers if is_companion(item)), None)
                 if worker is None:
                     worker = context.wait_for_event("serviceworker", predicate=is_companion)
@@ -202,6 +244,7 @@ def export_from_running_source(profile, destination, fixture_urls, home_url, por
                     install_type = worker.evaluate("async () => (await chrome.management.getSelf()).installType")
                     assert_equal(install_type, "development", "Installed companion load type")
 
+                report_stage(browser, "primary_window")
                 if set_zoom:
                     set_zoom(page, TEST_DEFAULT_ZOOM)
                 for index, url in enumerate(fixture_urls):
@@ -218,16 +261,19 @@ def export_from_running_source(profile, destination, fixture_urls, home_url, por
                 window_id = load_companion_fixture(worker, fixture_urls)
                 native_tab = None
                 if browser == "edge":
+                    report_stage(browser, "native_tab")
                     [selected_before_probe] = source_workspace_state(worker, [window_id])
                     native_tab = source.open_native_tab(worker, window_id, len(fixture_urls), timeout_ms)
+                    [selected_after_probe] = source_workspace_state(worker, [window_id])
+                    original_tabs = [
+                        tab for tab in selected_after_probe["tabs"] if tab["id"] != native_tab.get("tab_id")
+                    ]
+                    if {**selected_after_probe, "tabs": original_tabs} != selected_before_probe:
+                        raise SmokeFailure("Preparing the native Edge new tab changed the fixture workspace")
                 unselected_id = None
                 if secondary_url:
-                    with context.expect_page() as opened:
-                        unselected_id = worker.evaluate(
-                            "async (url) => (await chrome.windows.create({url, type: 'normal'})).id",
-                            secondary_url,
-                        )
-                    opened.value.wait_for_url(secondary_url, wait_until="load")
+                    report_stage(browser, "secondary_window")
+                    unselected_id = open_source_window(worker, secondary_url, timeout_ms)
                     if not isinstance(unselected_id, int) or unselected_id == window_id:
                         raise SmokeFailure("The unselected fixture did not open in a distinct browser window")
                 fixture_window_ids = [window_id] if unselected_id is None else [window_id, unselected_id]
@@ -237,28 +283,23 @@ def export_from_running_source(profile, destination, fixture_urls, home_url, por
                     if (selected["type"] != "normal" or unselected["type"] != "normal"
                             or [tab["url"] for tab in unselected["tabs"]] != [secondary_url]):
                         raise SmokeFailure("The two fixture windows did not have their expected identities")
-                if native_tab is not None:
-                    selected = original_workspace[0]
-                    probe_id = native_tab.get("tab_id")
-                    retained = [tab for tab in selected["tabs"] if tab["id"] == probe_id]
-                    if native_tab["status"] == "observed" and (
-                        len(retained) != 1 or retained[0]["url"] != native_tab["address"]
-                    ):
+                if native_tab is not None and native_tab["status"] == "observed":
+                    report_stage(browser, "native_tab_retention")
+                    retained = [tab for tab in original_workspace[0]["tabs"]
+                                if tab["id"] == native_tab["tab_id"]]
+                    if len(retained) != 1 or retained[0]["url"] != native_tab["address"]:
                         raise SmokeFailure("The observed native Edge tab changed before export")
-                    original_tabs = [tab for tab in selected["tabs"] if tab["id"] != probe_id]
-                    if {**selected, "tabs": original_tabs} != selected_before_probe:
-                        raise SmokeFailure("Preparing the native Edge new tab changed the fixture workspace")
                 origin = worker.url.removesuffix("/background.js")
                 export_url = f"{origin}/export.html#{window_id}"
 
                 # Open the production export page in its own window, as the toolbar action does.
-                with context.expect_page() as popup:
-                    worker.evaluate(
-                        "url => chrome.windows.create({url, type: 'popup', width: 440, height: 650})",
-                        export_url,
-                    )
-                dialog = popup.value
-                dialog.wait_for_url(export_url)
+                report_stage(browser, "export_window")
+                worker.evaluate(
+                    "url => chrome.windows.create({url, type: 'popup', width: 440, height: 650})",
+                    export_url,
+                )
+                dialog = wait_for_export_page(context, page, export_url, timeout)
+                report_stage(browser, "export_selection")
                 dialog.locator("#profile-name").fill("Astra test profile")
                 dialog.locator("#window-scope").select_option(value="selected")
                 choices = dialog.locator("#window-choices input")
@@ -282,6 +323,7 @@ def export_from_running_source(profile, destination, fixture_urls, home_url, por
                 assert_equal(zoom.is_checked(), False, "Initial companion default zoom selection")
                 if set_zoom:
                     zoom.check()
+                report_stage(browser, "export_download")
                 with dialog.expect_download() as started:
                     dialog.get_by_role("button", name="Download export", exact=True).click()
                 download = started.value
@@ -296,6 +338,7 @@ def export_from_running_source(profile, destination, fixture_urls, home_url, por
                     if source_workspace_state(dialog, fixture_window_ids) != original_workspace:
                         raise SmokeFailure("The source fixture's window, tab, or group state changed")
 
+                report_stage(browser, "workspace_after_export")
                 verify_source_workspace()
                 metadata = {
                     "source_browser": browser,
@@ -411,6 +454,7 @@ def verify_session(rows, checkpoint, exported_window):
 
 
 def run(exe, out, timeout, observe, browser="chromium"):
+    report_stage(browser, "fixture_workspace")
     installed = installed_source(browser)
     set_zoom = getattr(installed, "set_default_zoom", None) if installed else set_chrome_zoom
     include_zoom = set_zoom is not None
@@ -423,6 +467,7 @@ def run(exe, out, timeout, observe, browser="chromium"):
             workspace / browser, export, urls, home_url, server.server_port, timeout,
             browser, secondary_url, installed, set_zoom,
         ))
+        report_stage(browser, "export_contents")
         original_export_sha256 = sha256(export)
         native_edge_tab = bool(source.get("native_edge_source_address"))
         window = verify_export(export, urls, home_url, browser, include_zoom, native_edge_tab)
@@ -435,6 +480,7 @@ def run(exe, out, timeout, observe, browser="chromium"):
         print(f"PASS  {browser} downloaded a companion export for three loopback tabs and preferences",
               flush=True)
 
+        report_stage(browser, "astra_startup")
         profile = workspace / "astra"
         database = profile / "profiles" / "Default" / "session.sqlite3"
         astra = WizardBrowser(exe, profile, out, server.server_port, timeout)
@@ -448,6 +494,7 @@ def run(exe, out, timeout, observe, browser="chromium"):
                 raise SmokeFailure("The round-trip home page must differ from the initial Astra setting")
             if include_zoom and isclose(initial_settings["default_zoom"], TEST_DEFAULT_ZOOM):
                 raise SmokeFailure("The round-trip zoom must differ from the initial Astra setting")
+            report_stage(browser, "astra_preview")
             astra.click_task(welcome, CHOOSE_FILE)
             astra.choose_export(export)
             select = astra.dialog(SELECT_TITLE)
@@ -480,6 +527,7 @@ def run(exe, out, timeout, observe, browser="chromium"):
                     raise SmokeFailure(f"The wizard did not show the exported {description}")
                 astra.click_checkbox(select, control_id, initially_checked=False)
             astra.post(astra.control(select, IDOK), BM_CLICK)
+            report_stage(browser, "astra_restore")
             astra.click_task(astra.dialog(REVIEW_TITLE), COMMIT)
             astra.verify_report(imported_report, ["Astra test profile", GROUP_TITLE, home_url, *urls])
 
@@ -502,6 +550,7 @@ def run(exe, out, timeout, observe, browser="chromium"):
                 assert_equal(imported_default_zoom, initial_settings["default_zoom"], "Unselected Astra zoom")
             time.sleep(observe)
             request_from_source(source_page, server, urls[-1], SOURCE_IMPORTED_PATH, timeout)
+            report_stage(browser, "workspace_after_import")
             verify_source_workspace()
             astra.ensure_running()
             source_visits.update((SOURCE_PREVIEW_PATH, SOURCE_IMPORTED_PATH))
@@ -510,10 +559,13 @@ def run(exe, out, timeout, observe, browser="chromium"):
         finally:
             astra.cleanup()
 
+        report_stage(browser, "source_shutdown")
         source_lifetime.close()
         if browser == "edge":
+            report_stage(browser, "unsigned_profile")
             installed.verify_hosted_profile(workspace / browser)
 
+        report_stage(browser, "export_integrity")
         if sha256(export) != original_export_sha256:
             raise SmokeFailure("Astra changed the source export file during import")
         print("PASS  Astra saved the export and loaded only the active tab while the source stayed open",

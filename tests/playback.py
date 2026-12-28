@@ -119,9 +119,10 @@ def ffmpeg_path():
     return next(packages.glob("Gyan.FFmpeg_*/ffmpeg-*/bin/ffmpeg.exe"), None)
 
 
-def generate(ffmpeg, height, folder, mode):
+def generate(ffmpeg, height, folder, mode, *, width=None):
     target = folder / f"{height}.mp4"
-    source = f"testsrc2=s={height * 16 // 9}x{height}:r=60:d=16"
+    width = height * 16 // 9 if width is None else width
+    source = f"testsrc2=s={width}x{height}:r=60:d=16"
     audio = (["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo:d=16", "-c:a", "aac"]
              if mode.startswith("click-aac") else ["-an"])
     args = ["-hide_banner", "-loglevel", "error", "-nostdin", "-f", "lavfi", "-i", source,

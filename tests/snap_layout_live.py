@@ -5,8 +5,8 @@ and maximize-hover layouts enabled. Use a fresh output directory.
 
     python -B tests/snap_layout_live.py --interactive --exe dist/astra.exe --out out/snap-layout
 
-The operator opens the flyout and selects a zone. Windows UI Automation
-identifies the shell popup, and Win32 supplies the arranged state and bounds.
+The operator opens the flyout and selects a zone. The probe correlates the
+maximize hover with a Windows shell popup and checks Win32 arranged state.
 """
 
 import argparse
@@ -52,7 +52,6 @@ class SnapDesktop:
         self.foreground = bind(user, "GetForegroundWindow", w.HWND)
         self.cursor = bind(user, "GetCursorPos", w.BOOL, ctypes.POINTER(w.POINT))
         self.window_at = bind(user, "WindowFromPoint", w.HWND, w.POINT)
-        self.ancestor = bind(user, "GetAncestor", w.HWND, w.HWND, w.UINT)
         self.monitor = bind(user, "MonitorFromWindow", w.HANDLE, w.HWND, w.DWORD)
         self.monitor_info = bind(user, "GetMonitorInfoW", w.BOOL, w.HANDLE, ctypes.POINTER(MonitorInfo))
         self.dwm_attribute = bind(
@@ -104,14 +103,6 @@ class SnapDesktop:
         point = self.pointer()
         return self.window_at(point) == title.frame and title.hit((point.x, point.y)) == HTMAXBUTTON
 
-    def pointer_in_flyout(self, hwnd, bounds):
-        point = self.pointer()
-        left, top, right, bottom = bounds
-        if not (left <= point.x < right and top <= point.y < bottom):
-            return False
-        window = self.window_at(point)
-        return bool(window) and (window == hwnd or self.ancestor(window, 2) == hwnd)  # GA_ROOT
-
 
 def wait_for(browser, seconds, observe, failure):
     deadline = time.monotonic() + seconds
@@ -149,7 +140,7 @@ def observe_snap(desktop, browser, title, report):
     expected = left, top, (left + right) // 2, bottom
     tolerance = title.px(12)
     report.update(
-        dpi=title.dpi, work_area=work, initial_bounds=initial, initial_arranged=False,
+        dpi=title.dpi, work_area=work, initial_bounds=initial, initial_arranged=False, native_arranged=False,
         expected_bounds=expected, tolerance_px=tolerance,
     )
     anchor = title.buttons()["maximize"]
@@ -163,54 +154,55 @@ def observe_snap(desktop, browser, title, report):
         flush=True,
     )
 
-    flyout_window = None
     hover_started = None
+    last_hover = None
+    last_flyout_hit = None
+    placement_started = None
     observed_bounds = None
     observed_since = None
 
     def placement():
-        nonlocal flyout_window, hover_started, observed_bounds, observed_since
+        nonlocal hover_started, last_hover, last_flyout_hit, placement_started, observed_bounds, observed_since
         now = time.monotonic()
-        if "foreground_maximize_hover" not in report:
-            if not desktop.pointer_over_maximize(title):
-                hover_started = None
-                return None
-            if hover_started is None:
-                hover_started = now
-                return None
-            if now - hover_started < 0.2:
-                return None
-            if (
-                title.is_iconic(frame) or title.is_zoomed(frame) or desktop.arranged(frame)
-                or desktop.visible_bounds(title) != initial
-            ):
-                raise Unverified("The owned frame changed before its maximize hover")
-            report["foreground_maximize_hover"] = True
-
         browser.require_owned(frame)
-        arranged = desktop.arranged(frame)
-        if flyout_window is None:
-            if arranged:
-                raise Unverified("Astra was arranged before Windows exposed a Snap Layouts UI Automation element")
-            if match := flyout.read(report["flyout_candidates"]):
-                flyout_window, report["flyout"] = match
-                print("Windows Snap Layouts detected. Move onto the left zone, pause briefly, then click.",
-                      flush=True)
+        if desktop.arranged(frame):
+            report["native_arranged"] = True
+            bounds = desktop.visible_bounds(title)
+            report["last_arranged_bounds"] = bounds
+        else:
+            placement_started = None
+            observed_bounds = None
+            if desktop.pointer_over_maximize(title):
+                if hover_started is None:
+                    hover_started = now
+                if now - hover_started >= 0.2:
+                    last_hover = now
+                    if "foreground_maximize_hover" not in report:
+                        if desktop.visible_bounds(title) != initial:
+                            raise Unverified("The owned frame moved before its maximize hover")
+                        report["foreground_maximize_hover"] = True
+            else:
+                hover_started = None
+
+            if last_hover is not None:
+                match = flyout.read(report["flyout_candidates"], allow_new=now - last_hover <= 1.0)
+                if match:
+                    last_flyout_hit = now
+                    report["flyout"] = match
+                    report["pointer_entered_flyout"] = True
             return None
 
-        if not arranged or title.is_iconic(frame) or title.is_zoomed(frame):
+        if placement_started is None:
+            if last_flyout_hit is None or now - last_flyout_hit > 1.0:
+                raise Unverified("Windows arranged Astra without a recent pointer hit on the Snap Layouts shell popup")
+            placement_started = now
+        if title.is_iconic(frame) or title.is_zoomed(frame):
             observed_bounds = None
-            if desktop.pointer_in_flyout(flyout_window, report["flyout"]["window_bounds"]):
-                report["pointer_entered_flyout"] = True
             return None
-        if not report.get("pointer_entered_flyout"):
-            raise Unverified("Windows arranged Astra before the pointer was observed in the Snap Layouts")
         if desktop.monitor_work_area(title) != (monitor, work):
             raise Unverified("The monitor or its work area changed during Snap placement")
         if title.get_dpi(frame) != title.dpi:
             raise Unverified("The frame DPI changed during Snap placement")
-        bounds = desktop.visible_bounds(title)
-        report["last_arranged_bounds"] = bounds
         if bounds == initial or any(
             abs(actual - target) > tolerance for actual, target in zip(bounds, expected, strict=True)
         ):
@@ -228,10 +220,11 @@ def observe_snap(desktop, browser, title, report):
             raise
         if not report.get("foreground_maximize_hover"):
             raise Unverified("No sustained pointer hover was observed on Astra's maximize button") from None
-        if flyout_window is None:
-            raise Unverified("No Windows Snap Layouts UI Automation element appeared after hover") from None
+        if not report["flyout_candidates"]:
+            raise Unverified("No Windows shell popup appeared near Astra's maximize button after hover") from None
+        if not report.get("pointer_entered_flyout"):
+            raise Unverified("The pointer was not observed over a Windows shell popup after hover") from None
         raise Unverified("No stable Windows-arranged left-half placement followed the Snap Layouts flyout") from None
-    report["native_arranged"] = True
     desktop.require_input_desktop()
 
 

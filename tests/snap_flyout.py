@@ -1,15 +1,14 @@
-"""Read the Windows shell's Snap Layouts accessibility surface without invoking it."""
+"""Observe the Windows shell's Snap Layouts popup through Win32."""
 
-from contextlib import ExitStack
 import ctypes
 from ctypes import wintypes as w
+from dataclasses import dataclass
 from pathlib import Path
-import time
 
-from msaa_live import Long, Pointer, S_FALSE, S_OK, Variant, check, guid, method, reference
-from smoke import SmokeFailure, bind, win_error
+from smoke import bind, win_error
 
 
+# These include the XAML island classes used by the shell's SnapFlyout host.
 HOST_CLASSES = {
     "XamlExplorerHostIslandWindow",
     "XamlExplorerHostIslandWindow_WASDK",
@@ -17,138 +16,31 @@ HOST_CLASSES = {
     "Microsoft.UI.Content.PopupWindowSiteBridge",
     "Windows.UI.Core.CoreWindow",
 }
+CONTENT_CLASSES = HOST_CLASSES | {
+    "Windows.UI.Composition.DesktopWindowContentBridge",
+    "Microsoft.UI.Content.DesktopChildSiteBridge",
+}
 SHELL_SYSTEM_EXES = {"shellhost.exe", "shellhost_uia.exe"}
 SHELL_APP_EXES = {"shellexperiencehost.exe", "shellhost.exe", "shellhost_uia.exe"}
-# These names and IDs are present in the SnapLayout package's resources. The
-# English accessible name is a fallback when the provider omits the XAML ID.
-PICKER_ID = (
-    "SnapLayoutPickerUserControl", "SnapLayoutPickerControl",
-    "SnapLayout.SnapLayoutPickerControl", "SnapFlyoutControl",
-)
-PICKER_NAME = "Snap Layouts Menu"
-
-# COM interface IDs, property IDs, and vtable order follow UIAutomationClient.h.
-CLSID_CUI_AUTOMATION8 = "e22ad333-b25f-460c-83d0-0581107395c9"
-IID_UI_AUTOMATION2 = "34723aff-0c9d-49d0-9896-7ab52df8cd8a"
-TREE_SCOPE_SUBTREE = 7
-UIA_NAME = 30005
-UIA_AUTOMATION_ID = 30011
-UIA_CLASS_NAME = 30012
-UIA_IS_OFFSCREEN = 30022
-VT_BSTR, VT_BOOL = 8, 11
 
 
-def inspect_picker(hwnd):
-    ole = ctypes.WinDLL("ole32")
-    strings = ctypes.WinDLL("oleaut32")
-    initialize = bind(ole, "CoInitializeEx", Long, Pointer, w.DWORD)
-    uninitialize = bind(ole, "CoUninitialize", None)
-    create = bind(ole, "CoCreateInstance", Long, Pointer, Pointer, w.DWORD, Pointer,
-                  ctypes.POINTER(Pointer))
-    alloc_string = bind(strings, "SysAllocString", Pointer, w.LPCWSTR)
-    free_string = bind(strings, "SysFreeString", None, Pointer)
-    string_length = bind(strings, "SysStringLen", w.UINT, Pointer)
+@dataclass(frozen=True)
+class ShellWindow:
+    hwnd: int
+    root: int
+    pid: int
+    image: str
+    host_class: str
+    window_class: str
+    bounds: tuple[int, int, int, int]
 
-    try:
-        check(initialize(None, 0), "CoInitializeEx(MTA)", (S_OK, S_FALSE))
-        try:
-            automation = Pointer()
-            check(create(guid(CLSID_CUI_AUTOMATION8), None, 1, guid(IID_UI_AUTOMATION2),
-                         ctypes.byref(automation)), "CoCreateInstance(CUIAutomation8)")
-            with reference(automation, "CoCreateInstance(CUIAutomation8)"):
-                # IUIAutomation2 bounds remote provider calls. This is local to the UIA client.
-                check(method(automation, 61, w.DWORD)(automation, 1000), "UIA ConnectionTimeout")
-                check(method(automation, 63, w.DWORD)(automation, 1500), "UIA TransactionTimeout")
-                return read_picker(automation, hwnd, alloc_string, free_string, string_length)
-        finally:
-            uninitialize()
-    except (OSError, SmokeFailure) as error:
-        return {"matched": False, "error": str(error)}
-
-
-def read_picker(automation, hwnd, alloc_string, free_string, string_length):
-    out_pointer = ctypes.POINTER(Pointer)
-    root = Pointer()
-    check(method(automation, 6, w.HWND, out_pointer)(automation, hwnd, ctypes.byref(root)),
-          "UIA ElementFromHandle")
-    with reference(root, "UIA ElementFromHandle"), ExitStack() as stack:
-        create_property = method(automation, 23, ctypes.c_int, Variant, out_pointer)
-
-        def property_condition(property_id, value):
-            condition = Pointer()
-            check(create_property(automation, property_id, value, ctypes.byref(condition)),
-                  "UIA CreatePropertyCondition")
-            return stack.enter_context(reference(condition, "UIA CreatePropertyCondition"))
-
-        identities = []
-        picker_properties = [(UIA_NAME, PICKER_NAME)]
-        for picker_id in PICKER_ID:
-            picker_properties.extend(((UIA_AUTOMATION_ID, picker_id), (UIA_CLASS_NAME, picker_id)))
-        for property_id, value in picker_properties:
-            text = alloc_string(value)
-            if not text:
-                raise SmokeFailure("UI Automation could not allocate a picker identity")
-            try:
-                identities.append(property_condition(property_id, Variant(kind=VT_BSTR, object=text)))
-            finally:
-                free_string(text)
-
-        conditions = (Pointer * len(identities))(*[condition.value for condition in identities])
-        identity = Pointer()
-        check(method(automation, 30, out_pointer, ctypes.c_int, out_pointer)(
-            automation, conditions, len(conditions), ctypes.byref(identity),
-        ), "UIA CreateOrConditionFromNativeArray")
-        stack.enter_context(reference(identity, "UIA CreateOrConditionFromNativeArray"))
-
-        visible = property_condition(UIA_IS_OFFSCREEN, Variant(kind=VT_BOOL))
-        match = Pointer()
-        check(method(automation, 25, Pointer, Pointer, out_pointer)(
-            automation, visible, identity, ctypes.byref(match),
-        ), "UIA CreateAndCondition")
-        stack.enter_context(reference(match, "UIA CreateAndCondition"))
-
-        element = Pointer()
-        check(method(root, 5, ctypes.c_int, Pointer, out_pointer)(
-            root, TREE_SCOPE_SUBTREE, match, ctypes.byref(element),
-        ), "UIA FindFirst")
-        if not element:
-            return {"matched": False}
-
-        with reference(element, "UIA FindFirst"):
-            provider = ctypes.c_int()
-            rect = w.RECT()
-            check(method(element, 20, ctypes.POINTER(ctypes.c_int))(
-                element, ctypes.byref(provider),
-            ), "UIA CurrentProcessId")
-            check(method(element, 43, ctypes.POINTER(w.RECT))(
-                element, ctypes.byref(rect),
-            ), "UIA CurrentBoundingRectangle")
-
-            def read_string(slot, label):
-                text = Pointer()
-                check(method(element, slot, out_pointer)(
-                    element, ctypes.byref(text),
-                ), f"UIA {label}")
-                if not text:
-                    return ""
-                try:
-                    return ctypes.wstring_at(text, string_length(text))
-                finally:
-                    free_string(text)
-
-            name = read_string(23, "CurrentName")
-            automation_id = read_string(29, "CurrentAutomationId")
-            control_class = read_string(30, "CurrentClassName")
-            if name != PICKER_NAME and automation_id not in PICKER_ID and control_class not in PICKER_ID:
-                return {"matched": False, "error": "The UI Automation element changed during the read"}
-            return {
-                "matched": True,
-                "automation_id": automation_id,
-                "control_class": control_class,
-                "named_picker": name == PICKER_NAME,
-                "provider_pid": provider.value,
-                "bounds": (rect.left, rect.top, rect.right, rect.bottom),
-            }
+    def evidence(self):
+        return {
+            "host": self.image,
+            "host_class": self.host_class,
+            "window_class": self.window_class,
+            "window_bounds": self.bounds,
+        }
 
 
 class FlyoutProbe:
@@ -157,6 +49,9 @@ class FlyoutProbe:
         self.desktop = desktop
         self.title = title
         self.anchor = anchor
+        user = ctypes.WinDLL("user32", use_last_error=True)
+        self.enum_children = bind(user, "EnumChildWindows", w.BOOL, w.HWND, native.enumerator, w.LPARAM)
+        self.is_child = bind(user, "IsChild", w.BOOL, w.HWND, w.HWND)
         kernel = ctypes.WinDLL("kernel32", use_last_error=True)
         windows_dir = bind(kernel, "GetSystemWindowsDirectoryW", w.UINT, w.LPWSTR, w.UINT)
         buffer = ctypes.create_unicode_buffer(32768)
@@ -168,8 +63,8 @@ class FlyoutProbe:
         self.image_path = bind(kernel, "QueryFullProcessImageNameW", w.BOOL, w.HANDLE, w.DWORD,
                                w.LPWSTR, ctypes.POINTER(w.DWORD))
         self.close = bind(kernel, "CloseHandle", w.BOOL, w.HANDLE)
-        self.attempts = {}
-        self.initial = {hwnd: bounds for hwnd, _, bounds in self.host_windows()}
+        self.initial = set(self.host_windows().values())
+        self.following = {}
 
     def shell_image(self, pid):
         handle = self.open_process(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
@@ -191,59 +86,101 @@ class FlyoutProbe:
             return path.name
         return None
 
-    def host_windows(self):
-        candidates = []
+    def window_geometry(self, hwnd, classes):
+        if not self.native.visible(hwnd):
+            return None
+        name = ctypes.create_unicode_buffer(128)
+        if not self.native.class_name(hwnd, name, len(name)) or name.value not in classes:
+            return None
+        # A composition host or child can have usable Win32 bounds without DWM frame bounds.
+        cloaked = w.DWORD()
+        if not self.desktop.dwm_attribute(hwnd, 14, ctypes.byref(cloaked), ctypes.sizeof(cloaked)) and cloaked.value:
+            return None
+        rect = w.RECT()
+        if not self.native.window_rect(hwnd, ctypes.byref(rect)):
+            return None
+        return name.value, (rect.left, rect.top, rect.right, rect.bottom)
+
+    def near_anchor(self, bounds):
         x, y = self.anchor
+        left, top, right, bottom = bounds
         px = self.title.px
+        return left - px(120) <= x <= right + px(120) and top - px(90) <= y <= bottom + px(90)
+
+    def host_windows(self):
+        candidates = {}
+        images = {}
+
+        def add(hwnd, root, pid, image, host_class, window_class, bounds):
+            left, top, right, bottom = bounds
+            px = self.title.px
+            if (
+                px(140) <= right - left <= px(850)
+                and px(72) <= bottom - top <= px(650)
+                and self.near_anchor(bounds)
+            ):
+                candidates[hwnd] = ShellWindow(hwnd, root, pid, image, host_class, window_class, bounds)
 
         @self.native.enumerator
-        def visit(hwnd, _):
-            if not self.native.visible(hwnd):
+        def visit_root(hwnd, _):
+            geometry = self.window_geometry(hwnd, HOST_CLASSES)
+            if not geometry:
                 return True
-            name = ctypes.create_unicode_buffer(128)
-            if not self.native.class_name(hwnd, name, len(name)):
+            host_class, bounds = geometry
+            if not self.near_anchor(bounds):
                 return True
-            cloaked = w.DWORD()
-            if self.desktop.dwm_attribute(hwnd, 14, ctypes.byref(cloaked), ctypes.sizeof(cloaked)) or cloaked.value:
+            pid = self.native.pid(hwnd)
+            if not pid:
                 return True
-            rect = w.RECT()
-            if self.desktop.dwm_attribute(hwnd, 9, ctypes.byref(rect), ctypes.sizeof(rect)):
+            if pid not in images:
+                images[pid] = self.shell_image(pid)
+            image = images[pid]
+            if not image:
                 return True
-            if (
-                px(80) <= rect.right - rect.left <= px(850)
-                and px(32) <= rect.bottom - rect.top <= px(650)
-                and rect.left - px(120) <= x <= rect.right + px(120)
-                and rect.top - px(90) <= y <= rect.bottom + px(90)
-            ):
-                candidates.append((hwnd, name.value, (rect.left, rect.top, rect.right, rect.bottom)))
+            add(hwnd, hwnd, pid, image, host_class, host_class, bounds)
+
+            @self.native.enumerator
+            def visit_child(child, _):
+                geometry = self.window_geometry(child, CONTENT_CLASSES)
+                if geometry and self.native.pid(child) == pid:
+                    window_class, bounds = geometry
+                    add(child, hwnd, pid, image, host_class, window_class, bounds)
+                return True
+
+            self.enum_children(hwnd, visit_child, 0)
             return True
 
-        if not self.native.enum_windows(visit, 0):
+        if not self.native.enum_windows(visit_root, 0):
             raise win_error("EnumWindows")
-        candidates.sort(key=lambda item: item[1] not in HOST_CLASSES)
         return candidates
 
-    def read(self, diagnostics):
-        for hwnd, window_class, bounds in self.host_windows():
-            if self.initial.get(hwnd) == bounds:
-                continue
-            pid = self.native.pid(hwnd)
-            if not pid or not (image := self.shell_image(pid)):
-                continue
+    def read(self, diagnostics, *, allow_new):
+        hosts = {hwnd: window for hwnd, window in self.host_windows().items() if window not in self.initial}
+        following = {}
+        for hwnd, window in hosts.items():
+            previous = self.following.get(hwnd)
+            if allow_new or previous and (
+                previous.root, previous.pid, previous.window_class
+            ) == (window.root, window.pid, window.window_class):
+                following[hwnd] = window
+                record = window.evidence()
+                if len(diagnostics) < 8 and record not in diagnostics:
+                    diagnostics.append(record)
+        self.following = following
+        if not following:
+            return None
 
-            # Force a second read if the HWND was still creating its UIA tree.
-            now = time.monotonic()
-            count, last = self.attempts.get(hwnd, (0, 0))
-            if count >= 2 or now - last < 0.5 or len(diagnostics) >= 8:
-                continue
-            self.attempts[hwnd] = count + 1, now
-            result = inspect_picker(hwnd)
-            record = {"host": image, "window_class": window_class, "window_bounds": bounds, **result}
-            diagnostics.append(record)
-            host_still_present = self.native.visible(hwnd) and self.native.pid(hwnd) == pid
-            provider_pid = result.get("provider_pid")
-            if result.get("matched") and host_still_present and (
-                provider_pid == pid or provider_pid and self.shell_image(provider_pid)
+        point = self.desktop.pointer()
+        hit = self.desktop.window_at(point)
+        if not hit:
+            return None
+        for window in following.values():
+            left, top, right, bottom = window.bounds
+            if (
+                left <= point.x < right and top <= point.y < bottom
+                and (hit in (window.hwnd, window.root) or self.is_child(window.hwnd, hit))
+                and self.native.visible(window.hwnd)
+                and self.native.pid(window.hwnd) == window.pid
             ):
-                return hwnd, record
+                return {"detected_by": "win32-shell-window", **window.evidence()}
         return None

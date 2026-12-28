@@ -365,8 +365,53 @@ def exercise(browser, fixture, url, video_id, probe, attach, report):
             return status
         if isinstance(status, str) and status in PREFLIGHT_STATES:
             report["player_preflight"] = status
+            if status == "ad_active":
+                report["observed_active_preroll"] = True
             if status in BLOCKING_STATES:
                 raise SmokeFailure("The public player reported a playback restriction")
+
+    # The native lookup binds to the committed public route. The player can
+    # still be initializing or showing a preroll when the consent dialog opens.
+    document_url = (f"{YOUTUBE_EMBED_ROOT}{video_id}?playsinline=1&autoplay=1"
+                    if url.startswith(ASTRA_PLAYER_ROOT) else url)
+    expected_document = json.dumps(document_url)
+
+    def public_document_loaded():
+        sample()
+        return ((browser.state(frame) or ("", ""))[1] == url
+                and probe.evaluate(
+                    f"location.href === {expected_document} && document.readyState !== 'loading'"
+                ) is True)
+
+    report["stage"] = "public_document_committed"
+    browser.wait("the native address and committed public document", public_document_loaded, seconds=16)
+    report["exact_public_document"] = True
+    report["player_preflight_at_lookup"] = report.get("player_preflight")
+    report["stage"] = "consent"
+    browser.give_consent(browser.lookup_prompt(frame, report), False)
+    if next(browser.tasks(TITLE), None):
+        raise SmokeFailure("Declining lookup unexpectedly opened the segment panel")
+    report["declined_first_prompt"] = True
+    browser.give_consent(browser.lookup_prompt(frame, report), True)
+    report["accepted_second_prompt"] = True
+
+    report["stage"] = "live_lookup"
+    panel = browser.dialog(TITLE)
+    if browser.owner(panel, GW_OWNER) != frame:
+        raise SmokeFailure("The native segment panel was owned by an unexpected window")
+    status_field = browser.control(panel, STATUS)
+    browser.wait("the lookup to complete", lambda: browser.edit_text(status_field)
+                 != "Looking up SponsorBlock segments…")
+    status = browser.edit_text(status_field)
+    if status in LOOKUP_FAILURES:
+        raise SmokeFailure(status)
+    listing = browser.control(panel, SEGMENTS)
+    rows = browser.scalar(listing, LB_GETCOUNT)
+    if status != LOOKUP_READY or not 1 <= rows <= 128:
+        raise SmokeFailure("The approved lookup did not return segment rows")
+    report["rows"] = rows
+    if browser.scalar(browser.control(panel, AUTO_SKIP), BM_GETCHECK) != 0:
+        raise SmokeFailure("The fresh panel enabled automatic skipping without consent")
 
     initial = browser.wait("the requested public title and seekable video", sample)
     if (browser.state(frame) or ("", ""))[1] != url:
@@ -402,31 +447,6 @@ def exercise(browser, fixture, url, video_id, probe, attach, report):
 
     report["stage"] = "public_load_complete"
     browser.wait("the loaded public recording to play continuously", complete, seconds=30)
-    report["stage"] = "consent"
-    browser.give_consent(browser.lookup_prompt(frame, report), False)
-    if next(browser.tasks(TITLE), None):
-        raise SmokeFailure("Declining lookup unexpectedly opened the segment panel")
-    report["declined_first_prompt"] = True
-    browser.give_consent(browser.lookup_prompt(frame, report), True)
-    report["accepted_second_prompt"] = True
-
-    report["stage"] = "live_lookup"
-    panel = browser.dialog(TITLE)
-    if browser.owner(panel, GW_OWNER) != frame:
-        raise SmokeFailure("The native segment panel was owned by an unexpected window")
-    status_field = browser.control(panel, STATUS)
-    browser.wait("the lookup to complete", lambda: browser.edit_text(status_field)
-                 != "Looking up SponsorBlock segments…")
-    status = browser.edit_text(status_field)
-    if status in LOOKUP_FAILURES:
-        raise SmokeFailure(status)
-    listing = browser.control(panel, SEGMENTS)
-    rows = browser.scalar(listing, LB_GETCOUNT)
-    if status != LOOKUP_READY or not 1 <= rows <= 128:
-        raise SmokeFailure("The approved lookup did not return segment rows")
-    report["rows"] = rows
-    if browser.scalar(browser.control(panel, AUTO_SKIP), BM_GETCHECK) != 0:
-        raise SmokeFailure("The fresh panel enabled automatic skipping without consent")
 
     report["stage"] = "pause_for_skip"
     browser.wait("the requested video accepted pause after any preroll", lambda: sample(pause=True), seconds=24)

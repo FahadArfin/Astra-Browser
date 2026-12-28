@@ -20,10 +20,12 @@ from urllib.parse import urlencode
 from credential_storage_live import CredentialRun
 from features import powershell
 from hosted_display import Preferences, hosted
+from keyboard_nav import GuiThreadInfo
 from msaa_live import require
 from origin_live import PASSWORD_OFF
+from permissions_live import HostedPermissionInput
 from smoke import Native, SmokeFailure, WM_CLOSE, bind
-from wheel_live import MouseInput
+from wheel_live import GA_ROOT, Input as PointerInput, MouseInput, WheelInput
 from wizard import disposable_workspace
 
 
@@ -31,15 +33,33 @@ USERNAME = "astra-fixture@example.invalid"
 PASSWORD = "Astra-Public-Test-Only-42"
 TITLE = "Astra synthetic credential form"
 SEED_WINDOW = "Astra credential seed fixture"
-EVENTS = {"ready", "trusted-submit", "complete-shown", "untrusted", "insecure", "matched", "empty", "unexpected"}
+EVENTS = {"ready", "username-focused", "password-focused", "trusted-submit", "complete-shown",
+          "untrusted", "insecure", "matched", "empty", "unexpected"}
+# The synthetic controls are positioned at these fractions of the renderer viewport.
+CONTROLS = {"username": 25, "password": 40, "submit": 55, "probe": 75}
+VK_LBUTTON = 0x01
+MOUSEEVENTF_LEFTDOWN = 0x0002
+MOUSEEVENTF_LEFTUP = 0x0004
+KEYEVENTF_KEYUP = 0x0002
+KEYEVENTF_UNICODE = 0x0004
 PAGE = f"""<!doctype html><meta charset="utf-8"><title>{TITLE}</title>
+<style>
+body {{ margin: 0; overflow: hidden; }}
+h1 {{ text-align: center; margin: 0.5rem; }}
+input, label, button {{ position: fixed; left: 50%; transform: translate(-50%, -50%); }}
+label[for] {{ margin-top: -1.4rem; }}
+#username, label[for=username] {{ top: {CONTROLS['username']}%; }}
+#password, label[for=password] {{ top: {CONTROLS['password']}%; }}
+#submit {{ top: {CONTROLS['submit']}%; }}
+#probe {{ top: {CONTROLS['probe']}%; }}
+</style>
 <h1>Synthetic sign-in fixture</h1>
 <form action="/complete" method="post" autocomplete="on">
   <label for="username">Fixture username</label>
   <input id="username" name="username" autocomplete="username" required>
   <label for="password">Fixture password</label>
   <input id="password" name="password" type="password" autocomplete="current-password" required>
-  <button type="submit">Sign in to fixture</button>
+  <button id="submit" type="submit">Sign in to fixture</button>
 </form>
 <button type="button" id="probe">Check fixture autofill</button>
 <script>
@@ -48,6 +68,13 @@ const user = document.querySelector('#username');
 const pass = document.querySelector('#password');
 const signal = value => navigator.sendBeacon('/events/' + value);
 signal(isSecureContext ? 'ready' : 'insecure');
+for (const field of [user, pass]) {{
+  field.addEventListener('click', event => {{
+    if (event.isTrusted && navigator.userActivation.isActive && document.activeElement === field) {{
+      signal(field.id + '-focused');
+    }} else signal('untrusted');
+  }});
+}}
 form.addEventListener('submit', event => {{
   if (event.isTrusted && navigator.userActivation.isActive) signal('trusted-submit');
   else {{ event.preventDefault(); signal('untrusted'); }}
@@ -99,7 +126,7 @@ class Request(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; "
-                         "connect-src 'self'; form-action 'self'; frame-ancestors 'none'")
+                         "style-src 'unsafe-inline'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
         if location:
@@ -173,54 +200,80 @@ class Input(ctypes.Structure):
 
 class DesktopInput:
     def __init__(self):
-        user = ctypes.WinDLL("user32", use_last_error=True)
-        self.activate = bind(user, "SetForegroundWindow", w.BOOL, w.HWND)
-        self.foreground = bind(user, "GetForegroundWindow", w.HWND)
+        self.renderer = HostedPermissionInput()
+        self.pointer = WheelInput()
+        user = self.renderer.user
+        self.is_child = bind(user, "IsChild", w.BOOL, w.HWND, w.HWND)
+        self.key_state = bind(user, "GetAsyncKeyState", ctypes.c_short, ctypes.c_int)
         self.send = bind(user, "SendInput", w.UINT, w.UINT, ctypes.POINTER(Input), ctypes.c_int)
 
-    def control(self, hwnd, name, kind):
-        if self.foreground() != hwnd:
-            self.activate(hwnd)
-        require(self.foreground() == hwnd, "The credential fixture does not own foreground input")
-        require(focus_control(hwnd, name, kind) == "focused", f"Could not focus {name}")
+    def input_state(self, hwnd):
+        info = GuiThreadInfo(size=ctypes.sizeof(GuiThreadInfo))
+        require(self.pointer.foreground() == hwnd and self.pointer.gui(0, ctypes.byref(info))
+                and info.active == hwnd and not (info.capture or info.menu_owner or info.move_size),
+                "The credential fixture does not own foreground input")
+        return info
 
-    def keys(self, hwnd, *, text=None, key=0):
-        require(self.foreground() == hwnd, "The credential fixture lost foreground before input")
-        strokes = [(0, ord(character), 4) for character in text] if text else [(key, 0, 0)]
-        events = (Input * (len(strokes) * 2))()
-        for index, (virtual, scan, unicode_flag) in enumerate(strokes):
-            for offset, flag in enumerate((unicode_flag, unicode_flag | 2)):
-                events[2 * index + offset] = Input(1, InputPayload(keyboard=KeyboardInput(virtual, scan, flag)))
+    def click(self, owner, hwnd, name):
+        pointer = self.pointer
+        if pointer.foreground() != hwnd:
+            pointer.activate(hwnd)
+        self.input_state(hwnd)
+        deadline = time.monotonic() + 5
+        while not (target := self.renderer.target(owner, hwnd)):
+            require(time.monotonic() < deadline, "The credential fixture renderer was not found")
+            time.sleep(0.05)
+        renderer, _ = target
+        bounds = w.RECT()
+        require(self.renderer.client_rect(renderer, ctypes.byref(bounds))
+                and bounds.right > 0 and bounds.bottom > 0, "The credential renderer has no client area")
+        point = w.POINT(bounds.right // 2, bounds.bottom * CONTROLS[name] // 100)
+        require(self.renderer.to_screen(renderer, ctypes.byref(point)), "Could not locate the fixture control")
+        position = point.x, point.y
+        previous = pointer.cursor()
+        try:
+            require(pointer.move(*position), "Could not move the pointer to the credential fixture")
+            hit = pointer.hit(point)
+            owner.require_owned(hwnd)
+            self.input_state(hwnd)
+            require(hit and hit != hwnd and pointer.root(hit, GA_ROOT) == hwnd
+                    and (hit == renderer or self.is_child(hit, renderer) or self.is_child(renderer, hit))
+                    and pointer.cursor() == position and not (self.key_state(VK_LBUTTON) & 0x8000),
+                    "The fixture control is outside the foreground WebView2 renderer")
+            clicks = (PointerInput * 2)(PointerInput(mouse=MouseInput(flags=MOUSEEVENTF_LEFTDOWN)),
+                                        PointerInput(mouse=MouseInput(flags=MOUSEEVENTF_LEFTUP)))
+            sent = pointer.send(len(clicks), clicks, ctypes.sizeof(PointerInput))
+            if sent == 1:
+                pointer.send(1, ctypes.byref(clicks[1]), ctypes.sizeof(PointerInput))
+            require(sent == len(clicks), "Windows did not deliver the credential fixture click")
+        finally:
+            if pointer.cursor() == position:
+                require(pointer.move(*previous), "Could not restore the hosted guest pointer")
+
+    def type_text(self, hwnd, text):
+        info = self.input_state(hwnd)
+        require(info.focus and self.pointer.root(info.focus, GA_ROOT) == hwnd,
+                "The keyboard focus has left the credential fixture")
+        events = (Input * (len(text) * 2))()
+        for index, character in enumerate(text):
+            for offset, flag in enumerate((KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP)):
+                events[2 * index + offset] = Input(1, InputPayload(keyboard=KeyboardInput(0, ord(character), flag)))
         require(self.send(len(events), events, ctypes.sizeof(Input)) == len(events),
                 "Windows did not deliver the credential fixture input")
 
 
-def focus_control(hwnd, name, kind):
-    script = r"""
-$ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
-$root = [Windows.Automation.AutomationElement]::FromHandle([IntPtr]__HWND__)
-$named = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty, '__NAME__')
-$category = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::__KIND__)
-$condition = [Windows.Automation.AndCondition]::new($named, $category)
-$timer = [Diagnostics.Stopwatch]::StartNew()
-do {
-    try {
-        $matches = @($root.FindAll([Windows.Automation.TreeScope]::Descendants, $condition) |
-            Where-Object { $_.Current.IsEnabled -and -not $_.Current.IsOffscreen })
-        if ($matches.Count -eq 1) {
-            $matches[0].SetFocus()
-            Write-Output 'focused'
-            exit
-        }
-    } catch [Windows.Automation.ElementNotAvailableException] {}
-    Start-Sleep -Milliseconds 100
-} while ($timer.ElapsedMilliseconds -lt 4000)
-[Console]::Out.WriteLine('Astra UIA diagnostic: The fixture control was unavailable or ambiguous.')
-exit 1
-"""
-    return run_uia(f"Focus {name}", script.replace("__HWND__", str(hwnd))
-                   .replace("__NAME__", name).replace("__KIND__", kind))
+def enter_field(fixture, keyboard, owner, hwnd, field, text):
+    keyboard.click(owner, hwnd, field)
+    deadline = time.monotonic() + 4
+    while time.monotonic() < deadline:
+        events = fixture.snapshot()
+        require(not events["untrusted"], "The fixture rejected the input focus gesture")
+        if events[field + "-focused"] == 1:
+            owner.require_owned(hwnd)
+            keyboard.type_text(hwnd, text)
+            return
+        time.sleep(0.05)
+    raise SmokeFailure(f"The fixture did not confirm trusted focus on the {field} field")
 
 
 def save_prompt(hwnd, host_pid, browser_pid):
@@ -376,12 +429,14 @@ def seed(helper, data, out, fixture, keyboard):
                 raise SmokeFailure(f"The seed form did not become ready at {stage}. Window visible: {bool(hwnd)}. "
                                    f"Broker announced: {bool(ready)}. Ready events: {events['ready']}. "
                                    f"Insecure events: {events['insecure']}.")
-            keyboard.control(hwnd, "Fixture username", "Edit")
-            keyboard.keys(hwnd, text=USERNAME)
-            keyboard.control(hwnd, "Fixture password", "Edit")
-            keyboard.keys(hwnd, text=PASSWORD)
-            keyboard.control(hwnd, "Sign in to fixture", "Button")
-            keyboard.keys(hwnd, key=0x20)
+            def require_seed_window(candidate):
+                require(candidate == owned_seed_window(native, child), "The fixture host window changed")
+
+            owner = SimpleNamespace(native=native, owns=lambda handle: native.pid(handle) == child.pid,
+                                    require_owned=require_seed_window)
+            enter_field(fixture, keyboard, owner, hwnd, "username", USERNAME)
+            enter_field(fixture, keyboard, owner, hwnd, "password", PASSWORD)
+            keyboard.click(owner, hwnd, "submit")
             deadline = time.monotonic() + 6
             while time.monotonic() < deadline:
                 events = fixture.snapshot()
@@ -416,8 +471,7 @@ class HostedRun(CredentialRun):
         self.wait("the secure loopback credential form", lambda: (
             self.fixture.snapshot()["ready"] == before["ready"] + 1
             and self.browser.state(self.frame) == (f"{TITLE} — Astra", self.fixture.login)))
-        keyboard.control(self.frame, "Check fixture autofill", "Button")
-        keyboard.keys(self.frame, key=0x20)
+        keyboard.click(self.browser, self.frame, "probe")
 
         def outcome():
             events = self.fixture.snapshot() - before

@@ -43,7 +43,7 @@ MOUSEEVENTF_LEFTDOWN = 0x0002
 MOUSEEVENTF_LEFTUP = 0x0004
 VK_LBUTTON = 0x01
 INPUT_BEACONS = ("pointer-trusted", "pointer-untrusted", "click-inactive", "click-untrusted", "trusted")
-PROTOCOL_BEACONS = {"ready", "stayed", *INPUT_BEACONS}
+PROTOCOL_BEACONS = {"loaded", "ready", "stayed", *INPUT_BEACONS}
 PROTOCOL_CHILD = """<!doctype html><meta charset="utf-8"><title>External protocol fixture</title>
 <style>#probe { position:fixed; inset:0; display:grid; place-items:center; }</style>
 <a id="probe" href="__SCHEME__:fixture">Check inert protocol</a>
@@ -52,10 +52,14 @@ const mark = name => fetch(location.pathname + '/' + name, {
   method:'POST', mode:'same-origin', credentials:'omit', cache:'no-store', keepalive:true,
 }).catch(() => {});
 const probe = document.querySelector('#probe');
-addEventListener('load', () => requestAnimationFrame(() => requestAnimationFrame(() => {
-  if (isSecureContext && parent !== window && document.elementFromPoint(innerWidth / 2, innerHeight / 2) === probe)
-    mark('ready');
-})));
+addEventListener('load', () => {
+  if (!isSecureContext || parent === window || parent.location.origin !== location.origin) return;
+  mark('loaded');
+  requestAnimationFrame(() => requestAnimationFrame(() => {
+    if (document.elementFromPoint(innerWidth / 2, innerHeight / 2) === probe)
+      mark('ready');
+  }));
+});
 let primaryPress = false;
 let activated = false;
 probe.addEventListener('pointerdown', event => {
@@ -281,17 +285,46 @@ class RegisteredProtocolRun(PermissionRun):
                 raise win_error("Restore the cursor after the hosted protocol fixture")
         return target, pids, before
 
+    def run(self, checks):
+        # Open the owned fixture through Astra's startup arguments. Address
+        # input on the first visible frame can race WebView2 initialization.
+        self.launch_browser(case="protocol-parent")
+        try:
+            self.frame = self.wait("disposable Astra frame", self.first_frame)
+            self.input.window_thread(self.browser, self.frame)
+
+            def foreground():
+                self.browser.require_owned(self.frame)
+                if self.input.foreground() != self.frame:
+                    self.input.activate(self.frame)
+                return self.input.foreground() == self.frame
+
+            # The iframe's ready beacon waits for rendered animation frames.
+            self.wait("the disposable Astra frame to become foreground", foreground)
+            checks["ASTRA-0618"] = self.protocol()
+        finally:
+            self.browser.cleanup()
+
     def protocol(self):
         case = "protocol"
-        self.url = self.fixture.origin + self.fixture.prefix + "/protocol-parent"
-        self.browser.navigate(self.frame, self.url)
-        self.wait("the same-origin protocol child and its parent tab", lambda: self.event(case, "ready") == 1
-                  and self.browser.state(self.frame) == (f"{TITLE} — Astra", self.url))
+
+        def fixture_ready():
+            document = {
+                "parent_get": self.event("protocol-parent", "document_get"),
+                "child_get": self.event(case, "document_get"),
+                "child_loaded": self.event(case, "loaded"),
+                "child_ready": self.event(case, "ready"),
+                "native_title_matches": False,
+                "native_address_matches": False,
+            }
+            self.evidence["fixture_document"] = document
+            title, address = self.browser.state(self.frame) or ("", "")
+            document["native_title_matches"] = title == f"{TITLE} — Astra"
+            document["native_address_matches"] = address == self.url
+            return all(value == 1 for value in document.values())
+
+        self.wait("the same-origin protocol child and its parent tab", fixture_ready)
         self.assert_same_tab()
-        self.browser.require_owned(self.frame)
-        if self.input.foreground() != self.frame:
-            self.input.activate(self.frame)
-        self.wait("the disposable Astra frame to become foreground", lambda: self.input.foreground() == self.frame)
         require(not self.marker.exists() and not any(self.event(case, beacon) for beacon in (*INPUT_BEACONS, "stayed")),
                 "The marker or an activation appeared before the fixture click")
         target, pids, before = self.click(case)
@@ -366,8 +399,7 @@ def main():
     args.out = args.out.resolve()
     args.out.mkdir(parents=True, exist_ok=False)
     args.timeout = 8
-    args.hosted_foreground = args.hosted_protocol = True
-    args.isolated_origin_scope = False
+    args.hosted_foreground = True
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "benchmarks"))
     from runner import Browser as BenchmarkBrowser, Unsupported, verify_profile_policy

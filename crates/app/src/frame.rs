@@ -211,6 +211,27 @@ unsafe fn fullscreen_monitor_bounds(hwnd: HWND, suggested: Option<&RECT>) -> Opt
     monitor_info(monitor).map(|info| info.rcMonitor)
 }
 
+fn mark_shell_fullscreen(hwnd: HWND, fullscreen: bool) {
+    use windows::Win32::{
+        System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER},
+        UI::Shell::{ITaskbarList2, TaskbarList},
+    };
+
+    // Keep the taskbar below the active fullscreen frame. Where the shell
+    // is unavailable, Windows can still detect fullscreen from the bounds.
+    unsafe {
+        let Ok(taskbar) =
+            CoCreateInstance::<_, ITaskbarList2>(&TaskbarList, None, CLSCTX_INPROC_SERVER)
+        else {
+            return;
+        };
+        if taskbar.HrInit().is_ok() {
+            let _ =
+                taskbar.MarkFullscreenWindow(windows::Win32::Foundation::HWND(hwnd), fullscreen);
+        }
+    }
+}
+
 unsafe fn place_window_rect(hwnd: HWND, r: RECT, flags: u32) {
     SetWindowPos(
         hwnd,
@@ -928,6 +949,7 @@ impl Frame {
                     ..Default::default()
                 },
             };
+            caption::suppress_native_paint(hwnd);
             SetWindowPos(
                 hwnd,
                 null_mut(),
@@ -1283,6 +1305,7 @@ impl Frame {
                     flags | SWP_NOMOVE | SWP_NOSIZE,
                 );
                 self.apply_window_corners();
+                mark_shell_fullscreen(self.hwnd, false);
             } else if GetWindowPlacement(self.hwnd, &mut self.before) != 0 {
                 let Some(info) =
                     monitor_info(MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST))
@@ -1304,6 +1327,10 @@ impl Frame {
                 let style = GetWindowLongW(self.hwnd, GWL_STYLE) as u32;
                 SetWindowLongW(self.hwnd, GWL_STYLE, (style & !WS_OVERLAPPEDWINDOW) as i32);
                 place_window_rect(self.hwnd, r, flags);
+                let mut actual = RECT::default();
+                if GetWindowRect(self.hwnd, &mut actual) != 0 && same_rect(actual, r) {
+                    mark_shell_fullscreen(self.hwnd, true);
+                }
             }
         }
     }
@@ -2076,11 +2103,18 @@ unsafe fn hover(hwnd: HWND, state: &Host, view: &Snapshot, next: Option<Action>)
 }
 
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if msg == WM_NCCALCSIZE
-        && lp != 0
+    if matches!(msg, WM_NCCALCSIZE | WM_NCPAINT | WM_NCACTIVATE | WM_PRINT)
         && GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_CAPTION == WS_CAPTION
     {
-        return caption::calculate(hwnd, wp, lp);
+        match msg {
+            WM_NCCALCSIZE if lp != 0 => return caption::calculate(hwnd, wp, lp),
+            WM_NCPAINT => return 0,
+            // Keep native activation state without repainting a second caption.
+            WM_NCACTIVATE => return DefWindowProcW(hwnd, msg, wp, -1),
+            // PrintWindow can request its own nonclient pass.
+            WM_PRINT => return DefWindowProcW(hwnd, msg, wp, lp & !(PRF_NONCLIENT as LPARAM)),
+            _ => {}
+        }
     }
     if msg == WM_GETMINMAXINFO && lp != 0 {
         let limits = &mut *(lp as *mut MINMAXINFO);

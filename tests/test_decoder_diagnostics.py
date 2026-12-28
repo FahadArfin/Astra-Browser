@@ -168,6 +168,57 @@ class HDRTests(unittest.TestCase):
         self.assertFalse(result["accelerated_playback_passed"])
 
 
+    def test_desktop_hdr_requires_visible_headroom_and_valid_paired_capture(self):
+        target = {"output": "display", "desktop_rect": [0, 0, 1920, 1080],
+                  "desktop_mode": "hdr", "desktop_color_space": 12}
+
+        def capture(middle, bright, white, **overrides):
+            return {**target, "status": "sampled", "capture_format": "scRGB-fp16",
+                    "samples": [[value] * 3 for value in (0, middle, bright, 0, white)],
+                    **overrides}
+
+        sdr = capture(.6, 2.5, 2.5)
+        hdr = capture(1.25, 7.5, 2.5)
+        for pq, decoded, expected in (
+            (hdr, True, "hdr_headroom_observed"),
+            (capture(.6, 2.5, 2.5), True, "hdr_headroom_unconfirmed"),
+            (capture(.6, 3.125, 2.5), True, "hdr_headroom_unconfirmed"),
+            ({**hdr, "capture_format": "sRGB-bgra8"}, True, "inconclusive"),
+            ({**hdr, "output": "different-display"}, True, "inconclusive"),
+            (capture(1.25, 7.5, 3.0), True, "inconclusive"),
+            (hdr, False, "inconclusive"),
+        ):
+            with self.subTest(pq=pq, decoded=decoded):
+                report = {"runs": {
+                    "sdr": {"desktop_sample": sdr, "decoded_color_playback_passed": True},
+                    "pq": {"desktop_sample": pq, "decoded_color_playback_passed": decoded},
+                }}
+                hdr_playback.assess_output(report, target)
+                self.assertEqual(report["composition_result"], expected)
+
+    def test_sdr_capture_requires_separated_pq_patches(self):
+        target = {"output": "display", "desktop_rect": [0, 0, 1920, 1080],
+                  "desktop_mode": "sdr", "desktop_color_space": 0}
+
+        def capture(middle, bright):
+            return {**target, "status": "sampled", "capture_format": "sRGB-bgra8",
+                    "samples": [[value] * 3 for value in (0, middle, bright, 0, 1)]}
+
+        for middle, bright, expected in (
+            (.26, .85, "sdr_playback_observed"),
+            (.85, .85, "inconclusive"),
+            (.26, 1.2, "inconclusive"),
+        ):
+            with self.subTest(middle=middle, bright=bright):
+                report = {"runs": {
+                    "sdr": {"desktop_sample": capture(.2, 1), "decoded_color_playback_passed": True},
+                    "pq": {"desktop_sample": capture(middle, bright),
+                           "decoded_color_playback_passed": True},
+                }}
+                hdr_playback.assess_output(report, target)
+                self.assertEqual(report["composition_result"], expected)
+
+
 class EventTests(unittest.TestCase):
     def test_track_color_requires_one_stable_track_and_omits_private_metadata(self):
         expected = {"primaries": "BT2020", "transfer": "SMPTEST2084",

@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; script-src 'nonce-astra-sponsorblock'; media-src 'self'; connect-src 'self'; img-src data:">
+<title>Astra SponsorBlock playback fixture</title>
+<link rel="icon" href="data:,">
+<ytd-watch-flexy video-id="astra000564">
+    <div id="movie_player">
+        <video class="html5-main-video" src="clip.mp4" preload="auto" muted playsinline></video>
+    </div>
+</ytd-watch-flexy>
+<script nonce="astra-sponsorblock">
+'use strict';
+
+const id = 'astra000564';
+const video = document.querySelector('video');
+document.querySelector('#movie_player').getVideoData = () => ({ video_id: id });
+const directSeek = __SEEK_SOURCE__;
+// Bind just the synthetic route inside the production function's scope. The
+// real page, DOM, video, window and TimeRanges stay on the fixture's origin.
+const seek = (location => __SEEK_SOURCE__)(Object.freeze({
+    origin: 'https://www.youtube.com', pathname: '/watch', search: `?v=${id}`,
+}));
+
+const events = [];
+for (const type of ['playing', 'seeking', 'seeked']) {
+    video.addEventListener(type, event => {
+        if (event.isTrusted) events.push({ type, position: video.currentTime });
+    });
+}
+
+class FixtureError extends Error {}
+function check(condition, name) {
+    if (!condition) throw new FixtureError(name);
+}
+
+const close = (measured, expected) => Math.abs(measured - expected) <= 0.075;
+const observations = [];
+let stage = 'ready';
+
+async function until(condition, name) {
+    const deadline = performance.now() + 4500;
+    for (;;) {
+        if (condition()) return;
+        check(!video.error && performance.now() < deadline, name);
+        await new Promise(resolve => setTimeout(resolve, 25));
+    }
+}
+
+async function seekRoundTrip(name, action, target, result, row = null) {
+    stage = name;
+    const before = video.currentTime;
+    const start = events.length;
+    const response = action();
+    check(response.result === result && (response.row ?? null) === row, 'unexpected_seek_result');
+    if (result === 'jumped') {
+        check(close(response.undo?.position, before) && response.undo?.duration === video.duration,
+            'invalid_undo_point');
+    }
+    await until(() => events.slice(start).some(event => event.type === 'seeked') && !video.seeking,
+        'seeked_timeout');
+    const transitions = events.slice(start).filter(event => event.type !== 'playing');
+    check(transitions.length === 2 && transitions[0].type === 'seeking' &&
+        transitions[1].type === 'seeked' && close(transitions[1].position, target), 'incorrect_seek_events');
+    observations.push({ name, before, destination: transitions[1].position, result, row,
+        events: transitions.map(event => event.type) });
+    return response;
+}
+
+async function reject(name, action, result) {
+    stage = name;
+    const start = events.length;
+    const before = video.currentTime;
+    check(action().result === result && video.currentTime === before, 'guard_did_not_reject');
+    await new Promise(resolve => setTimeout(resolve, 50));
+    check(events.length === start && video.currentTime === before, 'guard_changed_playback');
+    observations.push({ name, before, destination: video.currentTime, result, row: null, events: [] });
+}
+
+async function run() {
+    check(window === window.top && location.protocol === 'http:' && location.hostname === '127.0.0.1',
+        'not_top_level_loopback');
+    await until(() => video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA &&
+        video.videoWidth === 320 && video.videoHeight === 180 && close(video.duration, 16) &&
+        video.seekable.length === 1 && video.seekable.start(0) <= 0.075 &&
+        video.seekable.end(0) >= 15.925, 'media_not_ready');
+    const ready = { duration: video.duration, width: video.videoWidth, height: video.videoHeight };
+    const timing = (start, end) => [start, end, video.duration];
+
+    await reject('loopback_guard', () => directSeek(id, 'watch', false, [timing(5, 7)], null),
+        'page_changed');
+    await reject('video_id_guard', () => seek('wrong000000', 'watch', false, [timing(5, 7)], null),
+        'page_changed');
+    await seekRoundTrip('segment_start', () => seek(id, 'watch', false, [timing(5, 7)], null, false, true),
+        5, 'jumped');
+    const end = await seekRoundTrip('selected_end', () => seek(id, 'watch', false, [timing(5, 7)], null),
+        7, 'jumped');
+    await seekRoundTrip('manual_undo', () => seek(id, 'watch', false, [], end.undo), end.undo.position, 'restored');
+
+    const current = await seekRoundTrip('skip_current',
+        () => seek(id, 'watch', true, [timing(4, 6), timing(5, 8)], null), 8, 'jumped', 1);
+    await seekRoundTrip('skip_undo', () => seek(id, 'watch', false, [], current.undo),
+        current.undo.position, 'restored');
+
+    const timings = [timing(4, 6), null, timing(5, 8), timing(8, 10)];
+    const auto = () => seek(id, 'watch', true, timings, null, true);
+    await reject('paused_auto_guard', auto, 'unavailable');
+
+    stage = 'playback';
+    const start = events.length;
+    await video.play();
+    await until(() => !video.paused && !video.seeking && video.currentTime >= 5.2 &&
+        events.slice(start).some(event => event.type === 'playing'), 'playback_did_not_advance');
+    check(video.currentTime < 8, 'left_automatic_segment_before_probe');
+    const automatic = await seekRoundTrip('automatic_skip', auto, 10, 'jumped', 3);
+    await until(() => !video.paused && !video.seeking && video.currentTime >= 10.15,
+        'playback_did_not_continue');
+    const continued = video.currentTime;
+    video.pause();
+    await seekRoundTrip('automatic_undo', () => seek(id, 'watch', false, [], automatic.undo),
+        automatic.undo.position, 'restored');
+    check(video.paused, 'undo_resumed_paused_playback');
+    return { status: 'passed', ready, continued, observed_playing: true, observations };
+}
+
+function report(data) {
+    return fetch('report', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(data) });
+}
+
+run().catch(error => ({ status: 'failed', stage,
+    error: error instanceof FixtureError ? error.message : error.name, observations })).then(report);
+</script>
+</html>

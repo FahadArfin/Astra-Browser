@@ -24,14 +24,20 @@ EXPECTED_RUNNER = {
     "RUNNER_ENVIRONMENT": "github-hosted",
     "RUNNER_OS": "Windows",
     "RUNNER_ARCH": "X64",
-    "ImageOS": "win22",
+}
+WINDOWS_RUNNERS = {
+    "clipboard": ("win22", "20348", "2022"),
+    "ime": ("win25", "26100", "2025"),
 }
 
 
 def valid_runner_context(env, *, scope="clipboard"):
+    runner = WINDOWS_RUNNERS.get(scope)
     commit = env.get("GITHUB_SHA", "")
     return (
-        all(env.get(key) == value for key, value in EXPECTED_RUNNER.items())
+        runner is not None
+        and env.get("ImageOS") == runner[0]
+        and all(env.get(key) == value for key, value in EXPECTED_RUNNER.items())
         and env.get("ASTRA_DESKTOP_SCOPE") == scope
         and re.fullmatch(r"[1-9][0-9]{0,17}", env.get("GITHUB_RUN_ID", "")) is not None
         and re.fullmatch(r"[0-9a-f]{40}", commit) is not None
@@ -42,7 +48,8 @@ def valid_runner_context(env, *, scope="clipboard"):
 
 def require_hosted_candidate(candidate, *, scope="clipboard"):
     if os.name != "nt" or ctypes.sizeof(w.HANDLE) != 8 or not valid_runner_context(os.environ, scope=scope):
-        raise SmokeFailure(f"Hosted {scope} requires the public Windows 2022 workflow on main")
+        raise SmokeFailure(f"Hosted {scope} requires the public Windows desktop workflow on main")
+    _, build, server_version = WINDOWS_RUNNERS[scope]
     workspace = Path(os.environ.get("GITHUB_WORKSPACE", "")).resolve(strict=True)
     if workspace != Path(__file__).resolve().parents[1] or candidate != workspace / "candidate" / "astra.exe":
         raise SmokeFailure(f"Hosted {scope} requires the exact workflow candidate")
@@ -63,14 +70,16 @@ $machine = Get-CimInstance Win32_ComputerSystem
 $os = Get-CimInstance Win32_OperatingSystem
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 if ($machine.Manufacturer -cne 'Microsoft Corporation' -or $machine.Model -cne 'Virtual Machine' -or
-    $machine.PartOfDomain -or $os.BuildNumber -cne '20348' -or $os.ProductType -ne 3 -or
+    $machine.PartOfDomain -or $os.BuildNumber -cne 'ASTRA_RUNNER_BUILD' -or $os.ProductType -ne 3 -or
     $identity.Name -ine "$($machine.Name)\runneradmin") { exit 1 }
-"""
+""".replace("ASTRA_RUNNER_BUILD", build)
     result = subprocess.run(
         [str(powershell), "-NoProfile", "-NonInteractive", "-Command", probe],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         timeout=10, check=False,
     )
     if result.returncode != 0:
-        raise SmokeFailure(f"Hosted {scope} requires the dedicated unjoined Windows Server 2022 VM account")
+        raise SmokeFailure(
+            f"Hosted {scope} requires the dedicated unjoined Windows Server {server_version} VM account"
+        )
     return powershell

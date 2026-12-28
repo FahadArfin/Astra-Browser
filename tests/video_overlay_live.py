@@ -40,10 +40,12 @@ async function playFixture() {
     return !video.paused;
 }
 function sampleFixture() {
+    const rect = video.getBoundingClientRect();
     return {
         visible: !document.hidden,
         playing: !video.paused && !video.ended && !video.error && video.readyState >= 2,
         size: [video.videoWidth, video.videoHeight],
+        videoPixels: [rect.width * devicePixelRatio, rect.height * devicePixelRatio],
         frames,
         seconds: video.currentTime,
         dropped: video.getVideoPlaybackQuality().droppedVideoFrames,
@@ -118,24 +120,38 @@ def trace_interval(browser, pid, sample_interval):
     return trace.summary(), sample
 
 
-def observe_playback(job, hwnd, page, visible_display, observe_media):
+def observe_playback(job, hwnd, page, report, observe_media):
     def snapshot():
         result = page.call("Runtime.evaluate", {
             "expression": "sampleFixture()", "returnByValue": True,
         }, observe=observe_media)
         return result["result"]["value"]
 
+    visible_display = report["desktop"] == "visible_display"
+    native_fullscreen = report["layout"] == "native_fullscreen"
+    size = report["fixture_size_px"]
+    fullscreen_bounds = job.api.monitor_bounds(hwnd) if native_fullscreen else None
+
+    def fills_same_monitor():
+        return (fullscreen_bounds is not None and job.api.bounds(hwnd) == fullscreen_bounds
+                and job.api.monitor_bounds(hwnd) == fullscreen_bounds)
+
     foreground = not visible_display or job.api.foreground() == hwnd
+    fills_monitor = fills_same_monitor() if native_fullscreen else None
     start = snapshot()
     deadline = time.monotonic() + PLAYBACK_SECONDS
     while (remaining := deadline - time.monotonic()) > 0:
         if visible_display and job.api.foreground() != hwnd:
             foreground = False
+        if fills_monitor and not fills_same_monitor():
+            fills_monitor = False
         time.sleep(min(0.1, remaining))
     end = snapshot()
     return {
-        "visible_playing_1080p": all(s["visible"] and s["playing"] and s["size"] == [1920, 1080]
-                                     for s in (start, end)),
+        "visible_playing_fixture": all(s["visible"] and s["playing"] and s["size"] == size
+                                       for s in (start, end)),
+        "native_window_fills_monitor": fills_monitor and fills_same_monitor(),
+        "video_surface_px": [start["videoPixels"], end["videoPixels"]],
         "native_window_in_foreground": foreground and job.api.foreground() == hwnd if visible_display else None,
         "frames_advanced": end["frames"] - start["frames"],
         "media_seconds_advanced": end["seconds"] - start["seconds"],
@@ -161,6 +177,21 @@ def exercise(job, port, url, report):
         if not runner.wait_for(lambda: page.evaluate("typeof playFixture === 'function'"), 3):
             raise DiagnosticError("The local single-video fixture did not initialize")
 
+        windowed_bounds = None
+        if report["layout"] == "native_fullscreen":
+            windowed_bounds = job.api.bounds(hwnd)
+            monitor_bounds = job.api.monitor_bounds(hwnd)
+            if not windowed_bounds or not monitor_bounds or windowed_bounds == monitor_bounds:
+                raise DiagnosticError("The disposable fixture must start in a window smaller than its monitor")
+            if list(monitor_bounds[2:]) != report["fixture_size_px"]:
+                raise DiagnosticError("The fixture size does not match its monitor")
+            job.key(hwnd, 0x7A)  # F11, posted only to the job-owned Astra frame.
+            if not runner.wait_for(lambda: job.api.bounds(hwnd) == monitor_bounds, 4):
+                raise DiagnosticError("The disposable Astra frame did not fill its monitor")
+            # The fullscreen origin notice is visible for four seconds. Wait
+            # before sampling the video with no host notification covering it.
+            time.sleep(4.5)
+
         report["blank"], _ = trace_interval(browser, gpu_pid, lambda: time.sleep(0.5))
         players = {}
 
@@ -175,8 +206,12 @@ def exercise(job, port, url, report):
             raise DiagnosticError("The synthetic video did not start")
         time.sleep(0.6)
         report["video"], report["playback"] = trace_interval(
-            browser, gpu_pid, lambda: observe_playback(job, hwnd, page, visible_display, observe_media),
+            browser, gpu_pid, lambda: observe_playback(job, hwnd, page, report, observe_media),
         )
+        if windowed_bounds is not None:
+            job.key(hwnd, 0x7A)
+            if not runner.wait_for(lambda: job.api.bounds(hwnd) == windowed_bounds, 4):
+                raise DiagnosticError("The disposable Astra frame did not return to its original bounds")
         page.call("Media.disable", observe=observe_media)
         report["stable_d3d11_platform_decoder"] = list(players.values()) == [DECODER]
         require_owned(job, port)
@@ -210,11 +245,17 @@ def assess(report):
         return "incomplete"
     if (blank["trace_data_loss"] or video["trace_data_loss"] or blank["swap_chain_present_events"]
             or blank["unpaired_statistics"] or not report["stable_d3d11_platform_decoder"]
-            or not playback["visible_playing_1080p"] or playback["frames_advanced"] < 2
+            or not playback["visible_playing_fixture"] or playback["frames_advanced"] < 2
             or playback["media_seconds_advanced"] < 2.5):
         return "inconclusive"
     if report["desktop"] != "visible_display" or playback["native_window_in_foreground"] is not True:
         return "inconclusive"
+    if report["layout"] == "native_fullscreen":
+        if not playback["native_window_fills_monitor"] or not all(
+            all(abs(pixel - target) < 1 for pixel, target in zip(size, report["fixture_size_px"]))
+            for size in playback["video_surface_px"]
+        ):
+            return "inconclusive"
     modes = Counter()
     for counts in video["statistics_by_swap_chain_format"].values():
         modes.update(counts)
@@ -232,19 +273,33 @@ def main():
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--visible-display", action="store_true",
                         help="Run the fixture in the foreground on a dedicated test display/session")
+    parser.add_argument("--native-fullscreen", action="store_true",
+                        help="Use Astra's native F11 fullscreen with a display-sized clip")
+    parser.add_argument("--size", nargs=2, type=int, metavar=("WIDTH", "HEIGHT"),
+                        help="Override the native fullscreen clip's physical size")
     args = parser.parse_args()
     if sys.platform != "win32" or not args.exe.is_file() or args.exe.name.casefold() != "astra.exe":
         parser.error("Use an existing Windows Astra.exe")
     if not args.ffmpeg or not args.ffmpeg.is_file():
         parser.error("Supply --ffmpeg pointing to FFmpeg with libx264")
+    if args.size and not args.native_fullscreen:
+        parser.error("--size requires --native-fullscreen")
+    size = [1920, 1080]
+    if args.native_fullscreen:
+        api = runner.Windows()
+        size = args.size or [api.screen_metric(0), api.screen_metric(1)]
+        if any(value < 2 or value % 2 for value in size):
+            parser.error("The H.264 fixture requires positive even dimensions")
     args.out.mkdir(parents=True, exist_ok=True)
     exe = args.exe.resolve()
     report = {"utc": datetime.now(timezone.utc).isoformat(), "exe_sha256": playback.digest(exe),
               "desktop": "visible_display" if args.visible_display else "private_desktop",
-              "status": "incomplete"}
+              "layout": "native_fullscreen" if args.native_fullscreen else "windowed",
+              "fixture_size_px": size, "status": "incomplete"}
     try:
         with tempfile.TemporaryDirectory(prefix="astra-overlay-media-") as folder:
-            clip, report["fixture"] = playback.generate(args.ffmpeg, 1080, Path(folder), "autoplay")
+            width, height = size
+            clip, report["fixture"] = playback.generate(args.ffmpeg, height, Path(folder), "autoplay", width=width)
             if args.visible_display:
                 run(exe, clip, None, report)
             else:

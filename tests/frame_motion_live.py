@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 
 from frame_effects_live import FrameBrowser, FrameProbe, physical_pixels
 from frame_motion_samples import solid_color
@@ -107,6 +108,7 @@ class HostedMotionInput(WheelInput):
         gdi = ctypes.WinDLL("gdi32", use_last_error=True)
         self.get_dc = bind(self.user, "GetDC", w.HDC, w.HWND)
         self.release_dc = bind(self.user, "ReleaseDC", ctypes.c_int, w.HWND, w.HDC)
+        self.get_pixel = bind(gdi, "GetPixel", w.DWORD, w.HDC, ctypes.c_int, ctypes.c_int)
         self.bitblt = bind(gdi, "BitBlt", w.BOOL, w.HDC, ctypes.c_int, ctypes.c_int,
                           ctypes.c_int, ctypes.c_int, w.HDC, ctypes.c_int, ctypes.c_int, w.DWORD)
 
@@ -166,18 +168,12 @@ class HostedMotionInput(WheelInput):
                 previous = None
                 raise win_error("SelectObject for hosted screen sample")
 
-            def sample():
-                if (probe.title.bounds(probe.frame) != frame_bounds
-                        or self.foreground() != probe.frame
-                        or not all(self.hit(corner) == probe.frame for corner in corners)):
-                    raise SmokeFailure("The chrome paint patch is no longer within the exposed owned frame")
+            def read_dib():
                 srccopy = 0x00CC0020
                 if not self.bitblt(dc, 0, 0, width, height, screen, origin_x + left, origin_y + top, srccopy):
                     raise win_error("BitBlt for hosted chrome patch")
                 if not native.flush():
                     raise win_error("GdiFlush for hosted chrome patch")
-                if self.foreground() != probe.frame:
-                    raise SmokeFailure("Astra lost foreground ownership during the screen capture")
                 buffer = ctypes.string_at(pixels, byte_count)
 
                 def rgb(offset):
@@ -186,7 +182,56 @@ class HostedMotionInput(WheelInput):
 
                 return [solid_color([rgb(offset) for offset in strip]) for strip in offsets]
 
-            yield sample
+            screen_strips = [[(origin_x + x, origin_y + y) for x, y in strip] for strip in strips]
+
+            def read_pixels():
+                def rgb(x, y):
+                    color = self.get_pixel(screen, x, y)
+                    if color == 0xFFFFFFFF:
+                        raise OSError("GetPixel could not read the hosted chrome patch")
+                    return color & 255, color >> 8 & 255, color >> 16 & 255
+
+                return [solid_color([rgb(x, y) for x, y in strip]) for strip in screen_strips]
+
+            def sample(read):
+                if (probe.title.bounds(probe.frame) != frame_bounds
+                        or self.foreground() != probe.frame
+                        or not all(self.hit(corner) == probe.frame for corner in corners)):
+                    raise SmokeFailure("The chrome paint patch is no longer within the exposed owned frame")
+                colors = read()
+                if self.foreground() != probe.frame:
+                    raise SmokeFailure("Astra lost foreground ownership during the screen capture")
+                return colors
+
+            def timed_sample(read):
+                began = time.perf_counter()
+                colors = sample(read)
+                return colors, round((time.perf_counter() - began) * 1000, 2)
+
+            capture = {"backend": "BitBlt", "comparison": []}
+            read = read_dib
+            # A tiny patch can be cheaper to sample directly on systems where
+            # BitBlt waits for desktop readback. Keep the same strips and check
+            # that direct reads agree with two independent screen snapshots.
+            try:
+                before, first_ms = timed_sample(read_dib)
+                first, second_ms = timed_sample(read_pixels)
+                second, third_ms = timed_sample(read_pixels)
+                after, fourth_ms = timed_sample(read_dib)
+                capture["comparison"] = [
+                    {"backend": "BitBlt", "ms": first_ms},
+                    {"backend": "GetPixel", "ms": second_ms},
+                    {"backend": "GetPixel", "ms": third_ms},
+                    {"backend": "BitBlt", "ms": fourth_ms},
+                ]
+                if (before == first == second == after and any(color is not None for color in before)
+                        and max(second_ms, third_ms) < min(8, first_ms, fourth_ms)):
+                    read = read_pixels
+                    capture["backend"] = "GetPixel"
+            except OSError as error:
+                capture["comparison_error"] = str(error)
+
+            yield (lambda: sample(read)), capture
         finally:
             if previous:
                 native.select_object(dc, previous)

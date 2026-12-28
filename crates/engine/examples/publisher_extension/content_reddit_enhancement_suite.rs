@@ -18,7 +18,7 @@ use webview2_com::{
     Microsoft::Web::WebView2::Win32::ICoreWebView2ExecuteScriptCompletedHandler,
 };
 use windows::{
-    core::{w, Result as WinResult, HSTRING},
+    core::{w, Result as WinResult, HSTRING, PCWSTR},
     Win32::Foundation::RECT,
 };
 
@@ -28,6 +28,7 @@ const PAYLOAD_SHA256: &str = "6a0b1d5c10f7b5f4117fb8d01af32f7a341953564d5c765bf4
 const ROOT: &str = "https://old.reddit.com/r/astra_extension_fixture/";
 const FILTER: &str = "https://old.reddit.com/r/astra_extension_fixture/*";
 const KEYBOARD_OFF: &str = "keyboard-off";
+const KEYBOARD_OFF_AFTER_RESTART: &str = "keyboard-off-after-restart";
 const KEYBOARD_RESTORED: &str = "keyboard-restored";
 const CHECK_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -56,6 +57,11 @@ const PAGE: &str = r##"<!doctype html>
 </div>
 </main>
 <script>
+window.addEventListener("keydown", event => {
+    if (event.isTrusted && (event.key === "j" || event.key === "k")) {
+        document.getElementById("fixture").dataset.capturedKey = event.key;
+    }
+}, true);
 document.addEventListener("keydown", event => {
     if (!event.isTrusted || (event.key !== "j" && event.key !== "k")) return;
     const fixture = document.getElementById("fixture");
@@ -87,8 +93,10 @@ pub(super) fn pin_package(folder: &Path) -> Result<Vec<File>, String> {
 
 fn document(uri: &str) -> Option<&'static str> {
     let phase = uri.strip_prefix(ROOT)?.strip_prefix("?phase=")?;
-    (matches!(phase, KEYBOARD_OFF | KEYBOARD_RESTORED)
-        || Visit::ALL.into_iter().any(|visit| visit.route() == phase))
+    (matches!(
+        phase,
+        KEYBOARD_OFF | KEYBOARD_OFF_AFTER_RESTART | KEYBOARD_RESTORED
+    ) || Visit::ALL.into_iter().any(|visit| visit.route() == phase))
     .then_some(PAGE)
 }
 
@@ -205,25 +213,38 @@ pub(in super::super) fn send_key(view: &View, key: char, deadline: Instant) -> R
             args["text"] = json!(key);
             args["unmodifiedText"] = json!(key);
         }
-        let (tx, rx) = mpsc::channel();
-        let completed =
-            CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |status, _| {
-                let _ = tx.send(status);
-                Ok(())
-            }));
-        // SAFETY: This worker alone owns the hidden diagnostic controller.
-        unsafe {
-            view.core.CallDevToolsProtocolMethod(
-                w!("Input.dispatchKeyEvent"),
-                &HSTRING::from(args.to_string()),
-                &completed,
-            )
-        }
-        .map_err(|error| format!("Send the RES diagnostic key: {error}"))?;
-        super::super::wait(&rx, deadline, "deliver the RES diagnostic key")?
-            .map_err(|error| format!("Deliver the RES diagnostic key: {error}"))?;
+        call_protocol(
+            view,
+            w!("Input.dispatchKeyEvent"),
+            &HSTRING::from(args.to_string()),
+            "deliver the RES diagnostic key",
+            deadline,
+        )?;
     }
     Ok(())
+}
+
+fn call_protocol(
+    view: &View,
+    method: PCWSTR,
+    args: &HSTRING,
+    operation: &str,
+    deadline: Instant,
+) -> Result<(), String> {
+    let (tx, rx) = mpsc::channel();
+    let completed =
+        CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |status, _| {
+            let _ = tx.send(status);
+            Ok(())
+        }));
+    // SAFETY: This worker alone owns the diagnostic controller on this STA.
+    unsafe {
+        view.core
+            .CallDevToolsProtocolMethod(method, args, &completed)
+    }
+    .map_err(|error| format!("Could not {operation}: {error}"))?;
+    super::super::wait(&rx, deadline, operation)?
+        .map_err(|error| format!("Could not {operation}: {error}"))
 }
 
 pub(in super::super) fn check_options(
@@ -275,7 +296,21 @@ pub(in super::super) fn disable_keyboard_for_restart(
     Ok(())
 }
 
-pub(in super::super) fn verify_keyboard_after_restart(
+pub(in super::super) fn verify_keyboard_disabled_after_restart(
+    view: &View,
+    id: &str,
+    deadline: Instant,
+) -> Result<(), String> {
+    // Keep the controller active while its native owner stays hidden.
+    // SAFETY: The resumed worker owns both the fixed fixture and the controller on this STA.
+    unsafe { view.controller.SetIsVisible(true) }
+        .map_err(|error| format!("Activate the resumed RES fixture controller: {error}"))?;
+    check_keyboard_fixture(view, KEYBOARD_OFF_AFTER_RESTART, id, false, deadline)?;
+    println!("Verified RES left J unhandled on the fixture after restart.");
+    Ok(())
+}
+
+pub(in super::super) fn restore_keyboard_after_restart(
     view: &View,
     panel: Panel,
     id: &str,
@@ -285,9 +320,7 @@ pub(in super::super) fn verify_keyboard_after_restart(
     let url = options_url(id, pages)?;
     select_module_setting(&panel, &url, "keyboardNav", deadline)?;
     read_module_setting(&panel, &url, "keyboardNav", false, deadline)?;
-    check_keyboard_fixture(view, KEYBOARD_OFF, id, false, deadline)?;
-    println!("Verified RES reopened with keyboard navigation off and left J unhandled.");
-
+    println!("Verified RES reopened with keyboard navigation off in its options and storage.");
     change_module_setting(&panel, &url, "keyboardNav", false, deadline)?;
     drop(panel);
     check_keyboard_fixture(view, KEYBOARD_RESTORED, id, true, deadline)?;
@@ -308,7 +341,57 @@ fn check_keyboard_fixture(
             (() => {{ {NAVBAR} }})();"#,
     );
     load_fixture(view, phase, &check, deadline)?;
-    verify_selection(view, phase, enabled, deadline)
+    if matches!(phase, KEYBOARD_OFF_AFTER_RESTART | KEYBOARD_RESTORED) {
+        // Scope focus emulation to the committed local fixture and avoid desktop focus changes.
+        call_protocol(
+            view,
+            w!("Emulation.setFocusEmulationEnabled"),
+            &HSTRING::from(r#"{"enabled":true}"#),
+            "enable focus emulation for the RES keyboard fixture",
+            deadline,
+        )?;
+    }
+    verify_selection(view, phase, enabled, deadline).map_err(|error| {
+        let state = keyboard_fixture_state(view, phase, deadline);
+        format!("RES {phase}: {error} Fixture state: {state}")
+    })
+}
+
+fn keyboard_fixture_state(view: &View, phase: &str, deadline: Instant) -> String {
+    let script = HSTRING::from(format!(
+        r##"(() => {{
+            if (location.href !== "{ROOT}?phase={phase}") return null;
+            const fixture = document.getElementById("fixture");
+            if (!fixture) return null;
+            return {{
+                focused: document.hasFocus(),
+                visibility: document.visibilityState,
+                activeElement: document.activeElement?.tagName,
+                capturedKey: fixture.dataset.capturedKey ?? null,
+                key: fixture.dataset.key ?? null,
+                handled: fixture.dataset.handled ?? null,
+                selected: Array.from(
+                    fixture.querySelectorAll("#siteTable > .thing.res-selected"),
+                    entry => entry.id
+                )
+            }};
+        }})()"##,
+    ));
+    let (tx, rx) = mpsc::channel();
+    let handler = ExecuteScriptCompletedHandler::create(Box::new(move |status, value| {
+        let _ = tx.send(status.map(|()| value));
+        Ok(())
+    }));
+    // SAFETY: This expression reads fixed state on the exact local fixture URL.
+    let result = unsafe { view.core.ExecuteScript(&script, &handler) };
+    if result.is_err() {
+        return "unavailable".into();
+    }
+    let deadline = deadline.min(Instant::now() + Duration::from_millis(500));
+    match super::super::wait(&rx, deadline, "read the RES keyboard fixture state") {
+        Ok(Ok(state)) => state,
+        _ => "unavailable".into(),
+    }
 }
 
 fn select_module_setting(
@@ -446,7 +529,13 @@ mod tests {
 
     #[test]
     fn serves_only_explicit_res_test_phases_at_the_fixture_origin() {
-        for phase in ["baseline", "installed", KEYBOARD_OFF, KEYBOARD_RESTORED] {
+        for phase in [
+            "baseline",
+            "installed",
+            KEYBOARD_OFF,
+            KEYBOARD_OFF_AFTER_RESTART,
+            KEYBOARD_RESTORED,
+        ] {
             assert!(document(&format!("{ROOT}?phase={phase}")).is_some());
         }
         for uri in [

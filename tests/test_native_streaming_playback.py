@@ -288,6 +288,31 @@ class MemorySummaryTests(unittest.TestCase):
             row = normalize({**baseline, "networkBuffers": counters}, False, 0)
             self.assertNotIn("network_buffers", row)
 
+    def test_append_memory_counters_are_optional_and_typed(self):
+        baseline = {"event": "sample"}
+        unbounded = {
+            **baseline,
+            "appendMemory": {
+                "retainedBytes": 0, "peakRetainedBytes": 8192,
+                "limitBytes": None, "rejectedAppends": 0,
+                "url": "https://example.test/private",
+            },
+        }
+        self.assertNotIn("append_memory", normalize(baseline, False, 0))
+        self.assertNotIn("append_memory", normalize(unbounded, True, 0))
+        self.assertEqual(normalize(unbounded, False, 0)["append_memory"], {
+            "retainedBytes": 0, "peakRetainedBytes": 8192,
+            "limitBytes": None, "rejectedAppends": 0,
+        })
+        partial = {**baseline, "appendMemory": {
+            "retainedBytes": True, "peakRetainedBytes": 2**53,
+            "limitBytes": 1048576, "rejectedAppends": -1,
+        }}
+        self.assertEqual(normalize(partial, False, 0)["append_memory"], {"limitBytes": 1048576})
+        for counters in (None, [], {"retainedBytes": "0"}, {"limitBytes": None}):
+            row = normalize({**baseline, "appendMemory": counters}, False, 0)
+            self.assertNotIn("append_memory", row)
+
 
 if __name__ == "__main__":
     unittest.main()

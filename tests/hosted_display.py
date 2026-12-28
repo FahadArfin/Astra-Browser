@@ -27,7 +27,6 @@ HCF_HIGHCONTRASTON = 0x0001
 HCF_AVAILABLE = 0x0002
 HCF_HOTKEYAVAILABLE = 0x0040
 HCF_OPTION_NOTHEMECHANGE = 0x1000
-SPIF_UPDATEINIFILE = 0x0001
 SPIF_SENDCHANGE = 0x0002
 CONTRAST_CAPTURES = {
     "system_before", "light_regular", "dark_regular", "light_compact", "dark_compact", "system_compact",
@@ -144,14 +143,13 @@ class Preferences:
         if not self.set_colors(size, indices, colors):
             raise Unavailable(f"SetSysColors failed with Windows error {ctypes.get_last_error()}")
 
-    def set_contrast(self, state, *, persist=False):
+    def set_contrast(self, state):
         # An empty buffer is the original default when the fresh account has no scheme.
         scheme = ctypes.create_unicode_buffer(state.scheme or "")
         info = HighContrast(size=ctypes.sizeof(HighContrast),
                             flags=state.flags & ~(HCF_HOTKEYAVAILABLE | HCF_OPTION_NOTHEMECHANGE),
                             scheme=ctypes.cast(scheme, ctypes.c_void_p))
-        flags = SPIF_SENDCHANGE | (SPIF_UPDATEINIFILE if persist else 0)
-        self.spi("SPI_SETHIGHCONTRAST", SPI_SETHIGHCONTRAST, info.size, ctypes.byref(info), flags)
+        self.spi("SPI_SETHIGHCONTRAST", SPI_SETHIGHCONTRAST, info.size, ctypes.byref(info), SPIF_SENDCHANGE)
 
     def set_animation(self, enabled):
         # The getter takes a BOOL pointer. The setter takes the BOOL value in pvParam.
@@ -241,8 +239,8 @@ def wait_for_appearance(read, expected, description):
 
 
 def verify_contrast_theme(settings, probe, result):
-    # The server image may start with no named scheme and ignore a theme launch.
-    # Use the accessibility API with the Windows-installed contrast scheme.
+    # A fresh runner can expose no default scheme. Keep that preference intact
+    # and use the installed theme's colors for the temporary native palette.
     windows = Path(os.environ["SystemRoot"]).resolve(strict=True)
     resources = windows / "Resources"
     app_themes = (Path(os.environ["LOCALAPPDATA"]) / "Microsoft/Windows/Themes").resolve()
@@ -256,7 +254,8 @@ def verify_contrast_theme(settings, probe, result):
     scheme, palette = contrast_theme_settings(contrast_theme)
     before = settings.contrast(), settings.palette(ACCESSIBILITY_PALETTE)
     before_animation = settings.animation()
-    result["native_original"] = {"high_contrast": before[0].enabled, "palette": before[1],
+    result["native_original"] = {"high_contrast": before[0].enabled, "flags": before[0].flags,
+                                 "scheme": before[0].scheme, "palette": before[1],
                                  "animation_effects": before_animation}
     if before[0].enabled:
         raise Unavailable("Windows changed contrast preferences before the probe started")
@@ -268,10 +267,10 @@ def verify_contrast_theme(settings, probe, result):
 
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, CONTRAST_KEY, 0, winreg.KEY_READ | winreg.KEY_SET_VALUE) as key:
         schemes = saved_contrast_schemes(key)
-        result["activation"] = {"scheme": scheme, "palette_source": contrast_theme.name,
-                                "method": "SPI_SETHIGHCONTRAST"}
+        result["activation"] = {"palette_name": scheme, "palette_source": contrast_theme.name,
+                                "method": "SPI_SETHIGHCONTRAST", "update_user_profile": False}
         try:
-            settings.set_contrast(Contrast(before[0].flags | HCF_HIGHCONTRASTON, scheme), persist=True)
+            settings.set_contrast(Contrast(before[0].flags | HCF_HIGHCONTRASTON, before[0].scheme))
             wait_for_appearance(lambda: settings.contrast().enabled, True, "the native high contrast flag")
             if settings.palette(ACCESSIBILITY_PALETTE) != palette:
                 # The desktop shell can leave colors at the baseline. Apply
@@ -292,25 +291,30 @@ def verify_contrast_theme(settings, probe, result):
             result["restored"] = False
             try:
                 try:
-                    restore_if_changed(settings.contrast, lambda state: settings.set_contrast(state, persist=True),
-                                       before[0])
+                    restore_if_changed(settings.contrast, settings.set_contrast, before[0])
                     if registered_theme().resolve(strict=True) != original:
                         apply_theme(windows, original)
                     wait_for_appearance(lambda: settings.contrast().enabled, False, "the original contrast flag")
                     if settings.palette(ACCESSIBILITY_PALETTE) != before[1]:
                         settings.set_palette(before[1])
-                    wait_for_appearance(read_appearance, (False, before[1]), "the original Windows palette")
                 finally:
                     try:
                         restore_contrast_schemes(key, schemes)
                     finally:
                         restore_if_changed(settings.animation, settings.set_animation, before_animation)
-                if (settings.contrast(), settings.palette(ACCESSIBILITY_PALETTE)) != before:
-                    raise RuntimeError("Windows did not restore the original accessibility preferences")
-                if settings.animation() != before_animation:
-                    raise RuntimeError("Windows did not restore the original animation preference")
-                if registered_theme().resolve(strict=True) != original or saved_contrast_schemes(key) != schemes:
-                    raise RuntimeError("Windows did not restore the original theme and remembered contrast scheme")
+
+                def read_restored():
+                    contrast = settings.contrast()
+                    appearance = {"high_contrast": contrast.enabled, "flags": contrast.flags,
+                                  "scheme": contrast.scheme, "palette": settings.palette(ACCESSIBILITY_PALETTE),
+                                  "animation_effects": settings.animation()}
+                    result["native_after_restore"] = appearance
+                    result["theme_restored"] = registered_theme().resolve(strict=True) == original
+                    result["registry_restored"] = saved_contrast_schemes(key) == schemes
+                    return appearance, result["theme_restored"], result["registry_restored"]
+
+                wait_for_appearance(read_restored, (result["native_original"], True, True),
+                                    "the original contrast flags, scheme, palette, animation and theme settings")
             except (OSError, RuntimeError, subprocess.SubprocessError) as error:
                 raise RuntimeError(f"Restoring the original Windows theme failed: {error}") from error
             result["restored"] = True
@@ -450,7 +454,7 @@ def main():
     try:
         settings = Preferences()
         for case, contrast_on in (
-            ("appearance_contrast", True), ("reduced_motion_live", False), ("web_motion_reduced", False),
+            ("reduced_motion_live", False), ("web_motion_reduced", False), ("appearance_contrast", True),
         ):
             record = results[case] = {"status": "failed"}
 

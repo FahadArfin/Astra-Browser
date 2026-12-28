@@ -538,10 +538,12 @@ class FrameProbe:
 
         def measure(name, strips, enter, leave, active):
             points = [[(x + offset_x, y + offset_y) for x, y in strip] for strip in strips]
-            capture = pointer.color_sampler(self, points) if pointer else nullcontext()
-            with capture as live_sample:
+            capture = pointer.color_sampler(self, points) if pointer else nullcontext((None, None))
+            with capture as (live_sample, diagnostics):
                 self.measure_motion(result, name, points, enter, leave, reduced,
                                     active=active, live_sample=live_sample)
+                if diagnostics is not None:
+                    result[name]["capture_backend"] = diagnostics
 
         try:
             with client_for(self.smoke, self.frame) as client:
@@ -615,9 +617,18 @@ class FrameProbe:
             "capture_strips_px": points,
             "attempts": [],
         }
-        capture_flags = (None, None, None) if live_sample else (PW_RENDERFULLCONTENT, 0, PW_RENDERFULLCONTENT)
-        for flags in capture_flags:
+        if live_sample and not reduced:
+            # The first screen read can occupy several compositor intervals.
+            # Retry at different phases while requiring every successful
+            # attempt to show the full in/out cycle on one strip.
+            plans = [(None, delay) for delay in (0, 12, 24, 36, 48, 16, 32, 44)]
+        else:
+            capture_flags = (None, None, None) if live_sample else (PW_RENDERFULLCONTENT, 0, PW_RENDERFULLCONTENT)
+            plans = [(flags, 0) for flags in capture_flags]
+        for flags, initial_delay_ms in plans:
             attempt = {"flags": flags}
+            if live_sample:
+                attempt["initial_capture_delay_ms"] = initial_delay_ms
             entry["attempts"].append(attempt)
 
             def sample():
@@ -635,6 +646,8 @@ class FrameProbe:
                 began = time.perf_counter()
                 action()
                 dispatch_ms = (time.perf_counter() - began) * 1000
+                if initial_delay_ms > dispatch_ms:
+                    time.sleep((initial_delay_ms - dispatch_ms) / 1000)
                 samples = []
                 capture_times = []
                 # Astra's chrome fade lasts 100 ms. Poll through the endpoint

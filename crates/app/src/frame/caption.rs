@@ -3,6 +3,20 @@
 //! double-click, the taskbar title and the standard window commands.
 use super::*;
 
+pub(super) unsafe fn suppress_native_paint(hwnd: HWND) {
+    let flags = WTNCA_NODRAWCAPTION | WTNCA_NODRAWICON;
+    let options = WTA_OPTIONS {
+        dwFlags: flags,
+        dwMask: flags,
+    };
+    SetWindowThemeAttribute(
+        hwnd,
+        WTA_NONCLIENT,
+        std::ptr::from_ref(&options).cast(),
+        size_of::<WTA_OPTIONS>() as u32,
+    );
+}
+
 unsafe fn resize_frame(dpi: u32) -> SIZE {
     let padding = GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
     SIZE {

@@ -94,6 +94,7 @@ pub(super) fn install(
                 let document = super::DocumentStamp {
                     navigation: Rc::downgrade(&navigation),
                     revision: navigation.revision.get(),
+                    committed: false,
                 };
                 let eligible = || document.is_current() && !super::View::screen_sharing_paused();
                 if !eligible()

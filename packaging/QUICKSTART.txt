@@ -35,11 +35,11 @@ Optional native streaming
 
 WebRust2 MSE is an experimental player for public test videos. It runs
 outside a browser security sandbox. Do not sign in or use confidential URLs.
-Use the separate WebRust2 MSE 0.1.5 release with Astra 0.1.19. Extract Astra
+Use the separate WebRust2 MSE 0.1.8 release with Astra 0.1.19. Extract Astra
 to a fresh folder on a local drive. Verify the MSE ZIP, then use the MSE
 installer in x64 PowerShell 7.3 or later. Pass -AstraDirectory with the
 folder containing this astra.exe.
-https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.5
+https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.8
 
 Press Ctrl+Shift+F9 in a regular blank Astra window to paste a YouTube video
 or Twitch channel URL. You can type the link in the address bar and press

@@ -32,8 +32,8 @@ use windows_sys::Win32::{
 
 // Set a pin only after reviewing and testing the corresponding host release.
 const MSE_SHA256: Option<[u8; 32]> = Some([
-    0xbe, 0x4b, 0x85, 0xe9, 0x8a, 0x77, 0xcf, 0xe7, 0x7e, 0xb9, 0xbd, 0x62, 0x56, 0xd3, 0x76, 0xd5,
-    0x54, 0x72, 0xde, 0xfe, 0xc0, 0x4a, 0x30, 0x55, 0xac, 0x31, 0xf7, 0x2c, 0x13, 0x35, 0x1b, 0xf7,
+    0x5e, 0xcf, 0xe9, 0x54, 0x7e, 0xe6, 0x86, 0x13, 0x0a, 0xa0, 0xcc, 0xc3, 0x2a, 0xe4, 0xf6, 0xa9,
+    0xa2, 0xa3, 0x3f, 0x3a, 0x1f, 0xb5, 0x5c, 0x63, 0xa2, 0x80, 0xca, 0x2e, 0xdd, 0x74, 0xe2, 0xa3,
 ]);
 const MSE_RUNTIME: Option<&str> = Some(include_str!("mse-runtime.sha256"));
 const GECKO_SHA256: Option<[u8; 32]> = Some([
@@ -143,6 +143,13 @@ pub(super) fn launch(engine: Engine, url: &str) -> Result<HostProcess, String> {
         // environment values to the isolated player.
         if env::var_os("WEBRUST2_STARTUP_GC").as_deref() != Some(std::ffi::OsStr::new("0")) {
             command.env("WEBRUST2_STARTUP_GC", "1");
+        }
+        // Share an eligible D3D11 converter texture with ANGLE. The verified
+        // player falls back to its owned texture when sharing is unavailable.
+        if env::var_os("WEBRUST2_ANGLE_CONVERTER_SHARE").as_deref()
+            != Some(std::ffi::OsStr::new("0"))
+        {
+            command.env("WEBRUST2_ANGLE_CONVERTER_SHARE", "1");
         }
     }
     command.arg(player.as_deref().unwrap_or(url));
