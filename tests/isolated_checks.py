@@ -1,7 +1,8 @@
 """Run short Astra checks in individual, non-input Windows desktops.
 
 The parent owns a kill-on-close job per script. The child confirms its assigned
-desktop before importing the tests. Only named fixtures are accepted. The public
+desktop. The dedicated hosted Edge input job may inherit the disposable VM's
+input desktop. Only named fixtures are accepted. The public
 TLS, public estimate, download, vendor URL reputation and installed browser
 cases require an explicit selection.
 """
@@ -135,7 +136,8 @@ def check_desktop():
 
 
 def child(options, case):
-    check_desktop()
+    if not options.hosted_edge_input:
+        check_desktop()
     os.chdir(ROOT)
     name = {
         "appearance_contrast": "appearance_live",
@@ -159,6 +161,8 @@ def child(options, case):
     }.get(case, case)
     script = HERE / f"{name}.py"
     sys.argv = [str(script), "--exe", str(options.exe), "--out", str(options.out / case), *CHECKS[case]]
+    if options.hosted_edge_input:
+        sys.argv.append("--hosted-edge-input")
     with (options.out / f"{case}.log").open("x", encoding="utf-8") as log:
         sys.stdout = sys.stderr = log
         try:
@@ -183,7 +187,11 @@ def execute(desktop, options, case):
 
     cmd = [sys.executable, "-B", str(Path(__file__).resolve()), "--child", "--exe",
            str(options.exe), "--out", str(options.out), case]
-    env = {**os.environ, "ASTRA_DIAGNOSTIC_DESKTOP": desktop, "PYTHONUTF8": "1"}
+    env = {**os.environ, "PYTHONUTF8": "1"}
+    if options.hosted_edge_input:
+        cmd.append("--hosted-edge-input")
+    else:
+        env["ASTRA_DIAGNOSTIC_DESKTOP"] = desktop
     with Job(Windows(), cmd, env, desktop=desktop) as job:
         wait = job.api.wait_handle(job.process.process, int(1000 * options.seconds))
         if wait == 258:
@@ -204,20 +212,31 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--seconds", type=float, default=32, help="per-check time limit")
     parser.add_argument("--child", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--hosted-edge-input", action="store_true",
+                        help="Use the input desktop of the dedicated hosted Edge VM")
     parser.add_argument("cases", choices=tuple(CHECKS), nargs="+")
     options = parser.parse_args()
     options.exe, options.out = options.exe.resolve(), options.out.resolve()
     if (os.name != "nt" or not options.exe.is_file() or options.exe.name.lower() != "astra.exe"
             or not 1 <= options.seconds <= 90 or len(set(options.cases)) != len(options.cases)):
         parser.error("Use Windows, an Astra executable, 1–90 seconds and unique checks")
+    if options.hosted_edge_input and options.cases != ["roundtrip_edge"]:
+        parser.error("The hosted Edge input job runs only the Edge round trip")
     if options.child:
         return child(options, options.cases[0])
+    if options.hosted_edge_input:
+        from roundtrip_edge import require_hosted_input_desktop
+
+        require_hosted_input_desktop()
     options.out.mkdir(parents=True, exist_ok=False)
     with options.exe.open("rb") as src:
         report = {"sha256": hashlib.file_digest(src, "sha256").hexdigest(), "cases": {}}
     for case in options.cases:
         start = time.monotonic()
-        code = run_on_desktop(lambda desktop: execute(desktop, options, case))
+        if options.hosted_edge_input:
+            code = execute(None, options, case)
+        else:
+            code = run_on_desktop(lambda desktop: execute(desktop, options, case))
         entry = {"exit": code, "elapsed_seconds": round(time.monotonic() - start, 2)}
         print(case, entry, flush=True)
         report["cases"][case] = entry

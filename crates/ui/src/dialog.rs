@@ -1,5 +1,6 @@
 //! Modal Win32 dialogs shared by the browser's native windows.
 
+use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::ffi::OsString;
 use std::mem::size_of;
@@ -152,17 +153,13 @@ pub fn pick_with_selection(
     template.add(STATIC, STATUS, 0, 0, [12, 187, 331, 10], "");
     template.buttons("Select", Some("Cancel"), true);
 
-    let choices = labels
-        .iter()
-        .map(|label| Choice {
-            text: wide(&label.replace(['\r', '\n', '\t'], " ")),
-            search_key: label.to_lowercase(),
-        })
-        .collect();
     let result = template.show(
         hwnd,
         &Dialog::Pick {
-            choices,
+            choices: Choices {
+                labels,
+                search_keys: OnceCell::new(),
+            },
             initial_selection: initial_selection.filter(|&index| index < labels.len()),
         },
     );
@@ -454,14 +451,31 @@ enum Dialog<'a> {
         text_height: u16,
     },
     Pick {
-        choices: Vec<Choice>,
+        choices: Choices<'a>,
         initial_selection: Option<usize>,
     },
 }
 
-struct Choice {
-    text: Vec<u16>,
-    search_key: String,
+struct Choices<'a> {
+    labels: &'a [String],
+    search_keys: OnceCell<Vec<Cow<'a, str>>>,
+}
+
+impl Choices<'_> {
+    fn search_keys(&self) -> &[Cow<'_, str>] {
+        self.search_keys.get_or_init(|| {
+            self.labels
+                .iter()
+                .map(|label| {
+                    if label.is_ascii() && !label.bytes().any(|byte| byte.is_ascii_uppercase()) {
+                        Cow::Borrowed(label.as_str())
+                    } else {
+                        Cow::Owned(label.to_lowercase())
+                    }
+                })
+                .collect()
+        })
+    }
 }
 
 unsafe extern "system" fn dialog_proc(dialog: HWND, message: u32, wp: WPARAM, lp: LPARAM) -> isize {
@@ -516,7 +530,11 @@ unsafe extern "system" fn dialog_proc(dialog: HWND, message: u32, wp: WPARAM, lp
             match state.as_ref() {
                 Some(Dialog::Detail { text_height, .. }) => fit_detail_height(dialog, *text_height),
                 Some(Dialog::Pick { choices, .. }) => {
-                    refresh_choice_extent(GetDlgItem(dialog, i32::from(RESULTS)), choices);
+                    refresh_choice_extent(
+                        GetDlgItem(dialog, i32::from(RESULTS)),
+                        choices.labels,
+                        &mut Vec::new(),
+                    );
                 }
                 _ => {}
             }
@@ -711,39 +729,44 @@ unsafe fn accept_choice(dialog: HWND) {
     }
 }
 
-unsafe fn filter_choices(dialog: HWND, choices: &[Choice], initial_selection: Option<usize>) {
+unsafe fn filter_choices(dialog: HWND, choices: &Choices<'_>, initial_selection: Option<usize>) {
     let search = GetDlgItem(dialog, i32::from(SEARCH));
     let list = GetDlgItem(dialog, i32::from(RESULTS));
     let query = control_text(search).to_lowercase();
-    let terms: Vec<_> = query.split_whitespace().collect();
+    let terms = query.split_whitespace();
+    let search_keys = terms.clone().next().map(|_| choices.search_keys());
     let previous = initial_selection.or_else(|| selected_source(list));
     let mut selected = 0;
     let mut count = 0;
+    // The native list box copies the text of each result as it is added.
+    let mut text = Vec::new();
 
     SendMessageW(list, WM_SETREDRAW, 0, 0);
     SendMessageW(list, LB_RESETCONTENT, 0, 0);
-    for (source, choice) in choices.iter().enumerate() {
-        if terms.iter().all(|term| choice.search_key.contains(term)) {
-            let row = SendMessageW(list, LB_ADDSTRING, 0, choice.text.as_ptr() as LPARAM);
-            if row < 0 {
-                break;
-            }
-            SendMessageW(list, LB_SETITEMDATA, row as usize, source as LPARAM);
-            if previous == Some(source) {
-                selected = row as usize;
-            }
-            count += 1;
+    for (source, label) in choices.labels.iter().enumerate() {
+        if search_keys.is_some_and(|keys| !terms.clone().all(|term| keys[source].contains(term))) {
+            continue;
         }
+        encode_choice(label, &mut text);
+        let row = SendMessageW(list, LB_ADDSTRING, 0, text.as_ptr() as LPARAM);
+        if row < 0 {
+            break;
+        }
+        SendMessageW(list, LB_SETITEMDATA, row as usize, source as LPARAM);
+        if previous == Some(source) {
+            selected = row as usize;
+        }
+        count += 1;
     }
 
-    refresh_choice_extent(list, choices);
+    refresh_choice_extent(list, choices.labels, &mut text);
     if count > 0 {
         SendMessageW(list, LB_SETCURSEL, selected, 0);
     }
     SendMessageW(list, WM_SETREDRAW, 1, 0);
     InvalidateRect(list, null(), 1);
     EnableWindow(GetDlgItem(dialog, IDOK), i32::from(count > 0));
-    let status = if choices.is_empty() {
+    let status = if choices.labels.is_empty() {
         "No items available."
     } else if count == 0 {
         "No matches."
@@ -753,7 +776,17 @@ unsafe fn filter_choices(dialog: HWND, choices: &[Choice], initial_selection: Op
     SetDlgItemTextW(dialog, i32::from(STATUS), wide(status).as_ptr());
 }
 
-unsafe fn refresh_choice_extent(list: HWND, choices: &[Choice]) {
+fn encode_choice(label: &str, text: &mut Vec<u16>) {
+    text.clear();
+    text.extend(label.encode_utf16().map(|unit| match unit {
+        0 => 0xfffd,
+        9 | 10 | 13 => u16::from(b' '),
+        _ => unit,
+    }));
+    text.push(0);
+}
+
+unsafe fn refresh_choice_extent(list: HWND, labels: &[String], text: &mut Vec<u16>) {
     let count = SendMessageW(list, LB_GETCOUNT, 0, 0).max(0) as usize;
     if count == 0 {
         SendMessageW(list, LB_SETHORIZONTALEXTENT, 0, 0);
@@ -775,10 +808,11 @@ unsafe fn refresh_choice_extent(list: HWND, choices: &[Choice]) {
     let mut extent = 0;
     for row in 0..count {
         let source = SendMessageW(list, LB_GETITEMDATA, row, 0);
-        if let Some(choice) = choices.get(source as usize) {
+        if let Some(label) = labels.get(source as usize) {
+            encode_choice(label, text);
             let mut size = SIZE::default();
-            let length = (choice.text.len() - 1).min(i32::MAX as usize) as i32;
-            if GetTextExtentPoint32W(dc, choice.text.as_ptr(), length, &mut size) != 0 {
+            let length = (text.len() - 1).min(i32::MAX as usize) as i32;
+            if GetTextExtentPoint32W(dc, text.as_ptr(), length, &mut size) != 0 {
                 extent = extent.max(size.cx.saturating_add(padding));
             }
         }

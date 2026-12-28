@@ -25,6 +25,7 @@ LOAD_UNPACKED = (
 )
 
 HOSTED_EXECUTABLE = "ASTRA_EDGE_HOSTED_EXECUTABLE"
+PROFILE_DIRECTORY = "Default"
 POLICIES = {
     "BrowserSignin": 0,
     "ImplicitSignInEnabled": 0,
@@ -32,6 +33,17 @@ POLICIES = {
     "SyncDisabled": 1,
     "HideFirstRunExperience": 1,
 }
+
+
+def require_hosted_input_desktop():
+    from hosted_display import hosted
+    from web_motion_live import require_input_desktop
+
+    if (not hosted(os.environ, scope="edge-input")
+            or not os.environ.get(HOSTED_EXECUTABLE)
+            or os.environ.get("ASTRA_EDGE_NATIVE_NEW_TAB") != "0"):
+        raise SmokeFailure("The input desktop requires the dedicated hosted Edge workflow job")
+    require_input_desktop()
 
 
 def launch_options():
@@ -79,9 +91,9 @@ def verify_hosted_profile(profile):
     """Read only the fixture's newly generated profile after the browser exits."""
     if HOSTED_EXECUTABLE not in os.environ:
         return
-    preferences = json.loads((profile / "Default" / "Preferences").read_text(encoding="utf-8"))
+    preferences = json.loads((profile / PROFILE_DIRECTORY / "Preferences").read_text(encoding="utf-8"))
     state = json.loads((profile / "Local State").read_text(encoding="utf-8"))
-    default = state["profile"]["info_cache"]["Default"]
+    default = state["profile"]["info_cache"][PROFILE_DIRECTORY]
     if preferences.get("account_info") or any(default.get(name) for name in (
         "user_name", "gaia_id", "is_consented_primary_account", "edge_account_id",
     )):

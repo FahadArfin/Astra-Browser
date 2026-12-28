@@ -3,23 +3,25 @@
 mod process_boundary;
 
 use super::{Error, ICoreWebView2, Result, E_ACCESSDENIED};
-use std::{env, path::Path};
-use windows::core::Owned;
+use std::{env, ffi::OsString, os::windows::ffi::OsStringExt, path::Path};
+use windows::core::{Owned, PWSTR};
 use windows::Win32::{
-    Foundation::{HANDLE, WAIT_TIMEOUT},
+    Foundation::{ERROR_INSUFFICIENT_BUFFER, HANDLE, MAX_PATH, WAIT_TIMEOUT},
     Security::{
-        EqualSid, GetTokenInformation, TokenElevation, TokenIntegrityLevel, TokenSessionId,
-        TokenUIAccess, TokenUser, SECURITY_MANDATORY_LABEL_AUTHORITY, SID, TOKEN_MANDATORY_LABEL,
-        TOKEN_QUERY,
+        EqualSid, GetTokenInformation, TokenElevation, TokenIntegrityLevel, TokenMandatoryPolicy,
+        TokenRestrictedSids, TokenSessionId, TokenUIAccess, TokenUser,
+        SECURITY_MANDATORY_LABEL_AUTHORITY, SID, TOKEN_MANDATORY_LABEL,
+        TOKEN_MANDATORY_POLICY_NO_WRITE_UP, TOKEN_QUERY,
     },
     System::{
         LibraryLoader::{SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS},
-        SystemServices::{SE_TOKEN_USER, SID_REVISION},
+        SystemServices::{SECURITY_MANDATORY_MEDIUM_RID, SE_TOKEN_USER, SID_REVISION},
         Threading::{
             GetCurrentProcess, GetCurrentProcessId, GetProcessMitigationPolicy, OpenProcess,
             OpenProcessToken, ProcessExtensionPointDisablePolicy, ProcessImageLoadPolicy,
-            SetProcessMitigationPolicy, WaitForSingleObject, PROCESS_MITIGATION_POLICY,
-            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+            QueryFullProcessImageNameW, SetProcessMitigationPolicy, WaitForSingleObject,
+            PROCESS_MITIGATION_POLICY, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+            PROCESS_SYNCHRONIZE,
         },
     },
 };
@@ -47,13 +49,22 @@ pub(super) fn check_broker(core: &ICoreWebView2) -> Result<()> {
             false,
             pid,
         )?);
+        if !broker_has_expected_image(*process)? {
+            return Err(Error::new(
+                E_ACCESSDENIED,
+                "Unexpected WebView2 browser executable name",
+            ));
+        }
         if !broker_matches_host(*process)? {
             return Err(Error::new(
                 E_ACCESSDENIED,
                 "Unexpected WebView2 browser account, session or privileges",
             ));
         }
-        if WaitForSingleObject(*process, 0) != WAIT_TIMEOUT {
+        // Re-read the controller's PID while still holding the inspected process.
+        let mut current_pid = 0;
+        core.BrowserProcessId(&mut current_pid)?;
+        if current_pid != pid || WaitForSingleObject(*process, 0) != WAIT_TIMEOUT {
             return Err(Error::new(
                 E_ACCESSDENIED,
                 "WebView2 browser process is unavailable",
@@ -63,12 +74,44 @@ pub(super) fn check_broker(core: &ICoreWebView2) -> Result<()> {
     Ok(())
 }
 
+fn broker_has_expected_image(process: HANDLE) -> Result<bool> {
+    const MAX_WINDOWS_PATH: usize = 32_768;
+
+    let check = |buffer: &mut [u16]| -> Result<bool> {
+        let mut length = buffer.len() as u32;
+        // SAFETY: The caller holds the process open for queries. The output
+        // buffer has room for the specified number of UTF-16 code units.
+        unsafe {
+            QueryFullProcessImageNameW(
+                process,
+                PROCESS_NAME_WIN32,
+                PWSTR(buffer.as_mut_ptr()),
+                &mut length,
+            )?;
+        }
+        let path = OsString::from_wide(buffer.get(..length as usize).ok_or(E_ACCESSDENIED)?);
+        Ok(Path::new(&path)
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("msedgewebview2.exe")))
+    };
+
+    let mut path = [0; MAX_PATH as usize];
+    match check(&mut path) {
+        Err(error) if error.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult() => {
+            check(&mut vec![0; MAX_WINDOWS_PATH])
+        }
+        result => result,
+    }
+}
+
 #[derive(Clone, Copy)]
 struct TokenRights {
     session: u32,
     integrity: u32,
     elevated: bool,
     ui_access: bool,
+    restricted: bool,
+    no_write_up: bool,
 }
 
 impl TokenRights {
@@ -78,6 +121,8 @@ impl TokenRights {
             && broker.integrity <= self.integrity
             && !broker.ui_access
             && (self.elevated || !broker.elevated)
+            && (!self.restricted || broker.restricted)
+            && (!self.no_write_up || broker.no_write_up)
     }
 }
 
@@ -134,7 +179,40 @@ fn token_rights(process: HANDLE, user: &mut SE_TOKEN_USER) -> Result<TokenRights
             integrity: token_integrity(*token)?,
             elevated: read(TokenElevation)? != 0,
             ui_access: read(TokenUIAccess)? != 0,
+            restricted: token_has_restricting_sids(*token)?,
+            no_write_up: read(TokenMandatoryPolicy)? & TOKEN_MANDATORY_POLICY_NO_WRITE_UP.0 != 0,
         })
+    }
+}
+
+// TokenRestrictedSids returns TOKEN_GROUPS followed by variable-length SID data.
+// Only the first DWORD, GroupCount, is needed to detect loss of the restriction.
+fn token_has_restricting_sids(token: HANDLE) -> Result<bool> {
+    let mut bytes = 0;
+    // SAFETY: The caller holds a query-only token. The first call supplies no
+    // output buffer. The second receives a pointer-aligned allocation.
+    unsafe {
+        match GetTokenInformation(token, TokenRestrictedSids, None, 0, &mut bytes) {
+            Err(error) if error.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult() => {}
+            Err(error) => return Err(error),
+            Ok(()) => return Err(E_ACCESSDENIED.into()),
+        }
+        if (bytes as usize) < std::mem::size_of::<u32>() {
+            return Err(E_ACCESSDENIED.into());
+        }
+        let mut groups = vec![0usize; (bytes as usize).div_ceil(std::mem::size_of::<usize>())];
+        let mut returned = 0;
+        GetTokenInformation(
+            token,
+            TokenRestrictedSids,
+            Some(groups.as_mut_ptr().cast()),
+            bytes,
+            &mut returned,
+        )?;
+        if !(std::mem::size_of::<u32>()..=bytes as usize).contains(&(returned as usize)) {
+            return Err(E_ACCESSDENIED.into());
+        }
+        Ok(groups.as_ptr().cast::<u32>().read() != 0)
     }
 }
 
@@ -175,6 +253,25 @@ fn token_integrity(token: HANDLE) -> Result<u32> {
         ));
     }
     Ok(label.sid.SubAuthority[0])
+}
+
+/// Require a medium-or-lower, unelevated primary token without UIAccess.
+pub fn require_unelevated_browser_process() -> Result<()> {
+    let mut user = SE_TOKEN_USER::default();
+    // SAFETY: GetCurrentProcess supplies a borrowed pseudo-handle.
+    let token = token_rights(unsafe { GetCurrentProcess() }, &mut user).map_err(|err| {
+        Error::new(
+            err.code(),
+            format!("Astra could not verify its Windows launch token ({err})"),
+        )
+    })?;
+    if token.elevated || token.ui_access || token.integrity > SECURITY_MANDATORY_MEDIUM_RID as u32 {
+        return Err(Error::new(
+            E_ACCESSDENIED,
+            "Astra requires an unelevated Windows launch. Reopen it without administrator privileges or UIAccess.",
+        ));
+    }
+    Ok(())
 }
 
 /// Protect Astra's process and primary-token objects from lower-integrity
@@ -430,6 +527,8 @@ mod tests {
             integrity: 0x2000,
             elevated: false,
             ui_access: false,
+            restricted: false,
+            no_write_up: true,
         };
         let admin = TokenRights {
             integrity: 0x3000,
@@ -452,6 +551,23 @@ mod tests {
             ui_access: true,
             ..normal
         };
+        let restricted = TokenRights {
+            integrity: 0x1000,
+            restricted: true,
+            ..normal
+        };
+        let low = TokenRights {
+            restricted: false,
+            ..restricted
+        };
+        let no_mandatory_policy = TokenRights {
+            no_write_up: false,
+            ..restricted
+        };
+        assert!(restricted.permits_broker(restricted, true));
+        assert!(!restricted.permits_broker(no_mandatory_policy, true));
+        assert!(!restricted.permits_broker(low, true));
+        assert!(normal.permits_broker(restricted, true));
         assert!(normal.permits_broker(normal, true));
         assert!(admin.permits_broker(normal, true));
         assert!(!normal.permits_broker(admin, true));

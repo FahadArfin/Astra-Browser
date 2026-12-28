@@ -728,7 +728,10 @@ fn password_manager_action_unavailable(items: &[Item]) -> &'static str {
 
 enum RefreshTarget {
     Installed(String),
-    Changed(String),
+    Changed {
+        id: String,
+        expected_enabled: Option<bool>,
+    },
 }
 
 struct Manager {
@@ -911,10 +914,36 @@ impl Manager {
         };
 
         let mut initial_selection = match target {
-            Some(RefreshTarget::Changed(id)) => items
-                .iter()
-                .position(|item| item.id == id)
-                .map(|index| first_item + index),
+            Some(RefreshTarget::Changed {
+                id,
+                expected_enabled,
+            }) => {
+                let index = items.iter().position(|item| item.id == id);
+                if let Some(expected) = expected_enabled {
+                    match index.map(|index| &items[index]) {
+                        Some(item) if item.enabled != expected => dialog::info(
+                            self.hwnd,
+                            "Extension state needs attention",
+                            &format!(
+                                "Requested state for {} · {}\nRefreshed profile state · {}",
+                                display(&item.name),
+                                state_label(expected),
+                                state_label(item.enabled),
+                            ),
+                        ),
+                        None => dialog::info(
+                            self.hwnd,
+                            "Extension missing from the refreshed list",
+                            &format!(
+                                "The refreshed profile list does not include extension ID {}.",
+                                display(&id),
+                            ),
+                        ),
+                        _ => {}
+                    }
+                }
+                index.map(|index| first_item + index)
+            }
             _ => None,
         };
         while let Some(choice) =
@@ -1111,10 +1140,8 @@ impl Manager {
                     if item.enabled {
                         window::close_for(&item.id);
                     }
-                    item.enable(
-                        !item.enabled,
-                        self.after_change(item.id.clone()),
-                    );
+                    let enabled = !item.enabled;
+                    item.enable(enabled, self.after_change(item.id.clone(), enabled));
                     return true;
                 }
                 2 => review_folder(self.hwnd, Some(&item.id), &self.shortcut_settings),
@@ -1223,12 +1250,23 @@ impl Manager {
         );
     }
 
-    fn after_change(self: &Rc<Self>, id: String) -> impl FnOnce(Result<(), String>) + 'static {
+    fn after_change(
+        self: &Rc<Self>,
+        id: String,
+        enabled: bool,
+    ) -> impl FnOnce(Result<(), String>) + 'static {
         self.defer(move |manager, result| {
-            if let Err(error) = result {
-                dialog::info(manager.hwnd, "Could not change the extension state", &error);
-            }
-            manager.refresh_for(Some(RefreshTarget::Changed(id)));
+            let expected_enabled = match result {
+                Ok(()) => Some(enabled),
+                Err(error) => {
+                    dialog::info(manager.hwnd, "Could not change the extension state", &error);
+                    None
+                }
+            };
+            manager.refresh_for(Some(RefreshTarget::Changed {
+                id,
+                expected_enabled,
+            }));
         })
     }
 

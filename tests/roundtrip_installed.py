@@ -182,8 +182,12 @@ class ExtensionFolderPicker(Browser):
 def verify_disposable_profile(page, source, profile):
     page.goto(source.VERSION_URL)
     profile_path = page.locator("#profile_path").filter(has_text=re.compile(r"\S"))
-    if Path(profile_path.inner_text().strip()).parent != profile:
+    actual_profile = Path(profile_path.inner_text().strip())
+    if actual_profile.parent != profile:
         raise SmokeFailure("The installed browser is outside the fixture user data directory")
+    expected_directory = getattr(source, "PROFILE_DIRECTORY", None)
+    if expected_directory is not None and actual_profile.name != expected_directory:
+        raise SmokeFailure("The installed browser did not use the expected fixture profile")
     version = page.locator("#version").inner_text().strip()
     if not version:
         raise SmokeFailure("The installed browser's version page returned no version")

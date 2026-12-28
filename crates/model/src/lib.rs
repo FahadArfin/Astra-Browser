@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Tab {
@@ -36,7 +37,6 @@ impl Tab {
             && !self.failed
             && !self.loading
             && !self.discarded
-            && !self.sleeping
             && navigation::allowed(&self.url)
     }
 }
@@ -117,7 +117,7 @@ pub struct Settings {
     pub tab_previews: bool,
     pub release_sleepers: bool,
     pub blocked_screen_share: BTreeSet<String>,
-    pub blocked_hosts: Vec<String>,
+    pub blocked_hosts: Arc<[String]>,
     pub block_popups: bool,
     pub popup_exceptions: BTreeSet<String>,
     pub extensions: bool,
@@ -187,7 +187,7 @@ impl Default for Settings {
             tab_previews: true,
             release_sleepers: false,
             blocked_screen_share: BTreeSet::new(),
-            blocked_hosts: Vec::new(),
+            blocked_hosts: Arc::default(),
             block_popups: true,
             popup_exceptions: BTreeSet::new(),
             extensions: false,

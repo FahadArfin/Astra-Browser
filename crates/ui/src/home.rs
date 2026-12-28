@@ -1,4 +1,5 @@
 use model::Action;
+use std::cell::OnceCell;
 use windows_sys::Win32::Foundation::{COLORREF, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
@@ -19,15 +20,39 @@ pub const LINKS: &[(&str, &str)] = &[
 ];
 
 pub struct HomeLayout {
-    pub hits: Vec<(RECT, Action)>,
     body: RECT,
     dpi: u32,
     compact: bool,
     brand: RECT,
     search: RECT,
     quick_heading: RECT,
-    links: Vec<(usize, RECT)>,
+    links: [RECT; LINKS.len()],
     import: Option<RECT>,
+}
+
+impl HomeLayout {
+    fn fits(&self, bounds: RECT) -> bool {
+        bounds.right > bounds.left && bounds.bottom <= self.body.bottom
+    }
+
+    fn links(&self) -> impl Iterator<Item = (usize, RECT)> + '_ {
+        self.links
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|&(_, bounds)| self.fits(bounds))
+    }
+
+    pub fn hits(&self) -> impl Iterator<Item = (RECT, Action)> + '_ {
+        self.fits(self.search)
+            .then_some((self.search, Action::FocusAddress))
+            .into_iter()
+            .chain(
+                self.links()
+                    .map(|(index, bounds)| (bounds, Action::Quick(index))),
+            )
+            .chain(self.import.map(|bounds| (bounds, Action::Import)))
+    }
 }
 
 struct HomeSpacing {
@@ -111,28 +136,19 @@ pub fn layout(body: RECT, dpi: u32) -> HomeLayout {
         grid_width,
         spacing.heading_height,
     );
-    let mut hits = Vec::with_capacity(LINKS.len() + 2);
-    let mut links = Vec::with_capacity(LINKS.len());
-    if search.right > search.left && search.bottom <= body.bottom {
-        hits.push((search, Action::FocusAddress));
-    }
-    for index in 0..LINKS.len() {
+    let links = std::array::from_fn(|index| {
         let row = index / columns;
         let in_row = columns.min(LINKS.len() - row * columns);
         let left =
             center - (in_row as i32 * cell_width) / 2 + (index % columns) as i32 * cell_width;
         let top = quick_heading.bottom + row as i32 * spacing.row_height;
-        let link = rect(
+        rect(
             left + px(2),
             top,
             cell_width - px(4),
             spacing.row_height - px(2),
-        );
-        if link.right > link.left && link.bottom <= body.bottom {
-            links.push((index, link));
-            hits.push((link, Action::Quick(index)));
-        }
-    }
+        )
+    });
     let import = centered(
         center,
         quick_heading.bottom + rows * spacing.row_height + spacing.import_gap,
@@ -140,11 +156,7 @@ pub fn layout(body: RECT, dpi: u32) -> HomeLayout {
         spacing.import_height,
     );
     let import = (import.right > import.left && import.bottom <= body.bottom).then_some(import);
-    if let Some(bounds) = import {
-        hits.push((bounds, Action::Import));
-    }
     HomeLayout {
-        hits,
         body,
         dpi,
         compact,
@@ -176,11 +188,8 @@ pub unsafe fn paint(
     let dpi = layout.dpi;
     let px = |value| scale(value, dpi);
     let compact = layout.compact;
-    let canvas = CreateSolidBrush(colors.background);
-    if !canvas.is_null() {
-        FillRect(hdc, &body, canvas);
-        DeleteObject(canvas);
-    }
+    SetDCBrushColor(hdc, colors.background);
+    FillRect(hdc, &body, GetStockObject(DC_BRUSH));
     SetBkMode(hdc, TRANSPARENT as i32);
 
     let brand_size = if compact { 34 } else { 45 };
@@ -223,7 +232,7 @@ pub unsafe fn paint(
         arrow.path(&[(2, -4), (6, 0), (2, 4)], search_ink);
     }
 
-    if !compact && !layout.links.is_empty() {
+    if !compact && layout.links().next().is_some() {
         let heading = layout.quick_heading;
         label.draw(hdc, "Quick links", heading, colors.quiet, DT_LEFT);
         let rule_x = heading.left + px(77);
@@ -232,7 +241,7 @@ pub unsafe fn paint(
             line(hdc, rule_x, rule_y, heading.right, rule_y, colors.border);
         }
     }
-    for &(index, bounds) in &layout.links {
+    for (index, bounds) in layout.links() {
         let selected = hot == Some(&Action::Quick(index));
         paint_link(hdc, layout, index, bounds, selected, &colors, &regular);
     }
@@ -275,6 +284,15 @@ unsafe fn paint_brand(
     let dpi = layout.dpi;
     let px = |value| scale(value, dpi);
     let brand = layout.brand;
+    // The private label and the shifted title reach past the brand box.
+    let damage = RECT {
+        top: brand.top - px(16),
+        bottom: brand.bottom + px(16),
+        ..layout.body
+    };
+    if RectVisible(hdc, &damage) == 0 {
+        return;
+    }
     let center = midpoint(brand.left, brand.right);
     let middle = midpoint(brand.top, brand.bottom);
     let compact = layout.compact;
@@ -587,68 +605,99 @@ impl Palette {
     }
 }
 
-struct Font(HFONT);
+struct Font {
+    handle: OnceCell<HFONT>,
+    height: i32,
+    weight: FONT_WEIGHT,
+}
 
 impl Font {
-    unsafe fn new(dpi: u32, size: i32, weight: FONT_WEIGHT) -> Self {
-        Self(CreateFontW(
-            -scale(size, dpi),
-            0,
-            0,
-            0,
-            weight as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET.into(),
-            OUT_DEFAULT_PRECIS.into(),
-            CLIP_DEFAULT_PRECIS.into(),
-            CLEARTYPE_QUALITY.into(),
-            DEFAULT_PITCH.into(),
-            windows_sys::w!("Segoe UI"),
-        ))
+    fn new(dpi: u32, size: i32, weight: FONT_WEIGHT) -> Self {
+        Self {
+            handle: OnceCell::new(),
+            height: -scale(size, dpi),
+            weight,
+        }
     }
 
     unsafe fn draw(&self, hdc: HDC, text: &str, mut bounds: RECT, color: COLORREF, align: u32) {
-        if bounds.left >= bounds.right || bounds.top >= bounds.bottom {
+        if bounds.left >= bounds.right
+            || bounds.top >= bounds.bottom
+            || RectVisible(hdc, &bounds) == 0
+        {
             return;
         }
-        let text: Vec<_> = text.encode_utf16().collect();
         let previous = SelectObject(hdc, self.object());
         SetTextColor(hdc, color);
-        DrawTextW(
-            hdc,
-            text.as_ptr(),
-            text.len() as i32,
-            &mut bounds,
-            align | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
-        );
+        with_utf16(text, |units| {
+            DrawTextW(
+                hdc,
+                units.as_ptr(),
+                units.len() as i32,
+                &mut bounds,
+                align | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+            );
+        });
         SelectObject(hdc, previous);
     }
 
     unsafe fn width(&self, hdc: HDC, text: &str) -> i32 {
-        let text: Vec<_> = text.encode_utf16().collect();
         let previous = SelectObject(hdc, self.object());
         let mut bounds = windows_sys::Win32::Foundation::SIZE::default();
-        GetTextExtentPoint32W(hdc, text.as_ptr(), text.len() as i32, &mut bounds);
+        with_utf16(text, |units| {
+            GetTextExtentPoint32W(hdc, units.as_ptr(), units.len() as i32, &mut bounds);
+        });
         SelectObject(hdc, previous);
         bounds.cx
     }
 
     unsafe fn object(&self) -> HGDIOBJ {
-        if self.0.is_null() {
+        let handle = *self.handle.get_or_init(|| {
+            CreateFontW(
+                self.height,
+                0,
+                0,
+                0,
+                self.weight as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET.into(),
+                OUT_DEFAULT_PRECIS.into(),
+                CLIP_DEFAULT_PRECIS.into(),
+                CLEARTYPE_QUALITY.into(),
+                DEFAULT_PITCH.into(),
+                windows_sys::w!("Segoe UI"),
+            )
+        });
+        if handle.is_null() {
             GetStockObject(DEFAULT_GUI_FONT)
         } else {
-            self.0
+            handle
         }
     }
 }
 
 impl Drop for Font {
     fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe { DeleteObject(self.0) };
+        if let Some(&handle) = self.handle.get().filter(|handle| !handle.is_null()) {
+            unsafe { DeleteObject(handle) };
         }
+    }
+}
+
+fn with_utf16(text: &str, draw: impl FnOnce(&[u16])) {
+    let mut stack = [0; 64];
+    // UTF-16 never needs more units than the same string has UTF-8 bytes.
+    if text.len() <= stack.len() {
+        let mut len = 0;
+        for (index, unit) in text.encode_utf16().enumerate() {
+            stack[index] = unit;
+            len = index + 1;
+        }
+        draw(&stack[..len]);
+    } else {
+        draw(&text.encode_utf16().collect::<Vec<_>>());
     }
 }
 
@@ -853,8 +902,8 @@ mod tests {
                 let expected = std::iter::once(Action::FocusAddress)
                     .chain((0..LINKS.len()).map(Action::Quick))
                     .chain(std::iter::once(Action::Import));
-                assert!(home.hits.iter().map(|(_, action)| *action).eq(expected));
-                for (bounds, _) in home.hits {
+                assert!(home.hits().map(|(_, action)| action).eq(expected));
+                for (bounds, _) in home.hits() {
                     assert!(bounds.left >= body.left && bounds.right <= body.right);
                     assert!(bounds.top >= body.top && bounds.bottom <= body.bottom);
                     assert!(bounds.left < bounds.right && bounds.top < bounds.bottom);
@@ -868,7 +917,7 @@ mod tests {
         let home = layout(rect(0, 80, 800, 600), 96);
         assert!(!home.compact);
         assert!(home.quick_heading.bottom > home.quick_heading.top);
-        assert_eq!(home.links.len(), LINKS.len());
+        assert_eq!(home.links().count(), LINKS.len());
         assert!(home.import.is_some());
     }
 }

@@ -133,7 +133,6 @@ fn show(owner: HWND, selected: (String, usize)) {
     t.add(0x82, 202, 0, 0, [204, 9, 126, 11], "&To");
     t.add(0x85, TO as u16, combo, 0, [204, 22, 128, 160], "");
     t.add(0x82, 203, 0, 0, [12, 45, 168, 11], "Te&xt to translate");
-    t.add(0x82, BYTE_COUNT as u16, 2, 0, [190, 45, 142, 11], "");
     t.add(
         0x81,
         SOURCE as u16,
@@ -142,6 +141,9 @@ fn show(owner: HWND, selected: (String, usize)) {
         [12, 58, 320, 54],
         "",
     );
+    // Keep the edit adjacent to its label in dialog order for the native
+    // accessibility provider. The byte counter is separate status text.
+    t.add(0x82, BYTE_COUNT as u16, 2, 0, [190, 45, 142, 11], "");
     t.add(0x82,NOTICE as u16,0,0,[12,119,320,26],"Translate sends the text above and your language choices to MyMemory. Leave out passwords and personal information.");
     t.add(0x82, 204, 0, 0, [12, 151, 320, 12], "Trans&lation");
     t.add(

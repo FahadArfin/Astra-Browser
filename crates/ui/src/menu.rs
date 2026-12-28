@@ -245,6 +245,10 @@ pub fn main_menu(
                     });
                 }
                 page.separator();
+                // Keep navigation reachable when the toolbar hides buttons to fit.
+                page.when("Go bac&k", Back, active.is_some());
+                page.when("Go for&ward", Forward, active.is_some());
+                page.when("&Home", Home, active.is_some());
                 if active.is_some_and(|tab| tab.loading) {
                     page.item("Stop &loading", Stop);
                 } else {
@@ -335,19 +339,23 @@ pub fn main_menu(
     )
 }
 
-/// Open the context menu for the clicked tab. `split` refers to this tab.
+/// Open the context menu for the clicked tab.
 pub fn tab_menu(
     hwnd: HWND,
     x: i32,
     y: i32,
     tab: &Tab,
-    tab_group: Option<&model::Group>,
-    split: bool,
+    window: &Window,
+    can_unload: bool,
     preview: bool,
 ) -> Option<Action> {
     use Action::*;
 
     let web_page = navigation::allowed(&tab.url);
+    let split = window.split == Some(tab.id);
+    let tab_group = tab
+        .group
+        .and_then(|id| window.groups.iter().find(|group| group.id == id));
     show(
         hwnd,
         (x, y),
@@ -384,8 +392,8 @@ pub fn tab_menu(
                     memory.item("&Wake tab", Wake);
                 } else {
                     memory.when("&Sleep tab", Sleep, web_page && !tab.keep_awake);
-                    memory.when("&Unload tab…", UnloadTab, !split && tab.can_unload());
                 }
+                memory.when("&Unload tab…", UnloadTab, can_unload);
             });
             menu.separator();
             menu.item("&Close tab", CloseTab);

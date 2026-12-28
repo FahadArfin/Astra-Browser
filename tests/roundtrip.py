@@ -23,6 +23,8 @@ fixture requires ASTRA_EDGE_NATIVE_NEW_TAB=1 and checks a fourth, internal tab.
 import argparse
 from collections import Counter
 from contextlib import ExitStack, closing, contextmanager
+import ctypes
+from ctypes import wintypes
 import hashlib
 import json
 from math import isclose
@@ -37,8 +39,8 @@ from urllib.parse import urlsplit
 
 from isolated_checks import check_desktop
 from roundtrip_installed import install_companion, verify_disposable_profile
-from smoke import SmokeFailure
-from web_motion_live import require_no_startup_error
+from smoke import SmokeFailure, bind
+from web_motion_live import HOSTED_INPUT_DESKTOP, ISOLATED_DESKTOP, require_no_startup_error
 from wizard import (
     BM_CLICK,
     CHOOSE_FILE,
@@ -53,6 +55,8 @@ from wizard import (
     disposable_workspace,
     read_session,
     run_server,
+    SOURCE_FIXTURE_TITLE,
+    RESTORED_FIXTURE_TITLE,
     HOME_PAGE,
     DEFAULT_ZOOM,
 )
@@ -188,10 +192,12 @@ def wait_for_export_page(context, source_page, export_url, timeout):
 
 @contextmanager
 def export_from_running_source(profile, destination, fixture_urls, home_url, port, timeout,
-                               browser, secondary_url, source, set_zoom):
+                               browser, secondary_url, source, set_zoom, hosted_input):
     report_stage(browser, "launch_preflight")
     edge_options = source.launch_options() if browser == "edge" else {}
-    if source:
+    if hosted_input:
+        source.require_hosted_input_desktop()
+    elif source:
         if "ASTRA_DIAGNOSTIC_DESKTOP" not in os.environ:
             raise SmokeFailure("Run installed-browser fixtures through tests/isolated_checks.py")
         check_desktop()
@@ -431,7 +437,7 @@ def verify_export(path, urls, home_url, browser, include_zoom, native_blank=Fals
                  "Exported pinned state")
     assert_equal([tab["muted"] for tab in tabs], [False, False, True] + trailing_flags,
                  "Exported muted state")
-    expected_titles = ["Astra import fixture"] * len(urls) + ([""] if native_blank else [])
+    expected_titles = [SOURCE_FIXTURE_TITLE] * len(urls) + ([""] if native_blank else [])
     assert_equal([tab["title"] for tab in tabs], expected_titles, "Exported titles")
     assert_equal(len(window["groups"]), 1, "Exported group count")
     group = window["groups"][0]
@@ -442,7 +448,7 @@ def verify_export(path, urls, home_url, browser, include_zoom, native_blank=Fals
     return window
 
 
-def verify_session(rows, checkpoint, exported_window):
+def verify_session(rows, checkpoint, exported_window, *, expect_rendered_title=False):
     exported_tabs = exported_window["tabs"]
     urls = [tab["url"] for tab in exported_tabs if tab["url"] != "about:blank"]
     imported = [
@@ -461,9 +467,13 @@ def verify_session(rows, checkpoint, exported_window):
     bounds = header.get("bounds")
     if not bounds or len(bounds) != 4 or min(bounds[2:]) <= 0:
         raise SmokeFailure("The imported window did not persist valid geometry")
-    for key in ("pinned", "muted", "title"):
+    for key in ("pinned", "muted"):
         assert_equal([tab[key] for tab in tabs], [tab[key] for tab in exported_tabs],
                      f"Persisted imported {key}")
+    for tab, exported in zip(tabs, exported_tabs):
+        if expect_rendered_title and tab["id"] == header["active"] and tab["title"] == RESTORED_FIXTURE_TITLE:
+            continue
+        assert_equal(tab["title"], exported["title"], "Persisted imported title")
 
     groups = [group for (kind, window, _), group in rows.items() if kind == 5 and window == owner]
     assert_equal(len(groups), 1, "Persisted imported group count")
@@ -476,7 +486,59 @@ def verify_session(rows, checkpoint, exported_window):
     return bounds
 
 
-def run(exe, out, timeout, observe, browser="chromium"):
+def astra_load_failure(astra, frame, expected_url, profile, native_error):
+    if native_error is not None:
+        message = str(native_error).removeprefix("Astra reported a native startup error: ")
+        if message.startswith(("WebView2 startup failed", "WebView2 could not start")):
+            return "environment_startup_failed"
+        if message.startswith(("WebView2 tab setup failed", "Unable to create this tab.")):
+            return "controller_setup_failed"
+        if message == "Could not open this address.":
+            return "navigation_call_failed"
+        return "other_native_error"
+    if astra.process.poll() is not None:
+        return "astra_exited"
+    if frame is None:
+        return "active_frame_not_found"
+    if not astra.owns(frame):
+        return "active_frame_disappeared"
+    is_iconic = bind(ctypes.WinDLL("user32.dll"), "IsIconic", wintypes.BOOL, wintypes.HWND)
+    if is_iconic(frame):
+        return "active_frame_minimized"
+    if not astra.native.visible(frame):
+        return "active_frame_hidden"
+    state = astra.state(frame)
+    if state is None or state[1] != expected_url:
+        return "active_address_changed"
+    if state[0] == "View unavailable. Reload to retry. — Astra":
+        return "view_unavailable"
+    if state[0] == "Tab unavailable — press F5 to retry — Astra":
+        return "controller_setup_failed"
+    if not (profile / "profiles" / "Default" / "WebView2").is_dir():
+        return "webview_data_directory_missing"
+    return "no_terminal_ui_state"
+
+
+def report_astra_load_failure(browser, astra, frame, url, profile, native_error, server, source_visits):
+    if browser != "edge":
+        return
+    # Report only fixed enums. Raw window titles and native dialog text stay in scratch.
+    try:
+        status = astra_load_failure(astra, frame, url, profile, native_error)
+    except (OSError, SmokeFailure):
+        status = "ui_probe_failed"
+    requests = Counter(server.counts()) - source_visits
+    requests.pop(SOURCE_PREVIEW_PATH, None)
+    if set(requests) - {urlsplit(url).path}:
+        request_status = "unexpected_fixture_request"
+    elif requests:
+        request_status = "active_fixture_request"
+    else:
+        request_status = "no_fixture_request"
+    print(f"ASTRA_EDGE_ASTRA_STATUS {status} {request_status}", flush=True)
+
+
+def run(exe, out, timeout, observe, browser="chromium", *, hosted_input=False):
     report_stage(browser, "fixture_workspace")
     installed = installed_source(browser)
     set_zoom = getattr(installed, "set_default_zoom", None) if installed else set_chrome_zoom
@@ -488,12 +550,14 @@ def run(exe, out, timeout, observe, browser="chromium"):
         export = out / "companion-export.json"
         source, source_page, verify_source_workspace = source_lifetime.enter_context(export_from_running_source(
             workspace / browser, export, urls, home_url, server.server_port, timeout,
-            browser, secondary_url, installed, set_zoom,
+            browser, secondary_url, installed, set_zoom, hosted_input,
         ))
         report_stage(browser, "export_contents")
         original_export_sha256 = sha256(export)
         native_edge_tab = bool(source.get("native_edge_source_address"))
         window = verify_export(export, urls, home_url, browser, include_zoom, native_edge_tab)
+        if browser == "edge":
+            print("ASTRA_EDGE_CHECKPOINT source_group_pin_verified", flush=True)
         source_visits = Counter(server.counts())
         expected_paths = {urlsplit(url).path for url in urls}
         if secondary_url:
@@ -502,6 +566,13 @@ def run(exe, out, timeout, observe, browser="chromium"):
         tab_count = len(window["tabs"])
         print(f"PASS  {browser} downloaded a companion export for three loopback tabs and preferences",
               flush=True)
+
+        active_path = urlsplit(urls[0]).path
+        expect_rendered_title = browser == "edge"
+        if expect_rendered_title:
+            # The source export retains its original title. A distinct response
+            # title ties an Astra-owned frame to this later document load.
+            server.expect_restored_documents({active_path})
 
         report_stage(browser, "astra_startup")
         profile = workspace / "astra"
@@ -564,7 +635,9 @@ def run(exe, out, timeout, observe, browser="chromium"):
 
             report_stage(browser, "astra_session")
             rows, checkpoint = astra.wait("the imported SQLite session", committed_session)
-            bounds = verify_session(rows, checkpoint, window)
+            bounds = verify_session(rows, checkpoint, window, expect_rendered_title=expect_rendered_title)
+            if browser == "edge":
+                print("ASTRA_EDGE_CHECKPOINT destination_group_pin_verified", flush=True)
             if secondary_url and any(tab["url"] == secondary_url for (kind, _, _), tab in rows.items() if kind == 4):
                 raise SmokeFailure("The unselected source window reached Astra's session")
             imported_settings = rows[(0, 0, 0)]
@@ -584,19 +657,35 @@ def run(exe, out, timeout, observe, browser="chromium"):
                         return frame
                 return None
 
-            active_path = urlsplit(urls[0]).path
+            frame = None
+
+            def active_document_loaded():
+                nonlocal frame
+                current_frame = imported_frame()
+                if current_frame is None:
+                    return False
+                if frame is None:
+                    report_stage(browser, "astra_active_tab")
+                frame = current_frame
+                if server.counts().get(active_path, 0) <= source_visits[active_path]:
+                    return False
+                return not expect_rendered_title or astra.caption(frame) == f"{RESTORED_FIXTURE_TITLE} — Astra"
+
             try:
                 report_stage(browser, "astra_active_frame")
-                astra.wait("the imported window to show its active tab's address", imported_frame)
-                report_stage(browser, "astra_active_tab")
-                astra.wait("Astra to fetch the imported active tab",
-                           lambda: server.counts().get(active_path, 0) > source_visits[active_path])
+                astra.wait("the imported window to load its active tab", active_document_loaded)
             except SmokeFailure:
                 try:
                     require_no_startup_error(astra)
-                except SmokeFailure:
+                except SmokeFailure as native_error:
                     report_stage(browser, "astra_runtime_error")
+                    report_astra_load_failure(
+                        browser, astra, frame, urls[0], profile, native_error, server, source_visits,
+                    )
                     raise
+                report_astra_load_failure(
+                    browser, astra, frame, urls[0], profile, None, server, source_visits,
+                )
                 raise
             time.sleep(observe)
             report_stage(browser, "source_after_import")
@@ -619,6 +708,8 @@ def run(exe, out, timeout, observe, browser="chromium"):
         report_stage(browser, "export_integrity")
         if sha256(export) != original_export_sha256:
             raise SmokeFailure("Astra changed the source export file during import")
+        if hosted_input:
+            installed.require_hosted_input_desktop()
         print("PASS  Astra saved the export and loaded only the active tab while the source stayed open",
               flush=True)
         return {
@@ -628,7 +719,10 @@ def run(exe, out, timeout, observe, browser="chromium"):
             "source_workspace_unchanged_after_import": True,
             "source_export_bytes_unchanged_after_import": True,
             "tabs": tab_count,
-            **({"native_edge_tab_transferred": native_edge_tab} if browser == "edge" else {}),
+            **({
+                "native_edge_tab_transferred": native_edge_tab,
+                "desktop": HOSTED_INPUT_DESKTOP if hosted_input else ISOLATED_DESKTOP,
+            } if browser == "edge" else {}),
             "source_profile_label": "Astra test profile",
             "selected_source_windows": 1,
             "source_window_bounds": window["bounds"],
@@ -643,6 +737,7 @@ def run(exe, out, timeout, observe, browser="chromium"):
             **({"chromium_requests_by_path": dict(source_visits)} if browser == "chromium" else {}),
             "imported_preference_categories": [description for _, description, _ in preferences],
             "astra_requests_by_path": dict(astra_visits),
+            **({"astra_active_document_verified": True} if expect_rendered_title else {}),
             "observation_seconds": observe,
             "session_verified": True,
         }
@@ -660,7 +755,10 @@ def main():
     parser.add_argument("--timeout", type=float, default=35)
     parser.add_argument("--observe-seconds", type=float, default=5)
     parser.add_argument("--source-browser", choices=("chromium", "chrome", "edge"), default="chromium")
+    parser.add_argument("--hosted-edge-input", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.hosted_edge_input and args.source_browser != "edge":
+        parser.error("The hosted input desktop is available only for the Edge round trip")
     if sys.platform != "win32":
         parser.error("This test requires an interactive Windows desktop")
     if not args.exe.is_file():
@@ -671,7 +769,8 @@ def main():
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     try:
-        result = run(exe, out, args.timeout, args.observe_seconds, args.source_browser)
+        result = run(exe, out, args.timeout, args.observe_seconds, args.source_browser,
+                     hosted_input=args.hosted_edge_input)
         report = {"executable": str(exe), "sha256": sha256(exe), **result}
         (out / "roundtrip-result.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     except (OSError, SmokeFailure, subprocess.TimeoutExpired, ValueError) as error:

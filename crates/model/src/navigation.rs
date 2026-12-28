@@ -149,6 +149,14 @@ fn destination(input: &str, search: &str) -> Result<Destination, String> {
     query()
 }
 
+/// Resolve an unambiguous address without turning a search into a website.
+pub(super) fn explicit_address(input: &str) -> Option<Url> {
+    match destination(input, "").ok()? {
+        Destination::Address(url) => Some(url),
+        Destination::Search(_) => None,
+    }
+}
+
 /// Prefer HTTPS for inferred addresses. Explicit HTTP remains available,
 /// with no silent HTTP retry on a certificate or connection error.
 pub fn resolve(input: &str, search: &str) -> Result<String, String> {

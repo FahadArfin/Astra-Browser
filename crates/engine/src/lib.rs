@@ -23,7 +23,7 @@ pub mod transport;
 pub mod video_info;
 pub mod video_link;
 
-pub use launch_policy::harden_browser_process;
+pub use launch_policy::{harden_browser_process, require_unelevated_browser_process};
 pub use security::reputation::reputation_checks_required;
 
 use model::{shortcuts, Action, PageTheme, Settings};
@@ -1071,7 +1071,7 @@ mod tests {
         let mut settings = Settings::default();
         settings.zoom.insert("https://zoom.example".into(), 2.0);
         settings.muted_sites.insert("https://muted.example".into());
-        settings.blocked_hosts.push("blocked.example".into());
+        settings.blocked_hosts = vec!["blocked.example".into()].into();
         settings
             .shortcuts
             .insert("Reload".into(), "Disabled".into());
@@ -1089,7 +1089,10 @@ mod tests {
         assert!(initial.zoom.is_empty() && initial.muted_sites.is_empty());
         assert!(initial.blocked_screen_share.is_empty());
         assert_eq!(initial.shortcuts, settings.shortcuts);
-        assert_eq!(initial.host_rules.rules, settings.blocked_hosts);
+        assert!(std::sync::Arc::ptr_eq(
+            &initial.host_rules.rules,
+            &settings.blocked_hosts,
+        ));
         assert_eq!(
             profiles[0].sharing.borrow().blocked_screen_share,
             settings.blocked_screen_share
@@ -1112,12 +1115,14 @@ mod tests {
     #[test]
     fn failed_filter_update_keeps_local_rules_and_applies_sharing_immediately() {
         let profile = Rc::new(ProfilePreferences::default());
-        let mut settings = Settings::default();
-        settings.blocked_hosts.push("blocked.example".into());
+        let mut settings = Settings {
+            blocked_hosts: vec!["blocked.example".into()].into(),
+            ..Settings::default()
+        };
         profile.refresh(&settings);
         let first = ControllerPreferences::new(profile.clone());
         let second = ControllerPreferences::new(profile.clone());
-        settings.blocked_hosts.clear();
+        settings.blocked_hosts = Default::default();
         settings
             .shortcuts
             .insert("Reload".into(), "Disabled".into());
@@ -1135,7 +1140,10 @@ mod tests {
             })
             .is_err());
         second.update(&settings, |_| Ok(())).unwrap();
-        assert_eq!(first.applied.borrow().host_rules.rules, ["blocked.example"]);
+        assert_eq!(
+            first.applied.borrow().host_rules.rules.as_ref(),
+            ["blocked.example"]
+        );
         assert!(second.applied.borrow().host_rules.rules.is_empty());
         let reload = |view: &ControllerPreferences| {
             key_binding(0x74, false, false, false, &view.applied.borrow())

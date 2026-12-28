@@ -41,6 +41,16 @@ impl Creations {
         }
     }
 
+    pub(super) fn requeue_after_revocation(&mut self, eager: &mut VecDeque<u64>) {
+        eager.extend(
+            self.0
+                .iter()
+                .filter(|creation| creation.demand == Demand::Explicit)
+                .map(|creation| creation.id),
+        );
+        self.clear();
+    }
+
     fn reserved(&self, id: u64) -> bool {
         self.0.iter().any(|c| c.id == id)
     }
@@ -1506,7 +1516,7 @@ impl App {
                 if let Some(store) = &self.store {
                     store.clear_download_sources()?;
                 }
-                self.state.history.clear();
+                self.state.history = Vec::new();
                 self.state.session.closed.clear();
                 self.state.session.closed_windows.clear();
                 self.dirty = true;
@@ -1663,6 +1673,29 @@ mod creation_tests {
             token: 11,
             demand: Demand::Visible,
         }])
+    }
+
+    #[test]
+    fn password_saving_revocation_retires_pending_views_and_preserves_explicit_loads() {
+        let mut creations = pending();
+        creations.0.push(Creation {
+            id: 8,
+            token: 12,
+            demand: Demand::Explicit,
+        });
+        let mut eager = std::collections::VecDeque::from([9]);
+
+        creations.requeue_after_revocation(&mut eager);
+
+        assert_eq!(eager, [9, 8]);
+        assert!(creations.reserved(7));
+        assert!(creations.reserved(8));
+        assert_eq!(creations.reconcile(7, true, false), Some(false));
+        assert_eq!(creations.reconcile(8, false, true), Some(false));
+        assert!(!creations.finish(7, 11));
+        assert!(!creations.finish(8, 12));
+        assert!(!creations.reserved(7));
+        assert!(!creations.reserved(8));
     }
 
     #[test]

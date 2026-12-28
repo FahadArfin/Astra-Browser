@@ -1,4 +1,4 @@
-# Astra 0.1.19 evaluation limits
+# Astra 0.1.20 evaluation limits
 
 Astra uses WebView2 for normal tabs and its built-in lightweight player. The separate WebRust2 MSE package uses Servo and GStreamer. The optional Gecko launcher uses an installed Firefox. The stock Servo preview is a fourth option. Each has a separate graphics path. Playback quality and availability depend on the provider, stream and device.
 
@@ -6,7 +6,7 @@ Astra can browse the web and recover local workspaces. Keep your primary browser
 
 ## Experimental WebRust2
 
-Astra 0.1.19 pins the optional WebRust2 MSE 0.1.8 release. Install it in a fresh folder with its matching runtime. WebRust2 MSE 0.1.2 fixed excess GStreamer sample retention. Version 0.1.8 skips eligible media replay copies during focused playback and can sample D3D11 converter textures directly in ANGLE. Hardware color conversion, ANGLE composition and Windows display composition still require GPU work. Active transfers, cache metadata and other player allocations are outside the cache budget. Short playback checks cannot establish the memory cost of a long session. [WebRust2 MSE 0.1.8](https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.8)
+Astra 0.1.20 pins the optional WebRust2 MSE 0.1.8 release. Install it in a fresh folder with its matching runtime. WebRust2 MSE 0.1.2 fixed excess GStreamer sample retention. Version 0.1.8 skips eligible media replay copies during focused playback and can sample D3D11 converter textures directly in ANGLE. Hardware color conversion, ANGLE composition and Windows display composition still require GPU work. Active transfers, cache metadata and other player allocations are outside the cache budget. Short playback checks cannot establish the memory cost of a long session. [WebRust2 MSE 0.1.8](https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.8)
 
 The default Servo launches run with your Windows user permissions. Astra also offers an experimental `--webrust2-mse-sandboxed` launch for the pinned MSE player. A public document rendered inside its Windows AppContainer. Streaming under these restrictions still needs verification. The AppContainer restricts the player as a whole and provides no process separation between sites. Use public test content only. A Windows job can manage process lifetime but provides no website isolation. Neither Servo host inherits WebView2 permission controls, extensions, logins or profile state. Direct launch starts a separate session. The starting URL is visible to local processes. Normal browser protections do not apply to later requests in Servo. Abnormal termination may leave temporary files.
 

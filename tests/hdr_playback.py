@@ -27,6 +27,7 @@ import playback
 
 
 WIDTH, HEIGHT, FPS = 1280, 720, 30
+PQ_PATCH_NITS = (100, 600)
 COLORS = {
     "sdr": ("bt709", "bt709", "bt709"),
     "pq": ("bt2020", "smpte2084", "bt2020nc"),
@@ -58,7 +59,7 @@ def pq_code(nits):
 def fixture_patches(signal):
     # Use limited-range neutral 10-bit samples and retain the moving pattern
     # in the bottom eighth so this still exercises ongoing media rendering.
-    middle, high = (500, 940) if signal == "sdr" else (pq_code(100), pq_code(600))
+    middle, high = (pq_code(nits) for nits in PQ_PATCH_NITS) if signal == "pq" else (500, 940)
     return (
         "format=yuv420p10le,geq="
         f"lum='if(lt(Y,H*7/8),if(lt(X,W/3),64,if(lt(X,W*2/3),{middle},{high})),lum(X,Y))':"
@@ -102,7 +103,8 @@ def generate(ffmpeg, ffprobe, clip, signal, *, display_fixture=False):
     ], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=8, check=True)
     header = {}
     for tag, number in (("color_description_present_flag", 1), ("color_primaries", cp),
-                        ("transfer_characteristics", trc), ("matrix_coefficients", coeff)):
+                        ("transfer_characteristics", trc), ("matrix_coefficients", coeff),
+                        ("color_range", 0)):
         values = re.findall(rf"\b{tag}\s+[01]+\s*=\s*(\d+)", trace.stderr.decode("utf8", "replace"))
         if set(values) != {str(number)}:
             raise decoder.DiagnosticError(f"Generated {signal} AV1 header failed {tag} verification")
@@ -185,18 +187,31 @@ def assess_output(report, target):
     report["output_levels"] = pairs
     report["composition_result"] = "inconclusive"
     if not all(pairs.values()) or not all(run["decoded_color_playback_passed"] for run in (sdr, pq)):
-        return
+        return False
     sdr_css, pq_css = (pairs[signal]["css_white"] for signal in COLORS)
     if not .9 <= pq_css / sdr_css <= 1.1:
-        return
+        return False
     reference = max(pairs["sdr"]["video_white"], sdr_css, pq_css)
     highlight = pairs["pq"]["video_white"]
     report["pq_highlight_over_sdr_white"] = highlight / reference
     if target["desktop_mode"] == "hdr":
-        report["composition_result"] = ("hdr_headroom_observed" if highlight > reference * 1.25
-                                        else "hdr_headroom_unconfirmed")
-    elif highlight <= reference * 1.10:
+        headroom = highlight > reference * 1.25
+        report["composition_result"] = "hdr_headroom_observed" if headroom else "hdr_headroom_unconfirmed"
+        # The FP16 capture is linear. Check the fixture's 600-to-100-nit
+        # contrast after removing the measured black offset. The tolerance
+        # allows for quantization and moderate highlight compression.
+        black = pairs["pq"]["video_black"]
+        ratio = (highlight - black) / (pairs["pq"]["video_middle"] - black)
+        expected_ratio = PQ_PATCH_NITS[1] / PQ_PATCH_NITS[0]
+        matches = .75 * expected_ratio <= ratio <= 1.25 * expected_ratio
+        report["pq_luminance_response"] = {
+            "fixture_nits": PQ_PATCH_NITS, "highlight_to_middle": ratio, "matches_fixture": matches,
+        }
+        return headroom and matches
+    if target["desktop_mode"] == "sdr" and highlight <= reference * 1.10:
         report["composition_result"] = "sdr_playback_observed"
+        return True
+    return False
 
 
 def assess(result, signal, expected_display):
@@ -297,11 +312,10 @@ def verify(args, report):
     report["decoded_color_playback_passed"] = all(run["decoded_color_playback_passed"] for run in (sdr, pq))
     report["passed"] = sdr["passed"] and pq["passed"] and report["stable_video_dynamic_range"]
     if target is not None:
-        assess_output(report, target)
-        expected = "hdr_headroom_observed" if target["desktop_mode"] == "hdr" else "sdr_playback_observed"
+        output_passed = assess_output(report, target)
         # The measured output supplies its own evidence. CSS may not expose
         # a video capability and GPU frames may omit the WebCodecs format.
-        report["passed"] = (report["composition_result"] == expected
+        report["passed"] = (output_passed
                             and (args.expect_display is None or report["stable_video_dynamic_range"]
                                  and sdr_range == args.expect_display))
     medians = [result["private_resident_ram"]["median_bytes"] for result in (sdr, pq)]
@@ -361,6 +375,8 @@ def main():
     artifact.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(f"{'PASS' if report.get('decoded_color_playback_passed') else 'FAIL'} paired accelerated AV1 color playback.")
     outcome = report["composition_result"] if args.output_probe else "frame format and CSS video capability"
+    if outcome == "hdr_headroom_observed" and not report["pq_luminance_response"]["matches_fixture"]:
+        outcome = "HDR headroom observed, PQ luminance response unconfirmed"
     print(f"{'PASS' if report['passed'] else 'INCOMPLETE'} {outcome}. Evidence in {artifact}")
     return int(not report["passed"])
 

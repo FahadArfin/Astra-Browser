@@ -40,6 +40,14 @@ struct Candidate {
     hidden: Instant,
 }
 
+fn pop_candidate(queue: &mut VecDeque<Candidate>) -> Option<Candidate> {
+    let candidate = queue.pop_front()?;
+    if queue.is_empty() {
+        *queue = VecDeque::new();
+    }
+    Some(candidate)
+}
+
 // Remember only when to retry, never a page's contents or clearance to sleep.
 struct RecentCheck {
     epoch: u64,
@@ -326,7 +334,7 @@ impl App {
         let low_after = lifecycle::low_memory_after(settings, self.pressure);
         let sleep_after = (settings.sleep_minutes != 0)
             .then(|| Duration::from_secs(u64::from(settings.sleep_minutes) * 60));
-        self.reclaim.recent_checks.clear();
+        self.reclaim.recent_checks = HashMap::new();
         for tab in self
             .state
             .session
@@ -368,7 +376,8 @@ impl App {
         self.stop_capture();
         ui::previews::clear_all();
         ui::icons::clear_all();
-        let mut queue = Vec::with_capacity(self.live.len());
+        ui::release_paint_cache();
+        let mut queue = Vec::new();
         for (&id, l) in &self.live {
             if let Some(hidden) = l
                 .hidden
@@ -402,9 +411,9 @@ impl App {
             return;
         }
         if self.closing.is_some() {
-            self.reclaim.queue.clear();
-            self.reclaim.automatic.clear();
-            self.reclaim.sleepers.clear();
+            self.reclaim.queue = VecDeque::new();
+            self.reclaim.automatic = VecDeque::new();
+            self.reclaim.sleepers = VecDeque::new();
             self.reclaim.running = false;
             return;
         }
@@ -428,11 +437,11 @@ impl App {
             }
             let sleeper = !manual && !self.reclaim.sleepers.is_empty();
             let Some(c) = (if manual {
-                self.reclaim.queue.pop_front()
+                pop_candidate(&mut self.reclaim.queue)
             } else if sleeper {
-                self.reclaim.sleepers.pop_front()
+                pop_candidate(&mut self.reclaim.sleepers)
             } else {
-                self.reclaim.automatic.pop_front()
+                pop_candidate(&mut self.reclaim.automatic)
             }) else {
                 break;
             };
@@ -461,14 +470,12 @@ impl App {
                         bulk += 1;
                     } else if sleeper {
                         // Only one sleeper may wake for reassessment per sweep.
-                        self.reclaim.sleepers.clear();
+                        self.reclaim.sleepers = VecDeque::new();
                     }
                 }
             }
         }
         if manual && self.reclaim.queue.is_empty() && bulk == 0 {
-            // Release the queue reservation as soon as cleanup ends.
-            self.reclaim.queue = VecDeque::new();
             self.reclaim.running = false;
         }
     }
@@ -515,6 +522,13 @@ impl App {
                         .is_some_and(|hidden| veto.applies(live.epoch, hidden, now))
             })
         });
+        // The map can outlive all the tabs whose checks populated it.
+        let checked_capacity = self.reclaim.recent_checks.len().max(16);
+        if self.reclaim.recent_checks.capacity() > checked_capacity.saturating_mul(4) {
+            self.reclaim
+                .recent_checks
+                .shrink_to(checked_capacity.saturating_mul(2));
+        }
         let mut candidates = Vec::new();
         // Walk the session once instead of scanning its tabs for each view.
         for tab in self.state.session.windows.iter().flat_map(|w| &w.tabs) {

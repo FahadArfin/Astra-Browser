@@ -411,6 +411,18 @@ pub fn conflict(action_name: &str, binding: &str, settings: &Settings) -> Option
     binding_owner(binding, settings, Some(action)).map(|(_, label)| label)
 }
 
+/// Find the first default chord for this action that another action uses.
+pub fn default_conflict(action_name: &str, settings: &Settings) -> Option<(&'static str, String)> {
+    let action = action_named(action_name)?;
+    let shortcut = SHORTCUTS
+        .iter()
+        .find(|shortcut| shortcut.action == action)?;
+    shortcut
+        .chords
+        .iter()
+        .find_map(|&binding| conflict(action_name, binding, settings).map(|owner| (binding, owner)))
+}
+
 /// Find the current Astra action for a chord supplied by an extension.
 pub fn extension_conflict(binding: &str, settings: &Settings) -> Option<(Action, String)> {
     binding_owner(binding, settings, None)

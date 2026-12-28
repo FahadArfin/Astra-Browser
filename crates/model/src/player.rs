@@ -125,6 +125,16 @@ pub fn focused_website(raw: &str) -> Option<String> {
     Some(target.website())
 }
 
+/// Accept unambiguous address-bar spellings for the same focused media routes.
+pub fn focused_address(input: &str) -> Option<String> {
+    let input = input.trim();
+    if input.len() > 8192 || input.contains('\\') {
+        return None;
+    }
+    let url = crate::navigation::explicit_address(input)?;
+    focused_website(url.as_str())
+}
+
 pub fn local(url: &str) -> Option<Target> {
     let (kind, id) = url.strip_prefix(ROOT)?.split_once('/')?;
     match kind {
@@ -194,6 +204,42 @@ mod tests {
             "http://twitch.tv/example",
         ] {
             assert_eq!(focused_website(invalid), None, "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn focused_address_resolves_only_supported_media_links() {
+        for (input, expected) in [
+            (
+                "  twitch.tv/Example?utm_source=chat  ",
+                "https://www.twitch.tv/example",
+            ),
+            (
+                "//m.twitch.tv/videos/123",
+                "https://www.twitch.tv/videos/123",
+            ),
+            (
+                "youtu.be/8aGhZQkoFbQ?si=shared",
+                "https://www.youtube.com/watch?v=8aGhZQkoFbQ",
+            ),
+        ] {
+            assert_eq!(focused_address(input).as_deref(), Some(expected));
+        }
+        for input in [
+            "Twitch Example",
+            "site:twitch.tv Example",
+            "twitch.tv.example.org/example",
+            "name@twitch.tv/example",
+            "twitch.tv:444/example",
+            "twitch.tv/example\\",
+            "twitch.tv/exa\nmple",
+            "http://twitch.tv/example",
+            "twitch.tv/directory",
+            "twitch.tv/example?access_token=private",
+            "twitch.tv/example#t=30",
+            "youtu.be/8aGhZQkoFbQ?list=12",
+        ] {
+            assert_eq!(focused_address(input), None, "{input:?}");
         }
     }
 

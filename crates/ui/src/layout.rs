@@ -1,5 +1,6 @@
 use crate::{home, px, rect};
 use model::{Action, Settings, Tab, Window};
+use std::collections::VecDeque;
 use windows_sys::Win32::{
     Foundation::RECT,
     UI::WindowsAndMessaging::{HTCAPTION, HTCLIENT, HTCLOSE, HTMAXBUTTON, HTMINBUTTON},
@@ -83,7 +84,7 @@ impl Layout {
         self.add(r, Action::Select(tab.id));
     }
 
-    fn horizontal(&mut self, tabs: &[&Tab], w: &Window, s: &Settings, dpi: u32, width: i32) {
+    fn horizontal(&mut self, w: &Window, s: &Settings, dpi: u32, width: i32) {
         let d = |n| px(n, dpi);
         let top = d(if s.compact { 4 } else { 6 });
         let bottom = self.toolbar.top - d(2);
@@ -110,38 +111,48 @@ impl Layout {
         let gap = d(3);
         let min = d(if s.compact { 100 } else { 120 });
         let pin = d(42);
-        // Pick a page of tabs containing the active one, accounting for the
-        // narrower pinned tabs. Only this page needs hit targets or painting.
-        let active = tabs.iter().position(|t| t.id == w.active).unwrap_or(0);
-        let minimum = |t: &Tab| if t.pinned { pin } else { min };
-        let mut start = 0;
+        // Keep the suffix that fits up to the active tab, then fill any space
+        // to its right. Only the page needs to retain tab references.
+        let active = w.active_tab().map(|tab| tab.id);
+        let minimum = |tab: &Tab| if tab.pinned { pin } else { min };
+        let mut tabs = w.visible_tabs();
+        let mut page = VecDeque::new();
         let mut used = 0;
-        for (index, tab) in tabs.iter().enumerate().take(active + 1) {
-            used += minimum(tab);
-            while used > available && start < index {
-                used -= minimum(tabs[start]);
-                start += 1;
+        let mut hidden = 0;
+        for tab in tabs.by_ref() {
+            let width = minimum(tab);
+            while used + width > available {
+                let Some(oldest) = page.pop_front() else {
+                    break;
+                };
+                used -= minimum(oldest);
+                hidden += 1;
             }
-        }
-        let mut count = 0;
-        let mut pinned = 0;
-        used = 0;
-        for t in &tabs[start..] {
-            if count > 0 && used + minimum(t) > available {
+            page.push_back(tab);
+            used += width;
+            if active.is_none_or(|id| id == tab.id) {
                 break;
             }
-            used += minimum(t);
-            count += 1;
-            pinned += i32::from(t.pinned);
         }
+        for tab in tabs.by_ref() {
+            let width = minimum(tab);
+            if used + width > available {
+                hidden += 1;
+                break;
+            }
+            used += width;
+            page.push_back(tab);
+        }
+        self.hidden = hidden + tabs.count();
+        let count = page.len() as i32;
+        let pinned = page.iter().filter(|tab| tab.pinned).count() as i32;
         let regular = ((available - pin * pinned) / (count - pinned).max(1)).min(d(if s.compact {
             202
         } else {
             236
         }));
-        self.hidden = tabs.len() - count as usize;
         let mut last = None;
-        for tab in tabs.iter().skip(start).take(count as usize) {
+        for tab in page {
             let step = if tab.pinned {
                 pin.min(available)
             } else {
@@ -161,7 +172,7 @@ impl Layout {
         self.caption_backdrop = rect((x + button).min(end), 0, end, self.drag.bottom);
     }
 
-    fn vertical(&mut self, tabs: &[&Tab], w: &Window, s: &Settings, dpi: u32, height: i32) {
+    fn vertical(&mut self, w: &Window, s: &Settings, dpi: u32, height: i32) {
         let d = |n| px(n, dpi);
         let edge = d(6);
         let end = self.toolbar.left - edge;
@@ -189,14 +200,27 @@ impl Layout {
             bottom -= stride;
         }
         let room = ((bottom - y) / stride.max(1) - 1).max(0) as usize;
-        let active = tabs.iter().position(|t| t.id == w.active).unwrap_or(0);
-        let start = active
-            .saturating_add(1)
-            .saturating_sub(room)
-            .min(tabs.len());
-        self.hidden = tabs.len().saturating_sub(room);
+        let active = w.active_tab().map(|tab| tab.id);
+        let mut tabs = w.visible_tabs();
+        let mut page = VecDeque::new();
+        let mut hidden = 0;
+        if room > 0 {
+            for tab in tabs.by_ref() {
+                if page.len() == room {
+                    page.pop_front();
+                    hidden += 1;
+                }
+                page.push_back(tab);
+                if active.is_none_or(|id| id == tab.id) {
+                    break;
+                }
+            }
+            let remaining = room - page.len();
+            page.extend(tabs.by_ref().take(remaining));
+        }
+        self.hidden = hidden + tabs.count();
         let mut last = None;
-        for tab in tabs.iter().skip(start).take(room) {
+        for tab in page {
             self.tab(
                 rect(edge, y, end, y + button),
                 tab,
@@ -342,9 +366,8 @@ pub fn layout(
             0
         };
         l.drag = rect(drag_from, 0, controls_left, row);
-        let tabs = w.visible();
         if s.vertical {
-            l.vertical(&tabs, w, s, dpi, height);
+            l.vertical(w, s, dpi, height);
             l.caption_backdrop = rect(
                 left.max(drag_from).min(controls_left),
                 0,
@@ -352,7 +375,7 @@ pub fn layout(
                 row,
             );
         } else {
-            l.horizontal(&tabs, w, s, dpi, controls_left - d(4));
+            l.horizontal(w, s, dpi, controls_left - d(4));
         }
         l.navigation(active, s, dpi);
     }
@@ -390,7 +413,7 @@ pub fn layout(
         }
     }
     if active.is_none_or(|t| t.url.is_empty()) {
-        l.hits.extend(home::layout(l.content, dpi).hits);
+        l.hits.extend(home::layout(l.content, dpi).hits());
     }
     l
 }

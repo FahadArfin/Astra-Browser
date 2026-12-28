@@ -13,8 +13,8 @@ use windows::Win32::{
         DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
     },
     Foundation::{
-        ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_NOT_SUPPORTED, ERROR_SUCCESS, LUID,
-        WIN32_ERROR,
+        ERROR_ACCESS_DENIED, ERROR_GEN_FAILURE, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER,
+        ERROR_NOT_SUPPORTED, ERROR_SUCCESS, LUID, WIN32_ERROR,
     },
     Graphics::Gdi::{
         DISPLAYCONFIG_COLOR_ENCODING, DISPLAYCONFIG_COLOR_ENCODING_INTENSITY,
@@ -313,12 +313,26 @@ impl Target {
             line.push_str("Windows HDR state unavailable (display target unavailable)");
             return;
         }
-        if !self.append_advanced_color(desktop_signal, line) {
-            self.append_legacy_color(line);
+        let Err(hdr_error) = self.append_advanced_color(desktop_signal, line) else {
+            return;
+        };
+        // The newer query is optional. Legacy Advanced Color can still be reported
+        // while the reason HDR-specific state is unavailable remains visible.
+        if let Err(legacy_error) = self.append_legacy_color(hdr_error, line) {
+            line.push_str("Windows HDR state unavailable");
+            append_color_query_error(hdr_error, line);
+            if legacy_error != hdr_error {
+                line.push_str(" • legacy Advanced Color query unavailable");
+                append_color_query_error(legacy_error, line);
+            }
         }
     }
 
-    fn append_advanced_color(&self, desktop_signal: Option<Signal>, line: &mut String) -> bool {
+    fn append_advanced_color(
+        &self,
+        desktop_signal: Option<Signal>,
+        line: &mut String,
+    ) -> Result<(), WIN32_ERROR> {
         let mut info = AdvancedColorInfo2 {
             header: self.header(
                 GET_ADVANCED_COLOR_INFO_2,
@@ -326,10 +340,12 @@ impl Target {
             ),
             ..Default::default()
         };
-        // Info2 is optional at runtime. Fall back to the legacy Advanced Color
-        // query and preserve the distinction between HDR and generic wide color.
-        if unsafe { DisplayConfigGetDeviceInfo(std::ptr::from_mut(&mut info).cast()) } != 0 {
-            return false;
+        let status =
+            WIN32_ERROR(
+                unsafe { DisplayConfigGetDeviceInfo(std::ptr::from_mut(&mut info).cast()) } as u32,
+            );
+        if status != ERROR_SUCCESS {
+            return Err(status);
         }
         let hdr_supported = info.flags & HDR_SUPPORTED != 0;
         let support = if hdr_supported {
@@ -368,7 +384,7 @@ impl Target {
         if info.active_color_mode == ACTIVE_MODE_HDR && advanced_color_active {
             self.append_sdr_white(line);
         }
-        true
+        Ok(())
     }
 
     fn append_sdr_white(&self, line: &mut String) {
@@ -388,7 +404,11 @@ impl Target {
         }
     }
 
-    fn append_legacy_color(&self, line: &mut String) {
+    fn append_legacy_color(
+        &self,
+        hdr_error: WIN32_ERROR,
+        line: &mut String,
+    ) -> Result<(), WIN32_ERROR> {
         let mut legacy = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO {
             header: self.header(
                 DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
@@ -396,9 +416,11 @@ impl Target {
             ),
             ..Default::default()
         };
-        if unsafe { DisplayConfigGetDeviceInfo(std::ptr::from_mut(&mut legacy).cast()) } != 0 {
-            line.push_str("Windows HDR state unavailable");
-            return;
+        let status = WIN32_ERROR(unsafe {
+            DisplayConfigGetDeviceInfo(std::ptr::from_mut(&mut legacy).cast())
+        } as u32);
+        if status != ERROR_SUCCESS {
+            return Err(status);
         }
         // The legacy flags share the same storage as this raw u32.
         let flags = unsafe { legacy.Anonymous.value };
@@ -411,6 +433,7 @@ impl Target {
             line,
             "Windows Advanced Color • {advanced} • HDR-specific status unavailable"
         );
+        append_color_query_error(hdr_error, line);
         append_target_encoding(legacy.colorEncoding, legacy.bitsPerColorChannel, line);
         if flags & LEGACY_WIDE_COLOR_ENABLED != 0 {
             line.push_str(" • wide color gamut enabled");
@@ -418,7 +441,18 @@ impl Target {
         if flags & LIMITED_BY_POLICY != 0 {
             line.push_str(" • advanced color disabled by policy");
         }
+        Ok(())
     }
+}
+
+fn append_color_query_error(error: WIN32_ERROR, line: &mut String) {
+    let reason = match error {
+        ERROR_ACCESS_DENIED => "display configuration access denied",
+        ERROR_GEN_FAILURE => "Windows could not read target state",
+        ERROR_INVALID_PARAMETER | ERROR_NOT_SUPPORTED => "display configuration query rejected",
+        _ => "display configuration query failed",
+    };
+    let _ = write!(line, " ({reason}, Windows error {})", error.0);
 }
 
 fn dxgi_consistency(mode: i32, active: bool, signal: Option<Signal>) -> &'static str {

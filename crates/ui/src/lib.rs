@@ -10,7 +10,8 @@ pub mod previews;
 
 pub use layout::{layout, Layout};
 pub use paint::{
-    address_colors, dark, high_contrast, paint, site_tooltip, AddressPaintStats, TabDormancy,
+    address_colors, dark, high_contrast, paint, release_paint_cache, site_tooltip,
+    AddressPaintStats, TabDormancy,
 };
 
 use windows_sys::Win32::Foundation::RECT;

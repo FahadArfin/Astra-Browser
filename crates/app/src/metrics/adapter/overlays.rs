@@ -10,7 +10,10 @@ use std::{
     ffi::c_void,
     fmt::Write,
     ptr,
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex,
+    },
     time::{Duration, Instant},
 };
 use windows::Win32::Foundation::{HMODULE, LUID, RECT};
@@ -38,8 +41,10 @@ use windows_sys::{
 // GPU dialog. No formatted reports, driver objects or errors survive the probe.
 #[derive(Clone, Copy, PartialEq)]
 struct OutputKey {
+    generation: u64,
     adapter: LUID,
     monitor: usize,
+    name: [u16; 32],
     bounds: RECT,
     rotation: DXGI_MODE_ROTATION,
     bits: u32,
@@ -75,8 +80,8 @@ fn check_format(
     device: &ID3D11Device,
     format: DXGI_FORMAT,
     spaces: &[(&str, DXGI_COLOR_SPACE_TYPE)],
-) -> Support {
-    let modes = unsafe { output.CheckOverlaySupport(format, device) }.ok();
+) -> Result<Support, HRESULT> {
+    let modes = overlay_answer(unsafe { output.CheckOverlaySupport(format, device) })?;
     let mut result = Support {
         modes,
         ..Default::default()
@@ -84,12 +89,26 @@ fn check_format(
     if let Some(colors) = colors.filter(|_| modes.is_some_and(|flags| flags & MODE_MASK != 0)) {
         let present = DXGI_OVERLAY_COLOR_SPACE_SUPPORT_FLAG_PRESENT.0 as u32;
         for (answer, &(_, space)) in result.colors.iter_mut().zip(spaces) {
-            *answer = unsafe { colors.CheckOverlayColorSpaceSupport(format, space, device) }
-                .ok()
-                .map(|flags| flags & present != 0);
+            *answer = overlay_answer(unsafe {
+                colors.CheckOverlayColorSpaceSupport(format, space, device)
+            })?
+            .map(|flags| flags & present != 0);
         }
     }
-    result
+    Ok(result)
+}
+
+fn overlay_answer<T>(result: windows::core::Result<T>) -> Result<Option<T>, HRESULT> {
+    match result {
+        Ok(answer) => Ok(Some(answer)),
+        Err(error) => match error.code() {
+            DXGI_ERROR_DEVICE_REMOVED
+            | DXGI_ERROR_DEVICE_RESET
+            | DXGI_ERROR_DEVICE_HUNG
+            | DXGI_ERROR_DRIVER_INTERNAL_ERROR => Err(error.code()),
+            _ => Ok(None),
+        },
+    }
 }
 
 impl Support {
@@ -113,6 +132,27 @@ struct Sample {
 
 const REUSE: Duration = Duration::from_secs(30);
 static RECENT: Mutex<[Option<Sample>; 8]> = Mutex::new([None; 8]);
+static DISPLAY_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn display_generation() -> u64 {
+    DISPLAY_GENERATION.load(Ordering::Relaxed)
+}
+
+pub(super) fn display_changed() {
+    // The UI thread only advances the generation. A worker that started before
+    // the notification can never seed cache hits for a later report.
+    DISPLAY_GENERATION.fetch_add(1, Ordering::Relaxed);
+}
+
+fn forget_adapter(adapter: LUID) {
+    if let Ok(mut cache) = RECENT.lock() {
+        for slot in cache.iter_mut() {
+            if slot.is_some_and(|sample| sample.key.adapter == adapter) {
+                *slot = None;
+            }
+        }
+    }
+}
 
 fn recent(key: OutputKey, eligible: bool) -> Option<Sample> {
     let mut cache = RECENT.lock().ok()?;
@@ -152,15 +192,23 @@ struct Device {
 // outputs that expose per-format queries need a device.
 pub(super) struct Probe<'a> {
     adapter: &'a IDXGIAdapter1,
+    generation: u64,
     device: OnceCell<Option<Device>>,
 }
 
 impl<'a> Probe<'a> {
-    pub(super) fn new(adapter: &'a IDXGIAdapter1) -> Self {
+    pub(super) fn new(adapter: &'a IDXGIAdapter1, generation: u64) -> Self {
         Self {
             adapter,
+            generation,
             device: OnceCell::new(),
         }
+    }
+
+    fn retire_device(&mut self, adapter: LUID, reason: HRESULT, line: &mut String) {
+        drop(self.device.take());
+        forget_adapter(adapter);
+        let _ = write!(line, " • D3D11 device lost (0x{:08X})", reason.0 as u32);
     }
 
     fn create_device(&self) -> Option<Device> {
@@ -228,7 +276,7 @@ impl<'a> Probe<'a> {
     }
 
     pub(super) fn append(
-        &self,
+        &mut self,
         output: &IDXGIOutput,
         extended: Option<&IDXGIOutput6>,
         display: Display<'_>,
@@ -256,7 +304,7 @@ impl<'a> Probe<'a> {
     }
 
     fn append_formats(
-        &self,
+        &mut self,
         output: &IDXGIOutput3,
         color_output: Option<&IDXGIOutput4>,
         display: Display<'_>,
@@ -277,8 +325,10 @@ impl<'a> Probe<'a> {
         let planes = planes::limits(adapter, name, source);
         let key = signal.and_then(|desc| {
             (!desc.Monitor.0.is_null()).then_some(OutputKey {
+                generation: self.generation,
                 adapter,
                 monitor: desc.Monitor.0 as usize,
+                name: *name,
                 bounds: desc.DesktopCoordinates,
                 rotation: desc.Rotation,
                 bits: desc.BitsPerColor,
@@ -308,6 +358,15 @@ impl<'a> Probe<'a> {
             return;
         }
         line.push_str("\r\n    Windowed overlay formats • WebView2 presentation mode unknown");
+        if let Some(reason) = self
+            .device
+            .get()
+            .and_then(Option::as_ref)
+            .and_then(|device| unsafe { device.interface.GetDeviceRemovedReason() }.err())
+        {
+            self.retire_device(adapter, reason.code(), line);
+            return;
+        }
         let limited = (
             "SDR BT.709 limited",
             DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
@@ -364,17 +423,29 @@ impl<'a> Probe<'a> {
                 return;
             };
             let device = &device.interface;
-            let mut complete = true;
-            let results = formats.map(|(_, family, format, spaces)| {
-                // The cache key includes the live plane counts. A newly
-                // available family always gets fresh format and color queries.
-                if !family.allows_probe(planes) {
-                    return Support::default();
+            let sampled = (|| {
+                let mut results = [Support::default(); 5];
+                let mut complete = true;
+                for (result, (_, family, format, spaces)) in results.iter_mut().zip(formats) {
+                    // The cache key includes the live plane counts. A newly
+                    // available family always gets fresh format and color queries.
+                    if family.allows_probe(planes) {
+                        *result = check_format(output, color_output, device, format, spaces)?;
+                        complete &= result.complete(spaces.len());
+                    }
                 }
-                let result = check_format(output, color_output, device, format, spaces);
-                complete &= result.complete(spaces.len());
-                result
-            });
+                unsafe { device.GetDeviceRemovedReason() }.map_err(|error| error.code())?;
+                Ok((results, complete))
+            })();
+            let (results, complete) = match sampled {
+                Ok(sampled) => sampled,
+                Err(reason) => {
+                    // Drop the device and the partial sample. A later output
+                    // can lazily create a new device on the same adapter.
+                    self.retire_device(adapter, reason, line);
+                    return;
+                }
+            };
             if let Some(key) = key.filter(|_| complete) {
                 remember(Sample {
                     key,

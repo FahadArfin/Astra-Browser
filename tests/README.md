@@ -54,9 +54,9 @@ Dispatch the Windows desktop workflow on main with the current successful Window
 
 The default Edge job verifies three regular tabs and two selected preferences in one exported window. It reports `native_edge_tab_status=not_requested`. Set `verify_edge_native=true` to add a separate guest that requires an additional stock Edge New Tab and verifies its restoration as an Astra Start tab.
 
-Enable `verify_display` for high contrast, motion and display scaling. Enable `verify_desktop_extras` for cross-process drag and drop, Japanese input, NVDA, a temporary URL handler and a synthetic login on a loopback page. Each extra runs in a separate guest. The synthetic login uses a separate test host to seed the disposable WebView2 store, then the downloaded Astra executable to verify autofill and removal. These checks must stay on the disposable runners. A missing system feature or a fixture that never reaches the intended interaction leaves that outcome unverified.
+Enable `verify_display` for high contrast, motion and display scaling. Enable `verify_desktop_extras` for cross-process drag and drop, Japanese input, NVDA, a temporary URL handler and a synthetic login on a loopback page. Each extra runs in a separate guest. The candidate submits the synthetic login with trusted input, accepts the WebView2 Save prompt and checks for matching autofill after a broker restart. The fixture turns saving off, verifies the existing login still works, removes saved passwords and checks that both fields stay empty after another restart. These checks must stay on the disposable runners. A missing system feature or a fixture that never reaches the intended interaction leaves that outcome unverified.
 
-## Native WebRust2 MSE playback in Astra 0.1.19
+## Native WebRust2 MSE playback in Astra 0.1.20
 
 Install the [matching MSE release](https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.8) beside the exact Astra executable. Use only public content in this experimental, unsandboxed host. Run the two network checks separately and use fresh output directories. A private desktop isolates window input. It leaves the real graphics and media paths active.
 

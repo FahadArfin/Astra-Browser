@@ -35,11 +35,12 @@ function (args) {
     const fragment = '[data-a-target="chat-line-message-body"] > span[data-a-target="chat-message-text"]';
     const outputMarker = 'data-astra-chat-emote-output';
     const rendered = new Map();
-    const checked = new WeakMap();
+    let checked = new WeakMap();
     const limit = 160;
     let scheduled = 0;
 
     function restore(source, original) {
+        original.pendingImages.abort();
         original.output.remove();
         if (source.style.display === 'none') {
             source.style.setProperty('display', original.display, original.priority);
@@ -60,6 +61,7 @@ function (args) {
         const output = document.createElement('span');
         output.className = 'text-fragment';
         output.setAttribute(outputMarker, '');
+        const pendingImages = new AbortController();
         let substituted = 0;
         for (const token of parts) {
             if (token === '') continue;
@@ -79,15 +81,17 @@ function (args) {
             if (provider === 'seventv') image.crossOrigin = 'anonymous';
             image.style.cssText = 'height:1.55em;width:auto;max-width:6em;object-fit:contain;vertical-align:middle';
             image.addEventListener('load', () => {
-                if (root.contains(output) && image.naturalWidth > 0) slot.replaceChildren(image);
-            }, { once: true });
+                if (!document.hidden && root.contains(output) && image.naturalWidth > 0) {
+                    slot.replaceChildren(image);
+                }
+            }, { once: true, signal: pendingImages.signal });
             image.src = imageUrl;
             output.append(slot);
         }
         if (substituted === 0) return;
         rendered.set(source, {
             text, output, display: source.style.display,
-            priority: source.style.getPropertyPriority('display'),
+            priority: source.style.getPropertyPriority('display'), pendingImages,
         });
         source.style.display = 'none';
         source.after(output);
@@ -99,6 +103,7 @@ function (args) {
             stop();
             return;
         }
+        if (document.hidden) return;
         const fragments = root.querySelectorAll(fragment);
         const recent = new Set();
         for (let i = Math.max(0, fragments.length - limit); i < fragments.length; ++i) {
@@ -127,12 +132,29 @@ function (args) {
         }
     });
 
-    function stop() {
+    function pause() {
         observer.disconnect();
         clearTimeout(scheduled);
-        clearInterval(health);
-        window.removeEventListener('pagehide', stop);
+        scheduled = 0;
         for (const [source, original] of rendered) restore(source, original);
+        checked = new WeakMap();
+    }
+
+    function visibilityChanged() {
+        if (document.hidden) {
+            // Release Astra's image copies while Twitch keeps receiving chat.
+            pause();
+            return;
+        }
+        observer.observe(root, { childList: true, subtree: true, characterData: true });
+        reconcile();
+    }
+
+    function stop() {
+        pause();
+        clearInterval(health);
+        document.removeEventListener('visibilitychange', visibilityChanged);
+        window.removeEventListener('pagehide', stop);
         if (window[key]?.stop === stop) delete window[key];
     }
 
@@ -140,8 +162,8 @@ function (args) {
         if (!root.isConnected || !inChat()) stop();
     }, 1500);
     window.addEventListener('pagehide', stop, { once: true });
+    document.addEventListener('visibilitychange', visibilityChanged);
     window[key] = { stop };
-    observer.observe(root, { childList: true, subtree: true, characterData: true });
-    reconcile();
+    visibilityChanged();
     return 'enabled';
 }

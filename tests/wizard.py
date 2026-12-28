@@ -59,16 +59,25 @@ OPEN_NOTICE = "Opening imported pages sends the usual requests to those sites."
 WORKSPACE_PREFIX = "astra-wizard-"
 
 
+SOURCE_FIXTURE_TITLE = "Astra import fixture"
+RESTORED_FIXTURE_TITLE = "Astra restored import fixture"
+
+
 class FixtureServer(ThreadingHTTPServer):
     daemon_threads = True
 
     def __init__(self):
         self.visits = Counter()
+        self.restored_fixture_paths = set()
         self.lock = threading.Lock()
         super().__init__(("127.0.0.1", 0), PageHandler)
 
     def url(self, path):
         return f"http://127.0.0.1:{self.server_port}/{path}"
+
+    def expect_restored_documents(self, paths):
+        with self.lock:
+            self.restored_fixture_paths.update(paths)
 
     def counts(self):
         with self.lock:
@@ -80,7 +89,9 @@ class PageHandler(BaseHTTPRequestHandler):
         if self.path.startswith("/imported/") and self.path.removeprefix("/imported/").isdigit():
             with self.server.lock:
                 self.server.visits[self.path] += 1
-            body = b"<!doctype html><title>Astra import fixture</title><p>Loopback fixture</p>"
+                restored = self.path in self.server.restored_fixture_paths
+            title = RESTORED_FIXTURE_TITLE if restored else SOURCE_FIXTURE_TITLE
+            body = f"<!doctype html><title>{title}</title><p>Loopback fixture</p>".encode("ascii")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Cache-Control", "no-store")

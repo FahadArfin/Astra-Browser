@@ -8,6 +8,8 @@ mod tabs;
 use links::LinkPages;
 use tabs::TabPages;
 
+use std::collections::HashMap;
+
 pub(crate) type Key = (i64, i64, i64);
 
 const SETTINGS: i64 = 0;
@@ -56,11 +58,11 @@ impl<T: Serialize> Serialize for Pages<T> {
 // The serialized shape remains model::State for v1 backups and import checkpoints.
 #[derive(Serialize)]
 pub(crate) struct Snapshot {
-    settings: Settings,
+    settings: Arc<Settings>,
     session: SessionSnapshot,
     bookmarks: LinkPages,
     history: LinkPages,
-    inventory: Vec<String>,
+    inventory: Arc<Vec<String>>,
     bookmark_folders: Pages<String>,
 }
 
@@ -94,23 +96,31 @@ struct WindowHeader {
 impl Snapshot {
     pub(crate) fn capture(state: &State, previous: Option<&Self>) -> Self {
         let session = &state.session;
+        let old_windows = previous.map_or(&[][..], |s| s.session.windows.as_slice());
+        let old_closed = previous.map_or(&[][..], |s| s.session.closed_windows.as_slice());
+        let mut old_by_id = None;
         Self {
-            settings: state.settings.clone(),
+            settings: previous
+                .map(|saved| &saved.settings)
+                .filter(|settings| settings.as_ref() == &state.settings)
+                .map_or_else(|| Arc::new(state.settings.clone()), Arc::clone),
             session: SessionSnapshot {
                 next_id: session.next_id,
-                windows: capture_windows(
-                    &session.windows,
-                    previous.map(|s| s.session.windows.as_slice()),
-                ),
+                windows: capture_windows(&session.windows, old_windows, old_closed, &mut old_by_id),
                 closed_windows: capture_windows(
                     &session.closed_windows,
-                    previous.map(|s| s.session.closed_windows.as_slice()),
+                    old_closed,
+                    old_windows,
+                    &mut old_by_id,
                 ),
                 closed: TabPages::capture(&session.closed, previous.map(|s| &s.session.closed)),
             },
             bookmarks: LinkPages::capture(&state.bookmarks, previous.map(|s| &s.bookmarks)),
             history: LinkPages::capture(&state.history, previous.map(|s| &s.history)),
-            inventory: state.inventory.clone(),
+            inventory: previous
+                .map(|saved| &saved.inventory)
+                .filter(|inventory| inventory.as_ref() == &state.inventory)
+                .map_or_else(|| Arc::new(state.inventory.clone()), Arc::clone),
             bookmark_folders: Pages::capture(
                 &state.bookmark_folders,
                 previous.map(|s| &s.bookmark_folders),
@@ -119,7 +129,12 @@ impl Snapshot {
     }
 
     pub(crate) fn redact(&mut self) {
-        privacy::redact_url(&mut self.settings.home);
+        if model::navigation::credentials::needs_review(&self.settings.home) {
+            let mut home = self.settings.home.clone();
+            if privacy::redact_url(&mut home) {
+                Arc::make_mut(&mut self.settings).home = home;
+            }
+        }
         self.bookmarks.redact();
         self.history.redact();
         let mut scratch = Tab::default();
@@ -146,13 +161,13 @@ impl Snapshot {
     pub(crate) fn changes(&self, old: Option<&Self>) -> Result<Changes, String> {
         self.validate_zoom()?;
         let mut changes = Changes::default();
-        changes.item((SETTINGS, 0, 0), &self.settings, old.map(|s| &s.settings))?;
+        changes.shared_item((SETTINGS, 0, 0), &self.settings, old.map(|s| &s.settings))?;
         changes.item(
             (NEXT_ID, 0, 0),
             &self.session.next_id,
             old.map(|s| &s.session.next_id),
         )?;
-        changes.item(
+        changes.shared_item(
             (INVENTORY, 0, 0),
             &self.inventory,
             old.map(|s| &s.inventory),
@@ -187,27 +202,46 @@ impl Snapshot {
     }
 }
 
-fn capture_windows(windows: &[Window], previous: Option<&[WindowSnapshot]>) -> Vec<WindowSnapshot> {
+fn capture_windows<'a>(
+    windows: &[Window],
+    previous: &'a [WindowSnapshot],
+    other_stack: &'a [WindowSnapshot],
+    previous_by_id: &mut Option<HashMap<u64, &'a WindowSnapshot>>,
+) -> Vec<WindowSnapshot> {
     windows
         .iter()
         .enumerate()
-        .map(|(index, window)| WindowSnapshot {
-            header: WindowHeader {
-                id: window.id,
-                active: window.active,
-                workspace: window.workspace.clone(),
-                split: window.split,
-                streaming_pair: window.streaming_pair,
-                bounds: window.bounds,
-            },
-            tabs: TabPages::capture(
-                &window.tabs,
-                previous.and_then(|old| old.get(index)).map(|w| &w.tabs),
-            ),
-            groups: Pages::capture(
-                &window.groups,
-                previous.and_then(|old| old.get(index)).map(|w| &w.groups),
-            ),
+        .map(|(index, window)| {
+            let old = previous
+                .get(index)
+                .filter(|old| old.header.id == window.id)
+                .or_else(|| {
+                    // A close or reopen can shift many windows and move one across
+                    // stacks. Index lazily so a routine save with stable
+                    // positions needs no lookup table.
+                    previous_by_id
+                        .get_or_insert_with(|| {
+                            previous
+                                .iter()
+                                .chain(other_stack)
+                                .map(|old| (old.header.id, old))
+                                .collect()
+                        })
+                        .get(&window.id)
+                        .copied()
+                });
+            WindowSnapshot {
+                header: WindowHeader {
+                    id: window.id,
+                    active: window.active,
+                    workspace: window.workspace.clone(),
+                    split: window.split,
+                    streaming_pair: window.streaming_pair,
+                    bounds: window.bounds,
+                },
+                tabs: TabPages::capture(&window.tabs, old.map(|old| &old.tabs)),
+                groups: Pages::capture(&window.groups, old.map(|old| &old.groups)),
+            }
         })
         .collect()
 }
@@ -234,6 +268,18 @@ impl Changes {
             self.updates.push((key, json(value)?));
         }
         Ok(())
+    }
+
+    fn shared_item<T: Serialize + PartialEq>(
+        &mut self,
+        key: Key,
+        value: &Arc<T>,
+        old: Option<&Arc<T>>,
+    ) -> Result<(), String> {
+        if old.is_some_and(|old| Arc::ptr_eq(value, old)) {
+            return Ok(());
+        }
+        self.item(key, value.as_ref(), old.map(Arc::as_ref))
     }
 
     fn windows(
@@ -373,10 +419,13 @@ impl Decoder {
         Ok(())
     }
 
-    pub(crate) fn finish(self) -> Result<Option<State>, String> {
+    pub(crate) fn finish(mut self) -> Result<Option<State>, String> {
         match self.singletons {
             0 => Ok(None),
-            3 => Ok(Some(self.state)),
+            3 => {
+                self.state.history.shrink_to_fit();
+                Ok(Some(self.state))
+            }
             _ => Err("Missing session record".into()),
         }
     }
@@ -466,6 +515,33 @@ mod tests {
         let changes = next.changes(Some(&saved)).unwrap();
         assert!(changes.updates.is_empty());
         assert_eq!(changes.truncations, [(HISTORY, 0, PAGE as i64 - 1)]);
+    }
+
+    #[test]
+    fn closing_a_window_reuses_pages_across_archive_and_live_positions() {
+        let mut state = State::default();
+        let first = state.session.new_window("https://first.invalid/".into());
+        let second = state.session.new_window("https://second.invalid/".into());
+        let before = Snapshot::capture(&state, None);
+
+        state.session.close_window(first);
+        let after = Snapshot::capture(&state, Some(&before));
+        assert_eq!(after.session.closed_windows[0].header.id, first);
+        assert_eq!(after.session.windows[0].header.id, second);
+        assert!(Arc::ptr_eq(
+            &after.session.closed_windows[0].tabs.0[0].items,
+            &before.session.windows[0].tabs.0[0].items,
+        ));
+        assert!(Arc::ptr_eq(
+            &after.session.windows[0].tabs.0[0].items,
+            &before.session.windows[1].tabs.0[0].items,
+        ));
+        let changes = after.changes(Some(&before)).unwrap();
+        assert!(changes.updates.iter().any(|(key, _)| *key == (TABS, 0, 0)));
+        assert!(changes
+            .updates
+            .iter()
+            .any(|(key, _)| *key == (CLOSED_WINDOW_TABS, 0, 0)));
     }
 
     #[test]

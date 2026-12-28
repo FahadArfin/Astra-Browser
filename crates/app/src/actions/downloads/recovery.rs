@@ -82,8 +82,18 @@ pub(super) fn show(app: &mut App, wid: u64, hwnd: HWND) -> Result<bool, String> 
     let Some(store) = app.store.as_ref() else {
         return Ok(false);
     };
-    let sources: Vec<_> = store
-        .download_sources()?
+    let references = match store.download_sources() {
+        Ok(references) => references,
+        Err(_) => {
+            dialog::info(
+                hwnd,
+                TITLE,
+                "Astra could not read saved download source pages. Continuing to live Downloads.",
+            );
+            return Ok(false);
+        }
+    };
+    let sources: Vec<_> = references
         .into_iter()
         .filter_map(|reference| {
             let tab = app.state.session.tab(reference.tab_id)?;

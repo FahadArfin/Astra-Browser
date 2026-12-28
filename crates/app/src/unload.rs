@@ -6,7 +6,7 @@ use crate::{
     App, Msg,
 };
 use engine::{downloads, DocumentStamp};
-use model::Session;
+use model::{Session, Window};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -23,11 +23,9 @@ pub(super) struct Check {
 }
 
 fn eligible(session: &Session, window: u64, id: u64, active: u64) -> bool {
-    session.window(window).is_some_and(|w| {
-        w.active == active
-            && w.split.is_none()
-            && w.tabs.iter().any(|t| t.id == id && t.can_unload())
-    })
+    session
+        .window(window)
+        .is_some_and(|w| w.active == active && w.can_unload_tab(id))
 }
 
 fn park(session: &mut Session, window: u64, id: u64, active: u64, scroll: Option<i32>) -> bool {
@@ -52,7 +50,15 @@ fn park(session: &mut Session, window: u64, id: u64, active: u64, scroll: Option
 }
 
 impl App {
-    pub(super) fn request_unload(&self, window: u64, id: u64) -> Result<(), String> {
+    pub(super) fn can_unload_tab(&self, window: &Window, id: u64) -> bool {
+        window.can_unload_tab(id)
+            && self
+                .live
+                .get(&id)
+                .is_some_and(|live| window.split.is_none() || !live.shown)
+    }
+
+    pub(super) fn request_unload(&mut self, window: u64, id: u64) -> Result<(), String> {
         let (Some(frame), Some(w), Some(live)) = (
             self.frames.get(&window),
             self.state.session.window(window),
@@ -61,8 +67,8 @@ impl App {
             return Ok(());
         };
         let active = w.active;
-        if self.closing.is_some() || !eligible(&self.state.session, window, id, active) {
-            return Err("Wait for loading to finish and remove split view, pinning or Keep awake before unloading.".into());
+        if self.closing.is_some() || !self.can_unload_tab(w, id) {
+            return Err("Wait for loading to finish, then remove pinning or Keep awake. To unload a split pane, close split view first.".into());
         }
         let Some(stamp) = live.view.document_stamp() else {
             return Err("Wait for navigation to finish before unloading.".into());
@@ -79,6 +85,25 @@ impl App {
         let prompt = format!("{prompt}\n\nThis stops playback, chat and calls in this tab and clears its back history. Save any edits first. A separate WebRust2 player will stay open.");
         if !dialog::confirm(frame.hwnd, TITLE, &prompt) || !stamp.is_current() {
             return Ok(());
+        }
+        // Executing JavaScript against a suspended document can leave the
+        // callback pending until the next activation. Resume only this view
+        // after consent and run a fresh edit check before releasing it.
+        let Some(tab) = self.state.session.tab_mut(id) else {
+            return Ok(());
+        };
+        let Some(live) = self.live.get_mut(&id) else {
+            return Ok(());
+        };
+        if tab.sleeping {
+            if live.shown || live.suspended_at.is_none() || live.view.capture_blocks_reclaim() {
+                return Ok(());
+            }
+            live.cancel_sleep(tab);
+            self.dirty = true;
+            if !stamp.is_current() {
+                return Ok(());
+            }
         }
         let check = Box::new(Check {
             window,
@@ -110,13 +135,15 @@ impl App {
             stamp,
             player,
         } = check;
-        let Some(live) = self.live.get(&id) else {
+        let (Some(w), Some(live)) = (self.state.session.window(window), self.live.get(&id)) else {
             return Ok(());
         };
         if self.closing.is_some()
+            || w.active != active
             || live.epoch != epoch
+            || live.suspended_at.is_some()
             || !stamp.is_current()
-            || !eligible(&self.state.session, window, id, active)
+            || !self.can_unload_tab(w, id)
         {
             return Ok(());
         }
@@ -140,7 +167,13 @@ impl App {
         if !stamp.is_current() || !park(&mut self.state.session, window, id, active, scroll) {
             return Ok(());
         }
-        self.stop_capture();
+        if self
+            .capture_pending
+            .as_ref()
+            .is_some_and(|pending| pending.id == id)
+        {
+            self.stop_capture();
+        }
         self.eager.retain(|tab| *tab != id);
         self.live.remove(&id);
         ui::previews::clear(id);
@@ -172,6 +205,7 @@ impl App {
         };
         if self.profile.private
             || self.closing.is_some()
+            || tab.sleeping
             || !eligible(&self.state.session, window, id, id)
         {
             return Err(
@@ -203,7 +237,7 @@ impl App {
         let prompt = format!(
             "Open this public video in the experimental Servo player?\n\n{target}\n\n\
              This separate player runs outside the WebView2 sandbox. Avoid private links and sign-ins.\n\n\
-             When its window comes to the front within 20 seconds, Astra will unload this page to release memory. \
+             Bring the player window to the front within 20 seconds. Astra will check whether it can unload this page to release memory. \
              Playback may start over or require a click. Save any edits first. Chat and back history will close. Select the saved tab to reload it."
         );
         if !dialog::confirm(self.frames[&window].hwnd, "Move video to WebRust2", &prompt)
@@ -242,6 +276,7 @@ impl App {
         if self.closing.is_some()
             || check.issued.elapsed() > HANDOFF_WAIT
             || check.epoch != live.epoch
+            || live.suspended_at.is_some()
             || !check.stamp.is_current()
             || !eligible(&self.state.session, check.window, check.id, check.active)
             || self
@@ -331,5 +366,43 @@ mod tests {
         let w = session.window(window).unwrap();
         assert_eq!(w.active, active);
         assert_eq!(w.tabs.len(), 2);
+    }
+
+    #[test]
+    fn unloading_a_background_sleeper_preserves_selection_and_saved_scroll() {
+        let mut session = Session::default();
+        let window = session.new_window(String::new());
+        let active = session.window(window).unwrap().active;
+        let id = session.new_tab(window, "https://example.org/".into(), false);
+        let tab = session.tab_mut(id).unwrap();
+        tab.sleeping = true;
+        tab.scroll = 124;
+        assert!(session.window(window).unwrap().can_unload_tab(id));
+        assert!(park(&mut session, window, id, active, None));
+        assert_eq!(session.window(window).unwrap().active, active);
+        let tab = session.tab(id).unwrap();
+        assert_eq!(tab.scroll, 124);
+        assert!(tab.discarded);
+        assert!(!park(&mut session, window, id, active, None));
+    }
+
+    #[test]
+    fn unloading_a_background_stream_preserves_both_split_panes() {
+        let mut session = Session::default();
+        let window = session.new_window("https://example.org/left".into());
+        let active = session.window(window).unwrap().active;
+        let right = session.new_tab(window, "https://example.org/right".into(), false);
+        let stream = session.new_tab(window, "https://www.twitch.tv/crittervision".into(), false);
+        session.window_mut(window).unwrap().split = Some(stream);
+        assert!(!park(&mut session, window, stream, active, None));
+
+        session.window_mut(window).unwrap().split = Some(right);
+        assert!(!park(&mut session, window, active, active, None));
+        assert!(!park(&mut session, window, right, active, None));
+        assert!(park(&mut session, window, stream, active, None));
+        let w = session.window(window).unwrap();
+        assert_eq!(w.active, active);
+        assert_eq!(w.split, Some(right));
+        assert!(session.tab(stream).unwrap().discarded);
     }
 }

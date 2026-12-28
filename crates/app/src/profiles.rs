@@ -18,6 +18,7 @@ pub struct Profile {
     pub dir: PathBuf,
     pub name: String,
     pub private: bool,
+    pub(super) require_unelevated: bool,
     // Keep the cleanup target separate from editable public fields. Only the
     // final owner may clean up, after the app has shut down its controllers.
     _session: Option<Arc<PrivateDir>>,
@@ -292,22 +293,52 @@ impl PrivateDir {
                         }
                         Some(guard)
                     };
-                    let engine = dir.join(ENGINE);
-                    fs::create_dir(&engine).map_err(io_error)?;
                     let marker = format!(".astra-private-{stamp}-{index}");
-                    File::create_new(engine.join(&marker)).map_err(io_error)?;
-                    return Ok(Self {
-                        path: dir,
+                    return Self::finish_create(
+                        dir,
                         marker,
                         #[cfg(windows)]
                         guard,
-                    });
+                    );
                 }
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(io_error(e)),
             }
         }
         Err("Cannot allocate a fresh private session.".into())
+    }
+
+    fn finish_create(
+        path: PathBuf,
+        marker: String,
+        #[cfg(windows)] guard: Option<File>,
+    ) -> Result<Self, String> {
+        let engine = path.join(ENGINE);
+        let initialized = fs::create_dir(&engine).and_then(|()| {
+            File::create_new(engine.join(&marker)).inspect_err(|_| {
+                if engine.ancestors().all(directory) {
+                    let _ = fs::remove_dir(&engine);
+                }
+            })
+        });
+
+        match initialized {
+            Ok(_) => Ok(Self {
+                path,
+                marker,
+                #[cfg(windows)]
+                guard,
+            }),
+            Err(error) => {
+                // Setup has not started WebView2. Roll back only empty directories.
+                #[cfg(windows)]
+                drop(guard);
+                if path.ancestors().all(directory) {
+                    let _ = fs::remove_dir(&path);
+                }
+                Err(io_error(error))
+            }
+        }
     }
 }
 
@@ -354,6 +385,7 @@ pub fn open(root: Option<PathBuf>, name: &str, private: bool) -> Result<Profile,
         dir,
         name: name.into(),
         private,
+        require_unelevated: false,
         _session: session,
     })
 }
@@ -454,6 +486,9 @@ impl Profile {
             .arg(name);
         if private {
             child.arg("--private");
+        }
+        if self.require_unelevated {
+            child.arg("--require-unelevated");
         }
         Ok(child)
     }
@@ -628,6 +663,23 @@ mod tests {
             fs::read(regular.dir.join("session.sqlite3")).unwrap(),
             b"existing"
         );
+    }
+
+    #[test]
+    fn private_setup_failure_removes_empty_session_directories() {
+        let temp = Scratch::new();
+        let session = temp.0.join("session");
+        fs::create_dir(&session).unwrap();
+
+        // A missing marker parent forces failure after the engine directory is created.
+        assert!(PrivateDir::finish_create(
+            session.clone(),
+            "missing-parent/marker".into(),
+            #[cfg(windows)]
+            None,
+        )
+        .is_err());
+        assert!(!session.exists());
     }
 
     #[test]

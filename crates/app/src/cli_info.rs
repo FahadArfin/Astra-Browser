@@ -19,6 +19,7 @@ Browser options
   --private                    Start a private window.
   --no-first-run               Skip the first-run dialog.
   --no-restore                 Skip the saved session.
+  --require-unelevated         Require an unelevated browser launch.
   --size WIDTHxHEIGHT          Set the initial window size (e.g. 1280x800).
   --lazy                       Defer background launch URLs.
   --lean-streaming             Enable Lean streaming for the selected profile.
@@ -49,12 +50,7 @@ pub(super) fn command() -> Option<i32> {
         _ => return None,
     };
     if args.next().is_some() {
-        let error = "Astra: Use --help or --version by itself.";
-        if has_standard_handle(STD_ERROR_HANDLE) {
-            let _ = writeln!(io::stderr().lock(), "{error}");
-        } else {
-            dialog::info(null_mut(), TITLE, error);
-        }
+        report_error("Use --help or --version by itself.");
         return Some(1);
     }
 
@@ -66,6 +62,14 @@ pub(super) fn command() -> Option<i32> {
     let mut stdout = io::stdout().lock();
     let result = writeln!(stdout, "{message}").and_then(|()| stdout.flush());
     Some(if result.is_ok() { 0 } else { 1 })
+}
+
+pub(super) fn report_error(message: &str) {
+    if has_standard_handle(STD_ERROR_HANDLE) {
+        let _ = writeln!(io::stderr().lock(), "Astra: {message}");
+    } else {
+        dialog::info(null_mut(), TITLE, message);
+    }
 }
 
 fn has_standard_handle(kind: u32) -> bool {

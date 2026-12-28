@@ -11,6 +11,7 @@ use std::{
     cell::{Cell, RefCell},
     cmp::{Ordering, Reverse},
     collections::HashMap,
+    fmt::Write as _,
     mem::size_of,
     ptr::null_mut,
     time::Instant,
@@ -111,17 +112,22 @@ pub enum TabActivity {
 }
 
 impl TabActivity {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Foreground => "Foreground",
-            Self::Background => "Background",
-            Self::ActiveBackground => "Active background",
-            Self::Idle => "Idle",
-            Self::LowMemory => "Low memory",
-            Self::Suspended => "Suspended",
-            Self::Restoring => "Restoring",
-            Self::StartPage => "Native start page",
-            Self::Unloaded => "Unloaded",
+    fn label(self, loading: bool) -> &'static str {
+        let (label, loading_label) = match self {
+            Self::Foreground => ("Foreground", "Foreground · Loading"),
+            Self::Background => ("Background", "Background · Loading"),
+            Self::ActiveBackground => ("Active background", "Active background · Loading"),
+            Self::Idle => ("Idle", "Idle · Loading"),
+            Self::LowMemory => ("Low memory", "Low memory · Loading"),
+            Self::Suspended => ("Suspended", "Suspended · Loading"),
+            Self::Restoring => ("Restoring", "Restoring · Loading"),
+            Self::StartPage => ("Native start page", "Native start page · Loading"),
+            Self::Unloaded => ("Unloaded", "Unloaded · Loading"),
+        };
+        if loading {
+            loading_label
+        } else {
+            label
         }
     }
 }
@@ -132,10 +138,10 @@ pub struct TabStatus<'a> {
     pub view: Option<&'a engine::View>,
 }
 
-struct TabRow {
+struct TabRow<'a> {
     id: u64,
-    title: String,
-    state: String,
+    title: &'a str,
+    state: &'static str,
     hidden: bool,
     activity_clock: Option<engine::ActivityClock>,
     last_activity_at: Option<Instant>,
@@ -143,7 +149,7 @@ struct TabRow {
     audio_source: Option<ICoreWebView2_8>,
     playback: Option<Playback>,
     window: u64,
-    url: String,
+    url: &'a str,
     frame: Option<u32>,
     usage: Usage,
     can_suspend: bool,
@@ -152,7 +158,7 @@ struct TabRow {
     keep_awake: bool,
 }
 
-impl TabRow {
+impl TabRow<'_> {
     fn inspectable_view(&self) -> Option<ICoreWebView2> {
         if !self.can_inspect {
             return None;
@@ -263,7 +269,7 @@ struct PlaybackObservation {
 }
 
 impl PlaybackObservation {
-    fn refresh(&mut self, tab: &TabRow, native_audio: bool) -> Option<Playback> {
+    fn refresh(&mut self, tab: &TabRow<'_>, native_audio: bool) -> Option<Playback> {
         if !tab.can_inspect {
             return None;
         }
@@ -339,7 +345,7 @@ struct Controls {
     close: HWND,
 }
 
-struct Manager {
+struct Manager<'a> {
     owner: HWND,
     active_tab: u64,
     trend: Option<String>,
@@ -348,7 +354,7 @@ struct Manager {
     extension_lookup: Option<ExtensionLookup>,
     extension_inventory_open: bool,
     extension_roles: ExtensionRoles,
-    tabs: Vec<TabRow>,
+    tabs: Vec<TabRow<'a>>,
     playback_watches: [Option<(u64, PlaybackObservation)>; 3],
     extra_playback_tab: Option<u64>,
     processes: Vec<Row>,
@@ -407,7 +413,7 @@ impl ExtensionProcessSample {
     }
 }
 
-impl Drop for Manager {
+impl Drop for Manager<'_> {
     fn drop(&mut self) {
         if !self.font.is_null() {
             unsafe {
@@ -433,7 +439,13 @@ pub fn show(
     details: &HashMap<u64, TabStatus<'_>>,
     trend: Option<String>,
 ) -> Option<(u64, Action)> {
-    let mut tabs = Vec::new();
+    let tab_count = state
+        .session
+        .windows
+        .iter()
+        .map(|window| window.tabs.len())
+        .sum();
+    let mut tabs = Vec::with_capacity(tab_count);
     let now = Instant::now();
     for window in &state.session.windows {
         for tab in &window.tabs {
@@ -454,18 +466,14 @@ pub fn show(
             let last_activity_at = activity_clock
                 .as_ref()
                 .and_then(engine::ActivityClock::last_observed);
-            let mut activity = activity.label().to_owned();
-            if tab.loading {
-                activity.push_str(" · Loading");
-            }
             tabs.push(TabRow {
                 id: tab.id,
                 title: if tab.title.is_empty() {
-                    "Untitled tab".into()
+                    "Untitled tab"
                 } else {
-                    tab.title.clone()
+                    &tab.title
                 },
-                state: activity,
+                state: activity.label(tab.loading),
                 hidden,
                 activity_clock,
                 last_activity_at,
@@ -474,7 +482,7 @@ pub fn show(
                 audio_source: view.and_then(|view| view.core.cast().ok()),
                 playback: None,
                 window: window.id,
-                url: tab.url.clone(),
+                url: &tab.url,
                 frame: view.and_then(|view| frame_id(&view.core)),
                 usage: Usage::default(),
                 can_suspend: !visible
@@ -558,7 +566,7 @@ pub fn show(
                 &template.template,
                 hwnd,
                 Some(dialog_proc),
-                &manager as *const RefCell<Manager> as LPARAM,
+                &manager as *const RefCell<Manager<'_>> as LPARAM,
             ) == -1
         {
             MessageBoxW(
@@ -581,9 +589,9 @@ unsafe extern "system" fn dialog_proc(
     if message == WM_INITDIALOG {
         SetWindowLongPtrW(dialog, GWLP_USERDATA, lparam);
     }
-    // The modal call keeps this RefCell alive. Control messages and COM can
-    // reenter this procedure synchronously while a refresh is mutating it.
-    let state = GetWindowLongPtrW(dialog, GWLP_USERDATA) as *const RefCell<Manager>;
+    // The synchronous modal call keeps the RefCell and its borrowed tab text
+    // alive. Control messages and COM can reenter during a mutable refresh.
+    let state = GetWindowLongPtrW(dialog, GWLP_USERDATA) as *const RefCell<Manager<'_>>;
     let Some(state) = state.as_ref() else {
         return 0;
     };
@@ -768,7 +776,7 @@ unsafe extern "system" fn dialog_proc(
     1
 }
 
-impl Manager {
+impl Manager<'_> {
     unsafe fn initialize(&mut self, dialog: HWND) -> bool {
         SetWindowTextW(dialog, w!("Browser Task Manager"));
         SetDialogDpiChangeBehavior(dialog, DDC_DISABLE_ALL, DDC_DISABLE_ALL);
@@ -1047,6 +1055,7 @@ impl Manager {
             SendMessageW(list, WM_SETREDRAW, 0, 0);
             let old_count = SendMessageW(list, LVM_GETITEMCOUNT, 0, 0).max(0) as usize;
             let mut updated = true;
+            let mut writer = ListWriter::new(list);
             for (index, row) in cells.iter().enumerate() {
                 let previous = self
                     .displayed_processes
@@ -1054,7 +1063,7 @@ impl Manager {
                     .and_then(|rows| rows.get(index));
                 for (column, text) in process_cell_updates(previous, row) {
                     updated &=
-                        set_cell(list, index, column, index >= old_count && column == 0, text);
+                        writer.set_cell(index, column, index >= old_count && column == 0, text);
                 }
             }
             for index in (cells.len()..old_count).rev() {
@@ -1107,7 +1116,7 @@ impl Manager {
                 TAB_RENDERER_PID_COLUMN | TAB_RENDERER_RAM_COLUMN
             )
         });
-        let list = self.controls.tabs;
+        let mut writer = ListWriter::new(self.controls.tabs);
         let mut changed = false;
         let empty_usage = Usage::default();
         for (index, tab) in self.tabs.iter_mut().enumerate() {
@@ -1120,8 +1129,8 @@ impl Manager {
                 changed = true;
                 if !sorted_by_renderer {
                     let [pids, ram] = renderer_cells(&tab.usage);
-                    set_cell(list, index, TAB_RENDERER_PID_COLUMN, false, &pids);
-                    set_cell(list, index, TAB_RENDERER_RAM_COLUMN, false, &ram);
+                    writer.set_cell(index, TAB_RENDERER_PID_COLUMN, false, &pids);
+                    writer.set_cell(index, TAB_RENDERER_RAM_COLUMN, false, &ram);
                 }
             }
         }
@@ -1131,6 +1140,7 @@ impl Manager {
     }
 
     unsafe fn render_tabs(&self, insert: bool) {
+        let mut writer = ListWriter::new(self.controls.tabs);
         for (index, tab) in self.tabs.iter().enumerate() {
             let activity_age = activity_age_label(tab.displayed_activity_seconds);
             let sleeping = if tab.keep_awake {
@@ -1140,20 +1150,19 @@ impl Manager {
             };
             let window = tab.window.to_string();
             let [pids, ram] = renderer_cells(&tab.usage);
-            set_row(
-                self.controls.tabs,
+            writer.set_row(
                 index,
                 insert,
                 [
-                    &tab.title,
-                    &tab.state,
+                    tab.title,
+                    tab.state,
                     tab.playback.map_or("—", Playback::label),
                     &activity_age,
                     sleeping,
                     &window,
                     &pids,
                     &ram,
-                    &tab.url,
+                    tab.url,
                 ],
             );
         }
@@ -1226,6 +1235,7 @@ impl Manager {
         let now = Instant::now();
         let mut playback_changed = false;
         let mut activity_order_changed = false;
+        let mut writer = ListWriter::new(list);
         for (index, tab) in self.tabs.iter_mut().enumerate() {
             let mut playing = BOOL::default();
             let mut muted = BOOL::default();
@@ -1264,8 +1274,7 @@ impl Manager {
                 tab.playback = playback;
                 playback_changed = true;
                 if sort_column != Some(TAB_PLAYBACK_COLUMN) {
-                    set_cell(
-                        list,
+                    writer.set_cell(
                         index,
                         TAB_PLAYBACK_COLUMN,
                         false,
@@ -1277,8 +1286,7 @@ impl Manager {
             activity_order_changed |= previous_activity != activity;
             let seconds = activity.map(|activity| activity.display_seconds(now));
             if seconds != tab.displayed_activity_seconds
-                && set_cell(
-                    list,
+                && writer.set_cell(
                     index,
                     TAB_LAST_ACTIVITY_COLUMN,
                     false,
@@ -1302,7 +1310,7 @@ impl Manager {
         }
     }
 
-    unsafe fn selected_tab(&self) -> Option<&TabRow> {
+    unsafe fn selected_tab(&self) -> Option<&TabRow<'_>> {
         self.tabs.get(selected_index(self.controls.tabs)?)
     }
 
@@ -1357,7 +1365,7 @@ impl Manager {
         }
     }
 
-    unsafe fn action(&self, command: u16) -> Option<(&TabRow, Action)> {
+    unsafe fn action(&self, command: u16) -> Option<(&TabRow<'_>, Action)> {
         let tab = self.selected_tab()?;
         let &(_, _, _, action) = TAB_ACTIONS.iter().find(|&&(id, _, _, _)| id == command)?;
         action_allowed(tab, action).then_some((tab, action))
@@ -1576,7 +1584,7 @@ fn format_byte_rate(rate: f64) -> String {
     }
 }
 
-fn action_allowed(tab: &TabRow, action: Action) -> bool {
+fn action_allowed(tab: &TabRow<'_>, action: Action) -> bool {
     match action {
         Action::Sleep => tab.can_suspend && !tab.playback.is_some_and(Playback::active),
         Action::Wake => tab.can_wake,
@@ -1600,7 +1608,7 @@ fn compare_available<T>(
     }
 }
 
-fn compare_tab(left: &TabRow, right: &TabRow, sort: ColumnSort) -> Ordering {
+fn compare_tab(left: &TabRow<'_>, right: &TabRow<'_>, sort: ColumnSort) -> Ordering {
     let text = |left: &str, right: &str| {
         left.chars()
             .flat_map(char::to_lowercase)
@@ -1637,11 +1645,11 @@ fn compare_tab(left: &TabRow, right: &TabRow, sort: ColumnSort) -> Ordering {
                 (left, right)
             };
             match column {
-                0 => text(&left.title, &right.title),
-                1 => text(&left.state, &right.state),
+                0 => text(left.title, right.title),
+                1 => text(left.state, right.state),
                 4 => left.keep_awake.cmp(&right.keep_awake),
                 5 => left.window.cmp(&right.window),
-                8 => left.url.cmp(&right.url),
+                8 => left.url.cmp(right.url),
                 _ => Ordering::Equal,
             }
         }
@@ -1736,7 +1744,7 @@ fn heaviest_renderer(processes: &[Row], usage: &Usage) -> Option<usize> {
         .map(|(index, _)| index)
 }
 
-fn renderer_scope(pid: u32, tabs: &[TabRow]) -> String {
+fn renderer_scope(pid: u32, tabs: &[TabRow<'_>]) -> String {
     let mut separate = 0;
     let mut together = 0;
     let mut other_separate = 0;
@@ -1800,16 +1808,15 @@ fn utilization_label(reading: Option<f64>) -> String {
 }
 
 fn renderer_cells(usage: &Usage) -> [String; 2] {
-    let pids = if usage.pids.is_empty() {
-        "—".into()
+    let mut pids = String::new();
+    if let Some((first, rest)) = usage.pids.split_first() {
+        let _ = write!(pids, "{first}");
+        for pid in rest {
+            let _ = write!(pids, " + {pid}");
+        }
     } else {
-        usage
-            .pids
-            .iter()
-            .map(u32::to_string)
-            .collect::<Vec<_>>()
-            .join(" + ")
-    };
+        pids.push('—');
+    }
     let ram = if usage.shared {
         "Shared".into()
     } else {
@@ -1941,31 +1948,46 @@ unsafe fn add_columns(
     }
 }
 
-unsafe fn set_row<const N: usize>(list: HWND, index: usize, insert: bool, cells: [&str; N]) {
-    for (column, text) in cells.into_iter().enumerate() {
-        set_cell(list, index, column, insert && column == 0, text);
-    }
+struct ListWriter {
+    list: HWND,
+    text: Vec<u16>,
 }
 
-unsafe fn set_cell(list: HWND, index: usize, column: usize, insert: bool, text: &str) -> bool {
-    let mut text = wide(text);
-    let item = LVITEMW {
-        mask: LVIF_TEXT,
-        iItem: index as i32,
-        iSubItem: column as i32,
-        pszText: text.as_mut_ptr(),
-        ..Default::default()
-    };
-    let message = if insert {
-        LVM_INSERTITEMW
-    } else {
-        LVM_SETITEMTEXTW
-    };
-    let result = SendMessageW(list, message, index, &item as *const LVITEMW as LPARAM);
-    if insert {
-        result != -1
-    } else {
-        result != 0
+impl ListWriter {
+    fn new(list: HWND) -> Self {
+        Self {
+            list,
+            text: Vec::new(),
+        }
+    }
+
+    unsafe fn set_row<const N: usize>(&mut self, index: usize, insert: bool, cells: [&str; N]) {
+        for (column, text) in cells.into_iter().enumerate() {
+            self.set_cell(index, column, insert && column == 0, text);
+        }
+    }
+
+    unsafe fn set_cell(&mut self, index: usize, column: usize, insert: bool, text: &str) -> bool {
+        // The synchronous list-view message copies the text before the buffer is reused.
+        encode_wide(text, &mut self.text);
+        let item = LVITEMW {
+            mask: LVIF_TEXT,
+            iItem: index as i32,
+            iSubItem: column as i32,
+            pszText: self.text.as_mut_ptr(),
+            ..Default::default()
+        };
+        let message = if insert {
+            LVM_INSERTITEMW
+        } else {
+            LVM_SETITEMTEXTW
+        };
+        let result = SendMessageW(self.list, message, index, &item as *const LVITEMW as LPARAM);
+        if insert {
+            result != -1
+        } else {
+            result != 0
+        }
     }
 }
 
@@ -2049,10 +2071,18 @@ fn scale(dip: i32, dpi: u32) -> i32 {
 }
 
 fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16()
-        .map(|unit| if unit == 0 { 0xfffd } else { unit })
-        .chain([0])
-        .collect()
+    let mut units = Vec::new();
+    encode_wide(text, &mut units);
+    units
+}
+
+fn encode_wide(text: &str, units: &mut Vec<u16>) {
+    units.clear();
+    units.extend(
+        text.encode_utf16()
+            .map(|unit| if unit == 0 { 0xfffd } else { unit })
+            .chain([0]),
+    );
 }
 
 #[cfg(test)]
@@ -2162,8 +2192,8 @@ mod tests {
     fn playback_observation_defers_a_new_watch_during_brief_audio_gaps() {
         let tab = TabRow {
             id: 1,
-            title: String::new(),
-            state: String::new(),
+            title: "",
+            state: "",
             hidden: false,
             activity_clock: None,
             last_activity_at: None,
@@ -2171,7 +2201,7 @@ mod tests {
             audio_source: None,
             playback: None,
             window: 1,
-            url: String::new(),
+            url: "",
             frame: None,
             usage: Usage::default(),
             can_suspend: false,
@@ -2202,8 +2232,8 @@ mod tests {
         let now = Instant::now() + std::time::Duration::from_secs(10);
         let tab = |id, age: Option<u64>, playback, usage| TabRow {
             id,
-            title: String::new(),
-            state: String::new(),
+            title: "",
+            state: "",
             hidden: false,
             activity_clock: None,
             last_activity_at: age.map(|seconds| now - std::time::Duration::from_secs(seconds)),
@@ -2211,7 +2241,7 @@ mod tests {
             audio_source: None,
             playback,
             window: 1,
-            url: String::new(),
+            url: "",
             frame: None,
             usage,
             can_suspend: false,

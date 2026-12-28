@@ -216,9 +216,12 @@ class HostedIme(FeatureRun):
         with self.fixture.lock:
             return dict(self.fixture.ime_queries)
 
-    def events(self):
+    def events(self, *, after_sequence=0):
         with self.fixture.lock:
-            return [event for _, event in sorted(self.fixture.ime_events.items())]
+            return [
+                event for sequence, event in sorted(self.fixture.ime_events.items())
+                if sequence > after_sequence
+            ]
 
     def candidate(self, focus):
         if self.inputs.focus(self.frame) != focus:
@@ -348,9 +351,10 @@ class HostedIme(FeatureRun):
         focus = self.wait("owned WebView2 keyboard focus", page_focus)
         self.focus_japanese(focus)
         evidence["locale"] = "0411"
+        after_sequence = 0
 
         def classify():
-            events = self.events()
+            events = self.events(after_sequence=after_sequence)
             if any(event["type"] == "compositionupdate" and JAPANESE.fullmatch(event["data"]) for event in events):
                 return "preedit"
             if any(event["type"] == "input" and event["value"] == ROMAJI for event in events):
@@ -358,13 +362,18 @@ class HostedIme(FeatureRun):
             return None
 
         def reset_ascii():
+            nonlocal after_sequence
             self.inputs.key(self.frame, focus, ord("A"), VK_LCONTROL)
             self.inputs.key(self.frame, focus, VK_BACKSPACE)
-            self.wait("deletion of the ASCII mode check", lambda: (
-                (events := self.events()) and events[-1]["type"] == "input" and events[-1]["value"] == ""
-            ))
-            with self.fixture.lock:
-                self.fixture.ime_events.clear()
+
+            def deletion_sequence():
+                events = self.events(after_sequence=after_sequence)
+                if events and events[-1]["type"] == "input" and events[-1]["value"] == "":
+                    return events[-1]["sequence"]
+                return None
+
+            # Independently delivered beacon requests may arrive out of order.
+            after_sequence = self.wait("deletion of the ASCII mode check", deletion_sequence)
 
         self.begin_composition(focus, classify, reset_ascii)
         selected = self.select_candidate(focus, evidence)
@@ -372,7 +381,7 @@ class HostedIme(FeatureRun):
         self.inputs.key(self.frame, focus, VK_RETURN)
 
         def trusted_commit():
-            events = self.events()
+            events = self.events(after_sequence=after_sequence)
             starts = [event for event in events if event["type"] == "compositionstart"]
             updates = [event for event in events if event["type"] == "compositionupdate"]
             ends = [event for event in events if event["type"] == "compositionend"]
@@ -395,9 +404,8 @@ def provision_ime(powershell_path, report):
     evidence = report["setup"] = {}
     diagnostics = report["setup_diagnostics"] = {}
     phases = (
-        ("LanguagePack", "Japanese language pack", 185),
-        ("BasicTyping", "Japanese Basic Typing", 185),
-        ("Register", "Microsoft Japanese IME registration", 25),
+        ("BasicTyping", "Japanese Basic Typing", 280),
+        ("Register", "Microsoft Japanese IME registration", 45),
     )
     with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"], ignore_cleanup_errors=True) as temporary:
         for stage, label, timeout in phases:
@@ -414,10 +422,20 @@ def provision_ime(powershell_path, report):
                         stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
                         timeout=timeout, check=True, creationflags=subprocess.CREATE_NO_WINDOW,
                     )
+            except subprocess.CalledProcessError as error:
+                raise SmokeFailure(f"{label} failed with PowerShell exit code {error.returncode}") from error
+            except subprocess.TimeoutExpired as error:
+                raise SmokeFailure(f"{label} exceeded the {timeout}-second limit") from error
             finally:
-                details = stderr_path.read_text(encoding="utf-8", errors="replace").strip()
-                if details:
-                    diagnostics[stage] = details[-4000:]
+                try:
+                    details = stderr_path.read_text(encoding="utf-8", errors="replace").strip()
+                except FileNotFoundError:
+                    pass  # The process may have failed before stderr was opened.
+                except OSError as error:
+                    diagnostics[stage] = f"Could not read PowerShell diagnostics: {error}"
+                else:
+                    if details:
+                        diagnostics[stage] = details[-4000:]
             evidence.update(json.loads(stdout_path.read_text(encoding="utf-8")))
 
 
@@ -438,6 +456,7 @@ def main():
     try:
         inputs = HostedInput()
         provision_ime(powershell_path, report)
+        report["stage"] = "inspect available keyboard layouts"
         report["input_layout_inventory"] = input_layout_inventory()
         report["stage"] = "launch a disposable Astra profile and loopback fixture"
         with disposable_workspace() as profile, loopback_fixture() as fixture:
@@ -455,7 +474,12 @@ def main():
                 report["stage"] = "native address candidate and navigation"
                 run.exercise_address()
                 report["stage"] = "WebView2 textarea candidate and trusted composition"
-                run.exercise_page()
+                try:
+                    run.exercise_page()
+                finally:
+                    evidence = run.report["webview2"]
+                    if "trusted_events" not in evidence:
+                        evidence["partial_fixture_events"] = run.events()
         del report["stage"]
         report["status"] = "passed"
     except subprocess.CalledProcessError as error:

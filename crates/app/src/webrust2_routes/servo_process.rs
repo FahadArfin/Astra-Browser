@@ -12,7 +12,7 @@ use std::{
     ptr::{from_ref, null, null_mut},
 };
 use windows_sys::Win32::{
-    Foundation::{HANDLE, WAIT_FAILED, WAIT_OBJECT_0},
+    Foundation::{HANDLE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT},
     Security::SECURITY_CAPABILITIES,
     System::JobObjects::{
         CreateJobObjectW, IsProcessInJob, JobObjectExtendedLimitInformation,
@@ -119,6 +119,7 @@ impl Process {
         // SAFETY: successful creation returned unique owned kernel handles.
         let process = unsafe { OwnedHandle::from_raw_handle(result.hProcess) };
         let thread = unsafe { OwnedHandle::from_raw_handle(result.hThread) };
+        drop(attrs);
         let handle = process.as_raw_handle();
         let started = attest_launch(handle, job.as_raw_handle())
             .and_then(|()| sandbox.map_or(Ok(()), |session| session.attest(handle)))
@@ -131,14 +132,17 @@ impl Process {
                 }
             });
         if let Err(error) = started {
-            // SAFETY: the new process handle includes terminate access. There is
-            // no alternate launch with weaker settings if verification fails.
-            unsafe {
-                if TerminateProcess(handle, 1) != 0 {
-                    WaitForSingleObject(handle, 5000);
-                }
+            // SAFETY: this handle includes terminate access. Request direct
+            // termination because this launch may have failed the membership check.
+            unsafe { TerminateProcess(handle, 1) };
+            // Close the private job before waiting so kill-on-close also takes effect.
+            drop(job);
+            return match wait_for_exit(&process, 5_000) {
+                Ok(()) => Err(error),
+                Err(wait_error) => Err(io::Error::other(format!(
+                    "{error}. Could not confirm the rejected Servo host exited. {wait_error}"
+                ))),
             };
-            return Err(error);
         }
         Ok(Self {
             handle: process,
@@ -162,20 +166,26 @@ impl Process {
     }
 
     pub(super) fn wait(&self) -> io::Result<ExitStatus> {
-        let handle = self.handle.as_raw_handle();
+        wait_for_exit(&self.handle, INFINITE)?;
         let mut status = 0;
-        // SAFETY: the owned handle stays open throughout the wait and query.
-        unsafe {
-            match WaitForSingleObject(handle, INFINITE) {
-                WAIT_OBJECT_0 => (),
-                WAIT_FAILED => return Err(io::Error::last_os_error()),
-                _ => return Err(io::Error::other("Unexpected Servo process wait result")),
-            }
-            if GetExitCodeProcess(handle, &mut status) == 0 {
-                return Err(io::Error::last_os_error());
-            }
+        // SAFETY: the process has exited and the owned handle is live.
+        if unsafe { GetExitCodeProcess(self.handle.as_raw_handle(), &mut status) } == 0 {
+            return Err(io::Error::last_os_error());
         }
         Ok(ExitStatus::from_raw(status))
+    }
+}
+
+fn wait_for_exit(process: &OwnedHandle, timeout_ms: u32) -> io::Result<()> {
+    // SAFETY: the borrowed process handle stays open throughout the wait.
+    match unsafe { WaitForSingleObject(process.as_raw_handle(), timeout_ms) } {
+        WAIT_OBJECT_0 => Ok(()),
+        WAIT_FAILED => Err(io::Error::last_os_error()),
+        WAIT_TIMEOUT => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "Timed out waiting for Servo to exit",
+        )),
+        _ => Err(io::Error::other("Unexpected Servo process wait result")),
     }
 }
 

@@ -4,16 +4,45 @@ use std::sync::Arc;
 
 // A committed history page owns one UTF-8 buffer for all its fields. Boundaries
 // come from String::len after each append, so even embedded NULs round-trip.
-struct Offset {
-    url: usize,
-    title: usize,
-    folder: usize,
-    timestamp: i64,
+enum Offsets {
+    Compact(Vec<[u32; 3]>),
+    Wide(Vec<[usize; 3]>),
+}
+
+impl Offsets {
+    fn with_capacity(len: usize) -> Self {
+        Self::Compact(Vec::with_capacity(len))
+    }
+
+    fn push(&mut self, offsets: [usize; 3]) {
+        match self {
+            // Boundaries are increasing, so checking the last covers all three.
+            Self::Compact(rows) if u32::try_from(offsets[2]).is_ok() => {
+                rows.push(offsets.map(|offset| offset as u32));
+            }
+            Self::Compact(rows) => {
+                let mut wide = Vec::with_capacity(rows.capacity().max(rows.len() + 1));
+                wide.extend(rows.iter().map(|row| row.map(|offset| offset as usize)));
+                wide.push(offsets);
+                *self = Self::Wide(wide);
+            }
+            Self::Wide(rows) => rows.push(offsets),
+        }
+    }
+
+    fn get(&self, index: usize) -> Option<[usize; 3]> {
+        match self {
+            Self::Compact(rows) => rows.get(index).map(|row| row.map(|offset| offset as usize)),
+            Self::Wide(rows) => rows.get(index).copied(),
+        }
+    }
 }
 
 pub(super) struct Rows {
     text: String,
-    offsets: Vec<Offset>,
+    offsets: Offsets,
+    // Kept separately so compact boundaries do not need padding for i64.
+    timestamps: Vec<i64>,
 }
 
 #[derive(Serialize, PartialEq)]
@@ -43,7 +72,8 @@ impl Rows {
             .sum();
         let mut rows = Self {
             text: String::with_capacity(bytes),
-            offsets: Vec::with_capacity(links.len()),
+            offsets: Offsets::with_capacity(links.len()),
+            timestamps: Vec::with_capacity(links.len()),
         };
         for link in links {
             rows.push(Row::from(link));
@@ -58,30 +88,26 @@ impl Rows {
         self.text.push_str(row.title);
         let folder = self.text.len();
         self.text.push_str(row.folder);
-        self.offsets.push(Offset {
-            url,
-            title,
-            folder,
-            timestamp: row.timestamp,
-        });
+        self.offsets.push([url, title, folder]);
+        self.timestamps.push(row.timestamp);
     }
 
     fn row(&self, index: usize) -> Row<'_> {
-        let start = &self.offsets[index];
+        let [url, title, folder] = self.offsets.get(index).unwrap();
         let end = self
             .offsets
             .get(index + 1)
-            .map_or(self.text.len(), |next| next.url);
+            .map_or(self.text.len(), |next| next[0]);
         Row {
-            url: &self.text[start.url..start.title],
-            title: &self.text[start.title..start.folder],
-            folder: &self.text[start.folder..end],
-            timestamp: start.timestamp,
+            url: &self.text[url..title],
+            title: &self.text[title..folder],
+            folder: &self.text[folder..end],
+            timestamp: self.timestamps[index],
         }
     }
 
     fn iter(&self) -> impl Iterator<Item = Row<'_>> {
-        (0..self.offsets.len()).map(move |i| self.row(i))
+        (0..self.timestamps.len()).map(move |i| self.row(i))
     }
 
     // Redaction runs on the worker. Rebuild only on the first actual change,
@@ -97,7 +123,8 @@ impl Rows {
                     let rows = replacement.get_or_insert_with(|| {
                         let mut rows = Self {
                             text: String::with_capacity(self.text.len()),
-                            offsets: Vec::with_capacity(self.offsets.len()),
+                            offsets: Offsets::with_capacity(self.timestamps.len()),
+                            timestamps: Vec::with_capacity(self.timestamps.len()),
                         };
                         for prefix in self.iter().take(index) {
                             rows.push(prefix);
@@ -166,7 +193,7 @@ impl LinkPages {
 
     fn len(&self) -> usize {
         self.0.last().map_or(0, |last| {
-            (self.0.len() - 1) * PAGE + last.items.offsets.len()
+            (self.0.len() - 1) * PAGE + last.items.timestamps.len()
         })
     }
 }
@@ -202,5 +229,25 @@ impl Changes {
             self.truncations.push((kind, 0, links.len() as i64));
         }
         Ok(())
+    }
+}
+
+#[cfg(all(test, target_pointer_width = "64"))]
+mod tests {
+    use super::Offsets;
+
+    #[test]
+    fn offsets_widen_without_losing_previous_boundaries() {
+        let mut offsets = Offsets::with_capacity(3);
+        let limit = u32::MAX as usize;
+        offsets.push([0, 8, limit]);
+        assert!(matches!(offsets, Offsets::Compact(_)));
+        offsets.push([limit, limit + 1, limit + 2]);
+        assert!(matches!(offsets, Offsets::Wide(_)));
+        offsets.push([limit + 3, limit + 4, limit + 4]);
+        assert_eq!(offsets.get(0), Some([0, 8, limit]));
+        assert_eq!(offsets.get(1), Some([limit, limit + 1, limit + 2]));
+        assert_eq!(offsets.get(2), Some([limit + 3, limit + 4, limit + 4]));
+        assert_eq!(offsets.get(3), None);
     }
 }

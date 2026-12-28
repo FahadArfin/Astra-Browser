@@ -621,6 +621,12 @@ mod accelerated {
     }
 }
 
+/// Release this UI thread's cached Direct2D address target. The next paint
+/// can recreate it in Performance mode.
+pub fn release_paint_cache() {
+    accelerated::release();
+}
+
 fn address_area(layout: &Layout, dirty: RECT) -> Option<RECT> {
     intersection(intersection(dirty, layout.toolbar)?, layout.omnibox)
 }

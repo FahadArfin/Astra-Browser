@@ -961,6 +961,14 @@ unsafe fn update_shortcut(hwnd: HWND, state: &RefCell<Editor>, reset: bool) {
             initial = input.to_owned();
         }
     } else {
+        if let Some((binding, action)) = shortcuts::default_conflict(id, &settings) {
+            dialog::info(
+                hwnd,
+                "Default shortcut already assigned",
+                &format!("{binding} is assigned to {action}. Change that binding before restoring the default shortcuts for {label}."),
+            );
+            return;
+        }
         settings
             .shortcuts
             .retain(|key, _| !key.trim().eq_ignore_ascii_case(id));
@@ -1120,8 +1128,11 @@ unsafe fn read_settings(hwnd: HWND, mut settings: Settings) -> Result<Settings, 
     }
     settings.exclusions = exclusions(&read_text(hwnd, EXCLUSIONS))
         .map_err(|message| (Page::Performance, EXCLUSIONS, message))?;
-    settings.blocked_hosts = filter_hosts(&read_text(hwnd, BLOCKED_HOSTS))
+    let blocked_hosts = filter_hosts(&read_text(hwnd, BLOCKED_HOSTS))
         .map_err(|message| (Page::Filters, BLOCKED_HOSTS, message))?;
+    if blocked_hosts.as_slice() != settings.blocked_hosts.as_ref() {
+        settings.blocked_hosts = blocked_hosts.into();
+    }
     read_tracker_exceptions(&read_text(hwnd, TRACKER_EXCEPTIONS), &mut settings)
         .map_err(|message| (Page::Privacy, TRACKER_EXCEPTIONS, message))?;
     settings.theme = combo_value(hwnd, THEME, THEMES, 0);

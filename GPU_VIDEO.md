@@ -2,7 +2,7 @@
 
 **Keep hardware decoding automatic.** In four paired runs, Astra used 131.6 MiB of private resident RAM for AV1 with GPU decoding and 398.0 MiB with software decoding. The GPU path saved about 266 MiB of RAM and used about 158 MiB more dedicated VRAM. CPU use fell from 8.13% to 1.11% of this PC's total capacity. These short local measurements cover one video window.
 
-## WebRust2 MSE with Astra 0.1.19
+## WebRust2 MSE with Astra 0.1.20
 
 The current [short decoder comparison](https://github.com/FahadArfin/Astra-Browser/blob/main/benchmarks/D3D-DECODE.md) uses H.264 and AV1 at 1080p60. Direct D3D12 output reduced the cost of a D3D12 decoder feeding D3D11 textures. D3D11 still had the smallest private working set on the tested RX 9070 XT. See the separate [official player results](https://github.com/FahadArfin/Astra-Browser/blob/main/docs/RAM-AND-VIDEO.md#astra-0119-and-webrust2-mse-018) for the cost of JavaScript, media handling and rendering together.
 
@@ -35,6 +35,8 @@ python tests/video_overlay_live.py --exe <Astra.exe> --ffmpeg <ffmpeg.exe> --out
 ```
 
 The runner creates a fresh profile and Windows Job Object. It first traces the blank fixture, then plays a single silent, generated 1080p60 H.264 clip from loopback. It uses WebView2's own DevTools endpoint and counts only events from the job's verified WebView2 GPU process. It writes aggregate counts and fixture metadata to `results.json`. Omitting `--visible-display` keeps the fixture on a private Win32 desktop for a diagnostic smoke run with an inconclusive physical presentation result.
+
+Use `--native-fullscreen` to fill the monitor with Astra's F11 mode. Use `--html5-fullscreen` to fullscreen the video element and exercise Astra's page-driven window transition. Both modes default to a display-sized clip. Add `--size WIDTH HEIGHT` to specify the target monitor's physical dimensions. The fullscreen run checks the window bounds, video surface size, and the video element's fullscreen state while sampling. It also restores the original window bounds before closing the fixture. The HTML5 run traces the blank control in the windowed layout, starts playback, then requests fullscreen after the video presents a frame.
 
 `overlay_observed` requires advancing video with a stable D3D11 platform decoder, a clean blank control, and at least two paired overlay-mode readings from the video swap-chain presenter. Chromium emits those readings from `IDXGISwapChainMedia::GetFrameStatisticsMedia` after presenting and uses the same event in its overlay integration test. [Chromium presenter](https://chromium.googlesource.com/chromium/src/+/refs/tags/146.0.7680.168/ui/gl/swap_chain_presenter.cc#1931), [Chromium test](https://chromium.googlesource.com/chromium/src/+/35a0879fa2f18e895be895380f8e9de1a4c4e0f8/content/test/gpu/gpu_tests/trace_integration_test.py#437), [DXGI presentation modes](https://learn.microsoft.com/windows/win32/api/dxgi1_3/ne-dxgi1_3-dxgi_frame_presentation_mode).
 

@@ -516,8 +516,14 @@ fn format_utc(unix_seconds: f64) -> Option<String> {
 pub fn reader(core: &ICoreWebView2, cb: impl FnOnce(String) + 'static) -> Result<()> {
     const SCRIPT: PCWSTR = w!(r#"(() => {
         const visibleText = selector => {
-            const element = document.querySelector(selector);
-            return element?.getClientRects().length ? element.innerText?.trim() : '';
+            for (const element of document.querySelectorAll(selector)) {
+                if (!element.getClientRects().length || getComputedStyle(element).visibility !== 'visible') {
+                    continue;
+                }
+                const text = element.innerText?.trim();
+                if (text) return text;
+            }
+            return '';
         };
         const text = visibleText('article') || visibleText('main, [role=main]');
         if (!text) return null;

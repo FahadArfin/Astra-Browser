@@ -36,8 +36,10 @@ fn format_cache_distinguishes_desktop_routes_without_plane_limits() {
         id: 5,
     };
     let key = OutputKey {
+        generation: 0,
         adapter,
         monitor: 1,
+        name: [0; 32],
         bounds: RECT::default(),
         rotation: DXGI_MODE_ROTATION_IDENTITY,
         bits: 8,
@@ -63,8 +65,10 @@ fn format_cache_distinguishes_desktop_routes_without_plane_limits() {
 #[test]
 fn format_cache_discards_samples_after_hardware_composition_changes() {
     let key = OutputKey {
+        generation: display_generation(),
         adapter: LUID::default(),
         monitor: usize::MAX,
+        name: [0; 32],
         bounds: RECT::default(),
         rotation: DXGI_MODE_ROTATION_IDENTITY,
         bits: 8,
@@ -108,7 +112,7 @@ fn live_windows_overlay_capabilities() -> windows::core::Result<()> {
         if adapter_desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
             continue;
         }
-        let probe = Probe::new(&adapter);
+        let mut probe = Probe::new(&adapter, display_generation());
         for output_index in 0.. {
             let output = match unsafe { adapter.EnumOutputs(output_index) } {
                 Ok(output) => output,

@@ -102,18 +102,17 @@ impl Child {
         // NavigationStarting alone may refer to a redirect or cancelled load.
         let weak = Rc::downgrade(self);
         let loading = FrameContentLoadingEventHandler::create(Box::new(move |_, args| {
-            if let Some(child) = weak.upgrade() {
-                let mut id = 0;
-                let mut error = BOOL::default();
-                let ready = args.is_some_and(|args| unsafe {
-                    if args.NavigationId(&mut id).is_err() || child.pending.get() != Some(id) {
-                        return false;
-                    }
-                    child.pending.set(None);
-                    args.IsErrorPage(&mut error).is_ok() && !error.as_bool()
-                });
-                child.ready.set(ready.then_some(id));
+            let (Some(child), Some(args)) = (weak.upgrade(), args) else {
+                return Ok(());
+            };
+            let mut id = 0;
+            if unsafe { args.NavigationId(&mut id) }.is_err() || child.pending.get() != Some(id) {
+                return Ok(());
             }
+            let mut error = BOOL::default();
+            let ready = unsafe { args.IsErrorPage(&mut error) }.is_ok() && !error.as_bool();
+            child.pending.set(None);
+            child.ready.set(ready.then_some(id));
             Ok(())
         }));
         unsafe { self.frame.add_ContentLoading(&loading, &mut token)? };

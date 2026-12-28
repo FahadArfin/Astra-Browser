@@ -75,12 +75,14 @@ impl App {
             return Ok(());
         }
         if matches!(tool, Tool::SetPasswordSaving(false)) && self.live.is_empty() {
-            // Revocation must not depend on bootstrapping a new controller
-            // under the previous opt-in. Apply it to pending controllers too.
+            // A completion can already be queued with the previous opt-in
+            // while the confirmation is open. Recreate those views under the
+            // new policy, even if saving the change for restart fails.
             self.password_saving_revoked = true;
             if let Some(environment) = &self.env {
                 environment.set_password_saving_preference(false);
             }
+            self.creating.requeue_after_revocation(&mut self.eager);
             if let Err(error) = self.profile.set_password_saving(false) {
                 dialog::info(hwnd, site_ui::PASSWORD_SAVING_TITLE, &format!(
                     "Astra disabled new password saving for this session. The existing opt-in may take effect on restart. Restore access to the profile and retry.\n\n{error}"));

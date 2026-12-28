@@ -404,9 +404,25 @@ pub(crate) const PRIMARY_PLAYER: &str = r#"
         const height = Math.max(0, Math.min(innerHeight, rect.bottom) - Math.max(0, rect.top));
         return width * height;
     }
+    function youtubeWatchPlayer() {
+        if (location.pathname !== '/watch'
+            || !['https://youtube.com', 'https://www.youtube.com'].includes(location.origin)) return null;
+        const ids = new URLSearchParams(location.search).getAll('v');
+        if (ids.length !== 1 || !/^[A-Za-z0-9_-]{11}$/.test(ids[0])) return null;
+        const video = document.querySelector('ytd-watch-flexy[video-id] #movie_player video.html5-main-video');
+        // The History API can change the address before the watch view updates.
+        if (!(video instanceof HTMLVideoElement) || video.error || isPreview(video)
+            || video.readyState < HTMLMediaElement.HAVE_METADATA
+            || video.closest('ytd-watch-flexy')?.getAttribute('video-id') !== ids[0]) return null;
+        return video;
+    }
     function primaryPlayer(selector) {
         if (document.pictureInPictureElement) return document.pictureInPictureElement;
         const fullscreen = document.fullscreenElement;
+        // A loaded watch player can answer without enumerating recommendations
+        // or forcing a geometry read for each preview.
+        const watch = youtubeWatchPlayer();
+        if (watch?.matches(selector) && (!fullscreen || fullscreen.contains(watch))) return watch;
         let best = null;
         let bestRank = 0;
         let bestArea = 0;
@@ -1538,7 +1554,8 @@ fn playlist_track_script(expected_url: &str, selector: &str) -> String {
             || video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA
             || visibleVideoArea(video) < primaryArea) return;
         const session = navigator.mediaSession;
-        if (!isPlaying(video) && !(session?.playbackState === 'paused' && session.metadata)) return;
+        if (!isPlaying(video) && !video.played.length
+            && !(session?.playbackState === 'paused' && session.metadata)) return;
         const player = video.closest('#movie_player');
         if (!player || player.matches('.ad-showing,.ad-interrupting')) return;
 
@@ -2210,6 +2227,63 @@ mod tests {
         assert!(result.summary.contains("Volume 100%"));
         let invalid = reading.replace("100", "101");
         assert!(snapshot(&invalid, Some(false), Some(false)).is_none());
+    }
+
+    #[test]
+    #[ignore = "requires Node.js for JavaScript fixtures"]
+    fn youtube_watch_selection_respects_route_and_explicit_presentation() {
+        let fixture = r#"
+            const assert = require('node:assert/strict');
+            class HTMLMediaElement { static HAVE_METADATA = 1; }
+            class HTMLVideoElement extends HTMLMediaElement {
+                constructor(width) { super(); this.width = width; this.readyState = 2; }
+                matches(selector) { return selector.split(',').includes('video'); }
+                getBoundingClientRect() {
+                    return { left: 0, top: 0, right: this.width, bottom: 240 };
+                }
+            }
+            const innerWidth = 1600, innerHeight = 900;
+            const watch = new HTMLVideoElement(320);
+            const preview = new HTMLVideoElement(640);
+            let renderedId = 'abcdefghijk';
+            watch.closest = () => ({ getAttribute: () => renderedId });
+            let scans = 0;
+            const document = {
+                querySelector: () => watch,
+                querySelectorAll: () => { scans++; return [preview, watch]; }
+            };
+            let location = new URL('https://www.youtube.com/watch?v=abcdefghijk');
+            $PRIMARY
+            const primary = () => primaryPlayer('video,audio');
+            assert.equal(primary(), watch);
+            assert.equal(scans, 0);
+            renderedId = 'other000001';
+            assert.equal(primary(), preview);
+            renderedId = 'abcdefghijk';
+            watch.error = {};
+            assert.equal(primary(), preview);
+            watch.error = null;
+            document.pictureInPictureElement = preview;
+            assert.equal(primary(), preview);
+            document.pictureInPictureElement = null;
+            document.fullscreenElement = { contains: media => media === preview };
+            assert.equal(primary(), preview);
+            document.fullscreenElement = null;
+            for (const url of [
+                'https://www.youtube.com/watch?v=abcdefghijk&v=abcdefghijk',
+                'https://www.youtube.com/results?v=abcdefghijk',
+                'https://www.youtube.com.example.org/watch?v=abcdefghijk'
+            ]) {
+                location = new URL(url);
+                assert.equal(primary(), preview);
+            }
+        "#;
+        let status = std::process::Command::new("node")
+            .arg("-e")
+            .arg(fixture.replace("$PRIMARY", PRIMARY_PLAYER))
+            .status()
+            .unwrap();
+        assert!(status.success());
     }
 
     #[test]

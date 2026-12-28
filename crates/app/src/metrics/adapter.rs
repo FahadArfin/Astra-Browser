@@ -36,10 +36,13 @@ impl WindowOutput {
     pub(super) fn capture(hwnd: HWND) -> Option<Self> {
         // Select the monitor intersecting most of the invoking browser window.
         // Keep only its identity across the worker boundary.
-        Self::from_monitor(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) })
+        Self::from_monitor(
+            unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) },
+            None,
+        )
     }
 
-    fn from_monitor(monitor: MonitorHandle) -> Option<Self> {
+    fn from_monitor(monitor: MonitorHandle, pane: Option<RECT>) -> Option<Self> {
         if monitor.is_null() {
             return None;
         }
@@ -48,6 +51,15 @@ impl WindowOutput {
         if unsafe { GetMonitorInfoW(monitor, std::ptr::from_mut(&mut info).cast()) } == 0
             || info.szDevice[0] == 0
         {
+            return None;
+        }
+        let bounds = info.monitorInfo.rcMonitor;
+        if pane.is_some_and(|pane| {
+            pane.left < bounds.left
+                || pane.top < bounds.top
+                || pane.right > bounds.right
+                || pane.bottom > bounds.bottom
+        }) {
             return None;
         }
         Some(Self {
@@ -62,32 +74,45 @@ impl WindowOutput {
             && hdr::without_nul(&self.device_name) == hdr::without_nul(name)
     }
 
-    fn desktop_color(&self) -> Option<(LUID, DXGI_OUTPUT_DESC1)> {
-        let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1().ok()? };
-        for index in 0..32 {
-            let adapter = unsafe { factory.EnumAdapters1(index).ok()? };
-            let Ok(adapter_desc) = (unsafe { adapter.GetDesc1() }) else {
-                continue;
+    fn desktop_color(
+        &self,
+        factory: &IDXGIFactory1,
+    ) -> Option<(LUID, IDXGIOutput6, DXGI_OUTPUT_DESC1)> {
+        let mut matched = None;
+        for index in 0.. {
+            let adapter = match unsafe { factory.EnumAdapters1(index) } {
+                Ok(adapter) => adapter,
+                Err(error) if error.code() == DXGI_ERROR_NOT_FOUND => break,
+                Err(_) => return None,
             };
-            for index in 0..32 {
-                let Ok(output) = (unsafe { adapter.EnumOutputs(index) }) else {
-                    break;
+            for index in 0.. {
+                let output = match unsafe { adapter.EnumOutputs(index) } {
+                    Ok(output) => output,
+                    Err(error) if error.code() == DXGI_ERROR_NOT_FOUND => break,
+                    Err(_) => return None,
                 };
-                let Ok(output) = output.cast::<IDXGIOutput6>() else {
-                    continue;
-                };
-                let Ok(desc) = (unsafe { output.GetDesc1() }) else {
-                    continue;
-                };
-                if desc.AttachedToDesktop.as_bool() && self.matches(desc.Monitor, &desc.DeviceName)
+                let desc = unsafe { output.GetDesc().ok()? };
+                if !desc.AttachedToDesktop.as_bool()
+                    || !self.matches(desc.Monitor, &desc.DeviceName)
                 {
-                    return unsafe { factory.IsCurrent() }
-                        .as_bool()
-                        .then_some((adapter_desc.AdapterLuid, desc));
+                    continue;
                 }
+                if matched.is_some() {
+                    return None;
+                }
+
+                let output = output.cast::<IDXGIOutput6>().ok()?;
+                let desc = unsafe { output.GetDesc1().ok()? };
+                if !desc.AttachedToDesktop.as_bool()
+                    || !self.matches(desc.Monitor, &desc.DeviceName)
+                {
+                    return None;
+                }
+                let adapter = unsafe { adapter.GetDesc1().ok()? };
+                matched = Some((adapter.AdapterLuid, output, desc));
             }
         }
-        None
+        matched
     }
 
     fn unavailable(window: Option<&Self>) -> String {
@@ -148,32 +173,68 @@ fn playback_output(controller: &ICoreWebView2Controller) -> Option<WindowOutput>
         right: bottom_right.x,
         bottom: bottom_right.y,
     };
-    WindowOutput::from_monitor(unsafe { MonitorFromRect(&screen, MONITOR_DEFAULTTONULL) })
+    WindowOutput::from_monitor(
+        unsafe { MonitorFromRect(&screen, MONITOR_DEFAULTTONULL) },
+        Some(screen),
+    )
 }
 
-/// Read Windows color mode for the monitor covering most of the visible WebView.
-pub(crate) fn playback_hdr(controller: &ICoreWebView2Controller) -> String {
+/// Read desktop color state for one output containing the visible WebView pane.
+pub(crate) fn playback_display(controller: &ICoreWebView2Controller) -> String {
     let Some(window) = playback_output(controller) else {
-        return "WebView display at probe • visible monitor unavailable".into();
+        return "WebView pane display at probe • single visible output unavailable".into();
     };
-    let mut line = "WebView display at probe • ".to_owned();
-    let (adapter, signal) = if let Some((adapter, desc)) = window.desktop_color() {
-        let signal = desktop_signal(desc.ColorSpace);
-        line.push_str(&display_color(&desc, 0, signal));
-        (Some(adapter), Some(signal))
-    } else {
-        line.push_str(&display_name(&window.device_name, 0));
-        line.push_str(" • DXGI desktop signal unavailable");
-        (None, None)
+    let factory = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }.ok();
+    let output = factory
+        .as_ref()
+        .and_then(|factory| window.desktop_color(factory));
+    let (adapter, signal, details) = match &output {
+        Some((adapter, _, desc)) => {
+            let signal = desktop_signal(desc.ColorSpace);
+            (Some(*adapter), Some(signal), display_color(desc, 0, signal))
+        }
+        None => (
+            None,
+            None,
+            format!(
+                "{} • DXGI desktop signal unavailable",
+                display_name(&window.device_name, 0)
+            ),
+        ),
     };
+    let mut line = format!("WebView pane display at probe • {details}");
+    // DisplayConfig can still identify an unambiguous desktop source by its
+    // GDI name when DXGI supplies no usable output interface.
     hdr::Displays::snapshot().append(adapter, &window.device_name, signal, true, &mut line);
-    if playback_output(controller).as_ref() != Some(&window) {
-        return "WebView display at probe • monitor changed during capture".into();
+
+    // A monitor handle can stay valid while Windows changes its desktop mode.
+    let stable = output.as_ref().is_none_or(|(_, output, desc)| {
+        unsafe { output.GetDesc1() }.is_ok_and(|current| {
+            current.AttachedToDesktop.as_bool()
+                && window.matches(current.Monitor, &current.DeviceName)
+                && current.DesktopCoordinates == desc.DesktopCoordinates
+                && current.Rotation == desc.Rotation
+                && current.ColorSpace == desc.ColorSpace
+                && current.BitsPerColor == desc.BitsPerColor
+        })
+    });
+    if !stable
+        || factory
+            .as_ref()
+            .is_some_and(|factory| !unsafe { factory.IsCurrent() }.as_bool())
+        || playback_output(controller).as_ref() != Some(&window)
+    {
+        return "WebView pane display at probe • output changed or became unavailable".into();
     }
     line
 }
 
+pub(crate) fn display_changed() {
+    overlays::display_changed();
+}
+
 pub(super) fn report(window: Option<&WindowOutput>) -> String {
+    let generation = overlays::display_generation();
     // DXGI returns owned interfaces. Keep this snapshot local to the calling thread.
     let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else {
         return format!(
@@ -221,7 +282,7 @@ pub(super) fn report(window: Option<&WindowOutput>) -> String {
                 usage(nonlocal)
             ),
         ];
-        let overlays = overlays::Probe::new(&adapter);
+        let mut overlays = overlays::Probe::new(&adapter, generation);
         for output_index in 0.. {
             match unsafe { adapter.EnumOutputs(output_index) } {
                 Ok(output) => {
@@ -230,7 +291,7 @@ pub(super) fn report(window: Option<&WindowOutput>) -> String {
                         output_index,
                         desc.AdapterLuid,
                         &displays,
-                        &overlays,
+                        &mut overlays,
                         window.filter(|_| window_status.is_none()),
                         &mut window_status,
                     ));
@@ -245,6 +306,15 @@ pub(super) fn report(window: Option<&WindowOutput>) -> String {
         // Release the temporary D3D11 device before allocating the combined report.
         drop(overlays);
         blocks.push(lines.join("\r\n"));
+    }
+    if !unsafe { factory.IsCurrent() }.as_bool() {
+        display_changed();
+    }
+    if overlays::display_generation() != generation {
+        return format!(
+            "{}\r\n\r\nDisplay configuration changed during capture. Reopen the GPU report.",
+            WindowOutput::unavailable(window)
+        );
     }
     if blocks.is_empty() {
         blocks.push("DXGI found no hardware adapters.".into());
@@ -317,7 +387,7 @@ fn display(
     index: u32,
     adapter: LUID,
     displays: &hdr::Displays,
-    overlays: &overlays::Probe<'_>,
+    overlays: &mut overlays::Probe<'_>,
     window: Option<&WindowOutput>,
     window_status: &mut Option<String>,
 ) -> String {

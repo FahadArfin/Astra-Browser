@@ -74,6 +74,7 @@ struct Args {
     no_first: bool,
     no_restore: bool,
     no_address_menu_clipboard: bool,
+    require_unelevated: bool,
     lazy: bool,
     lean: bool,
     compact_js: bool,
@@ -109,6 +110,7 @@ impl Args {
                 "--no-first-run" => a.no_first = true,
                 "--no-restore" => a.no_restore = true,
                 "--no-address-menu-clipboard" => a.no_address_menu_clipboard = true,
+                "--require-unelevated" => a.require_unelevated = true,
                 "--lazy" => a.lazy = true,
                 "--lightweight-player" => a.player = true,
                 "--webrust2-player" if !a.media_session => a.media_session = true,
@@ -366,6 +368,12 @@ struct App {
     banner: Option<notices::Banner>,
     last_notice: Option<Instant>,
 }
+
+// Native modal loops dispatch the shell timer without running App::run.
+unsafe extern "system" fn expire_previews(_: HWND, _: u32, _: usize, _: u32) {
+    ui::previews::expire_idle();
+}
+
 impl App {
     fn new(a: Args, profile: profiles::Profile) -> Result<Self, String> {
         let restart_options = runtime_restart::Options::for_startup(&a);
@@ -380,9 +388,11 @@ impl App {
         if a.no_restore || !state.settings.restore {
             state.session = Default::default();
         }
-        if unclean && !state.session.windows.is_empty() {
-            recovery::restore(&mut state.session, !a.no_first)?;
-        }
+        let recovery_window = if unclean && !state.session.windows.is_empty() {
+            recovery::restore(&mut state.session, !a.no_first)?
+        } else {
+            None
+        };
         // Private settings never reach the persistent store. In a regular
         // window the menu checkmark always reflects the saved preference.
         if a.private && a.compact_js {
@@ -428,7 +438,7 @@ impl App {
             }
             wid
         } else {
-            state.session.windows[0].id
+            recovery_window.unwrap_or(state.session.windows[0].id)
         };
         let extensions = state.settings.extensions && !a.private;
         let mut app = Self {
@@ -486,8 +496,8 @@ impl App {
             }
         }
         app.cache_policy();
-        // Show secondary frames without activating them, then show the saved
-        // primary window or the window opened for a command-line URL.
+        // Show secondary frames without activating them, then show the primary
+        // window, the chosen recovery window or the command-line URL window.
         for window in app
             .state
             .session
@@ -640,7 +650,7 @@ impl App {
     }
     fn run(&mut self) -> Result<(), String> {
         let mut m = MSG::default();
-        let timer = unsafe { SetTimer(null_mut(), 0, 750, None) };
+        let timer = unsafe { SetTimer(null_mut(), 0, 750, Some(expire_previews)) };
         while self.running {
             let r = unsafe { GetMessageW(&mut m, null_mut(), 0, 0) };
             if r < 0 {
@@ -681,6 +691,7 @@ impl App {
                 }) {
                     self.stop_capture();
                 }
+                ui::previews::expire_idle();
                 for frame in self.frames.values() {
                     frame.refresh_preview();
                 }
@@ -774,6 +785,26 @@ fn main() {
         dialog::info(null_mut(), "Astra Browser", &error.message());
         std::process::exit(1);
     }
+    let stock_servo = std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--webrust2");
+    let args = if stock_servo {
+        None
+    } else {
+        match Args::parse() {
+            Ok(args) => Some(args),
+            Err(error) => {
+                dialog::info(null_mut(), "Astra Browser", &error);
+                return;
+            }
+        }
+    };
+    if args.as_ref().is_some_and(|args| args.require_unelevated) {
+        if let Err(error) = engine::require_unelevated_browser_process() {
+            cli_info::report_error(&error.message());
+            std::process::exit(1);
+        }
+    }
     unsafe {
         // OLE supplies the STA for WebView2 and the native drop targets.
         if OleInitialize(null_mut()) < 0 {
@@ -785,16 +816,13 @@ fn main() {
                 "io.github.fahadarfin.astrabrowser"
             ))
             .map_err(|_| "Unable to set the Astra application identity.")?;
-            if std::env::args_os()
-                .nth(1)
-                .is_some_and(|arg| arg == "--webrust2")
-            {
+            let Some(args) = args else {
                 // No profile, WebView2 environment, or session restore on this path.
                 return webrust2::direct().map(|()| None);
-            }
+            };
             frame::register()?;
-            let args = Args::parse()?;
-            let profile = profiles::open(args.root.clone(), &args.profile, args.private)?;
+            let mut profile = profiles::open(args.root.clone(), &args.profile, args.private)?;
+            profile.require_unelevated = args.require_unelevated;
             if profile.private {
                 private_profile = Some(profile.clone());
             }

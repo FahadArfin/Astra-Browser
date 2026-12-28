@@ -232,7 +232,7 @@ fn mark_shell_fullscreen(hwnd: HWND, fullscreen: bool) {
     }
 }
 
-unsafe fn place_window_rect(hwnd: HWND, r: RECT, flags: u32) {
+unsafe fn place_window_rect(hwnd: HWND, r: RECT, flags: u32) -> bool {
     SetWindowPos(
         hwnd,
         null_mut(),
@@ -241,7 +241,7 @@ unsafe fn place_window_rect(hwnd: HWND, r: RECT, flags: u32) {
         r.right - r.left,
         r.bottom - r.top,
         flags,
-    );
+    ) != 0
 }
 
 fn fit(bounds: [i32; 4], work: RECT, dpi: u32, floating: bool) -> [i32; 4] {
@@ -300,7 +300,7 @@ fn initial_bounds(saved: Option<[i32; 4]>, size: Option<(i32, i32)>, floating: b
 }
 
 struct Snapshot {
-    window: Window,
+    window: Rc<Window>,
     settings: Rc<Settings>,
     // Project only the mute state of displayed tabs into native callbacks.
     site_muted_tabs: HashSet<u64>,
@@ -403,26 +403,39 @@ impl Snapshot {
                 .collect();
             (Rc::new(layout), indices)
         };
-        let tabs: Vec<_> = displayed_indices
-            .iter()
-            .map(|&i| window.tabs[i].clone())
-            .collect();
-        let site_muted_tabs = tabs
+        // A resize or settings change can leave the tab projection intact.
+        let chrome_window = same_order
+            .filter(|prev| {
+                prev.displayed_indices == displayed_indices
+                    && prev.matches_displayed_tabs(window)
+                    && prev.window.streaming_pair == window.streaming_pair
+            })
+            .map_or_else(
+                || {
+                    Rc::new(Window {
+                        id: window.id,
+                        tabs: displayed_indices
+                            .iter()
+                            .map(|&i| window.tabs[i].clone())
+                            .collect(),
+                        active: window.active,
+                        groups: window.groups.clone(),
+                        workspace: window.workspace.clone(),
+                        split: window.split,
+                        streaming_pair: window.streaming_pair,
+                        bounds: None,
+                    })
+                },
+                |prev| prev.window.clone(),
+            );
+        let site_muted_tabs = chrome_window
+            .tabs
             .iter()
             .filter(|tab| Self::site_mutes_tab(settings, tab))
             .map(|tab| tab.id)
             .collect();
         Self {
-            window: Window {
-                id: window.id,
-                tabs,
-                active: window.active,
-                groups: window.groups.clone(),
-                workspace: window.workspace.clone(),
-                split: window.split,
-                streaming_pair: window.streaming_pair,
-                bounds: None,
-            },
+            window: chrome_window,
             settings: chrome_settings,
             site_muted_tabs,
             tab_order,
@@ -477,14 +490,18 @@ impl Snapshot {
     }
 
     fn matches_window(&self, window: &Window) -> bool {
+        self.tab_order.len() == window.tabs.len()
+            && self.matches_displayed_tabs(window)
+            && self.matches_order(window)
+    }
+
+    fn matches_displayed_tabs(&self, window: &Window) -> bool {
         self.same_selection(window)
-            && self.tab_order.len() == window.tabs.len()
             && self
                 .displayed_indices
                 .iter()
                 .zip(&self.window.tabs)
                 .all(|(&index, tab)| window.tabs[index] == *tab)
-            && self.matches_order(window)
     }
 
     // With placement fixed, only Reload/Stop and native new-tab controls
@@ -1277,6 +1294,11 @@ impl Frame {
         }
     }
 
+    pub(super) fn focused_address_draft(&self) -> Option<String> {
+        (self.host.address.get() == Address::Typing && unsafe { GetFocus() } == self.edit)
+            .then(|| self.text())
+    }
+
     pub fn address_is_composing(&self) -> bool {
         self.host.input_method.get().active()
     }
@@ -1348,51 +1370,63 @@ impl Frame {
     pub fn toggle_fullscreen(&mut self) {
         self.page_fullscreen = None;
         unsafe {
-            let flags = NO_REORDER | SWP_FRAMECHANGED;
             if self.fullscreen {
-                self.host.dismiss_notice();
-                self.fullscreen = false;
-                let style = GetWindowLongW(self.hwnd, GWL_STYLE) as u32;
-                SetWindowLongW(self.hwnd, GWL_STYLE, (style | WS_OVERLAPPEDWINDOW) as i32);
-                SetWindowPlacement(self.hwnd, &self.before);
-                SetWindowPos(
-                    self.hwnd,
-                    null_mut(),
-                    0,
-                    0,
-                    0,
-                    0,
-                    flags | SWP_NOMOVE | SWP_NOSIZE,
-                );
-                self.apply_window_corners();
-                mark_shell_fullscreen(self.hwnd, false);
-            } else if GetWindowPlacement(self.hwnd, &mut self.before) != 0 {
-                let Some(info) =
-                    monitor_info(MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST))
-                else {
-                    return;
-                };
-                let r = info.rcMonitor;
-                self.fullscreen = true;
-                self.apply_window_corners();
-                if GetFocus() == self.edit {
-                    SetFocus(self.hwnd);
-                }
-                // Preserve the original showCmd and normal bounds. A maximized
-                // frame has invisible resize borders beyond the work area.
-                // Remove its maximized state before sizing to the full monitor.
-                if IsZoomed(self.hwnd) != 0 {
-                    ShowWindow(self.hwnd, SW_RESTORE);
-                }
-                let style = GetWindowLongW(self.hwnd, GWL_STYLE) as u32;
-                SetWindowLongW(self.hwnd, GWL_STYLE, (style & !WS_OVERLAPPEDWINDOW) as i32);
-                place_window_rect(self.hwnd, r, flags);
-                let mut actual = RECT::default();
-                if GetWindowRect(self.hwnd, &mut actual) != 0 && same_rect(actual, r) {
-                    mark_shell_fullscreen(self.hwnd, true);
-                }
+                self.restore_windowed();
+                return;
+            }
+            if GetWindowPlacement(self.hwnd, &mut self.before) == 0 {
+                return;
+            }
+            let Some(info) = monitor_info(MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST))
+            else {
+                return;
+            };
+            let bounds = info.rcMonitor;
+            self.fullscreen = true;
+            self.apply_window_corners();
+            if GetFocus() == self.edit {
+                SetFocus(self.hwnd);
+            }
+            // Preserve the original showCmd and normal bounds. A maximized
+            // frame has invisible resize borders beyond the work area.
+            // Remove its maximized state before sizing to the full monitor.
+            if IsZoomed(self.hwnd) != 0 {
+                ShowWindow(self.hwnd, SW_RESTORE);
+            }
+            let style = GetWindowLongW(self.hwnd, GWL_STYLE) as u32;
+            SetWindowLongW(self.hwnd, GWL_STYLE, (style & !WS_OVERLAPPEDWINDOW) as i32);
+            let mut actual = RECT::default();
+            if place_window_rect(self.hwnd, bounds, NO_REORDER | SWP_FRAMECHANGED)
+                && GetWindowRect(self.hwnd, &mut actual) != 0
+                && GetWindowLongW(self.hwnd, GWL_STYLE) as u32 & WS_OVERLAPPEDWINDOW == 0
+                && same_rect(actual, bounds)
+            {
+                mark_shell_fullscreen(self.hwnd, true);
+            } else {
+                // A failed transition must keep chrome and the saved placement
+                // available, and must not register an HTML fullscreen owner.
+                self.restore_windowed();
             }
         }
+    }
+
+    unsafe fn restore_windowed(&mut self) {
+        self.host.dismiss_notice();
+        self.fullscreen = false;
+        let style = GetWindowLongW(self.hwnd, GWL_STYLE) as u32;
+        SetWindowLongW(self.hwnd, GWL_STYLE, (style | WS_OVERLAPPEDWINDOW) as i32);
+        SetWindowPlacement(self.hwnd, &self.before);
+        SetWindowPos(
+            self.hwnd,
+            null_mut(),
+            0,
+            0,
+            0,
+            0,
+            NO_REORDER | SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE,
+        );
+        self.apply_window_corners();
+        mark_shell_fullscreen(self.hwnd, false);
     }
 }
 
@@ -1978,9 +2012,37 @@ fn insertion_index(view: &Snapshot, dragged: u64, p: POINT) -> usize {
     let tabs = &view.tab_order;
     let index = insertion_anchor(view, p, None)
         .and_then(|(id, _, after)| {
+            let index = tabs.iter().position(|tab| tab.id == id)?;
+            if id == dragged {
+                return Some(index);
+            }
+            let anchor = &tabs[index];
+            let Some(group) = anchor.group.filter(|group| {
+                view.window
+                    .groups
+                    .iter()
+                    .any(|item| item.id == *group && item.collapsed)
+            }) else {
+                return Some(index + usize::from(after));
+            };
+
+            // The selected member can represent a collapsed group at another
+            // member's position. Resolve the marker to the visible group's slot.
+            let member =
+                |tab: &TabPosition| tab.group == Some(group) && tab.pinned == anchor.pinned;
+            let first = tabs.iter().position(member).unwrap_or(index);
+            if !after {
+                return Some(first);
+            }
+            // Stop the run at the next tab outside this group in the
+            // workspace, even when more group members follow that tab.
             tabs.iter()
-                .position(|t| t.id == id)
-                .map(|i| i + usize::from(after))
+                .enumerate()
+                .skip(first)
+                .filter(|(_, tab)| tab.in_workspace)
+                .take_while(|(_, tab)| member(tab))
+                .last()
+                .map(|(last, _)| last + 1)
         })
         .unwrap_or(tabs.len());
     index - usize::from(tabs[..index].iter().any(|tab| tab.id == dragged))
@@ -2452,11 +2514,13 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_POWERBROADCAST if wp as u32 == PBT_APMRESUMEAUTOMATIC => {
             // The compositor can resume on a different output configuration
             // while the native window keeps the same size and position.
+            crate::metrics::adapter::display_changed();
             state.resize.display_changed();
             state.resize.request(wid, true);
             return 1;
         }
         WM_DISPLAYCHANGE => {
+            crate::metrics::adapter::display_changed();
             state.resize.display_changed();
             state.transitions.invalidate_preferences(hwnd, layout);
             if let Some(bounds) = fullscreen_monitor_bounds(hwnd, None) {
@@ -2476,6 +2540,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 state.wheel.invalidate_routing();
             }
             if msg == WM_DWMCOMPOSITIONCHANGED {
+                crate::metrics::adapter::display_changed();
                 state.resize.display_changed();
                 state.resize.request(wid, true);
             }
@@ -3097,7 +3162,7 @@ mod tests {
         settings.muted_sites.insert(site.into());
         settings.blocked_screen_share.insert(site.into());
         settings.exclusions.push(site.into());
-        settings.blocked_hosts.push("example.org".into());
+        settings.blocked_hosts = vec!["example.org".into()].into();
         let view = Snapshot::new(&window, &settings, (800, 600, 96, false), None);
         assert!(view.matches_settings(&settings));
         assert!(view.settings.zoom.is_empty());

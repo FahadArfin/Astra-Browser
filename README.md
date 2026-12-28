@@ -1,4 +1,4 @@
-# Astra Browser 0.1.19
+# Astra Browser 0.1.20
 
 Astra is a local Windows x64 browser built in Rust. Its frame, address field, tabs, start page, menus, preferences, import wizard and task manager use Win32. Microsoft Edge WebView2 Evergreen renders websites. A new empty window starts without a web renderer.
 
@@ -6,7 +6,7 @@ Astra is a local Windows x64 browser built in Rust. Its frame, address field, ta
 
 [Download the latest Windows release](https://github.com/FahadArfin/Astra-Browser/releases/latest) · [Privacy and security](SECURITY.md) · [Limitations](KNOWN_LIMITATIONS.md)
 
-This guide covers Astra 0.1.19. Check the version on the release page before following the WebRust2 setup steps.
+This guide covers Astra 0.1.20. Check the version on the release page before following the WebRust2 setup steps.
 
 ![Astra 0.1.15 running on Windows with a single title and tab row](https://raw.githubusercontent.com/FahadArfin/Astra-Browser/main/assets/new-tab.png)
 
@@ -29,7 +29,7 @@ Reuse the same configuration to start a fresh session with the same Astra build.
 
 **Experimental, for public test videos only.** WebRust2 MSE runs official YouTube and Twitch embeds in a separate player built with Servo and GStreamer. The standard launch uses the current Windows user token with process and image controls. Avoid private URLs, sign-ins and credentials. Your URL appears in process arguments.
 
-1. Locate the Astra 0.1.19 installation or extract its portable ZIP into a fresh writable folder on a local drive. This version requires WebRust2 MSE 0.1.8. If you upgraded an existing installation, close Astra and the Servo player, then move the old `WebRust2\mse` folder out of that installation for rollback. The MSE installer requires that target folder to be absent.
+1. Locate the Astra 0.1.20 installation or extract its portable ZIP into a fresh writable folder on a local drive. This version requires WebRust2 MSE 0.1.8. If you upgraded an existing installation, close Astra and the Servo player, then move the old `WebRust2\mse` folder out of that installation for rollback. The MSE installer requires that target folder to be absent.
 2. Verify the MSE ZIP before extracting it. Use the installer from x64 PowerShell 7.3 or later. Pass `-AstraDirectory` with the folder containing astra.exe. The installer checks the required GStreamer packages and puts the private runtime under `WebRust2\mse`. [MSE 0.1.8 download and checksum](https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.8) · [Verification and setup](https://github.com/FahadArfin/WebRust2/blob/mse-v0.1.8/mse/package/INSTALL.md)
 3. From the folder containing astra.exe, run one of these commands.
 
@@ -128,7 +128,14 @@ Turn on **Tools → Lean streaming** and reload a YouTube watch page or Twitch c
 
 Lean streaming also defers extra launch URLs until you select them, lowers the native preview budget and allows quiet hidden pages to request lower memory after 15 seconds. Activity checks, sleep delays and exclusions still apply. **Tools → Free memory now** checks for idle tabs it can unload. Disable Lean streaming and reload to restore artwork. The launch option `--lean-streaming` turns it on for the selected profile. Use `--lazy` for a single launch with deferred background URLs only.
 
-## New in 0.1.19
+## New in 0.1.20
+
+- A sleeping tab can be unloaded from its **Tab memory** menu. Astra checks for unsaved edits after confirmation. With split view open, you can release a third tab without closing either visible pane.
+- **Ctrl+Shift+F9** accepts public YouTube and Twitch links without the scheme. Hidden Twitch chat releases Astra's optional emote display copies. The player window must belong to the pinned Servo host before a handoff can unload a page.
+- Bookmarks and history remember the current list page. If you recover a single window after a crash, that window comes to the front. The Page menu keeps navigation available in narrow windows.
+- The browser releases idle thumbnail decoding resources and uses smaller history and profile snapshots. **--require-unelevated** lets you refuse a browser launch with administrator privileges.
+
+## Changes in 0.1.19
 
 - On a Twitch popout chat, use **Media controls → Streaming tools → Show emote images in Twitch chat** to opt in to still BetterTTV or 7TV images. The dialog explains which channel information each service receives. Turn the feature off in the same menu.
 - In the SponsorBlock panel, use **Jump to segment start** to watch a segment or **Undo last jump** to return to the previous position. Both commands turn off automatic skipping.
@@ -175,7 +182,7 @@ Use Windows 11 x64 with the [WebView2 Evergreen Runtime](https://developer.micro
 
 - Run **astra.exe** to use regular storage in `%LOCALAPPDATA%\Astra`. A first-run dialog offers import or a fresh start.
 - For portable use, extract the entire ZIP to a writable directory and open **Launch Astra Portable.cmd**. This launcher keeps the data root in the adjacent `profile` folder. Opening the EXE directly uses regular local storage. Keep portable profiles private. Website sessions protected by Windows may not transfer between computers.
-- For a per-user installation, run **Astra-Browser-0.1.19-win-x64-Setup.exe**. Remove Astra from Windows **Settings → Apps → Installed apps**. The uninstaller leaves browsing data intact. Setup does not change the default browser.
+- For a per-user installation, run **Astra-Browser-0.1.20-win-x64-Setup.exe**. Remove Astra from Windows **Settings → Apps → Installed apps**. The uninstaller leaves browsing data intact. Setup does not change the default browser.
 
 For an isolated trial from a PowerShell prompt in the extracted folder, run
 
@@ -185,6 +192,8 @@ $trial = Join-Path $env:TEMP ("Astra-Trial-" + [guid]::NewGuid())
 ```
 
 Supply a new empty directory or a previously initialized Astra root. Never use an Edge or Chrome profile as the data directory. Keep the same trial path to reopen that session. Use **Ctrl+N** for a second window in the same profile. A second process cannot concurrently write the same regular profile.
+
+Use `astra.exe --require-unelevated` to require a browser launch under an unelevated Windows token. Profile windows and browser restarts started by Astra inherit this requirement.
 
 Use `astra.exe --help` to see launch options and `astra.exe --version` to identify a copy of Astra. Both open a native dialog when standard output is unavailable. Pipe the output in PowerShell with `.\astra.exe --version | Out-String`.
 

@@ -3,12 +3,13 @@ use model::{navigation, Session, Tab, Window};
 use std::ptr::null_mut;
 use ui::dialog;
 
-pub(super) fn restore(session: &mut Session, interactive: bool) -> Result<(), String> {
+/// Returns the window to activate when the user chooses an individual page.
+pub(super) fn restore(session: &mut Session, interactive: bool) -> Result<Option<u64>, String> {
     if !interactive {
         // With no startup prompt, keep saved pages paused until selected.
         // Eagerly restoring the last active pages can repeat the same crash.
         pause_except(session, None);
-        return Ok(());
+        return Ok(None);
     }
 
     let windows = session.windows.len();
@@ -60,9 +61,13 @@ pub(super) fn restore(session: &mut Session, interactive: bool) -> Result<(), St
                 return Err(CANCEL.into());
             }
         }
-        index => pause_except(session, Some(*choices.get(index - 3).ok_or(CANCEL)?)),
+        index => {
+            let window = *choices.get(index - 3).ok_or(CANCEL)?;
+            pause_except(session, Some(window));
+            return Ok(Some(window));
+        }
     }
-    Ok(())
+    Ok(None)
 }
 
 fn pause_except(session: &mut Session, keep: Option<u64>) {

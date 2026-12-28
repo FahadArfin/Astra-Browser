@@ -33,6 +33,7 @@ pub fn visit(state: &mut State, id: u64) {
     if history.len() > MAX_HISTORY {
         history.sort_by_key(|entry| Reverse(entry.timestamp));
         history.truncate(MAX_HISTORY);
+        history.shrink_to_fit();
     }
     if let Some(entry) = history.iter_mut().find(|entry| entry.url == url) {
         if !title.trim().is_empty() {
@@ -48,6 +49,10 @@ pub fn visit(state: &mut State, id: u64) {
         ..Default::default()
     };
     if history.len() < MAX_HISTORY {
+        // Stop geometric growth at the retention limit.
+        if history.len() == history.capacity() && history.len() > MAX_HISTORY / 2 {
+            history.reserve_exact(MAX_HISTORY - history.len());
+        }
         history.push(entry);
     } else if let Some(oldest) = history.iter_mut().min_by_key(|entry| entry.timestamp) {
         *oldest = entry;
@@ -168,21 +173,33 @@ fn pick_paged_rows<T: Clone>(
     label: impl Fn(usize) -> String,
     select: impl FnOnce(usize) -> T,
 ) -> Option<T> {
+    pick_paged_rows_from(hwnd, title, commands, item_count, &mut 0, label, select)
+}
+
+fn pick_paged_rows_from<T: Clone>(
+    hwnd: HWND,
+    title: &str,
+    commands: &[(&str, T)],
+    item_count: usize,
+    page: &mut usize,
+    label: impl Fn(usize) -> String,
+    select: impl FnOnce(usize) -> T,
+) -> Option<T> {
     let pages = item_count.div_ceil(PAGE_SIZE).max(1);
-    let mut page = 0;
+    *page = (*page).min(pages - 1);
     loop {
-        let start = page * PAGE_SIZE;
+        let start = *page * PAGE_SIZE;
         let end = (start + PAGE_SIZE).min(item_count);
         let mut rows = Vec::with_capacity(commands.len() + end - start + 2);
         rows.extend(commands.iter().map(|(name, _)| String::from(*name)));
         rows.extend((start..end).map(&label));
         let previous = rows.len();
-        if page > 0 {
-            rows.push(format!("Previous page ({}/{pages})", page));
+        if *page > 0 {
+            rows.push(format!("Previous page ({}/{pages})", *page));
         }
         let next = rows.len();
-        if page + 1 < pages {
-            rows.push(format!("Next page ({}/{pages})", page + 2));
+        if *page + 1 < pages {
+            rows.push(format!("Next page ({}/{pages})", *page + 2));
         }
         let selected = pick(hwnd, title, &rows)?;
         if selected < commands.len() {
@@ -191,10 +208,10 @@ fn pick_paged_rows<T: Clone>(
         if selected < previous {
             return Some(select(start + selected - commands.len()));
         }
-        if selected == previous && page > 0 {
-            page -= 1;
-        } else if selected == next && page + 1 < pages {
-            page += 1;
+        if selected == previous && *page > 0 {
+            *page -= 1;
+        } else if selected == next && *page + 1 < pages {
+            *page += 1;
         } else {
             return None;
         }
@@ -429,6 +446,7 @@ fn bookmarks(hwnd: HWND, state: &mut State, wid: u64) -> Option<u64> {
     use BookmarkChoice::*;
     let mut folder = FolderPath::new();
     let mut query = String::new();
+    let mut page = 0;
     loop {
         let folder_key = bookmark_folder_path(&folder);
         let searching = !query.is_empty();
@@ -464,11 +482,12 @@ fn bookmarks(hwnd: HWND, state: &mut State, wid: u64) -> Option<u64> {
         } else {
             folder_name(&folder)
         };
-        match pick_paged_rows(
+        match pick_paged_rows_from(
             hwnd,
             &title,
             &commands,
             children.len() + links.len(),
+            &mut page,
             |index| {
                 if let Some(child) = children.get(index) {
                     format!("Folder  ·  {}", folder_name(std::slice::from_ref(child)))
@@ -512,6 +531,7 @@ fn bookmarks(hwnd: HWND, state: &mut State, wid: u64) -> Option<u64> {
                         remember_folder(state, &bookmark_folder_path(&path));
                         folder = path;
                         query.clear();
+                        page = 0;
                     }
                 }
             }
@@ -519,14 +539,25 @@ fn bookmarks(hwnd: HWND, state: &mut State, wid: u64) -> Option<u64> {
                 if let Some(text) =
                     ask(hwnd, "Search bookmarks", "Name, address, or folder", &query)
                 {
-                    query = text.trim().to_lowercase();
+                    let next_query = text.trim().to_lowercase();
+                    if next_query != query {
+                        query = next_query;
+                        page = 0;
+                    }
                 }
             }
-            Parent if !query.is_empty() => query.clear(),
             Parent => {
-                folder.pop();
+                if query.is_empty() {
+                    folder.pop();
+                } else {
+                    query.clear();
+                }
+                page = 0;
             }
-            Folder(path) => folder = path,
+            Folder(path) => {
+                folder = path;
+                page = 0;
+            }
             Link(index) => {
                 if let Some(id) = edit_existing_bookmark(hwnd, state, wid, index) {
                     return Some(id);
@@ -555,6 +586,7 @@ fn bookmarks(hwnd: HWND, state: &mut State, wid: u64) -> Option<u64> {
                         .bookmark_folders
                         .retain(|path| !inside(path, &folder_key));
                     folder.pop();
+                    page = 0;
                 }
             }
         }
@@ -736,6 +768,7 @@ enum HistoryChoice {
 fn history(hwnd: HWND, state: &mut State, wid: u64) -> Option<u64> {
     use HistoryChoice::*;
     let mut query = String::new();
+    let mut page = 0;
     loop {
         let mut entries: Vec<_> = if query.is_empty() {
             (0..state.history.len()).collect()
@@ -753,11 +786,12 @@ fn history(hwnd: HWND, state: &mut State, wid: u64) -> Option<u64> {
         if !state.history.is_empty() {
             commands.push(("Clear browsing history…", Clear));
         }
-        match pick_paged_rows(
+        match pick_paged_rows_from(
             hwnd,
             &title,
             &commands,
             entries.len(),
+            &mut page,
             |index| {
                 let entry = &state.history[entries[index]];
                 title_or_url(&entry.title, &entry.url)
@@ -766,10 +800,17 @@ fn history(hwnd: HWND, state: &mut State, wid: u64) -> Option<u64> {
         )? {
             Search => {
                 if let Some(text) = ask(hwnd, "Search history", "Page name or address", &query) {
-                    query = text.trim().to_lowercase();
+                    let next_query = text.trim().to_lowercase();
+                    if next_query != query {
+                        query = next_query;
+                        page = 0;
+                    }
                 }
             }
-            Recent => query.clear(),
+            Recent => {
+                query.clear();
+                page = 0;
+            }
             Clear => {
                 if confirm(
                     hwnd,
@@ -778,6 +819,7 @@ fn history(hwnd: HWND, state: &mut State, wid: u64) -> Option<u64> {
                 ) {
                     state.history = Vec::new();
                     query.clear();
+                    page = 0;
                 }
             }
             Link(index) => {

@@ -168,7 +168,7 @@ class HDRTests(unittest.TestCase):
         self.assertFalse(result["accelerated_playback_passed"])
 
 
-    def test_desktop_hdr_requires_visible_headroom_and_valid_paired_capture(self):
+    def test_desktop_hdr_requires_headroom_and_a_consistent_pq_response(self):
         target = {"output": "display", "desktop_rect": [0, 0, 1920, 1080],
                   "desktop_mode": "hdr", "desktop_color_space": 12, "rotation": 3}
 
@@ -179,23 +179,27 @@ class HDRTests(unittest.TestCase):
 
         sdr = capture(.6, 2.5, 2.5)
         hdr = capture(1.25, 7.5, 2.5)
-        for pq, decoded, expected in (
-            (hdr, True, "hdr_headroom_observed"),
-            (capture(.6, 2.5, 2.5), True, "hdr_headroom_unconfirmed"),
-            (capture(.6, 3.125, 2.5), True, "hdr_headroom_unconfirmed"),
-            ({**hdr, "capture_format": "sRGB-bgra8"}, True, "inconclusive"),
-            ({**hdr, "output": "different-display"}, True, "inconclusive"),
-            ({**hdr, "rotation": 1}, True, "inconclusive"),
-            (capture(1.25, 7.5, 3.0), True, "inconclusive"),
-            (hdr, False, "inconclusive"),
+        for pq, decoded, expected, passed in (
+            (hdr, True, "hdr_headroom_observed", True),
+            (capture(4, 7.5, 2.5), True, "hdr_headroom_observed", False),
+            (capture(.6, 7.5, 2.5), True, "hdr_headroom_observed", False),
+            (capture(.6, 2.5, 2.5), True, "hdr_headroom_unconfirmed", False),
+            (capture(.625, 3.125, 2.5), True, "hdr_headroom_unconfirmed", False),
+            ({**hdr, "capture_format": "sRGB-bgra8"}, True, "inconclusive", False),
+            ({**hdr, "output": "different-display"}, True, "inconclusive", False),
+            ({**hdr, "rotation": 1}, True, "inconclusive", False),
+            (capture(1.25, 7.5, 3.0), True, "inconclusive", False),
+            (hdr, False, "inconclusive", False),
         ):
             with self.subTest(pq=pq, decoded=decoded):
                 report = {"runs": {
                     "sdr": {"desktop_sample": sdr, "decoded_color_playback_passed": True},
                     "pq": {"desktop_sample": pq, "decoded_color_playback_passed": decoded},
                 }}
-                hdr_playback.assess_output(report, target)
+                self.assertEqual(hdr_playback.assess_output(report, target), passed)
                 self.assertEqual(report["composition_result"], expected)
+                if expected == "hdr_headroom_observed":
+                    self.assertEqual(report["pq_luminance_response"]["matches_fixture"], passed)
 
     def test_sdr_capture_requires_separated_pq_patches(self):
         target = {"output": "display", "desktop_rect": [0, 0, 1920, 1080],
@@ -216,8 +220,9 @@ class HDRTests(unittest.TestCase):
                     "pq": {"desktop_sample": capture(middle, bright),
                            "decoded_color_playback_passed": True},
                 }}
-                hdr_playback.assess_output(report, target)
+                self.assertEqual(hdr_playback.assess_output(report, target), expected == "sdr_playback_observed")
                 self.assertEqual(report["composition_result"], expected)
+                self.assertNotIn("pq_luminance_response", report)
 
 
 class EventTests(unittest.TestCase):

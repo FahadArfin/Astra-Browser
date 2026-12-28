@@ -1,7 +1,7 @@
 # Called after the Python probe verifies the workflow, its artifact and the VM.
 param(
     [Parameter(Mandatory)]
-    [ValidateSet('LanguagePack', 'BasicTyping', 'Register')]
+    [ValidateSet('BasicTyping', 'Register')]
     [string]$Stage
 )
 
@@ -25,9 +25,9 @@ if ($machine.Manufacturer -cne 'Microsoft Corporation' -or $machine.Model -cne '
 # Windows PowerShell exports Get-FileHash as a function from this manifest.
 Import-Module ([IO.Path]::Combine($env:PSModulePath, 'Microsoft.PowerShell.Utility\Microsoft.PowerShell.Utility.psd1'))
 
-# These CAB extents are from the Server 2025 Languages and Optional Features ISO
+# The Basic Typing CAB extent is from the Server 2025 Languages and Optional Features ISO
 # linked by https://www.microsoft.com/en-us/evalcenter/evaluate-windows-server-2025.
-# Pin each extent's size and digest to provision without a Windows Update scan.
+# Pin its size and digest to provision without a Windows Update scan.
 $iso = 'https://software-static.download.prss.microsoft.com/dbazure/888969d5-f34g-4e03-ac9d-1f9786c66749/26100.1.240331-1435.ge_release_amd64fre_SERVER_LOF_PACKAGES_OEM.iso'
 function Install-ImeCab {
     param([string]$Name, [long]$Offset, [long]$Length, [string]$Sha256)
@@ -53,7 +53,7 @@ function Install-ImeCab {
             throw "The downloaded $Name failed verification."
         }
         # Leave time for the parent to collect diagnostics before its phase timeout.
-        $serviceBudget = [Math]::Min(115000L, 170000L - $phaseClock.ElapsedMilliseconds)
+        $serviceBudget = [Math]::Min(230000L, 265000L - $phaseClock.ElapsedMilliseconds)
         if ($serviceBudget -le 0) { throw "The phase deadline expired before servicing $Name." }
         [Console]::Error.WriteLine("Servicing the guest with the verified local CAB for $Name (${serviceBudget}ms limit).")
         $arguments = "/Online /English /Add-Package /PackagePath:`"$path`" /NoRestart /LogPath:`"$log`" /LogLevel:2"
@@ -81,24 +81,6 @@ function Install-ImeCab {
     }
 }
 
-if ($Stage -eq 'LanguagePack') {
-    $languagePackage = 'Microsoft-Windows-Server-LanguagePack-Package~31bf3856ad364e35~amd64~ja-JP~10.0.26100.1'
-    [Console]::Error.WriteLine('Querying installed packages for the Japanese language pack.')
-    $languagePack = Get-WindowsPackage -Online | Where-Object {
-        $_.PackageName -eq $languagePackage -and $_.PackageState -eq 'Installed'
-    }
-    if (-not $languagePack) {
-        Install-ImeCab 'Microsoft-Windows-Server-Language-Pack_x64_ja-jp.cab' 5042982912 57264757 `
-            '93b75570b55f7bcbe818972794a0dbc626f69fd9960a36e492d6aa5b957a66e8'
-        [Console]::Error.WriteLine('Checking the Japanese language pack state after servicing.')
-        if ((Get-WindowsPackage -Online -PackageName $languagePackage).PackageState -ne 'Installed') {
-            throw 'Windows did not install the Japanese language pack.'
-        }
-    }
-    @{ language_pack_installed = $true; language_pack_preinstalled = [bool]$languagePack } | ConvertTo-Json -Compress
-    return
-}
-
 if ($Stage -eq 'BasicTyping') {
     $capability = 'Language.Basic~~~ja-JP~0.0.1.0'
     [Console]::Error.WriteLine('Querying the Japanese Basic Typing capability state.')
@@ -116,23 +98,109 @@ if ($Stage -eq 'BasicTyping') {
 }
 
 [Console]::Error.WriteLine('Registering and verifying the Microsoft Japanese IME for the hosted user.')
-$tip = '0411:{03B5835F-F03C-411B-9CE2-AA23E1171E36}{A76C93D9-5523-4E90-AAFA-4DB112F9AC76}'
-$languages = Get-WinUserLanguageList
-$japanese = $languages | Where-Object LanguageTag -eq 'ja-JP' | Select-Object -First 1
-$register = -not $japanese -or $tip -notin $japanese.InputMethodTips
-if (-not $japanese) {
-    $japanese = (New-WinUserLanguageList -Language 'ja-JP')[0]
-    $languages.Add($japanese)
+$languageId = [uint16]0x0411
+$serviceId = [guid]'03B5835F-F03C-411B-9CE2-AA23E1171E36'
+$profileId = [guid]'A76C93D9-5523-4E90-AAFA-4DB112F9AC76'
+$tip = ('{0:X4}:{1:B}{2:B}' -f $languageId, $serviceId, $profileId).ToUpperInvariant()
+$retained = $false
+try {
+    # The cmdlet emits its language list as one object. The variable pipeline enumerates it.
+    $languages = Get-WinUserLanguageList
+    $japanese = $languages | Where-Object LanguageTag -eq 'ja-JP' | Select-Object -First 1
+    if (-not $japanese -or $tip -notin $japanese.InputMethodTips) {
+        if (-not $japanese) {
+            $japanese = (New-WinUserLanguageList -Language 'ja-JP')[0]
+            $languages.Add($japanese)
+        }
+        if ($tip -notin $japanese.InputMethodTips) { $japanese.InputMethodTips.Add($tip) }
+        Set-WinUserLanguageList -LanguageList $languages -Force -WarningAction SilentlyContinue
+    }
+    $confirmedLanguages = Get-WinUserLanguageList
+    $confirmed = $confirmedLanguages | Where-Object LanguageTag -eq 'ja-JP' | Select-Object -First 1
+    $retained = $confirmed -and $tip -in $confirmed.InputMethodTips
+} catch {
+    [Console]::Error.WriteLine("The user language cmdlets could not register the exact TIP: $($_.Exception.Message)")
 }
-if ($tip -notin $japanese.InputMethodTips) { $japanese.InputMethodTips.Add($tip) }
-if ($register) { Set-WinUserLanguageList -LanguageList $languages -Force -WarningAction SilentlyContinue }
 
-# The cmdlet emits its language list as one object. The variable pipeline enumerates it.
-$confirmedLanguages = Get-WinUserLanguageList
-$confirmed = $confirmedLanguages | Where-Object LanguageTag -eq 'ja-JP' | Select-Object -First 1
-if (-not $confirmed -or $tip -notin $confirmed.InputMethodTips) {
-    $observed = if ($confirmed) { $confirmed.InputMethodTips -join ', ' } else { 'ja-JP absent' }
-    throw "Windows did not register the Microsoft Japanese IME after provisioning the language pack and Basic Typing. Observed: $observed"
+# Use TSF's enabled flag to verify the exact profile. A Japanese language list
+# entry or an installed-but-disabled text service cannot satisfy this check.
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class AstraHostedImeProfile
+{
+    private const uint InputProcessor = 1;
+    private const uint Enabled = 2;
+    private static readonly Guid InputProcessorProfilesClass = new Guid("33c53a50-f456-4884-b049-85fd643ecfed");
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Profile
+    {
+        public uint Type;
+        public ushort Language;
+        public Guid Service;
+        public Guid Id;
+        public Guid Category;
+        public IntPtr SubstituteLayout;
+        public uint Capabilities;
+        public IntPtr Layout;
+        public uint Flags;
+    }
+
+    // Interface prefix in the order declared by the Windows SDK's msctf.h.
+    [ComImport, Guid("71c6e74c-0f28-11d8-a82a-00065b84435c")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface InputProcessorProfileManager
+    {
+        [PreserveSig]
+        int ActivateProfile(uint type, ushort language, ref Guid service, ref Guid profile, IntPtr layout, uint flags);
+        [PreserveSig]
+        int DeactivateProfile(uint type, ushort language, ref Guid service, ref Guid profile, IntPtr layout, uint flags);
+        [PreserveSig]
+        int GetProfile(uint type, ushort language, ref Guid service, ref Guid profile, IntPtr layout, out Profile result);
+    }
+
+    [DllImport("input.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool InstallLayoutOrTip(string tip, uint flags);
+
+    public static bool EnableForCurrentUser(string tip)
+    {
+        // Flags 0 enables the profile and applies it to the current session.
+        return InstallLayoutOrTip(tip, 0);
+    }
+
+    public static bool IsEnabled(ushort language, Guid service, Guid profile)
+    {
+        var manager = (InputProcessorProfileManager)Activator.CreateInstance(
+            Type.GetTypeFromCLSID(InputProcessorProfilesClass, true));
+        try
+        {
+            Profile result;
+            return manager.GetProfile(InputProcessor, language, ref service, ref profile, IntPtr.Zero, out result) == 0
+                && result.Type == InputProcessor && result.Language == language
+                && result.Service == service && result.Id == profile && (result.Flags & Enabled) != 0;
+        }
+        finally
+        {
+            Marshal.ReleaseComObject(manager);
+        }
+    }
+}
+'@
+
+$registration = 'WinUserLanguageList'
+if (-not $retained -or -not [AstraHostedImeProfile]::IsEnabled($languageId, $serviceId, $profileId)) {
+    $registration = 'InstallLayoutOrTip'
+    [Console]::Error.WriteLine('Enabling the exact Microsoft Japanese IME TIP through System32 Input.dll.')
+    if (-not [AstraHostedImeProfile]::EnableForCurrentUser("0x$tip")) {
+        throw 'InstallLayoutOrTip failed to enable the Microsoft Japanese IME.'
+    }
+    if (-not [AstraHostedImeProfile]::IsEnabled($languageId, $serviceId, $profileId)) {
+        throw 'TSF did not report the exact Microsoft Japanese IME profile as enabled after provisioning Basic Typing.'
+    }
 }
 $session = (Get-Process -Id $PID).SessionId
 if (-not (Get-Process -Name ctfmon -ErrorAction SilentlyContinue | Where-Object SessionId -eq $session)) {
@@ -140,5 +208,7 @@ if (-not (Get-Process -Name ctfmon -ErrorAction SilentlyContinue | Where-Object 
 }
 [pscustomobject]@{
     input_method = $tip
+    input_method_registration = $registration
+    input_method_verified_enabled = $true
 } |
     ConvertTo-Json -Compress

@@ -105,7 +105,7 @@ fn record_leader(leaders: &mut Vec<Leader>, value: f64, id: u64, index: usize) {
     }
 }
 
-impl Manager {
+impl Manager<'_> {
     pub(super) fn resource_investigation(&self) -> Investigation {
         let mut investigation = Investigation {
             labels: Vec::new(),
@@ -242,11 +242,11 @@ fn mib(bytes: f64) -> String {
     format!("{:.1} MiB", bytes / 1_048_576.0)
 }
 
-fn maps_to(tab: &TabRow, pid: u32) -> bool {
+fn maps_to(tab: &TabRow<'_>, pid: u32) -> bool {
     tab.usage.pids.contains(&pid)
 }
 
-fn tab_label(tab: &TabRow) -> String {
+fn tab_label(tab: &TabRow<'_>) -> String {
     let mut chars = tab.title.chars().map(|ch| {
         if ch.is_control() || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
             ' '
@@ -259,7 +259,11 @@ fn tab_label(tab: &TabRow) -> String {
     format!("{title}{suffix} (window {}, tab {})", tab.window, tab.id)
 }
 
-pub(super) unsafe fn show(dialog: HWND, state: &RefCell<Manager>, investigation: Investigation) {
+pub(super) unsafe fn show(
+    dialog: HWND,
+    state: &RefCell<Manager<'_>>,
+    investigation: Investigation,
+) {
     let Some(target) = ui::dialog::pick(dialog, "Investigate resources", &investigation.labels)
         .and_then(|index| investigation.targets.get(index).copied())
     else {
@@ -283,7 +287,7 @@ pub(super) unsafe fn show(dialog: HWND, state: &RefCell<Manager>, investigation:
     }
 }
 
-unsafe fn show_mapped_tabs(dialog: HWND, state: &RefCell<Manager>, key: ProcessKey) {
+unsafe fn show_mapped_tabs(dialog: HWND, state: &RefCell<Manager<'_>>, key: ProcessKey) {
     let mut labels = Vec::with_capacity(MAX_MAPPED_TABS);
     let mut ids = Vec::with_capacity(MAX_MAPPED_TABS);
     let mut count = 0;

@@ -8,6 +8,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
     rc::{Rc, Weak},
+    sync::Arc,
 };
 use url::{Position, Url};
 use webview2_com::{
@@ -69,16 +70,16 @@ pub(super) fn enabled(settings: &PreferenceSnapshot) -> bool {
     settings.block_known_trackers || !settings.host_rules.rules.is_empty()
 }
 
-/// Keep one copy of each rule in Settings order and sort only its index.
+/// Share the immutable Settings list and sort only its index.
 /// The index is shared by the profile's active and pending view snapshots.
 #[derive(Default)]
 pub(super) struct HostRules {
-    pub(super) rules: Vec<String>,
+    pub(super) rules: Arc<[String]>,
     sorted: Vec<usize>,
 }
 
 impl HostRules {
-    pub(super) fn new(rules: Vec<String>) -> Self {
+    pub(super) fn new(rules: Arc<[String]>) -> Self {
         let mut sorted = Vec::new();
         if rules.len() > 16 {
             sorted.extend(0..rules.len());

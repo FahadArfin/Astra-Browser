@@ -14,7 +14,7 @@ on:
         description: Check one area or run the Windows integration group
         type: choice
         default: configured
-        options: [configured, integration, foreground, clipboard, edge, edge-native, display, dpi, drop, ime, screen-reader, protocol, credentials, low-probe, package]
+        options: [configured, candidate, integration, foreground, clipboard, edge, edge-native, edge-input, display, dpi, drop, ime, screen-reader, protocol, credentials, low-probe, package]
       verify_display:
         description: Verify high contrast, animation preferences and DPI in disposable sessions
         type: boolean
@@ -40,7 +40,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scope: ${{ inputs.focus == 'integration' && fromJSON('["clipboard","edge","edge-native","protocol","dpi","display","ime","credentials","low-probe"]') || inputs.focus && inputs.focus != 'configured' && fromJSON(format('["{0}"]', inputs.focus)) || fromJSON(format('["foreground","clipboard","edge"{0}{1}{2}{3}{4}]', inputs.verify_display && ',"display","dpi"' || '', inputs.verify_desktop_extras && ',"drop","ime","screen-reader","protocol","credentials"' || '', inputs.verify_low_probe && ',"low-probe"' || '', inputs.verify_edge_native && ',"edge-native"' || '', inputs.verify_package && ',"package"' || '')) }}
+        scope: ${{ inputs.focus == 'candidate' && fromJSON('["edge-input","ime","package","credentials","protocol","foreground","clipboard"]') || inputs.focus == 'integration' && fromJSON('["clipboard","edge","edge-native","protocol","dpi","display","ime","credentials","low-probe"]') || inputs.focus && inputs.focus != 'configured' && fromJSON(format('["{0}"]', inputs.focus)) || fromJSON(format('["foreground","clipboard","edge"{0}{1}{2}{3}{4}]', inputs.verify_display && ',"display","dpi"' || '', inputs.verify_desktop_extras && ',"drop","ime","screen-reader","protocol","credentials"' || '', inputs.verify_low_probe && ',"low-probe"' || '', inputs.verify_edge_native && ',"edge-native"' || '', inputs.verify_package && ',"package"' || '')) }}
     runs-on: ${{ matrix.scope == 'ime' && 'windows-2025' || 'windows-2022' }}
     timeout-minutes: ${{ matrix.scope == 'ime' && 12 || 8 }}
     defaults:
@@ -153,19 +153,22 @@ jobs:
           PYTHONUTF8: '1'
         run: python -B tests/hosted_credentials.py
       - name: Prepare installed-browser verification
-        if: matrix.scope == 'edge' || matrix.scope == 'edge-native'
+        if: matrix.scope == 'edge' || matrix.scope == 'edge-native' || matrix.scope == 'edge-input'
         timeout-minutes: 2
         run: |
           python -m pip install --disable-pip-version-check --no-input --only-binary=:all: playwright==1.66.1
-      - name: Verify an isolated Microsoft Edge export and import
-        if: matrix.scope == 'edge' || matrix.scope == 'edge-native'
+      - name: Verify a disposable Microsoft Edge export and import
+        if: matrix.scope == 'edge' || matrix.scope == 'edge-native' || matrix.scope == 'edge-input'
         timeout-minutes: 3
         env:
           PYTHONUTF8: '1'
+          ASTRA_DESKTOP_SCOPE: ${{ matrix.scope }}
           ASTRA_EDGE_VERIFY_NATIVE: ${{ matrix.scope == 'edge-native' }}
         run: |
           $verifyNative = $env:ASTRA_EDGE_VERIFY_NATIVE -ceq 'true'
-          & ./tests/hosted_edge.ps1 -Exe 'candidate/astra.exe' -Out 'out/hosted-edge' -VerifyNativeNewTab:$verifyNative
+          $useInputDesktop = $env:ASTRA_DESKTOP_SCOPE -ceq 'edge-input'
+          & ./tests/hosted_edge.ps1 -Exe 'candidate/astra.exe' -Out 'out/hosted-edge' `
+            -VerifyNativeNewTab:$verifyNative -UseHostedInputDesktop:$useInputDesktop
           $result = $LASTEXITCODE
           if (Test-Path -LiteralPath 'out/hosted-edge/hosted-edge-result.json') {
             Get-Content -LiteralPath 'out/hosted-edge/hosted-edge-result.json'
@@ -200,7 +203,7 @@ jobs:
           $probe = Join-Path $env:RUNNER_TEMP 'astra-lowprobe/lowprobe.exe'
           & ./tests/hosted_lowprobe.ps1 -Probe $probe
       - name: Package the exact executable and verify the installed and portable copies
-        if: matrix.scope == 'package' && (inputs.verify_package || inputs.focus == 'package')
+        if: matrix.scope == 'package' && (inputs.verify_package || inputs.focus == 'package' || inputs.focus == 'candidate')
         timeout-minutes: 5
         env:
           PYTHONUTF8: '1'
@@ -225,7 +228,7 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Get-Content -LiteralPath dist/SHA256SUMS
       - name: Archive only the verified Windows distribution
-        if: matrix.scope == 'package' && (inputs.verify_package || inputs.focus == 'package')
+        if: matrix.scope == 'package' && (inputs.verify_package || inputs.focus == 'package' || inputs.focus == 'candidate')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: Astra-verified-distribution

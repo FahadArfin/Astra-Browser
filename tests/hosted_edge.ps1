@@ -2,7 +2,8 @@
 param(
     [Parameter(Mandatory)][string]$Exe,
     [Parameter(Mandatory)][string]$Out,
-    [switch]$VerifyNativeNewTab
+    [switch]$VerifyNativeNewTab,
+    [switch]$UseHostedInputDesktop
 )
 
 Set-StrictMode -Version Latest
@@ -19,6 +20,13 @@ if (-not $IsWindows -or $env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 
     exit 1
 }
 
+if ([bool]$UseHostedInputDesktop -ne ($env:ASTRA_DESKTOP_SCOPE -ceq 'edge-input') -or
+    ($UseHostedInputDesktop -and $VerifyNativeNewTab)) {
+    Write-Host 'FAIL  hosted input requires the dedicated Edge input workflow job'
+    exit 1
+}
+$desktop = if ($UseHostedInputDesktop) { 'hosted-input-desktop' } else { 'isolated-non-input-desktop' }
+
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = [Security.Principal.WindowsPrincipal]::new($identity)
 $rules = [System.Collections.Generic.List[string]]::new()
@@ -33,6 +41,9 @@ $savedEnvironment = @{}
 $firewallError = $null
 $nativeStatus = if ($VerifyNativeNewTab) { 'not_run' } else { 'not_requested' }
 $defaultNativeStatus = $null
+$astraLoadDiagnostic = $null
+$sourceGroupPinVerified = $false
+$destinationGroupPinVerified = $false
 
 function ConvertTo-CanonicalFirewallSubnet([string]$Value) {
     $address, $mask = $Value -split '/', 2
@@ -225,11 +236,15 @@ try {
     $env:TMP = $fixtureTemp
     $env:DEBUG = ''
     $raw = Join-Path $scratch 'fixture'
+    $desktopArgs = @()
+    if ($UseHostedInputDesktop) { $desktopArgs += '--hosted-edge-input' }
     & python -B (Join-Path $PSScriptRoot 'isolated_checks.py') --exe $candidate.FullName `
-        --out $raw --seconds 75 roundtrip_edge *> (Join-Path $scratch 'runner.log')
+        --out $raw --seconds 75 @desktopArgs roundtrip_edge *> (Join-Path $scratch 'runner.log')
     $exitCode = $LASTEXITCODE
     $logPath = Join-Path $raw 'roundtrip_edge.log'
     [string]$log = if (Test-Path -LiteralPath $logPath) { Get-Content -Raw -LiteralPath $logPath } else { '' }
+    $sourceGroupPinVerified = $log -cmatch '(?m)^ASTRA_EDGE_CHECKPOINT source_group_pin_verified\r?$'
+    $destinationGroupPinVerified = $log -cmatch '(?m)^ASTRA_EDGE_CHECKPOINT destination_group_pin_verified\r?$'
     if ($exitCode -ne 0) {
         # Publish only known fixture phases and native probe outcomes.
         if ($VerifyNativeNewTab) {
@@ -251,6 +266,26 @@ try {
             if ($defaultMarkers.Count -gt 0) {
                 $key = $defaultMarkers[$defaultMarkers.Count - 1].Groups[1].Value
                 if ($key -cin $nativeCodes) { $defaultNativeStatus = $key }
+            }
+        }
+        $astraMarkers = [regex]::Matches($log, '(?m)^ASTRA_EDGE_ASTRA_STATUS ([a-z_]+) ([a-z_]+)\r?$')
+        if ($astraMarkers.Count -gt 0) {
+            $last = $astraMarkers[$astraMarkers.Count - 1]
+            $uiStatus = $last.Groups[1].Value
+            $requestStatus = $last.Groups[2].Value
+            if ($uiStatus -cin @(
+                    'environment_startup_failed', 'controller_setup_failed', 'navigation_call_failed',
+                    'other_native_error', 'astra_exited', 'active_frame_not_found',
+                    'active_frame_disappeared', 'active_frame_minimized', 'active_frame_hidden',
+                    'active_address_changed', 'view_unavailable', 'webview_data_directory_missing',
+                    'no_terminal_ui_state', 'ui_probe_failed'
+                ) -and $requestStatus -cin @(
+                    'unexpected_fixture_request', 'active_fixture_request', 'no_fixture_request'
+                )) {
+                $astraLoadDiagnostic = [ordered]@{
+                    ui = $uiStatus
+                    request = $requestStatus
+                }
             }
         }
         # The raw browser log remains in scratch.
@@ -321,10 +356,12 @@ try {
     }
     if ($case.exit -ne 0 -or $summary.sha256 -cne $candidateHash -or $result.sha256 -cne $candidateHash -or
         $result.export_sha256 -cne $exportHash -or $result.source_browser -cne 'edge' -or
+        $result.desktop -cne $desktop -or
         $result.installed_browser_version -notmatch '^([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)(?:\s|$)' -or
         'Microsoft Edge' -cnotin $result.source_user_agent_brands -or
         $result.companion_install_type -cne 'development' -or $result.offered_source_windows -ne 2 -or
         $result.selected_source_windows -ne 1 -or $result.tabs -ne $expectedTabs -or
+        -not $sourceGroupPinVerified -or -not $destinationGroupPinVerified -or
         $nativeTabTransferred -isnot [bool] -or -not $nativeTabEvidence -or $result.session_verified -ne $true -or
         $result.source_workspace_unchanged_after_export -ne $true -or
         $result.source_workspace_unchanged_after_import -ne $true -or
@@ -339,6 +376,7 @@ try {
         $result.source_requests_by_path.'/imported/97' -ne 1 -or
         $requests.Count -ne 1 -or $requests[0] -cne '/imported/0' -or
         $result.astra_requests_by_path.'/imported/0' -lt 1 -or
+        $result.astra_active_document_verified -isnot [bool] -or $result.astra_active_document_verified -ne $true -or
         $log -notmatch 'PASS  hosted Edge fixture profile had no signed-in account') {
         throw 'The isolated Edge evidence was incomplete.'
     }
@@ -348,6 +386,7 @@ try {
         export_sha256 = $exportHash
         elapsed_seconds = $case.elapsed_seconds
         source_browser = 'edge'
+        desktop = $desktop
         installed_browser_version = ([regex]::Match($result.installed_browser_version, '^[0-9.]+')).Value
         companion_install_type = 'development'
         offered_source_windows = $result.offered_source_windows
@@ -358,6 +397,8 @@ try {
         native_edge_default_tab_status = $result.native_edge_default_tab_status
         native_edge_open_method = $result.native_edge_open_method
         session_verified = $true
+        source_group_pin_verified = $sourceGroupPinVerified
+        destination_group_pin_verified = $destinationGroupPinVerified
         source_workspace_unchanged = $true
         source_export_bytes_unchanged_after_import = $true
         imported_preference_categories = $result.imported_preference_categories
@@ -365,6 +406,7 @@ try {
         source_request_during_preview = $result.source_request_during_preview
         source_request_after_import = $result.source_request_after_import
         active_tab_only = $true
+        astra_active_document_verified = $true
         signed_in = $false
     }
 } catch {
@@ -415,12 +457,16 @@ if ($null -ne $output) {
         @{
             status = 'failed'
             stage = $stage
+            desktop = $desktop
+            source_group_pin_verified = $sourceGroupPinVerified
+            destination_group_pin_verified = $destinationGroupPinVerified
             native_edge_tab_transferred = $false
             native_edge_tab_status = $nativeStatus
             native_edge_default_tab_status = $defaultNativeStatus
         }
     }
     if ($null -ne $firewallError) { $report['firewall_error'] = $firewallError }
+    if ($null -ne $astraLoadDiagnostic) { $report['astra_load_diagnostic'] = $astraLoadDiagnostic }
     $report | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $output 'hosted-edge-result.json') -Encoding utf8
 }
 if ($null -eq $verification) { exit 1 }

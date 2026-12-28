@@ -97,18 +97,35 @@ impl PlayerWindow {
 
     pub(super) fn foreground(&self) -> bool {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GetForegroundWindow, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+            GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+            IsWindowVisible,
         };
+        // The pinned host uses these captions for its main window. F8 metrics
+        // use the same prefix even before the first sample or without readings.
+        const TITLE: &str = "WebRust2 • Experimental Servo";
+        const USAGE_PREFIX: &str = "WebRust2 • Private RAM ";
         let mut owner = 0;
-        // SAFETY: foreground HWND is only queried, and the process handle is
-        // held for this whole operation. A zero timeout never blocks the UI.
+        let mut caption = [0_u16; 128];
+        // SAFETY: the HWND is only queried, the caption buffer is writable,
+        // and the process handle stays owned during the zero-timeout checks.
         unsafe {
             let hwnd = GetForegroundWindow();
-            !hwnd.is_null()
-                && IsWindowVisible(hwnd) != 0
-                && IsIconic(hwnd) == 0
-                && GetWindowThreadProcessId(hwnd, &mut owner) != 0
-                && owner == self.pid
+            if hwnd.is_null()
+                || IsWindowVisible(hwnd) == 0
+                || IsIconic(hwnd) != 0
+                || GetWindowThreadProcessId(hwnd, &mut owner) == 0
+                || owner != self.pid
+                || !self.running()
+            {
+                return false;
+            }
+            let len = GetWindowTextW(hwnd, caption.as_mut_ptr(), caption.len() as i32);
+            if len == 0 {
+                return false;
+            }
+            let caption = String::from_utf16_lossy(&caption[..len as usize]);
+            (caption == TITLE || caption.starts_with(USAGE_PREFIX))
+                && GetForegroundWindow() == hwnd
                 && self.running()
         }
     }
@@ -172,10 +189,11 @@ impl Request {
             .name(title.into())
             .spawn(move || {
                 let result = window.0.run_tracked(signal, muted);
-                drop(window);
                 if let Err(error) = result {
+                    // Retain the reservation while this worker displays the failure.
                     dialog::info(std::ptr::null_mut(), title, &error);
                 }
+                drop(window);
             })
             .map(|_| ())
             .map_err(|e| format!("Could not start {title}. {e}"))
@@ -219,6 +237,9 @@ fn menu_address(engine: Engine, active: &str) -> String {
         .unwrap_or_default()
 }
 
+pub(super) const VIDEO_LINK_GUIDANCE: &str =
+    "Use a direct public YouTube or Twitch link without playlists, timestamps or private parameters.";
+
 pub(super) fn offer_video(hwnd: HWND, website: &str) -> Result<Option<Request>, String> {
     let Some(canonical) = model::player::focused_website(website) else {
         return Ok(None);
@@ -231,8 +252,7 @@ pub(super) fn offer_video(hwnd: HWND, website: &str) -> Result<Option<Request>, 
     ) else {
         return Ok(None);
     };
-    let link = model::player::focused_website(&input)
-        .ok_or("Use a direct public YouTube or Twitch link without playlists, timestamps or private parameters.")?;
+    let link = model::player::focused_address(&input).ok_or(VIDEO_LINK_GUIDANCE)?;
     Request::new(Engine::Mse, &link).map(Some)
 }
 
@@ -248,7 +268,14 @@ pub(super) fn offer(hwnd: HWND, engine: Engine, active: &str) -> Result<Option<R
         engine.guidance()
     );
     dialog::ask(hwnd, engine.title(), &prompt, &initial)
-        .map(|input| Request::new(engine, &input))
+        .map(|input| {
+            let input = if engine == Engine::Mse {
+                model::player::focused_address(&input).unwrap_or(input)
+            } else {
+                input
+            };
+            Request::new(engine, &input)
+        })
         .transpose()
 }
 

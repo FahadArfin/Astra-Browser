@@ -216,8 +216,8 @@ impl Database {
         {
             return Ok(());
         }
-        let payload = rows::json(self.saved.as_deref().ok_or("Missing session snapshot")?)?;
-        if payload.len() > MAX_BACKUP_BYTES {
+        let snapshot = self.saved.as_deref().ok_or("Missing session snapshot")?;
+        let Some(payload) = backup_json(snapshot, MAX_BACKUP_BYTES)? else {
             // An unchanged snapshot cannot succeed on retry. Wait for an
             // actual edit before trying again and allow clean shutdown.
             self.backup_due = false;
@@ -226,7 +226,7 @@ impl Database {
                 "Live session saved. The backup exceeds 128 MiB. Existing backups were kept."
                     .into(),
             );
-        }
+        };
         let path = self.directory.join(BACKUP_FILE);
         let mut conn = connect(&path, BACKUP_SCHEMA).map_err(OpenError::message)?;
         let tx = conn.transaction().map_err(sql_message)?;
@@ -306,6 +306,56 @@ fn read_live(path: &Path) -> Result<(Connection, Option<Arc<Snapshot>>, State), 
         .as_ref()
         .map(|state| Arc::new(Snapshot::capture(state, None)));
     Ok((conn, saved, state.unwrap_or_default()))
+}
+
+fn backup_json<T: serde::Serialize>(value: &T, limit: usize) -> Result<Option<String>, String> {
+    let mut writer = BackupJson {
+        bytes: Vec::new(),
+        limit,
+        exceeded: false,
+    };
+    let result = serde_json::to_writer(&mut writer, value);
+    if writer.exceeded {
+        return Ok(None);
+    }
+    let error = |_| "Cannot serialize session record".to_owned();
+    result.map_err(error)?;
+    String::from_utf8(writer.bytes)
+        .map(Some)
+        .map_err(|_| "Cannot serialize session record".into())
+}
+
+struct BackupJson {
+    bytes: Vec<u8>,
+    limit: usize,
+    exceeded: bool,
+}
+
+impl io::Write for BackupJson {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > self.limit - self.bytes.len() {
+            self.exceeded = true;
+            return Err(io::Error::other("Session backup size limit exceeded"));
+        }
+        let required = self.bytes.len() + bytes.len();
+        if required > self.bytes.capacity() {
+            // Geometric growth without allocating above the recovery limit.
+            let capacity = self
+                .bytes
+                .capacity()
+                .saturating_mul(2)
+                .max(1024)
+                .max(required)
+                .min(self.limit);
+            self.bytes.reserve_exact(capacity - self.bytes.len());
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 fn parse_snapshot(value: rusqlite::types::ValueRef<'_>) -> Result<State, String> {
@@ -514,6 +564,17 @@ const BACKUP_SCHEMA: &str = "
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backup_json_enforces_the_limit_on_encoded_bytes() {
+        let value = ["long text", "café", "\u{0001}"];
+        let expected = rows::json(&value).unwrap();
+        assert_eq!(
+            backup_json(&value, expected.len()).unwrap(),
+            Some(expected.clone())
+        );
+        assert_eq!(backup_json(&value, expected.len() - 1).unwrap(), None);
+    }
 
     #[test]
     fn failed_schema_initialization_rolls_back_ddl_and_can_retry() {

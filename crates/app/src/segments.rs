@@ -2,9 +2,10 @@
 use super::{queue, Msg};
 use engine::DocumentStamp;
 use serde::{
-    de::{SeqAccess, Visitor},
+    de::{Error as _, SeqAccess, Visitor},
     Deserialize, Deserializer,
 };
+use serde_json::value::RawValue;
 use std::{
     cell::Cell,
     ffi::c_void,
@@ -74,8 +75,7 @@ thread_local! {
 struct BucketEntry {
     #[serde(rename = "videoID")]
     video_id: String,
-    #[serde(deserialize_with = "bounded_segments")]
-    segments: Vec<Segment>,
+    segments: Box<RawValue>,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -142,8 +142,7 @@ fn bounded_segments<'de, D: Deserializer<'de>>(decoder: D) -> Result<Vec<Segment
                 if !segment.is_displayable() {
                     continue;
                 }
-                // Keep the earliest unique rows without allocating for an
-                // entire remote list, including on unrelated prefix matches.
+                // Keep only the earliest unique rows from the matched video.
                 let Err(index) = segments.binary_search_by(|row| row.timeline_order(&segment))
                 else {
                     continue;
@@ -336,13 +335,13 @@ pub(super) fn open(hwnd: HWND, core: &ICoreWebView2, document: DocumentStamp, vi
 }
 
 fn timestamp(seconds: f64) -> String {
-    let centiseconds = (seconds * 100.0).round() as u64;
-    let elapsed = centiseconds / 100;
+    let milliseconds = (seconds * 1_000.0).round() as u64;
+    let elapsed = milliseconds / 1_000;
     format!(
-        "{}:{:02}.{:02}",
+        "{}:{:02}.{:03}",
         elapsed / 60,
         elapsed % 60,
-        centiseconds % 100
+        milliseconds % 1_000
     )
 }
 
@@ -425,7 +424,11 @@ fn seek(
     else {
         return;
     };
-    if matches!(target, JumpTarget::Automatic) && !state.automatic {
+    // An automatic seek can return here from the read-only document probe.
+    // If a manual command arrived in the meantime, let it run before skipping.
+    if matches!(target, JumpTarget::Automatic)
+        && (!state.automatic || state.pending_manual.is_some())
+    {
         complete_seek(hwnd, token, SeekOutcome::Unavailable);
         return;
     }
@@ -1379,8 +1382,8 @@ impl<F: Fn() -> Result<(), &'static str>> ResponseBody<'_, F> {
     }
 }
 
-// A prefix can match many unrelated videos. Release each unrelated entry
-// as it is decoded and reject ambiguous results for the requested video.
+// A prefix can match many unrelated videos. Buffer one entry's raw segment
+// JSON at a time so only the exact video needs to match the segment schema.
 struct MatchingVideo<'a>(&'a str);
 
 impl<'de> Visitor<'de> for MatchingVideo<'_> {
@@ -1397,7 +1400,8 @@ impl<'de> Visitor<'de> for MatchingVideo<'_> {
                 if found.is_some() {
                     return Err(serde::de::Error::custom("duplicate video"));
                 }
-                found = Some(entry.segments);
+                let mut decoder = serde_json::Deserializer::from_str(entry.segments.get());
+                found = Some(bounded_segments(&mut decoder).map_err(A::Error::custom)?);
             }
         }
         Ok(found.unwrap_or_default())
@@ -1417,6 +1421,31 @@ fn parse_segments(id: &str, body: impl Read) -> Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefix_matches_only_decode_segments_for_the_requested_video() {
+        let body = br#"[
+            {"videoID":"unrelatedxx","segments":[{"segment":[5]}]},
+            {"segments":[{"segment":[5,10],"category":"sponsor","actionType":"skip"}],
+             "videoID":"requestedxx"}
+        ]"#;
+        let segments = parse_segments("requestedxx", body.as_slice()).unwrap();
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0].segment, [5.0, 10.0]);
+        assert!(matches!(
+            parse_segments("unrelatedxx", body.as_slice()),
+            Err(BROKEN_RESPONSE)
+        ));
+    }
+
+    #[test]
+    fn timestamps_display_milliseconds_and_carry_at_minute_boundaries() {
+        assert_eq!(timestamp(0.0), "0:00.000");
+        assert_eq!(timestamp(59.999), "0:59.999");
+        assert_eq!(timestamp(59.9996), "1:00.000");
+        assert_eq!(timestamp(61.231), "1:01.231");
+        assert_eq!(timestamp(61.234), "1:01.234");
+    }
 
     #[test]
     fn current_skip_only_highlights_rows_in_the_approved_results() {

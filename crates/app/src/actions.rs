@@ -257,7 +257,8 @@ fn playback_statistics(hwnd: HWND, view: &engine::View, document: engine::Docume
             }
             if has_video {
                 summary.push_str("\n\n");
-                summary.push_str(&metrics::adapter::playback_hdr(&controller));
+                summary.push_str(&metrics::adapter::playback_display(&controller));
+                summary.push_str("\nWebView2 video HDR presentation • unverified");
             }
             let fallback = summary.clone();
             let inspected = document.clone();
@@ -395,16 +396,13 @@ impl App {
         }
         if let TabMenu(tab) = a {
             if let Some(t) = w.tabs.iter().find(|t| t.id == tab) {
-                let group = t
-                    .group
-                    .and_then(|id| w.groups.iter().find(|group| group.id == id));
                 let preview = !private
                     && self.state.settings.tab_previews
                     && !t.url.is_empty()
                     && w.active != tab
                     && w.split != Some(tab);
                 if let Some(action) = f.track_chrome_menu(|| {
-                    ui::menu::tab_menu(hwnd, x, y, t, group, w.split == Some(tab), preview)
+                    ui::menu::tab_menu(hwnd, x, y, t, w, self.can_unload_tab(w, tab), preview)
                 }) {
                     if action == PreviewTab {
                         if preview {
@@ -739,16 +737,24 @@ impl App {
                         WebRust2Gecko => webrust2_routes::Engine::Gecko,
                         _ => unreachable!(),
                     };
-                    // A direct public link in the address bar can go straight to
-                    // the player. Never turn an arbitrary search into a URL.
-                    let typed = if a == WebRust2Mse && unsafe { GetFocus() } == f.edit {
-                        model::player::focused_website(f.text().trim())
+                    let draft = if a == WebRust2Mse {
+                        f.focused_address_draft()
                     } else {
                         None
                     };
-                    let Some(request) =
-                        webrust2_routes::offer(hwnd, engine, typed.as_deref().unwrap_or(&url))?
-                    else {
+                    // An edited address is the destination the user chose. An
+                    // invalid draft must never suggest the old page instead.
+                    let request = match draft.as_deref() {
+                        Some(input) if !input.trim().is_empty() => {
+                            let Some(website) = model::player::focused_address(input) else {
+                                f.show_address_error(webrust2_routes::VIDEO_LINK_GUIDANCE);
+                                return Ok(());
+                            };
+                            webrust2_routes::offer_video(hwnd, &website)?
+                        }
+                        active => webrust2_routes::offer(hwnd, engine, active.unwrap_or(&url))?,
+                    };
+                    let Some(request) = request else {
                         return Ok(());
                     };
                     if self.state.session.tab(id).is_none_or(|t| t.url != url)

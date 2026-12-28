@@ -15,9 +15,8 @@ import time
 from closing import IDCANCEL, IDOK
 from isolated_checks import check_desktop
 from msaa_live import ROLE_PAGE_TAB, client_for, require
-from smoke import WM_CLOSE
-from tabflows import loopback_tabs
-from tabs_live import STATE_BUSY, WM_COMMAND, TabsLive
+from smoke import WM_CLOSE, SmokeFailure
+from tabs_live import STATE_BUSY, WM_COMMAND, TabsLive, local_tabs
 from wheel_live import IsolatedWheel
 
 
@@ -119,16 +118,19 @@ class UnloadLive(TabsLive):
         return self.wait("the tab's native Unloaded status", unloaded)
 
     def reselect(self, page, title, before):
-        require(self.requests(page) == before.document, "Unexpected request before tab selection")
+        require(self.requests(page) == before, "Unexpected request before tab selection")
         with client_for(self, self.frame) as client:
             client.invoke(client.find(client.children(), title, ROLE_PAGE_TAB))
         self.wait(
             "the selected tab to report a fresh document",
-            lambda: self.server.observed(page).document > before.document,
+            lambda: (self.requests(page) if page == 1 else self.server.observed(page).document)
+            > before,
         )
         after = self.active(page)
-        self.hold_without_reload(page, before.document + 1, self.browser.state(self.frame))
-        require(after.document == before.document + 1, "Selecting the tab caused extra page loads")
+        self.hold_without_reload(page, before + 1, self.browser.state(self.frame))
+        require(self.requests(page) == before + 1, "Selecting the tab caused extra page loads")
+        if page != 1:
+            require(after.document == before + 1, "Missing the reloaded document report")
         require(
             not self.tab_description(self.tab_name(page)).startswith("Unloaded"),
             "The loaded tab still reports Unloaded",
@@ -136,7 +138,7 @@ class UnloadLive(TabsLive):
         return after
 
     def run(self):
-        with self.session("manual-unload", (2, 3)):
+        with self.session("manual-unload", (1, 3)):
             tabs = {tab["url"]: tab["id"] for tab in self.committed_tabs()}
             original = self.active(3)
             active_title, active_url = self.tab_name(3), self.server.url(3)
@@ -163,12 +165,23 @@ class UnloadLive(TabsLive):
             active_status = self.unloaded_status(active_title)
             tabs = self.retained_tabs(tabs, new_blank=True)
 
-            background = self.server.observed(2)
-            background_title, background_url = self.tab_name(2), self.server.url(2)
-            require(self.requests(2) == background.document == 1, "Unexpected background page load")
-            self.unload(2, confirmed=True)
+            background = self.requests(1)
+            background_title, background_url = self.tab_name(1), self.server.url(1)
+            require(background == 1, "Unexpected background page load")
+            # Only the script-free fixture is eligible for real suspension.
+            self.menu("y", "s", tab=1)
+
+            def suspended():
+                if refusal := self.window("#32770", title="Suspend tab"):
+                    raise SmokeFailure(self.dialog_text(refusal) or "Suspension refused")
+                return self.tab_description(background_title).startswith("Sleeping")
+
+            self.wait("the background tab to enter sleep before unloading", suspended)
+            self.process_observations["last_tab_suspended"] = job_processes(pid)
+            self.hold_without_reload(1, 1, BLANK)
+            self.unload(1, confirmed=True)
             background_status = self.unloaded_status(background_title)
-            self.hold_without_reload(2, 1, BLANK, seconds=2)
+            self.hold_without_reload(1, 1, BLANK, seconds=2)
             require(self.requests(3) == 1, "The active fixture reloaded while both tabs were unloaded")
             require(
                 self.tab_description(active_title) == active_status,
@@ -177,7 +190,7 @@ class UnloadLive(TabsLive):
             self.process_observations["both_tabs_unloaded"] = job_processes(pid)
             self.retained_tabs(tabs)
 
-            reloaded = self.reselect(3, active_title, original)
+            reloaded = self.reselect(3, active_title, original.document)
             self.retained_tabs(tabs)
             self.passed(
                 "Unload active tab",
@@ -188,15 +201,14 @@ class UnloadLive(TabsLive):
                 },
             )
 
-            reloaded = self.reselect(2, background_title, background)
+            self.reselect(1, background_title, background)
             self.retained_tabs(tabs)
             self.passed(
-                "Unload background tab",
+                "Unload suspended background tab",
                 {
                     "url": background_url, "tab_id": tabs[background_url],
                     "native_status": background_status, "selection_preserved": True,
-                    "before": asdict(background), "after": asdict(reloaded),
-                    "requests": self.requests(2),
+                    "requests_before": background, "requests": self.requests(1),
                 },
             )
 
@@ -227,8 +239,9 @@ def main():
     try:
         with (
             tempfile.TemporaryDirectory(prefix="astra-unload-", ignore_cleanup_errors=True) as root,
-            loopback_tabs() as server,
+            local_tabs() as server,
         ):
+            server.release.set()  # Page 3 needs no artificial busy-state delay here.
             suite = UnloadLive(args, Path(root).resolve(), server, isolated)
             report["checks"] = suite.checks
             report["owned_job_processes"] = suite.process_observations

@@ -32,6 +32,7 @@ const UNSEEN_LIMIT: Duration = Duration::from_secs(90);
 const REDUCED_UNSEEN_LIMIT: Duration = Duration::from_secs(30);
 const IDLE_LIMIT: Duration = Duration::from_secs(10 * 60);
 const REDUCED_IDLE_LIMIT: Duration = Duration::from_secs(2 * 60);
+const DECODER_IDLE_LIMIT: Duration = Duration::from_secs(2);
 pub const DEFAULT_BUDGET: usize = 2 * 1024 * 1024;
 
 struct Image {
@@ -175,9 +176,7 @@ impl State {
         }
     }
 
-    // Reuse the decoder's condition variable for eviction. There is no
-    // periodic polling while watching a video or when the cache is empty.
-    fn expire_idle(&mut self, now: Instant) -> Option<Duration> {
+    fn expire_idle(&mut self, now: Instant) {
         let (unseen, viewed) = if self.budget < DEFAULT_BUDGET {
             (REDUCED_UNSEEN_LIMIT, REDUCED_IDLE_LIMIT)
         } else {
@@ -185,17 +184,13 @@ impl State {
         };
         // Most captures are never displayed. Reclaim those first during
         // long viewing sessions without shortening retention after a hover.
-        let mut next = None;
         self.recent.retain(|entry| {
             let limit = if entry.unseen() { unseen } else { viewed };
-            let left = limit.saturating_sub(now.duration_since(entry.last_used));
-            if left.is_zero() {
-                return false;
-            }
-            next = Some(left.min(next.unwrap_or(left)));
-            true
+            now.duration_since(entry.last_used) < limit
         });
-        next
+        if self.recent.is_empty() {
+            self.recent = VecDeque::new();
+        }
     }
 
     fn enqueue(&mut self, mut job: Job) -> bool {
@@ -367,18 +362,20 @@ fn worker() {
     loop {
         let (job, cancelled) = {
             let mut state = STATE.lock().unwrap_or_else(|err| err.into_inner());
+            let idle_since = Instant::now();
             loop {
-                let until_expiry = state.expire_idle(Instant::now());
                 if let Some(job) = state.start() {
                     break job;
                 }
-                let Some(wait) = until_expiry else {
+                // Reuse the thread during a switch burst. The shell can keep
+                // the decoded images without retaining the thread and stack.
+                let wait = DECODER_IDLE_LIMIT.saturating_sub(idle_since.elapsed());
+                if state.recent.is_empty() || wait.is_zero() {
                     // Serialize retirement with submission so new work can
                     // never be left waiting for an already retired worker.
-                    state.recent = VecDeque::new();
                     state.worker_active = false;
                     return;
-                };
+                }
                 state = WORK
                     .wait_timeout(state, wait)
                     .unwrap_or_else(|err| err.into_inner())
@@ -392,6 +389,13 @@ fn worker() {
             .unwrap_or_else(|err| err.into_inner())
             .finish(image);
         WORK.notify_all();
+    }
+}
+
+/// Expire idle thumbnails on the shell's existing tick.
+pub fn expire_idle() {
+    if let Ok(mut state) = STATE.try_lock() {
+        state.expire_idle(Instant::now());
     }
 }
 
@@ -510,8 +514,10 @@ pub fn request(id: u64) -> bool {
     let Ok(mut state) = STATE.try_lock() else {
         return false;
     };
+    let now = Instant::now();
+    state.expire_idle(now);
     if state.budget != 0 {
-        state.last_request = Some(Instant::now());
+        state.last_request = Some(now);
     }
     state.get(id).is_some()
 }
@@ -682,6 +688,7 @@ pub fn with_cached_bitmap<T>(
 ) -> Option<T> {
     // Borrow pixels only for the callback so revocation releases the allocation.
     let mut state = STATE.try_lock().ok()?;
+    state.expire_idle(Instant::now());
     let entry = state.recent.iter_mut().rev().find(|entry| entry.id == id)?;
     let image = &entry.image;
     let w = rect.right.saturating_sub(rect.left);
@@ -966,12 +973,13 @@ mod tests {
         }
         let now = state.recent[1].cached_at + IDLE_LIMIT;
         state.recent[1].last_used = now;
-        assert_eq!(state.expire_idle(now), Some(IDLE_LIMIT));
+        state.expire_idle(now);
         assert!(state.get(1).is_none());
         assert!(!state.is_fresh(2, now));
         assert_eq!(state.bytes(), 4);
         state.set_budget(DEFAULT_BUDGET / 2);
-        assert_eq!(state.expire_idle(now + REDUCED_IDLE_LIMIT), None);
+        state.expire_idle(now + REDUCED_IDLE_LIMIT);
+        assert_eq!(state.recent.capacity(), 0);
         assert_eq!(state.bytes(), 0);
     }
 

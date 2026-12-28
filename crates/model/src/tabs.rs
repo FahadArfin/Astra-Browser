@@ -49,6 +49,13 @@ impl Window {
             .find(|tab| tab.id == self.active && tab.workspace == self.workspace)
     }
 
+    /// An explicit unload can release a background tab while preserving both split panes.
+    pub fn can_unload_tab(&self, id: u64) -> bool {
+        self.split
+            .is_none_or(|split| id != self.active && id != split)
+            && self.tabs.iter().any(|tab| tab.id == id && tab.can_unload())
+    }
+
     /// Find the final tab for a signed number of detents in the current workspace.
     pub fn cycle_destination(&self, steps: i32) -> Option<u64> {
         if steps == 0 {
@@ -278,7 +285,7 @@ impl Session {
             redact_archived_tab(&mut window.tabs[0]);
             let combined = ArchiveSize::tab(&window.tabs[0]).plus(ArchiveSize::window(&window));
             if CLOSED_BUDGET.fits(combined) {
-                window.tabs.shrink_to_fit();
+                compact_closed_window(&mut window);
                 self.closed.push(window.tabs[0].clone());
                 self.closed_windows.push(window);
             }
@@ -286,6 +293,9 @@ impl Session {
         } else {
             let mut tab = self.windows[window_index].remove_tab(tab_index);
             redact_archived_tab(&mut tab);
+            if CLOSED_BUDGET.fits(ArchiveSize::tab(&tab)) {
+                compact_closed_tab(&mut tab);
+            }
             self.closed.push(tab);
             self.trim_closed_history(false);
         }
@@ -297,8 +307,7 @@ impl Session {
             shrink_sparse(&mut self.windows);
             window.tabs.iter_mut().for_each(redact_archived_tab);
             if CLOSED_BUDGET.fits(ArchiveSize::window(&window)) {
-                window.tabs.shrink_to_fit();
-                window.groups.shrink_to_fit();
+                compact_closed_window(&mut window);
             }
             self.closed_windows.push(window);
             self.trim_closed_history(true);
@@ -308,6 +317,11 @@ impl Session {
     /// Keep the most recent recoverable entries within the shared archive budget.
     pub fn trim_closed(&mut self) {
         self.trim_closed_history(true);
+        // Recovery and normalization can also move previously live records into history.
+        self.closed.iter_mut().for_each(compact_closed_tab);
+        self.closed_windows
+            .iter_mut()
+            .for_each(compact_closed_window);
     }
 
     fn trim_closed_history(&mut self, mut window_first: bool) {
@@ -465,7 +479,11 @@ impl Session {
                 // The first closed neighbor is the next to reopen. Bound the
                 // new suffix eagerly when no window entries interleave with it.
                 redact_archived_tab(tab);
-                if !no_windows || remaining.reserve(ArchiveSize::tab(tab)) {
+                let size = ArchiveSize::tab(tab);
+                if !no_windows || remaining.reserve(size) {
+                    if CLOSED_BUDGET.fits(size) {
+                        compact_closed_tab(tab);
+                    }
                     self.closed.push(std::mem::take(tab));
                 }
             } else {
@@ -878,6 +896,25 @@ fn archive_bytes(strings: &[&str]) -> usize {
     strings.iter().fold(256, |bytes, value| {
         bytes.saturating_add(value.len().saturating_mul(6))
     })
+}
+
+fn compact_closed_tab(tab: &mut Tab) {
+    // The budget charges text length. Release spare capacity when transferring
+    // a live record, including the backing buffer of a redacted title.
+    tab.url.shrink_to_fit();
+    tab.title.shrink_to_fit();
+    tab.workspace.shrink_to_fit();
+}
+
+fn compact_closed_window(window: &mut Window) {
+    window.workspace.shrink_to_fit();
+    window.tabs.iter_mut().for_each(compact_closed_tab);
+    for group in &mut window.groups {
+        group.name.shrink_to_fit();
+        group.color.shrink_to_fit();
+    }
+    window.tabs.shrink_to_fit();
+    window.groups.shrink_to_fit();
 }
 
 fn retain_archive<T>(entries: &mut Vec<T>, keep: Vec<Option<bool>>) {
@@ -1322,6 +1359,52 @@ mod tests {
             session.closed.len() + session.closed_windows[0].tabs.len(),
             CLOSED_BUDGET.tabs
         );
+    }
+
+    #[test]
+    fn closed_tabs_release_capacity_after_credential_redaction() {
+        let mut session = Session::default();
+        let wid = session.new_window("https://home.test/".into());
+        let id = session.new_tab(
+            wid,
+            "https://example.test/?access_token=secret".into(),
+            true,
+        );
+        let tab = session.tab_mut(id).unwrap();
+        tab.title = "Signed in".into();
+        tab.title.reserve(65_536);
+        tab.workspace.reserve(65_536);
+
+        session.close_tab(id);
+        let archived = session.closed.last().unwrap();
+        assert_eq!(archived.url, "https://example.test/");
+        assert!(archived.title.is_empty());
+        assert_eq!(archived.title.capacity(), 0);
+        assert_eq!(archived.workspace.capacity(), 0);
+        assert_eq!(session.reopen(wid), Some(id));
+    }
+
+    #[test]
+    fn trimming_closed_windows_compacts_records_without_changing_contents() {
+        let mut session = Session::default();
+        let wid = session.new_window("https://example.test/".into());
+        let id = session.window(wid).unwrap().active;
+        session
+            .create_group(id, "Example".into(), "#4270ad".into())
+            .unwrap();
+        let window = session.window_mut(wid).unwrap();
+        window.groups[0].name.reserve(65_536);
+        window.tabs.reserve(4_096);
+        window.tabs[0].url.reserve(65_536);
+        session.closed_windows.append(&mut session.windows);
+
+        let expected = session.closed_windows[0].clone();
+        session.trim_closed();
+        let archived = &session.closed_windows[0];
+        assert_eq!(*archived, expected);
+        assert!(archived.tabs.capacity() < 4_096);
+        assert!(archived.tabs[0].url.capacity() < 65_536);
+        assert!(archived.groups[0].name.capacity() < 65_536);
     }
 
     #[test]

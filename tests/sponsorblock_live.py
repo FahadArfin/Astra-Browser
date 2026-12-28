@@ -57,7 +57,7 @@ SEEK_FAILURES = {
         "player_unavailable",
 }
 VIDEO_ID = re.compile(r"[a-zA-Z0-9_-]{11}")
-SPONSOR_ROW = re.compile(r"Sponsor  ·  (\d+:[0-5]\d\.\d{2}) to (\d+:[0-5]\d\.\d{2})")
+SPONSOR_ROW = re.compile(r"Sponsor  ·  (\d+:[0-5]\d\.\d{2,3}) to (\d+:[0-5]\d\.\d{2,3})")
 LOOKUP_READY = "Choose a segment to jump to its start or end, or skip the current segment."
 LOOKUP_FAILURES = (
     "SponsorBlock has no matching segments for this video.",
@@ -173,6 +173,23 @@ def watch_matches(address, video_id):
         )
     except ValueError:
         return False
+
+
+def native_playback_restriction(address):
+    if len(address) > 8192 or re.search(r"[\x00-\x20\x7f\\]", address):
+        return None
+    try:
+        route = urlsplit(address)
+        if (route.scheme != "https" or route.port not in (None, 443)
+                or route.username is not None or route.password is not None):
+            return None
+    except ValueError:
+        return None
+    if route.hostname == "accounts.google.com":
+        return "sign_in_required"
+    if route.hostname in ("consent.youtube.com", "consent.google.com"):
+        return "site_consent_required"
+    return None
 
 
 def observe_public_document(
@@ -329,9 +346,17 @@ class SponsorBrowser(MediaBrowser, MigrationBrowser):
                 for other, lower, upper in sponsor_rows
             ):
                 continue
-            if (end - start < MINIMUM_SPAN or end >= current["duration"] - TOLERANCE
-                    or not all(any(lower <= point <= upper for lower, upper in current["seekable"])
-                               for point in (start, end))):
+            seekable = current["seekable"]
+            if isolated:
+                # Automatic skipping requires playback and its destination to
+                # share a range. Leave time to observe the result before EOF.
+                eligible = any(lower <= start < end <= upper for lower, upper in seekable)
+                headroom = AUTO_TOLERANCE
+            else:
+                eligible = all(any(lower <= point <= upper for lower, upper in seekable)
+                               for point in (start, end))
+                headroom = TOLERANCE
+            if end - start < MINIMUM_SPAN or end >= current["duration"] - headroom or not eligible:
                 continue
             if self.scalar(listing, LB_SETCURSEL, index) != index:
                 raise SmokeFailure("The native segment row could not be selected")
@@ -481,6 +506,17 @@ def exercise(browser, fixture, url, video_id, probe, attach, report, lookup_on_c
     browser.wait("the same-document media picker to close", lambda: not browser.owns(picker))
     report["same_document_native_picker"] = True
 
+    def native_public_address():
+        address = (browser.state(frame) or ("", ""))[1]
+        restriction = native_playback_restriction(address)
+        if restriction:
+            # A top-level redirect can replace the CDP context before its
+            # preflight script is able to report the restriction.
+            report["player_preflight"] = restriction
+            report["blocking_state_source"] = "native_address"
+            raise SmokeFailure("The public player reported a playback restriction")
+        return address
+
     report["stage"] = "public_navigation"
     watch_url = WATCH_ROOT + video_id
     direct = report["route"] == "direct_lightweight"
@@ -488,14 +524,15 @@ def exercise(browser, fixture, url, video_id, probe, attach, report, lookup_on_c
     report["webview2_version"] = runtime_version(browser.job)
     if direct:
         report["stage"] = "open_lightweight"
-        browser.wait("Astra’s own player address", lambda: (browser.state(frame) or ("", ""))[1] == url)
+        browser.wait("Astra’s own player address", lambda: native_public_address() == url)
         probe = EmbedProbe(attach(url), url, video_id, report)
     elif url.startswith(ASTRA_PLAYER_ROOT):
         report["stage"] = "switch_to_lightweight"
         report["lightweight_switch_step"] = "watch_document"
         def watch_complete():
+            native_public_address()
             current = observe_public_document(probe, report, video_id, watch_url)
-            address = (browser.state(frame) or ("", ""))[1]
+            address = native_public_address()
             return current and current["documentComplete"] and watch_matches(address, video_id)
 
         browser.wait("the public watch document to load", watch_complete, seconds=25)
@@ -529,9 +566,7 @@ def exercise(browser, fixture, url, video_id, probe, attach, report, lookup_on_c
             raise SmokeFailure("Astra did not offer the official lightweight player")
         browser.give_consent(prompt, True)
         report["lightweight_switch_step"] = "official_address"
-        browser.wait("Astra’s official lightweight address", lambda: (
-            (browser.state(frame) or ("", ""))[1] == url
-        ))
+        browser.wait("Astra’s official lightweight address", lambda: native_public_address() == url)
         probe = EmbedProbe(attach(url), url, video_id, report)
 
     lightweight = isinstance(probe, EmbedProbe)
@@ -539,7 +574,7 @@ def exercise(browser, fixture, url, video_id, probe, attach, report, lookup_on_c
     generation = None
 
     def native_document_matches():
-        address = (browser.state(frame) or ("", ""))[1]
+        address = native_public_address()
         matches = address == url if lightweight else watch_matches(address, video_id)
         report["native_public_route"] = "matching_video" if matches else "route_mismatch"
         if matches and not lightweight and address != watch_url:
@@ -730,9 +765,6 @@ def exercise(browser, fixture, url, video_id, probe, attach, report, lookup_on_c
     position("restored_position_seconds", report["start_position_seconds"])
     if verify_auto:
         report["stage"] = "automatic_skip"
-        play_point = browser.wait("the paused recording’s visible Play control", lambda: (
-            (paused() or {}).get("point")
-        ))
         automatic = browser.control(panel, AUTO_SKIP)
         browser.wait("automatic skipping to be available", lambda: browser.is_enabled(automatic))
         browser.post(automatic, BM_CLICK)
@@ -740,6 +772,11 @@ def exercise(browser, fixture, url, video_id, probe, attach, report, lookup_on_c
             browser.scalar(automatic, BM_GETCHECK) == 1 and
             browser.edit_text(status_field) ==
             "Automatically skipping the checked categories while this panel is open."
+        ))
+        # The native checkbox can change focus and hide the video controls.
+        # Resolve the visible control after the checkbox has acknowledged.
+        play_point = browser.wait("the paused recording’s visible Play control", lambda: (
+            (paused() or {}).get("point")
         ))
         click_public_play(probe, play_point)
         browser.wait("the native automatic skip result", lambda: (
