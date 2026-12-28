@@ -654,9 +654,10 @@ class AddressRun(FeatureRun):
             self.copy_text(text)
             assert_equal(self.address_text(), text, "Fixture text copied from the owned edit")
             self.edit_text(draft)
+            assert_equal(self.address_text(), draft, "Unsubmitted draft before Paste and go")
             clipboard = self.clipboard_sequence()
             self.authorize_clipboard(reading=True)
-            self.menu("g", submenu="p")  # &Page > Paste and &go
+            self.menu("g", submenu="p", item="Paste and &go")
             return clipboard
 
         with self.fixture.lock:
@@ -671,6 +672,9 @@ class AddressRun(FeatureRun):
         expected = "Enter a valid HTTP or HTTPS address without credentials."
         assert_equal(message.value, expected, "Message rejecting an invalid pasted web address")
         self.close_dialog(notice)
+        thread = self.isolated.window_thread(self.browser, self.frame)
+        self.wait("address edit focus after rejected Paste and go",
+                  lambda: self.isolated.active_edit(thread, self.frame, self.edit))
         assert_equal(self.browser.state(self.frame), (title, draft), "Page and draft after rejected Paste and go")
         assert_equal(self.clipboard_sequence(), clipboard, "Clipboard after rejected Paste and go")
         with self.fixture.lock:

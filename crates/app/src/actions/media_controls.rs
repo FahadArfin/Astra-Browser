@@ -37,7 +37,7 @@ impl Target {
     fn for_committed_video(tab: &model::Tab, live: &Live) -> Option<Self> {
         let (source, document) = live.view.committed_document_source()?;
         let mut target = Self::capture(tab, live, document);
-        target.segments_only = Some(crate::segments::youtube_video(&source)?);
+        target.segments_only = Some(crate::segments::video_at_source(&source)?);
         Some(target)
     }
 

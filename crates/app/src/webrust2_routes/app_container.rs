@@ -266,12 +266,14 @@ impl Profile {
     }
 
     fn delete(&mut self) -> io::Result<()> {
-        let Some(name) = self.name.take() else {
+        let Some(name) = self.name.as_ref() else {
             return Ok(());
         };
         // SAFETY: the name identifies the profile this instance just created.
         let status = unsafe { DeleteAppContainerProfile(name.as_ptr()) };
-        hresult(status, "Could not delete the Servo AppContainer profile")
+        hresult(status, "Could not delete the Servo AppContainer profile")?;
+        self.name = None;
+        Ok(())
     }
 }
 
@@ -358,7 +360,7 @@ impl Stage {
     }
 
     fn remove(&mut self) -> io::Result<()> {
-        if !std::mem::take(&mut self.cleanup_pending) {
+        if !self.cleanup_pending {
             return Ok(());
         }
         let mut result = fs::remove_dir_all(&self.path);
@@ -374,7 +376,10 @@ impl Stage {
             Err(error) if error.kind() != io::ErrorKind::NotFound => Err(io::Error::other(
                 format!("Could not remove the Servo runtime stage. {error}"),
             )),
-            _ => Ok(()),
+            _ => {
+                self.cleanup_pending = false;
+                Ok(())
+            }
         }
     }
 }

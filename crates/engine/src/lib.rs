@@ -58,8 +58,6 @@ use windows::{
 /// AcceleratorKeyPressed, while the browser is waiting for a synchronous reply.
 pub type SendEvent = Rc<dyn Fn(Event)>;
 
-const REGULAR_PROFILE_NAME: &str = "Default";
-
 pub enum Event {
     Ready(Environment),
     Created(u64, View),
@@ -205,6 +203,7 @@ pub struct View {
     filter: Option<Rc<filter::Filter>>,
     screen_share_control: bool,
     capture_permission_observed: bool,
+    player_registered: Cell<bool>,
 }
 
 impl Drop for View {
@@ -307,6 +306,11 @@ impl Environment {
         self.preferences[0].password_saving.set(enabled);
     }
 
+    /// The current process policy for the regular profile.
+    pub fn password_saving_preference(&self) -> bool {
+        self.preferences[0].password_saving.get()
+    }
+
     /// Keep already pending controller creations current even without a live view.
     pub fn refresh_preferences(&self, private: bool, settings: &Settings) {
         self.preferences[usize::from(private)].refresh(settings);
@@ -349,11 +353,7 @@ impl Environment {
         unsafe {
             let env = self.raw.cast::<ICoreWebView2Environment10>()?;
             let options = env.CreateCoreWebView2ControllerOptions()?;
-            let name = HSTRING::from(if private {
-                "AstraPrivate"
-            } else {
-                REGULAR_PROFILE_NAME
-            });
+            let name = HSTRING::from(privacy::profile_name(private));
             options.SetProfileName(&name)?;
             options.SetIsInPrivateModeEnabled(private)?;
             env.CreateCoreWebView2ControllerWithOptions(HWND(hwnd as *mut _), &options, &completed)
@@ -382,6 +382,17 @@ fn set_page_theme(profile: &ICoreWebView2Profile, settings: &Settings) -> Result
 }
 
 impl View {
+    /// Provision an app-owned media page before the first explicit navigation.
+    /// A normal tab can receive a player URL through the address bar or history.
+    /// Never send such a URL to the network when registration fails.
+    pub fn prepare_player(&self, destination: &str) -> Result<()> {
+        if !self.player_registered.get() && model::player::local(destination).is_some() {
+            player::install(&self.core)?;
+            self.player_registered.set(true);
+        }
+        Ok(())
+    }
+
     pub fn set_parent_window(&self, parent: HWND) -> Result<()> {
         // Invalidate menus on both sides of the COM call, which can reenter the STA.
         let placement = &self.navigation.link_menu_placement;
@@ -497,25 +508,13 @@ impl View {
             filter: None,
             screen_share_control: false,
             capture_permission_observed: false,
+            player_registered: Cell::new(false),
         };
         let profile = unsafe {
             view.controller.SetIsVisible(false)?;
             launch_policy::check_broker(&view.core)?;
-            if private {
-                let profile = view.core.cast::<ICoreWebView2_13>()?.Profile()?;
-                let mut actual = BOOL::default();
-                profile.IsInPrivateModeEnabled(&mut actual)?;
-                if !actual.as_bool() {
-                    return Err(Error::new(
-                        E_ACCESSDENIED,
-                        "Unexpected WebView2 privacy mode",
-                    ));
-                }
-                profile
-            } else {
-                // Verify the named regular profile before any profile-wide settings write.
-                privacy::regular_profile(&view.core)?
-            }
+            // Verify the effective profile before writing profile-wide settings.
+            privacy::checked_profile(&view.core, private)?
         };
         sleep_guard::install(&view.core);
         // Appearance is optional. A runtime failure here must not stop navigation.

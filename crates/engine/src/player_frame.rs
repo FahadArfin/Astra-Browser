@@ -1,5 +1,5 @@
-//! Media operations for a dedicated Astra player WebView. Ordinary tabs never
-//! register here. The shell and its one direct child must agree on the embed.
+//! Media operations for WebViews explicitly directed to an Astra player URL.
+//! The shell and its one direct child must agree on the embed.
 
 use std::{
     cell::{Cell, RefCell},

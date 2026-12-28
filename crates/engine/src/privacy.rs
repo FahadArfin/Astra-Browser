@@ -80,18 +80,31 @@ pub fn clear(core: &ICoreWebView2, cb: impl FnOnce(bool) + 'static) {
     });
 }
 
+pub(super) fn profile_name(private: bool) -> &'static str {
+    if private {
+        "AstraPrivate"
+    } else {
+        "Default"
+    }
+}
+
 pub(super) fn regular_profile(core: &ICoreWebView2) -> Result<ICoreWebView2Profile> {
+    checked_profile(core, false)
+}
+
+pub(super) fn checked_profile(
+    core: &ICoreWebView2,
+    expected_private: bool,
+) -> Result<ICoreWebView2Profile> {
     let profile = unsafe { core.cast::<ICoreWebView2_13>()?.Profile()? };
-    let mut private = BOOL::from(true);
+    let mut private = BOOL::from(!expected_private);
     unsafe { profile.IsInPrivateModeEnabled(&mut private)? };
-    if private.as_bool() {
+    if private.as_bool() != expected_private {
         return Err(E_ACCESSDENIED.into());
     }
-    // Astra gives each regular profile its own verified WebView2 data folder.
-    // Within that folder only the designated regular runtime profile is eligible.
     let name =
         unsafe { crate::read_page_text(|out| profile.ProfileName(out), String::from_utf16_lossy)? };
-    if name != crate::REGULAR_PROFILE_NAME {
+    if name != profile_name(expected_private) {
         return Err(E_ACCESSDENIED.into());
     }
     Ok(profile)

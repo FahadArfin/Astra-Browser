@@ -236,7 +236,8 @@ try {
                 'observed', 'closed', 'different_layout', 'not_committed',
                 'different_internal_address', 'different_address', 'query_tabs_failed',
                 'no_active_fixture_tab', 'create_tab_failed', 'invalid_probe_tab_id',
-                'read_probe_failed', 'restore_selection_failed', 'read_retained_tab_failed',
+                'read_probe_failed', 'navigate_internal_failed', 'read_internal_failed',
+                'restore_selection_failed', 'read_retained_tab_failed',
                 'evaluation_timeout', 'target_closed', 'evaluation_failed'
             )
             $nativeMarkers = [regex]::Matches($log, '(?m)^ASTRA_EDGE_NATIVE_STATUS ([a-z_]+)\r?$')
@@ -266,7 +267,11 @@ try {
             export_contents = 'verifying the downloaded export contents'
             astra_startup = 'starting Astra for the import'
             astra_preview = 'previewing the Edge export in Astra'
-            astra_restore = 'restoring the Edge export in Astra'
+            astra_restore = 'confirming the Edge import in Astra'
+            astra_report = 'verifying the Astra transfer report'
+            astra_session = 'verifying the committed Astra session'
+            astra_active_tab = 'waiting for Astra to load the imported active tab'
+            source_after_import = 'verifying Edge can request a fixture page after the import'
             workspace_after_import = 'verifying the source workspace after import'
             source_shutdown = 'closing the source and releasing its profile'
             unsigned_profile = 'verifying the unsigned Edge profile'
@@ -293,9 +298,11 @@ try {
     $expectedTabs = if ($VerifyNativeNewTab) { 4 } else { 3 }
     $nativeTabEvidence = if ($VerifyNativeNewTab) {
         $nativeTabTransferred -eq $true -and $result.native_edge_tab_status -ceq 'observed' -and
-            $result.native_edge_source_address -cin @('edge://newtab', 'edge://newtab/')
+            $result.native_edge_source_address -cin @('edge://newtab', 'edge://newtab/') -and
+            $result.native_edge_open_method -cin @('default_new_tab', 'internal_address')
     } else {
         $nativeTabTransferred -eq $false -and $null -eq $result.native_edge_source_address -and
+            $null -eq $result.native_edge_open_method -and
             $result.native_edge_tab_status -ceq 'not_requested'
     }
     if ($case.exit -ne 0 -or $summary.sha256 -cne $candidateHash -or $result.sha256 -cne $candidateHash -or
@@ -334,6 +341,7 @@ try {
         tabs = $result.tabs
         native_edge_tab_transferred = $nativeTabTransferred
         native_edge_tab_status = $result.native_edge_tab_status
+        native_edge_open_method = $result.native_edge_open_method
         session_verified = $true
         source_workspace_unchanged = $true
         source_export_bytes_unchanged_after_import = $true

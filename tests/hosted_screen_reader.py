@@ -174,12 +174,10 @@ def read_log(path):
         return ""
 
 
-@contextmanager
-def nvda(directory, runtime, user):
+def prepare_nvda(directory, runtime, find_window):
     import winreg
 
-    find_window = bind(user, "FindWindowW", w.HWND, w.LPCWSTR, w.LPCWSTR)
-    if find_window("wxWindowClassNR", "NVDA"):
+    if find_window():
         raise SmokeFailure("The hosted desktop already has NVDA running")
     # Registered NVDA can notify Ease of Access via a per-user registry write.
     registry_key = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Accessibility\ATs\nvda_nvda_v1"
@@ -210,29 +208,45 @@ def nvda(directory, runtime, user):
             raise SmokeFailure(f"Portable NVDA setup failed or timed out (exit {result})")
     log = directory / "nvda.log"
     command = [str(portable / "nvda.exe"), *shared, "-l", "12", "-f", str(log)]
+    return command, env, log
+
+
+@contextmanager
+def nvda(command, env, find_window, report):
+    if find_window():
+        raise SmokeFailure("The hosted desktop already has NVDA running")
     with launch_desktop_job(command, env, None) as process:
         try:
-            yield process, log
+            yield process
         finally:
-            window = find_window("wxWindowClassNR", "NVDA")
-            if window and process.post_owned(window, WM_QUIT):
-                job_exit_code(process, 4000)
+            status = job_exit_code(process, 0)
+            if status is None:
+                # NVDA uses WM_QUIT on this window for its own --quit command.
+                window = find_window()
+                if window and process.post_owned(window, WM_QUIT):
+                    status = job_exit_code(process, 4000)
+            # The job context terminates any remaining owned processes.
+            report["nvda_exit_code_before_job_close"] = status
 
 
-def exercise(smoke, process, log, user, report):
-    evidence = report["speech"]
-    # Prepare the first document through the normal launch URL. This makes
-    # WebView2 startup part of fixture setup before sending assistive input.
+def start_fixture(smoke, report):
+    # Establish WebView2 and verify its first load before NVDA adds concurrent
+    # accessibility queries to Astra's startup window messages.
     smoke.browser = FixtureBrowser(smoke)
-    frame, = smoke.wait("one Astra window", lambda: smoke.window_count(1))
     try:
+        frame, = smoke.wait("one Astra window", lambda: smoke.window_count(1))
         smoke.page(frame, "one", previous_beacons=0)
+        return frame
     finally:
         with smoke.server.lock:
             report["startup_fixture"] = {
                 "document_requests": smoke.server.documents["one"],
                 "ready_callbacks": smoke.server.ready["one"],
             }
+
+
+def exercise(smoke, frame, process, log, user, report):
+    evidence = report["speech"]
 
     def initialized():
         if job_exit_code(process, 0) is not None:
@@ -242,6 +256,7 @@ def exercise(smoke, process, log, user, report):
                 and "Loaded synthDriver silence" in transcript)
 
     smoke.wait(f"NVDA {NVDA_VERSION} to initialize", initialized)
+    report["nvda_initialized"] = True
     keyboard = Keyboard(smoke, frame, user)
     if keyboard.foreground() != frame:
         keyboard.activate(frame)
@@ -319,6 +334,11 @@ def main():
     output = Path("out/desktop/screen-reader").resolve()
     output.mkdir(parents=True, exist_ok=False)
     user = ctypes.WinDLL("user32.dll", use_last_error=True)
+    find_window = bind(user, "FindWindowW", w.HWND, w.LPCWSTR, w.LPCWSTR)
+
+    def find_nvda_window():
+        return find_window("wxWindowClassNR", "NVDA")
+
     report = {
         "sha256": digest, "commit": os.environ["GITHUB_SHA"], "scope": "hosted-nvda",
         "nvda_version": NVDA_VERSION, "nvda_launcher_sha256": NVDA_DIGEST,
@@ -337,15 +357,24 @@ def main():
             temp = Path(directory).resolve()
             runtime_path = Path(runtime).resolve()
             smoke = Smoke(SimpleNamespace(exe=exe, out=temp, timeout=12), temp / "astra-profile", server)
-            with nvda(temp, runtime_path, user) as (process, log):
-                try:
-                    exercise(smoke, process, log, user, report)
-                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+            try:
+                command, env, log = prepare_nvda(temp, runtime_path, find_nvda_window)
+                frame = start_fixture(smoke, report)
+                with nvda(command, env, find_nvda_window, report) as process:
+                    try:
+                        exercise(smoke, frame, process, log, user, report)
+                    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+                        functional_failure = error
+                        raise
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+                if functional_failure is None:
                     functional_failure = error
-                    raise
-                finally:
-                    if smoke.browser:
-                        smoke.browser.cleanup()
+                raise
+            finally:
+                # Stop the reader before closing Astra so it releases WebView2
+                # accessibility objects before deleting the disposable profile.
+                if smoke.browser:
+                    smoke.browser.cleanup()
         report["status"] = "passed"
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         report["failure"] = str(functional_failure if functional_failure is not None else error)

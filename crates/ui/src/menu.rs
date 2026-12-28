@@ -277,7 +277,7 @@ pub fn main_menu(
                 );
                 if player || model::player::from_site(address).is_some() {
                     tools.when(
-                        "Move video to WebRust2 and unload tab…",
+                        "Move video to WebRust2 and &unload tab…",
                         MoveVideoToServo,
                         !private
                             && (player || model::player::focused_website(address).is_some())

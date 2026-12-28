@@ -121,14 +121,15 @@ impl Request {
     }
 
     fn run(&self) -> Result<(), String> {
-        self.run_tracked(None)
+        self.run_tracked(None, false)
     }
 
     fn run_tracked(
         &self,
         signal: Option<std::sync::mpsc::SyncSender<PlayerWindow>>,
+        muted: bool,
     ) -> Result<(), String> {
-        let child = host::launch(self.engine, &self.url)?;
+        let child = host::launch(self.engine, &self.url, muted)?;
         if let Some(sender) = signal {
             if let Some(window) = child.window() {
                 let _ = sender.try_send(window);
@@ -154,12 +155,13 @@ impl Request {
     }
 
     pub(super) fn open_window(self) -> Result<(), String> {
-        self.open_tracked(None)
+        self.open_tracked(None, false)
     }
 
     pub(super) fn open_tracked(
         self,
         signal: Option<std::sync::mpsc::SyncSender<PlayerWindow>>,
+        muted: bool,
     ) -> Result<(), String> {
         let title = self.engine.title();
         let window = OpenWindow::reserve(self).ok_or_else(|| {
@@ -169,7 +171,7 @@ impl Request {
         std::thread::Builder::new()
             .name(title.into())
             .spawn(move || {
-                let result = window.0.run_tracked(signal);
+                let result = window.0.run_tracked(signal, muted);
                 drop(window);
                 if let Err(error) = result {
                     dialog::info(std::ptr::null_mut(), title, &error);

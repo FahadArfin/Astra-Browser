@@ -177,6 +177,8 @@ class HostedInput:
 
 CANDIDATE_QUERY = r"""
 $ErrorActionPreference = 'Stop'
+$env:PSModulePath = [IO.Path]::Combine($PSHOME, 'Modules')
+Import-Module ([IO.Path]::Combine($env:PSModulePath, 'Microsoft.PowerShell.Utility\Microsoft.PowerShell.Utility.psd1'))
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, WindowsBase
 $root = [Windows.Automation.AutomationElement]::RootElement
 $id = [Windows.Automation.PropertyCondition]::new(

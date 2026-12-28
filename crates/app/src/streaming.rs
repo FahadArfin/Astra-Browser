@@ -10,6 +10,25 @@ use windows_sys::Win32::{
 
 const NAME: &str = "Streaming";
 
+// A watch page can replace its own URL with attribution parameters before
+// the shell consumes SourceChanged. Never transfer a different site, video
+// or ambiguous video ID even while the address update is queued.
+fn same_player_source(expected: &str, actual: &str) -> bool {
+    if expected == actual {
+        return true;
+    }
+    let Some(model::player::Target::YouTube(id)) = model::player::from_site(expected) else {
+        return false;
+    };
+    if model::player::from_site(actual) != Some(model::player::Target::YouTube(id)) {
+        return false;
+    }
+    let (Some(a), Some(b)) = (navigation::web_url(expected), navigation::web_url(actual)) else {
+        return false;
+    };
+    a.path() == "/watch" && b.path() == "/watch" && a.origin() == b.origin()
+}
+
 /// Find the same canonical player in this profile's session.
 pub(super) fn existing_lightweight_tab(session: &Session, address: &str) -> Option<(u64, u64)> {
     session
@@ -66,11 +85,23 @@ impl crate::App {
             return Ok(());
         };
         // SourceChanged can reach WebView2 before its event reaches the shell.
-        // Bind the confirmation to the actual source used to select the player.
+        // Bind consent to this exact committed URL. Video sites can keep
+        // fetching subresources long after the top-level document is usable.
+        let player_document = |live: &crate::Live| {
+            live.view
+                .committed_document_source()
+                .filter(|(source, _)| same_player_source(url, source))
+                .or_else(|| {
+                    // A same-document navigation may have no ContentLoading
+                    // event. A settled, exact source still qualifies.
+                    live.view
+                        .document_stamp_for_source(url)
+                        .map(|stamp| (url.to_owned(), stamp))
+                })
+        };
         let stamp = match self.live.get(&id) {
             Some(live) => Some(
-                live.view
-                    .document_stamp_for_source(url)
+                player_document(live)
                     .ok_or("Wait for navigation to finish before switching players.")?,
             ),
             None => None,
@@ -78,17 +109,23 @@ impl crate::App {
         if !dialog::confirm(hwnd, "Lightweight player", prompt) {
             return Ok(());
         }
+        let approved = stamp
+            .as_ref()
+            .map(|(source, _)| source.as_str())
+            .unwrap_or(url);
+        let shell_changed = self
+            .state
+            .session
+            .tab(id)
+            .is_none_or(|t| t.url != url && t.url != approved);
         let source_changed = match (stamp, self.live.get(&id)) {
-            (Some(stamp), Some(live)) => {
-                live.view.document_stamp_for_source(url).is_none() || !stamp.is_current()
+            (Some((source, stamp)), Some(live)) => {
+                player_document(live).is_none_or(|(now, _)| now != source) || !stamp.is_current()
             }
             (None, None) => false,
             _ => true,
         };
-        if source_changed
-            || self.closing.is_some()
-            || self.state.session.tab(id).is_none_or(|t| t.url != url)
-        {
+        if source_changed || self.closing.is_some() || shell_changed {
             return Err("The page changed while switching players. Try again.".into());
         }
         if engine::downloads::active(id) {
@@ -343,6 +380,21 @@ pub(super) fn open(hwnd: HWND, s: &mut Session, wid: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_same_origin_same_video_watch_rewrites_can_be_considered_before_consent() {
+        let watch = "https://www.youtube.com/watch?v=abcdefghijk";
+        assert!(same_player_source(watch, &format!("{watch}&pp=foo")));
+        for other in [
+            "https://www.youtube.com/watch?v=another0001",
+            "https://www.youtube.com/watch?v=abcdefghijk&v=abcdefghijk",
+            "https://www.youtube.com/embed/abcdefghijk",
+            "https://youtube.com/watch?v=abcdefghijk",
+            "https://www.youtube.com.example/watch?v=abcdefghijk",
+        ] {
+            assert!(!same_player_source(watch, other));
+        }
+    }
+
     #[test]
     fn moves_the_existing_controller_ids_and_retains_other_workspaces() {
         let mut s = Session::default();

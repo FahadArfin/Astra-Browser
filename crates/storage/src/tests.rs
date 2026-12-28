@@ -440,6 +440,71 @@ fn import_checkpoint_cannot_restore_url_credentials() {
     store.close().unwrap();
 }
 
+fn legacy_credential_snapshot() -> (State, State) {
+    let mut expected = fixture();
+    expected.session.windows[0].tabs[0].title.clear();
+    let mut legacy = expected.clone();
+    // Older builds kept a stale title after navigation reached a safe URL.
+    legacy.session.windows[0].tabs[0].title =
+        "https://example.invalid/callback?token=legacy-marker".into();
+    (legacy, expected)
+}
+
+#[test]
+fn legacy_import_undo_redacts_before_returning_and_writing_a_backup() {
+    let directory = Directory::new();
+    let (store, _, _) = Store::open(&directory.0).unwrap();
+    store.checkpoint(State::default()).unwrap();
+    let (legacy, expected) = legacy_credential_snapshot();
+    let live = Connection::open(directory.0.join(LIVE_FILE)).unwrap();
+    live.execute(
+        "UPDATE import_checkpoint SET payload = ?1",
+        [rows::json(&legacy).unwrap()],
+    )
+    .unwrap();
+    drop(live);
+
+    assert_eq!(store.rollback().unwrap(), expected);
+    store.close().unwrap();
+    for file in [LIVE_FILE, BACKUP_FILE] {
+        let bytes = fs::read(directory.0.join(file)).unwrap();
+        let marker = b"legacy-marker";
+        assert!(!bytes.windows(marker.len()).any(|window| window == marker));
+    }
+}
+
+#[test]
+fn legacy_backup_recovery_redacts_without_rewriting_the_source_backup() {
+    let directory = Directory::new();
+    let live_path = directory.0.join(LIVE_FILE);
+    let backup_path = directory.0.join(BACKUP_FILE);
+    let (store, _, _) = Store::open(&directory.0).unwrap();
+    store.save(fixture()).unwrap();
+    store.close().unwrap();
+    let (legacy, expected) = legacy_credential_snapshot();
+    let backup = Connection::open(&backup_path).unwrap();
+    let original_payload = rows::json(&legacy).unwrap();
+    backup
+        .execute("UPDATE snapshots SET payload = ?1", [&original_payload])
+        .unwrap();
+    drop(backup);
+    fs::remove_file(&live_path).unwrap();
+
+    let (store, restored, recovered) = Store::open(&directory.0).unwrap();
+    assert!(recovered);
+    assert_eq!(restored, expected);
+    store.close().unwrap();
+    let (store, restored, _) = Store::open(&directory.0).unwrap();
+    assert_eq!(restored, expected);
+    store.close().unwrap();
+
+    let backup = Connection::open(&backup_path).unwrap();
+    let payload: String = backup
+        .query_row("SELECT payload FROM snapshots", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(payload, original_payload);
+}
+
 #[test]
 fn failed_background_commit_can_be_reported_and_retried_after_failed_close() {
     let directory = Directory::new();

@@ -127,7 +127,8 @@ def generate(ffmpeg, height, folder, mode, *, width=None, bt709_limited=False):
              if mode.startswith("click-aac") else ["-an"])
     color = ["-color_primaries", "bt709", "-color_trc", "bt709",
              "-colorspace", "bt709", "-color_range", "tv",
-             "-chroma_sample_location", "left"] if bt709_limited else []
+             "-chroma_sample_location", "left",
+             "-x264-params", "colorprim=bt709:transfer=bt709:colormatrix=bt709"] if bt709_limited else []
     args = ["-hide_banner", "-loglevel", "error", "-nostdin", "-f", "lavfi", "-i", source,
             *audio, "-c:v", "libx264", "-threads", "4", "-preset", "ultrafast", "-crf", "26",
             "-g", "60", "-pix_fmt", "yuv420p", *color, "-movflags", "+faststart"]

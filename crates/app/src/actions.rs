@@ -564,9 +564,16 @@ impl App {
             }
             Navigate => return self.go(wid, &f.text()),
             PasteGo => {
-                if let Some(input) = platform::paste(hwnd) {
-                    return self.go(wid, &input);
+                let Some(input) = platform::paste(hwnd) else {
+                    return Ok(());
+                };
+                if let Err(error) = self.go(wid, &input) {
+                    let Some(frame) = self.frames.get(&wid) else {
+                        return Err(error);
+                    };
+                    frame.show_address_error(&error);
                 }
+                return Ok(());
             }
             CopyClean => {
                 let clean = navigation::clean(&url);
@@ -957,8 +964,14 @@ impl App {
                 use site_ui::PasswordManagerAction;
 
                 let core = self.live.get(&id).map(|live| &live.view.core);
-                let profile = (!self.profile.private)
-                    .then(|| (self.profile.name.as_str(), self.profile.password_saving()));
+                let profile = (!self.profile.private).then(|| {
+                    let saved = self.profile.password_saving();
+                    let current = self.env.as_ref().map_or(
+                        saved && !self.password_saving_revoked,
+                        engine::Environment::password_saving_preference,
+                    );
+                    (self.profile.name.as_str(), current, saved)
+                });
                 match site_ui::show_password_managers(hwnd, core, profile) {
                     Some(PasswordManagerAction::ViewStatus) => {
                         return self.request_profile_tool(wid, Tool::PasswordStatus);

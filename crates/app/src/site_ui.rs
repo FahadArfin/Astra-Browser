@@ -6,8 +6,8 @@ mod passkeys;
 
 pub(crate) use credentials::{
     report_saved_password_cleanup, show_profile as show_password_managers,
-    show_status as show_password_status, PasswordManagerAction,
-    SAVING_TITLE as PASSWORD_SAVING_TITLE,
+    status_report as password_status_report, PasswordManagerAction,
+    SAVING_TITLE as PASSWORD_SAVING_TITLE, STATUS_TITLE as PASSWORD_STATUS_TITLE,
 };
 
 use std::rc::Rc;

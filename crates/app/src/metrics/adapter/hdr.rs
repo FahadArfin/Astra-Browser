@@ -47,7 +47,7 @@ struct AdvancedColorInfo2 {
 struct Target {
     source_adapter: LUID,
     source_id: u32,
-    source_name: [u16; 32],
+    source_name: Option<[u16; 32]>,
     adapter: LUID,
     id: u32,
     available: bool,
@@ -106,17 +106,17 @@ impl Displays {
         let mut targets: Vec<Target> = Vec::with_capacity(paths.len());
         for path in paths {
             let source = &path.sourceInfo;
-            // Mirrored paths share a source. Reuse its GDI name within this snapshot.
-            let name = targets
+            // Mirrored paths share one source-name lookup. Retain all active targets
+            // even if the lookup fails, so a clone cannot appear to be a single output.
+            let source_name = targets
                 .iter()
                 .find(|target| {
                     target.source_adapter == source.adapterId && target.source_id == source.id
                 })
-                .map(|target| target.source_name)
-                .or_else(|| source_name(source.adapterId, source.id));
-            let Some(source_name) = name else {
-                continue;
-            };
+                .map_or_else(
+                    || source_name(source.adapterId, source.id),
+                    |target| target.source_name,
+                );
             targets.push(Target {
                 source_adapter: source.adapterId,
                 source_id: source.id,
@@ -151,9 +151,13 @@ impl Displays {
             }
         };
         let name = without_nul(name);
-        let named_targets = targets
-            .iter()
-            .filter(|target| !name.is_empty() && without_nul(&target.source_name) == name);
+        let named_targets = targets.iter().filter(|target| {
+            !name.is_empty()
+                && target
+                    .source_name
+                    .as_ref()
+                    .is_some_and(|source| without_nul(source) == name)
+        });
         let source = match adapter {
             Some(adapter) => matching_source(named_targets.clone(), adapter),
             // A GDI window can identify a desktop source by name. Reject a
@@ -164,7 +168,8 @@ impl Displays {
             line.push_str("\r\n    Windows HDR state unavailable");
             return None;
         };
-        let mut matches = named_targets
+        let mut matches = targets
+            .iter()
             .filter(|target| target.same_source(source))
             .peekable();
         let target = matches.next().unwrap_or(source);
@@ -455,7 +460,7 @@ mod tests {
         let make_target = |source_id| Target {
             source_adapter: adapter,
             source_id,
-            source_name,
+            source_name: Some(source_name),
             adapter,
             id: source_id,
             available: false,
@@ -480,7 +485,7 @@ mod tests {
         let make_target = |id, source_id| Target {
             source_adapter: adapter,
             source_id,
-            source_name: name,
+            source_name: Some(name),
             adapter,
             id,
             // Pure test. No target or Advanced Color system calls.
@@ -515,7 +520,7 @@ mod tests {
         let make_target = |id, source_id, available| Target {
             source_adapter,
             source_id,
-            source_name: [0; 32],
+            source_name: None,
             adapter: target_adapter,
             id,
             available,

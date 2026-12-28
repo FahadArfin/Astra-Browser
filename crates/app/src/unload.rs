@@ -212,7 +212,7 @@ impl App {
             return Ok(());
         }
         let (sender, launch) = std::sync::mpsc::sync_channel(1);
-        request.open_tracked(Some(sender))?;
+        request.open_tracked(Some(sender), tab.muted)?;
         self.video_handoff = Some(Handoff {
             check: Box::new(Check {
                 window,

@@ -276,7 +276,7 @@ pub(super) fn current_video(core: &ICoreWebView2) -> Option<Video> {
     video_at_source(&take_pwstr(raw))
 }
 
-fn video_at_source(source: &str) -> Option<Video> {
+pub(super) fn video_at_source(source: &str) -> Option<Video> {
     if let Some(model::player::Target::YouTube(id)) = model::player::local(source) {
         return Some(Video {
             id,

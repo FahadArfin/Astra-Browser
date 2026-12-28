@@ -83,6 +83,17 @@ for ($parent = $package; $null -ne $parent; $parent = $parent.Parent) {
     if (Test-Path -LiteralPath (Join-Path $parent.FullName '.astra-data-v1')) {
         throw 'Extract the new package outside any existing Astra data folder.'
     }
+    if ($null -eq $parent.Parent) {
+        continue
+    }
+    if ($parent.Name -ieq 'User Data' -or $parent.Name -match '[. ]$|:') {
+        throw 'Extract the new package outside other browsers and use ordinary folder names.'
+    }
+    foreach ($name in 'Local State', 'Preferences', 'profiles.ini', 'prefs.js') {
+        if (Test-Path -LiteralPath (Join-Path $parent.FullName $name)) {
+            throw 'Extract the new package outside other browsers.'
+        }
+    }
 }
 $destination = Join-Path $package.FullName 'profile'
 if (Test-Path -LiteralPath $destination) {

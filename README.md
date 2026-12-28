@@ -6,6 +6,8 @@ Astra is a local Windows x64 browser built in Rust. Its frame, address field, ta
 
 [Download the latest Windows release](https://github.com/FahadArfin/Astra-Browser/releases/latest) · [Privacy and security](SECURITY.md) · [Limitations](KNOWN_LIMITATIONS.md)
 
+This guide covers Astra 0.1.19. Check the version on the release page before following the WebRust2 setup steps.
+
 ![Astra 0.1.15 running on Windows with a single title and tab row](https://raw.githubusercontent.com/FahadArfin/Astra-Browser/main/assets/new-tab.png)
 
 [How Astra uses RAM and VRAM, including YouTube and Twitch measurements](https://github.com/FahadArfin/Astra-Browser/blob/main/docs/RAM-AND-VIDEO.md)
@@ -49,7 +51,7 @@ Astra requests one shrinking JavaScript garbage collection per eligible runtime 
 
 ### Release the browser page while the player is open
 
-On a direct public video or channel, **Tools → Move video to WebRust2 and unload tab** offers to open the separate default Servo MSE player and unload that tab. Save any work first. Playback can restart and you may need to click Play. When the verified player's window comes to the front within 20 seconds, Astra checks the original tab for changes, edits, downloads and capture activity before releasing the page. A player window does not guarantee that the provider will play a given video.
+On a direct public YouTube or Twitch video or channel, **Tools → Move video to WebRust2 and unload tab** offers to open the separate default Servo MSE player and unload that tab. Use an unpinned tab in a regular window with split view and **Keep awake** off. Save any work first. If the source tab is muted in Astra, the player starts with a request to mute playback. Playback can restart and you may need to click Play. When the verified player's window comes to the front within 20 seconds, Astra checks the original tab for changes, edits, downloads and capture activity before releasing the page. A player window does not guarantee that the provider will play a given video.
 
 The original tab keeps its link and reloads when selected. Its live chat and in-tab back history close. Use the ordinary separate-window action to keep the original page open. Use the manual **Unload this video tab** command if you want to verify playback yourself first.
 
@@ -129,11 +131,12 @@ Lean streaming also defers extra launch URLs until you select them, lowers the n
 ## New in 0.1.19
 
 - On a Twitch popout chat, use **Media controls → Streaming tools → Show emote images in Twitch chat** to opt in to still BetterTTV or 7TV images. The dialog explains which channel information each service receives. Turn the feature off in the same menu.
-- In the SponsorBlock panel, jump back to the start of a segment and watch it with automatic skipping disabled. **Undo** returns to the previous position.
-- Assign a shortcut to open the password manager picker. The sites and identities Windows can authenticate still depend on the installed WebView2 runtime.
+- In the SponsorBlock panel, use **Jump to segment start** to watch a segment or **Undo last jump** to return to the previous position. Both commands turn off automatic skipping.
+- Assign a shortcut to **Open password manager extension** to open the picker for supported extension actions.
 - When closing with eligible downloads in progress, wait for completion or save a reference to a source tab for up to seven days. **Downloads** can reopen that page after session restoration. Start a new download from the site. Partial bytes do not transfer to the new request.
 - Launch the optional WebRust2 MSE 0.1.8 player with direct sampling of shared D3D11 textures on supported hardware. Try the experimental AppContainer route for public HTTPS pages.
-- Run `astra.exe --check-for-updates` with redirected output or use **About** to compare this version with GitHub's latest stable Windows packages. The check displays published file digests and signature availability. Installation remains manual.
+- Open an eligible public video in the separate Servo MSE player and [unload the original tab](#release-the-browser-page-while-the-player-is-open) when the player window comes to the front.
+- Run `astra.exe --check-for-updates` with redirected output or use **About Astra and updates** to compare versions, see published file digests and check whether GitHub lists a publisher signature file. Installation remains manual.
 - **Ctrl+Shift+G** now includes an on-demand D3D12 heap residency check and the current desktop color signal. Video playback stays on D3D11.
 
 ## Introduced in 0.1.18
@@ -200,7 +203,7 @@ Restored tabs carry page addresses. Existing sign-ins stay in their original bro
 
 - **Sign in to a website.** In a regular Astra window, choose **… → Sign in to open sites** and select the site. Open its home page and use the site's own sign-in flow, including its passkey prompt when supported. If the provider rejects sign-in in Astra, choose the organizer's default-browser option to open only the site's home address. A session created there stays in that browser. A session created in Astra stays in the active Astra profile, subject to the site's sign-in rules.
 - **Use Edge or Chrome account sync in the source browser.** If you need bookmarks from another device, use the source browser's sync controls. Once the bookmarks appear in the source profile, include them in the companion export. Astra imports the selected local file and keeps its profiles local. [Edge sync settings](https://support.microsoft.com/en-us/edge/change-and-customize-sync-settings-in-microsoft-edge) · [Chrome bookmarks and history](https://support.google.com/chrome/answer/165139?hl=en)
-- **Use your password manager's official app or web vault.** If your manager supports an unpacked Chromium extension in WebView2, enable **Settings → Privacy → Enable browser extensions**, save, and restart Astra. Use **Tools → Extensions** to review and install the publisher's package. Use **Tools → Open extension action** if it provides an action. Vault and autofill compatibility depend on the package and runtime. With a page open, choose **Tools → Passwords and autofill → View built-in password and autofill status** to check the runtime's settings. [Sign-in and extension security](SECURITY.md#sign-in-migration-and-extensions)
+- **Use your password manager's official app or web vault.** If your manager supports an unpacked Chromium extension in WebView2, enable **Settings → Privacy → Enable browser extensions**, save, and restart Astra. Use **Tools → Extensions** to review and install the publisher's package. Use **Tools → Open extension action** if it provides an action. Vault and autofill compatibility depend on the package and runtime. In a regular profile, choose **Tools → Passwords and autofill → View built-in password and autofill status** to check the runtime's settings. [Sign-in and extension security](SECURITY.md#sign-in-migration-and-extensions)
 
 ## Browse
 

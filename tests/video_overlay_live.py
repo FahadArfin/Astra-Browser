@@ -270,9 +270,13 @@ def assess(report):
     modes = Counter()
     for counts in video["statistics_by_swap_chain_format"].values():
         modes.update(counts)
+    # A recognized mode can only account for a present if the trace paired
+    # its statistics with that event. Preserve failed queries in the counts.
+    if video["unpaired_statistics"] or sum(modes.values()) != video["swap_chain_present_events"]:
+        return "inconclusive"
     if modes["overlay"] >= 2:
         return "overlay_observed"
-    if modes["composed"] >= 2 and not modes["overlay"] and not video["unpaired_statistics"]:
+    if modes["composed"] >= 2 and not modes["overlay"]:
         return "composed_samples_observed"
     return "inconclusive"
 

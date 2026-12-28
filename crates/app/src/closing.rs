@@ -335,8 +335,8 @@ impl App {
                 if let Some(store) = &self.store {
                     let mut next = store.rollback()?;
                     navigation::sanitize(&mut next);
+                    ui::icons::clear_all();
                     for id in self.live.keys() {
-                        ui::icons::clear(*id);
                         ui::previews::clear(*id);
                     }
                     self.capture_pending = None;
@@ -345,6 +345,12 @@ impl App {
                     self.eager.clear();
                     self.state = next;
                 }
+            }
+        }
+        if !matches!(p.op, Operation::Rollback) {
+            // Unloaded tabs keep their favicon until close or return to Home.
+            for id in affected {
+                ui::icons::clear(id);
             }
         }
         self.dirty = true;

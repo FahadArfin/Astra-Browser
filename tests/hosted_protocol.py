@@ -38,6 +38,7 @@ REPOSITORY = "FahadArfin/Astra-Browser"
 WORKFLOW = f"{REPOSITORY}/.github/workflows/windows-desktop.yml@refs/heads/main"
 EXTERNAL_NOTICE = "Blocked external app launch"
 OBSERVATION_SECONDS = 2
+BASELINE_STABLE_SECONDS = 0.45
 REGISTRY_VIEWS = (winreg.KEY_WOW64_32KEY, winreg.KEY_WOW64_64KEY)
 INPUT_BEACONS = ("control-focus", "control-key", "control-trusted", "link-focus",
                  "link-key", "click-inactive", "click-untrusted", "trusted")
@@ -251,7 +252,6 @@ class RegisteredProtocolRun(PermissionRun):
     def activate_link(self, case):
         target, _ = self.wait("owned WebView2 render HWND", lambda: self.input.target(self.browser, self.frame))
         pids = {self.browser.process.pid, self.native.pid(target)} - {None}
-        before = set(self.windows()) | self.related_windows(pids)
         keyboard = Keyboard(self, self.frame, self.input.user)
         address = self.browser.address(self.frame)
         require(address, "The disposable Astra frame has no native address edit")
@@ -301,14 +301,53 @@ class RegisteredProtocolRun(PermissionRun):
             self.evidence["subframe_keyboard_control_passed"] = True
 
             verify_marker_association(self.fixture.scheme, self.command)
-            check_input()
-            require(browser_focus() and not any(self.event(case, beacon) for beacon in ("link-key", "trusted", "stayed")),
-                    "The protocol link activated early or its WebView lost focus")
+            # Focus transfer and the inert control can create native WebView
+            # windows. Observe a stable baseline with the probe already focused.
+            previous = None
+            stable_since = time.monotonic()
+
+            def baseline():
+                nonlocal previous, stable_since
+                check_input()
+                require(browser_focus() and not any(self.event(case, beacon) for beacon in ("link-key", "trusted", "stayed")),
+                        "The protocol link activated early or its WebView lost focus")
+                require(not any(self.title(hwnd) == NAVIGATION_BANNER for hwnd in self.windows()),
+                        "A navigation protection banner appeared before the protocol activation")
+                windows = self.related_windows(pids)
+                if windows != previous:
+                    previous, stable_since = windows, time.monotonic()
+                if time.monotonic() - stable_since >= BASELINE_STABLE_SECONDS:
+                    return windows
+                return None
+
+            before = self.wait("stable native windows with the protocol link focused", baseline)
+            self.evidence["pre_activation_related_windows"] = len(before)
             keyboard.key(VK_RETURN)
             self.wait("trusted keyboard activation of the protocol link", link_activated)
         finally:
             self.evidence["fixture_input"] = {beacon: self.event(case, beacon) for beacon in INPUT_BEACONS}
         return target, pids, before
+
+    def assert_no_extra_windows(self, pids, before, phase):
+        extra = self.related_windows(pids) - before
+        self.evidence["extra_related_windows"] = len(extra)
+        if extra:
+            details = []
+            for hwnd in sorted(extra):
+                class_name = ctypes.create_unicode_buffer(256)
+                self.native.class_name(hwnd, class_name, len(class_name))
+                rect = wintypes.RECT()
+                size = None
+                if self.native.window_rect(hwnd, ctypes.byref(rect)):
+                    size = [rect.right - rect.left, rect.bottom - rect.top]
+                details.append({
+                    "class": class_name.value,
+                    "process": "Astra" if self.browser.owns(hwnd) else "WebView2",
+                    "owned_by_source": self.get_window(hwnd, GW_OWNER) == self.frame,
+                    "size": size,
+                })
+            self.evidence["extra_related_window_details"] = details
+            raise SmokeFailure(f"The protocol attempt exposed an additional related window {phase}")
 
     def run(self, checks):
         # Open the owned fixture through Astra's startup arguments. Address
@@ -380,18 +419,19 @@ class RegisteredProtocolRun(PermissionRun):
         def settled():
             require(not self.marker.exists(), "Astra allowed the external marker application to start")
             require(self.input.foreground() == self.frame, "The protocol warning took focus from Astra")
-            require(not (self.related_windows(pids) - before - {banner}),
-                    "The protocol attempt opened an additional related window")
+            self.assert_no_extra_windows(pids, before | {banner}, "while the veto banner was open")
             return time.monotonic() >= deadline and self.event(case, "stayed") == 1
 
         self.wait("the original child document to continue without launching its handler", settled)
-        self.close_dialog(banner)
+        if self.browser.owns(banner) and self.native.visible(banner):
+            require(owned_banner() == banner, "The veto banner was replaced")
+            self.close_dialog(banner)
         self.assert_same_tab()
         require(self.browser.state(self.frame) == (f"{TITLE} — Astra", self.url), "The parent document changed")
         current = self.input.target(self.browser, self.frame)
         require(current and current[0] == target, "The original WebView renderer changed after cancellation")
-        require(self.input.foreground() == self.frame and not (self.related_windows(pids) - before),
-                "The source lost focus or an additional window remained after cancellation")
+        require(self.input.foreground() == self.frame, "The source lost focus after cancellation")
+        self.assert_no_extra_windows(pids, before, "after the veto banner closed")
         require(self.event("protocol-parent", "document_get") == self.event(case, "document_get") == 1
                 and self.event(case, "ready") == self.event(case, "trusted") == self.event(case, "stayed") == 1,
                 "The original parent or child document reloaded")

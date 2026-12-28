@@ -662,6 +662,9 @@ impl App {
         if self.state.session.tab(id).is_none() {
             self.state.session.new_tab(wid, url, true);
         } else if let Some(l) = self.live.get(&id) {
+            l.view
+                .prepare_player(&url)
+                .map_err(|_| "Could not prepare the local lightweight player.")?;
             unsafe {
                 l.view
                     .core
@@ -916,7 +919,9 @@ impl App {
         let session = &mut self.state.session;
         match event {
             Ready(e) => {
-                e.set_password_saving_preference(self.profile.password_saving());
+                e.set_password_saving_preference(
+                    !self.password_saving_revoked && self.profile.password_saving(),
+                );
                 self.env = Some(e);
                 self.initializing = false;
             }
@@ -980,10 +985,8 @@ impl App {
                             .map_err(|_| "Unable to attach this page to its window.")
                     })
                     .and_then(|_| unsafe {
-                        if model::player::local(&t.url).is_some() {
-                            engine::player::install(&view.core)
-                                .map_err(|_| "Could not prepare the local lightweight player.")?;
-                        }
+                        view.prepare_player(&t.url)
+                            .map_err(|_| "Could not prepare the local lightweight player.")?;
                         // Apply restored mute before the page can start playing.
                         // Synchronization retries if the controller rejects it here.
                         muted = should_mute && apply_view_mute(&view, true);

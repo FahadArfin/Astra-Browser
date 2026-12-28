@@ -13,7 +13,7 @@ use windows_sys::Win32::Foundation::HWND;
 
 pub(super) const TITLE: &str = "Password storage and Windows Credential Manager";
 const PROFILE_TITLE: &str = "Passwords and autofill";
-const STATUS_TITLE: &str = "Built-in password and autofill status";
+pub(crate) const STATUS_TITLE: &str = "Built-in password and autofill status";
 const REMOVE_TITLE: &str = "Remove saved WebView2 passwords";
 pub(crate) const SAVING_TITLE: &str = "WebView2 password saving";
 const EXISTING_PASSWORDS: &str =
@@ -60,7 +60,7 @@ fn prompt(state: Option<BrowserAutofill>) -> String {
 pub(crate) fn show_profile(
     hwnd: HWND,
     core: Option<&ICoreWebView2>,
-    profile: Option<(&str, bool)>,
+    profile: Option<(&str, bool, bool)>,
 ) -> Option<PasswordManagerAction> {
     let mut actions = vec![
         "View built-in password and autofill status".into(),
@@ -68,10 +68,14 @@ pub(crate) fn show_profile(
         "Open Extensions to review a password manager…".into(),
         "Open Windows Credential Manager…".into(),
     ];
-    if let Some((_, saving)) = profile {
+    if let Some((_, current, saved)) = profile {
         actions.push(format!("{REMOVE_TITLE}…"));
-        let change = if saving { "Turn off" } else { "Turn on" };
-        actions.push(format!("{change} WebView2 password saving…"));
+        let change = match (current, saved) {
+            (true, _) => "Turn off WebView2 password saving…",
+            (false, true) => "Keep WebView2 password saving off after restart…",
+            (false, false) => "Turn on WebView2 password saving…",
+        };
+        actions.push(change.into());
     }
     loop {
         match pick(hwnd, PROFILE_TITLE, &actions) {
@@ -86,15 +90,16 @@ pub(crate) fn show_profile(
             }
             Some(4) => {
                 let confirmed = profile
-                    .is_some_and(|(name, _)| confirm(hwnd, REMOVE_TITLE, &remove_prompt(name)));
+                    .is_some_and(|(name, ..)| confirm(hwnd, REMOVE_TITLE, &remove_prompt(name)));
                 if confirmed {
                     return Some(PasswordManagerAction::ClearSavedPasswords);
                 }
             }
             Some(5) => {
-                if let Some((name, saving)) = profile {
-                    if confirm(hwnd, SAVING_TITLE, &saving_prompt(name, !saving)) {
-                        return Some(PasswordManagerAction::SetPasswordSaving(!saving));
+                if let Some((name, current, saved)) = profile {
+                    let enable = !current && !saved;
+                    if confirm(hwnd, SAVING_TITLE, &saving_prompt(name, enable)) {
+                        return Some(PasswordManagerAction::SetPasswordSaving(enable));
                     }
                 }
             }
@@ -135,8 +140,8 @@ pub(crate) fn report_saved_password_cleanup(hwnd: HWND, ok: bool) {
     info(hwnd, REMOVE_TITLE, message);
 }
 
-pub(crate) fn show_status(hwnd: HWND, core: &ICoreWebView2) {
-    info(hwnd, STATUS_TITLE, &profile_report(browser_autofill(core)));
+pub(crate) fn status_report(core: &ICoreWebView2) -> String {
+    profile_report(browser_autofill(core))
 }
 
 fn profile_report(state: Option<BrowserAutofill>) -> String {

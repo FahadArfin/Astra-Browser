@@ -1098,7 +1098,8 @@ impl Manager {
     }
 
     unsafe fn refresh_tab_renderers(&mut self) {
-        self.renderer_sampler
+        let usage_by_frame = self
+            .renderer_sampler
             .refresh(self.env.as_ref(), &self.processes);
         let sorted_by_renderer = self.tab_sort.is_some_and(|sort| {
             matches!(
@@ -1108,10 +1109,14 @@ impl Manager {
         });
         let list = self.controls.tabs;
         let mut changed = false;
+        let empty_usage = Usage::default();
         for (index, tab) in self.tabs.iter_mut().enumerate() {
-            let usage = self.renderer_sampler.usage(tab.frame);
-            if tab.usage != usage {
-                tab.usage = usage;
+            let usage = tab
+                .frame
+                .and_then(|id| usage_by_frame.get(&id))
+                .unwrap_or(&empty_usage);
+            if &tab.usage != usage {
+                tab.usage = usage.clone();
                 changed = true;
                 if !sorted_by_renderer {
                     let [pids, ram] = renderer_cells(&tab.usage);

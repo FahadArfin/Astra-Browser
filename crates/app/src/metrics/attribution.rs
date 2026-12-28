@@ -59,10 +59,9 @@ pub struct Placement {
 #[derive(Default)]
 pub struct Sampler {
     pending: Option<Request>,
-    by_frame: Summary,
 }
 
-type Summary = HashMap<u32, Usage>;
+pub(crate) type Summary = HashMap<u32, Usage>;
 
 struct Request {
     at: Instant,
@@ -81,12 +80,16 @@ type Counters = HashMap<u32, Counter>;
 impl Sampler {
     /// Call after ProcessSampler::rows on the UI apartment. Consume one snapshot
     /// per refresh and start the next without pumping a nested message loop.
-    pub fn refresh(&mut self, env: Option<&ICoreWebView2Environment>, rows: &[Row]) {
-        self.by_frame.clear();
+    pub(crate) fn refresh(
+        &mut self,
+        env: Option<&ICoreWebView2Environment>,
+        rows: &[Row],
+    ) -> Summary {
+        let mut by_frame = Summary::new();
         let Some(runtime) = env.and_then(|env| env.cast::<ICoreWebView2Environment13>().ok())
         else {
             self.pending = None;
-            return;
+            return by_frame;
         };
         let counters = rows
             .iter()
@@ -103,13 +106,13 @@ impl Sampler {
             if request.at.elapsed() <= Duration::from_secs(4) {
                 let Some(summary) = request.result.take() else {
                     self.pending = Some(request);
-                    return;
+                    return by_frame;
                 };
-                self.by_frame = account(summary, &request.counters, &counters);
+                by_frame = account(summary, &request.counters, &counters);
             }
         }
         if counters.is_empty() {
-            return;
+            return by_frame;
         }
         let result = Rc::new(Cell::new(None));
         let weak = Rc::downgrade(&result);
@@ -132,13 +135,7 @@ impl Sampler {
                 result,
             });
         }
-    }
-
-    pub fn usage(&self, frame: Option<u32>) -> Usage {
-        frame
-            .and_then(|id| self.by_frame.get(&id))
-            .cloned()
-            .unwrap_or_default()
+        by_frame
     }
 }
 

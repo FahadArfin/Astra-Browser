@@ -474,9 +474,14 @@ def exercise(browser, fixture, url, video_id, probe, attach, report, lookup_on_c
 
     report["stage"] = "public_navigation"
     watch_url = WATCH_ROOT + video_id
-    browser.navigate(frame, watch_url)
+    direct = report["route"] == "direct_lightweight"
+    browser.navigate(frame, url if direct else watch_url)
     report["webview2_version"] = runtime_version(browser.job)
-    if url.startswith(ASTRA_PLAYER_ROOT):
+    if direct:
+        report["stage"] = "open_lightweight"
+        browser.wait("Astra’s own player address", lambda: (browser.state(frame) or ("", ""))[1] == url)
+        probe = EmbedProbe(attach(url), url, video_id, report)
+    elif url.startswith(ASTRA_PLAYER_ROOT):
         report["stage"] = "switch_to_lightweight"
         report["lightweight_switch_step"] = "watch_document"
         def watch_complete():
@@ -504,6 +509,10 @@ def exercise(browser, fixture, url, video_id, probe, attach, report, lookup_on_c
                 raise SmokeFailure("Astra still reports a pending public navigation")
             browser.post(prompt, WM_COMMAND, IDOK)
             browser.wait("the navigation notice to close", lambda: not browser.owns(prompt))
+            # Let WebView2 deliver queued document events before the sole retry.
+            ready_at = time.monotonic() + 1.0
+            browser.wait("the watch document to settle",
+                         lambda: time.monotonic() >= ready_at and watch_complete(), seconds=4)
 
         detail = browser.edit_text(browser.control(prompt, 100))
         if (browser.owner(prompt, GW_OWNER) != frame
@@ -598,6 +607,12 @@ def exercise(browser, fixture, url, video_id, probe, attach, report, lookup_on_c
             if not current:
                 stable = None
                 return None
+            report["last_recording_state"] = {
+                "paused": current["paused"], "seeking": current["seeking"],
+                "position_seconds": round(current["position"], 3),
+                "play_button_visible": bool(current.get("point")),
+                "duration_seconds": round(current["duration"], 3),
+            }
             if current["paused"] and not play_requested and current.get("point"):
                 click_public_play(probe, current["point"])
                 play_requested = True
@@ -743,14 +758,17 @@ def main():
     parser.add_argument("--exe", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--video-id", required=True, help="public YouTube video ID")
-    parser.add_argument("--lightweight", action="store_true",
-                        help="use Astra’s official lightweight YouTube embed")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--lightweight", action="store_true",
+                      help="switch from a watch page to Astra’s official lightweight YouTube embed")
+    mode.add_argument("--direct-lightweight", action="store_true",
+                      help="open the official lightweight page directly in a muted tab")
     parser.add_argument("--lookup-on-commit", action="store_true",
                         help="open the panel before waiting for the requested recording to play")
     parser.add_argument("--allow-public-lookup", action="store_true", required=True,
                         help="allow YouTube playback and SponsorBlock's prefix request")
     args = parser.parse_args()
-    if args.lookup_on_commit and args.lightweight:
+    if args.lookup_on_commit and (args.lightweight or args.direct_lightweight):
         parser.error("--lookup-on-commit exercises the early lookup on a public watch route")
     executable = args.exe.resolve()
     if (sys.platform != "win32" or executable.name.lower() != "astra.exe"
@@ -759,11 +777,11 @@ def main():
     args.out.mkdir(parents=True, exist_ok=False)
     with executable.open("rb") as binary:
         digest = hashlib.file_digest(binary, "sha256").hexdigest()
-    url = (ASTRA_PLAYER_ROOT if args.lightweight else WATCH_ROOT) + args.video_id
+    url = (ASTRA_PLAYER_ROOT if args.lightweight or args.direct_lightweight else WATCH_ROOT) + args.video_id
     report = {
         "sha256": digest, "started_utc": runner.timestamp(),
         "public_video_id": args.video_id, "stage": "isolation", "status": "inconclusive",
-        "route": "lightweight" if args.lightweight else "watch",
+        "route": "direct_lightweight" if args.direct_lightweight else "lightweight" if args.lightweight else "watch",
         "lookup_timing": "on_commit" if args.lookup_on_commit else "during_playback",
     }
     try:

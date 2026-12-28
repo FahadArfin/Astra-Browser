@@ -74,6 +74,19 @@ impl App {
         {
             return Ok(());
         }
+        if matches!(tool, Tool::SetPasswordSaving(false)) && self.live.is_empty() {
+            // Revocation must not depend on bootstrapping a new controller
+            // under the previous opt-in. Apply it to pending controllers too.
+            self.password_saving_revoked = true;
+            if let Some(environment) = &self.env {
+                environment.set_password_saving_preference(false);
+            }
+            if let Err(error) = self.profile.set_password_saving(false) {
+                dialog::info(hwnd, site_ui::PASSWORD_SAVING_TITLE, &format!(
+                    "Astra disabled new password saving for this session. The existing opt-in may take effect on restart. Restore access to the profile and retry.\n\n{error}"));
+                return Ok(());
+            }
+        }
         let request = Request {
             window,
             tool,
@@ -88,7 +101,7 @@ impl App {
             .filter(|_| !tool.clears_data())
             .map(|live| live.view.core.clone())
         {
-            return self.run_profile_tool(request, &core, None);
+            return self.run_profile_tool(request, core, None);
         }
         self.engine_failed = false;
         self.profile_tool = Some(request);
@@ -140,7 +153,7 @@ impl App {
         view: View,
     ) -> Result<(), String> {
         let core = view.core.clone();
-        self.run_profile_tool(request, &core, Some(view))
+        self.run_profile_tool(request, core, Some(view))
     }
 
     fn change_password_saving(
@@ -153,10 +166,26 @@ impl App {
             return Ok(());
         };
         let title = site_ui::PASSWORD_SAVING_TITLE;
-        if let Err(error) = self.profile.set_password_saving(enabled) {
-            dialog::info(hwnd, title, &error);
+        let preference_error = self.profile.set_password_saving(enabled).err();
+        if let Some(error) = preference_error.as_deref().filter(|_| enabled) {
+            dialog::info(hwnd, title, error);
             return Ok(());
         }
+        let report = |message| {
+            if let Some(error) = &preference_error {
+                dialog::info(
+                    hwnd,
+                    title,
+                    &format!(
+                        "{message}\n\nAstra could not save this change for future launches. An existing opt-in may take effect when you reopen this profile. Restore access to the profile and retry.\n\n{error}"
+                    ),
+                );
+            } else {
+                dialog::info(hwnd, title, message);
+            }
+        };
+        self.password_saving_revoked = !enabled;
+        // Apply a revocation for this run even when its marker cannot be removed.
         // Use the new policy for any controller that finishes creating while
         // the runtime is updating the preference shared by all current views.
         environment.set_password_saving_preference(enabled);
@@ -181,10 +210,8 @@ impl App {
             }
             self.dirty = true;
             let synced = self.sync();
-            dialog::info(
-                hwnd,
-                title,
-                "Astra removed the opt-in. WebView2 could not confirm it turned off password saving, so Astra stopped the affected tabs. Reload a tab to retry with password saving off.",
+            report(
+                "WebView2 could not confirm it turned off password saving, so Astra stopped the affected tabs. Reload a tab to retry with password saving off.",
             );
             return synced;
         }
@@ -195,25 +222,31 @@ impl App {
         } else {
             "WebView2 password saving is off for this Astra profile. Previously saved passwords can still autofill until you remove them."
         };
-        dialog::info(hwnd, title, message);
+        report(message);
         Ok(())
     }
 
     fn run_profile_tool(
         &mut self,
         request: Request,
-        core: &ICoreWebView2,
+        core: ICoreWebView2,
         temporary: Option<View>,
     ) -> Result<(), String> {
         let wid = request.window;
         let hwnd = self.frames.get(&wid).map(|frame| frame.hwnd);
         match (request.tool, hwnd) {
-            (Tool::PasswordStatus, Some(hwnd)) => site_ui::show_password_status(hwnd, core),
+            (Tool::PasswordStatus, Some(hwnd)) => {
+                let message = site_ui::password_status_report(&core);
+                drop(core);
+                // The native dialog only needs the report. Close a temporary view now.
+                drop(temporary);
+                dialog::info(hwnd, site_ui::PASSWORD_STATUS_TITLE, &message);
+            }
             (Tool::SetPasswordSaving(enabled), Some(hwnd)) => {
-                return self.change_password_saving(hwnd, core, enabled);
+                return self.change_password_saving(hwnd, &core, enabled);
             }
             (Tool::ClearData, _) => {
-                engine::privacy::clear(core, move |ok| {
+                engine::privacy::clear(&core, move |ok| {
                     // Close the temporary controller after the COM callback returns.
                     if let Some(view) = temporary {
                         queue(Msg::Exec(Box::new(move || drop(view))));
@@ -222,7 +255,7 @@ impl App {
                 });
             }
             (Tool::ClearSavedPasswords, _) => {
-                engine::privacy::clear_saved_passwords(core, move |ok| {
+                engine::privacy::clear_saved_passwords(&core, move |ok| {
                     if let Some(view) = temporary {
                         queue(Msg::Exec(Box::new(move || drop(view))));
                     }
@@ -252,7 +285,7 @@ impl App {
                     hwnd,
                     entry,
                     extension_ui::Context {
-                        core,
+                        core: &core,
                         frankerfacez_chat,
                     },
                     &self.state.inventory,

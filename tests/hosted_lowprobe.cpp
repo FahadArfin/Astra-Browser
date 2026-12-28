@@ -296,7 +296,7 @@ void reject_alternate_streams(const std::wstring& path) {
 }
 
 // Inspect only the label from an independently held handle.
-void check_label(HANDLE object, PSID expected, DWORD mask, PCWSTR step, bool file = false) {
+bool has_label(HANDLE object, PSID expected, DWORD mask, PCWSTR step, bool file = false) {
     struct FileDescriptor {
         PSECURITY_DESCRIPTOR value = nullptr;
         ~FileDescriptor() { if (value) LocalFree(value); }
@@ -311,8 +311,9 @@ void check_label(HANDLE object, PSID expected, DWORD mask, PCWSTR step, bool fil
     } else {
         DWORD length = 0;
         SetLastError(ERROR_SUCCESS);
-        check(!GetKernelObjectSecurity(object, LABEL_SECURITY_INFORMATION, nullptr, 0, &length) &&
-              GetLastError() == ERROR_INSUFFICIENT_BUFFER && length != 0, step);
+        const BOOL queried = GetKernelObjectSecurity(object, LABEL_SECURITY_INFORMATION, nullptr, 0, &length);
+        if (!queried && GetLastError() != ERROR_INSUFFICIENT_BUFFER) throw Failure{step, GetLastError()};
+        check(!queried && length != 0, step);
         bytes.resize((static_cast<size_t>(length) + sizeof(DWORD) - 1) / sizeof(DWORD));
         descriptor = bytes.data();
         require(GetKernelObjectSecurity(object, LABEL_SECURITY_INFORMATION, descriptor, length, &length), step);
@@ -320,20 +321,46 @@ void check_label(HANDLE object, PSID expected, DWORD mask, PCWSTR step, bool fil
     PACL acl = nullptr;
     BOOL present = FALSE, defaulted = FALSE;
     require(GetSecurityDescriptorSacl(descriptor, &present, &acl, &defaulted), step);
-    check(present && acl, step);
+    if (!present || !acl) return false;
     unsigned labels = 0;
+    bool matches = false;
     for (DWORD i = 0; i < acl->AceCount; ++i) {
         LPVOID entry = nullptr;
         require(GetAce(acl, i, &entry), step);
         const auto* header = static_cast<ACE_HEADER*>(entry);
         if (header->AceType != SYSTEM_MANDATORY_LABEL_ACE_TYPE) continue;
         auto* ace = static_cast<SYSTEM_MANDATORY_LABEL_ACE*>(entry);
-        check(header->AceSize >= sizeof(SYSTEM_MANDATORY_LABEL_ACE) &&
-              IsValidSid(&ace->SidStart) && EqualSid(&ace->SidStart, expected) &&
-              (ace->Mask & mask) == mask, step);
+        check(header->AceSize >= sizeof(SYSTEM_MANDATORY_LABEL_ACE) && IsValidSid(&ace->SidStart), step);
+        matches = EqualSid(&ace->SidStart, expected) && (ace->Mask & mask) == mask;
         ++labels;
     }
-    check(labels == 1, step);
+    check(labels <= 1, step);
+    return labels == 1 && matches;
+}
+
+void check_label(HANDLE object, PSID expected, DWORD mask, PCWSTR step, bool file = false) {
+    check(has_label(object, expected, mask, step, file), step);
+}
+
+void attest_suspended_token_label(HANDLE process, PSID low, const std::wstring& native_label) {
+    constexpr PCWSTR attest = L"attest suspended Astra token-object label";
+    {
+        Handle token;
+        require(OpenProcessToken(process, READ_CONTROL, &token.value), L"open suspended Astra token label");
+        if (has_label(token.value, low, label_policy, attest)) return;
+    }
+    {
+        // Process creation can assign a new token object with its own security descriptor.
+        // Set only the required label on that object while the process is still suspended.
+        Handle token;
+        require(OpenProcessToken(process, WRITE_OWNER, &token.value), L"open suspended Astra token for labeling");
+        const Descriptor label(native_label);
+        require(SetKernelObjectSecurity(token.value, LABEL_SECURITY_INFORMATION, label.value),
+                L"apply suspended Astra token-object label");
+    }
+    Handle token;
+    require(OpenProcessToken(process, READ_CONTROL, &token.value), L"reopen suspended Astra token label");
+    check_label(token.value, low, label_policy, attest);
 }
 
 void in_job(HANDLE process, HANDLE job, PCWSTR step) {
@@ -894,11 +921,7 @@ void run(PCWSTR executable, PCWSTR scratch) {
     in_job(process.value, job.handle.value, L"attest exact suspended Astra job membership");
     attest_token(process.value, source.value);
     check_label(process.value, low_sid.value, label_policy, L"attest suspended Astra process label");
-    {
-        Handle actual;
-        require(OpenProcessToken(process.value, TOKEN_QUERY | READ_CONTROL, &actual.value), L"open actual Astra token object");
-        check_label(actual.value, low_sid.value, label_policy, L"attest suspended Astra token-object label");
-    }
+    attest_suspended_token_label(process.value, low_sid.value, native_label);
     progress(L"Suspended Astra host token, object labels and job verified.");
     const DWORD suspend_count = ResumeThread(thread.value);
     require(suspend_count != static_cast<DWORD>(-1), L"resume restricted Astra");

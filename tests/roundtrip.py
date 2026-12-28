@@ -371,6 +371,7 @@ def export_from_running_source(profile, destination, fixture_urls, home_url, por
                     **({
                         "native_edge_tab_status": native_tab["status"] if native_tab else "not_requested",
                         "native_edge_source_address": native_tab["address"] if native_tab else None,
+                        "native_edge_open_method": native_tab["method"] if native_tab else None,
                     } if browser == "edge" else {}),
                 }
                 yield metadata, page, verify_source_workspace
@@ -501,10 +502,13 @@ def run(exe, out, timeout, observe, browser="chromium"):
         report_stage(browser, "astra_startup")
         profile = workspace / "astra"
         database = profile / "profiles" / "Default" / "session.sqlite3"
-        astra = WizardBrowser(exe, profile, out, server.server_port, timeout)
+        # Evergreen WebView2 can need extra time for its first view on a clean VM.
+        astra_timeout = max(timeout, 25) if browser == "edge" else timeout
+        astra = WizardBrowser(exe, profile, out, server.server_port, astra_timeout)
         try:
             welcome = astra.dialog("Astra setup")
-            original, _ = astra.wait("the original SQLite session", lambda: read_session(database))
+            original, baseline_checkpoint = astra.wait("the original SQLite session", lambda: read_session(database))
+            assert_equal(baseline_checkpoint, None, "Initial import checkpoint")
             if original[(0, 0, 0)]["search"] == TEST_SEARCH_ENGINE:
                 raise SmokeFailure("The round-trip provider must differ from the initial Astra setting")
             initial_settings = original[(0, 0, 0)]
@@ -547,12 +551,15 @@ def run(exe, out, timeout, observe, browser="chromium"):
             astra.post(astra.control(select, IDOK), BM_CLICK)
             report_stage(browser, "astra_restore")
             astra.click_task(astra.dialog(REVIEW_TITLE), COMMIT)
+            report_stage(browser, "astra_report")
             astra.verify_report(imported_report, ["Astra test profile", GROUP_TITLE, home_url, *urls])
 
-            active_path = urlsplit(urls[0]).path
-            astra.wait("Astra to fetch the imported active tab",
-                       lambda: server.counts().get(active_path, 0) > source_visits[active_path])
-            rows, checkpoint = astra.wait("the imported SQLite session", lambda: read_session(database))
+            def committed_session():
+                session = read_session(database)
+                return session if session and session[1] else None
+
+            report_stage(browser, "astra_session")
+            rows, checkpoint = astra.wait("the imported SQLite session", committed_session)
             bounds = verify_session(rows, checkpoint, window)
             if secondary_url and any(tab["url"] == secondary_url for (kind, _, _), tab in rows.items() if kind == 4):
                 raise SmokeFailure("The unselected source window reached Astra's session")
@@ -566,7 +573,13 @@ def run(exe, out, timeout, observe, browser="chromium"):
                 verify_zoom(imported_default_zoom, "Persisted imported default zoom")
             else:
                 assert_equal(imported_default_zoom, initial_settings["default_zoom"], "Unselected Astra zoom")
+
+            report_stage(browser, "astra_active_tab")
+            active_path = urlsplit(urls[0]).path
+            astra.wait("Astra to fetch the imported active tab",
+                       lambda: server.counts().get(active_path, 0) > source_visits[active_path])
             time.sleep(observe)
+            report_stage(browser, "source_after_import")
             request_from_source(source_page, server, urls[-1], SOURCE_IMPORTED_PATH, timeout)
             report_stage(browser, "workspace_after_import")
             verify_source_workspace()

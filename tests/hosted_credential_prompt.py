@@ -27,7 +27,9 @@ GET_CACHED_CHILDREN = 19
 GET_CACHED_CONTROL_TYPE, GET_CACHED_NAME, GET_CACHED_ENABLED, GET_CACHED_OFFSCREEN = 53, 55, 60, 70
 SAVE = {"save", "save password", "save this password", "save and fill", "save to this device",
         "save on this device", "save password to this device"}
-PROMPT_ACTIONS = SAVE | {"never", "never for this site", "don't save", "not now", "cancel", "close"}
+ACKNOWLEDGE_SAVE = "got it"
+DECLINE_SAVE = "not now"
+PROMPT_ACTIONS = SAVE | {ACKNOWLEDGE_SAVE, DECLINE_SAVE, "never", "never for this site", "don't save", "cancel", "close"}
 HEADING = re.compile(r"(?i)^(save (?:this |your )?password\??|would you like to save (?:this|your) "
                      r"password\??|microsoft edge will save and fill your password\b.*)$")
 QUERY_SECONDS = 18
@@ -143,8 +145,10 @@ class PromptAutomation:
         actions = []
         clickable = []
         caption_targets = []
+        acknowledgements = []
         labels = set()
         heading_seen = False
+        decline_seen = False
         visited = 0
         node_budget = 256
         while pending:
@@ -168,6 +172,11 @@ class PromptAutomation:
                             clickable.append(element)
                         elif role == UIA_TEXT and caption == "save":
                             caption_targets.append(element)
+                    if enabled and role in (UIA_BUTTON, UIA_SPLIT_BUTTON):
+                        if caption == DECLINE_SAVE:
+                            decline_seen = True
+                        elif caption == ACKNOWLEDGE_SAVE:
+                            acknowledgements.append(element)
             children = Pointer()
             check(method(element, GET_CACHED_CHILDREN, ctypes.POINTER(Pointer))(element, byref(children)),
                   "Read cached prompt children")
@@ -180,7 +189,11 @@ class PromptAutomation:
                         check(method(children, 4, ctypes.c_int, ctypes.POINTER(Pointer))(
                             children, index, byref(child)), "Read a cached prompt child")
                         pending.append(references.enter_context(reference(child, "Cached prompt child")))
-        return heading_seen, actions or clickable or caption_targets, labels
+        # Some WebView2 Save Password prompts label the affirmative button "Got it".
+        # Require the password heading and its "Not now" alternative in the same owned scope.
+        if not (heading_seen and decline_seen):
+            acknowledgements.clear()
+        return heading_seen, actions or clickable or acknowledgements or caption_targets, labels
 
     def invoke_available(self, element):
         # VARIANT layout is shared with the MSAA client. No Value properties are read.

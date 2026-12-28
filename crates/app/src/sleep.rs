@@ -383,8 +383,8 @@ impl App {
         }
         queue.sort_unstable_by_key(|c| c.hidden);
         self.reclaim.queue = queue.into();
-        self.reclaim.automatic.clear();
-        self.reclaim.sleepers.clear();
+        self.reclaim.automatic = VecDeque::new();
+        self.reclaim.sleepers = VecDeque::new();
         self.reclaim.softened = 0;
         self.reclaim.checked = 0;
         self.reclaim.released = 0;
@@ -467,11 +467,19 @@ impl App {
             }
         }
         if manual && self.reclaim.queue.is_empty() && bulk == 0 {
+            // Release the queue reservation as soon as cleanup ends.
+            self.reclaim.queue = VecDeque::new();
             self.reclaim.running = false;
         }
     }
 
     pub(super) fn sweep(&mut self) {
+        // Release old slots after a large close or unload without rehashing on
+        // each removal. Keep some headroom for normal tab use.
+        let live_capacity = self.live.len().max(16);
+        if self.live.capacity() > live_capacity.saturating_mul(4) {
+            self.live.shrink_to(live_capacity.saturating_mul(2));
+        }
         let (mb, load) = metrics::memory(self.env.as_ref().map(|env| &env.raw));
         let pressure = Pressure::from_usage(&self.state.settings, mb, load);
         if pressure != self.pressure {

@@ -1,6 +1,8 @@
 # Called after the Python probe verifies the workflow, its artifact and the VM.
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+# This Windows PowerShell child can inherit its module search path from the runner's pwsh shell.
+$env:PSModulePath = [IO.Path]::Combine($PSHOME, 'Modules')
 if ($env:ASTRA_DESKTOP_SCOPE -cne 'ime' -or $env:GITHUB_ACTIONS -cne 'true' -or
     $env:GITHUB_EVENT_NAME -cne 'workflow_dispatch' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
     $env:GITHUB_WORKFLOW_REF -cne 'FahadArfin/Astra-Browser/.github/workflows/windows-desktop.yml@refs/heads/main' -or
@@ -11,6 +13,8 @@ $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 if ($machine.Manufacturer -cne 'Microsoft Corporation' -or $machine.Model -cne 'Virtual Machine' -or
     $machine.PartOfDomain -or $os.BuildNumber -cne '26100' -or $os.ProductType -ne 3 -or
     $identity.Name -ine "$($machine.Name)\runneradmin") { throw 'The hosted Windows VM is required.' }
+# Windows PowerShell exports Get-FileHash as a function from this manifest.
+Import-Module ([IO.Path]::Combine($env:PSModulePath, 'Microsoft.PowerShell.Utility\Microsoft.PowerShell.Utility.psd1'))
 
 # These CAB extents are from the Server 2025 Languages and Optional Features ISO
 # linked by https://www.microsoft.com/en-us/evalcenter/evaluate-windows-server-2025.
@@ -30,7 +34,7 @@ function Install-ImeCab {
             throw "Microsoft did not return the expected partial response for $Name."
         }
         if ((Get-Item -LiteralPath $path).Length -ne $Length -or
-            (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ine $Sha256) {
+            (Microsoft.PowerShell.Utility\Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ine $Sha256) {
             throw "The downloaded $Name failed verification."
         }
         [Console]::Error.WriteLine("Installing $Name from the verified CAB.")

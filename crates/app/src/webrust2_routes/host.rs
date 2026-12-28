@@ -99,7 +99,7 @@ impl HostProcess {
     }
 }
 
-pub(super) fn launch(engine: Engine, url: &str) -> Result<HostProcess, String> {
+pub(super) fn launch(engine: Engine, url: &str, muted: bool) -> Result<HostProcess, String> {
     let (label, subfolder, executable, pin, setup) = match engine {
         Engine::Mse | Engine::MseSandboxed => (
             "Servo MSE",
@@ -188,6 +188,10 @@ pub(super) fn launch(engine: Engine, url: &str) -> Result<HostProcess, String> {
     let player = super::policy::lightweight_target(engine, url);
     if player.is_some() {
         command.arg("--lightweight");
+        // Moving a muted source tab must never start a second audio stream.
+        if muted {
+            command.arg("--muted");
+        }
         // The verified Servo host staggers one shrinking collection per
         // eligible JS runtime after playback starts. Forward no arbitrary
         // environment values to the isolated player.

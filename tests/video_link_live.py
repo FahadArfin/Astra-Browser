@@ -53,8 +53,9 @@ OLD_REDDIT_AUTHORITY = "old.reddit.com:443"
 REDDIT_LOOKALIKE = "www.reddit.com.invalid:443"
 REDDIT_AUTHORITIES = (REDDIT_AUTHORITY, OLD_REDDIT_AUTHORITY, REDDIT_LOOKALIKE)
 WM_RBUTTONDOWN, WM_RBUTTONUP, MK_RBUTTON = 0x0204, 0x0205, 0x0002
+MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP = 0x0002, 0x0004
 MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP = 0x0008, 0x0010
-VK_RBUTTON = 0x02
+VK_LBUTTON, VK_RBUTTON = 0x01, 0x02
 EDIT_ID, IDCANCEL = 100, 2
 VK_F9 = 0x78
 WM_PASTE = 0x0302
@@ -132,7 +133,8 @@ addEventListener('load', () => mark('ready'));
         hosted_case = path.removeprefix(HOSTED_LINK_PATH)
         allowed = ((path in PAGES and event in ("ready", "context"))
                    or (path == HOSTED_LINK_PATH and event == "ready")
-                   or (path != hosted_case and hosted_case in HOSTED_LINK_CASES and event == "context"))
+                   or (path != hosted_case and hosted_case in HOSTED_LINK_CASES
+                       and event in ("focus", "right-down", "context")))
         if not allowed or self.headers.get("Origin") != origin:
             return self.send_error(404)
         with self.server.lock:
@@ -165,13 +167,28 @@ a {{ display: grid; place-items: center; }}
 <main>{''.join(links)}</main>
 <script>
 for (const link of document.links) {{
+    const mark = (name) => navigator.sendBeacon(location.pathname + link.dataset.case + '/' + name);
+    let rightDown = false;
+    link.addEventListener('click', (event) => {{
+        event.preventDefault();
+        if (event.isTrusted && event.button === 0 && document.hasFocus()) mark('focus');
+    }});
+    link.addEventListener('pointerdown', (event) => {{
+        rightDown = event.isTrusted && event.pointerType === 'mouse' && event.button === 2;
+        if (rightDown) mark('right-down');
+    }});
     link.addEventListener('contextmenu', (event) => {{
-        if (event.isTrusted && event.button === 2) {{
-            navigator.sendBeacon(location.pathname + link.dataset.case + '/context');
-        }}
+        if (event.isTrusted && rightDown) mark('context');
+        rightDown = false;
     }});
 }}
-addEventListener('load', () => navigator.sendBeacon(location.pathname + '/ready'), {{once: true}});
+addEventListener('load', async () => {{
+    // A cold hosted WebView can fire load before its first rendered frame is clickable.
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    if ([...document.links].every(link => link.offsetWidth && link.offsetHeight)) {{
+        navigator.sendBeacon(location.pathname + '/ready');
+    }}
+}}, {{once: true}});
 </script>""".encode("utf-8")
 
 
@@ -652,6 +669,7 @@ class HostedLinkCheck(LinkCheck):
         self.renderer_pid = None
         self.menu_windows = {}
         self.click_position = None
+        self.click_path = None
 
     def related_window(self, frame, window, pid):
         return bool(window and pid and self.native.pid(window) == pid
@@ -667,16 +685,17 @@ class HostedLinkCheck(LinkCheck):
             raise SmokeFailure("The hosted link fixture lost the foreground before clipboard access")
         self.isolated.window_thread(self.browser, foreground)
 
-    def right_click(self, frame, target, point):
+    def require_pointer_target(self, frame, target, point, *, place=False):
         if not self.related_window(frame, target, self.renderer_pid) or self.isolated.foreground() != frame:
             raise SmokeFailure("The hosted link fixture lost its WebView or foreground before the right-click")
         self.browser.require_owned(frame)
         self.isolated.window_thread(self.browser, target)
         pointer = self.isolated.pointer
         position = (point.x, point.y)
-        if not pointer.move(*position):
-            raise win_error("SetCursorPos(WebView2 link fixture)")
-        self.click_position = position
+        if place:
+            if not pointer.move(*position):
+                raise win_error("SetCursorPos(WebView2 link fixture)")
+            self.click_position = position
 
         # WindowFromPoint can report the render widget or its WebView host.
         hit = pointer.hit(point)
@@ -687,17 +706,40 @@ class HostedLinkCheck(LinkCheck):
                 or pointer.foreground() != frame or pointer.cursor() != position
                 or not pointer.gui(0, ctypes.byref(info)) or info.active != frame
                 or info.capture or info.menu_owner or info.move_size
-                or self.isolated.key_state(VK_RBUTTON) & 0x8000):
+                or (self.isolated.key_state(VK_LBUTTON) | self.isolated.key_state(VK_RBUTTON)) & 0x8000):
             raise SmokeFailure("The hosted pointer is outside the fixture or another window controls input")
 
-        clicks = (Input * 2)(Input(mouse=MouseInput(flags=MOUSEEVENTF_RIGHTDOWN)),
-                             Input(mouse=MouseInput(flags=MOUSEEVENTF_RIGHTUP)))
-        sent = pointer.send(len(clicks), clicks, ctypes.sizeof(Input))
-        if sent != len(clicks):
-            failure = win_error("SendInput(WebView2 link fixture right-click)")
-            if sent == 1 and pointer.send(1, ctypes.byref(clicks[1]), ctypes.sizeof(Input)) != 1:
-                raise win_error("SendInput(release WebView2 link fixture button)") from failure
-            raise failure
+    def mouse_button(self, flags):
+        event = Input(mouse=MouseInput(flags=flags))
+        if self.isolated.pointer.send(1, ctypes.byref(event), ctypes.sizeof(Input)) != 1:
+            raise win_error("SendInput(WebView2 link fixture mouse button)")
+
+    def input_count(self, path, event):
+        return self.fixture.beacons(HOSTED_LINK_PATH + path + '/' + event)
+
+    def right_click(self, frame, target, point):
+        self.require_pointer_target(frame, target, point, place=True)
+
+        # Focus and confirm the exact anchor through real input before opening its menu.
+        path = self.click_path
+        focused = self.input_count(path, "focus")
+        pair = (Input * 2)(Input(mouse=MouseInput(flags=MOUSEEVENTF_LEFTDOWN)),
+                           Input(mouse=MouseInput(flags=MOUSEEVENTF_LEFTUP)))
+        sent = self.isolated.pointer.send(len(pair), pair, ctypes.sizeof(Input))
+        if sent == 1:
+            self.mouse_button(MOUSEEVENTF_LEFTUP)
+        if sent != len(pair):
+            raise SmokeFailure("Windows did not deliver the complete fixture focus click")
+        self.wait(f"a trusted focus click on {path}", lambda: self.input_count(path, "focus") == focused + 1)
+        self.require_pointer_target(frame, target, point)
+
+        pressed = self.input_count(path, "right-down")
+        self.mouse_button(MOUSEEVENTF_RIGHTDOWN)
+        try:
+            wait(self.browser, min(self.deadline, time.monotonic() + 3), f"trusted right-button down on {path}",
+                 lambda: self.input_count(path, "right-down") == pressed + 1)
+        finally:
+            self.mouse_button(MOUSEEVENTF_RIGHTUP)
 
     def inspect_menu(self, frame, target, windows, invoke):
         frame_pid = self.browser.process.pid
@@ -727,6 +769,7 @@ class HostedLinkCheck(LinkCheck):
 
     def choose(self, frame, path, *, invoke=None):
         self.focus_frame(frame)
+        self.click_path = path
         return super().choose(frame, path, invoke=invoke)
 
     def load(self, frame, _path):
@@ -780,6 +823,8 @@ class HostedLinkCheck(LinkCheck):
             report["fixture_document"] = {
                 "get": self.fixture.beacons(HOSTED_LINK_PATH + "/document"),
                 "ready": self.fixture.beacons(HOSTED_LINK_PATH + "/ready"),
+                "trusted_focus_clicks": {path[1:]: self.input_count(path, "focus") for path in HOSTED_LINK_CASES},
+                "trusted_right_downs": {path[1:]: self.input_count(path, "right-down") for path in HOSTED_LINK_CASES},
                 "trusted_contexts": {path[1:]: self.context_count(path) for path in HOSTED_LINK_CASES},
             }
             report["destination_requests"] = {
@@ -789,7 +834,8 @@ class HostedLinkCheck(LinkCheck):
                 raise win_error("Restore cursor after hosted link fixture")
         document = report["fixture_document"]
         if (document["get"] != 1 or document["ready"] != 1
-                or any(count != 1 for count in document["trusted_contexts"].values())):
+                or any(count != 1 for event in ("trusted_focus_clicks", "trusted_right_downs", "trusted_contexts")
+                       for count in document[event].values())):
             raise SmokeFailure("The hosted fixture did not retain one document and one trusted click per link")
         if any(report["destination_requests"].values()):
             raise SmokeFailure("The hosted copy check attempted to follow a fixture link")

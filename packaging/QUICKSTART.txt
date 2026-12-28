@@ -7,14 +7,21 @@ https://developer.microsoft.com/microsoft-edge/webview2/
 
 Windows setup
 
-Run the Setup executable. Setup installs Astra for your Windows account and
-adds a Start menu shortcut. To remove it, select Astra Browser in Settings >
-Apps > Installed apps. The uninstaller preserves your browsing profile.
+Run the Setup executable, then open Astra Browser from the Start menu.
+Setup installs Astra for your Windows account. Regular browsing data lives
+in %LOCALAPPDATA%\Astra by default. To remove Astra, select Astra Browser
+in Windows Settings > Apps > Installed apps. The uninstaller preserves
+your browsing profile.
+
+To upgrade an installed copy, close all Astra windows. Make a private
+backup of %LOCALAPPDATA%\Astra, or the folder you set with --data-dir,
+then run the newer Setup executable.
 
 Portable ZIP
 
-Extract the ZIP to a folder where you have write access. Open Launch Astra
-Portable.cmd to put browsing data in the profile folder beside astra.exe.
+Extract the ZIP to a writable folder on a local drive. Always open Launch
+Astra Portable.cmd to use the profile folder beside astra.exe. Opening
+astra.exe directly uses the regular Windows profile location.
 
 To upgrade, close all Astra windows and extract the new ZIP to a fresh
 folder. Use PowerShell 7.3 or later in that folder before the first launch.
@@ -29,6 +36,19 @@ complete before opening the portable launcher.
 
 Close all portable Astra windows before moving the folder. Treat the profile
 as private, since it can contain history and signed-in sessions.
+
+First launch and Settings
+
+Choose Start fresh to begin browsing, or Import from Edge or Chrome to
+bring over browsing data. You can import later from the Astra menu. Open
+the Astra menu using the three-dot button or Alt+F. Choose Settings to
+change preferences for the current profile, then choose Save. Choose
+Profiles in the menu to create or open a separate local profile.
+
+To check for Astra releases, choose About Astra and updates > Check for
+Astra updates in the Astra menu. This checks GitHub for stable releases.
+For preview releases, choose Open Astra releases on GitHub. Download the
+Setup executable or portable ZIP and follow the matching steps above.
 
 Windows Sandbox browsing
 

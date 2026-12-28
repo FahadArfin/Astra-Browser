@@ -1,3 +1,4 @@
+use crate::privacy;
 use crate::rows::{self, Changes, Snapshot};
 use model::State;
 use rusqlite::{params, Connection, ErrorCode, OptionalExtension, Transaction};
@@ -312,7 +313,7 @@ fn parse_snapshot(value: rusqlite::types::ValueRef<'_>) -> Result<State, String>
     if !payload.trim_start().starts_with('{') {
         return Err("Expected a session snapshot object".into());
     }
-    let state: State = rows::parse(payload)?;
+    let mut state: State = rows::parse(payload)?;
     // State uses serde defaults to accept partial v1 snapshots. Only a
     // default result needs a second look to distinguish an empty or unrelated
     // object from an intentionally empty profile.
@@ -328,6 +329,7 @@ fn parse_snapshot(value: rusqlite::types::ValueRef<'_>) -> Result<State, String>
             return Err("Missing session snapshot fields".into());
         }
     }
+    privacy::redact_restored_state(&mut state);
     Ok(state)
 }
 

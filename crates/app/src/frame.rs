@@ -1266,6 +1266,17 @@ impl Frame {
         }
     }
 
+    pub(super) fn show_address_error(&self, message: &str) {
+        ui::dialog::info(self.hwnd, "Astra", message);
+        // The modal notice can leave focus on the frame. Restore the draft's
+        // focus before queued blur processing refreshes the native address edit.
+        if self.host.address.get() == Address::Typing
+            && unsafe { GetActiveWindow() == self.hwnd && GetFocus() != self.edit }
+        {
+            self.focus_address();
+        }
+    }
+
     pub fn address_is_composing(&self) -> bool {
         self.host.input_method.get().active()
     }
@@ -2532,7 +2543,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             let clicked = layout.hit(p.x, p.y);
-            if clicked != Some(Action::FocusAddress) && GetFocus() == state.edit {
+            if !matches!(clicked, Some(Action::FocusAddress | Action::Menu))
+                && GetFocus() == state.edit
+            {
                 SetFocus(hwnd);
             }
             if let Some(action) = clicked {

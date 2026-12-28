@@ -6,6 +6,15 @@ on:
         description: Successful build run for the current main commit
         required: true
         type: string
+      verify_package:
+        description: Build and verify the unsigned Setup and portable ZIP in an isolated guest
+        type: boolean
+        default: false
+      focus:
+        description: Run one check instead of the configured groups
+        type: choice
+        default: configured
+        options: [configured, foreground, clipboard, edge, edge-native, display, dpi, drop, ime, screen-reader, protocol, credentials, low-probe, package]
       verify_display:
         description: Verify high contrast, animation preferences and DPI in disposable sessions
         type: boolean
@@ -31,7 +40,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scope: ${{ fromJSON(format('["foreground","clipboard","edge"{0}{1}{2}{3}]', inputs.verify_display && ',"display","dpi"' || '', inputs.verify_desktop_extras && ',"drop","ime","screen-reader","protocol","credentials"' || '', inputs.verify_low_probe && ',"low-probe"' || '', inputs.verify_edge_native && ',"edge-native"' || '')) }}
+        scope: ${{ inputs.focus && inputs.focus != 'configured' && fromJSON(format('["{0}"]', inputs.focus)) || fromJSON(format('["foreground","clipboard","edge"{0}{1}{2}{3}{4}]', inputs.verify_display && ',"display","dpi"' || '', inputs.verify_desktop_extras && ',"drop","ime","screen-reader","protocol","credentials"' || '', inputs.verify_low_probe && ',"low-probe"' || '', inputs.verify_edge_native && ',"edge-native"' || '', inputs.verify_package && ',"package"' || '')) }}
     runs-on: ${{ matrix.scope == 'ime' && 'windows-2025' || 'windows-2022' }}
     timeout-minutes: ${{ matrix.scope == 'ime' && 12 || 8 }}
     defaults:
@@ -95,49 +104,49 @@ jobs:
           PYTHONUTF8: '1'
         run: python -B tests/hosted_desktop.py
       - name: Verify contrast and reduced-motion rendering
-        if: matrix.scope == 'display' && inputs.verify_display
+        if: matrix.scope == 'display' && (inputs.verify_display || inputs.focus == 'display')
         timeout-minutes: 4
         env:
           ASTRA_DESKTOP_SCOPE: display
           PYTHONUTF8: '1'
         run: python -B tests/hosted_display.py
       - name: Measure native controls and the web viewport at Windows display scales
-        if: matrix.scope == 'dpi' && inputs.verify_display
+        if: matrix.scope == 'dpi' && (inputs.verify_display || inputs.focus == 'dpi')
         timeout-minutes: 4
         env:
           ASTRA_DESKTOP_SCOPE: display
           PYTHONUTF8: '1'
         run: python -B tests/hosted_dpi.py
       - name: Verify an external application dropping a file and a link
-        if: matrix.scope == 'drop' && inputs.verify_desktop_extras
+        if: matrix.scope == 'drop' && (inputs.verify_desktop_extras || inputs.focus == 'drop')
         timeout-minutes: 2
         env:
           ASTRA_DESKTOP_SCOPE: foreground
           PYTHONUTF8: '1'
         run: python -B tests/ole_drop_live.py --exe candidate/astra.exe --out out/desktop/ole-drop
       - name: Test native and web text entry with the Microsoft Japanese IME
-        if: matrix.scope == 'ime' && inputs.verify_desktop_extras
+        if: matrix.scope == 'ime' && (inputs.verify_desktop_extras || inputs.focus == 'ime')
         timeout-minutes: 10
         env:
           ASTRA_DESKTOP_SCOPE: ime
           PYTHONUTF8: '1'
         run: python -B tests/hosted_ime.py
       - name: Verify navigation with the NVDA screen reader
-        if: matrix.scope == 'screen-reader' && inputs.verify_desktop_extras
+        if: matrix.scope == 'screen-reader' && (inputs.verify_desktop_extras || inputs.focus == 'screen-reader')
         timeout-minutes: 4
         env:
           ASTRA_DESKTOP_SCOPE: screen-reader
           PYTHONUTF8: '1'
         run: python -B tests/hosted_screen_reader.py
       - name: Check the dedicated test protocol in its own guest
-        if: matrix.scope == 'protocol' && inputs.verify_desktop_extras
+        if: matrix.scope == 'protocol' && (inputs.verify_desktop_extras || inputs.focus == 'protocol')
         timeout-minutes: 2
         env:
           ASTRA_DESKTOP_SCOPE: protocol
           PYTHONUTF8: '1'
         run: python -B tests/hosted_protocol.py --exe candidate/astra.exe --out out/desktop/protocol
       - name: Verify Astra password-saving consent and synthetic removal across restarts
-        if: matrix.scope == 'credentials' && inputs.verify_desktop_extras
+        if: matrix.scope == 'credentials' && (inputs.verify_desktop_extras || inputs.focus == 'credentials')
         timeout-minutes: 6
         env:
           ASTRA_DESKTOP_SCOPE: credentials
@@ -163,7 +172,7 @@ jobs:
           }
           exit $result
       - name: Compile the reviewed restricted-host probe
-        if: matrix.scope == 'low-probe' && inputs.verify_low_probe
+        if: matrix.scope == 'low-probe' && (inputs.verify_low_probe || inputs.focus == 'low-probe')
         timeout-minutes: 3
         run: |
           $ErrorActionPreference = 'Stop'
@@ -183,10 +192,44 @@ jobs:
           $digest = (Get-FileHash -Algorithm SHA256 -LiteralPath $probe).Hash.ToLowerInvariant()
           "ASTRA_LOWPROBE_SHA256=$digest" >> $env:GITHUB_ENV
       - name: Verify the exact Astra executable under a standard Windows account
-        if: matrix.scope == 'low-probe' && inputs.verify_low_probe
+        if: matrix.scope == 'low-probe' && (inputs.verify_low_probe || inputs.focus == 'low-probe')
         timeout-minutes: 4
         env:
           ASTRA_DESKTOP_SCOPE: low-probe
         run: |
           $probe = Join-Path $env:RUNNER_TEMP 'astra-lowprobe/lowprobe.exe'
           & ./tests/hosted_lowprobe.ps1 -Probe $probe
+      - name: Package the exact executable and verify the installed and portable copies
+        if: matrix.scope == 'package' && (inputs.verify_package || inputs.focus == 'package')
+        timeout-minutes: 5
+        env:
+          PYTHONUTF8: '1'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & ./packaging/package.ps1 -ExePath candidate/astra.exe -OutputDir dist
+          if ((Get-FileHash dist/astra.exe -Algorithm SHA256).Hash -ine $env:ASTRA_BUILD_SHA256) {
+            throw 'The package did not preserve the selected executable.'
+          }
+          & ./tests/package.ps1 -DistDir dist -OutputRoot out/package
+          $results = @(Get-ChildItem -Path out/package/package-*/results.json)
+          if ($results.Count -ne 1 -or (Get-Content -LiteralPath $results[0].FullName -Raw | ConvertFrom-Json).status -cne 'passed') {
+            throw 'The installer and uninstall checks did not finish.'
+          }
+          $portable = @(Get-ChildItem -Path dist/*-portable.zip)
+          if ($portable.Count -ne 1) { throw 'Expected a single portable ZIP' }
+          $portableFile = $portable[0].FullName
+          python -B ./tests/portable_launcher.py --zip $portableFile --out out/launcher
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Get-Content -LiteralPath dist/SHA256SUMS
+      - name: Archive only the verified Windows distribution
+        if: matrix.scope == 'package' && (inputs.verify_package || inputs.focus == 'package')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Astra-verified-distribution
+          path: |
+            dist/astra.exe
+            dist/THIRD_PARTY_NOTICES.txt
+            dist/Astra-Browser-*-Setup.exe
+            dist/Astra-Browser-*-portable.zip
+            dist/SHA256SUMS
+          if-no-files-found: error
