@@ -24,3 +24,19 @@ The most reliable way to save memory is to avoid creating an unused page, then r
 ## Reproducing a short comparison
 
 Run tests/site_efficiency.py against a public player URL with --play --inspect-gpu --seconds 3 and a fresh output directory. Repeat with --lean. Add --extra-tabs 7 to each command for a separate startup comparison with seven local feed tabs. Use identical executable hashes, check how many pages loaded, and verify that both players progressed at the same resolution and codec. Ads and adaptive renditions can invalidate a comparison. Short samples show individual sessions and cannot establish steady-state consumption or a long-term leak.
+
+## Astra 0.1.9 on YouTube and Twitch
+
+Short Windows 11 observations on a Radeon RX 9070 XT. RAM is the median private working set of Astra and its WebView2 processes, in MiB. Dedicated VRAM is reported separately. The two Twitch readings are lower bounds because Windows returned incomplete process-level GPU counters.
+
+| Workload | Normal RAM | Lean RAM | Normal VRAM | Lean VRAM | Artwork skipped in Lean |
+|---|---:|---:|---:|---:|---:|
+| YouTube 854 × 480 | 585.2 | 572.5 | 243.6 | 217.1 | 10 |
+| Twitch 1280 × 720 | 617.1 | 615.1 | ≥238.2 | ≥233.7 | 0 |
+| YouTube 854 × 480 plus seven local startup feeds | 693.5 | 580.2 | 318.8 | 219.6 | 9 |
+
+The largest change was 113.3 MiB at startup. All seven feed pages confirmed loading in normal mode. Lean streaming deferred all seven. The comparison measures the cost of loading background pages and artwork together. It cannot predict usage with eight loaded sites. The single-player results show small differences and a single pair cannot establish a sustained saving.
+
+The YouTube samples advanced by 85–86 frames with zero additional drops during each measurement interval. WebView2 reported AV1 and direct NV12 binding. In three runs the page had multiple players and only the playing group could be attributed. Twitch used H.264 through D3D11 with direct NV12 binding. The Twitch runs advanced by 104 and 103 frames and each added two dropped frames. Startup drops are excluded. The first normal Twitch visit had no top-level media and was excluded. The table uses the one successful retry.
+
+Each fresh profile loaded the same public JSConf talk or CritterVision channel, settled for six seconds and sampled for three seconds after the mute and play checks. The app requested no quality override. A brief run cannot rule out a preview, advertisement or subsequent quality change. These results provide no matched comparison with Edge or Chrome.

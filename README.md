@@ -6,6 +6,10 @@ Astra is a local Windows x64 browser built in Rust. Its frame, address field, ta
 
 [Download the latest Windows release](https://github.com/FahadArfin/Astra-Browser/releases/latest) · [Privacy and security](SECURITY.md) · [Limitations](KNOWN_LIMITATIONS.md)
 
+![Astra 0.1.9 running on Windows with a single title and tab row](assets/new-tab.png)
+
+[How Astra uses RAM and VRAM, with YouTube and Twitch measurements](docs/RAM-AND-VIDEO.md)
+
 ## Using less memory on video sites
 
 Turn on **Tools → Lean streaming** and reload a YouTube watch page or Twitch channel. This opt-in setting skips recommendation thumbnails and channel preview artwork on those pages. Some cards will look blank. It leaves player video, audio, captions, scripts and chat on their normal paths. **Ctrl+Shift+G** shows how many artwork requests the filter skipped across loaded tabs. Counts describe requests, not bytes saved.
