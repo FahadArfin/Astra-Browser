@@ -91,22 +91,34 @@ def installed_source(browser):
     return None
 
 
-def load_companion_fixture(worker, urls):
+def source_fixture_tabs(worker, urls):
     return worker.evaluate(
-        """async ({urls, title}) => {
+        """async urls => {
             const tabs = await chrome.tabs.query({});
-            const [first, second, third] = urls.map(url => tabs.find(tab => tab.url === url));
-            if (!first || !second || !third ||
-                second.windowId !== first.windowId || third.windowId !== first.windowId) {
+            const matches = urls.map(url => tabs.filter(tab => tab.url === url));
+            if (matches.some(candidates => candidates.length !== 1)) {
+                throw new Error('Expected one tab per fixture page');
+            }
+            const fixture = matches.map(([tab]) => tab);
+            const windowId = fixture[0].windowId;
+            if (fixture.some(tab => tab.windowId !== windowId)) {
                 throw new Error('Expected three fixture pages in one Chromium window');
             }
-            await chrome.tabs.update(first.id, {active: true, pinned: true});
-            const groupId = await chrome.tabs.group({tabIds: [second.id, third.id]});
-            await chrome.tabs.update(third.id, {muted: true});
-            await chrome.tabGroups.update(groupId, {title, color: 'purple', collapsed: true});
-            return first.windowId;
+            return {window_id: windowId, tab_ids: fixture.map(tab => tab.id)};
         }""",
-        {"urls": urls, "title": GROUP_TITLE},
+        urls,
+    )
+
+
+def prepare_source_workspace(worker, tab_ids):
+    worker.evaluate(
+        """async ({tabIds: [first, second, third], title}) => {
+            await chrome.tabs.update(first, {active: true, pinned: true});
+            const groupId = await chrome.tabs.group({tabIds: [second, third]});
+            await chrome.tabs.update(third, {muted: true});
+            await chrome.tabGroups.update(groupId, {title, color: 'purple', collapsed: true});
+        }""",
+        {"tabIds": tab_ids, "title": GROUP_TITLE},
     )
 
 
@@ -258,18 +270,18 @@ def export_from_running_source(profile, destination, fixture_urls, home_url, por
                     brands = page.evaluate("navigator.userAgentData.brands.map(({brand}) => brand)")
                     if source.LABEL not in brands:
                         raise SmokeFailure(f"Expected {source.LABEL} browser identity, found {brands!r}")
-                window_id = load_companion_fixture(worker, fixture_urls)
+                fixture = source_fixture_tabs(worker, fixture_urls)
+                window_id = fixture["window_id"]
                 native_tab = None
                 if browser == "edge":
                     report_stage(browser, "native_tab")
-                    [selected_before_probe] = source_workspace_state(worker, [window_id])
+                    # Opening an active native tab can affect existing groups. Finish the
+                    # pinned, muted and collapsed source workspace after the probe.
                     native_tab = source.open_native_tab(worker, window_id, len(fixture_urls), timeout_ms)
-                    [selected_after_probe] = source_workspace_state(worker, [window_id])
-                    original_tabs = [
-                        tab for tab in selected_after_probe["tabs"] if tab["id"] != native_tab.get("tab_id")
-                    ]
-                    if {**selected_after_probe, "tabs": original_tabs} != selected_before_probe:
-                        raise SmokeFailure("Preparing the native Edge new tab changed the fixture workspace")
+                    if source_fixture_tabs(worker, fixture_urls) != fixture:
+                        raise SmokeFailure("The native Edge probe changed the identity of a fixture tab")
+                report_stage(browser, "configure_workspace")
+                prepare_source_workspace(worker, fixture["tab_ids"])
                 unselected_id = None
                 if secondary_url:
                     report_stage(browser, "secondary_window")
@@ -283,12 +295,13 @@ def export_from_running_source(profile, destination, fixture_urls, home_url, por
                     if (selected["type"] != "normal" or unselected["type"] != "normal"
                             or [tab["url"] for tab in unselected["tabs"]] != [secondary_url]):
                         raise SmokeFailure("The two fixture windows did not have their expected identities")
-                if native_tab is not None and native_tab["status"] == "observed":
+                if native_tab is not None:
                     report_stage(browser, "native_tab_retention")
-                    retained = [tab for tab in original_workspace[0]["tabs"]
-                                if tab["id"] == native_tab["tab_id"]]
-                    if len(retained) != 1 or retained[0]["url"] != native_tab["address"]:
-                        raise SmokeFailure("The observed native Edge tab changed before export")
+                    expected = list(zip(fixture["tab_ids"], fixture_urls, strict=True))
+                    if native_tab["status"] == "observed":
+                        expected.append((native_tab["tab_id"], native_tab["address"]))
+                    assert_equal([(tab["id"], tab["url"]) for tab in original_workspace[0]["tabs"]],
+                                 expected, "Selected Edge source tab identities before export")
                 origin = worker.url.removesuffix("/background.js")
                 export_url = f"{origin}/export.html#{window_id}"
 

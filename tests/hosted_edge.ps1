@@ -237,6 +237,7 @@ try {
             extension_worker = 'verifying the loaded companion service worker'
             primary_window = 'preparing the primary fixture window'
             native_tab = 'probing the stock Edge New Tab page'
+            configure_workspace = 'pinning, grouping and muting the source tabs'
             secondary_window = 'preparing the excluded fixture window'
             native_tab_retention = 'verifying the retained stock Edge New Tab page'
             export_window = 'opening the companion export window'
@@ -276,7 +277,8 @@ try {
             $result.native_edge_source_address -cin @('edge://newtab', 'edge://newtab/')
     } else {
         $null -eq $result.native_edge_source_address -and $result.native_edge_tab_status -cin @(
-            'not_committed', 'different_internal_address', 'different_address', 'different_layout')
+            'not_committed', 'different_internal_address', 'different_address', 'different_layout',
+            'creation_rejected', 'closed')
     }
     if ($case.exit -ne 0 -or $summary.sha256 -cne $candidateHash -or $result.sha256 -cne $candidateHash -or
         $result.export_sha256 -cne $exportHash -or $result.source_browser -cne 'edge' -or

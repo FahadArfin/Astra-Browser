@@ -151,14 +151,19 @@ def run_candidate(exe, digest, out, bounds, dpi):
     viewport = native["initial_viewport"]
     settings = modal["initial"]["settled"]
     mixed = native["mixed_dpi"]
-    expected_frame_display = {"monitor_rect": list(bounds), "effective_dpi": dpi, "origin": True}
+    # The frame sample is still in memory. The modal sample crossed a JSON boundary.
+    expected_frame_display = {"monitor_rect": tuple(bounds), "effective_dpi": dpi, "origin": True}
     expected_modal_display = {"rect": list(bounds), "effective_dpi": dpi, "origin": True}
+    if mixed["references"] != [expected_frame_display] or modal["monitors"] != [expected_modal_display]:
+        raise RuntimeError(
+            f"Windows did not corroborate the expected display {bounds} at {dpi} DPI. "
+            f"Frame references: {mixed['references']!r}. Modal references: {modal['monitors']!r}."
+        )
     if (
         native["status"] != "verified"
         or frame["fixture_document_requests"] < 1 or frame["fixture_ready_callbacks"] < 1
         or mixed["status"] != "unverified" or modal["status"] != "unverified"
-        or mixed["references"] != [expected_frame_display] or mixed["moves"]
-        or modal["monitors"] != [expected_modal_display] or modal["moves"]
+        or mixed["moves"] or modal["moves"]
         or frame_layout["dpi"] != dpi or settings["dpi"] != dpi
         or not frame_layout["on_monitor"] or not settings["on_monitor"]
         or not settings["controls_usable"] or modal["canceled"] is not True

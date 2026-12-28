@@ -26,8 +26,9 @@ EXPECTED_RUNNER = {
     "RUNNER_ARCH": "X64",
 }
 WINDOWS_RUNNERS = {
-    "clipboard": ("win22", "20348", "2022"),
-    "ime": ("win25", "26100", "2025"),
+    "clipboard": (("win22",), "20348", "2022"),
+    # The hosted windows-2025 label can resolve to either image.
+    "ime": (("win25", "win25-vs2026"), "26100", "2025"),
 }
 
 
@@ -36,7 +37,7 @@ def valid_runner_context(env, *, scope="clipboard"):
     commit = env.get("GITHUB_SHA", "")
     return (
         runner is not None
-        and env.get("ImageOS") == runner[0]
+        and env.get("ImageOS") in runner[0]
         and all(env.get(key) == value for key, value in EXPECTED_RUNNER.items())
         and env.get("ASTRA_DESKTOP_SCOPE") == scope
         and re.fullmatch(r"[1-9][0-9]{0,17}", env.get("GITHUB_RUN_ID", "")) is not None

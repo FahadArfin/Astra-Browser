@@ -15,7 +15,6 @@ import time
 import winreg
 
 from features import GW_OWNER
-from keyboard_nav import GuiThreadInfo
 from msaa_live import require
 from permissions_live import (
     BANNER_TITLE_ID,
@@ -30,7 +29,7 @@ from permissions_live import (
     protocol_unregistered,
 )
 from smoke import SmokeFailure, bind, win_error
-from wheel_live import GA_ROOT, Input, MouseInput, WheelInput
+from tabflows import MK_LBUTTON, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, mouse_coordinates
 from wizard import disposable_workspace
 
 
@@ -39,9 +38,6 @@ WORKFLOW = f"{REPOSITORY}/.github/workflows/windows-desktop.yml@refs/heads/main"
 EXTERNAL_NOTICE = "Blocked external app launch"
 OBSERVATION_SECONDS = 2
 REGISTRY_VIEWS = (winreg.KEY_WOW64_32KEY, winreg.KEY_WOW64_64KEY)
-MOUSEEVENTF_LEFTDOWN = 0x0002
-MOUSEEVENTF_LEFTUP = 0x0004
-VK_LBUTTON = 0x01
 INPUT_BEACONS = ("pointer-trusted", "pointer-untrusted", "click-inactive", "click-untrusted", "trusted")
 PROTOCOL_BEACONS = {"loaded", "ready", "stayed", *INPUT_BEACONS}
 PROTOCOL_CHILD = """<!doctype html><meta charset="utf-8"><title>External protocol fixture</title>
@@ -234,55 +230,36 @@ class RegisteredProtocolRun(PermissionRun):
 
     def click(self, case):
         target, point = self.wait("owned WebView2 render HWND", lambda: self.input.target(self.browser, self.frame))
+        self.input.window_thread(self.browser, target)
+        require(self.input.to_client(target, ctypes.byref(point)), "Could not locate the fixture link")
+        position = mouse_coordinates((point.x, point.y))
         pids = {self.browser.process.pid, self.native.pid(target)} - {None}
         before = set(self.windows()) | self.related_windows(pids)
-        pointer = WheelInput()
-        position = (point.x, point.y)
-        previous = pointer.cursor()
-        is_child = bind(self.input.user, "IsChild", wintypes.BOOL, wintypes.HWND, wintypes.HWND)
-        key_state = bind(self.input.user, "GetAsyncKeyState", wintypes.SHORT, ctypes.c_int)
         verify_marker_association(self.fixture.scheme, self.command)
         self.browser.require_owned(self.frame)
-        require(pointer.foreground() == self.frame, "The disposable Astra frame lost foreground before input")
+        require(self.input.foreground() == self.frame, "The disposable Astra frame lost foreground before input")
+        require(not self.marker.exists()
+                and not any(self.event(case, beacon) for beacon in (*INPUT_BEACONS, "stayed")),
+                "The marker or an activation appeared before native input")
+
+        def trusted_click():
+            require(not self.marker.exists(), "Astra allowed the external marker application to start")
+            require(not any(self.event(case, beacon) for beacon in
+                            ("pointer-untrusted", "click-inactive", "click-untrusted")),
+                    "The protocol fixture rejected the attempted input")
+            return self.event(case, "pointer-trusted") == self.event(case, "trusted") == 1
+
         try:
-            if not pointer.move(*position):
-                raise win_error("SetCursorPos for the hosted protocol fixture")
-            hit = pointer.hit(point)
-            info = GuiThreadInfo(size=ctypes.sizeof(GuiThreadInfo))
-            require(hit and hit != self.frame and pointer.root(hit, GA_ROOT) == self.frame
-                    and (hit == target or is_child(target, hit) or is_child(hit, target))
-                    and pointer.foreground() == self.frame and pointer.cursor() == position
-                    and pointer.gui(0, ctypes.byref(info)) and info.active == self.frame
-                    and not (info.capture or info.menu_owner or info.move_size or key_state(VK_LBUTTON) & 0x8000),
-                    "The pointer is outside the owned WebView2 pane or another window controls input")
-            require(not self.marker.exists()
-                    and not any(self.event(case, beacon) for beacon in (*INPUT_BEACONS, "stayed")),
-                    "The marker or an activation appeared before native input")
-            clicks = (Input * 2)(Input(mouse=MouseInput(flags=MOUSEEVENTF_LEFTDOWN)),
-                                 Input(mouse=MouseInput(flags=MOUSEEVENTF_LEFTUP)))
-            sent = pointer.send(len(clicks), clicks, ctypes.sizeof(Input))
-            if sent != len(clicks):
-                failure = win_error("SendInput for the hosted protocol fixture")
-                if sent == 1:
-                    # Release the injected press if only the first packet was accepted.
-                    release = clicks[1]
-                    if pointer.send(1, ctypes.byref(release), ctypes.sizeof(Input)) != 1:
-                        raise win_error("SendInput release after a partial fixture click") from failure
-                raise failure
-            self.evidence["input_method"] = "Win32 SendInput"
-
-            def trusted_click():
-                require(not self.marker.exists(), "Astra allowed the external marker application to start")
-                require(not any(self.event(case, beacon) for beacon in
-                                ("pointer-untrusted", "click-inactive", "click-untrusted")),
-                        "The protocol fixture rejected the attempted input")
-                return self.event(case, "pointer-trusted") == self.event(case, "trusted") == 1
-
+            # Match the hosted permission probe's renderer-targeted input.
+            # The child requires a trusted primary pointer sequence and live
+            # browser user activation before allowing the link's default action.
+            self.evidence["input_method"] = "Win32 mouse messages to owned WebView2 renderer"
+            for message, flags in ((WM_MOUSEMOVE, 0), (WM_LBUTTONDOWN, MK_LBUTTON), (WM_LBUTTONUP, 0)):
+                if not self.native.post_message(target, message, flags, position):
+                    raise win_error("PostMessageW(WebView2 protocol fixture click)")
             self.wait("a trusted pointer click in the protocol subframe", trusted_click)
         finally:
             self.evidence["fixture_input"] = {beacon: self.event(case, beacon) for beacon in INPUT_BEACONS}
-            if pointer.cursor() == position and not pointer.move(*previous):
-                raise win_error("Restore the cursor after the hosted protocol fixture")
         return target, pids, before
 
     def run(self, checks):

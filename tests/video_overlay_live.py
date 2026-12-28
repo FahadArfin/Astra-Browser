@@ -159,7 +159,7 @@ def observe_playback(job, hwnd, page, report, observe_media):
     }
 
 
-def exercise(job, port, url, report):
+def exercise(job, port, url, report, *, trace_startup):
     if not runner.wait_for(lambda: job.api.loopback_listener_owned(port, job.pids()), 10):
         raise DiagnosticError("No job-owned IPv4 loopback debugging listener appeared")
     endpoint = runner.wait_for(lambda: target(job, port, url), 5)
@@ -199,12 +199,21 @@ def exercise(job, port, url, report):
             update_player(players, message)
 
         page.call("Media.enable", observe=observe_media)
-        started = page.call("Runtime.evaluate", {
-            "expression": "playFixture()", "awaitPromise": True, "returnByValue": True,
-        }, observe=observe_media)
-        if started.get("result", {}).get("value") is not True:
-            raise DiagnosticError("The synthetic video did not start")
-        time.sleep(0.6)
+
+        def start_playback():
+            started = page.call("Runtime.evaluate", {
+                "expression": "playFixture()", "awaitPromise": True, "returnByValue": True,
+            }, observe=observe_media)
+            if started.get("result", {}).get("value") is not True:
+                raise DiagnosticError("The synthetic video did not start")
+            time.sleep(0.6)
+
+        # Chromium can switch formats using the first half-second of video.
+        # The opt-in startup trace captures those presents separately.
+        if trace_startup:
+            report["video_startup"], _ = trace_interval(browser, gpu_pid, start_playback)
+        else:
+            start_playback()
         report["video"], report["playback"] = trace_interval(
             browser, gpu_pid, lambda: observe_playback(job, hwnd, page, report, observe_media),
         )
@@ -219,7 +228,7 @@ def exercise(job, port, url, report):
             raise DiagnosticError("The WebView2 GPU process changed during the trace")
 
 
-def run(exe, clip, desktop, report):
+def run(exe, clip, desktop, report, *, trace_startup):
     browser = runner.Browser("Astra", exe, report["exe_sha256"])
     runner.verify_profile_policy(browser)
     profile = runner.disposable_profile()
@@ -232,7 +241,7 @@ def run(exe, clip, desktop, report):
                 raise DiagnosticError("The Astra executable changed before launch")
             with runner.Job(runner.Windows(), command, env, desktop=desktop) as job:
                 try:
-                    exercise(job, port, url, report)
+                    exercise(job, port, url, report, trace_startup=trace_startup)
                 finally:
                     report["graceful_exit"] = job.graceful_exit("Astra")
     finally:
@@ -275,6 +284,8 @@ def main():
                         help="Run the fixture in the foreground on a dedicated test display/session")
     parser.add_argument("--native-fullscreen", action="store_true",
                         help="Use Astra's native F11 fullscreen with a display-sized clip")
+    parser.add_argument("--trace-startup", action="store_true",
+                        help="Capture a separate trace from before playback through its initial warmup")
     parser.add_argument("--size", nargs=2, type=int, metavar=("WIDTH", "HEIGHT"),
                         help="Override the native fullscreen clip's physical size")
     args = parser.parse_args()
@@ -301,9 +312,11 @@ def main():
             width, height = size
             clip, report["fixture"] = playback.generate(args.ffmpeg, height, Path(folder), "autoplay", width=width)
             if args.visible_display:
-                run(exe, clip, None, report)
+                run(exe, clip, None, report, trace_startup=args.trace_startup)
             else:
-                run_on_desktop(lambda desktop: run(exe, clip, desktop, report))
+                run_on_desktop(lambda desktop: run(
+                    exe, clip, desktop, report, trace_startup=args.trace_startup,
+                ))
         report["status"] = assess(report)
     except DiagnosticError as error:
         report["error"] = str(error)

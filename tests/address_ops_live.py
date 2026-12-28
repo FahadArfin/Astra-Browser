@@ -332,6 +332,15 @@ class AddressRun(FeatureRun):
         if not self.browser.send(self.edit, WM_SETTEXT, 0, ctypes.create_unicode_buffer(value)):
             raise SmokeFailure("The native address edit rejected the fixture input")
 
+    def select_address(self, start, stop):
+        # Focusing the address edit queues a select-all. Post the fixture's
+        # selection on the same queue so a synchronous send cannot overtake it.
+        self.browser.post(self.edit, EM_SETSEL, start, stop)
+        selection = (stop << 16) | start
+        self.wait("the fixture address selection in UTF-16 units",
+                  lambda: self.scalar(self.edit, EM_GETSEL) == selection)
+        return selection
+
     def address_text(self):
         state = self.browser.state(self.frame)
         return state[1] if state else None
@@ -364,9 +373,7 @@ class AddressRun(FeatureRun):
         offset = text.index(token)
         start = len(text[:offset].encode("utf-16-le")) // 2
         stop = len(text[:offset + len(token)].encode("utf-16-le")) // 2
-        self.scalar(self.edit, EM_SETSEL, start, stop)
-        assert_equal(self.scalar(self.edit, EM_GETSEL), (stop << 16) | start,
-                     "Native address menu selection in UTF-16 units")
+        self.select_address(start, stop)
         self.browser.post(self.edit, WM_CONTEXTMENU, self.edit, -1)
         popup = self.wait("owned native address context menu", self.popup_window)
         self.isolated.window_thread(self.browser, popup)
@@ -480,7 +487,7 @@ class AddressRun(FeatureRun):
     def copy_text(self, text, message=WM_COPY):
         before = self.clipboard_sequence()
         self.edit_text(text)
-        self.scalar(self.edit, EM_SETSEL, 0, -1)
+        self.select_address(0, len(text.encode("utf-16-le")) // 2)
         self.clipboard_message(message)
         self.wait("a new value on the private clipboard",
                   lambda: self.clipboard_sequence() not in (0, before))
@@ -491,6 +498,7 @@ class AddressRun(FeatureRun):
 
     def check_clipboard(self):
         prefix, suffix = "[start]", "[end]"
+        start = len(prefix)
         checks = {}
         for message, name, text in (
             (WM_COPY, "copy_paste", "\u03a9 \u6c34 \U0001f680"),
@@ -499,19 +507,25 @@ class AddressRun(FeatureRun):
             before = self.clipboard_sequence()
             original = prefix + text + suffix
             self.edit_text(original)
-            selection_end = len(prefix) + len(text.encode("utf-16-le")) // 2
-            self.scalar(self.edit, EM_SETSEL, len(prefix), selection_end)
+            end = start + len(text.encode("utf-16-le")) // 2
+            self.select_address(start, end)
             self.clipboard_message(message)
+            self.wait(f"a new fixture clipboard value after {name}",
+                      lambda: self.clipboard_sequence() not in (0, before))
+            copied_sequence = self.clipboard_sequence()
             after_edit = original if message == WM_COPY else prefix + suffix
-            assert_equal(self.address_text(), after_edit, f"Native selection after {name}")
+            after_stop = end if message == WM_COPY else start
+            assert_equal(self.address_text(), after_edit, f"Native address text after {name}")
+            assert_equal(self.scalar(self.edit, EM_GETSEL), (after_stop << 16) | start,
+                         f"Native address selection after {name}")
 
             self.edit_text(prefix + suffix)
-            self.scalar(self.edit, EM_SETSEL, len(prefix), len(prefix))
+            self.select_address(start, start)
             self.clipboard_message(WM_PASTE)
             assert_equal(self.address_text(), original, f"Native Unicode {name} at the caret")
-            after = self.clipboard_sequence()
-            if not after or after == before:
-                raise SmokeFailure(f"The private Windows clipboard did not change after {name}")
+            assert_equal(self.scalar(self.edit, EM_GETSEL), (end << 16) | end,
+                         f"Native address caret after {name} and paste")
+            assert_equal(self.clipboard_sequence(), copied_sequence, f"Clipboard after {name} and paste")
             checks[name] = {"selection": text, "station_clipboard_changed": True}
         self.report["L232"] = checks
         checks["native_address_menu"] = self.check_clipboard_menu()
@@ -755,14 +769,7 @@ class AddressRun(FeatureRun):
             self.press(ord("L"), VK_CONTROL)
             self.wait("address edit focus for Copy clean link", edit_focused)
         self.edit_text(draft)
-        # FocusAddress selects all when its queued shortcut is dispatched.
-        # Queue the fixture selection behind the focus work before asserting it.
-        self.browser.post(self.edit, EM_SETSEL, 1, 5)
-        selection = (5 << 16) | 1
-        self.wait(
-            "the selected substring before copying the full address",
-            lambda: self.scalar(self.edit, EM_GETSEL) == selection,
-        )
+        selection = self.select_address(1, 5)
         previous_clipboard = self.clipboard_sequence()
         self.menu("l", owner=self.edit, item="Copy clean &link")
         self.wait(

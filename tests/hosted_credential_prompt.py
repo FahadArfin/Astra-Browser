@@ -1,0 +1,232 @@
+"""Invoke the Save action only in the disposable WebView2 fixture's prompt."""
+
+from contextlib import ExitStack, contextmanager
+import ctypes
+from ctypes import wintypes as w
+import multiprocessing
+import re
+import time
+
+from msaa_live import Long, Pointer, S_FALSE, S_OK, UInt, byref, check, guid, method, reference, require
+from smoke import Native, SmokeFailure, bind
+
+
+# Native UI Automation client interfaces and vtable slots from UIAutomationClient.h.
+CLSID_CUI_AUTOMATION8 = "e22ad333-b25f-460c-83d0-0581107395c9"
+IID_UI_AUTOMATION2 = "34723aff-0c9d-49d0-9896-7ab52df8cd8a"
+IID_INVOKE_PATTERN = "fb377fbe-8ea6-46d5-9c73-6499642d3059"
+UIA_INVOKE_PATTERN = 10000
+UIA_CONTROL_TYPE, UIA_NAME, UIA_ENABLED, UIA_OFFSCREEN = 30003, 30005, 30010, 30022
+UIA_BUTTON = 50000
+TREE_ELEMENT_AND_DESCENDANTS = 0x7
+GA_ROOTOWNER = 3
+GET_CACHED_CHILDREN = 19
+GET_CACHED_CONTROL_TYPE, GET_CACHED_NAME, GET_CACHED_ENABLED, GET_CACHED_OFFSCREEN = 53, 55, 60, 70
+SAVE = {"save", "save password"}
+HEADING = re.compile(r"(?i)^(save (?:this |your )?password\??|would you like to save (?:this|your) "
+                     r"password\??|microsoft edge will save and fill your password\b.*)$")
+QUERY_SECONDS = 18
+
+
+class PromptWindows:
+    def __init__(self, host, host_pid, broker_pid):
+        self.host = host
+        self.host_pid = host_pid
+        self.pids = {host_pid, broker_pid}
+        self.native = Native()
+        user = ctypes.WinDLL("user32", use_last_error=True)
+        self.enum_children = bind(user, "EnumChildWindows", w.BOOL, w.HWND, self.native.enumerator, w.LPARAM)
+        self.root_owner = bind(user, "GetAncestor", w.HWND, w.HWND, w.UINT)
+        self.foreground = bind(user, "GetForegroundWindow", w.HWND)
+
+    def roots(self):
+        require(self.native.pid(self.host) == self.host_pid and self.native.visible(self.host),
+                "The credential fixture host is no longer available")
+        owned_popups = []
+        children = []
+
+        @self.native.enumerator
+        def collect_popup(hwnd, _):
+            if hwnd != self.host and self.native.pid(hwnd) in self.pids and self.native.visible(hwnd):
+                owned_popups.append(hwnd)
+            return True
+
+        @self.native.enumerator
+        def collect_child(hwnd, _):
+            if self.native.pid(hwnd) in self.pids and self.native.visible(hwnd):
+                children.append(hwnd)
+            return True
+
+        require(self.native.enum_windows(collect_popup, 0), "Could not enumerate the hosted fixture popup windows")
+        self.enum_children(self.host, collect_child, 0)
+        return list(dict.fromkeys([*owned_popups, *reversed(children), self.host]))
+
+    def can_invoke(self, hwnd):
+        foreground = self.foreground()
+        return (self.native.pid(self.host) == self.host_pid and self.native.pid(hwnd) in self.pids
+                and self.native.visible(hwnd) and (foreground in (self.host, hwnd) or (
+                    self.native.pid(foreground) in self.pids
+                    and self.root_owner(foreground, GA_ROOTOWNER) == self.host)))
+
+
+@contextmanager
+def automation_client():
+    ole = ctypes.WinDLL("ole32")
+    initialize = bind(ole, "CoInitializeEx", Long, Pointer, UInt)
+    uninitialize = bind(ole, "CoUninitialize", None)
+    create = bind(ole, "CoCreateInstance", Long, Pointer, Pointer, UInt, Pointer, ctypes.POINTER(Pointer))
+    check(initialize(None, 0), "Initialize the fixture UIA client in an MTA", (S_OK, S_FALSE))
+    try:
+        automation = Pointer()
+        check(create(guid(CLSID_CUI_AUTOMATION8), None, 1, guid(IID_UI_AUTOMATION2), byref(automation)),
+              "Create the native UIA client")
+        with reference(automation, "Native UIA client"):
+            check(method(automation, 59, w.BOOL)(automation, False), "Disable implicit UIA focus changes")
+            check(method(automation, 61, w.DWORD)(automation, 500), "Set the UIA connection timeout")
+            check(method(automation, 63, w.DWORD)(automation, 1400), "Set the UIA transaction timeout")
+            yield automation
+    finally:
+        uninitialize()
+
+
+def cached_property(element, slot, ctype):
+    output = ctype()
+    check(method(element, slot, ctypes.POINTER(ctype))(element, byref(output)), "Read cached prompt metadata")
+    return output.value
+
+
+class PromptAutomation:
+    def __init__(self, automation):
+        self.automation = automation
+        strings = ctypes.WinDLL("oleaut32")
+        self.free = bind(strings, "SysFreeString", None, Pointer)
+
+    def name(self, element):
+        string = cached_property(element, GET_CACHED_NAME, Pointer)
+        try:
+            return " ".join(ctypes.wstring_at(string).split()) if string else ""
+        finally:
+            self.free(string)
+
+    def choices(self, root, references):
+        pending = [root]
+        actions = []
+        heading_seen = False
+        visited = 0
+        while pending:
+            visited += 1
+            require(visited <= 128, "The cached fixture prompt scope exceeded its node budget")
+            element = pending.pop()
+            if not cached_property(element, GET_CACHED_OFFSCREEN, w.BOOL):
+                name = self.name(element)
+                heading_seen |= bool(HEADING.fullmatch(name))
+                if (name.casefold() in SAVE and cached_property(element, GET_CACHED_CONTROL_TYPE, Long) == UIA_BUTTON
+                        and cached_property(element, GET_CACHED_ENABLED, w.BOOL)):
+                    actions.append(element)
+            children = Pointer()
+            check(method(element, GET_CACHED_CHILDREN, ctypes.POINTER(Pointer))(element, byref(children)),
+                  "Read cached prompt children")
+            if children.value:
+                with reference(children, "Cached prompt children"):
+                    count = cached_property(children, 3, ctypes.c_int)
+                    require(0 <= count <= 128 - visited - len(pending), "The cached prompt contains too many children")
+                    for index in range(count):
+                        child = Pointer()
+                        check(method(children, 4, ctypes.c_int, ctypes.POINTER(Pointer))(
+                            children, index, byref(child)), "Read a cached prompt child")
+                        pending.append(references.enter_context(reference(child, "Cached prompt child")))
+        return heading_seen, actions
+
+    def invoke(self, hwnd, verify):
+        with ExitStack() as references:
+            root = Pointer()
+            check(method(self.automation, 6, w.HWND, ctypes.POINTER(Pointer))(
+                self.automation, hwnd, byref(root)), "Get UIA element for the owned window")
+            references.enter_context(reference(root, "Owned window UIA element"))
+            request = Pointer()
+            check(method(self.automation, 20, ctypes.POINTER(Pointer))(
+                self.automation, byref(request)), "Create a prompt metadata cache")
+            references.enter_context(reference(request, "Prompt metadata cache"))
+            for prop in (UIA_NAME, UIA_CONTROL_TYPE, UIA_ENABLED, UIA_OFFSCREEN):
+                check(method(request, 3, Long)(request, prop), "Add a prompt metadata property to the cache")
+            check(method(request, 7, Long)(request, TREE_ELEMENT_AND_DESCENDANTS), "Set the owned prompt scope")
+            cached = Pointer()
+            check(method(root, 9, Pointer, ctypes.POINTER(Pointer))(
+                root, request, byref(cached)), "Cache the owned window's prompt metadata")
+            references.enter_context(reference(cached, "Cached owned window scope"))
+            heading_seen, actions = self.choices(cached, references)
+            if not heading_seen or len(actions) != 1:
+                return False, heading_seen, bool(actions)
+
+            require(verify(hwnd), "The credential fixture lost the owned prompt before Save")
+            action = actions[0]
+            pattern = Pointer()
+            check(method(action, 14, Long, Pointer, ctypes.POINTER(Pointer))(
+                action, UIA_INVOKE_PATTERN, guid(IID_INVOKE_PATTERN), byref(pattern)), "Get the prompt's Save action")
+            with reference(pattern, "Prompt Save action"):
+                check(method(pattern, 3)(pattern), "Invoke the owned WebView2 Save action")
+            return True, True, True
+
+
+def inspect_prompt(results, hwnd, host_pid, broker_pid):
+    try:
+        with automation_client() as automation:
+            windows = PromptWindows(hwnd, host_pid, broker_pid)
+            inspector = PromptAutomation(automation)
+            deadline = time.monotonic() + QUERY_SECONDS
+            inspected, failed = set(), set()
+            heading_seen = action_seen = False
+            error = "none"
+            while time.monotonic() < deadline:
+                for root in windows.roots():
+                    if time.monotonic() >= deadline:
+                        break
+                    results.send(("searching", f"cached scopes {len(inspected)}, provider errors {len(failed)}, "
+                                               f"prompt heading {heading_seen}, Save action {action_seen}; {error}"))
+                    try:
+                        invoked, heading, action = inspector.invoke(root, windows.can_invoke)
+                        inspected.add(root)
+                        heading_seen |= heading
+                        action_seen |= action
+                    except SmokeFailure as failure:
+                        failed.add(root)
+                        error = str(failure)
+                        continue
+                    if invoked:
+                        results.send(("invoked", ""))
+                        return
+                time.sleep(0.12)
+            results.send(("failed", f"cached scopes {len(inspected)}, provider errors {len(failed)}, "
+                         f"prompt heading {heading_seen}, Save action {action_seen}; {error}"))
+    except (OSError, SmokeFailure) as error:
+        results.send(("failed", str(error)))
+    finally:
+        results.close()
+
+
+def save_prompt(hwnd, host_pid, broker_pid):
+    # A provider can still stall COM; isolate it from the trusted fixture driver.
+    context = multiprocessing.get_context("spawn")
+    incoming, outgoing = context.Pipe(duplex=False)
+    worker = context.Process(target=inspect_prompt, args=(outgoing, hwnd, host_pid, broker_pid))
+    with incoming, outgoing:
+        worker.start()
+        outgoing.close()
+        try:
+            deadline = time.monotonic() + QUERY_SECONDS + 6
+            detail = "Native UIA worker returned no fixture diagnostics"
+            while incoming.poll(max(0, deadline - time.monotonic())):
+                try:
+                    result, detail = incoming.recv()
+                except EOFError:
+                    break
+                if result == "invoked":
+                    return "save invoked"
+                if result == "failed":
+                    raise SmokeFailure(f"The WebView2 Save prompt could not be invoked. {detail}.")
+            raise SmokeFailure(f"The native WebView2 Save prompt search ended without confirmation. {detail}.")
+        finally:
+            worker.join(timeout=1)
+            if worker.is_alive():
+                worker.terminate()
+                worker.join(timeout=4)

@@ -18,7 +18,7 @@ import time
 from urllib.parse import urlencode
 
 from credential_storage_live import CredentialRun
-from features import powershell
+from hosted_credential_prompt import save_prompt
 from hosted_display import Preferences, hosted
 from keyboard_nav import GuiThreadInfo
 from msaa_live import require
@@ -276,102 +276,6 @@ def enter_field(fixture, keyboard, owner, hwnd, field, text):
     raise SmokeFailure(f"The fixture did not confirm trusted focus on the {field} field")
 
 
-def save_prompt(hwnd, host_pid, browser_pid):
-    # UIA may expose the prompt beneath the host or as a top-level window
-    # owned by the fresh seed process or its WebView2 browser process.
-    script = r"""
-$ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
-$hostWindow = [Windows.Automation.AutomationElement]::FromHandle([IntPtr]__HWND__)
-$desktop = [Windows.Automation.AutomationElement]::RootElement
-$processProperty = [Windows.Automation.AutomationElement]::ProcessIdProperty
-$knownPids = @([int]__HOST_PID__, [int]__BROWSER_PID__)
-$button = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::Button)
-$descendants = [Windows.Automation.TreeScope]::Descendants
-$walker = [Windows.Automation.TreeWalker]::RawViewWalker
-$heading = '(?i)^(save (?:this )?password\??|would you like to save (?:this|your) password\??|microsoft edge will save and fill your password\b.*)$'
-$save = @('Save', 'Save password')
-$rootsSeen = 0
-$saveSeen = $false
-$headingSeen = $false
-$invokeExposed = $false
-$timer = [Diagnostics.Stopwatch]::StartNew()
-do {
-    $roots = @($hostWindow)
-    foreach ($pidToCheck in $knownPids) {
-        $process = [Windows.Automation.PropertyCondition]::new($processProperty, $pidToCheck)
-        foreach ($popup in $desktop.FindAll([Windows.Automation.TreeScope]::Children, $process)) {
-            try {
-                if ($popup.Current.NativeWindowHandle -and $popup.Current.NativeWindowHandle -ne __HWND__ -and
-                        -not $popup.Current.IsOffscreen) { $roots += $popup }
-            } catch [Windows.Automation.ElementNotAvailableException] {}
-        }
-    }
-    $rootsSeen = [Math]::Max($rootsSeen, $roots.Count)
-    foreach ($root in $roots) {
-        try {
-            foreach ($action in $root.FindAll($descendants, $button)) {
-                $control = $action.Current
-                if ($control.IsOffscreen -or -not $control.IsEnabled -or $save -notcontains $control.Name) { continue }
-                $saveSeen = $true
-                $group = $walker.GetParent($action)
-                for ($depth = 0; $group -and $depth -lt 10; $depth++) {
-                    $labels = @($group.Current.Name)
-                    $child = $walker.GetFirstChild($group)
-                    for ($index = 0; $child -and $index -lt 40; $index++) {
-                        if (-not $child.Equals($action) -and -not $child.Current.IsOffscreen) {
-                            $labels += $child.Current.Name
-                        }
-                        $child = $walker.GetNextSibling($child)
-                    }
-                    if ($labels -match $heading) {
-                        $headingSeen = $true
-                        $invoke = $null
-                        if ($action.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern, [ref]$invoke)) {
-                            $invokeExposed = $true
-                            $invoke.Invoke()
-                            Write-Output 'save invoked'
-                            exit
-                        }
-                    }
-                    if ($group.Equals($root)) { break }
-                    $group = $walker.GetParent($group)
-                }
-            }
-        } catch [Windows.Automation.ElementNotAvailableException] {}
-    }
-    Start-Sleep -Milliseconds 120
-} while ($timer.ElapsedMilliseconds -lt 6500)
-[Console]::Out.WriteLine("Astra UIA diagnostic: WebView2 save prompt not invoked. Roots: $rootsSeen. Visible save action: $saveSeen. Nearby prompt heading: $headingSeen. Invoke available: $invokeExposed.")
-exit 1
-"""
-    return run_uia("Find and invoke the WebView2 save prompt",
-                   script.replace("__HWND__", str(hwnd)).replace("__HOST_PID__", str(host_pid))
-                   .replace("__BROWSER_PID__", str(browser_pid)))
-
-
-def run_uia(operation, script):
-    # Encoded commands can marshal stderr as CLIXML. Emit only fixture-controlled
-    # diagnostics to stdout, without exception messages or UI Automation values.
-    marker = "Astra UIA diagnostic: "
-    wrapper = "try {\n" + script + """
-} catch {
-    [Console]::Out.WriteLine("Astra UIA diagnostic: $($_.Exception.GetType().Name) at script line $($_.InvocationInfo.ScriptLineNumber).")
-    exit 1
-}
-"""
-    try:
-        return powershell(wrapper).strip()
-    except subprocess.TimeoutExpired as error:
-        raise SmokeFailure(f"{operation} timed out.") from error
-    except subprocess.CalledProcessError as error:
-        detail = next(
-            (line.removeprefix(marker) for line in (error.stdout or "").splitlines() if line.startswith(marker)),
-            "UI Automation returned no scoped diagnostic.",
-        )
-        raise SmokeFailure(f"{operation} failed ({error.returncode}). {detail[:220]}") from error
-
-
 def owned_seed_window(native, child):
     matches = []
 
@@ -402,7 +306,7 @@ def broker_lifetime(pid):
         close(handle)
 
 
-def seed(helper, data, out, fixture, keyboard):
+def seed(helper, data, out, fixture, keyboard, checks):
     native = Native()
     environment = dict(os.environ, ASTRA_CREDENTIAL_FIXTURE_ROOT=str(data))
     log = out / "seed-host.log"
@@ -446,6 +350,7 @@ def seed(helper, data, out, fixture, keyboard):
                 time.sleep(0.1)
             else:
                 raise SmokeFailure("The trusted synthetic sign-in or its success document was not observed")
+            checks["trusted_submit"] = "Native input submitted the exact synthetic login and displayed the success page."
             broker_pid = int(ready[1])
             with broker_lifetime(broker_pid) as broker_closed:
                 require(save_prompt(hwnd, child.pid, broker_pid) == "save invoked",
@@ -523,7 +428,7 @@ def main():
             with run.start(label="initialize"):
                 pass
             evidence["stage"] = "WebView2 synthetic save"
-            seed(helper, data, out, fixture, keyboard)
+            seed(helper, data, out, fixture, keyboard, checks)
             checks["seed"] = "WebView2 Save invoked after one trusted loopback submission, then the seeding broker exited."
             evidence["stage"] = "autofill after restart"
             with run.start(label="before-removal"):

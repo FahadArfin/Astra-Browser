@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 
-from address_ops_live import ADDRESS_CONTROL, EM_GETSEL, EM_SETSEL, PROFILE_ENV
+from address_ops_live import ADDRESS_CONTROL, EM_GETSEL, PROFILE_ENV
 from address_ops_live import WM_COPY, WM_CUT, WM_PASTE, AddressRun, StationBrowser
 from address_ops_live import job_exit_code, launch_desktop_job
 from hosted_clipboard import HOSTED_CLIPBOARD, require_hosted_candidate
@@ -72,8 +72,7 @@ class NativeAddressClipboardRun(AddressRun):
 
     def prepare_selection(self, token, start, end):
         self.edit_text(PREFIX + token + SUFFIX)
-        self.scalar(self.edit, EM_SETSEL, start, end)
-        self.assert_selection(start, end)
+        self.select_address(start, end)
 
     def check_roundtrip(self, name, text, message, menu_label=None):
         start = utf16_length(PREFIX)

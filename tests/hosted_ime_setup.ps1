@@ -4,7 +4,7 @@ $ErrorActionPreference = 'Stop'
 if ($env:ASTRA_DESKTOP_SCOPE -cne 'ime' -or $env:GITHUB_ACTIONS -cne 'true' -or
     $env:GITHUB_EVENT_NAME -cne 'workflow_dispatch' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
     $env:GITHUB_WORKFLOW_REF -cne 'FahadArfin/Astra-Browser/.github/workflows/windows-desktop.yml@refs/heads/main' -or
-    $env:ImageOS -cne 'win25') { throw 'Japanese IME setup requires the opt-in hosted Windows job.' }
+    $env:ImageOS -cnotin @('win25', 'win25-vs2026')) { throw 'Japanese IME setup requires the opt-in hosted Windows job.' }
 $machine = Get-CimInstance Win32_ComputerSystem
 $os = Get-CimInstance Win32_OperatingSystem
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()

@@ -146,8 +146,9 @@ class Preferences:
     def set_contrast(self, state):
         # An empty buffer is the original default when the fresh account has no scheme.
         scheme = ctypes.create_unicode_buffer(state.scheme or "")
+        # Preserve the captured flags when round-tripping the session setting.
         info = HighContrast(size=ctypes.sizeof(HighContrast),
-                            flags=state.flags & ~(HCF_HOTKEYAVAILABLE | HCF_OPTION_NOTHEMECHANGE),
+                            flags=state.flags & ~HCF_OPTION_NOTHEMECHANGE,
                             scheme=ctypes.cast(scheme, ctypes.c_void_p))
         self.spi("SPI_SETHIGHCONTRAST", SPI_SETHIGHCONTRAST, info.size, ctypes.byref(info), SPIF_SENDCHANGE)
 
@@ -238,6 +239,24 @@ def wait_for_appearance(read, expected, description):
     raise Unavailable(f"Windows did not settle on {description}: {observed!r}")
 
 
+def restored_contrast_matches(original, current, installed_scheme):
+    if current == original:
+        return True
+    if original.enabled or current.enabled:
+        return False
+
+    # HCF_HOTKEYAVAILABLE is a read-only capability. On the disposable server
+    # session it can disappear after SPI_SETHIGHCONTRAST. The writable hotkey
+    # bits and the stored Flags registry value must still be restored.
+    same_flags = current.flags in (original.flags, original.flags & ~HCF_HOTKEYAVAILABLE)
+    # Toggling contrast can resolve an unnamed session default to the installed
+    # scheme. The callers independently require the persisted scheme to match.
+    same_scheme = current.scheme == original.scheme or (
+        original.scheme is None and current.scheme == installed_scheme
+    )
+    return same_flags and same_scheme
+
+
 def verify_contrast_theme(settings, probe, result):
     # A fresh runner can expose no default scheme. Keep that preference intact
     # and use the installed theme's colors for the temporary native palette.
@@ -309,12 +328,18 @@ def verify_contrast_theme(settings, probe, result):
                                   "scheme": contrast.scheme, "palette": settings.palette(ACCESSIBILITY_PALETTE),
                                   "animation_effects": settings.animation()}
                     result["native_after_restore"] = appearance
+                    result["contrast_readback_exact"] = contrast == before[0]
                     result["theme_restored"] = registered_theme().resolve(strict=True) == original
                     result["registry_restored"] = saved_contrast_schemes(key) == schemes
-                    return appearance, result["theme_restored"], result["registry_restored"]
+                    appearance_restored = (
+                        restored_contrast_matches(before[0], contrast, scheme)
+                        and appearance["palette"] == before[1]
+                        and appearance["animation_effects"] == before_animation
+                    )
+                    return appearance_restored, result["theme_restored"], result["registry_restored"]
 
-                wait_for_appearance(read_restored, (result["native_original"], True, True),
-                                    "the original contrast flags, scheme, palette, animation and theme settings")
+                wait_for_appearance(read_restored, (True, True, True),
+                                    "the original contrast settings, palette, animation, theme and registry")
             except (OSError, RuntimeError, subprocess.SubprocessError) as error:
                 raise RuntimeError(f"Restoring the original Windows theme failed: {error}") from error
             result["restored"] = True

@@ -14,6 +14,10 @@ on:
         description: Check OLE, IME, NVDA, test protocol registration and synthetic password storage in separate VMs
         type: boolean
         default: false
+      verify_low_probe:
+        description: Verify the restricted-host fixture as a disposable standard Windows user
+        type: boolean
+        default: false
 permissions:
   actions: read
   contents: read
@@ -23,7 +27,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scope: ${{ fromJSON(format('["foreground","clipboard","edge"{0}{1}]', inputs.verify_display && ',"display","dpi"' || '', inputs.verify_desktop_extras && ',"drop","ime","screen-reader","protocol","credentials"' || '')) }}
+        scope: ${{ fromJSON(format('["foreground","clipboard","edge"{0}{1}{2}]', inputs.verify_display && ',"display","dpi"' || '', inputs.verify_desktop_extras && ',"drop","ime","screen-reader","protocol","credentials"' || '', inputs.verify_low_probe && ',"low-probe"' || '')) }}
     runs-on: ${{ matrix.scope == 'ime' && 'windows-2025' || 'windows-2022' }}
     timeout-minutes: ${{ matrix.scope == 'ime' && 12 || 8 }}
     defaults:
@@ -159,3 +163,31 @@ jobs:
             Get-Content -LiteralPath 'out/hosted-edge/hosted-edge-result.json'
           }
           exit $result
+      - name: Compile the reviewed restricted-host probe
+        if: matrix.scope == 'low-probe' && inputs.verify_low_probe
+        timeout-minutes: 3
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:ASTRA_BUILD_SHA256 -cnotmatch '^[a-f0-9]{64}$') { throw 'The exact candidate gate must complete first.' }
+          $sourceRevision = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $sourceRevision -cne $env:GITHUB_SHA) { throw 'Probe source revision mismatch.' }
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ($LASTEXITCODE -ne 0 -or -not $vs) { throw 'The x64 Visual C++ toolset is unavailable.' }
+          $developerShell = Join-Path $vs 'Common7/Tools/Launch-VsDevShell.ps1'
+          & $developerShell -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+          $build = (New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'astra-lowprobe')).FullName
+          $probe = Join-Path $build 'lowprobe.exe'
+          $object = Join-Path $build 'lowprobe.obj'
+          & cl.exe /nologo /std:c++17 /EHsc /W4 /MT "/Fe$probe" "/Fo$object" tests/hosted_lowprobe.cpp
+          if ($LASTEXITCODE -ne 0) { throw 'The restricted-host probe failed to compile.' }
+          $digest = (Get-FileHash -Algorithm SHA256 -LiteralPath $probe).Hash.ToLowerInvariant()
+          "ASTRA_LOWPROBE_SHA256=$digest" >> $env:GITHUB_ENV
+      - name: Verify the exact Astra executable under a standard Windows account
+        if: matrix.scope == 'low-probe' && inputs.verify_low_probe
+        timeout-minutes: 4
+        env:
+          ASTRA_DESKTOP_SCOPE: low-probe
+        run: |
+          $probe = Join-Path $env:RUNNER_TEMP 'astra-lowprobe/lowprobe.exe'
+          & ./tests/hosted_lowprobe.ps1 -Probe $probe

@@ -93,11 +93,30 @@ def open_native_tab(worker, window_id, index, timeout_ms):
     """Try the stock new-tab page and restore the selected fixture tab."""
     return worker.evaluate(
         """async ({windowId, index, timeout}) => {
-            const [selected] = await chrome.tabs.query({windowId, active: true});
+            const original = await chrome.tabs.query({});
+            const selected = original.find(tab => tab.windowId === windowId && tab.active);
             if (!selected) throw new Error('The native Edge new-tab fixture has no selected tab');
-            // Give Edge a foreground tab while its internal navigation commits.
-            const {id} = await chrome.tabs.create({windowId, index, active: true});
+            // Give Edge an active tab while its internal navigation commits.
+            let probe;
+            try {
+                probe = await chrome.tabs.create({windowId, index, active: true});
+            } catch (error) {
+                // A rejected create can only be omitted if the fixture still has the same tabs.
+                const remaining = await chrome.tabs.query({});
+                if (remaining.length !== original.length ||
+                    remaining.some(tab => !original.some(previous => previous.id === tab.id))) {
+                    throw error;
+                }
+                await chrome.tabs.update(selected.id, {active: true});
+                return {status: 'creation_rejected'};
+            }
+            const id = probe?.id;
+            if (!Number.isInteger(id) || original.some(tab => tab.id === id)) {
+                throw new Error('The Edge native probe did not return a new tab ID');
+            }
+            const findProbe = async () => (await chrome.tabs.query({})).find(tab => tab.id === id);
             const classify = (tab, active) => {
+                if (!tab) return 'closed';
                 if (tab.windowId !== windowId || tab.index !== index || tab.active !== active ||
                     tab.pinned || tab.groupId !== -1) return 'different_layout';
                 if (tab.url === 'edge://newtab' || tab.url === 'edge://newtab/') return 'observed';
@@ -109,14 +128,14 @@ def open_native_tab(worker, window_id, index, timeout_ms):
                 const deadline = performance.now() + timeout;
                 let status;
                 do {
-                    status = classify(await chrome.tabs.get(id), true);
-                    if (status === 'observed') break;
+                    status = classify(await findProbe(), true);
+                    if (status === 'observed' || status === 'closed') break;
                     await new Promise(resolve => setTimeout(resolve, 50));
                 } while (performance.now() < deadline);
                 if (status !== 'observed') return {status};
 
                 await chrome.tabs.update(selected.id, {active: true});
-                const tab = await chrome.tabs.get(id);
+                const tab = await findProbe();
                 status = classify(tab, false);
                 if (status !== 'observed') return {status};
                 keepTab = true;
@@ -124,7 +143,13 @@ def open_native_tab(worker, window_id, index, timeout_ms):
             } finally {
                 if (!keepTab) {
                     try {
-                        await chrome.tabs.remove(id);
+                        if (await findProbe()) {
+                            try {
+                                await chrome.tabs.remove(id);
+                            } catch (error) {
+                                if (await findProbe()) throw error;
+                            }
+                        }
                     } finally {
                         await chrome.tabs.update(selected.id, {active: true});
                     }
