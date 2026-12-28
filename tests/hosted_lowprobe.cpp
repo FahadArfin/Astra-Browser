@@ -22,6 +22,7 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #pragma comment(lib, "advapi32.lib")
@@ -581,37 +582,157 @@ struct WindowObservation {
     bool visible = false;
     bool frame_seen = false;
     bool dialog_seen = false;
-    bool startup_error = false;
+    bool frame_created = false;
+    bool dialog_created = false;
+    HWND startup_error = nullptr;
 };
 
 BOOL CALLBACK inspect_window(HWND window, LPARAM data) {
     auto& observation = *reinterpret_cast<WindowObservation*>(data);
     DWORD pid = 0;
     GetWindowThreadProcessId(window, &pid);
-    if (pid != observation.pid || !IsWindowVisible(window)) return TRUE;
-    wchar_t title[256]{}, window_class[64]{};
+    if (pid != observation.pid) return TRUE;
+    wchar_t window_class[64]{};
     if (!GetClassNameW(window, window_class, _countof(window_class))) return TRUE;
-    GetWindowTextW(window, title, _countof(title));
+    const bool visible = IsWindowVisible(window) != FALSE;
     if (std::wcscmp(window_class, L"AstraBrowserFrame") == 0) {
-        observation.frame_seen = true;
-        observation.visible |= observation.title == title;
+        observation.frame_created = true;
+        if (visible) {
+            wchar_t title[256]{};
+            GetWindowTextW(window, title, _countof(title));
+            observation.frame_seen = true;
+            observation.visible |= observation.title == title;
+        }
     } else if (std::wcscmp(window_class, L"#32770") == 0) {
-        observation.dialog_seen = true;
-        observation.startup_error |= std::wcscmp(title, L"Astra Browser") == 0 ||
-                                     std::wcscmp(title, L"Astra") == 0;
+        observation.dialog_created = true;
+        if (visible) {
+            wchar_t title[256]{};
+            GetWindowTextW(window, title, _countof(title));
+            observation.dialog_seen = true;
+            if (std::wcscmp(title, L"Astra Browser") == 0 || std::wcscmp(title, L"Astra") == 0) {
+                observation.startup_error = window;
+            }
+        }
     }
     return TRUE;
 }
 
-void report_startup(const Job& job, const Server& server, const WindowObservation& window) {
+bool ordinary_path(const std::wstring& path, bool directory) {
+    const DWORD attributes = GetFileAttributesW(path.c_str());
+    return attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+           ((attributes & FILE_ATTRIBUTE_DIRECTORY) != 0) == directory;
+}
+
+void report_profile_stage(const std::wstring& profile) {
+    // These disposable paths show how far native startup progressed before WebView2.
+    // Existence is diagnostic evidence only and never satisfies an acceptance check.
+    const auto profiles = profile + L"\\profiles";
+    const auto primary = profiles + L"\\Default";
+    const bool root = ordinary_path(profile + L"\\.astra-data-v1", false);
+    const bool default_dir = ordinary_path(profiles, true) && ordinary_path(primary, true);
+    const bool marker = default_dir && ordinary_path(primary + L"\\.astra-profile-v1", false);
+    const bool lock = default_dir && ordinary_path(primary + L"\\session.lock", false);
+    const bool database = default_dir && ordinary_path(primary + L"\\session.sqlite3", false);
+    std::wprintf(L"DIAG profile root %u default %u marker %u lock %u database %u\n",
+                 static_cast<unsigned>(root), static_cast<unsigned>(default_dir), static_cast<unsigned>(marker),
+                 static_cast<unsigned>(lock), static_cast<unsigned>(database));
+}
+
+void report_startup_dialog(HWND dialog, DWORD expected_pid) {
+    // The reviewed Astra detail dialog uses an edit control numbered 100.
+    // Read the message with a bounded wait and log only a fixed category.
+    DWORD dialog_pid = 0;
+    GetWindowThreadProcessId(dialog, &dialog_pid);
+    if (dialog_pid != expected_pid) return;
+    const HWND detail = GetDlgItem(dialog, 100);
+    DWORD detail_pid = 0;
+    if (!detail) {
+        progress(L"DIAG startup dialog unreadable");
+        return;
+    }
+    GetWindowThreadProcessId(detail, &detail_pid);
+    if (detail_pid != expected_pid || !IsChild(dialog, detail)) return;
+    wchar_t text[256]{};
+    DWORD_PTR length = 0;
+    if (!SendMessageTimeoutW(detail, WM_GETTEXT, _countof(text), reinterpret_cast<LPARAM>(text),
+                             SMTO_BLOCK | SMTO_ABORTIFHUNG, 200, &length) ||
+        length == 0 || length >= _countof(text)) {
+        progress(L"DIAG startup dialog unreadable");
+        return;
+    }
+    static constexpr std::pair<PCWSTR, PCWSTR> categories[] = {
+        {L"Astra could not protect the native process and token", L"host-object-policy"},
+        {L"Astra could not secure native module loading", L"host-loader-policy"},
+        {L"Astra could not verify its Windows launch token", L"host-launch-token"},
+        {L"Unable to set the Astra application identity", L"app-identity"},
+        {L"Could not register the browser frame", L"frame-registration"},
+        {L"Cannot access the Astra data folder", L"profile-access"},
+        {L"Cannot open session lock", L"session-lock-open"},
+        {L"Cannot lock profile session", L"session-lock-acquire"},
+        {L"Could not open the browser window", L"frame-creation"},
+        {L"WebView2 startup failed", L"webview2-startup"},
+        {L"WebView2 tab setup failed", L"webview2-tab-setup"},
+    };
+    for (const auto& [prefix, category] : categories) {
+        if (std::wcsncmp(text, prefix, std::wcslen(prefix)) == 0) {
+            std::wprintf(L"DIAG startup dialog %ls\n", category);
+            return;
+        }
+    }
+    progress(L"DIAG startup dialog other");
+}
+
+void report_primary_thread(HANDLE thread, DWORD thread_id, const WindowObservation& window) {
+    const HDESK desktop = GetThreadDesktop(thread_id);
+    wchar_t name[256]{};
+    DWORD returned = 0;
+    if (desktop && GetUserObjectInformationW(desktop, UOI_NAME, name, sizeof(name), &returned)) {
+        std::wprintf(L"DIAG thread desktop %ls\n", std::wcscmp(name, L"Fixture") == 0 ? L"fixture-name" : L"other-name");
+    } else {
+        std::wprintf(L"DIAG thread desktop error %lu\n", GetLastError());
+    }
+
+    FILETIME started{}, exited{}, kernel{}, user{};
+    if (GetThreadTimes(thread, &started, &exited, &kernel, &user)) {
+        const auto milliseconds = [](const FILETIME& time) {
+            ULARGE_INTEGER value{};
+            value.LowPart = time.dwLowDateTime;
+            value.HighPart = time.dwHighDateTime;
+            return value.QuadPart / 10000;
+        };
+        std::wprintf(L"DIAG thread cpu kernel-ms %llu user-ms %llu\n", milliseconds(kernel), milliseconds(user));
+    } else {
+        std::wprintf(L"DIAG thread cpu error %lu\n", GetLastError());
+    }
+
+    WindowObservation thread_windows{window.pid, window.title};
+    SetLastError(ERROR_SUCCESS);
+    const BOOL enumerated = EnumThreadWindows(thread_id, inspect_window, reinterpret_cast<LPARAM>(&thread_windows));
+    const DWORD error = enumerated ? ERROR_SUCCESS : GetLastError();
+    if (error) {
+        std::wprintf(L"DIAG thread windows error %lu\n", error);
+    } else {
+        std::wprintf(L"DIAG thread windows frame %u dialog %u\n",
+                     static_cast<unsigned>(thread_windows.frame_created), static_cast<unsigned>(thread_windows.dialog_created));
+    }
+    const HWND dialog = window.startup_error ? window.startup_error : thread_windows.startup_error;
+    if (dialog) report_startup_dialog(dialog, window.pid);
+}
+
+void report_startup(const Job& job, const Server& server, const WindowObservation& window,
+                    const PROCESS_INFORMATION& child, const std::wstring& profile) {
     std::wprintf(L"DIAG windows frame %u dialog %u\n", static_cast<unsigned>(window.frame_seen),
                  static_cast<unsigned>(window.dialog_seen));
+    std::wprintf(L"DIAG windows created frame %u dialog %u\n", static_cast<unsigned>(window.frame_created),
+                 static_cast<unsigned>(window.dialog_created));
     std::wprintf(L"DIAG loopback connections %u requests %u matching %u served %u\n",
                  server.connections, server.requests, server.matching_requests, static_cast<unsigned>(server.served));
     JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info{};
     if (QueryInformationJobObject(job.handle.value, JobObjectBasicAccountingInformation, &info, sizeof(info), nullptr)) {
         std::wprintf(L"DIAG job active %lu total %lu\n", info.ActiveProcesses, info.TotalProcesses);
     }
+    report_profile_stage(profile);
+    report_primary_thread(child.hThread, child.dwThreadId, window);
     std::fflush(stdout);
 }
 
@@ -873,6 +994,9 @@ void run(PCWSTR executable, PCWSTR scratch) {
     auto station_attributes = station_security.attributes();
     const HWINSTA original = GetProcessWindowStation();
     require(original != nullptr, L"get launcher window station");
+    const DWORD launcher_thread = GetCurrentThreadId();
+    const HDESK original_desktop = GetThreadDesktop(launcher_thread);
+    require(original_desktop != nullptr, L"get launcher desktop");
     // A standard account can ask Windows for a station named after its logon session.
     // Reject reuse, including a station already attached by a noninteractive launcher.
     Station station{CreateWindowStationW(nullptr, CWF_CREATE_ONLY, WINSTA_ALL_ACCESS, &station_attributes)};
@@ -889,6 +1013,9 @@ void run(PCWSTR executable, PCWSTR scratch) {
     Desktop desktop{CreateDesktopW(L"Fixture", nullptr, nullptr, 0, GENERIC_ALL, &station_attributes)};
     const DWORD desktop_error = GetLastError();
     require(SetProcessWindowStation(original), L"restore launcher window station");
+    if (GetThreadDesktop(launcher_thread) != original_desktop) {
+        require(SetThreadDesktop(original_desktop), L"restore launcher desktop");
+    }
     SetLastError(desktop_error);
     require(desktop.value != nullptr, L"create private desktop");
     std::wstring desktop_path = std::wstring(station_name) + L"\\Fixture";
@@ -958,7 +1085,7 @@ void run(PCWSTR executable, PCWSTR scratch) {
         if (state == WAIT_OBJECT_0) {
             DWORD status = 0;
             require(GetExitCodeProcess(process.value, &status), L"read Astra startup exit code");
-            report_startup(job, server, window);
+            report_startup(job, server, window, child, profile);
             throw Failure{L"Astra exited before live evidence", status};
         }
         require(state == WAIT_TIMEOUT, L"check Astra liveness while observing fixture");
@@ -968,7 +1095,7 @@ void run(PCWSTR executable, PCWSTR scratch) {
         const BOOL enumerated = EnumDesktopWindows(desktop.value, inspect_window, reinterpret_cast<LPARAM>(&window));
         require(enumerated || GetLastError() == ERROR_SUCCESS, L"enumerate only the disposable desktop");
         if (window.startup_error) {
-            report_startup(job, server, window);
+            report_startup(job, server, window, child, profile);
             throw Failure{L"Astra displayed a startup or runtime error on the private desktop", ERROR_INVALID_DATA};
         }
         if (!server.served || !window.visible) continue;
@@ -983,9 +1110,10 @@ void run(PCWSTR executable, PCWSTR scratch) {
             return;
         }
     }
-    report_startup(job, server, window);
+    report_startup(job, server, window, child, profile);
     if (script_observed) throw Failure{L"wait for complete live runtime job and token evidence", WAIT_TIMEOUT};
     if (server.served) throw Failure{L"wait for the scripted Astra caption", WAIT_TIMEOUT};
+    if (!window.frame_seen) throw Failure{L"wait for a visible Astra frame on the fixture desktop", WAIT_TIMEOUT};
     throw Failure{L"wait for first fixture HTTP request", WAIT_TIMEOUT};
 }
 }

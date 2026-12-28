@@ -327,11 +327,16 @@ class AddressRun(FeatureRun):
             menu = self.wait(f"Astra {submenu!r} submenu", lambda: self.popup_window(exclude=main))
         if item is not None:
             self.isolated.window_thread(self.browser, menu)
-            handle, labels = self.address_menu_items(menu)
+            # A frame submenu may include navigation, shortcuts and site actions.
+            # Keep the smaller bound for the native text edit context menu.
+            handle, labels = self.address_menu_items(menu, max_items=64)
             if submenu:
                 assert_equal(handle, expected_submenu, f"Native popup handle for {submenu!r}")
             # The frame menu appends the configured shortcut after a tab.
             captions = [label.partition("\t")[0] for label in labels]
+            if submenu == "&Page":
+                for action in ("Go bac&k", "Go for&ward", "&Home"):
+                    assert_equal(captions.count(action), 1, f"Native navigation command {action!r}")
             assert_equal(captions.count(item), 1, f"Native menu occurrences of {item!r} in {labels!r}")
             item_state = bind(self.isolated.user, "GetMenuState", w.UINT, w.HMENU, w.UINT, w.UINT)
             state = item_state(handle, captions.index(item), MF_BYPOSITION)

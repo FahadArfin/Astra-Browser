@@ -105,7 +105,11 @@ async function run() {
         await reject('frame_scope_guard', () => seek(id, 'embed', false, [[5, 7, 16]], null),
             'page_changed');
     }
+    stage = 'media';
     document.body.append(media);
+    // Adoption from inert template content can leave the frame's initial
+    // resource selection deferred. Begin loading while keeping it paused.
+    video.load();
     await until(() => video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA &&
         video.videoWidth === 320 && video.videoHeight === 180 && close(video.duration, 16) &&
         video.seekable.length === 1 && video.seekable.start(0) <= 0.075 &&
@@ -160,6 +164,10 @@ function report(data) {
 }
 
 run().catch(error => ({ status: 'failed', stage,
+    media: { ready: video.readyState, network: video.networkState, failure: video.error?.code ?? null,
+        duration: video.duration, width: video.videoWidth, height: video.videoHeight,
+        ranges: Array.from({length: video.seekable.length}, (_, i) =>
+            [video.seekable.start(i), video.seekable.end(i)]) },
     error: error instanceof FixtureError ? error.message : error.name, observations }))
     .then(data => {
         if (data) return report(data);

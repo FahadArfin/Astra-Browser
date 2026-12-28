@@ -709,9 +709,25 @@ $root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]__DIAL
 if ($root.Current.ProcessId -ne __OWNER__) {
     throw "The notification dialog's owning process changed."
 }
-$all = $root.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)
+# Read the owned dialog in one UIA request. Fetching each property over
+# a separate process boundary can outlast the Windows runner deadline.
+$cache = [Windows.Automation.CacheRequest]::new()
+foreach ($property in @(
+    [Windows.Automation.AutomationElement]::ProcessIdProperty,
+    [Windows.Automation.AutomationElement]::AutomationIdProperty,
+    [Windows.Automation.AutomationElement]::NameProperty,
+    [Windows.Automation.AutomationElement]::IsEnabledProperty,
+    [Windows.Automation.AutomationElement]::IsOffscreenProperty,
+    [Windows.Automation.AutomationElement]::ControlTypeProperty
+)) { $cache.Add($property) }
+$active = $cache.Activate()
+try {
+    $all = $root.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)
+} finally {
+    $active.Dispose()
+}
 $result = @(foreach ($item in $all) {
-    $node = $item.Current
+    $node = $item.Cached
     if ($node.ProcessId -eq __OWNER__ -and $node.Name) {
         @{id=$node.AutomationId; text=$node.Name; enabled=$node.IsEnabled;
           offscreen=$node.IsOffscreen; role=$node.ControlType.ProgrammaticName}
@@ -722,6 +738,8 @@ ConvertTo-Json -InputObject $result -Compress
             try:
                 entries = json.loads(powershell(script.replace("__DIALOG__", str(dialog))
                                                  .replace("__OWNER__", str(self.browser.process.pid))))
+            except subprocess.TimeoutExpired as error:
+                raise SmokeFailure("UI Automation timed out reading the owned notification dialog") from error
             except subprocess.CalledProcessError as error:
                 raise SmokeFailure(error.stderr.strip() or "Could not inspect the owned notification dialog") from error
             origin_seen = origin_seen or any(item["text"] == self.fixture.origin and not item["offscreen"]

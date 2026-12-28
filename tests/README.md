@@ -111,6 +111,12 @@ python -B tests/scroll_restore.py --exe dist/astra.exe --isolated-desktop --refl
 
 The media check requires two actively playing, muted videos in separate windows and a pause event from each after using the global menu. The feed check saves a vertical offset, restarts with a fresh WebView2 directory, then grows, collapses and regrows the document without issuing scroll commands on the restored page.
 
+To check playback while moving an Astra window between two extended Windows displays, run the following command with FFmpeg and libx264 available. It uses a private desktop and generates a silent 1080p60 clip. It checks the same video document on both screens and after returning, including the frame callbacks, playback position and window bounds. These checks cannot measure physical scanout.
+
+~~~powershell
+python -B tests/video_monitor_move.py --exe dist/astra.exe --out out/monitor-move
+~~~
+
 ## WebRust2 video measurements
 
 Run on Windows in separate output directories, one player at a time. Use the regular lightweight control for comparison, then the equivalent --webrust2-player URL with default JavaScript, --compact-js or --memory-saver. The latter two request experimental V8 settings. Check renderer switch counts separately from frame and memory measurements. The standalone command requires the independent WebRust2 Player build, not the Servo launcher.
@@ -118,6 +124,21 @@ Run on Windows in separate output directories, one player at a time. Use the reg
 ~~~powershell
 python -B tests/site_efficiency.py --exe dist/astra.exe --url https://www.twitch.tv/crittervision --webrust2-player --memory-saver --inspect-gpu --settle 12 --seconds 3 --out out/twitch-saver
 python -B tests/webrust2_standalone.py --exe dist/WebRust2/webrust2-player.exe --url https://www.twitch.tv/crittervision --settle 12 --seconds 3 --out out/standalone-twitch
+~~~
+
+## SponsorBlock playback
+
+Use the two local cases for manual and automatic seeking with a generated H.264 fixture. The second serves the player in a real loopback iframe. Both use the production seek script.
+
+~~~powershell
+python -B tests/sponsorblock_fixture_live.py --exe dist/astra.exe --out out/segments-watch
+python -B tests/sponsorblock_fixture_live.py --exe dist/astra.exe --out out/segments-frame --lightweight
+~~~
+
+For a public check, choose a public recording with a distinct Sponsor segment at least ten seconds long. The command contacts YouTube and shares a four-character hash prefix with SponsorBlock after testing the decline and consent prompts in a disposable profile. It starts the muted recording through its visible Play control, pauses and resumes that recording, and observes the time after native panel commands. An unavailable recording, sign-in gate or unfinished ad can leave this check inconclusive.
+
+~~~powershell
+python -B tests/sponsorblock_live.py --exe dist/astra.exe --out out/segments-public --video-id $publicId --direct-lightweight --verify-auto --allow-public-lookup
 ~~~
 
 ## Optional public media sampling

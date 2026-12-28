@@ -404,7 +404,7 @@ def provision_ime(powershell_path, report):
     evidence = report["setup"] = {}
     diagnostics = report["setup_diagnostics"] = {}
     phases = (
-        ("BasicTyping", "Japanese Basic Typing", 280),
+        ("BasicTyping", "Japanese Basic Typing", 390),
         ("Register", "Microsoft Japanese IME registration", 45),
     )
     with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"], ignore_cleanup_errors=True) as temporary:

@@ -188,9 +188,18 @@ try {
             'Suspended Astra host token, object labels and job verified.'
             'Observed the scripted Astra caption on the private desktop.'
         )
+        $diagnosticPattern = '^DIAG (' + (@(
+            'windows (created )?frame [01] dialog [01]'
+            'loopback connections [0-9]{1,10} requests [0-9]{1,10} matching [0-9]{1,10} served [01]'
+            'job active [0-9]{1,10} total [0-9]{1,10}'
+            'profile root [01] default [01] marker [01] lock [01] database [01]'
+            'thread desktop (fixture-name|other-name|error [0-9]{1,10})'
+            'thread cpu (kernel-ms [0-9]{1,20} user-ms [0-9]{1,20}|error [0-9]{1,10})'
+            'thread windows (frame [01] dialog [01]|error [0-9]{1,10})'
+            'startup dialog [a-z-]{1,32}'
+        ) -join '|') + ')$'
         foreach ($line in $lines) {
-            if ($line -cin $diagnostics -or
-                $line -cmatch '^DIAG (windows frame [01] dialog [01]|loopback connections [0-9]{1,10} requests [0-9]{1,10} matching [0-9]{1,10} served [01]|job active [0-9]{1,10} total [0-9]{1,10})$') {
+            if ($line -cin $diagnostics -or $line -cmatch $diagnosticPattern) {
                 Write-Host "Fixture $line"
             }
         }

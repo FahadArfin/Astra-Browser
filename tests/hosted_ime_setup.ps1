@@ -53,10 +53,13 @@ function Install-ImeCab {
             throw "The downloaded $Name failed verification."
         }
         # Leave time for the parent to collect diagnostics before its phase timeout.
-        $serviceBudget = [Math]::Min(230000L, 265000L - $phaseClock.ElapsedMilliseconds)
+        $serviceBudget = [Math]::Min(360000L, 375000L - $phaseClock.ElapsedMilliseconds)
         if ($serviceBudget -le 0) { throw "The phase deadline expired before servicing $Name." }
         [Console]::Error.WriteLine("Servicing the guest with the verified local CAB for $Name (${serviceBudget}ms limit).")
-        $arguments = "/Online /English /Add-Package /PackagePath:`"$path`" /NoRestart /LogPath:`"$log`" /LogLevel:2"
+        # Basic Typing is a monolithic language capability. Use the verified
+        # local source only, including when DISM looks for dependencies.
+        # https://learn.microsoft.com/windows-hardware/manufacture/desktop/dism-capabilities-package-servicing-command-line-options
+        $arguments = "/Online /English /Add-Capability /CapabilityName:Language.Basic~~~ja-JP~0.0.1.0 /Source:`"$scratch`" /LimitAccess /NoRestart /LogPath:`"$log`" /LogLevel:2"
         $dism = Start-Process -FilePath "$env:SystemRoot\System32\dism.exe" -ArgumentList $arguments `
             -RedirectStandardOutput $output -RedirectStandardError $errors -WindowStyle Hidden -PassThru
         try {

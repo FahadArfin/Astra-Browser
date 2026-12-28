@@ -71,7 +71,7 @@ WATCH_ROOT = "https://www.youtube.com/watch?v="
 WATCH_HOSTS = frozenset(("www.youtube.com", "youtube.com"))
 ASTRA_PLAYER_ROOT = "https://io.github.fahadarfin.astrabrowser/youtube/"
 YOUTUBE_EMBED_ROOT = "https://www.youtube.com/embed/"
-PLAYER_PREFLIGHT = r"""((id, url, generation = null, pause = false) => {
+PLAYER_PREFLIGHT = r"""((id, url, generation = null, pause = false, resumeAt = null) => {
     if (location.origin === 'https://accounts.google.com') return 'sign_in_required';
     if (location.origin === 'https://consent.youtube.com' ||
         location.origin === 'https://consent.google.com') return 'site_consent_required';
@@ -122,19 +122,63 @@ PLAYER_PREFLIGHT = r"""((id, url, generation = null, pause = false) => {
         metadata?.title && video?.readyState >= 1 &&
         video.videoWidth > 0 && video.seekable.length > 0 &&
         Number.isFinite(video.duration) && video.duration > 0) {
+        const dialog = [...document.querySelectorAll('[role=dialog],dialog[open]')].some(visible);
         if (pause) video.pause();
+        let resumed = false;
+        if (resumeAt !== null && generation !== null && !pause && !dialog &&
+            documentState.documentComplete && document.visibilityState === 'visible' &&
+            video.paused && !video.seeking && !video.ended &&
+            Math.abs(video.currentTime - resumeAt) < 0.5) {
+            // Resume the exact recording we paused. Only Astra's native
+            // segment commands may move the playback position.
+            video.play().catch(() => {});
+            resumed = !video.paused;
+        }
         let point;
-        for (const button of player.querySelectorAll('button.ytp-large-play-button, button.ytp-play-button')) {
+        let control = 'none';
+        const buttons = [...player.querySelectorAll(
+            '.ytp-large-play-button, .ytp-play-button, button[aria-label="Play"], ' +
+            'button[aria-label="Play (k)"], button[aria-label="Play video"]'
+        )];
+        // The newer official embed presents a single cued Play control as
+        // a sibling of #movie_player. The video itself sits offscreen.
+        const cue = embed && video.paused && document.elementFromPoint(
+            innerWidth / 2, innerHeight / 2
+        )?.closest('cued-overlay > button');
+        if (cue && document.querySelectorAll('cued-overlay > button').length === 1) {
+            buttons.push(cue);
+        }
+        for (const button of buttons) {
+            if (!button.matches('button, [role=button]') || button.disabled ||
+                button.getAttribute('aria-disabled') === 'true') continue;
             const bounds = button.getBoundingClientRect();
             if (bounds.width <= 0 || bounds.height <= 0) continue;
             const x = bounds.x + bounds.width / 2;
             const y = bounds.y + bounds.height / 2;
             if (button.contains(document.elementFromPoint(x, y))) {
                 point = {x, y};
+                control = button === cue ? 'cued_play' : 'play_button';
                 break;
             }
         }
+        // In the compact embed the controls may auto-hide. Use the visible
+        // video itself only when it is the actual, unobstructed hit target.
+        const box = video.getBoundingClientRect();
+        const x = box.x + box.width / 2, y = box.y + box.height / 2;
+        const hit = document.elementFromPoint(x, y);
+        if (!point && video.paused && box.width > 0 && box.height > 0 && hit === video) {
+            point = {x, y};
+            control = 'video';
+        }
         return observed('video_ready', {
+            layout: [innerWidth, innerHeight, player.clientWidth, player.clientHeight,
+                Math.round(box.x), Math.round(box.y), Math.round(box.width), Math.round(box.height)],
+            visible: document.visibilityState === 'visible',
+            dialog, resumed,
+            control, controls: buttons.length, center: hit === video ? 'video' :
+                !hit ? 'outside' : hit.closest('.ytp-cued-thumbnail-overlay, cued-overlay') ? 'poster' :
+                hit.closest('.ytp-large-play-button, .ytp-play-button') ? 'button' :
+                player.contains(hit) ? 'player' : 'covered',
             position: video.currentTime, duration: video.duration, paused: video.paused,
             seeking: video.seeking, point, documentComplete: documentState.documentComplete,
             documentGeneration: documentState.documentGeneration,
@@ -193,11 +237,11 @@ def native_playback_restriction(address):
 
 
 def observe_public_document(
-    probe, report, video_id, url, generation=None, *, pause=False, inspect_replacement=False,
+    probe, report, video_id, url, generation=None, *, pause=False, inspect_replacement=False, resume_at=None,
 ):
     # Inspect a candidate replacement without directing any player action.
     args = json.dumps((video_id, url, None if inspect_replacement else generation,
-                       pause and not inspect_replacement))
+                       pause and not inspect_replacement, None if inspect_replacement else resume_at))
     result = probe.evaluate(f"({PLAYER_PREFLIGHT})(...{args})")
     if isinstance(result, str):
         if result in BLOCKING_STATES:
@@ -367,7 +411,7 @@ class SponsorBrowser(MediaBrowser, MigrationBrowser):
     def jump(self, panel, report, button_id, label, *expected):
         button = self.control(panel, button_id)
         self.wait(f"{label} to be enabled", lambda: self.is_enabled(button))
-        if self.edit_text(button) != label:
+        if self.edit_text(button).replace("&", "") != label:
             raise SmokeFailure("The native SponsorBlock action had an unexpected label")
         self.post(panel, WM_COMMAND, button_id, button)
         status = self.control(panel, STATUS)
@@ -581,11 +625,11 @@ def exercise(browser, fixture, url, video_id, probe, attach, report, lookup_on_c
             report["observed_matching_native_watch_variant"] = True
         return matches
 
-    def current_document(*, pause=False, inspect_replacement=False):
+    def current_document(*, pause=False, inspect_replacement=False, resume_at=None):
         matches = native_document_matches()
         current = observe_public_document(
             probe, report, video_id, document_url, generation, pause=pause and matches,
-            inspect_replacement=inspect_replacement,
+            inspect_replacement=inspect_replacement, resume_at=resume_at if matches else None,
         )
         if not matches and generation is not None:
             raise SmokeFailure("The native address changed during the public check")
@@ -654,13 +698,15 @@ def exercise(browser, fixture, url, video_id, probe, attach, report, lookup_on_c
             report["last_recording_state"] = {
                 "paused": current["paused"], "seeking": current["seeking"],
                 "position_seconds": round(current["position"], 3),
-                "play_button_visible": bool(current.get("point")),
+                "play_control": current["control"], "player_center": current["center"],
+                "play_controls_found": current["controls"], "layout": current["layout"],
+                "visible": current["visible"], "dialog": current["dialog"],
                 "duration_seconds": round(current["duration"], 3),
             }
-            if current["paused"] and not play_requested and current.get("point"):
+            if current["paused"] and not current["dialog"] and not play_requested and current.get("point"):
                 click_public_play(probe, current["point"])
                 play_requested = True
-                report["clicked_public_play_button"] = True
+                report["requested_play_through"] = current["control"]
             if not current["documentComplete"] or current["paused"] or current["seeking"]:
                 stable = None
                 return None
@@ -773,12 +819,13 @@ def exercise(browser, fixture, url, video_id, probe, attach, report, lookup_on_c
             browser.edit_text(status_field) ==
             "Automatically skipping the checked categories while this panel is open."
         ))
-        # The native checkbox can change focus and hide the video controls.
-        # Resolve the visible control after the checkbox has acknowledged.
-        play_point = browser.wait("the paused recording’s visible Play control", lambda: (
-            (paused() or {}).get("point")
-        ))
-        click_public_play(probe, play_point)
+        report["stage"] = "resume_for_automatic_skip"
+        # The public recording was started through the real Play control and
+        # paused by the fixture. Pair pause() with play() in the same document.
+        resumed = current_document(resume_at=report["restored_position_seconds"])
+        if not resumed or not (resumed.get("playback") or {}).get("resumed"):
+            raise SmokeFailure("The same paused recording could not resume")
+        report["stage"] = "automatic_result"
         browser.wait("the native automatic skip result", lambda: (
             browser.edit_text(status_field) ==
             "Automatically skipped to the end of the highlighted segment."
