@@ -651,6 +651,10 @@ def observe(job, args, report, fixtures, companion_url, *, player_host=None):
             or not runner.wait_for(lambda: not popup(), 2)
         ):
             raise RuntimeError("Unable to mute the owned page")
+        # The popup can disappear before Windows has restored focus to
+        # the frame. Avoid losing the first diagnostics shortcut.
+        if args.isolated_desktop:
+            time.sleep(0.5)
         initial = report["before_play"] = browser.diagnostics(args, "before-play")
         if args.isolated_desktop and initial.get("error") == "dialog timeout":
             report["pre_play_timeout"] = initial
@@ -816,7 +820,17 @@ def run(args, report, desktop=None):
                     if args.extra_tabs:
                         report["extra_tabs_loaded"] = len(fixtures.matching(urls, job.started))
                 finally:
-                    report["graceful_exit"] = job.graceful_exit("Astra", 4)
+                    # Private WebView2 profiles may release file handles after the
+                    # visible window closes. Keep shutdown outside the sample.
+                    closing = time.monotonic()
+                    report["graceful_exit"] = job.graceful_exit("Astra", 12 if webrust2_player else 4)
+                    report["shutdown_seconds"] = round(time.monotonic() - closing, 3)
+                    if not report["graceful_exit"] and webrust2_player:
+                        pids = job.pids()
+                        report["remaining_images"] = job.api.image_names(pids)
+                        report["remaining_windows"] = [
+                            job.api.class_name(hwnd) for hwnd in job.api.windows(pids)
+                        ]
     finally:
         report["profile_removed"] = runner.remove_profile(profile)
 

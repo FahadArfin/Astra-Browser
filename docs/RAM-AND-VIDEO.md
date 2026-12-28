@@ -2,6 +2,42 @@
 
 Astra uses a native Rust window and WebView2 Evergreen for web content. An empty start page can avoid launching a renderer. Opening a site starts a [browser process group](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/process-model) with a browser broker, renderer processes, GPU services and utility processes. Site isolation can put frames from one page in different processes. One tab does not imply one renderer.
 
+## Astra 0.1.14 and WebRust2 Player
+
+For Twitch, try the private player with the experimental memory saver. For YouTube start with defaults. Click Play if necessary. Use plain public links without extra query parameters. URLs are visible in process arguments.
+
+~~~powershell
+./astra.exe --webrust2-player 'https://www.twitch.tv/crittervision' --memory-saver
+./astra.exe --webrust2-player 'https://www.youtube.com/watch?v=8aGhZQkoFbQ'
+~~~
+
+These launch one fresh player without a restored session. From a running browser, **Tools → Open in WebRust2** also offers the streaming player for recognized links. The CLI avoids retaining other open tabs. The [standalone download](https://github.com/FahadArfin/WebRust2/releases/tag/player-v0.1.0) needs no Astra or Servo installation.
+
+### What changed in RAM
+
+Astra's Windows x64 release ran on an isolated desktop with real WebView2 windows. Each row uses a fresh session with a three-second sampling window. The total is median private working set for the entire job. Renderer and GPU process figures are separate snapshots taken immediately afterward. They are system RAM, in MiB. The GPU process still needs CPU-side objects, command buffers, metadata and driver allocations.
+
+| Astra player | Setting | Total MiB | Renderers MiB | GPU process MiB | CPU | Frames advanced |
+|---|---|---:|---:|---:|---:|---:|
+| Twitch 1080p H.264 | Default | 386.4 | 229.6 | 73.1 | 1.85% | 112 |
+| Twitch 1080p H.264 | Memory saver | 320.3 | 177.8 | 65.3 | 2.92% | 114 |
+| YouTube 720p AV1 | Default | 207.1 | 86.9 | 68.7 | 1.17% | 93 |
+| YouTube 720p AV1 | Memory saver | 214.1 | 91.2 | 69.9 | 1.56% | 93 |
+
+The player reported D3D11 hardware decoding and direct NV12 texture binding on both services. No additional dropped frames appeared in the four intervals. Direct texture binding does not prove end-to-end zero-copy presentation. The runtime controls frame queues. Drivers and Windows decide which graphics allocations remain resident in VRAM. Moving JavaScript heaps, the DOM or the browser broker to VRAM is outside this interface.
+
+Memory saver requests both V8 size optimization and memory saver mode. All four Twitch renderers and both YouTube renderers carried both switches in the respective saver runs. The standard controls carried neither. The flags do not impose a hard limit. Twitch used 66.1 MiB less in this pair, including a 51.8 MiB lower renderer snapshot. YouTube used 7.0 MiB more. Both CPU samples increased. Single short pairs cannot establish repeatability or long-session savings. The Twitch live content changed between runs. System RAM load was 74–76 percent.
+
+Three runs missed the harness's four-second shutdown deadline after measurement. Two initial Twitch controls timed out verifying mute and were excluded. After allowing the menu to finish closing and extending the shutdown allowance, the Twitch control exited normally in 11.8 seconds. Disposable site profiles were removed.
+
+### Standalone host
+
+[WebRust2 Player 0.1.0](https://github.com/FahadArfin/WebRust2/blob/player-v0.1.0/player/README.md) runs the shared official embed with WebView2 in one Rust window. Compact JavaScript is on by default. At 720p Twitch measured 326.2 MiB with compact JavaScript versus 350.9 MiB with --standard-js. YouTube measured 208.5 MiB at 720p versus 214.1 MiB at 480p. YouTube selected different qualities, so the pair does not measure the effect of the flag. All four sampled standalone sessions showed frame progress, closed normally and removed their profiles. These runs requested D3D11 without inspecting the decoder. The standalone and integrated runs differ in window size and startup policy.
+
+### Native Servo
+
+The [direct Servo developer build](https://github.com/FahadArfin/WebRust2/actions/runs/52215841865) merges duplicate wakeups and redraw requests and suppresses hidden paints. On an isolated desktop a local page reported a computed width, responded to pointer and keyboard input and resumed after minimize and restore. The capture lacked visual detail, so this only establishes behavior. The page reported MediaSource as undefined. Keep streaming on the WebView2 player. A Servo process that fails to play the video cannot provide a valid RAM comparison.
+
 ## Astra 0.1.12 playback and WebRust2
 
 To minimize RAM while streaming, launch the lightweight player directly. On Twitch, try **Tools → Compact JavaScript (experimental)** before loading a page. Restart Astra if the profile already has a WebView2 environment. For a one-time comparison, launch a fresh profile with --lightweight-player and repeat with --compact-js.
