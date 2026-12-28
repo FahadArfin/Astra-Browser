@@ -443,7 +443,8 @@ impl App {
         });
         self.sync()?;
         if unsafe { GetForegroundWindow() } != owner {
-            self.return_auto_float(window_id)?;
+            let _retired = self.auto_float.presentation.take();
+            self.sync()?;
         } else if let Some(presentation) = &self.auto_float.presentation {
             presentation.window.show();
         }
@@ -587,14 +588,30 @@ impl App {
         self.sync()
     }
 
-    /// Closing a standalone detached float sends its tab back to the browser.
+    /// Return the live controller when the automatic or detached window closes.
     pub(super) fn return_auto_float(&mut self, wid: u64) -> Result<bool, String> {
-        if self
+        if let Some(presentation) = self
             .auto_float
             .presentation
             .as_ref()
-            .is_some_and(|p| p.window_id == wid)
+            .filter(|p| p.window_id == wid)
         {
+            let id = presentation.video;
+            let parent = self
+                .state
+                .session
+                .window_for_tab(id)
+                .and_then(|owner| self.frames.get(&owner))
+                .map(|frame| frame.hwnd);
+            if let Some((parent, live)) = parent.zip(
+                self.live
+                    .get_mut(&id)
+                    .filter(|live| live.parent == presentation.window.hwnd()),
+            ) {
+                // Keep the companion and its controller intact if docking
+                // fails. The user can retry closing the companion.
+                reparent_player(live, parent)?;
+            }
             let _retired = self.auto_float.presentation.take();
             self.sync()?;
             return Ok(true);

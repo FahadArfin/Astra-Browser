@@ -8,12 +8,14 @@ from ctypes import wintypes
 import hashlib
 import json
 from pathlib import Path
+import re
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
 
+from msaa_live import client_for
 from smoke import (
     Browser,
     Native,
@@ -27,6 +29,7 @@ from smoke import (
     loopback_fixture,
     win_error,
 )
+from tabflows import MK_LBUTTON, WM_LBUTTONDOWN, WM_LBUTTONUP
 
 
 WM_COMMAND = 0x0111
@@ -34,6 +37,9 @@ LB_GETCOUNT = 0x018B
 LB_GETTEXT = 0x0189
 LB_SETCURSEL = 0x0186
 LVM_GETITEMCOUNT = 0x1004
+LVM_GETCOLUMNWIDTH = 0x101D
+LVM_GETHEADER = 0x101F
+WORKING_SET_COLUMN = 3
 VK_ESCAPE = 0x1B
 VK_F11 = 0x7A
 VK_ADD = 0x6B
@@ -356,6 +362,67 @@ class FeatureRun:
             raise SmokeFailure(f"Fixture URL was missing from {title}: {rows!r}")
         return f"{title} displayed the fixture URL in its native list"
 
+    def task_manager_working_set_order(self, processes):
+        header = self.scalar(processes, LVM_GETHEADER)
+        if not header:
+            raise SmokeFailure("Task Manager process list has no column header")
+        self.browser.require_owned(header)
+        bounds = wintypes.RECT()
+        if not self.native.window_rect(header, ctypes.byref(bounds)):
+            raise win_error("GetWindowRect(Task Manager column header)")
+        widths = [
+            self.scalar(processes, LVM_GETCOLUMNWIDTH, index)
+            for index in range(WORKING_SET_COLUMN + 1)
+        ]
+        x = sum(widths[:-1]) + widths[-1] // 2
+        y = (bounds.bottom - bounds.top) // 2
+        if min(widths) <= 0 or not 0 < x < bounds.right - bounds.left or y <= 0:
+            raise SmokeFailure("Task Manager Working set header has unusable bounds")
+        point = (y << 16) | x
+
+        with client_for(self, processes) as accessible:
+            def sample():
+                count = self.scalar(processes, LVM_GETITEMCOUNT)
+                if not 2 <= count <= 256:
+                    return ()
+                descriptions = [
+                    accessible.string(12, "accDescription", index)
+                    for index in range(1, count + 1)
+                ]
+                if self.scalar(processes, LVM_GETITEMCOUNT) != count:
+                    return ()
+                values = []
+                for description in descriptions:
+                    cell = re.search(
+                        r"(?:^|, )Working set: ([0-9]+\.[0-9]|—)(?:, |$)", description
+                    )
+                    if cell is None:
+                        raise SmokeFailure(f"Missing Working set cell in {description!r}")
+                    values.append(None if cell[1] == "—" else float(cell[1]))
+                return tuple(values)
+
+            def ordered(descending):
+                observed = sample()
+                # A periodic refresh can replace cells during the MSAA reads.
+                if not observed or observed != sample():
+                    return None
+                available = tuple(value for value in observed if value is not None)
+                if len(set(available)) < 2:
+                    return None
+                expected = tuple(sorted(available, reverse=descending))
+                expected += (None,) * (len(observed) - len(available))
+                return observed if observed == expected else None
+
+            orders = {}
+            for direction, descending in (("descending", True), ("ascending", False)):
+                self.scalar(header, WM_LBUTTONDOWN, MK_LBUTTON, point)
+                self.scalar(header, WM_LBUTTONUP, 0, point)
+                orders[direction] = self.wait(
+                    f"Working set header to sort process RAM {direction}",
+                    lambda descending=descending: ordered(descending),
+                )
+        return orders
+
     def task_manager(self, output):
         self.press(VK_ESCAPE, VK_SHIFT)
         dialog = self.dialog("Browser Task Manager")
@@ -371,6 +438,7 @@ class FeatureRun:
         tab_count = self.scalar(tabs, LVM_GETITEMCOUNT)
         # A second sample fills CPU and asynchronous GPU and process role data.
         time.sleep(2.35)
+        working_sets = self.task_manager_working_set_order(processes)
         self.capture(dialog, output)
         self.close_dialog(dialog)
         if process_count < 1 or tab_count < 1:
@@ -378,7 +446,9 @@ class FeatureRun:
                 f"Task manager has {process_count} process rows, {tab_count} tab rows"
             )
         return (
-            f"Live dialog showed {process_count} process rows and {tab_count} tab rows"
+            f"Live dialog showed {process_count} process rows and {tab_count} tab rows. "
+            f"Native header clicks sorted Working set (MiB) descending "
+            f"{working_sets['descending']} and ascending {working_sets['ascending']}."
         )
 
     def zoom(self, profile, output):

@@ -1,7 +1,7 @@
 use crate::import_adapter::{bookmark_folder_path, bookmark_path};
-use model::{navigation, Action, Link, State, Tab};
+use model::{navigation, Action, Link, Session, State, Tab};
 use std::cmp::Reverse;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 use ui::dialog::{ask, confirm, info, pick};
 use windows_sys::Win32::Foundation::HWND;
@@ -17,7 +17,6 @@ pub fn show(hwnd: HWND, state: &mut State, wid: u64, action: Action) -> Option<u
         Action::Bookmarks => return bookmarks(hwnd, state, wid),
         Action::History => return history(hwnd, state, wid),
         Action::SearchTabs => return search_tabs(hwnd, state),
-        Action::Duplicates => return duplicates(hwnd, state, wid),
         _ => {}
     }
     None
@@ -853,91 +852,132 @@ enum DuplicateChoice {
     CloseGroup,
 }
 
-fn duplicates(hwnd: HWND, state: &mut State, wid: u64) -> Option<u64> {
+pub(super) enum DuplicateOutcome {
+    Switch(u64),
+    Close(Vec<u64>),
+}
+
+struct DuplicateCopy<'a> {
+    tab: &'a Tab,
+    close: bool,
+}
+
+fn duplicate_groups(session: &Session, wid: u64) -> Vec<Vec<DuplicateCopy<'_>>> {
+    let Some(window) = session.window(wid) else {
+        return Vec::new();
+    };
+    let groups = session.duplicates(wid);
+    if groups.is_empty() {
+        return Vec::new();
+    }
+    let tabs: HashMap<_, _> = window.tabs.iter().map(|tab| (tab.id, tab)).collect();
+    let protected = |tab: &Tab| {
+        tab.id == window.active || window.split == Some(tab.id) || tab.pinned || tab.keep_awake
+    };
+    groups
+        .into_iter()
+        .map(|group| {
+            let mut copies: Vec<_> = group.into_iter().map(|id| tabs[&id]).collect();
+            copies.sort_by_key(|tab| (tab.id != window.active, !protected(tab)));
+            let mut kept = HashSet::new();
+            copies
+                .into_iter()
+                .map(|tab| {
+                    let first = kept.insert((tab.workspace.as_str(), tab.group));
+                    DuplicateCopy {
+                        tab,
+                        close: !first && !protected(tab),
+                    }
+                })
+                .collect()
+        })
+        .collect()
+}
+
+pub(super) fn eligible_duplicate_closes(session: &Session, wid: u64, approved: &[u64]) -> Vec<u64> {
+    let eligible: HashSet<_> = duplicate_groups(session, wid)
+        .into_iter()
+        .flatten()
+        .filter_map(|copy| copy.close.then_some(copy.tab.id))
+        .collect();
+    approved
+        .iter()
+        .copied()
+        .filter(|id| eligible.contains(id))
+        .collect()
+}
+
+pub(super) fn duplicates(hwnd: HWND, session: &Session, wid: u64) -> Option<DuplicateOutcome> {
     use DuplicateChoice::*;
-    let active = state.session.window(wid)?.active;
+    let groups = duplicate_groups(session, wid);
+    if groups.is_empty() {
+        info(hwnd, "Duplicate tabs", "This window has no duplicate tabs.");
+        return None;
+    }
+    let commands = [("Close all extra copies…", CloseAll)];
+    let show_close_all = groups.iter().flatten().any(|copy| copy.close);
     loop {
-        let mut groups = state.session.duplicates(wid);
-        if groups.is_empty() {
-            info(hwnd, "Duplicate tabs", "This window has no duplicate tabs.");
-            return None;
-        }
-        for group in &mut groups {
-            group.sort_by_key(|&id| {
-                (
-                    id != active,
-                    !state.session.tab(id).is_some_and(|tab| tab.pinned),
-                )
-            });
-        }
-        let items: Vec<_> = (0..groups.len()).map(Group).collect();
-        let choice = paged_pick(
+        let choice = pick_paged_rows(
             hwnd,
             "Duplicate tabs",
-            &[("Close all extra copies…", CloseAll)],
-            &items,
-            |item| {
-                let Group(index) = item else {
-                    return String::new();
-                };
-                let group = &groups[*index];
-                let tab = group.first().and_then(|&id| state.session.tab(id));
-                format!(
-                    "{} copies  ·  {}",
-                    group.len(),
-                    tab.map_or_else(String::new, tab_label)
-                )
+            if show_close_all { &commands } else { &[] },
+            groups.len(),
+            |index| {
+                let group = &groups[index];
+                format!("{} copies  ·  {}", group.len(), tab_label(group[0].tab))
             },
+            Group,
         )?;
-        let mut close = Vec::new();
+        let close: Vec<_>;
         match choice {
             Group(index) => {
                 let group = &groups[index];
-                let copies: Vec<_> = group.iter().copied().map(Switch).collect();
-                match paged_pick(
+                let commands = [("Close extra copies…", CloseGroup)];
+                match pick_paged_rows(
                     hwnd,
                     "Copies of this tab",
-                    &[("Close extra copies…", CloseGroup)],
-                    &copies,
-                    |item| {
-                        let Switch(id) = item else {
-                            return String::new();
-                        };
-                        let label = state.session.tab(*id).map_or_else(String::new, tab_label);
-                        if Some(id) == group.first() {
-                            format!("{label}  ·  Keep this copy")
-                        } else {
-                            label
-                        }
+                    if group.iter().any(|copy| copy.close) {
+                        &commands
+                    } else {
+                        &[]
                     },
+                    group.len(),
+                    |index| {
+                        let copy = &group[index];
+                        let status = if copy.close {
+                            "Extra copy"
+                        } else {
+                            "Keep this copy"
+                        };
+                        format!("{}  ·  {status}", tab_label(copy.tab))
+                    },
+                    |index| Switch(group[index].tab.id),
                 ) {
-                    Some(Switch(id)) => {
-                        state.session.select(id);
-                        return Some(id);
+                    Some(Switch(id)) => return Some(DuplicateOutcome::Switch(id)),
+                    Some(CloseGroup) => {
+                        close = group
+                            .iter()
+                            .filter_map(|copy| copy.close.then_some(copy.tab.id))
+                            .collect();
                     }
-                    Some(CloseGroup) => close.extend(group.iter().skip(1).copied()),
-                    _ => {}
+                    _ => continue,
                 }
             }
-            CloseAll => close.extend(
-                groups
+            CloseAll => {
+                close = groups
                     .iter()
-                    .flat_map(|group| group.iter().skip(1).copied()),
-            ),
-            _ => {}
-        }
-        if close.is_empty() {
-            continue;
+                    .flatten()
+                    .filter_map(|copy| copy.close.then_some(copy.tab.id))
+                    .collect();
+            }
+            _ => continue,
         }
         let prompt = format!(
-            "Close {} extra copies? Each page will stay open in one tab.",
+            "Close extra copies ({})? Copies will remain open in their workspaces and tab groups.",
             close.len()
         );
         if confirm(hwnd, "Close duplicate tabs", &prompt) {
-            for id in close {
-                state.session.close_tab(id);
-            }
-            return None;
+            return Some(DuplicateOutcome::Close(close));
         }
     }
 }
@@ -945,6 +985,59 @@ fn duplicates(hwnd: HWND, state: &mut State, wid: u64) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duplicate_cleanup_keeps_intentional_copies_in_each_tab_context() {
+        let mut session = Session::default();
+        let url = "https://example.test/document";
+        let wid = session.new_window(url.into());
+        let extra = session.window(wid).unwrap().active;
+        let active = session.new_tab(wid, "https://EXAMPLE.TEST:443/document".into(), true);
+        let split = session.new_tab(wid, url.into(), false);
+        session.window_mut(wid).unwrap().split = Some(split);
+        let pinned = session.new_tab(wid, url.into(), false);
+        session.toggle_pin(pinned);
+        let keep_awake = session.new_tab(wid, url.into(), false);
+        session.tab_mut(keep_awake).unwrap().keep_awake = true;
+        let workspace_copy = session.new_tab(wid, url.into(), false);
+        session.move_to_workspace(workspace_copy, "Work".into());
+        let workspace_extra = session.new_tab(wid, url.into(), false);
+        session.move_to_workspace(workspace_extra, "Work".into());
+        let grouped = session.new_tab(wid, url.into(), false);
+        session.create_group(grouped, "Reading".into(), "#395BD9".into());
+        let fragment = session.new_tab(wid, format!("{url}#intro"), false);
+
+        let approved = [
+            extra,
+            active,
+            split,
+            pinned,
+            keep_awake,
+            workspace_copy,
+            workspace_extra,
+            grouped,
+            fragment,
+        ];
+        assert_eq!(
+            eligible_duplicate_closes(&session, wid, &approved),
+            [extra, workspace_extra]
+        );
+    }
+
+    #[test]
+    fn duplicate_cleanup_rechecks_the_approved_ids_after_page_changes() {
+        let mut session = Session::default();
+        let wid = session.new_window("https://example.test/".into());
+        let approved = session.new_tab(wid, "https://example.test/".into(), false);
+        let other = session.new_tab(wid, "https://example.test/".into(), false);
+        assert_eq!(
+            eligible_duplicate_closes(&session, wid, &[approved]),
+            [approved]
+        );
+        session.tab_mut(approved).unwrap().url = "https://example.test/elsewhere".into();
+        assert!(eligible_duplicate_closes(&session, wid, &[approved]).is_empty());
+        assert_eq!(eligible_duplicate_closes(&session, wid, &[other]), [other]);
+    }
 
     #[test]
     fn child_folders_include_implicit_parents_and_saved_empty_folders() {

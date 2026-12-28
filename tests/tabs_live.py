@@ -37,6 +37,7 @@ GROUP = "127.0.0.1"
 FOLDER = "Loopback group bookmarks"
 AUDIO_PAGE = 2
 AUDIO_ROUTE = "/tabflows/audio/"
+DUPLICATE_DRAFT = "?duplicate-draft"
 AUDIO_FIXTURE = """<script>
 let context;
 const report = state => fetch('/tabflows/audio/' + state, {cache: 'no-store'});
@@ -84,16 +85,21 @@ class SlowAsset(FixtureHandler):
             page = fixture_html(AUDIO_PAGE, revision).replace("</body>", AUDIO_FIXTURE + "</body>")
             self.respond("text/html; charset=utf-8", page, "no-store")
             return
-        if self.path == "/tabflows/page/01":
-            # A static page is eligible for Astra's actual suspension path.
-            # The scripted fixture used by the other tabs is intentionally guarded.
+        if self.path in ("/tabflows/page/01", f"/tabflows/page/01{DUPLICATE_DRAFT}"):
+            # The regular route stays static for the suspension check.
             with self.server.lock:
                 self.server.documents[1] += 1
                 revision = self.server.documents[1]
             title = fixture_title(1, revision)
+            draft = (
+                "<textarea>Initial note</textarea><script>"
+                "document.querySelector('textarea').value = 'Edited fixture note';</script>"
+                if self.path.endswith(DUPLICATE_DRAFT)
+                else ""
+            )
             self.respond(
                 "text/html; charset=utf-8",
-                f'<!doctype html><link rel="icon" href="data:,"><title>{title}</title><h1>{title}</h1>',
+                f'<!doctype html><link rel="icon" href="data:,"><title>{title}</title><h1>{title}</h1>{draft}',
                 "no-store",
             )
             return
@@ -824,6 +830,60 @@ class TabsLive(TabFlows):
         require(self.browser.frames() == [self.frame], "Reordering opened another frame")
         self.passed("Reorder a tab within its window", {"tab_id": moved, "order": [tab for _, tab in reordered]})
 
+    def duplicate_cleanup(self):
+        url = self.server.url(1) + DUPLICATE_DRAFT
+
+        def copies(expected):
+            ids = {tab["id"] for _, tab in self.rows(4) if tab["url"] == url}
+            return ids if len(ids) == expected else None
+
+        def open_copy(count):
+            self.browser.key(self.frame, ord("T"), VK_CONTROL)
+            self.wait("a new blank tab", lambda: self.browser.state(self.frame)[1] == "")
+            self.browser.navigate(self.frame, url)
+            self.wait("the draft fixture to finish navigation", lambda: self.browser.state(self.frame)
+                      == (f"{self.tab_name(1)} \u2014 Astra", url))
+            return self.wait(f"{count} saved draft copies", lambda: copies(count))
+
+        first = open_copy(1)
+        both = open_copy(2)
+        (selected,) = both - first
+
+        def request_cleanup():
+            self.menu("t", "d")  # &Tabs and workspaces → Find &duplicate tabs…
+            picker = self.dialog("Duplicate tabs")
+            results = self.native.find_child(picker, None, "ListBox", None)
+            require(results, "Duplicate picker had no list")
+            require(self.browser.send(results, LB_GETCOUNT, 0, ctypes.c_int()) == 2,
+                    "Expected the close action and one duplicate group")
+            size = self.browser.send(results, LB_GETTEXTLEN, 0, ctypes.c_int())
+            require(0 < size < 256, f"Unexpected close action length {size}")
+            label = ctypes.create_unicode_buffer(size + 1)
+            require(self.browser.send(results, LB_GETTEXT, 0, label) == size,
+                    "Could not read the close action")
+            require(label.value == "Close all extra copies…", f"Unexpected close action {label.value!r}")
+            require(self.browser.send(results, LB_SETCURSEL, 0, ctypes.c_int()) == 0,
+                    "Could not choose duplicate cleanup")
+            self.browser.post(picker, WM_COMMAND, 1)  # IDOK
+            confirmation = self.dialog("Close duplicate tabs")
+            started = time.monotonic()
+            self.browser.post(confirmation, WM_COMMAND, 1)
+            warning = self.dialog("Close pages?")
+            require(time.monotonic() - started < 3, "The edit check reached the probe timeout")
+            require("unsaved changes" in self.dialog_text(warning), "Missing unsaved edits warning")
+            return warning
+
+        warning = request_cleanup()
+        self.browser.post(warning, WM_COMMAND, 2)  # IDCANCEL
+        self.wait("the warning to dismiss", lambda: not self.browser.owns(warning))
+        require(copies(2) == both, "Cancelling removed a duplicate draft")
+        self.browser.post(request_cleanup(), WM_COMMAND, 1)
+        self.wait("only the selected copy to remain", lambda: copies(1) == {selected})
+        self.passed("Duplicate tabs check for unsaved edits", {
+            "cancel_kept_copies": sorted(both),
+            "confirmed_kept_selected": selected,
+        })
+
     def run(self):
         with self.session("native-tabs", (1, 2)):
             self.case("Tab audio indicator", self.audio_indicator)
@@ -834,6 +894,7 @@ class TabsLive(TabFlows):
             self.case("Tab layout", self.settings)
             self.case("Tab window transfer flow", self.window_transfers)
             self.case("Tab drag tear-off and strip insertion", self.drag_tear_off_and_insert)
+            self.case("Duplicate tabs check for unsaved edits", self.duplicate_cleanup)
 
 
 def main():

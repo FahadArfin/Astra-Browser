@@ -35,6 +35,9 @@ HTTP_STATUS = "Unencrypted HTTP. Avoid entering sensitive information."
 ENCODED_CUE = "Check the spelling of this encoded domain before sharing information."
 ENCODED_HOST = "xn--caf-dma.test"
 ENCODED_REQUEST = "/encoded?marker=local"
+EMBED_PARENT = "/origin-with-frame"
+EMBED_CHILD = "/origin-frame"
+EMBED_READY_TITLE = "Astra embedded origin loaded"
 HTTPS_CUE = "HTTPS address. Open site information to check the connection."
 HTTPS_STATUS = (
     "WebView2 reports an encrypted connection. Check the address before sharing sensitive information."
@@ -82,10 +85,27 @@ try {
 class SecurityProxy(ProxyHandler):
     def do_GET(self):
         authority = f"{ENCODED_HOST}:{self.server.server_port}"
-        if (self.headers.get("Host") == authority
-                and self.path == f"http://{authority}{ENCODED_REQUEST}"):
-            self.server.record("encoded_get")
-            return self.page()
+        host = self.headers.get("Host")
+        if host == authority:
+            if self.path == f"http://{authority}{ENCODED_REQUEST}":
+                self.server.record("encoded_get")
+                return self.page()
+            if self.path == f"http://{authority}{EMBED_CHILD}":
+                self.server.record("embedded_get")
+                return self.page()
+        if host == self.server.authority and self.path == self.server.http + EMBED_PARENT:
+            body = (
+                '<!doctype html><link rel="icon" href="data:,">'
+                f'<title>{PAGE_TITLE}</title><iframe title="Local embedded page" '
+                f'src="http://{authority}{EMBED_CHILD}" '
+                f'onload="document.title=\'{EMBED_READY_TITLE}\'"></iframe>'
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            return self.wfile.write(body)
         return super().do_GET()
 
     def do_CONNECT(self):
@@ -178,6 +198,24 @@ class OriginSecurity(OriginRun):
                 f"Unexpected native HTTP connection details: {details!r}")
         return {"indicator": indicator, "connection_information": details,
                 "http_requests": server.count(event) - before}
+
+    def embedded_origin(self):
+        server = self.fixture
+        address = f"{server.http}{EMBED_PARENT}#top-level"
+        title = f"{EMBED_READY_TITLE} — Astra"
+        before = server.count("embedded_get")
+        self.browser.navigate(self.frame, address)
+        self.wait("the cross-origin frame to finish loading", lambda:
+                  server.count("embedded_get") > before and
+                  (self.browser.state(self.frame) or (None, None))[0] == title)
+        state = self.browser.state(self.frame)
+        require(state == (title, address), "The native address did not retain the top-level page")
+        indicator = self.indicator(HTTP_CUE, server.http, invoke=True)
+        details = self.connection_dialog(self.dialog(SITE_INFORMATION), server.http)
+        require(details == [server.http, "", HTTP_STATUS],
+                "The native connection details did not identify the top-level origin")
+        return {"native_state": state, "indicator": indicator, "connection_information": details,
+                "embedded_requests": server.count("embedded_get") - before}
 
     def blocked_certificate(self, evidence):
         server = self.fixture
@@ -294,6 +332,7 @@ class OriginSecurity(OriginRun):
             require(server.count("redirect") == 1 and server.count("landing_get") == 1
                     and server.count("connect") == 0,
                     "The HTTP control unexpectedly attempted TLS")
+            checks["L638"]["cross_origin_frame"] = self.embedded_origin()
 
             # The reserved IDN is served by the local proxy without resolving its name.
             encoded_origin = f"http://{ENCODED_HOST}:{server.server_port}"
@@ -361,6 +400,7 @@ def main():
         report = {"sha256": hashlib.file_digest(executable, "sha256").hexdigest(), "checks": {
             "L220": {"public_certificate": {"status": "not_run" if args.public_https else "not_requested"}},
             "L221": {},
+            "L638": {},
         }}
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "benchmarks"))
     from runner import Browser as BenchmarkBrowser, Unsupported, verify_profile_policy

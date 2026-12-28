@@ -76,9 +76,28 @@ enum Decode {
     Supported {
         reference_only: bool,
         align_height: bool,
+        heap: Option<DecoderHeapSize>,
     },
 }
 type DecodeMatrix = [[Option<Decode>; PROFILES.len()]; STREAMS.len()];
+
+#[derive(Clone, Copy)]
+struct DecoderHeapSize {
+    l0_bytes: u64,
+    l1_bytes: u64,
+}
+
+fn nv12_heap_slots(profile: GUID, format: DXGI_FORMAT) -> Option<u32> {
+    // Use the same decoded-picture buffer counts as the native device benchmark.
+    if format != DXGI_FORMAT_NV12 {
+        return None;
+    }
+    match profile {
+        D3D12_VIDEO_DECODE_PROFILE_AV1_PROFILE0 => Some(11),
+        D3D12_VIDEO_DECODE_PROFILE_H264 => Some(16),
+        _ => None,
+    }
+}
 
 // Reopening the report refreshes live counters, but need not wake the driver
 // again for static decode capabilities. Never retain COM interfaces or HRESULTs.
@@ -240,9 +259,20 @@ fn probe(adapter: &IDXGIAdapter1) -> Option<Capabilities> {
     let video = device.cast::<ID3D12VideoDevice>().ok();
     drop(device);
     let matrix = video.map(|video| {
+        // A linked adapter selects the first node with bit 0. For a single
+        // node, use the default mask required by the decoder heap descriptor.
+        let node_mask = u32::from(node_count > 1);
         STREAMS.map(|(width, height, mbps)| {
             PROFILES.map(|(_, profile, format)| {
-                decode(&video, profile, format, width, height, mbps * 1_000_000)
+                decode(
+                    &video,
+                    profile,
+                    format,
+                    width,
+                    height,
+                    mbps * 1_000_000,
+                    node_mask,
+                )
             })
         })
     });
@@ -317,7 +347,7 @@ fn describe(result: Option<Capabilities>) -> String {
     // Successful creation confirms 11_0 even if the feature list was rejected.
     let level = entry.level.unwrap_or("11_0");
     // Reserve for the common four-row report and optional timestamp.
-    let mut text = String::with_capacity(if entry.matrix.is_some() { 896 } else { 272 });
+    let mut text = String::with_capacity(if entry.matrix.is_some() { 1280 } else { 272 });
     let _ = write!(
         text,
         "Direct3D 12 • feature level {level} supported • capability only"
@@ -361,6 +391,7 @@ fn describe(result: Option<Capabilities>) -> String {
                 Some(Decode::Supported {
                     reference_only,
                     align_height,
+                    ..
                 }) => {
                     text.push_str("yes");
                     if reference_only {
@@ -383,7 +414,41 @@ fn describe(result: Option<Capabilities>) -> String {
     if has_alignment {
         text.push_str("\r\n    Rows show the minimum surface height after 32-row alignment.");
     }
+    describe_heap_sizes(&mut text, &matrix);
     text
+}
+
+fn describe_heap_sizes(text: &mut String, matrix: &DecodeMatrix) {
+    let mut heading = false;
+    for ((_, height, mbps), row) in STREAMS.into_iter().zip(matrix) {
+        for ((codec, profile, format), result) in PROFILES.into_iter().zip(row) {
+            let (Some(slots), Some(Decode::Supported { heap, .. })) =
+                (nv12_heap_slots(profile, format), result)
+            else {
+                continue;
+            };
+            if !heading {
+                text.push_str("\r\n    D3D12 decoder heap estimates • node 0 • 8-bit NV12");
+                heading = true;
+            }
+            let _ = write!(
+                text,
+                "\r\n    {height}p60 at {mbps} Mbps • {codec} • {slots} picture slots"
+            );
+            if let Some(heap) = heap {
+                let _ = write!(
+                    text,
+                    " • L0 {} bytes • L1 {} bytes",
+                    heap.l0_bytes, heap.l1_bytes
+                );
+            } else {
+                text.push_str(" • estimate unavailable");
+            }
+        }
+    }
+    if heading {
+        text.push_str("\r\n    Driver estimates for the decoder heap only. Output textures and process memory are separate.");
+    }
 }
 
 fn decode(
@@ -393,6 +458,7 @@ fn decode(
     width: u32,
     height: u32,
     bitrate: u32,
+    node_mask: u32,
 ) -> Option<Decode> {
     let mut query = D3D12_FEATURE_DATA_VIDEO_DECODE_SUPPORT {
         Configuration: D3D12_VIDEO_DECODE_CONFIGURATION {
@@ -437,13 +503,90 @@ fn decode(
             align_height: flags.contains(
                 D3D12_VIDEO_DECODE_CONFIGURATION_FLAG_HEIGHT_ALIGNMENT_MULTIPLE_32_REQUIRED,
             ),
+            heap: nv12_heap_slots(profile, format)
+                .and_then(|slots| decode_heap_size(video, &query, node_mask, slots)),
         })
     }
+}
+
+fn decode_heap_size(
+    video: &ID3D12VideoDevice,
+    support: &D3D12_FEATURE_DATA_VIDEO_DECODE_SUPPORT,
+    node_mask: u32,
+    slots: u32,
+) -> Option<DecoderHeapSize> {
+    let mut query = D3D12_FEATURE_DATA_VIDEO_DECODER_HEAP_SIZE {
+        VideoDecoderHeapDesc: D3D12_VIDEO_DECODER_HEAP_DESC {
+            NodeMask: node_mask,
+            Configuration: support.Configuration,
+            DecodeWidth: support.Width,
+            DecodeHeight: support.Height,
+            Format: support.DecodeFormat,
+            FrameRate: support.FrameRate,
+            BitRate: support.BitRate,
+            MaxDecodePictureBufferCount: slots,
+        },
+        ..Default::default()
+    };
+    // This feature query estimates the heap without creating a decoder or
+    // allocating its heap or picture surfaces.
+    unsafe {
+        video.CheckFeatureSupport(
+            D3D12_FEATURE_VIDEO_DECODER_HEAP_SIZE,
+            ptr::from_mut(&mut query).cast(),
+            size_of::<D3D12_FEATURE_DATA_VIDEO_DECODER_HEAP_SIZE>() as u32,
+        )
+    }
+    .ok()?;
+    Some(DecoderHeapSize {
+        l0_bytes: query.MemoryPoolL0Size,
+        l1_bytes: query.MemoryPoolL1Size,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shows_driver_heap_estimates_only_for_supported_nv12_av1_and_h264() {
+        let supported = |heap| {
+            Some(Decode::Supported {
+                reference_only: false,
+                align_height: false,
+                heap,
+            })
+        };
+        let av1_estimate = Some(DecoderHeapSize {
+            l0_bytes: 0,
+            l1_bytes: 36_688_896,
+        });
+        let h264_estimate = Some(DecoderHeapSize {
+            l0_bytes: 67_108_864,
+            l1_bytes: 0,
+        });
+        let mut matrix = [[None; PROFILES.len()]; STREAMS.len()];
+        matrix[0][0] = supported(av1_estimate); // AV1 NV12
+        matrix[0][1] = supported(None); // VP9 NV12
+        matrix[0][2] = supported(None); // H.264 NV12
+        matrix[0][4] = supported(None); // AV1 P010
+        matrix[1][0] = Some(Decode::Unsupported);
+        matrix[1][2] = supported(h264_estimate);
+
+        let mut text = String::new();
+        describe_heap_sizes(&mut text, &matrix);
+        assert_eq!(
+            text.lines().map(str::trim).collect::<Vec<_>>(),
+            [
+                "",
+                "D3D12 decoder heap estimates • node 0 • 8-bit NV12",
+                "1080p60 at 8 Mbps • AV1 • 11 picture slots • L0 0 bytes • L1 36688896 bytes",
+                "1080p60 at 8 Mbps • H.264 • 16 picture slots • estimate unavailable",
+                "2160p60 at 40 Mbps • H.264 • 16 picture slots • L0 67108864 bytes • L1 0 bytes",
+                "Driver estimates for the decoder heap only. Output textures and process memory are separate.",
+            ]
+        );
+    }
 
     #[test]
     fn formats_driver_memory_architecture_for_the_sampled_node() {

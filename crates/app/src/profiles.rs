@@ -407,7 +407,7 @@ impl Profile {
         staging.publish(&destination)
     }
 
-    fn launch_command(&self, name: &str, private: bool) -> Result<Command, String> {
+    pub(super) fn launch_command(&self, name: &str, private: bool) -> Result<Command, String> {
         validate_name(name)?;
         let mut child = Command::new(env::current_exe().map_err(io_error)?);
         child

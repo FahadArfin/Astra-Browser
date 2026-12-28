@@ -1,6 +1,7 @@
 """Check a local WebRTC video and data channel across native manual reclaim.
 
 python -B tests/webrtc_local.py --exe target/release/astra.exe --out out/webrtc-local
+Add --pause-when-hidden to keep the remote track attached while playback is paused.
 """
 
 import argparse
@@ -13,19 +14,26 @@ import sys
 from threading import Lock, Thread
 import time
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "benchmarks"))
-import runner  # noqa: E402
+from reclaim_guards import TaskRows, cells, runner, task_rows
 
 
 PAGE = """<!doctype html><meta charset=utf-8><title>Astra RTC peers</title>
 <video autoplay muted playsinline width=160 height=90></video>
-<canvas width=160 height=90></canvas>
 <script>
-const canvas = document.querySelector('canvas');
+const pauseWhenHidden = PAUSE_WHEN_HIDDEN;
+// A mounted canvas independently vetoes reclaim. Keep the source detached.
+const canvas = document.createElement('canvas');
+canvas.width = 160;
+canvas.height = 90;
 const ctx = canvas.getContext('2d');
 const video = document.querySelector('video');
 let stage = 'setup', failed = false, visibilityChanges = 0;
-document.addEventListener('visibilitychange', () => visibilityChanges++);
+document.addEventListener('visibilitychange', () => {
+    visibilityChanges++;
+    if (!pauseWhenHidden) return;
+    if (document.hidden) video.pause();
+    else video.play().catch(() => { failed = true; });
+});
 
 async function report(data) {
     const response = await fetch('sample', {method:'POST', body:JSON.stringify(data)});
@@ -81,8 +89,11 @@ async function run() {
                 }
             }
             // Loopback responses pace fresh frames and echo checks in a hidden tab.
+            const remoteTrackLive = video.srcObject?.getVideoTracks()
+                .some(track => track.readyState === 'live') ?? false;
             await report({framesDecoded, replies, iceServers, visibilityChanges,
-                hidden:document.hidden, playing:!video.paused && video.readyState >= 2,
+                hidden:document.hidden, paused:video.paused, remoteTrackLive,
+                playing:!video.paused && video.readyState >= 2,
                 connected:a.connectionState === 'connected' && b.connectionState === 'connected'});
         }
         throw Error();
@@ -103,7 +114,7 @@ TITLES = {
     FRONT: "Reclaim foreground",
 }
 COUNTS = ("framesDecoded", "replies", "iceServers", "visibilityChanges")
-FLAGS = ("hidden", "playing", "connected")
+FLAGS = ("hidden", "paused", "playing", "remoteTrackLive", "connected")
 
 
 class Fixture(BaseHTTPRequestHandler):
@@ -120,7 +131,7 @@ class Fixture(BaseHTTPRequestHandler):
             visit = self.server.visits[page]
         title = f"{TITLES[page]} {visit}"
         body = (
-            PAGE
+            self.server.peer_page
             if page == RTC
             else f"<!doctype html><title>{title}</title><h1>{title}</h1>".encode()
         )
@@ -182,8 +193,8 @@ class Fixture(BaseHTTPRequestHandler):
             pass
 
 
-def exercise(job, server, report):
-    deadline = job.started + 5.6
+def exercise(job, server, reader, report, pause_when_hidden):
+    deadline = job.started + 6.5
 
     def expect(description, predicate):
         result = runner.wait_for(predicate, deadline - time.perf_counter(), 0.025)
@@ -201,7 +212,7 @@ def exercise(job, server, report):
         job.key(frame, ord("1") + (RTC, CONTROL, FRONT).index(page), (0x11,))
         expect(TITLES[page], lambda: title(page, visit))
 
-    def progress(previous, hidden, since=0):
+    def progress(previous, visibility_changes, since=0):
         with server.lock:
             sample, visits = server.sample, dict(server.visits)
         report.update(last_sample=sample, visits=visits)
@@ -209,40 +220,56 @@ def exercise(job, server, report):
             raise RuntimeError(f"WebRTC fixture failed during {sample['error']}")
         if visits.get(RTC, 0) > 1:
             raise RuntimeError("The peer document reloaded")
+        hidden = visibility_changes % 2 == 1
+        paused = hidden and pause_when_hidden
         if (
             sample
             and sample["hidden"] == hidden
-            and sample["visibilityChanges"] == int(hidden)
-            and sample["playing"]
+            and sample["visibilityChanges"] == visibility_changes
+            and sample["paused"] == paused
+            and sample["playing"] == (not paused)
+            and sample["remoteTrackLive"]
             and sample["connected"]
             and sample["iceServers"] == 0
             and sample["seconds"] >= since
-            and all(
-                sample[key] >= previous.get(key, 0) + 2
-                for key in ("framesDecoded", "replies")
+            and sample["replies"] >= previous.get("replies", 0) + 2
+            and (
+                paused
+                or sample["framesDecoded"] >= previous.get("framesDecoded", 0) + 2
             )
         ):
             return sample
 
     expect("the peer tab in view", lambda: title(RTC))
     report["foreground"] = expect(
-        "decoded video and echo replies in view", lambda: progress({}, False)
+        "decoded video and echo replies in view", lambda: progress({}, 0)
     )
     select(CONTROL)
     select(FRONT)
     before = report["before_reclaim"] = expect(
-        "decoded video and echo replies from the hidden peers",
-        lambda: title(FRONT) and progress(report["foreground"], True),
+        "a live remote track and echo replies from the hidden peers",
+        lambda: title(FRONT) and progress(report["foreground"], 1),
     )
     job.key(frame, 0x77, (0x11, 0x10))  # Ctrl+Shift+F8, job-owned window only.
     posted = report["shortcut_seconds"] = round(time.perf_counter() - server.started, 4)
-    report["after_reclaim"] = expect(
-        "continued decoding and echo replies while the peer tab stays hidden",
-        lambda: title(FRONT) and progress(before, True, posted + 0.45),
+    after = report["after_reclaim"] = expect(
+        "continued peer traffic while the peer tab stays hidden",
+        lambda: title(FRONT) and progress(before, 1, posted + 0.45),
     )
     if report["visits"] != {RTC: 1, CONTROL: 1, FRONT: 1}:
         raise RuntimeError("A fixture reloaded before the control tab was selected")
-    # A fresh visit to a quiet page proves the native reclaim shortcut took effect.
+    # A peer can still exchange messages after a low-memory hint. Read native
+    # state before restoring either tab to verify reclaim actually vetoed it.
+    rows = task_rows(job, frame, reader, expect)
+    prefix = server.origin + server.prefix
+    expected = {RTC: "Background", CONTROL: "Unloaded", FRONT: "Foreground"}
+    details = [cells(row) for row in rows]
+    by_address = {row.get("Address"): row.get("Activity") for row in details}
+    activity = {page: by_address.get(prefix + page) for page in expected}
+    report["activity_after_reclaim"] = activity
+    if len(rows) != len(expected) or activity != expected:
+        raise RuntimeError(f"Unexpected Task Manager activity: {activity!r}")
+
     select(CONTROL, visit=2)
     with server.lock:
         report["visits"] = dict(server.visits)
@@ -250,9 +277,15 @@ def exercise(job, server, report):
         raise RuntimeError(
             "Unexpected document visits after restoring the quiet control"
         )
+    if pause_when_hidden:
+        select(RTC)
+        report["resumed"] = expect(
+            "decoded video and echo replies from the original peers after restore",
+            lambda: progress(after, 2),
+        )
 
 
-def run(exe, report):
+def run(exe, report, pause_when_hidden):
     with exe.open("rb") as stream:
         report["sha256"] = runner.hashlib_file(stream)
     browser = runner.Browser("Astra", exe, runner.browser_version(exe))
@@ -262,6 +295,9 @@ def run(exe, report):
         with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
             server.origin = f"http://127.0.0.1:{server.server_port}"
             server.prefix = f"/{secrets.token_hex(16)}/"
+            server.peer_page = PAGE.replace(
+                b"PAUSE_WHEN_HIDDEN", b"true" if pause_when_hidden else b"false"
+            )
             server.lock, server.visits, server.sample = Lock(), Counter(), {}
             server.started = time.perf_counter()
             urls = [
@@ -271,8 +307,8 @@ def run(exe, report):
             thread = Thread(target=server.serve_forever, args=(0.05,), daemon=True)
             thread.start()
             try:
-                with runner.Job(runner.Windows(), argv, env) as job:
-                    exercise(job, server, report)
+                with TaskRows() as reader, runner.Job(runner.Windows(), argv, env) as job:
+                    exercise(job, server, reader, report, pause_when_hidden)
             finally:
                 server.shutdown()
                 thread.join()
@@ -286,12 +322,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", type=Path, required=True)
     parser.add_argument("--out", type=Path, default=Path("out/webrtc-local"))
+    parser.add_argument("--pause-when-hidden", action="store_true")
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     start = time.perf_counter()
-    report = {"status": "failed", "action": "Ctrl+Shift+F8"}
+    report = {
+        "status": "failed",
+        "action": "Ctrl+Shift+F8",
+        "pause_when_hidden": args.pause_when_hidden,
+    }
     try:
-        run(args.exe.resolve(strict=True), report)
+        run(args.exe.resolve(strict=True), report, args.pause_when_hidden)
         report["status"] = "passed"
     except Exception as error:
         report["error"] = str(error)

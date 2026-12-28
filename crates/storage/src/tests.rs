@@ -155,20 +155,24 @@ fn rejected_import_preserves_the_last_commit_and_undo_point_even_after_close() {
     let (store, _, _) = Store::open(&directory.0).unwrap();
     let mut original = fixture();
     original.history.clear();
-    let first = fixture();
+    original.settings.home = "https://pre-import.invalid/private-home".into();
+    let mut first = fixture();
+    first.settings.home = "https://first-import.invalid/private-home".into();
     store.commit_import(&original, &first).unwrap();
 
     let live = Connection::open(directory.0.join(LIVE_FILE)).unwrap();
     live.execute_batch(
         "CREATE TRIGGER reject_undo BEFORE UPDATE ON import_checkpoint BEGIN
-             SELECT RAISE(ABORT, 'rollback point unavailable');
+             SELECT RAISE(ABORT, json_extract(NEW.payload, '$.settings.home'));
          END;",
     )
     .unwrap();
     let mut rejected = first.clone();
     rejected.session.windows[0].tabs.reverse();
     rejected.settings.home = "https://failed-import.invalid/".into();
-    assert!(store.commit_import(&first, &rejected).is_err());
+    let error = store.commit_import(&first, &rejected).unwrap_err();
+    assert!(error.contains("constraint failed"));
+    assert!(!error.contains("first-import.invalid"));
     live.execute_batch("DROP TRIGGER reject_undo").unwrap();
     drop(live);
     store.flush().unwrap();
@@ -176,6 +180,20 @@ fn rejected_import_preserves_the_last_commit_and_undo_point_even_after_close() {
 
     let (store, restored, _) = Store::open(&directory.0).unwrap();
     assert_eq!(restored, first);
+
+    let live = Connection::open(directory.0.join(LIVE_FILE)).unwrap();
+    live.execute_batch(
+        "CREATE TRIGGER reject_rollback BEFORE DELETE ON import_checkpoint BEGIN
+             SELECT RAISE(ABORT, json_extract(OLD.payload, '$.settings.home'));
+         END;",
+    )
+    .unwrap();
+    let error = store.rollback().unwrap_err();
+    assert!(error.contains("constraint failed"));
+    assert!(!error.contains("pre-import.invalid"));
+    live.execute_batch("DROP TRIGGER reject_rollback").unwrap();
+    drop(live);
+
     assert_eq!(store.rollback().unwrap(), original);
     assert!(store.rollback().is_err());
     store.close().unwrap();
@@ -438,7 +456,8 @@ fn failed_background_commit_can_be_reported_and_retried_after_failed_close() {
     let expected = fixture();
     store.save(expected.clone()).unwrap();
     let failure = store.flush().unwrap_err();
-    assert!(failure.contains("test blocks session writes"));
+    assert!(failure.contains("constraint failed"));
+    assert!(!failure.contains("test blocks session writes"));
     assert_eq!(store.take_error().as_deref(), Some(failure.as_str()));
     assert!(store.take_error().is_none());
     assert_eq!(store.close().unwrap_err(), failure);
@@ -534,7 +553,9 @@ fn failed_delta_is_atomic_and_a_later_snapshot_can_revert_its_edits() {
     rejected.history[0].title = "rejected".into();
     rejected.session.windows[0].tabs[0].title = "rejected".into();
     store.save_ref(&rejected).unwrap();
-    assert!(store.flush().unwrap_err().contains("fail history"));
+    let failure = store.flush().unwrap_err();
+    assert!(failure.contains("constraint failed"));
+    assert!(!failure.contains("fail history"));
     let count: i64 = observer
         .query_row(
             "SELECT count(*) FROM session_rows WHERE kind=11",

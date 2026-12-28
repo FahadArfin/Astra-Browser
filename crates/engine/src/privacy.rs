@@ -8,7 +8,7 @@ use webview2_com::{
 };
 use windows::{
     core::{w, Interface, Result, BOOL, HSTRING, PWSTR},
-    Win32::Foundation::{E_FAIL, E_INVALIDARG, E_POINTER},
+    Win32::Foundation::{E_ACCESSDENIED, E_FAIL, E_INVALIDARG, E_POINTER},
 };
 
 fn profile<T: Interface>(core: &ICoreWebView2) -> Result<T> {
@@ -77,6 +77,24 @@ pub fn clear(core: &ICoreWebView2, cb: impl FnOnce(bool) + 'static) {
         let profile = profile::<ICoreWebView2Profile2>(core)?;
         let handler = ClearBrowsingDataCompletedHandler::create(done);
         unsafe { profile.ClearBrowsingData(kinds, &handler) }
+    });
+}
+
+/// Ask WebView2 to remove its saved passwords from the supplied regular profile.
+/// The only result is whether WebView2 reported success.
+pub fn clear_saved_passwords(core: &ICoreWebView2, cb: impl FnOnce(bool) + 'static) {
+    change(cb, |done| {
+        let profile = unsafe { core.cast::<ICoreWebView2_13>()?.Profile()? };
+        let mut private = BOOL::from(true);
+        unsafe { profile.IsInPrivateModeEnabled(&mut private)? };
+        if private.as_bool() {
+            return Err(E_ACCESSDENIED.into());
+        }
+        let profile = profile.cast::<ICoreWebView2Profile2>()?;
+        let handler = ClearBrowsingDataCompletedHandler::create(done);
+        unsafe {
+            profile.ClearBrowsingData(COREWEBVIEW2_BROWSING_DATA_KINDS_PASSWORD_AUTOSAVE, &handler)
+        }
     });
 }
 

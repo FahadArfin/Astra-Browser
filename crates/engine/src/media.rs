@@ -10,11 +10,14 @@ use webview2_com::{
 };
 use windows::core::{w, Interface, BOOL, HSTRING, PCWSTR};
 
+mod playback_color;
+
 #[derive(Debug, Clone)]
 pub struct Snapshot {
     /// Only a fresh, successful probe_sleep can authorize sleep.
     pub safe_to_sleep: bool,
     pub playing: bool,
+    pub has_video: bool,
     pub summary: String,
     pub scroll: i32,
 }
@@ -289,7 +292,6 @@ const SLEEP_PROBE: PCWSTR = w!(r#"
     const roots = [document];
     let remaining = 65536, elements = 0;
     let canSleep = !frames && !exitHandler && window.__rustBrowserSleepClear === true;
-    let mountedChat = false, liveStream = youtubeLive;
     let replay = null;
     while (roots.length) {
         const root = roots.pop();
@@ -300,6 +302,8 @@ const SLEEP_PROBE: PCWSTR = w!(r#"
             if (--remaining < 0) return null;
             if (!(el instanceof element)) continue;
             if (++elements > 32768) return null;
+            // EditContext can attach a native editing session to a plain element.
+            if (el.editContext) return null;
             const name = el.localName;
             if (name === 'iframe' && frames && !replay) {
                 replay = replayDocument(el);
@@ -312,14 +316,14 @@ const SLEEP_PROBE: PCWSTR = w!(r#"
                 // A live composer can outlast the player and its live flags.
                 if (name === 'yt-live-chat-message-input-renderer') return null;
                 if (name === 'ytd-live-chat-frame' || name === 'ytm-live-chat-frame') {
-                    if (el.hasAttribute('is-live')) return null;
-                    mountedChat = true;
+                    if (youtubeLive || el.hasAttribute('is-live')) return null;
                 } else if ((name === 'ytd-watch-flexy'
                     && (el.hasAttribute('is-live') || el.hasAttribute('is-live-now')))
                     || (el.id === 'movie_player' && el.classList.contains('ytp-live'))) {
-                    liveStream = true;
+                    // A live MSE stream can report a finite duration, even
+                    // when the player exposes no chat or native audio.
+                    return null;
                 }
-                if (mountedChat && liveStream) return null;
             }
             const shadow = el.shadowRoot;
             if (shadow) {
@@ -332,6 +336,11 @@ const SLEEP_PROBE: PCWSTR = w!(r#"
                     + '[role~="textbox" i],[role~="searchbox" i],[role~="combobox" i]')) return null;
                 continue;
             }
+            // A live transcript can receive messages with no visible player
+            // or composer. aria-live="off" only suppresses announcements.
+            // Check the primary role while retaining the bounded shadow scan.
+            const hasRole = el.hasAttribute('role');
+            if (hasRole && /^[\t\n\f\r ]*log(?:[\t\n\f\r ]|$)/i.test(el.getAttribute('role'))) return null;
             if (name === 'input') {
                 canSleep = false;
                 if (!(el instanceof HTMLInputElement) || root.activeElement === el) return null;
@@ -344,7 +353,7 @@ const SLEEP_PROBE: PCWSTR = w!(r#"
                 canSleep = false;
                 if (!unedited || !(el instanceof HTMLTextAreaElement) || root.activeElement === el
                     || el.value.length || el.defaultValue.length) return null;
-            } else if (el.hasAttribute('role')
+            } else if (hasRole
                 && el.matches('[role~="textbox" i],[role~="searchbox" i],[role~="combobox" i]')) {
                 // Collapsed filter menus often wrap a separate input. The
                 // input and any shadow descendants still need their own scan.
@@ -374,7 +383,7 @@ const SLEEP_PROBE: PCWSTR = w!(r#"
             }
         }
     }
-    if (!elements || (frames && (!replay || liveStream))) return null;
+    if (!elements || (frames && (!replay || youtubeLive))) return null;
     if (!canSleep) return { target_only: true };
     return { sleep_scroll: Math.max(0, Math.round(window.scrollY)) };
 })()
@@ -590,7 +599,8 @@ const PROBE: &str = r#"
         behind_live,
         volume,
         resolution: video ? [video.videoWidth, video.videoHeight] : null,
-        frames
+        frames,
+        playback_color: playbackColor(video)
     };
 "#;
 
@@ -835,6 +845,7 @@ struct Observation {
     adaptation: Option<Adaptation>,
     behind_live: Option<u32>,
     volume: Option<Volume>,
+    playback_color: Option<playback_color::Observation>,
 }
 
 #[derive(Deserialize)]
@@ -1122,6 +1133,10 @@ fn snapshot(json: &str, audio: Option<bool>, tab_muted: Option<bool>) -> Option<
         parts.push(format!("canPlayType: {}", codecs.join(", ")));
     }
     let mut summary = parts.join(" · ");
+    let has_video = o.media && o.resolution.is_some();
+    if let Some(color) = o.playback_color.filter(|_| has_video) {
+        color.append(&mut summary);
+    }
     if let Some(changes) = recent_changes {
         use std::fmt::Write as _;
 
@@ -1167,6 +1182,7 @@ fn snapshot(json: &str, audio: Option<bool>, tab_muted: Option<bool>) -> Option<
     Some(Snapshot {
         safe_to_sleep: false,
         playing,
+        has_video,
         summary,
         scroll: 0,
     })
@@ -1217,8 +1233,9 @@ fn execute_probe(
 
 /// Playback diagnostics only. Never use this result to put a page to sleep.
 pub fn probe(core: &ICoreWebView2, callback: impl FnOnce(Option<Snapshot>) + 'static) {
+    let color_script = playback_color::SCRIPT;
     let script = HSTRING::from(format!(
-        "(() => {{ {PLAYBACK_WINDOW} return (() => {{ {PRIMARY_PLAYER} {PROBE} }})(); }})()"
+        "(() => {{ {PLAYBACK_WINDOW} {color_script} return (() => {{ {PRIMARY_PLAYER} {PROBE} }})(); }})()"
     ));
     execute_probe(
         core,
@@ -1249,6 +1266,7 @@ fn sleep_snapshot(json: &str, audio: impl FnOnce() -> Option<bool>) -> Option<Sn
     Some(Snapshot {
         safe_to_sleep,
         playing: false,
+        has_video: false,
         summary: String::new(),
         scroll,
     })
@@ -1581,6 +1599,26 @@ mod tests {
         "resolution":null,"frames":null,"codecs":[true,false,true,false,false,false,false,false,false]}"#;
 
     #[test]
+    fn playback_color_is_shown_with_a_video_and_never_authorizes_sleep() {
+        let mut json: serde_json::Value = serde_json::from_str(IDLE).unwrap();
+        json["playback_color"] = serde_json::json!({
+            "display_range": "high", "video_range": "unknown", "transfer": "hlg"
+        });
+        let idle = snapshot(&json.to_string(), None, None).unwrap();
+        assert!(!idle.has_video);
+        assert!(!idle.summary.contains("Current frame transfer"));
+        json["media"] = true.into();
+        json["resolution"] = serde_json::json!([1280, 720]);
+        let active = snapshot(&json.to_string(), None, None).unwrap();
+        assert!(active
+            .summary
+            .contains("HLG (HDR) · Pixel format · Unavailable"));
+        assert!(active.summary.contains("Display High · Video Unavailable"));
+        assert!(active.has_video);
+        assert!(!active.safe_to_sleep);
+    }
+
+    #[test]
     fn sleep_requires_explicit_clearance_and_confirmed_silence() {
         let clear = r#"{"sleep_scroll":42}"#;
         let idle = sleep_snapshot(clear, || Some(false)).unwrap();
@@ -1637,6 +1675,11 @@ mod tests {
             }
             class HTMLVideoElement extends HTMLMediaElement {}
             const probe = (document, window, navigator) => $PROBE;
+            class MutationObserver {
+                observe() {}
+                disconnect() {}
+            }
+            const installGuard = (document, window) => $GUARD;
             const win = { frames: [], scrollY: 3, __rustBrowserSleepClear: true, __rustBrowserUnedited: true };
             const nav = { mediaSession: { playbackState: 'none' } };
             const doc = {
@@ -1666,6 +1709,22 @@ mod tests {
             check([...Array(5000).fill(div), new Element('iframe')], null);
             const shadow = new Element('div', { shadowRoot: { nodes: [video] } });
             check([shadow], hint);
+            const liveLog = new Element('ol', { role: 'log' });
+            const logShadow = new Element('div', { shadowRoot: { nodes: [liveLog] } });
+            check([liveLog], null);
+            check([logShadow], null);
+            check([new Element('div', { role: ' \tLoG status', 'aria-live': 'off' })], null);
+            check([new Element('div', { role: 'logger' })], { sleep_scroll: 3 });
+            check([new Element('div', { role: 'status log' })], { sleep_scroll: 3 });
+            check([new Element('div', { 'aria-live': 'polite' })], { sleep_scroll: 3 });
+            const script = new Element('script');
+            const editor = new Element('div', { editContext: null });
+            check([script, editor], hint);
+            editor.editContext = {
+                get text() { throw new Error('The sleep probe must not read editor text'); }
+            };
+            check([script, editor], null);
+            check([new Element('div', { shadowRoot: { nodes: [editor] } })], null);
             for (const props of [{ paused: false, muted: true }, { srcObject: {} }, { seeking: true },
                                   { duration: Infinity }, { duration: NaN }]) {
                 shadow.shadowRoot.nodes = [new HTMLMediaElement('video', { ...video, ...props })];
@@ -1701,7 +1760,14 @@ mod tests {
             }
             check([...feed, shadow], null);
             check([...feed, new HTMLMediaElement('video', { ...video, paused: false, muted: true })], null);
-            check([...feed, new HTMLMediaElement('audio', { ...video, srcObject: {} })], null);
+            const audio = { paused: true, srcObject: null, duration: 60 };
+            check([...feed, new HTMLMediaElement('audio', audio)], hint);
+            for (const state of [{ paused: false }, { paused: false, muted: true },
+                                 { paused: false, volume: 0 }, { srcObject: {} }]) {
+                check([...feed, new HTMLMediaElement('audio', { ...audio, ...state })], null);
+            }
+            const shadowAudio = new HTMLMediaElement('audio', { ...audio, paused: false });
+            check([new Element('div', { shadowRoot: { nodes: [shadowAudio] } })], null);
             check([...feed, search], null);
             win.onpagehide = () => {};
             check([div], hint);
@@ -1740,6 +1806,13 @@ mod tests {
             const livePlayer = new Element('div',
                 { id: 'movie_player', classList: { contains: name => name === 'ytp-live' } });
             check([chatFrame, video], hint);
+            const finiteMse = new HTMLVideoElement('video',
+                { ...video, muted: true, currentSrc: 'blob:https://www.youtube.com/mse' });
+            check([finiteMse], hint);
+            check([liveWatch, finiteMse], null);
+            check([finiteMse, new Element('ytd-watch-flexy', { attributeNames: ['is-live'] })], null);
+            check([livePlayer, finiteMse], null);
+            check([livePlayer], null);
             check([chatFrame, liveFrame, video], null);
             check([liveWatch, chatFrame, video], null);
             check([chatFrame, livePlayer, video], null);
@@ -1755,6 +1828,7 @@ mod tests {
             check([composer, video], null);
             win.location = new URL('https://www.youtube.com.example.org/live/abcdefghijk');
             check([chatFrame, composer, video], hint);
+            check([livePlayer, video], hint);
             const chat = new Element('div', { selectors: ['.chat-room'] });
             const chatMessages = new Element('div', {
                 selectors: ['[data-test-selector="chat-scrollable-area__message-container"]']
@@ -1801,17 +1875,80 @@ mod tests {
             }
             doc.activeElement = search;
             check([search], null);
+            doc.activeElement = null;
+            check([video], hint);
             doc.pictureInPictureElement = video;
             check([video], null);
             doc.pictureInPictureElement = null;
+            check([video], hint);
+
+            // Document PiP can remain open without a video in the opener.
+            win.documentPictureInPicture = { window: null };
+            check([div], { sleep_scroll: 3 });
+            win.documentPictureInPicture.window = {};
+            check([div], null);
+            win.documentPictureInPicture.window = null;
+            check([div], { sleep_scroll: 3 });
+
+            // The one eligible replay frame needs its own PiP vetoes.
+            win.location = new URL('https://www.youtube.com/watch?v=abcdefghijk');
+            const replayUrl = new URL('/live_chat_replay', win.location);
+            const replayView = {
+                Element, frames: [], location: replayUrl, navigator: nav,
+                documentPictureInPicture: { window: null }
+            };
+            const replay = {
+                ...doc, URL: replayUrl.href, defaultView: replayView, nodes: [new Element('div')]
+            };
+            const frame = new Element('iframe', {
+                src: replayUrl.href, contentDocument: replay,
+                closest: selector => chatFrame.matches(selector) ? chatFrame : null
+            });
+            win.frames = [replayView];
+            check([frame, div], hint);
+            replay.pictureInPictureElement = video;
+            check([frame, div], null);
+            replay.pictureInPictureElement = null;
+            check([frame, div], hint);
+            replayView.documentPictureInPicture.window = {};
+            check([frame, div], null);
+            replayView.documentPictureInPicture.window = null;
+            check([frame, div], hint);
+            win.frames = [];
+
             nav.mediaSession.playbackState = 'playing';
             check([div], null);
+
+            // Put both production scripts on a fresh, script-free form.
+            // Once a user edits, an empty snapshot is insufficient clearance.
+            const form = new Element('form');
+            const field = new HTMLTextAreaElement('textarea', { value: '', defaultValue: '' });
+            const formDoc = { ...doc, readyState: 'loading', activeElement: null, nodes: [form, field] };
+            const formWin = Object.assign(new EventTarget(), { frames: [], scrollY: 0 });
+            formWin.top = formWin;
+            installGuard(formDoc, formWin);
+            formDoc.readyState = 'complete';
+            nav.mediaSession.playbackState = 'none';
+            const checkForm = expected => assert.deepEqual(probe(formDoc, formWin, nav), expected);
+            checkForm(hint);
+            formWin.dispatchEvent(new Event('input'));
+            checkForm(hint);
+            field.value = 'Native edit';
+            const input = new Event('input');
+            Object.defineProperty(input, 'isTrusted', { value: true });
+            formWin.dispatchEvent(input);
+            checkForm(null);
+            field.value = '';
+            checkForm(null);
+            formDoc.nodes = [div];
+            checkForm(null);
         "#;
         // SAFETY: w! provides a static, NUL-terminated UTF-16 string.
         let probe = unsafe { SLEEP_PROBE.to_string() }.unwrap();
+        let guard = crate::sleep_guard::document_start_script();
         let status = std::process::Command::new("node")
             .arg("-e")
-            .arg(fixture.replace("$PROBE", &probe))
+            .arg(fixture.replace("$PROBE", &probe).replace("$GUARD", &guard))
             .status()
             .unwrap();
         assert!(status.success());

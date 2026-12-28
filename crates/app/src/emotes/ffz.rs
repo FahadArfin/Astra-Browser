@@ -10,12 +10,11 @@ use url::Url;
 pub(super) const API: &str = "https://api.frankerfacez.com/v1/set/global";
 const ROOM_API: &str = "https://api.frankerfacez.com/v1/room/";
 const ROOM_ID_API: &str = "https://api.frankerfacez.com/v1/room/id/";
+const EMOTE_PAGE: &str = "https://www.frankerfacez.com/emoticon/";
 
 const MAX_DEFAULT_SETS: usize = 64;
 const MAX_EMOTE_RECORDS: usize = 10_000;
 const MAX_CODE_BYTES: usize = 128;
-// A JSON escape can use six bytes per decoded byte, plus the enclosing quotes.
-const MAX_ENCODED_CODE_BYTES: usize = MAX_CODE_BYTES * 6 + 2;
 const HIDDEN_MODIFIER: u64 = 1;
 
 pub(super) fn channel_endpoint(input: &str) -> Option<String> {
@@ -78,11 +77,58 @@ pub(super) fn login_endpoint(login: &str) -> String {
 }
 
 pub(super) fn channel_id_endpoint(input: &str) -> Option<String> {
+    let id = decimal_id(input)?;
+    Some(format!("{ROOM_ID_API}{id}"))
+}
+
+fn decimal_id(input: &str) -> Option<NonZeroU64> {
     if !input.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
-    let id = input.parse::<NonZeroU64>().ok()?;
-    Some(format!("{ROOM_ID_API}{id}"))
+    input.parse().ok()
+}
+
+pub(super) fn twitch_id_from_room(
+    body: &[u8],
+    expected_login: &str,
+) -> serde_json::Result<Option<NonZeroU64>> {
+    #[derive(Deserialize)]
+    struct Response<'a> {
+        #[serde(borrow)]
+        room: Option<&'a RawValue>,
+    }
+
+    #[derive(Deserialize)]
+    struct RoomIdentity<'a> {
+        #[serde(borrow)]
+        id: Option<&'a RawValue>,
+        #[serde(borrow)]
+        twitch_id: Option<&'a RawValue>,
+    }
+
+    if body.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') {
+        return Ok(None);
+    }
+    let Response { room } = serde_json::from_slice(body)?;
+    let Some(room) = room.filter(|room| room.get().starts_with('{')) else {
+        return Ok(None);
+    };
+    let room: RoomIdentity<'_> = serde_json::from_str(room.get())?;
+    let login = room.id.and_then(|id| bounded_text(id, 25));
+    if !login.is_some_and(|login| login.eq_ignore_ascii_case(expected_login)) {
+        return Ok(None);
+    }
+    let id = room.twitch_id.and_then(|value| {
+        let token = value.get();
+        if token.starts_with('"') {
+            decimal_id(&bounded_text(value, 20)?)
+        } else if token.len() <= 20 {
+            decimal_id(token)
+        } else {
+            None
+        }
+    });
+    Ok(id)
 }
 
 #[derive(Deserialize)]
@@ -107,10 +153,31 @@ struct Set<'a> {
     emoticons: Option<&'a RawValue>,
 }
 
+pub(super) struct Emote {
+    pub(super) code: String,
+    pub(super) id: Option<EmoteId>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct EmoteId(NonZeroU64);
+
+impl EmoteId {
+    pub(super) fn page_url(self, code: &str) -> String {
+        let mut url = Url::parse(EMOTE_PAGE).expect("fixed FrankerFaceZ page URL");
+        url.path_segments_mut()
+            .expect("FrankerFaceZ page URL has path segments")
+            .pop_if_empty()
+            .push(&format!("{}-{code}", self.0));
+        url.into()
+    }
+}
+
 #[derive(Deserialize)]
-struct Emote<'a> {
+struct EmoteRecord<'a> {
     #[serde(borrow)]
     name: &'a RawValue,
+    #[serde(borrow)]
+    id: Option<&'a RawValue>,
     hidden: bool,
     modifier_flags: Option<u64>,
 }
@@ -119,17 +186,27 @@ struct Emote<'a> {
 #[serde(transparent)]
 struct JsonText<'a>(#[serde(borrow)] Cow<'a, str>);
 
-pub(super) fn channel_codes(bytes: &[u8]) -> serde_json::Result<Vec<String>> {
+fn bounded_text(raw: &RawValue, max: usize) -> Option<Cow<'_, str>> {
+    let token = raw.get();
+    // A JSON escape can use six bytes per decoded byte, plus the enclosing quotes.
+    if !token.starts_with('"') || token.len() > max * 6 + 2 {
+        return None;
+    }
+    let JsonText(text) = serde_json::from_str(token).ok()?;
+    (!text.is_empty() && text.len() <= max).then_some(text)
+}
+
+pub(super) fn channel_emotes(bytes: &[u8]) -> serde_json::Result<Vec<Emote>> {
     // Login and Twitch ID lookups return the same room and sets envelope.
     let catalog: Catalog<'_> = serde_json::from_slice(bytes)?;
     let room_set = catalog
         .room
         .and_then(object::<Room<'_>>)
         .and_then(|room| set_id(room.set));
-    collect_codes(catalog.sets, room_set.as_slice())
+    collect_emotes(catalog.sets, room_set.as_slice())
 }
 
-pub(super) fn codes(bytes: &[u8]) -> serde_json::Result<Vec<String>> {
+pub(super) fn emotes(bytes: &[u8]) -> serde_json::Result<Vec<Emote>> {
     // The response can include additional sets reserved for individual users.
     let catalog: Catalog<'_> = serde_json::from_slice(bytes)?;
     let Some(default_sets) = catalog
@@ -149,7 +226,7 @@ pub(super) fn codes(bytes: &[u8]) -> serde_json::Result<Vec<String>> {
             count += 1;
         }
     })?;
-    collect_codes(catalog.sets, &ids[..count])
+    collect_emotes(catalog.sets, &ids[..count])
 }
 
 fn object<'a, T: Deserialize<'a>>(raw: &'a RawValue) -> Option<T> {
@@ -169,7 +246,7 @@ fn set_id(id: &RawValue) -> Option<u64> {
     json.parse().ok()
 }
 
-fn collect_codes(sets: Option<&RawValue>, ids: &[u64]) -> serde_json::Result<Vec<String>> {
+fn collect_emotes(sets: Option<&RawValue>, ids: &[u64]) -> serde_json::Result<Vec<Emote>> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -179,7 +256,7 @@ fn collect_codes(sets: Option<&RawValue>, ids: &[u64]) -> serde_json::Result<Vec
     let mut json = serde_json::Deserializer::from_str(sets.get());
     let selected = json.deserialize_map(SelectSets(ids))?;
     json.end()?;
-    let mut codes = Vec::new();
+    let mut emotes = Vec::new();
     let mut remaining = MAX_EMOTE_RECORDS;
     for set in selected.into_iter().flatten() {
         let Some(list) = object::<Set<'_>>(set)
@@ -189,15 +266,15 @@ fn collect_codes(sets: Option<&RawValue>, ids: &[u64]) -> serde_json::Result<Vec
             continue;
         };
         remaining -= scan_array(list, remaining, |record| {
-            if let Some(code) = emote_code(record) {
-                codes.push(code);
+            if let Some(emote) = parse_emote(record) {
+                emotes.push(emote);
             }
         })?;
         if remaining == 0 {
             break;
         }
     }
-    Ok(codes)
+    Ok(emotes)
 }
 
 struct SelectSets<'a>(&'a [u64]);
@@ -263,19 +340,19 @@ impl<'de, F: FnMut(&'de RawValue)> Visitor<'de> for ArrayScanner<F> {
     }
 }
 
-fn emote_code(raw: &RawValue) -> Option<String> {
-    let emote: Emote<'_> = object(raw)?;
+fn parse_emote(raw: &RawValue) -> Option<Emote> {
+    let emote: EmoteRecord<'_> = object(raw)?;
     // The declared sets determine chat availability. The provider's `public`
     // flag controls adding the emote to other collections.
     if emote.hidden || emote.modifier_flags.unwrap_or(0) & HIDDEN_MODIFIER != 0 {
         return None;
     }
-    let encoded = emote.name.get();
-    if !encoded.starts_with('"') || encoded.len() > MAX_ENCODED_CODE_BYTES {
-        return None;
-    }
-    let JsonText(code) = serde_json::from_str(encoded).ok()?;
-    (!code.is_empty() && code.len() <= MAX_CODE_BYTES).then(|| code.into_owned())
+    let code = bounded_text(emote.name, MAX_CODE_BYTES)?;
+    let id = emote.id.and_then(|id| id.get().parse().ok()).map(EmoteId);
+    Some(Emote {
+        code: code.into_owned(),
+        id,
+    })
 }
 
 #[cfg(test)]
@@ -284,12 +361,104 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn ffz_room_lookup_requires_a_matching_login_and_decimal_id() {
+        for id in ["42", r#""00042""#] {
+            let response = format!(r#"{{"room":{{"id":"Channel_One","twitch_id":{id}}}}}"#);
+            assert_eq!(
+                twitch_id_from_room(response.as_bytes(), "channel_one")
+                    .unwrap()
+                    .map(NonZeroU64::get),
+                Some(42)
+            );
+        }
+        for response in [
+            br#"{"room":{"id":"another_channel","twitch_id":42}}"#.as_slice(),
+            br#"{"room":{"id":"channel_one","twitch_id":"42/extra"}}"#,
+            br#"{"room":{"id":"channel_one","twitch_id":"https://api.betterttv.net/3/cached/users/twitch/42"}}"#,
+            br#"{"room":{"id":"channel_one","twitch_id":"+42"}}"#,
+            br#"{"room":{"id":"channel_one","twitch_id":0}}"#,
+            br#"{"room":{"id":"channel_one","twitch_id":42e0}}"#,
+            br#"{"room":{"id":"channel_one","twitch_id":18446744073709551616}}"#,
+            br#"{"room":{"id":"channel_one","twitch_id":{"id":42}}}"#,
+            br#"{"room":{"_id":42,"id":"channel_one"}}"#,
+            br#"{"room":null}"#,
+        ] {
+            assert!(twitch_id_from_room(response, "channel_one")
+                .unwrap()
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn ffz_room_identity_requires_named_objects() {
+        for invalid in [
+            br#" [["channel_one",42]] "#.as_slice(),
+            br#" {"room":["channel_one",42]} "#,
+            br#" {"rooms":[{"id":"channel_one","twitch_id":42}]} "#,
+        ] {
+            assert!(twitch_id_from_room(invalid, "channel_one")
+                .unwrap()
+                .is_none());
+        }
+        assert_eq!(
+            twitch_id_from_room(
+                br#" {"room": {"ignored": [true], "twitch_id": "0042", "id": "CHANNEL_ONE"}} "#,
+                "channel_one",
+            )
+            .unwrap()
+            .map(NonZeroU64::get),
+            Some(42)
+        );
+        for conflicting in [
+            br#"{"room":{"id":"channel_one","twitch_id":42,"twitch_id":43}}"#.as_slice(),
+            br#"{"room":{"id":"channel_one","id":"other","twitch_id":42}}"#,
+        ] {
+            assert!(twitch_id_from_room(conflicting, "channel_one").is_err());
+        }
+    }
+
     fn codes(value: &Value) -> Vec<String> {
-        super::codes(&serde_json::to_vec(value).unwrap()).unwrap()
+        emotes(&serde_json::to_vec(value).unwrap())
+            .unwrap()
+            .into_iter()
+            .map(|emote| emote.code)
+            .collect()
     }
 
     fn channel_codes(value: &Value) -> Vec<String> {
-        super::channel_codes(&serde_json::to_vec(value).unwrap()).unwrap()
+        channel_emotes(&serde_json::to_vec(value).unwrap())
+            .unwrap()
+            .into_iter()
+            .map(|emote| emote.code)
+            .collect()
+    }
+
+    #[test]
+    fn links_use_only_the_positive_id_and_an_escaped_code() {
+        let response = br#"{
+            "default_sets":[9], "room":{"set":9}, "sets":{"9":{"emoticons":[
+                {"name":"Code/\u00e9?#%","id":420,"hidden":false,
+                 "url":"https://unexpected.example/"},
+                {"name":"Zero","id":0,"hidden":false},
+                {"name":"Negative","id":-4,"hidden":false},
+                {"name":"Overflow","id":18446744073709551616,"hidden":false},
+                {"name":"NonNumeric","id":"420","hidden":false},
+                {"name":"Missing","hidden":false},
+                {"name":"Hidden","id":421,"hidden":true}
+            ]}}}"#;
+
+        for decode in [emotes, channel_emotes] {
+            let emotes = decode(response).unwrap();
+            assert_eq!(emotes.len(), 6);
+            let first = &emotes[0];
+            assert_eq!(first.code, "Code/é?#%");
+            assert_eq!(
+                first.id.unwrap().page_url(&first.code),
+                "https://www.frankerfacez.com/emoticon/420-Code%2F%C3%A9%3F%23%25"
+            );
+            assert!(emotes[1..].iter().all(|emote| emote.id.is_none()));
+        }
     }
 
     #[test]

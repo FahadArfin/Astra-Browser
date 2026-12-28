@@ -22,6 +22,7 @@ use windows::Win32::{
 };
 
 const ARGUMENTS: &str = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS";
+const MEDIA_KEYS: &str = "--enable-features=HardwareMediaKeyHandling";
 pub(super) const COMPACT_JS: &str = webrust2_media::COMPACT;
 
 // Check each hidden controller before its first navigation. The runtime may
@@ -232,7 +233,9 @@ pub(super) fn check_inherited_options(dir: &Path) -> Result<()> {
         if env::var_os(name).is_some_and(|value| !value.is_empty()) {
             return Err(Error::new(
                 E_ACCESSDENIED,
-                format!("Astra blocked an inherited WebView2 debugger setting. Clear {name} and restart."),
+                format!(
+                    "Astra blocked an inherited WebView2 debugger setting. Clear {name} and restart."
+                ),
             ));
         }
     }
@@ -243,7 +246,7 @@ pub(super) fn check_inherited_options(dir: &Path) -> Result<()> {
     // credentials or local paths, so never echo them into an error or log.
     if raw
         .to_str()
-        .is_some_and(|args| !restricted(args) || fixture_options(dir, args))
+        .is_some_and(|args| allowed(args) || fixture_options(dir, args))
     {
         return Ok(());
     }
@@ -253,102 +256,41 @@ pub(super) fn check_inherited_options(dir: &Path) -> Result<()> {
     ))
 }
 
-fn restricted(args: &str) -> bool {
-    // Scan conservatively even inside quoted groups. Joining fragments split by
-    // double quotes covers quoted Windows switch names and inline values.
-    let mut normalized = args.replace('"', "");
-    normalized.make_ascii_lowercase();
-    // Include the entire list, even if quoted and space-separated. Scan once
-    // regardless of how many feature switches the parent process supplied.
-    let protected_feature = [
-        "sandbox",
-        "siteperprocess",
-        "isolation",
-        "isolateorigins",
-        "safebrowsing",
-        "smartscreen",
-        "websecurity",
-        "certverifier",
-        "crossorigin",
-        "codeintegrity",
-        "appcontainer",
-        "win32klockdown",
-        "networkserviceinprocess",
-        "outofblinkcors",
-    ]
-    .into_iter()
-    .any(|feature| normalized.contains(feature));
-    normalized.split_whitespace().any(|word| {
-        let Some(option) = word
-            .strip_prefix("--")
-            .or_else(|| word.strip_prefix('-'))
-            .or_else(|| word.strip_prefix('/'))
-        else {
-            return false;
-        };
-        let name = option.split(['=', ':']).next().unwrap_or_default();
-        match name {
-            // V8 parses this value as another command line. Match the entire
-            // original input so quoting, duplicate switches and extra flags
-            // cannot extend the compact-memory experiment.
-            "js-flags" => args != COMPACT_JS,
-            "no-sandbox"
-            | "single-process"
-            | "in-process-gpu"
-            | "type"
-            | "service-sandbox-type"
-            | "no-sandbox-and-elevated"
-            | "allow-no-sandbox-job"
-            | "allow-sandbox-debugging"
-            | "sandbox-testing-path"
-            | "allow-third-party-modules"
-            | "disable-renderer-code-integrity"
-            | "disable-kill-after-bad-ipc"
-            | "disable-ipc-flooding-protection"
-            // Only the runtime should supply child bootstrap channels.
-            | "mojo-platform-channel-handle"
-            | "mojo-named-platform-channel-pipe"
-            | "mojo-pipe-token"
-            | "no-zygote"
-            | "disable-web-security"
-            | "disable-site-isolation-trials"
-            | "disable-background-networking"
-            | "disable-client-side-phishing-detection"
-            | "disable-component-update"
-            | "safebrowsing-disable-download-protection"
-            | "disable-webview2-smart-screen"
-            | "allow-insecure-localhost"
-            | "allow-running-insecure-content"
-            | "allow-file-access-from-files"
-            | "unsafely-treat-insecure-origin-as-secure"
-            | "reduce-security-for-testing"
-            | "use-fake-ui-for-media-stream"
-            | "auto-accept-camera-and-microphone-capture"
-            | "auto-select-desktop-capture-source"
-            | "renderer-cmd-prefix"
-            | "browser-subprocess-path"
-            | "utility-cmd-prefix"
-            | "service-cmd-prefix"
-            | "gpu-launcher"
-            | "load-extension"
-            | "load-and-launch-app"
-            | "edge-webview-switches"
-            | "user-data-dir"
-            | "profile-directory"
-            | "remote-allow-origins" => true,
-            "disable-features"
-            | "enable-features"
-            | "force-fieldtrials"
-            | "disable-blink-features"
-            | "enable-blink-features"
-            | "force-fieldtrial-params" => protected_feature,
-            _ => {
-                name.starts_with("remote-debugging-")
-                    || name.starts_with("ignore-certificate-errors")
-                    || name.starts_with("disable-") && name.contains("sandbox")
+// Keep the inherited grammar independent of Chromium's growing switch and
+// feature registry. Only these complete switch forms may reach a normal
+// profile. Do not normalize quoted switches or accept arbitrary values.
+fn allowed(args: &str) -> bool {
+    if args == COMPACT_JS {
+        return true;
+    }
+    args.split([' ', '\t'])
+        .filter(|arg| !arg.is_empty())
+        .all(|arg| {
+            if matches!(
+                arg,
+                "--use-angle=d3d11"
+                    | "--use-angle=vulkan"
+                    | "--disable-accelerated-video-decode"
+                    | "--mse-video-buffer-size-limit-mb=24"
+                    | MEDIA_KEYS
+            ) {
+                return true;
             }
-        }
-    })
+            if let Some(tag) = arg.strip_prefix("--lang=") {
+                return tag.split('-').all(|part| {
+                    !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                });
+            }
+            if let Some(scale) = arg.strip_prefix("--force-device-scale-factor=") {
+                return scale
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || byte == b'.')
+                    && scale
+                        .parse::<f32>()
+                        .is_ok_and(|value| value.is_finite() && value > 0.0);
+            }
+            false
+        })
 }
 
 fn fixture_options(dir: &Path, args: &str) -> bool {
@@ -413,10 +355,13 @@ fn fixture_options(dir: &Path, args: &str) -> bool {
 // Exceptions require the complete known string. Reject extra switches and
 // ambiguous quoting even when the first argument looks like a local fixture.
 fn loopback_proxy(args: &str) -> bool {
-    let args = args
-        .strip_suffix(" --proxy-bypass-list=127.0.0.1")
-        .unwrap_or(args);
-    args.strip_prefix("--disable-background-networking --proxy-server=http://127.0.0.1:")
+    args.strip_prefix("--disable-background-networking")
+        .map(|tail| {
+            tail.strip_suffix(" --proxy-bypass-list=127.0.0.1")
+                .unwrap_or(tail)
+        })
+        .or_else(|| args.strip_prefix(MEDIA_KEYS))
+        .and_then(|tail| tail.strip_prefix(" --proxy-server=http://127.0.0.1:"))
         .is_some_and(port)
 }
 
@@ -516,6 +461,17 @@ mod tests {
         assert!(!publisher_proxy(proxy));
         assert!(!loopback_proxy(&format!("{proxy} --extra")));
         assert!(!loopback_proxy(&proxy.replace("127.0.0.1", "example.org")));
+
+        let media = format!("{MEDIA_KEYS} --proxy-server=http://127.0.0.1:49232");
+        assert!(loopback_proxy(&media));
+        assert!(!loopback_proxy(
+            &media.replace(MEDIA_KEYS, "--enable-features=ExampleUI")
+        ));
+        assert!(!loopback_proxy(&format!("{media} --extra")));
+        assert!(!loopback_proxy(&format!(
+            "{media} --proxy-bypass-list=127.0.0.1"
+        )));
+        assert!(!allowed(&media));
     }
 
     #[test]
@@ -545,23 +501,42 @@ mod tests {
             "--mojo-pipe-token=example",
             "--disable-features=ExampleUI,BrowserCodeIntegrity",
         ] {
-            assert!(restricted(args), "{args}");
+            assert!(!allowed(args), "{args}");
         }
-        assert!(!restricted(COMPACT_JS));
-        assert!(!restricted("--use-angle=d3d11"));
     }
 
     #[test]
-    fn harmless_overrides_preserved_and_protected_switches_rejected() {
-        assert!(!restricted("--lang=en-US --force-device-scale-factor=1.25"));
-        assert!(!restricted(
-            "--disable-features=ExampleUI --disable-accelerated-video-decode"
-        ));
-        assert!(restricted("--lang=en-US \"--NO-SANDBOX\""));
-        assert!(restricted("/disable-gpu-sandbox"));
-        assert!(restricted(
-            "-disable-features=\"ExampleUI, NetworkServiceSandbox\""
-        ));
-        assert!(restricted("--remote-debugging-port=12345"));
+    fn only_reviewed_switches_and_values_reach_normal_profiles() {
+        for args in [
+            "",
+            COMPACT_JS,
+            "--use-angle=d3d11",
+            "--use-angle=vulkan",
+            "--lang=en-US --force-device-scale-factor=1.25",
+            "--disable-accelerated-video-decode",
+            "--mse-video-buffer-size-limit-mb=24",
+            MEDIA_KEYS,
+        ] {
+            assert!(allowed(args), "{args}");
+        }
+        for args in [
+            "--astra-unknown-switch",
+            "--use-angle=unknown",
+            "--lang=en--US",
+            "--lang=en-US --force-device-scale-factor=NaN",
+            "--force-device-scale-factor=0",
+            "--force-device-scale-factor=1.25e0",
+            "--enable-features=HardwareMediaKeyHandling,ExampleUI",
+            "--disable-features=ExampleUI --disable-accelerated-video-decode",
+            "--force-fieldtrials=Example/Group/",
+            "--lang=en-US \"--NO-SANDBOX\"",
+            "/disable-gpu-sandbox",
+            "-disable-features=\"ExampleUI, NetworkServiceSandbox\"",
+            "--remote-debugging-port=12345",
+        ] {
+            assert!(!allowed(args), "{args}");
+        }
+        assert!(!allowed(&format!("{COMPACT_JS} --lang=en-US")));
+        assert!(!allowed(&format!(" {COMPACT_JS}")));
     }
 }

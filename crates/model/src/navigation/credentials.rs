@@ -32,12 +32,19 @@ pub fn record_needs_review(url: &str, title: &str) -> bool {
 }
 
 fn title_needs_review(title: &str) -> bool {
-    title.contains('=') || title.contains("://") || title.contains("eyJ")
+    title.contains('=')
+        || title.contains("://")
+        || title.contains("eyJ")
+        || (title.trim_start().starts_with(['{', '[']) && title.contains(':'))
 }
 
 pub fn sensitive_title(title: &str) -> bool {
-    title_needs_review(title)
-        && title.split_whitespace().any(|word| {
+    if !title_needs_review(title) {
+        return false;
+    }
+    // Check structured callback data before splitting the title into words.
+    secret_json_keys(title)
+        || title.split_whitespace().any(|word| {
             let part = word.trim_matches(['"', '\'', '(', ')', '<', '>', ',']);
             if part.contains("://") {
                 if let Ok(url) = Url::parse(part) {
@@ -515,6 +522,7 @@ mod tests {
             "Sign-in https://example.test/callback?code=marker",
             "Continue (https://example.test/#access_token=marker)",
             "Response password=marker",
+            r#" [{"login":{"\u0061ccess_token" : "marker"}}]"#,
         ] {
             let mut tab = Tab {
                 title: title.into(),
@@ -529,6 +537,7 @@ mod tests {
             assert_eq!(tab.scroll, 12);
         }
         assert!(!sensitive_title("Guide https://example.test/search?page=2"));
+        assert!(!sensitive_title(r#"{"topic":"password managers"}"#));
     }
 
     #[test]

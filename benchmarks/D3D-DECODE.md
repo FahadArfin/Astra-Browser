@@ -1,6 +1,6 @@
-# Compare D3D11 and D3D12 video decoding on Windows
+# Compare D3D11 and D3D12 video paths on Windows
 
-This opt-in benchmark compares the two GStreamer hardware decoders while holding their output format constant. It plays the same synthetic MP4 in a fresh process for each decoder. The sink follows the media clock and opens no window. The pipeline requires NV12 `D3D11Memory` by default. With a D3D12 decoder and `--native-d3d12`, it requires NV12 `D3D12Memory`. Every buffer must carry a native resource of the selected API. There is no software decoder or memory conversion element in the pipeline.
+This opt-in benchmark compares two GStreamer hardware decoders while holding their output format constant. Each run plays a synthetic MP4 in a fresh process. The default clocked sink runs headless and requires NV12 `D3D11Memory`. With a D3D12 decoder and `--native-d3d12`, it requires NV12 `D3D12Memory`. Each buffer must carry a native resource of the chosen API. `--present` selects a native video window using the decoder's API and verifies the renderer on the requested adapter. Both modes explicitly select the hardware decoder and require native texture output.
 
 ## Local measurement
 
@@ -102,3 +102,19 @@ foreach ($codec in 'h264', 'av1') {
 The FFmpeg 9.0 build used locally mapped SVT-AV1 preset 12 to 11. A different encoder version may generate different bytes. Both decoders in a pair must use the same file hash. The local H.264 SHA-256 was `e7eb1a8bed65420855f980c39540fb746af05e4c6e864a7b9bb346d9571b1455`. The AV1 SHA-256 was `691813f03db765a6fef16afe29177c743f18ae9a00b957311b280e19bf101d6f`.
 
 Treat a nonzero exit status as an incomplete run. Pair only passing runs with the same adapter, dimensions, frame rate and fixture hash. Track the selected memory type when comparing a native run to a D3D11-output run. JSON reports show the decoder factory, GPU-memory checks, output caps, timing, per-second counters and process module names at each milestone. The fixture path is replaced with `<fixture>` and native errors use numeric codes so the reports can be shared without local paths.
+
+## Compare native window presentation
+
+Use the stock GStreamer 1.26.11 runtime with both `d3d11videosink` and `d3d12videosink`. Run on an interactive desktop. Keep the video windows visible and at their original size. Obtain the decimal `adapter-luid` from `gst-inspect-1.0` for both decoder factories, or use a prior headless report from the same boot. `gst-inspect-1.0` lists optional `deviceN` factories for additional supported adapters. Supply the exact same clip and LUID for both runs.
+
+```powershell
+$adapterLuid = [long](Read-Host 'DXGI adapter LUID in decimal')
+foreach ($factory in 'd3d11h264dec', 'd3d12h264dec') {
+  python -B $decodeBench --gst $gstRuntime --decoder $factory --present `
+    --adapter-luid $adapterLuid --fixture "$abOutput/pattern-h264.mp4" `
+    --output "$abOutput/present-$factory.json"
+  if ($LASTEXITCODE -ne 0) { throw "$factory did not complete native presentation" }
+}
+```
+
+The test checks that all expected NV12 buffers reach the actual native video sink, the sink renders all frames without reporting drops, and the pipeline reaches EOS. It samples the sink's graphics context LUID independently of the decoder factory's adapter property. It requires a visible, non-minimized window owned by the test process and active render progress across timed samples. Compare passing runs with matching client dimensions as well as matching input and adapter. The sink metrics describe render calls. Confirm displayed frames, presentation mode or overlay promotion separately with a process-scoped DXGI trace. This standalone window comparison measures the native GStreamer path. Browser presentation and its memory costs need their own measurements.

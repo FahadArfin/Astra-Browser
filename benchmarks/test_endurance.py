@@ -2,7 +2,10 @@
 
 import sys
 import unittest
+from threading import Lock
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
+from urllib.parse import urlsplit
 
 if sys.platform == "win32":
     import runner
@@ -19,9 +22,9 @@ class EnduranceTests(unittest.TestCase):
         self.events = {}
 
     def attempt(self, before, after, framed):
-        evidence = {after or "unknown": (10.125, {})} if framed else None
+        frame_at = 10.125 if framed else None
         with (patch.object(runner, "title_fixture", side_effect=[before, after]),
-              patch.object(runner, "wait_for", return_value=evidence),
+              patch.object(runner, "wait_for", return_value=frame_at),
               patch.object(runner.time, "perf_counter", return_value=10),
               patch("builtins.print")):
             runner.endurance_step(self.job, 100, self.fixtures, self.info, self.events)
@@ -52,6 +55,33 @@ class EnduranceTests(unittest.TestCase):
         with self.assertRaises(runner.Unsupported):
             self.attempt(self.urls[1], self.urls[2], False)
         self.job.key.assert_not_called()
+
+    def test_both_drivers_use_first_target_frame_after_input(self):
+        old_path, target_path = (urlsplit(url).path for url in self.urls[:2])
+        fixtures = runner.Fixtures.__new__(runner.Fixtures)
+        fixtures.http = SimpleNamespace(server_port=51000)
+        fixtures.lock = Lock()
+        fixtures.events = [
+            (9.875, target_path, {"type": "frame"}),
+            (10.025, target_path, {"type": "loaded"}),
+            (10.05, old_path, {"type": "frame"}),
+            (10.125, target_path, {"type": "frame"}),
+            (10.250, target_path, {"type": "frame"}),
+        ]
+        for browser in ("Astra", "Edge"):
+            with self.subTest(browser=browser):
+                info = {"browser": browser, "urls": self.urls, "actions": 0,
+                        "tabs": dict(zip(self.urls, ("old", "target", "other")))}
+                events = {}
+                protocol = Mock()
+                with (patch.object(runner, "title_fixture", side_effect=self.urls[:2]),
+                      patch.object(runner, "wait_for", side_effect=lambda poll, _: poll()),
+                      patch.object(runner.time, "perf_counter", return_value=10),
+                      patch("builtins.print")):
+                    runner.active_action(runner.SCENARIOS["endurance"], protocol, self.job, 100,
+                                         fixtures, info, events, cycle=0)
+                self.assertEqual(events["tab_switch_ms"], [125.0])
+                self.assertEqual(info["actions"], 1)
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@
 
 Requires Windows and a D3D12 video adapter. Use --require-d3d11-rendering
 and --require-unloaded-runtime on a machine configured for both checks.
+Use --require-decoder-heap-estimates to observe a driver heap estimate.
 """
 
 import argparse
@@ -20,7 +21,40 @@ from smoke import SmokeFailure, loopback_fixture
 from wizard import disposable_workspace
 
 
-def adapters(report):
+def decoder_heap_estimates(lines, matrix, ordinal, required):
+    heading = "D3D12 decoder heap estimates • node 0 • 8-bit NV12"
+    footer = "Driver estimates for the decoder heap only. Output textures and process memory are separate."
+    expected = [
+        (f"{height}p60 {codec}", f"{height}p60 at {rate} Mbps • {codec} • {slots} picture slots • ")
+        for height, rate in ((1080, 8), (2160, 40))
+        for codec, slots in (("AV1", 11), ("H.264", 16))
+        if matrix[f"{height}p60 8-bit NV12 {codec}"].startswith("yes")
+    ]
+    if heading not in lines:
+        if required and expected:
+            raise SmokeFailure(f"Missing D3D12 decoder heap estimates on adapter {ordinal}")
+        return {}
+    if not expected or lines.count(heading) != 1 or lines.count(footer) != 1:
+        raise SmokeFailure(f"Unexpected or duplicate D3D12 decoder heap section on adapter {ordinal}")
+    rows = lines[lines.index(heading) + 1:lines.index(footer)]
+    if len(rows) != len(expected):
+        raise SmokeFailure(f"Incomplete or extra D3D12 decoder heap rows on adapter {ordinal}")
+    estimates = {}
+    for (key, prefix), row in zip(expected, rows):
+        if not row.startswith(prefix):
+            raise SmokeFailure(f"Invalid D3D12 decoder heap row for adapter {ordinal} {key}")
+        value = row[len(prefix):]
+        if value == "estimate unavailable":
+            estimates[key] = None
+            continue
+        match = re.fullmatch(r"L0 ([0-9]{1,20}) bytes • L1 ([0-9]{1,20}) bytes", value)
+        if not match or any(int(count) >= 2**64 for count in match.groups()):
+            raise SmokeFailure(f"Invalid D3D12 decoder heap estimate for adapter {ordinal} {key}")
+        estimates[key] = {"l0_bytes": int(match[1]), "l1_bytes": int(match[2])}
+    return estimates
+
+
+def adapters(report, require_decoder_heap_estimates=False):
     section = report.partition("Graphics adapter (DXGI)\n")[2]
     found = {}
     for block in re.split(r"(?m)^Logical adapter ", section)[1:]:
@@ -70,6 +104,9 @@ def adapters(report):
                     if not match:
                         raise SmokeFailure(f"Invalid {height}p {fmt} {codec} capability")
                     matrix[f"{height}p60 {fmt} {codec}"] = match[1]
+        estimates = decoder_heap_estimates(lines, matrix, ordinal, require_decoder_heap_estimates)
+        if estimates:
+            item["decoder_heap_estimates"] = estimates
     if not found:
         raise SmokeFailure("No live DXGI hardware adapter report")
     return found
@@ -109,7 +146,7 @@ def snapshot(run, observation):
                     for line in graphics[2:]
                 )
             )
-        return adapters(report)
+        return adapters(report, run.args.require_decoder_heap_estimates)
     finally:
         run.close_dialog(dialog)
 
@@ -149,7 +186,15 @@ def verify(run, evidence):
                 for k in ("name", "status", "memory_architecture", "decode")
             ):
                 raise SmokeFailure(f"D3D12 capability changed during reuse for adapter {key}")
+            if item.get("decoder_heap_estimates") != first[key].get("decoder_heap_estimates"):
+                raise SmokeFailure(f"D3D12 decoder heap estimates changed during reuse for adapter {key}")
         evidence["verified_adapters"] = candidates
+        if run.args.require_decoder_heap_estimates and not any(
+            estimate is not None
+            for key in candidates
+            for estimate in first[key].get("decoder_heap_estimates", {}).values()
+        ):
+            raise SmokeFailure("No D3D12 decoder heap estimate from a verified adapter")
         if run.args.require_d3d11_rendering and not all(
             item.get("d3d11_webgl2_readback") for item in (initial, refresh)
         ):
@@ -165,6 +210,10 @@ def main():
     parser.add_argument("--exe", type=Path, required=True)
     parser.add_argument("--out", type=Path, default=Path("out/d3d12-live"))
     parser.add_argument("--timeout", type=float, default=12)
+    parser.add_argument(
+        "--require-decoder-heap-estimates", action="store_true",
+        help="require complete AV1/H.264 NV12 heap rows and a driver byte estimate",
+    )
     parser.add_argument(
         "--require-d3d11-rendering", action="store_true",
         help="require hardware D3D11 WebGL 2 pixel readback in both reports",

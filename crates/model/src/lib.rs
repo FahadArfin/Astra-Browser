@@ -12,6 +12,9 @@ pub struct Tab {
     pub group: Option<u64>,
     pub workspace: String,
     pub scroll: i32,
+    /// Tab that was foregrounded on the last exit from its workspace.
+    #[serde(skip)]
+    pub workspace_selected: bool,
     #[serde(skip)]
     pub loading: bool,
     #[serde(skip)]
@@ -271,6 +274,7 @@ pub enum Action {
     Compact,
     Import,
     Extensions,
+    OpenExtensionAction,
     PasswordManagers,
     ClearData,
     Split,
@@ -353,3 +357,4 @@ pub mod navigation;
 pub mod player;
 pub mod shortcuts;
 pub mod tabs;
+pub mod youtube;

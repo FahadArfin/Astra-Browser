@@ -11,7 +11,7 @@ known blocking overlays, but cannot identify every ad or guarantee content ident
 Use --firefox-diagnostics to record observed Gecko process exit codes.
 Use --d3d11-convert to request the optional Servo conversion sink and
 --require-d3d11-decode to require sustained decoder buffers during playback.
-Use --angle-direct to verify the opt-in ANGLE shared texture path. Use
+Use --angle-direct or --angle-copy to verify direct or copied ANGLE sampling. Use
 --optimize-heap with --lightweight --startup-gc for the post-collection heap experiment.
 --memory takes three Windows memory maps and one Servo heap snapshot. The collection
 can perturb playback and is deliberately omitted from regular benchmarks.
@@ -118,6 +118,7 @@ def run(exe, url, desktop, report, firefox_diagnostics=False, lightweight=False)
     profile = runner.disposable_profile()
     try:
         angle_direct = report.get("angle_direct_requested", False)
+        angle_copy = report.get("angle_copy_requested", False)
         optimize_heap = report.get("optimize_heap_requested", False)
         probe = Probe(profile / "playback.jsonl", report["executable"] == GECKO, angle_direct=angle_direct)
         argv = [str(exe), "--probe", "--muted", "--report", str(probe.path), url]
@@ -137,14 +138,14 @@ def run(exe, url, desktop, report, firefox_diagnostics=False, lightweight=False)
             child_environment["WEBRUST2_COMPACT_JS"] = "1" if report["compact_js"] else "0"
         if report.get("all_plugins") and not probe.gecko:
             child_environment["WEBRUST2_ALL_PLUGINS"] = "1"
-        if (report.get("d3d11_interop_requested") or angle_direct) and not probe.gecko:
+        if (report.get("d3d11_interop_requested") or angle_direct or angle_copy) and not probe.gecko:
             child_environment["WEBRUST2_D3D11_INTEROP"] = "1"
         elif not probe.gecko and (report.get("cpu_handoff") or report.get("d3d11_convert_requested")):
             child_environment["WEBRUST2_D3D11_INTEROP"] = "0"
         if report.get("d3d11_convert_requested") and not probe.gecko:
             child_environment["WEBRUST2_D3D11_CONVERT"] = "1"
-        if angle_direct and not probe.gecko:
-            child_environment["WEBRUST2_ANGLE_DIRECT"] = "1"
+        if (angle_direct or angle_copy) and not probe.gecko:
+            child_environment["WEBRUST2_ANGLE_DIRECT"] = "1" if angle_direct else "0"
         if optimize_heap and not probe.gecko:
             child_environment["WEBRUST2_OPTIMIZE_HEAP"] = "1"
         with WindowsMetrics() as counters, runner.Job(
@@ -214,12 +215,14 @@ def assess(report, require_d3d11_decode=False):
     if report.get("d3d11_interop_requested") and report["executable"] == SERVO:
         native = report["playback"]["native_d3d11"]
         checks["d3d11_interop"] = native["gpu_path"]["status"] == SUSTAINED_BUFFER_OUTPUT
-    if report.get("angle_direct_requested"):
-        native = report["playback"]["native_d3d11"]
-        checks["angle_direct"] = (
-            report.get("configuration", {}).get("angleBuild") is True
-            and native.get("angle_direct", {}).get("status") == SUSTAINED_BUFFER_OUTPUT
-        )
+    for route in ("angle_direct", "angle_copy"):
+        if report.get(route + "_requested"):
+            native = report["playback"]["native_d3d11"]
+            checks[route] = (
+                report.get("configuration", {}).get("angleBuild") is True
+                and native.get(route, {}).get("status") == SUSTAINED_BUFFER_OUTPUT
+                and native["gpu_path"]["status"] == SUSTAINED_BUFFER_OUTPUT
+            )
     if report.get("optimize_heap_requested"):
         checks["heap_optimization"] = (
             report.get("startup_gc") is True
@@ -235,7 +238,7 @@ def assess(report, require_d3d11_decode=False):
 def session(exe, url, firefox_diagnostics=False, lightweight=False,
             d3d11_convert=False, require_d3d11_decode=False, memory=False, interop=False,
             compact_js=None, all_plugins=False, cpu_handoff=False, stream_uncached=None, startup_gc=None,
-            compact_cache=None, angle_direct=False, optimize_heap=False):
+            compact_cache=None, angle_direct=False, optimize_heap=False, angle_copy=False):
     executable = exe.name.lower()
     report = {
         "started_utc": runner.timestamp(), "executable": executable,
@@ -248,10 +251,12 @@ def session(exe, url, firefox_diagnostics=False, lightweight=False,
         "cpu_handoff": cpu_handoff and executable == SERVO,
         "all_plugins": all_plugins and lightweight and executable == SERVO,
         "d3d11_interop_requested": interop and executable == SERVO,
-        "d3d11_convert_requested": (d3d11_convert or angle_direct) and executable == SERVO,
+        "d3d11_convert_requested": (d3d11_convert or angle_direct or angle_copy) and executable == SERVO,
     }
     if angle_direct and executable == SERVO:
         report["angle_direct_requested"] = True
+    if angle_copy and executable == SERVO:
+        report["angle_copy_requested"] = True
     if optimize_heap and executable == SERVO:
         report["optimize_heap_requested"] = True
     try:
@@ -313,7 +318,10 @@ def main():
         "--d3d11-interop", action="store_true",
         help="request D3D11 GPU presentation in Servo and require active hardware counters without readbacks",
     )
-    parser.add_argument(
+    angle = parser.add_mutually_exclusive_group()
+    angle.add_argument("--angle-copy", action="store_true",
+                       help="require local ANGLE copies with no direct unlocks or fallbacks")
+    angle.add_argument(
         "--angle-direct", action="store_true",
         help="require sustained direct ANGLE texture unlocks without local copies or fallbacks",
     )
@@ -335,8 +343,8 @@ def main():
     args = parser.parse_args()
     if args.cpu_handoff and args.d3d11_interop:
         parser.error("choose either --cpu-handoff or --d3d11-interop")
-    if args.cpu_handoff and args.angle_direct:
-        parser.error("choose either --cpu-handoff or --angle-direct")
+    if args.cpu_handoff and (args.angle_direct or args.angle_copy):
+        parser.error("--cpu-handoff is incompatible with ANGLE texture sharing")
     if (args.compact_js is not None or args.all_plugins) and not args.lightweight:
         parser.error("--compact-js, --full-jit and --all-plugins apply to --lightweight")
     if args.startup_gc is not None and (not args.lightweight or args.compact_js is False):
@@ -350,7 +358,7 @@ def main():
             parser.error("--[no-]stream-uncached requires the Servo host")
         for option in (
             "cpu_handoff", "lightweight", "compact_js", "all_plugins", "d3d11_convert",
-            "require_d3d11_decode", "d3d11_interop", "angle_direct", "optimize_heap",
+            "require_d3d11_decode", "d3d11_interop", "angle_direct", "angle_copy", "optimize_heap",
         ):
             if getattr(args, option) or (option == "compact_js" and args.compact_js is not None):
                 parser.error(f"--{option.replace('_', '-')} requires the Servo host")
@@ -369,7 +377,7 @@ def main():
             compact_js=args.compact_js, all_plugins=args.all_plugins, cpu_handoff=args.cpu_handoff,
             memory=args.memory, interop=args.d3d11_interop, stream_uncached=args.stream_uncached,
             startup_gc=args.startup_gc, compact_cache=args.compact_cache,
-            angle_direct=args.angle_direct, optimize_heap=args.optimize_heap,
+            angle_direct=args.angle_direct, angle_copy=args.angle_copy, optimize_heap=args.optimize_heap,
             d3d11_convert=args.d3d11_convert or args.d3d11_interop,
             require_d3d11_decode=args.require_d3d11_decode or args.d3d11_interop,
         )

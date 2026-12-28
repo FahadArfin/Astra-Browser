@@ -2,9 +2,20 @@
 
 Astra uses a native Rust window and WebView2 Evergreen for web content. An empty start page can avoid launching a renderer. Opening a site starts a [browser process group](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/process-model) with a browser broker, renderer processes, GPU services and utility processes. Site isolation can put frames from one page in different processes. One tab does not imply one renderer.
 
-## Astra 0.1.17 and WebRust2 MSE
+## Astra 0.1.18 and WebRust2 MSE
 
-The [matching optional player](https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.3) opens the official public YouTube or Twitch player without a Chromium tab. Follow the [setup instructions](../README.md#play-a-public-stream-without-webview2). Type the public link, press **Ctrl+Shift+F9** before Enter and review the destination. The player has no browser sandbox. Avoid sign-ins and sensitive URLs.
+The [matching optional player](https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.5) opens the official public YouTube or Twitch player without a Chromium tab. Follow the [setup instructions](../README.md#play-a-public-stream-without-webview2). Type the public link, press **Ctrl+Shift+F9** before Enter and review the destination. The player has no browser sandbox. Avoid sign-ins and sensitive URLs.
+
+### Short playback checks with WebRust2 MSE 0.1.5
+
+The [0.1.5 player](https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.5) samples a shared D3D11 texture directly on compatible ANGLE devices. A GPU copy into that shared texture remains. The player also stops keeping a duplicate replay buffer for eligible scripts when the response grows past 512 KiB.
+
+| Official player | Private resident RAM | Private commit | Dedicated GPU | Shared GPU |
+|---|---:|---:|---:|---:|
+| YouTube 720p AV1 | 171.8 | 494.0 | 272.5 | 8.8 |
+| Twitch 1080p H.264 | 248.6 | 563.8 | 245.5 | 13.8 |
+
+All figures are MiB. Each row is the median of the final three one-second samples in a fresh muted player on a Radeon RX 9070 XT. Measurements exclude the launcher and measurement tools. Both sessions reported zero dropped frames, zero bridge readbacks and zero ANGLE-local copies. Twitch discarded nine oversized replay buffers. An earlier Twitch attempt measured 300.6 MiB of private resident RAM but failed the check for the selected video playing. Site conditions vary. These short runs do not establish a sustained reduction or a comparison at equal resolution.
 
 ### What changed in system RAM
 

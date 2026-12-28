@@ -84,8 +84,7 @@ impl Drop for Owner {
     }
 }
 
-fn current_warning(owner: HWND, expected: &str) -> HWND {
-    let hwnd = DOWNLOAD_BANNER.get().expect("download warning window").hwnd;
+fn assert_warning(hwnd: HWND, owner: HWND, field: u16, expected: &str) {
     unsafe {
         assert_ne!(IsWindowVisible(hwnd), 0);
         assert_eq!(GetWindow(hwnd, GW_OWNER), owner);
@@ -94,13 +93,46 @@ fn current_warning(owner: HWND, expected: &str) -> HWND {
             WS_EX_NOACTIVATE
         );
         assert!(GetDlgItem(hwnd, i32::from(OPEN)).is_null());
-        let body = GetDlgItem(hwnd, i32::from(BODY));
+        let label = GetDlgItem(hwnd, i32::from(field));
         let mut text = [0u16; 160];
-        let len = GetWindowTextW(body, text.as_mut_ptr(), text.len() as i32);
+        let len = GetWindowTextW(label, text.as_mut_ptr(), text.len() as i32);
         assert!(len > 0);
         assert_eq!(String::from_utf16_lossy(&text[..len as usize]), expected);
     }
+}
+
+fn current_warning(owner: HWND, expected: &str) -> HWND {
+    let hwnd = DOWNLOAD_BANNER.get().expect("download warning window").hwnd;
+    assert_warning(hwnd, owner, BODY, expected);
     hwnd
+}
+
+#[test]
+#[ignore = "requires permission to create a disposable Win32 desktop"]
+fn external_app_veto_replaces_only_the_owning_navigation_warning() {
+    use NavigationBlock::{ExternalApp, UnsafeDestination};
+
+    let _desktop = TestDesktop::new();
+    let owner = Owner::new();
+    let other = Owner::new();
+    assert!(navigation_block(owner.0, UnsafeDestination));
+    let first = NAVIGATION_BANNER.get().unwrap().hwnd;
+    assert_warning(first, owner.0, TITLE, "Blocked unsafe navigation");
+
+    assert!(!navigation_block(other.0, ExternalApp));
+    assert_eq!(NAVIGATION_BANNER.get().unwrap().hwnd, first);
+    assert!(navigation_block(owner.0, ExternalApp));
+    let external = NAVIGATION_BANNER.get().unwrap().hwnd;
+    assert_warning(external, owner.0, TITLE, "Blocked external app launch");
+    assert_eq!(unsafe { IsWindow(first) }, 0);
+
+    assert!(!navigation_block(owner.0, UnsafeDestination));
+    assert!(!navigation_block(owner.0, ExternalApp));
+    assert_eq!(NAVIGATION_BANNER.get().unwrap().hwnd, external);
+    assert!(download_warning(owner.0, Warning::PolicyBlocked));
+    assert_eq!(unsafe { IsWindow(external) }, 0);
+    assert!(NAVIGATION_BANNER.get().is_none());
+    assert!(!navigation_block(owner.0, ExternalApp));
 }
 
 #[test]

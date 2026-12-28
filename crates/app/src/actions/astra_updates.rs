@@ -37,10 +37,19 @@ const MAX_RESPONSE: usize = 256 * 1024;
 const NETWORK_ERROR: &str =
     "Could not reach GitHub over HTTPS. Check your connection and try again.";
 const BAD_RESPONSE: &str = "GitHub did not return recognized Astra release metadata.";
+const INCOMPLETE_RELEASE: &str =
+    "The latest Astra release has no complete Windows update package. Try again later.";
 static CHECK_RUNNING: AtomicBool = AtomicBool::new(false);
 
 type Version = [u32; 3];
-type Reply = Result<(Version, Ordering), &'static str>;
+type Reply = Result<ComparedRelease, &'static str>;
+
+#[derive(Debug, PartialEq, Eq)]
+struct ComparedRelease {
+    version: Version,
+    order: Ordering,
+    tag: String,
+}
 
 pub(super) fn check(owner: HWND, releases_page: &str) {
     if CHECK_RUNNING.swap(true, AtomicOrdering::AcqRel) {
@@ -89,10 +98,14 @@ pub(super) fn check(owner: HWND, releases_page: &str) {
         dialog::info(owner, TITLE, "Could not show the Astra update check.");
         return;
     }
-    let Some(reply) = progress.reply.get() else {
+    let Some(reply) = progress.reply.take() else {
         return;
     };
-    let ([major, minor, patch], order) = match reply {
+    let ComparedRelease {
+        version: [major, minor, patch],
+        order,
+        tag,
+    } = match reply {
         Ok(result) => result,
         Err(message) => {
             dialog::info(owner, TITLE, message);
@@ -102,17 +115,18 @@ pub(super) fn check(owner: HWND, releases_page: &str) {
     let current = env!("CARGO_PKG_VERSION");
     match order {
         Ordering::Greater => {
+            let release_page = format!("{releases_page}/tag/{tag}");
             let message = format!(
                 "Astra {major}.{minor}.{patch} is available. You are running {current}.\n\n\
-                 Open the official Astra releases page in your default browser?"
+                 Open this release in your default browser to update manually?"
             );
             if dialog::confirm(owner, TITLE, &message)
-                && !platform::open_external(owner, releases_page)
+                && !platform::open_external(owner, &release_page)
             {
                 dialog::info(
                     owner,
                     TITLE,
-                    &format!("Windows could not open the default browser.\n\n{releases_page}"),
+                    &format!("Windows could not open the default browser.\n\n{release_page}"),
                 );
             }
         }
@@ -160,6 +174,28 @@ struct Release {
     tag_name: String,
     draft: bool,
     prerelease: bool,
+    #[serde(default)]
+    assets: Vec<Asset>,
+}
+
+#[derive(Deserialize)]
+struct Asset {
+    name: String,
+    size: u64,
+}
+
+impl Release {
+    fn has_windows_package(&self, [major, minor, patch]: Version) -> bool {
+        let prefix = format!("Astra-Browser-{major}.{minor}.{patch}-win-x64");
+        let setup = format!("{prefix}-Setup.exe");
+        let portable = format!("{prefix}-portable.zip");
+        let has_asset = |name: &str| {
+            self.assets
+                .iter()
+                .any(|asset| asset.name == name && asset.size > 0)
+        };
+        has_asset("SHA256SUMS") && (has_asset(setup.as_str()) || has_asset(portable.as_str()))
+    }
 }
 
 fn compare_release(bytes: &[u8], current: &str) -> Reply {
@@ -170,7 +206,15 @@ fn compare_release(bytes: &[u8], current: &str) -> Reply {
     let latest = parse_version(&release.tag_name).ok_or(BAD_RESPONSE)?;
     let current =
         parse_version(current).ok_or("This Astra build has no comparable stable version.")?;
-    Ok((latest, latest.cmp(&current)))
+    let order = latest.cmp(&current);
+    if order == Ordering::Greater && !release.has_windows_package(latest) {
+        return Err(INCOMPLETE_RELEASE);
+    }
+    Ok(ComparedRelease {
+        version: latest,
+        order,
+        tag: release.tag_name,
+    })
 }
 
 fn parse_version(tag: &str) -> Option<Version> {
@@ -347,18 +391,71 @@ mod tests {
 
     #[test]
     fn compares_official_stable_tags_numerically() {
-        let body = br#"{"tag_name":"v0.1.10","draft":false,"prerelease":false,"html_url":"https://example.invalid/"}"#;
+        let body = br#"{
+            "tag_name": "v0.1.10",
+            "draft": false,
+            "prerelease": false,
+            "html_url": "https://example.invalid/",
+            "assets": [
+                {"name": "Astra-Browser-0.1.10-win-x64-Setup.exe", "size": 100},
+                {"name": "SHA256SUMS", "size": 100}
+            ]
+        }"#;
         assert_eq!(
             compare_release(body, "0.1.9"),
-            Ok(([0, 1, 10], Ordering::Greater))
+            Ok(ComparedRelease {
+                version: [0, 1, 10],
+                order: Ordering::Greater,
+                tag: "v0.1.10".into(),
+            })
         );
         assert_eq!(
-            compare_release(body, "0.1.10"),
-            Ok(([0, 1, 10], Ordering::Equal))
+            compare_release(body, "0.1.10").unwrap().order,
+            Ordering::Equal
         );
         assert_eq!(
-            compare_release(body, "0.2.0"),
-            Ok(([0, 1, 10], Ordering::Less))
+            compare_release(body, "0.2.0").unwrap().order,
+            Ordering::Less
+        );
+    }
+
+    #[test]
+    fn requires_a_version_matched_package_and_checksum_for_a_newer_release() {
+        let portable = "Astra-Browser-0.1.10-win-x64-portable.zip";
+        let checksum = ("SHA256SUMS", 20);
+        let check = |assets: &[(&str, u64)]| {
+            let assets = assets
+                .iter()
+                .map(|(name, size)| serde_json::json!({"name": name, "size": size}))
+                .collect::<Vec<_>>();
+            let body = serde_json::json!({
+                "tag_name": "v0.1.10", "draft": false, "prerelease": false, "assets": assets,
+            });
+            compare_release(&serde_json::to_vec(&body).unwrap(), "0.1.9")
+        };
+        for assets in [
+            &[][..],
+            &[checksum][..],
+            &[(portable, 10)][..],
+            &[(portable, 0), checksum][..],
+            &[(portable, 10), ("SHA256SUMS", 0)][..],
+            &[("Astra-Browser-0.1.8-win-x64-Setup.exe", 10), checksum][..],
+            &[("Astra-Browser-0.1.10-win-arm64-Setup.exe", 10), checksum][..],
+        ] {
+            assert_eq!(check(assets), Err(INCOMPLETE_RELEASE));
+        }
+        let without_assets = br#"{"tag_name":"v0.1.10","draft":false,"prerelease":false}"#;
+        assert_eq!(
+            compare_release(without_assets, "0.1.9"),
+            Err(INCOMPLETE_RELEASE)
+        );
+        assert_eq!(
+            compare_release(without_assets, "0.1.10").unwrap().order,
+            Ordering::Equal
+        );
+        assert_eq!(
+            check(&[(portable, 10), checksum]).unwrap().order,
+            Ordering::Greater
         );
     }
 

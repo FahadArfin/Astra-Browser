@@ -27,6 +27,7 @@ mod platform;
 mod profile_tools;
 mod profiles;
 mod resources;
+mod runtime_restart;
 mod settings;
 mod signin;
 mod site_ui;
@@ -200,6 +201,7 @@ enum Msg {
     Exec(Box<dyn FnOnce()>),
     ScreenShare(String, bool),
     Cleared(u64, bool),
+    SavedPasswordsCleared(u64, bool),
     Welcome(u64),
     ResetKeys,
     Checked(u64, u64, bool, Option<i32>),
@@ -234,10 +236,18 @@ fn enqueue(messages: &mut VecDeque<Msg>, msg: Msg) -> bool {
                 matches!(queued, Msg::Engine(key, other)
                     if key == token && std::mem::discriminant(other) == kind)
             }) {
-                if matches!((&messages[index], event),
-                    (Msg::Engine(_, Event::DownloadWarning(_, previous)), Event::DownloadWarning(_, incoming))
-                    if previous.takes_precedence_over(*incoming))
-                {
+                let previous_has_priority = match (&messages[index], event) {
+                    (
+                        Msg::Engine(_, Event::DownloadWarning(_, previous)),
+                        Event::DownloadWarning(_, incoming),
+                    ) => previous.takes_precedence_over(*incoming),
+                    (
+                        Msg::Engine(_, Event::NavigationBlocked(_, previous)),
+                        Event::NavigationBlocked(_, incoming),
+                    ) => previous.takes_precedence_over(*incoming),
+                    _ => false,
+                };
+                if previous_has_priority {
                     return false;
                 }
                 messages.remove(index);
@@ -316,6 +326,8 @@ struct App {
     no_address_menu_clipboard: bool,
     running: bool,
     closing: Option<closing::Closing>,
+    restart_options: Option<runtime_restart::Options>,
+    restart: Option<runtime_restart::Restart>,
     storage_warned: bool,
     capture_pending: Option<Capture>,
     reclaim: sleep::Reclaim,
@@ -332,6 +344,7 @@ struct App {
 }
 impl App {
     fn new(a: Args) -> Result<Self, String> {
+        let restart_options = runtime_restart::Options::for_startup(&a);
         let profile = profiles::open(a.root, &a.profile, a.private)?;
         let (store, mut state, unclean) = if a.private {
             (None, State::default(), false)
@@ -344,8 +357,8 @@ impl App {
         if a.no_restore || !state.settings.restore {
             state.session = Default::default();
         }
-        if unclean && !a.no_first && !state.session.windows.is_empty() {
-            recovery::choose(&mut state.session)?;
+        if unclean && !state.session.windows.is_empty() {
+            recovery::restore(&mut state.session, !a.no_first)?;
         }
         // Private settings never reach the persistent store. In a regular
         // window the menu checkmark always reflects the saved preference.
@@ -404,6 +417,8 @@ impl App {
             no_address_menu_clipboard: a.no_address_menu_clipboard,
             running: true,
             closing: None,
+            restart_options,
+            restart: None,
             storage_warned: false,
             capture_pending: None,
             reclaim: Default::default(),
@@ -595,6 +610,10 @@ impl App {
                 if let Err(e) = self.check_timeout() {
                     dialog::info(null_mut(), "Close pages", &e);
                 }
+                if self.restart.is_some() {
+                    // The restart has committed and closed the profile store.
+                    break;
+                }
                 let error = self
                     .save()
                     .err()
@@ -671,19 +690,21 @@ fn main() {
                 .is_some_and(|arg| arg == "--webrust2")
             {
                 // No profile, WebView2 environment, or session restore on this path.
-                return webrust2::direct();
+                return webrust2::direct().map(|()| None);
             }
             frame::register()?;
             let mut app = App::new(Args::parse()?)?;
-            app.run()
+            app.run()?;
+            Ok(app.restart.take())
         })();
-        if let Err(e) = result {
-            dialog::info(null_mut(), "Astra Browser", &e);
-        }
         QUEUE.with(|q| {
             let _ = std::mem::take(&mut *q.borrow_mut());
         });
         OleUninitialize();
+        let result = result.and_then(|restart| restart.map_or(Ok(()), |restart| restart.launch()));
+        if let Err(error) = result {
+            dialog::info(null_mut(), "Astra Browser", &error);
+        }
     }
 }
 
@@ -691,7 +712,42 @@ fn main() {
 mod queue_tests {
     use super::{enqueue, Event, Msg};
     use engine::downloads::Warning;
+    use engine::security::NavigationBlock::{ExternalApp, UnsafeDestination};
     use std::collections::VecDeque;
+
+    #[test]
+    fn queued_external_app_veto_takes_precedence_per_controller() {
+        for (first, second) in [
+            (ExternalApp, UnsafeDestination),
+            (UnsafeDestination, ExternalApp),
+        ] {
+            let mut messages = VecDeque::new();
+            assert!(enqueue(
+                &mut messages,
+                Msg::Engine(1, Event::NavigationBlocked(7, first)),
+            ));
+            assert!(!enqueue(
+                &mut messages,
+                Msg::Engine(1, Event::NavigationBlocked(7, second)),
+            ));
+            assert!(!enqueue(
+                &mut messages,
+                Msg::Engine(2, Event::NavigationBlocked(8, UnsafeDestination)),
+            ));
+            assert!(matches!(
+                messages.pop_front(),
+                Some(Msg::Engine(1, Event::NavigationBlocked(7, ExternalApp)))
+            ));
+            assert!(matches!(
+                messages.pop_front(),
+                Some(Msg::Engine(
+                    2,
+                    Event::NavigationBlocked(8, UnsafeDestination)
+                ))
+            ));
+            assert!(messages.is_empty());
+        }
+    }
 
     #[test]
     fn queued_download_warnings_keep_the_highest_priority_per_controller() {

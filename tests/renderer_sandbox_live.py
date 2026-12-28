@@ -4,11 +4,14 @@
 """
 
 import argparse
+import ctypes
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import tempfile
+from unittest.mock import patch
 
 import lifecycle
 import quick_sleep
@@ -17,13 +20,65 @@ from site_isolation import ProcessInspection
 from tab_memory import cells
 
 
+ARGUMENTS = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"
+
+
+def launch_environment(arguments):
+    environment = {
+        name: value
+        for name, value in os.environ.items()
+        if not name.upper().startswith("WEBVIEW2_")
+    }
+    environment[ARGUMENTS] = arguments
+    return patch.dict(os.environ, environment, clear=True)
+
+
 class RendererSandbox(ProcessInspection):
-    def run(self, reader, report):
+    def check_launch_guard(self, profile, url, report):
+        output = self.args.out / "startup"
+        output.mkdir(exist_ok=True)
+        unreviewed = "--astra-unreviewed-switch"
+        with launch_environment(unreviewed):
+            self.browser = smoke.Browser(
+                self.native, self.args.exe, profile, output, False, launch_args=(url,),
+            )
+        try:
+            dialog = self.wait("the inherited switch rejection", lambda: self.dialog("Astra Browser"))
+            field = self.browser.address(dialog)
+            lifecycle.require(field is not None, "Missing startup error description")
+            body = ctypes.create_unicode_buffer(2048)
+            self.browser.send(field, smoke.WM_GETTEXT, len(body), body)
+            lifecycle.require(
+                "Astra blocked inherited browser switches." in body.value
+                and f"Clear {ARGUMENTS}" in body.value
+                and unreviewed not in body.value,
+                f"Expected a startup rejection without argument disclosure: {body.value!r}",
+            )
+            engine_profile = profile / "profiles" / "Default" / "WebView2"
+            lifecycle.require(
+                engine_profile.is_dir() and not any(engine_profile.iterdir()),
+                "WebView2 initialized data before the launch guard rejected the switch",
+            )
+            with self.server.lock:
+                lifecycle.require(not self.server.ready.get("front"), "The blocked fixture loaded")
+            report["unreviewed_switch_blocked_before_runtime"] = True
+            self.passed("Astra blocked an unreviewed switch before WebView2 startup")
+            self.browser.post(dialog, smoke.WM_CLOSE)
+            self.browser.process.wait(timeout=5)
+        finally:
+            self.browser.cleanup()
+
+    def run(self, reader, report, guard_profile):
         self.report = report
-        self.launch()
-        url = f"http://127.0.0.1:{self.server.server_port}/front"
+        origin = f"http://127.0.0.1:{self.server.server_port}"
+        url = f"{origin}/front"
+        self.check_launch_guard(guard_profile, url, report)
+        with launch_environment(f"--enable-features=HardwareMediaKeyHandling --proxy-server={origin}"):
+            self.launch()
         self.browser.navigate(self.frame, url)
         self.wait("the loopback fixture", lambda: self.at("front"))
+        report["reviewed_media_key_and_loopback_options_started"] = True
+        self.passed("Astra loaded the fixture with the reviewed media key and loopback proxy options")
         manager = self.open_manager()
         try:
             def mapped_pid():
@@ -43,6 +98,12 @@ class RendererSandbox(ProcessInspection):
             report.update(renderer_pid=pid, details=details)
             check_restrictions(details)
             self.passed("Task Manager reported enforced restrictions for the fixture renderer")
+            signature, dynamic_code = check_mitigation_readbacks(details)
+            lifecycle.require(
+                signature[0] != "unavailable" and dynamic_code != "unavailable",
+                "Both added mitigation policies must be readable for the fixture renderer",
+            )
+            self.passed("Task Manager read the fixture renderer's binary-signature and dynamic-code policies")
 
             helpers = report["webview_helpers"] = []
             for kind, labels in [("GPU", ("GPU",)), ("Utility", ("Utility", "Network service"))]:
@@ -59,7 +120,9 @@ class RendererSandbox(ProcessInspection):
             report["webview_broker_pid"] = broker_pid
             lifecycle.require(
                 "Windows job membership " not in broker_details
-                and " isolation observations" not in broker_details,
+                and " isolation observations" not in broker_details
+                and "Binary signature policy" not in broker_details
+                and "Dynamic-code blocking" not in broker_details,
                 "The runtime browser broker received a sandbox inspection",
             )
             self.passed("The WebView2 browser broker remained outside the isolation inspector")
@@ -123,14 +186,42 @@ def check_helper_observations(kind, details):
         "Renderer isolation check" not in details and "Review renderer isolation" not in details,
         f"Renderer requirements were applied to the {kind} process",
     )
+    signature, dynamic_code = check_mitigation_readbacks(details)
     lifecycle.require(
-        any(
+        signature[0] != "unavailable"
+        or dynamic_code != "unavailable"
+        or any(
             line.startswith(observation_labels)
             and re.search(r"\b(?:on|off|yes|no|audit only|untrusted|low|medium|high|system)\b", line)
             for line in lines
         ),
         f"Only unavailable isolation settings were reported for {kind}",
     )
+
+
+def check_mitigation_readbacks(details):
+    def read_line(label, pattern):
+        lines = [line for line in details.splitlines() if line.startswith(label)]
+        lifecycle.require(len(lines) == 1, f"Expected one {label} observation")
+        match = re.fullmatch(pattern, lines[0][len(label):])
+        lifecycle.require(match is not None, f"Invalid {label} observation: {lines[0]!r}")
+        return match.groups()
+
+    status = r"(on|off|audit only|unavailable)"
+    signature = read_line(
+        "Binary signature policy · ",
+        rf"Microsoft-only {status} · Store-only {status}",
+    ) + read_line("Microsoft, Store or WHQL signatures only ", r"(on|off|unavailable)")
+    lifecycle.require(
+        signature.count("unavailable") in (0, len(signature)),
+        "The three signature observations must share the same query availability",
+    )
+    (dynamic_code,) = read_line(
+        "Dynamic-code blocking ",
+        r"(on(?: \((?:thread opt-out|remote downgrade|thread opt-out and remote downgrade) "
+        r"allowed\))?|off|audit only|unavailable)",
+    )
+    return signature, dynamic_code
 
 
 def main():
@@ -153,7 +244,7 @@ def main():
             test = RendererSandbox(args, Path(root) / "profile", server)
             report["checks"] = test.checks
             try:
-                test.run(reader, report)
+                test.run(reader, report, Path(root) / "startup-guard")
                 test.close_fixtures()
                 report["status"] = "passed"
             finally:

@@ -1,4 +1,4 @@
-Astra Browser 0.1.17 for Windows x64
+Astra Browser 0.1.18 for Windows x64
 Unsigned local evaluation build. See KNOWN_LIMITATIONS.md before use.
 
 Astra uses the Microsoft Edge WebView2 Evergreen Runtime. If it is missing,
@@ -22,11 +22,11 @@ Optional native streaming
 
 WebRust2 MSE is an experimental player for public test videos. It runs
 outside a browser security sandbox. Do not sign in or use confidential URLs.
-Use the separate WebRust2 MSE 0.1.3 release with Astra 0.1.17. Extract Astra
+Use the separate WebRust2 MSE 0.1.5 release with Astra 0.1.18. Extract Astra
 to a fresh folder on a local drive. Verify the MSE ZIP, then use the MSE
 installer in x64 PowerShell 7.3 or later. Pass -AstraDirectory with the
 folder containing this astra.exe.
-https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.3
+https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.5
 
 Press Ctrl+Shift+F9 in a regular blank Astra window to paste a YouTube video
 or Twitch channel URL. You can type the link in the address bar and press
@@ -47,11 +47,19 @@ Run this command from PowerShell in the extracted folder.
 
   .\astra.exe --data-dir "$env:TEMP\AstraSmoke-$([guid]::NewGuid())" --no-first-run --no-restore
 
-Import an Edge or Chrome session
+Import an Edge or Chrome workspace
 
 Open edge://extensions in Edge or chrome://extensions in Chrome. Enable
 Developer mode and select Load unpacked. Select the extensions\companion
 folder in this package. Use the Astra Migration Companion to export your
 workspace, then open Astra's import wizard and select the export file.
 
-See README.md for application details and SECURITY.md for privacy and security.
+Restored tabs carry page addresses. Existing sign-ins stay in the original
+browser profile. In Astra, choose Sign in to open sites from the main menu,
+select a site and follow its own sign-in flow. If the provider rejects sign-in
+in Astra, open the site's home address in your default browser from that menu.
+Use Edge or Chrome sync in the source browser and access your password
+manager through its official app or web vault.
+
+See Sign in after importing in README.md for supported sign-in and password
+manager options. See SECURITY.md for privacy and security.

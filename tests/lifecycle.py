@@ -19,8 +19,11 @@ from urllib.parse import urlsplit
 import smoke
 
 
+STATIC_ARTICLE = "<body style='background:#0c6255'><h1>Static article</h1>"
+FRONT_COLOR = (182, 126, 55)
 PAGES = {
-    "idle": "<body style='background:#0c6255'><h1>Static article</h1>",
+    "idle": STATIC_ARTICLE,
+    "kept": STATIC_ARTICLE,
     "draft": """<textarea id="editor"></textarea>
         <script>
         const editor = document.querySelector("textarea");
@@ -51,7 +54,7 @@ PAGES = {
           last = v.currentTime;
         }, 1000);
         </script>""",
-    "front": "<h1>Foreground control</h1>",
+    "front": f"<body style='background:rgb{FRONT_COLOR}'><h1>Foreground control</h1>",
 }
 
 
@@ -109,7 +112,7 @@ public static class Acc {
     [DllImport("user32.dll")] public static extern IntPtr SendMessageW(IntPtr hwnd, uint msg, IntPtr w, IntPtr l);
 }
 "@
-function Read-AstraRows([int] $id) {
+function Read-AstraRows([int] $id, [string] $selectName = "") {
     $iid = [Accessibility.IAccessible].GUID
     $list = [Acc]::GetDlgItem([IntPtr]DIALOG_HANDLE, $id)
     [uint32]$owner = 0
@@ -120,10 +123,12 @@ function Read-AstraRows([int] $id) {
     if ($hr -ne 0) { throw "Cannot read Astra list" }
     $count = [Acc]::SendMessageW($list, 0x1004, [IntPtr]::Zero, [IntPtr]::Zero).ToInt32()
     for ($index=1; $index -le $count; $index++) {
-        @{name=$o.accName($index); details=$o.accDescription($index)}
+        $name = $o.accName($index)
+        if ($selectName -and $name -eq $selectName) { [void]$o.accSelect(2, $index) }
+        @{name=$name; details=$o.accDescription($index)}
     }
 }
-@{tabs=@(Read-AstraRows 108); processes=@(Read-AstraRows 107)} | ConvertTo-Json -Depth 4 -Compress
+@{tabs=@(Read-AstraRows 108 TAB_SELECTION); processes=@(Read-AstraRows 107)} | ConvertTo-Json -Depth 4 -Compress
 """
 
 
@@ -185,12 +190,14 @@ class Lifecycle(smoke.Smoke):
         self.report["accepted_draft_warning"] = accepted
         require(self.browser.process.poll() == 0, "Astra failed to close cleanly")
 
-    def inspect(self, phase):
+    def inspect(self, phase, *, enable_keep_awake=False):
         self.browser.key(self.frame, 27, smoke.VK_SHIFT)
         hwnd = self.wait("Astra task manager", self.manager)
         try:
-            script = ACCESS.replace("DIALOG_HANDLE", str(hwnd)).replace(
-                "ASTRA_PID", str(self.browser.process.pid)
+            script = (
+                ACCESS.replace("DIALOG_HANDLE", str(hwnd))
+                .replace("ASTRA_PID", str(self.browser.process.pid))
+                .replace("TAB_SELECTION", "'Lifecycle kept'" if enable_keep_awake else "''")
             )
             output = subprocess.run(
                 ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
@@ -206,6 +213,11 @@ class Lifecycle(smoke.Smoke):
             self.report[phase] = sample
             sample["total_mib"] = memory(sample["processes"])
             sample["signals"] = self.signals()
+            sample["keep_awake_tabs"] = [
+                row["name"].removeprefix("Lifecycle ")
+                for row in sample["tabs"]
+                if "Sleeping: Keep awake" in row["details"].split(", ")
+            ]
             states = {
                 row["name"].removeprefix("Lifecycle "): row["details"]
                 .split(",")[0]
@@ -215,10 +227,16 @@ class Lifecycle(smoke.Smoke):
             print(phase, states, sample["total_mib"], flush=True)
             require(set(states) == set(PAGES), "Task Manager omitted a fixture")
             require(len(sample["processes"]) > 1, "Missing WebView2 process rows")
+            if enable_keep_awake:
+                button = self.native.find_child(hwnd, None, "Button", "&Keep awake")
+                require(button, "Missing Keep awake button")
+                self.browser.post(button, 0x00F5)  # BM_CLICK
+                self.wait("Keep awake to close Task Manager", lambda: not self.manager())
             return states
         finally:
-            self.browser.post(hwnd, smoke.WM_CLOSE)
-            self.wait("Task Manager to close", lambda: not self.manager())
+            if self.browser.owns(hwnd):
+                self.browser.post(hwnd, smoke.WM_CLOSE)
+                self.wait("Task Manager to close", lambda: not self.manager())
             # The modal dialog can consume our posted Shift keyup. Release
             # the synthetic modifier explicitly in the frame's own loop.
             self.browser.stroke(self.frame, smoke.VK_SHIFT, False)
@@ -230,6 +248,46 @@ class Lifecycle(smoke.Smoke):
     def at(self, name):
         url = f"http://127.0.0.1:{self.server.server_port}/{name}"
         return self.browser.state(self.frame) == (f"Lifecycle {name} \u2014 Astra", url)
+
+    def restore_sleeping_tab(self):
+        idle_color = smoke.PAGES["one"]
+
+        def control_capture_mode():
+            if not self.at("front"):
+                return None
+            for flags in (smoke.PW_RENDERFULLCONTENT, 0):
+                try:
+                    capture = self.browser.capture(self.frame, flags)
+                except OSError:
+                    continue
+                if capture.contains(FRONT_COLOR) and not capture.contains(idle_color):
+                    return (flags,)
+            return None
+
+        (flags,) = self.wait("the foreground control's pixels before wake", control_capture_mode)
+        started = time.perf_counter()
+        self.browser.key(self.frame, ord("1"), smoke.VK_CONTROL)
+        selected_at = None
+
+        def restored_frame():
+            nonlocal selected_at
+            if not self.at("idle"):
+                return None
+            if selected_at is None:
+                selected_at = time.perf_counter()
+            capture = self.browser.capture(self.frame, flags)
+            captured_at = time.perf_counter()
+            if capture.contains(idle_color) and not capture.contains(FRONT_COLOR):
+                return capture, captured_at
+            return None
+
+        capture, captured_at = self.wait("the restored idle article's pixels", restored_frame)
+        capture.save(self.args.out / "awake.png")
+        return {
+            "sleeping_tab_restore_ms": (captured_at - started) * 1000,
+            "native_selection_ms": (selected_at - started) * 1000,
+            "print_window_flags": flags,
+        }
 
     def launch(self):
         self.start(restore=False)
@@ -271,10 +329,20 @@ class Lifecycle(smoke.Smoke):
             "hidden protected pages",
             lambda: all(self.signals().get(n + "-hidden") for n in ("draft", "media")),
         )
+        self.inspect("mark_keep_awake", enable_keep_awake=True)
         before = self.inspect("before")
-        require(before["idle"].startswith("Background"), "Idle tab not initially awake")
+        require(
+            before["idle"] in {"Background", "Idle", "Low memory"},
+            "Automatic control was not initially awake in the background",
+        )
+        require(
+            before["kept"] == "Active background"
+            and report["before"]["keep_awake_tabs"] == ["kept"]
+            and report["before"]["signals"].get("kept") == 1,
+            "Keep awake was not enabled on the original hidden article",
+        )
         self.passed(
-            "All four pages loaded and the draft and muted video reported hidden activity"
+            "All five pages loaded and the draft and muted video reported hidden activity"
         )
         start = time.monotonic()
         time.sleep(80)
@@ -282,6 +350,12 @@ class Lifecycle(smoke.Smoke):
         after = self.inspect("after")
         require(after["idle"].startswith("Suspended"), "Automatic suspension missing")
         require(after["front"].startswith("Foreground"), "Control lost foreground")
+        require(
+            after["kept"] == "Active background"
+            and report["after"]["keep_awake_tabs"] == ["kept"]
+            and report["after"]["signals"].get("kept") == 1,
+            "Automatic suspension interrupted or reloaded the Keep awake article",
+        )
         for name in ("media", "draft"):
             require(
                 after[name].startswith(("Background", "Active background")),
@@ -297,10 +371,8 @@ class Lifecycle(smoke.Smoke):
             lambda: self.signals()["media-hidden"]
             > report["after"]["signals"]["media-hidden"],
         )
-        self.passed("Idle page suspended while draft and muted media remained awake")
-        self.browser.key(self.frame, ord("1"), smoke.VK_CONTROL)
-        self.wait("idle tab wake", lambda: self.at("idle"))
-        self.screenshot(self.frame, "awake.png", "one")
+        self.passed("Idle page suspended while Keep awake, draft and muted media stayed active")
+        restore_timing = self.restore_sleeping_tab()
         time.sleep(0.5)
         self.screenshot(self.frame, "settled.png", "one")
         woke = self.inspect("wake")
@@ -308,6 +380,7 @@ class Lifecycle(smoke.Smoke):
             woke["idle"].startswith("Foreground") and self.signals()["idle"] == 1,
             "Wake reloaded the page or failed to return to foreground",
         )
+        report["sleeping_tab_restore"] = restore_timing
         self.passed(
             "The original idle page returned to the foreground without another request"
         )

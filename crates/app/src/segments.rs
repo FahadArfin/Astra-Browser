@@ -1,4 +1,4 @@
-//! On-demand SponsorBlock lookup and explicitly selected YouTube seeks.
+//! On-demand SponsorBlock lookup and opt-in YouTube seeks.
 use super::{queue, Msg};
 use engine::DocumentStamp;
 use serde::{
@@ -31,7 +31,11 @@ use windows_sys::{
         Networking::WinHttp::*,
         Security::Cryptography::{BCryptHash, BCRYPT_SHA256_ALG_HANDLE},
         System::LibraryLoader::GetModuleHandleW,
-        UI::{Input::KeyboardAndMouse::EnableWindow, WindowsAndMessaging::*},
+        UI::{
+            Controls::{CheckDlgButton, IsDlgButtonChecked, BST_CHECKED},
+            Input::KeyboardAndMouse::EnableWindow,
+            WindowsAndMessaging::*,
+        },
     },
 };
 
@@ -43,11 +47,17 @@ const PLAYER_UNAVAILABLE: &str = "Wait for the main video to load and finish any
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SEGMENTS: usize = 128;
 const DEADLINE: usize = 1;
+const AUTO_SKIP_TIMER: usize = 2;
+const AUTO_SKIP_INTERVAL_MS: u32 = 500;
 const LOOKUP_DONE: u32 = WM_APP + 1;
 const STATUS: i32 = 101;
 const SEGMENTS: i32 = 102;
 const SKIP_CURRENT: i32 = 103;
 const UNDO_JUMP: i32 = 104;
+const AUTO_SKIP: i32 = 105;
+const AUTO_CATEGORY_BASE: i32 = 110;
+const AUTO_SKIP_ON: &str =
+    "Automatically skipping the checked categories while this panel is open.";
 // DWLP_USER follows the dialog result and procedure pointers.
 const DIALOG_STATE: i32 = 2 * size_of::<isize>() as i32;
 static LOOKUP_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -79,6 +89,14 @@ impl Segment {
     fn timing(&self) -> (f64, f64, Option<f64>) {
         let [start, end] = self.segment;
         (start, end, self.video_duration)
+    }
+
+    fn automatic_timing(&self, checked: &AutomaticCategories) -> Option<(f64, f64, Option<f64>)> {
+        checked
+            .get(self.category as usize)
+            .copied()
+            .unwrap_or(false)
+            .then(|| self.timing())
     }
 
     fn is_displayable(&self) -> bool {
@@ -145,6 +163,7 @@ fn bounded_segments<'de, D: Deserializer<'de>>(decoder: D) -> Result<Vec<Segment
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
+#[repr(usize)]
 enum Category {
     Sponsor,
     Selfpromo,
@@ -159,6 +178,17 @@ enum Category {
 }
 
 impl Category {
+    const SUPPORTED: [Self; 8] = [
+        Self::Sponsor,
+        Self::Selfpromo,
+        Self::Interaction,
+        Self::Intro,
+        Self::Outro,
+        Self::Preview,
+        Self::Filler,
+        Self::MusicOfftopic,
+    ];
+
     fn label(self) -> Option<&'static str> {
         Some(match self {
             Self::Sponsor => "Sponsor",
@@ -173,6 +203,8 @@ impl Category {
         })
     }
 }
+
+type AutomaticCategories = [bool; Category::SUPPORTED.len()];
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -284,7 +316,7 @@ pub(super) fn open(hwnd: HWND, core: &ICoreWebView2, document: DocumentStamp) {
     let approved = dialog::confirm(
         hwnd,
         "Look up SponsorBlock segments?",
-        "Astra will send a four-character hash prefix of this video’s ID to https://sponsor.ajay.app. SponsorBlock also receives your network IP address. You choose which segment to jump past.\n\nCommunity data from SponsorBlock is licensed under CC BY-NC-SA 4.0. Use this lookup for personal, noncommercial purposes.",
+        "Astra will send a four-character hash prefix of this video’s ID to https://sponsor.ajay.app. SponsorBlock also receives your network IP address.\n\nCommunity data from SponsorBlock is licensed under CC BY-NC-SA 4.0. Use this lookup for personal, noncommercial purposes.",
     );
     CONFIRMING.set(false);
     if !approved {
@@ -317,6 +349,7 @@ fn timestamp(seconds: f64) -> String {
 enum JumpTarget {
     Selected(Segment),
     Current,
+    Automatic,
     Undo(ResumePoint),
 }
 
@@ -354,11 +387,10 @@ fn seek_outcome(body: &str, target: JumpTarget, segment_count: usize) -> SeekOut
     let outcome = serde_json::from_str(body).unwrap_or_default();
     match (&outcome, target) {
         (SeekOutcome::Jumped { row: None, .. }, JumpTarget::Selected(_)) => outcome,
-        (SeekOutcome::Jumped { row: Some(row), .. }, JumpTarget::Current)
-            if *row < segment_count =>
-        {
-            outcome
-        }
+        (
+            SeekOutcome::Jumped { row: Some(row), .. },
+            JumpTarget::Current | JumpTarget::Automatic,
+        ) if *row < segment_count => outcome,
         (SeekOutcome::Restored, JumpTarget::Undo(_)) => outcome,
         (SeekOutcome::Jumped { .. } | SeekOutcome::Restored, _) => SeekOutcome::Unavailable,
         _ => outcome,
@@ -376,18 +408,40 @@ fn seek(
     if PANEL.get() != hwnd {
         return;
     }
-    let Some(state) = (unsafe { panel_state(hwnd).as_ref() }).filter(|state| state.token == token)
-    else {
-        return;
-    };
     if !document.is_current() || current_video(core).as_ref() != Some(video) {
         complete_seek(hwnd, token, SeekOutcome::PageChanged);
         return;
     }
+    if PANEL.get() != hwnd {
+        return;
+    }
+    let Some(state) = (unsafe { panel_state(hwnd).as_ref() }).filter(|state| state.token == token)
+    else {
+        return;
+    };
+    if matches!(target, JumpTarget::Automatic) && !state.automatic {
+        complete_seek(hwnd, token, SeekOutcome::Unavailable);
+        return;
+    }
     let segment_count = state.segments.len();
     let (timings, undo) = match target {
-        JumpTarget::Selected(segment) => (vec![segment.timing()], None),
-        JumpTarget::Current => (state.segments.iter().map(Segment::timing).collect(), None),
+        JumpTarget::Selected(segment) => (vec![Some(segment.timing())], None),
+        JumpTarget::Current => (
+            state
+                .segments
+                .iter()
+                .map(|segment| Some(segment.timing()))
+                .collect(),
+            None,
+        ),
+        JumpTarget::Automatic => (
+            state
+                .segments
+                .iter()
+                .map(|segment| segment.automatic_timing(&state.automatic_categories))
+                .collect(),
+            None,
+        ),
         JumpTarget::Undo(point) => (Vec::new(), Some(point)),
     };
     // The dynamic inputs are a validated video ID, a supported route and timestamps.
@@ -395,9 +449,10 @@ fn seek(
     let Ok(args) = serde_json::to_string(&(
         &video.id,
         video.page,
-        matches!(target, JumpTarget::Current),
+        matches!(target, JumpTarget::Current | JumpTarget::Automatic),
         timings,
         undo,
+        matches!(target, JumpTarget::Automatic),
     )) else {
         complete_seek(hwnd, token, SeekOutcome::Unavailable);
         return;
@@ -435,8 +490,11 @@ struct Panel {
     cancelled: Arc<AtomicBool>,
     receiver: Option<Receiver<Reply>>,
     segments: Vec<Segment>,
-    seeking: bool,
+    seeking: Option<JumpTarget>,
+    pending_manual: Option<JumpTarget>,
     undo: Option<ResumePoint>,
+    automatic: bool,
+    automatic_categories: AutomaticCategories,
 }
 
 unsafe fn panel_state(hwnd: HWND) -> *mut Panel {
@@ -479,8 +537,11 @@ fn lookup(
         cancelled: Arc::clone(&cancelled),
         receiver: Some(receiver),
         segments: Vec::new(),
-        seeking: false,
+        seeking: None,
+        pending_manual: None,
         undo: None,
+        automatic: false,
+        automatic_categories: [false; Category::SUPPORTED.len()],
     }));
     let template = panel_template();
     // SAFETY: WM_INITDIALOG synchronously takes ownership of the state. The
@@ -498,8 +559,7 @@ fn lookup(
         return Err("Could not open SponsorBlock segments.");
     }
     PANEL.set(hwnd);
-    // One deadline covers a lost wakeup or a blocked WinHTTP call. There is no
-    // periodic polling while the browser is playing the video or waiting.
+    // One deadline covers a lost wakeup or a blocked WinHTTP call.
     if unsafe { SetTimer(hwnd, DEADLINE, 15_000, None) } == 0 {
         unsafe { DestroyWindow(hwnd) };
         return Err("Could not start the SponsorBlock lookup.");
@@ -546,7 +606,7 @@ fn panel_template() -> Vec<u32> {
     ];
     // Standard DLGTEMPLATE followed by no menu, the standard dialog class,
     // window title and font. Child records begin on DWORD boundaries.
-    words.extend([6, 0, 0, 350, 175, 0, 0]);
+    words.extend([7 + Category::SUPPORTED.len() as u16, 0, 0, 350, 254, 0, 0]);
     words.extend(TITLE.encode_utf16().chain([0, 9]));
     words.extend("Segoe UI".encode_utf16().chain([0]));
     let mut item = |class: u16, id: i32, style: u32, bounds: [u16; 4], text: &str| {
@@ -575,30 +635,47 @@ fn panel_template() -> Vec<u32> {
     );
     item(
         0x80,
+        AUTO_SKIP,
+        WS_TABSTOP | WS_DISABLED | BS_AUTOCHECKBOX as u32,
+        [12, 148, 326, 14],
+        "Automatically skip checked categories in this video",
+    );
+    for (index, category) in Category::SUPPORTED.into_iter().enumerate() {
+        let index = index as u16;
+        item(
+            0x80,
+            AUTO_CATEGORY_BASE + i32::from(index),
+            WS_TABSTOP | WS_DISABLED | BS_AUTOCHECKBOX as u32,
+            [20 + (index % 2) * 160, 165 + (index / 2) * 14, 156, 14],
+            category.label().unwrap_or_default(),
+        );
+    }
+    item(
+        0x80,
         SKIP_CURRENT,
         WS_TABSTOP | WS_DISABLED,
-        [12, 150, 104, 16],
+        [12, 230, 104, 16],
         "Skip current segment",
     );
     item(
         0x80,
         UNDO_JUMP,
         WS_TABSTOP | WS_DISABLED,
-        [122, 150, 84, 16],
+        [122, 230, 84, 16],
         "Undo last jump",
     );
     item(
         0x80,
         IDOK,
         WS_TABSTOP | WS_DISABLED,
-        [212, 150, 68, 16],
+        [212, 230, 68, 16],
         "Jump to end",
     );
     item(
         0x80,
         IDCANCEL,
         WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
-        [286, 150, 52, 16],
+        [286, 230, 52, 16],
         "Cancel",
     );
     words.push(0);
@@ -629,9 +706,50 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
         WM_TIMER if wp == DEADLINE && !(*state).cancelled.load(Ordering::Acquire) => {
             finish_lookup(hwnd, &mut *state);
         }
+        WM_TIMER if wp == AUTO_SKIP_TIMER => {
+            KillTimer(hwnd, AUTO_SKIP_TIMER);
+            let state = &mut *state;
+            if state.automatic && state.seeking.is_none() {
+                start_seek(hwnd, state, JumpTarget::Automatic);
+            }
+        }
+        WM_COMMAND
+            if i32::from(wp as u16) == AUTO_SKIP && (wp >> 16) as u16 == BN_CLICKED as u16 =>
+        {
+            let state = &mut *state;
+            if IsDlgButtonChecked(hwnd, AUTO_SKIP) == BST_CHECKED
+                && !matches!(state.seeking, Some(JumpTarget::Automatic))
+                && state.has_automatic_categories()
+            {
+                state.automatic = true;
+                sync_automatic_controls(hwnd, state);
+                set_status(hwnd, AUTO_SKIP_ON);
+                schedule_auto_skip(hwnd, state);
+            } else {
+                stop_auto_skip(hwnd, state);
+                set_status(hwnd, "Automatic skipping is off.");
+            }
+        }
+        WM_COMMAND
+            if (AUTO_CATEGORY_BASE..AUTO_CATEGORY_BASE + Category::SUPPORTED.len() as i32)
+                .contains(&i32::from(wp as u16))
+                && (wp >> 16) as u16 == BN_CLICKED as u16 =>
+        {
+            let state = &mut *state;
+            let id = i32::from(wp as u16);
+            let index = (id - AUTO_CATEGORY_BASE) as usize;
+            if !state.automatic
+                && !matches!(state.seeking, Some(JumpTarget::Automatic))
+                && state.has_category(Category::SUPPORTED[index])
+            {
+                state.automatic_categories[index] = IsDlgButtonChecked(hwnd, id) == BST_CHECKED;
+            }
+            sync_automatic_controls(hwnd, state);
+        }
         WM_COMMAND
             if matches!(i32::from(wp as u16), IDOK | SKIP_CURRENT | UNDO_JUMP)
-                && !(*state).seeking =>
+                && (*state).pending_manual.is_none()
+                && matches!((*state).seeking, None | Some(JumpTarget::Automatic)) =>
         {
             let state = &mut *state;
             let target = match i32::from(wp as u16) {
@@ -648,25 +766,16 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             let Some(target) = target else {
                 return 1;
             };
-            let (token, core, document, video) = (
-                state.token,
-                state.core.clone(),
-                state.document.clone(),
-                state.video.clone(),
-            );
-            state.seeking = true;
-            EnableWindow(GetDlgItem(hwnd, IDOK), 0);
-            EnableWindow(GetDlgItem(hwnd, SKIP_CURRENT), 0);
-            EnableWindow(GetDlgItem(hwnd, UNDO_JUMP), 0);
-            let status = match target {
-                JumpTarget::Selected(_) => "Jumping to the segment end…",
-                JumpTarget::Current => "Checking the current playback position…",
-                JumpTarget::Undo(_) => "Returning to the position before the last jump…",
-            };
-            set_status(hwnd, status);
-            queue(Msg::Exec(Box::new(move || {
-                seek(hwnd, token, &core, &document, &video, target);
-            })));
+            if matches!(target, JumpTarget::Undo(_)) {
+                // Keep the restored playback position available for watching.
+                stop_auto_skip(hwnd, state);
+            }
+            if state.seeking.is_some() {
+                state.pending_manual = Some(target);
+                disable_jump_buttons(hwnd);
+            } else {
+                start_seek(hwnd, state, target);
+            }
         }
         WM_COMMAND
             if i32::from(wp as u16) == SEGMENTS && (wp >> 16) as u16 == LBN_SELCHANGE as u16 =>
@@ -674,7 +783,11 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             let selected = SendDlgItemMessageW(hwnd, SEGMENTS, LB_GETCURSEL, 0, 0);
             EnableWindow(
                 GetDlgItem(hwnd, IDOK),
-                i32::from(selected >= 0 && !(*state).seeking),
+                i32::from(
+                    selected >= 0
+                        && (*state).pending_manual.is_none()
+                        && matches!((*state).seeking, None | Some(JumpTarget::Automatic)),
+                ),
             );
         }
         WM_COMMAND if i32::from(wp as u16) == IDCANCEL => {
@@ -685,6 +798,7 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
         }
         WM_NCDESTROY => {
             KillTimer(hwnd, DEADLINE);
+            KillTimer(hwnd, AUTO_SKIP_TIMER);
             SetWindowLongPtrW(hwnd, DIALOG_STATE, 0);
             if PANEL.get() == hwnd {
                 PANEL.set(null_mut());
@@ -697,18 +811,114 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
     1
 }
 
+impl Panel {
+    fn has_category(&self, category: Category) -> bool {
+        self.segments
+            .iter()
+            .any(|segment| segment.category == category)
+    }
+
+    fn has_automatic_categories(&self) -> bool {
+        self.segments.iter().any(|segment| {
+            segment
+                .automatic_timing(&self.automatic_categories)
+                .is_some()
+        })
+    }
+}
+
+unsafe fn sync_automatic_controls(hwnd: HWND, state: &Panel) {
+    let in_flight = matches!(state.seeking, Some(JumpTarget::Automatic));
+    let editing = !state.automatic && !in_flight;
+    EnableWindow(
+        GetDlgItem(hwnd, AUTO_SKIP),
+        i32::from(state.automatic || (editing && state.has_automatic_categories())),
+    );
+    for (index, category) in Category::SUPPORTED.into_iter().enumerate() {
+        let id = AUTO_CATEGORY_BASE + index as i32;
+        let available = state.has_category(category);
+        CheckDlgButton(
+            hwnd,
+            id,
+            if available && state.automatic_categories[index] {
+                BST_CHECKED
+            } else {
+                0
+            },
+        );
+        EnableWindow(GetDlgItem(hwnd, id), i32::from(editing && available));
+    }
+}
+
+unsafe fn disable_jump_buttons(hwnd: HWND) {
+    for id in [IDOK, SKIP_CURRENT, UNDO_JUMP] {
+        EnableWindow(GetDlgItem(hwnd, id), 0);
+    }
+}
+
+unsafe fn start_seek(hwnd: HWND, state: &mut Panel, target: JumpTarget) {
+    let (token, core, document, video) = (
+        state.token,
+        state.core.clone(),
+        state.document.clone(),
+        state.video.clone(),
+    );
+    state.seeking = Some(target);
+    KillTimer(hwnd, AUTO_SKIP_TIMER);
+    let status = match target {
+        JumpTarget::Selected(_) => Some("Jumping to the segment end…"),
+        JumpTarget::Current => Some("Checking the current playback position…"),
+        JumpTarget::Undo(_) => Some("Returning to the position before the last jump…"),
+        JumpTarget::Automatic => None,
+    };
+    if let Some(status) = status {
+        disable_jump_buttons(hwnd);
+        set_status(hwnd, status);
+    }
+    queue(Msg::Exec(Box::new(move || {
+        seek(hwnd, token, &core, &document, &video, target);
+    })));
+}
+
+unsafe fn stop_auto_skip(hwnd: HWND, state: &mut Panel) {
+    KillTimer(hwnd, AUTO_SKIP_TIMER);
+    state.automatic = false;
+    CheckDlgButton(hwnd, AUTO_SKIP, 0);
+    sync_automatic_controls(hwnd, state);
+}
+
+unsafe fn schedule_auto_skip(hwnd: HWND, state: &mut Panel) {
+    // Arm only after the previous script returns. A stalled player cannot
+    // accumulate commands, and an unchecked or closed panel does no polling.
+    if state.automatic
+        && state.seeking.is_none()
+        && SetTimer(hwnd, AUTO_SKIP_TIMER, AUTO_SKIP_INTERVAL_MS, None) == 0
+    {
+        stop_auto_skip(hwnd, state);
+        set_status(hwnd, "Could not start automatic skipping.");
+    }
+}
+
 fn complete_seek(hwnd: HWND, token: usize, outcome: SeekOutcome) {
     if PANEL.get() != hwnd {
         return;
     }
-    let Some(state) = (unsafe { panel_state(hwnd).as_mut() })
-        .filter(|state| state.token == token && state.seeking)
+    let Some(state) = (unsafe { panel_state(hwnd).as_ref() })
+        .filter(|state| state.token == token && state.seeking.is_some())
     else {
         return;
     };
-    let outcome = if state.document.is_current()
-        && current_video(&state.core).as_ref() == Some(&state.video)
-    {
+    let core = state.core.clone();
+    let current = current_video(&core);
+    if PANEL.get() != hwnd {
+        return;
+    }
+    let Some(state) = (unsafe { panel_state(hwnd).as_mut() })
+        .filter(|state| state.token == token && state.seeking.is_some())
+    else {
+        return;
+    };
+    let outcome = if state.document.is_current() && current.as_ref() == Some(&state.video) {
         outcome
     } else {
         SeekOutcome::PageChanged
@@ -717,12 +927,41 @@ fn complete_seek(hwnd: HWND, token: usize, outcome: SeekOutcome) {
 }
 
 unsafe fn finish_seek(hwnd: HWND, state: &mut Panel, outcome: SeekOutcome) {
-    state.seeking = false;
+    let automatic = matches!(state.seeking.take(), Some(JumpTarget::Automatic));
+    if automatic && !state.automatic {
+        sync_automatic_controls(hwnd, state);
+    }
+    // Probe failures leave playback untouched and should not replace the last
+    // user-visible result every time the video is between checked segments.
+    if !automatic
+        || matches!(
+            outcome,
+            SeekOutcome::Jumped { .. } | SeekOutcome::PageChanged
+        )
+    {
+        show_seek_result(hwnd, state, outcome, automatic);
+    }
+    if let Some(target) = state.pending_manual.take() {
+        if !state.segments.is_empty() {
+            let target = match target {
+                JumpTarget::Undo(point) => JumpTarget::Undo(state.undo.unwrap_or(point)),
+                _ => target,
+            };
+            start_seek(hwnd, state, target);
+            return;
+        }
+    }
+    schedule_auto_skip(hwnd, state);
+}
+
+unsafe fn show_seek_result(hwnd: HWND, state: &mut Panel, outcome: SeekOutcome, automatic: bool) {
     let status = match outcome {
         SeekOutcome::PageChanged => {
             SendDlgItemMessageW(hwnd, SEGMENTS, LB_RESETCONTENT, 0, 0);
             state.segments = Vec::new();
             state.undo = None;
+            state.automatic_categories.fill(false);
+            stop_auto_skip(hwnd, state);
             EnableWindow(GetDlgItem(hwnd, SEGMENTS), 0);
             PAGE_CHANGED
         }
@@ -737,6 +976,9 @@ unsafe fn finish_seek(hwnd: HWND, state: &mut Panel, outcome: SeekOutcome) {
                 SendDlgItemMessageW(hwnd, SEGMENTS, LB_SETCURSEL, row, 0);
             }
             match row {
+                Some(_) if automatic => {
+                    "Automatically skipped to the end of the highlighted segment."
+                }
                 Some(_) => "Skipped the highlighted segment.",
                 None => "Jumped to the segment end.",
             }
@@ -812,6 +1054,8 @@ unsafe fn finish_lookup(hwnd: HWND, state: &mut Panel) {
         GetDlgItem(hwnd, SKIP_CURRENT),
         i32::from(!state.segments.is_empty()),
     );
+    state.automatic_categories[Category::Sponsor as usize] = state.has_category(Category::Sponsor);
+    sync_automatic_controls(hwnd, state);
 }
 
 struct HttpHandle(NonNull<c_void>);
@@ -1073,6 +1317,42 @@ mod tests {
             SeekOutcome::Jumped { row: Some(0), undo: Some(point) }
                 if point.is_valid() && point.position == 11.25
         ));
+    }
+
+    #[test]
+    fn automatic_requests_preserve_rows_and_only_send_checked_categories() {
+        let sponsor = Segment {
+            segment: [12.0, 20.0],
+            category: Category::Sponsor,
+            action_type: SegmentAction::Skip,
+            video_duration: Some(60.0),
+        };
+        let intro = Segment {
+            category: Category::Intro,
+            ..sponsor
+        };
+        let other = Segment {
+            category: Category::Other,
+            ..sponsor
+        };
+        for (index, category) in Category::SUPPORTED.into_iter().enumerate() {
+            assert_eq!(index, category as usize);
+        }
+        let mut checked = [false; Category::SUPPORTED.len()];
+        checked[Category::Sponsor as usize] = true;
+        let timings: Vec<_> = [intro, sponsor, other]
+            .iter()
+            .map(|segment| segment.automatic_timing(&checked))
+            .collect();
+        assert_eq!(
+            serde_json::to_string(&timings).unwrap(),
+            "[null,[12.0,20.0,60.0],null]"
+        );
+        checked[Category::Sponsor as usize] = false;
+        checked[Category::Intro as usize] = true;
+        assert!(sponsor.automatic_timing(&checked).is_none());
+        assert_eq!(intro.automatic_timing(&checked), Some(intro.timing()));
+        assert!(other.automatic_timing(&checked).is_none());
     }
 
     #[test]

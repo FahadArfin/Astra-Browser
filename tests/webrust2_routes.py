@@ -2,6 +2,7 @@ r"""Verify Astra's standalone WebRust2 CLI routes on a private Windows desktop.
 
     python -B tests/webrust2_routes.py --engine mse --exe 'C:\Astra\astra.exe'
     python -B tests/webrust2_routes.py --engine mse --exe 'C:\Astra\astra.exe' --usage-title --playback
+    python -B tests/webrust2_routes.py --engine mse --exe 'C:\Astra\astra.exe' --parent-job
     python -B tests/webrust2_routes.py --engine gecko --exe 'C:\Astra\astra.exe' --url $silentPublicVideo
 
 Stage the matching WebRust2 bundle beside the trusted Astra build. The default
@@ -329,7 +330,7 @@ def verify_servo_policies(job, hwnd, report):
                               "GetProcessMitigationPolicy",
                               [w.HANDLE, ctypes.c_int, ctypes.POINTER(w.DWORD), ctypes.c_size_t])
         flags = {}
-        for key, kind in (("image_load", 10), ("child_process", 13)):
+        for key, kind in (("image_load", 10), ("extension_points", 6), ("child_process", 13)):
             value = w.DWORD()
             if not query(handle, kind, ctypes.byref(value), ctypes.sizeof(value)):
                 raise ctypes.WinError(ctypes.get_last_error())
@@ -339,6 +340,8 @@ def verify_servo_policies(job, hwnd, report):
         report["active_policy_flags"] = flags
         if flags["image_load"] & 7 != 7:
             raise RouteFailure("A required image protection was absent from the live Servo process")
+        if flags["extension_points"] & 1 == 0:
+            raise RouteFailure("Legacy extension points were not disabled in the live Servo process")
         if flags["child_process"] & 5 != 1:
             raise RouteFailure("Servo did not inherit the requested child restriction")
     finally:
@@ -430,7 +433,38 @@ def check_usage_title(job, hwnd, report):
     usage["restored"] = usage.pop("last_observed")
 
 
-def observe(job, exe, host, window_image, engine, reports, env, timeout, report, usage_title=False):
+def verify_parent_job_close(job, hwnd, host):
+    parent = job.process
+    pid = job.api.pid(hwnd)
+    if pid == parent.pid or pid not in set(job.pids()):
+        raise RouteFailure("The Servo window does not belong to a distinct process in the test job")
+    access = 0x00101000  # SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION
+    child = job.api.open_process(access, False, pid)
+    if not child:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        image = ctypes.create_unicode_buffer(32768)
+        length = w.DWORD(len(image))
+        if not job.api.process_image(child, 0, image, ctypes.byref(length)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if Path(image.value).resolve(strict=True) != host or job.api.pid(hwnd) != pid:
+            raise RouteFailure("The live Servo window changed before the parent-exit check")
+        wait_timeout = 258
+        if job.api.wait_handle(parent.process, 0) != wait_timeout or job.api.wait_handle(child, 0) != wait_timeout:
+            raise RouteFailure("Astra and Servo were not both running before the parent-exit check")
+        # Terminate just the verified Astra handle while the outer test job remains open.
+        if not job.api.terminate_process(parent.process, 1):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if job.api.wait_handle(parent.process, 3000) != 0:
+            raise RouteFailure("The isolated Astra parent did not exit")
+        if job.api.wait_handle(child, 3000) != 0:
+            raise RouteFailure("Servo remained alive after its Astra parent exited")
+    finally:
+        job.api.close(child)
+
+
+def observe(job, exe, host, window_image, engine, reports, env, timeout, report, usage_title=False,
+            parent_job=False):
     provenance = Provenance()
     watchdog_fired = Event()
 
@@ -464,24 +498,32 @@ def observe(job, exe, host, window_image, engine, reports, env, timeout, report,
         if usage_title:
             check_usage_title(job, hwnd, report)
 
-        get_exit_code = runner.define(
-            ctypes.WinDLL("kernel32", use_last_error=True), "GetExitCodeProcess",
-            [w.HANDLE, ctypes.POINTER(w.DWORD)],
-        )
-        code = w.DWORD()
-        if (not job.post_owned(hwnd, 0x0010) or not runner.wait_for(lambda: not job.pids(), 4)
-                or not get_exit_code(job.process.process, ctypes.byref(code)) or code.value != 0
-                or watchdog_fired.is_set()):
-            raise RouteFailure("The standalone host and Astra did not exit cleanly")
-        report["graceful_exit"] = True
+        if parent_job:
+            verify_parent_job_close(job, hwnd, host)
+        else:
+            get_exit_code = runner.define(
+                ctypes.WinDLL("kernel32", use_last_error=True), "GetExitCodeProcess",
+                [w.HANDLE, ctypes.POINTER(w.DWORD)],
+            )
+            code = w.DWORD()
+            if (not job.post_owned(hwnd, 0x0010) or not runner.wait_for(lambda: not job.pids(), 4)
+                    or not get_exit_code(job.process.process, ctypes.byref(code)) or code.value != 0):
+                raise RouteFailure("The standalone host and Astra did not exit cleanly")
     finally:
         watchdog.cancel()
         watchdog.join()
         report["provenance"] = provenance.report()
         report["watchdog_terminated_job"] = watchdog_fired.is_set()
+    if watchdog_fired.is_set():
+        raise RouteFailure("The test job watchdog ran before teardown could be verified")
+    if parent_job:
+        report["servo_exited_after_astra_termination"] = True
+    else:
+        report["graceful_exit"] = True
 
 
-def run(exe, host, window_image, engine, url, reports, timeout, report, desktop, usage_title=False):
+def run(exe, host, window_image, engine, url, reports, timeout, report, desktop, usage_title=False,
+        parent_job=False):
     profile = runner.disposable_profile()
     try:
         env = environment(profile)
@@ -490,7 +532,8 @@ def run(exe, host, window_image, engine, url, reports, timeout, report, desktop,
         env["HOMEPATH"] = str(Path(env["USERPROFILE"])).removeprefix(profile.drive)
         argv = [str(exe), f"--webrust2-{engine}", url]
         with runner.Job(runner.Windows(), argv, env, desktop=desktop) as job:
-            observe(job, exe, host, window_image, engine, reports, env, timeout, report, usage_title)
+            observe(job, exe, host, window_image, engine, reports, env, timeout, report,
+                    usage_title=usage_title, parent_job=parent_job)
     finally:
         report["disposable_directory_removed"] = runner.remove_profile(profile)
     if not report["disposable_directory_removed"]:
@@ -505,6 +548,8 @@ def main():
     parser.add_argument("--timeout", type=float, default=18, help="seconds for the window and local JavaScript")
     parser.add_argument("--usage-title", action="store_true", help="MSE only. Verify F8 usage readings and title restoration.")
     parser.add_argument("--playback", action="store_true", help="MSE only. Append and play synthetic AVC.")
+    parser.add_argument("--parent-job", action="store_true",
+                        help="MSE only. Verify Servo exits after abrupt termination of its isolated Astra parent.")
     parser.add_argument("--ffmpeg", type=Path, help="Local FFmpeg executable for --playback.")
     args = parser.parse_args()
     if sys.platform != "win32" or ctypes.sizeof(w.HANDLE) != 8:
@@ -521,6 +566,8 @@ def main():
         parser.error("--usage-title requires the MSE loopback fixture")
     if args.playback and args.engine != "mse":
         parser.error("--playback requires the MSE loopback fixture")
+    if args.parent_job and args.engine != "mse":
+        parser.error("--parent-job requires the MSE loopback fixture")
     if args.ffmpeg is not None and not args.playback:
         parser.error("--ffmpeg requires --playback")
 
@@ -535,7 +582,7 @@ def main():
         with fixture as (url, reports):
             run_on_desktop(lambda desktop: run(
                 exe, host, window_image, args.engine, url, reports, args.timeout, report, desktop,
-                usage_title=args.usage_title,
+                usage_title=args.usage_title, parent_job=args.parent_job,
             ))
         report["status"] = "verified"
     except RouteFailure as error:

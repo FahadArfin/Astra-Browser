@@ -26,8 +26,8 @@ use windows_sys::Win32::{
         },
         Threading::{
             GetProcessId, GetProcessMitigationPolicy, OpenProcess, OpenProcessToken,
-            ProcessChildProcessPolicy, ProcessControlFlowGuardPolicy,
-            ProcessExtensionPointDisablePolicy, ProcessImageLoadPolicy,
+            ProcessChildProcessPolicy, ProcessControlFlowGuardPolicy, ProcessDynamicCodePolicy,
+            ProcessExtensionPointDisablePolicy, ProcessImageLoadPolicy, ProcessSignaturePolicy,
             ProcessSystemCallDisablePolicy, WaitForSingleObject, PROCESS_MITIGATION_POLICY,
             PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
         },
@@ -122,16 +122,30 @@ fn observation(process: &Process, role: Role) -> Option<String> {
     let remote = restriction(images, 1, 1 << 3);
     let low = restriction(images, 1 << 1, 1 << 4);
     let system32 = enabled(images.map(|bits| bits >> 2));
+    let signature = flags(ProcessSignaturePolicy);
+    let dynamic_code = flags(ProcessDynamicCodePolicy);
     if token.is_none()
         && job.is_none()
-        && [calls, child_policy, control_flow, extension_points, images]
-            .iter()
-            .all(Option::is_none)
+        && [
+            calls,
+            child_policy,
+            control_flow,
+            extension_points,
+            images,
+            signature,
+            dynamic_code,
+        ]
+        .iter()
+        .all(Option::is_none)
     {
         return None;
     }
     let (mut detail, token_check) =
         token.unwrap_or_else(|| (format!("{name} token unavailable"), None));
+    // These policies can vary with runtime configuration, including JIT use.
+    // Report them as observations outside the isolation checklist.
+    let (microsoft, store, approved_signers) = binary_signing(signature);
+    let dynamic_code = dynamic_code_blocking(dynamic_code);
     let (heading, summary) = if role == Role::Renderer {
         let check = match all_observed([
             token_check,
@@ -163,6 +177,9 @@ fn observation(process: &Process, role: Role) -> Option<String> {
          Control Flow Guard {cfg} · Legacy extension point blocking {extensions}\r\n\
          Executable image blocking · Remote {remote} · Low integrity {low}\r\n\
          Prefer System32 for DLL loading {system32}\r\n\
+         Binary signature policy · Microsoft-only {microsoft} · Store-only {store}\r\n\
+         Microsoft, Store or WHQL signatures only {approved_signers}\r\n\
+         Dynamic-code blocking {dynamic_code}\r\n\
          {heading} · {summary}\r\n\
          These observations alone cannot confirm sandbox enforcement."
     )
@@ -259,6 +276,36 @@ fn restriction(flags: Option<u32>, block: u32, audit: u32) -> &'static str {
         Some(bits) if bits & audit != 0 => "audit only",
         Some(_) => "off",
         None => "unavailable",
+    }
+}
+
+fn binary_signing(flags: Option<u32>) -> (&'static str, &'static str, &'static str) {
+    // PROCESS_MITIGATION_BINARY_SIGNATURE_POLICY has separate Microsoft and
+    // Store audit bits. MitigationOptIn covers Microsoft, Store and WHQL.
+    (
+        restriction(flags, 1, 1 << 3),
+        restriction(flags, 1 << 1, 1 << 4),
+        enabled(flags.map(|bits| bits >> 2)),
+    )
+}
+
+fn dynamic_code_blocking(flags: Option<u32>) -> &'static str {
+    // PROCESS_MITIGATION_DYNAMIC_CODE_POLICY applies the exceptions below
+    // only when ProhibitDynamicCode is enforced.
+    const PROHIBIT: u32 = 1;
+    const THREAD_OPT_OUT: u32 = 1 << 1;
+    const REMOTE_DOWNGRADE: u32 = 1 << 2;
+    const AUDIT: u32 = 1 << 3;
+    match flags {
+        Some(bits) if bits & PROHIBIT != 0 => {
+            match (bits & THREAD_OPT_OUT != 0, bits & REMOTE_DOWNGRADE != 0) {
+                (false, false) => "on",
+                (true, false) => "on (thread opt-out allowed)",
+                (false, true) => "on (remote downgrade allowed)",
+                (true, true) => "on (thread opt-out and remote downgrade allowed)",
+            }
+        }
+        _ => restriction(flags, PROHIBIT, AUDIT),
     }
 }
 
@@ -490,5 +537,41 @@ mod tests {
         assert_eq!(check(Some(1), 5, 7), Some(false));
         assert_eq!(check(Some(1), 1, 0b11100), Some(false));
         assert_eq!(check(None, 1, 7), None);
+    }
+
+    #[test]
+    fn binary_signing_distinguishes_enforcement_and_audit_by_signer() {
+        assert_eq!(
+            binary_signing(None),
+            ("unavailable", "unavailable", "unavailable")
+        );
+        assert_eq!(binary_signing(Some(0)), ("off", "off", "off"));
+        assert_eq!(
+            binary_signing(Some(0b1_1000)),
+            ("audit only", "audit only", "off")
+        );
+        assert_eq!(binary_signing(Some(0b1_1001)), ("on", "audit only", "off"));
+        assert_eq!(binary_signing(Some(0b0_0010)), ("off", "on", "off"));
+        assert_eq!(binary_signing(Some(0b0_0100)), ("off", "off", "on"));
+    }
+
+    #[test]
+    fn dynamic_code_status_distinguishes_audit_and_enforcement_exceptions() {
+        assert_eq!(dynamic_code_blocking(None), "unavailable");
+        assert_eq!(dynamic_code_blocking(Some(0)), "off");
+        assert_eq!(dynamic_code_blocking(Some(0b1110)), "audit only");
+        assert_eq!(dynamic_code_blocking(Some(0b1001)), "on");
+        assert_eq!(
+            dynamic_code_blocking(Some(0b0011)),
+            "on (thread opt-out allowed)"
+        );
+        assert_eq!(
+            dynamic_code_blocking(Some(0b0101)),
+            "on (remote downgrade allowed)"
+        );
+        assert_eq!(
+            dynamic_code_blocking(Some(0b0111)),
+            "on (thread opt-out and remote downgrade allowed)"
+        );
     }
 }

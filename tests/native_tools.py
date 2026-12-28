@@ -11,10 +11,12 @@ import ctypes
 from ctypes import wintypes as w
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from unittest.mock import patch
 
 from features import FeatureRun, GW_OWNER, IDOK, WM_COMMAND
 from smoke import (
@@ -31,6 +33,14 @@ from smoke import (
 
 PASSKEYS = "Passkeys and Windows Hello"
 SETTINGS_PROMPT = "Open Windows Settings to manage passkeys for all sites?"
+INSECURE_HOST = "passkeys-availability.test"
+INSECURE_TITLE = "Astra Insecure Passkey Fixture"
+INSECURE_CAPABILITY = (
+    "Passkeys require a secure context. Try opening the HTTPS version of this page."
+)
+RELOAD_TITLE = "Astra Passkey Fixture Before Reload"
+RELOADED_TITLE = "Astra Passkey Fixture After Reload"
+SITE_CHANGED = "The site changed. Open Site information again."
 SHARING = "Screen sharing permission"
 PAUSED = "Paused for all sites"
 PAUSE_ROW = "Pause new requests for all sites until exit…"
@@ -72,6 +82,12 @@ async function passkeyCapability() {
 }
 
 (async () => {
+    if (location.hostname === 'passkeys-availability.test') {
+        if (location.protocol !== 'http:' || isSecureContext) return;
+        document.title = 'Astra Insecure Passkey Fixture';
+        await signal('one');
+        return;
+    }
     if (!isSecureContext || window.getSelection().toString() !== range.toString()) return;
     const real = await passkeyCapability();
     const replacementAvailable = real.length !== 1 || real[0] !== 'two';
@@ -93,6 +109,31 @@ async function passkeyCapability() {
     await Promise.all(real.map(signal));
     await signal('one');
 })();
+</script>"""
+
+PASSKEY_RELOAD_PAGE = b"""<!doctype html><meta charset="utf-8"><link rel="icon" href="data:,">
+<title>Astra Passkey Fixture Before Reload</title>
+<script>
+async function waitForReload() {
+    const response = await fetch('/smoke/four', {cache:'no-store', credentials:'omit'});
+    const armed = response.ok && (await response.text()).startsWith('<!doctype html><!--astra-reloaded-->');
+    if (armed) {
+        location.reload();
+    } else {
+        setTimeout(waitForReload, 150);
+    }
+}
+addEventListener('load', async () => {
+    await fetch('/smoke/ready/three', {cache:'no-store', credentials:'omit'});
+    await waitForReload();
+});
+</script>"""
+
+PASSKEY_RELOADED_PAGE = b"""<!doctype html><!--astra-reloaded-->
+<meta charset="utf-8"><link rel="icon" href="data:,">
+<title>Astra Passkey Fixture After Reload</title>
+<script>
+addEventListener('load', () => fetch('/smoke/ready/four', {cache:'no-store', credentials:'omit'}));
 </script>"""
 
 PASSKEY_STATES = {
@@ -132,6 +173,24 @@ def windows_authenticator_capability():
     if present.value:
         return "Windows reports an available built-in authenticator."
     return "Windows reports no available built-in authenticator."
+
+
+def windows_build():
+    import winreg
+
+    key = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion"
+    access = winreg.KEY_QUERY_VALUE | winreg.KEY_WOW64_64KEY
+    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key, 0, access) as current:
+        build, build_type = winreg.QueryValueEx(current, "CurrentBuildNumber")
+        revision, revision_type = winreg.QueryValueEx(current, "UBR")
+    if (
+        build_type != winreg.REG_SZ
+        or revision_type != winreg.REG_DWORD
+        or not build.isascii()
+        or not build.isdecimal()
+    ):
+        raise SmokeFailure("Could not establish the Windows build for the Settings check")
+    return int(build), revision
 
 
 class NativeToolsRun(FeatureRun):
@@ -187,20 +246,102 @@ class NativeToolsRun(FeatureRun):
             raise SmokeFailure(
                 "The fixture did not report a recognized WebAuthn capability"
             )
-        windows = windows_authenticator_capability()
         evidence["passkeys_fixture"] = {
             "browser_capability": expected,
             "page_replacement_reports_available": state != ("two",),
-            "windows_capability": windows,
+            "windows_capability": windows_authenticator_capability(),
         }
+        origin = self.fixture.url("one").rsplit("/smoke/", 1)[0]
+        self.check_passkey_dialog(origin, evidence["passkeys_fixture"], evidence)
+
+    def check_insecure_passkeys(self, evidence):
+        origin = f"http://{INSECURE_HOST}:{self.fixture.server_port}"
+        url = f"{origin}/smoke/two"
+        before = self.fixture.beacons("one")
+        self.browser.navigate(self.frame, url)
+        self.wait(
+            "insecure fixture beacon and native page title",
+            lambda: self.fixture.beacons("one") > before
+            and self.browser.state(self.frame) == (f"{INSECURE_TITLE} — Astra", url),
+        )
+        evidence["passkeys_fixture"] = {
+            "origin": origin,
+            "secure_context": False,
+            "browser_capability": INSECURE_CAPABILITY,
+            "windows_capability": windows_authenticator_capability(),
+        }
+        self.check_passkey_dialog(origin, evidence["passkeys_fixture"], evidence)
+
+    def check_passkeys_after_same_url_reload(self, evidence):
+        origin = f"http://{INSECURE_HOST}:{self.fixture.server_port}"
+        url = f"{origin}/smoke/three"
+        self.fixture.html = PASSKEY_RELOAD_PAGE
+        before = self.fixture.beacons("three")
+        self.browser.navigate(self.frame, url)
+        self.wait(
+            "the initial document before opening Site information",
+            lambda: self.fixture.beacons("three") > before
+            and self.browser.state(self.frame) == (f"{RELOAD_TITLE} — Astra", url),
+        )
+        menu = self.open_site_information()
+        before = self.fixture.beacons("four")
+        # Only arm the reload once Site information holds the old document.
+        self.fixture.html = PASSKEY_RELOADED_PAGE
+        self.wait(
+            "the replacement document's load beacon",
+            lambda: self.fixture.beacons("four") > before,
+        )
+        self.select_row(menu, PASSKEYS)
+
+        def outcome():
+            for dialog in self.windows():
+                title = self.title(dialog)
+                if title not in ("Site information", PASSKEYS) or self.child(dialog, "ListBox"):
+                    continue
+                if detail := self.child(dialog, "Edit"):
+                    return dialog, title, self.text(detail)
+            return None
+
+        dialog, title, message = self.wait("passkey reload outcome", outcome)
+        evidence.update(url=url, stale_dialog_title=title, stale_dialog_message=message)
+        if (
+            self.class_name(dialog) != "#32770"
+            or self.get_window(dialog, GW_OWNER) != self.frame
+        ):
+            raise SmokeFailure("The stale-document dialog was not owned by the fixture frame")
+        if title != "Site information" or message != SITE_CHANGED:
+            raise SmokeFailure("The same-URL reload did not invalidate the stale passkey check")
+        self.close_dialog(dialog)
+        self.wait(
+            "the replacement document's native title and unchanged URL",
+            lambda: self.browser.state(self.frame) == (f"{RELOADED_TITLE} — Astra", url),
+        )
+        evidence["reloaded_title"] = RELOADED_TITLE
+        fixture = {
+            "browser_capability": INSECURE_CAPABILITY,
+            "windows_capability": windows_authenticator_capability(),
+        }
+        self.check_passkey_dialog(origin, fixture, evidence.setdefault("fresh_menu", {}))
+
+    def check_passkey_dialog(self, origin, fixture, evidence):
+        expected = fixture["browser_capability"]
+        windows = fixture["windows_capability"]
+        build = windows_build()
+        evidence["windows_build"] = list(build)
+        # Windows 11 22H2 added the Settings passkey manager at this build.
+        settings_supported = build >= (22621, 2361)
         self.select_row(self.open_site_information(), PASSKEYS)
         dialog = self.dialog(PASSKEYS)
+        if (
+            self.class_name(dialog) != "#32770"
+            or self.get_window(dialog, GW_OWNER) != self.frame
+        ):
+            raise SmokeFailure("The passkey dialog was not owned by the fixture frame")
         detail = self.wait(
             "passkey dialog text control", lambda: self.child(dialog, "Edit")
         )
         message = self.text(detail)
         evidence["passkeys_dialog"] = message
-        origin = self.fixture.url("one").rsplit("/smoke/", 1)[0]
         normalized = "\n".join(message.splitlines())
         if not normalized.startswith(f"{origin}\n\n"):
             raise SmokeFailure("The passkey dialog did not identify the fixture origin")
@@ -222,7 +363,9 @@ class NativeToolsRun(FeatureRun):
 
         cancel = self.item(dialog, IDCANCEL, required=False)
         default_button = self.scalar(dialog, DM_GETDEFID)
-        if SETTINGS_PROMPT in message:
+        if (SETTINGS_PROMPT in message) != settings_supported:
+            raise SmokeFailure("Windows Settings prompt did not match the system build")
+        if settings_supported:
             if default_button != ((DC_HASDEFID << 16) | IDCANCEL):
                 raise SmokeFailure(
                     "Windows Settings confirmation must default to No"
@@ -445,12 +588,30 @@ class NativeToolsRun(FeatureRun):
         self.cancel(dialog)
 
     def verify(self, evidence):
+        if self.args.passkeys_only:
+            # The loopback fixture handles requests itself and never forwards
+            # them. WebView2 sees an ordinary non-loopback HTTP origin.
+            env = {
+                key: value
+                for key, value in os.environ.items()
+                if not key.upper().startswith("WEBVIEW2_")
+            }
+            env["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = (
+                "--disable-background-networking "
+                f"--proxy-server=http://127.0.0.1:{self.fixture.server_port}"
+            )
+            with patch.dict(os.environ, env, clear=True), self.session("loopback"):
+                self.check_passkeys(evidence)
+                self.check_insecure_passkeys(evidence.setdefault("insecure_origin", {}))
+                self.check_passkeys_after_same_url_reload(
+                    evidence.setdefault("same_url_reload", {})
+                )
+            return
         with self.session("loopback"):
             self.check_passkeys(evidence)
-            if not self.args.passkeys_only:
-                self.check_translation(evidence)
-                self.check_screen_sharing(evidence)
-                self.check_screen_sharing_pause(evidence)
+            self.check_translation(evidence)
+            self.check_screen_sharing(evidence)
+            self.check_screen_sharing_pause(evidence)
 
 
 def main():

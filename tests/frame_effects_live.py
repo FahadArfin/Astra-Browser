@@ -11,18 +11,22 @@ import subprocess
 import sys
 import time
 
+import snap_caption
 from address_dpi_live import measure_address_dpi
 from appearance_live import (
     AppearanceBrowser, MICA_CONTROL, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE,
     capture as capture_appearance, geometry, windows_appearance,
 )
 from chrome_icon_probe import verify_chrome_icons
+from frame_motion_samples import classify_transition, solid_color
 from isolated_checks import check_desktop
+from monitor_dpi_live import PER_MONITOR_V2, read_viewport, reference_dpis
 from monitor_window_states import SC_MAXIMIZE, check_window_states
+from msaa_live import ROLE_MENU_BUTTON, client_for
 from performance_settings import START_FRESH
 from resize_viewports_live import check_resize_viewports, install_viewport_probe
 from smoke import PW_RENDERFULLCONTENT, Smoke, SmokeFailure, WM_CLOSE, bind, loopback_fixture, win_error
-from titlebar import HTCAPTION, HTMAXBUTTON, SC_RESTORE, TitleBar, VK_F11, WM_SYSCOMMAND, packed_point
+from titlebar import BUTTON_HITS, HTCAPTION, HTCLIENT, HTMAXBUTTON, SC_RESTORE, TitleBar, VK_F11, WM_SYSCOMMAND, packed_point
 from visual import edit_rect, pixel
 from wheel_live import IsolatedWheel
 from wizard import assert_equal, disposable_workspace
@@ -61,7 +65,7 @@ class MinMaxInfo(ctypes.Structure):
 def physical_pixels():
     user = ctypes.WinDLL("user32", use_last_error=True)
     switch = bind(user, "SetThreadDpiAwarenessContext", w.HANDLE, w.HANDLE)
-    previous = switch(ctypes.c_void_p(-4))  # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+    previous = switch(PER_MONITOR_V2)
     if not previous:
         raise win_error("SetThreadDpiAwarenessContext")
     try:
@@ -109,6 +113,7 @@ class FrameProbe:
             "hit_status": "verified",
             "minimum_layout_status": "started",
             "flyout_status": "unverified",
+            "placement_status": "unverified",
         }
         limits = MinMaxInfo()
         # This system message synchronously marshals the MINMAXINFO for the owned frame.
@@ -161,6 +166,7 @@ class FrameProbe:
             and title.hit(title.buttons()["maximize"]) == HTMAXBUTTON,
         )
         result["minimum_layout_status"] = "verified"
+        snap_caption.check_snap_caption_boundaries(self, result)
 
     def attribute(self, attribute):
         self.browser.require_owned(self.frame)
@@ -319,12 +325,12 @@ class FrameProbe:
         # single-tab appearance fixture measures that silhouette separately.
         verify_chrome_icons(self.smoke, self.title, appearance, windows, result, include_tab_close=False)
 
-    def monitor_dpi(self, *, check_secondary=True):
+    def monitor_dpi(self, *, check_secondary=True, check_viewport=False):
         user = self.isolated.user
         current = bind(user, "MonitorFromWindow", w.HANDLE, w.HWND, w.DWORD)
         context = bind(user, "GetWindowDpiAwarenessContext", w.HANDLE, w.HWND)
         awareness = bind(user, "AreDpiAwarenessContextsEqual", w.BOOL, w.HANDLE, w.HANDLE)
-        assert_equal(bool(awareness(context(self.frame), ctypes.c_void_p(-4))), True,
+        assert_equal(bool(awareness(context(self.frame), PER_MONITOR_V2)), True,
                      "Astra frame per-monitor V2 awareness")
         origin = current(self.frame, 2)
         if not origin:
@@ -338,9 +344,6 @@ class FrameProbe:
                 "reason": "The isolated desktop has no secondary display",
             }
         original = self.title.bounds(self.frame)
-        result["native_edit_height"] = edit_rect(self.smoke, self.frame, self.edit)["height"]
-        assert_equal(result["native_edit_height"], self.title.px(22), "DPI-scaled native edit height")
-        result["status"] = "verified"
         monitor_callback = ctypes.WINFUNCTYPE(w.BOOL, w.HANDLE, w.HDC, ctypes.POINTER(w.RECT), w.LPARAM)
         enum = bind(user, "EnumDisplayMonitors", w.BOOL, w.HDC, ctypes.POINTER(w.RECT),
                     monitor_callback, w.LPARAM)
@@ -354,49 +357,116 @@ class FrameProbe:
 
         if not enum(None, None, visit, 0):
             raise win_error("EnumDisplayMonitors")
+        if origin not in monitors:
+            raise SmokeFailure("The frame's monitor is absent from the Windows display enumeration")
+        references = reference_dpis(user, monitors)
         transition = result["mixed_dpi"]
         transition["monitor_count"] = len(monitors)
+        transition["references"] = [
+            {"monitor_rect": bounds, "effective_dpi": references[monitor], "origin": monitor == origin}
+            for monitor, bounds in monitors.items()
+        ]
+        assert_equal(initial, references[origin], "Astra DPI on the starting monitor against Windows")
+        result["native_edit_height"] = edit_rect(self.smoke, self.frame, self.edit)["height"]
+        assert_equal(result["native_edit_height"], self.title.px(22), "DPI-scaled native edit height")
+        result["status"] = "verified"
+        if check_viewport:
+            result["initial_viewport"] = self.smoke.wait(
+                f"loopback WebView physical viewport at {initial} DPI",
+                lambda: read_viewport(self, initial),
+            )
+        previous_viewport = result.get("initial_viewport")
 
-        def sample(monitor, read_font):
-            self.smoke.wait("owned frame on target monitor", lambda: current(self.frame, 0) == monitor)
-            self.title = TitleBar(self.smoke, self.frame)
+        def sample(monitor, row, *, settled):
+            expected_dpi = references[monitor]
 
-            def scaled_edit():
-                height = edit_rect(self.smoke, self.frame, self.edit)["height"]
-                return height if height == self.title.px(22) else None
+            def observe():
+                self.browser.require_owned(self.frame)
+                on_monitor = current(self.frame, 0) == monitor
+                dpi = self.title.get_dpi(self.frame)
+                stage = "settled" if settled else "sizing"
+                observed = row[f"last_{stage}_observation"] = {"on_monitor": on_monitor, "dpi": dpi}
+                if not on_monitor or dpi != expected_dpi:
+                    return None
+                self.title = TitleBar(self.smoke, self.frame)
+                if self.title.dpi != expected_dpi:
+                    return None
+                observed["window_rect"] = self.title.bounds(self.frame)
+                observed["edit_height"] = edit_rect(self.smoke, self.frame, self.edit)["height"]
+                if observed["edit_height"] != self.title.px(22):
+                    return None
+                if settled:
+                    # These insets intersect the 36- and 46-DIP caption buttons.
+                    width = self.title.client_width()
+                    observed["caption_hits"] = {
+                        name: self.title.hit(self.title.screen_point(width - self.title.px(inset), self.title.px(20)))
+                        for name, inset in zip(BUTTON_HITS, (18, 60, 100), strict=True)
+                    }
+                    if observed["caption_hits"] != BUTTON_HITS:
+                        return None
+                    observed["address_hit"] = self.title.verify_address(self.edit)
+                return observed
 
-            return {
-                "monitor_rect": monitors[monitor],
-                "dpi": self.title.dpi,
-                "edit_height": self.smoke.wait("native address edit scaled to target monitor", scaled_edit),
-                "address_font": read_font(),
-            }
+            phase = "after sizing" if settled else "during sizing"
+            return self.smoke.wait(f"frame and EDIT at Windows reference DPI {expected_dpi} {phase}", observe)
+
+        def move_and_read(monitor, row, bounds):
+            nonlocal previous_viewport
+            previous_dpi = self.title.dpi
+            with measure_address_dpi(self) as read_font:
+                self.command(WM_ENTERSIZEMOVE)
+                try:
+                    self.position(*bounds)
+                    row.update(sample(monitor, row, settled=False))
+                    row["address_font"] = read_font()
+                finally:
+                    self.command(WM_EXITSIZEMOVE)
+                row["settled"] = sample(monitor, row, settled=True)
+                row["settled"]["address_font"] = read_font()
+                assert_equal(row["settled"]["address_font"]["span_px"], row["address_font"]["span_px"],
+                             "Native address glyph advances during and after sizing")
+            if check_viewport and row["dpi"] != previous_dpi:
+                row["viewport"] = self.smoke.wait(
+                    f"fresh loopback WebView viewport at {row['dpi']} DPI",
+                    lambda: read_viewport(self, row["dpi"], previous_viewport["sequence"]),
+                )
+                previous_viewport = row["viewport"]
+
+        x, y, right, bottom = original
+        original_position = (x, y, right - x, bottom - y)
+        observed_mixed_dpi = False
 
         for monitor, (left, top, right, bottom) in monitors.items():
             if monitor == origin:
                 continue
+            different_dpi = references[monitor] != references[origin]
             width, height = (right - left) * 3 // 4, (bottom - top) * 3 // 4
-            with measure_address_dpi(self) as read_font:
-                self.position(left + (right - left - width) // 2,
-                              top + (bottom - top - height) // 2, width, height)
-                move = sample(monitor, read_font)
+            move = {"monitor_rect": monitors[monitor], "expected_dpi": references[monitor]}
             transition["moves"].append(move)
-            if check_secondary:
-                if move["dpi"] != initial:
-                    self.monitor_icons(transition)
-                check_window_states(self, monitor, secondary)
-            if move["dpi"] != initial:
-                with measure_address_dpi(self) as read_font:
-                    x, y, right, bottom = original
-                    self.position(x, y, right - x, bottom - y)
-                    returned = sample(origin, read_font)
-                transition["return_to_origin"] = returned
-                assert_equal(returned["dpi"], initial, "DPI restored on starting monitor")
+            placed = (left + (right - left - width) // 2, top + (bottom - top - height) // 2, width, height)
+            try:
+                move_and_read(monitor, move, placed)
+                if check_secondary:
+                    if different_dpi and "chrome_icons" not in transition:
+                        self.monitor_icons(transition)
+                    check_window_states(self, monitor, secondary)
+                returned = move["return_to_origin"] = {
+                    "monitor_rect": monitors[origin], "expected_dpi": references[origin],
+                }
+                move_and_read(origin, returned, original_position)
                 assert_equal(returned["address_font"]["span_px"], move["address_font"]["initial_span_px"],
                              "Address glyph advances restored on starting monitor")
-                transition["status"] = "verified"
-                break
-        if transition["status"] == "unverified":
+                if different_dpi:
+                    transition.setdefault("return_to_origin", returned)
+            finally:
+                if current(self.frame, 0) != origin:
+                    self.position(*original_position)
+            observed_mixed_dpi |= different_dpi
+        if reference_dpis(user, monitors) != references:
+            raise SmokeFailure("Windows effective DPI changed while measuring the monitor round trips")
+        if observed_mixed_dpi:
+            transition["status"] = "verified"
+        else:
             transition["reason"] = "The isolated desktop has no second monitor with a different effective DPI"
             if check_secondary:
                 transition["chrome_icons"] = {"status": "unverified", "reason": transition["reason"]}
@@ -408,7 +478,8 @@ class FrameProbe:
         enabled = w.BOOL()
         observed = query(SPI_GETCLIENTAREAANIMATION, 0, ctypes.byref(enabled), 0)
         result = self.report["motion"] = {"status": "unverified", "high_contrast": prefs["contrast"],
-                                         "os_client_animation": bool(enabled.value) if observed else None}
+                                         "os_client_animation": bool(enabled.value) if observed else None,
+                                         "input": "Owned-window messages on a non-input desktop"}
         if not observed:
             result["reason"] = "Windows did not report the client-area animation preference"
             return
@@ -420,10 +491,11 @@ class FrameProbe:
         client_x, client_y = title.screen_point(0, 0)
         window_x, window_y, _, _ = title.bounds(self.frame)
         offset_x, offset_y = client_x - window_x, client_y - window_y
-        center_y = px(40) + px(46) // 2
-        edit = self.state()["address_edit_in_client"]
+        state = self.smoke.wait("stable native frame and address geometry", self.state)
+        edit = state["address_edit_in_client"]
         address_x = edit["left"] + edit["width"] // 2
-        edit_point = packed_point(address_x, edit["top"] + edit["height"] // 2)
+        address_y = edit["top"] + edit["height"] // 2
+        edit_point = packed_point(address_x, address_y)
         drag_gap = title.caption_gap()[0]
         unfocus_point = packed_point(drag_gap[0] - client_x, drag_gap[1] - client_y)
 
@@ -436,72 +508,36 @@ class FrameProbe:
 
         def focus_reset():
             self.command(WM_LBUTTONDOWN, 1, unfocus_point)
-            self.smoke.wait("address edit to lose focus", lambda: not focused())
+            self.command(WM_LBUTTONUP, 0, unfocus_point)
 
-        hover_point = packed_point(px(25), center_y)
-        cases = (
-            ("back_hover", (px(13), center_y), lambda: self.command(WM_MOUSELEAVE),
-             lambda: self.command(WM_MOUSEMOVE, 0, hover_point), lambda: True),
-            ("address_focus", (address_x, center_y - px(34) // 2 - px(1)), focus_reset,
-             focus_address, focused),
-        )
-        for name, (x, y), reset, trigger, settled in cases:
-            entry = result[name] = {"status": "unverified", "attempts": []}
-            for flags in (PW_RENDERFULLCONTENT, 0):
-                def sample():
-                    image = self.browser.capture(self.frame, flags, top_height=px(95))
-                    cx, cy = x + offset_x, y + offset_y
-                    if not 0 <= cx < image.width or not 0 <= cy < image.height:
-                        raise SmokeFailure(f"{name} sampling point fell outside the frame capture")
-                    return pixel(image, cx, cy)
+        def leave_menu():
+            self.command(WM_MOUSELEAVE)
 
-                try:
-                    reset()
-                    time.sleep(0.15)
-                    baseline = sample()
-                    began = time.perf_counter()
-                    trigger()
-                    samples = []
-                    while len(samples) < 12 and time.perf_counter() - began < 0.12:
-                        rgb = sample()
-                        samples.append([round(1000 * (time.perf_counter() - began), 2), rgb])
-                        time.sleep(0.008)
-                    time.sleep(0.15)
-                    endpoint = sample()
-                except (OSError, SmokeFailure) as error:
-                    entry["attempts"].append({"flags": flags, "error": str(error)})
-                    continue
-                delta = tuple(end - base for base, end in zip(baseline, endpoint))
-                denominator = sum(channel * channel for channel in delta)
-                endpoint_observed = denominator >= 16 and bool(settled())
-                intermediate_ms = None
-                if endpoint_observed:
-                    for elapsed_ms, rgb in samples:
-                        progress = (
-                            sum((c - base) * d for c, base, d in zip(rgb, baseline, delta)) / denominator
-                        )
-                        if 0.12 < progress < 0.88 and all(
-                            abs(c - (base + progress * d)) <= 2 for c, base, d in zip(rgb, baseline, delta)
-                        ):
-                            intermediate_ms = elapsed_ms
-                            break
-                entry["attempts"].append({"flags": flags, "baseline": baseline, "samples": samples,
-                                           "endpoint": endpoint, "endpoint_observed": endpoint_observed})
-                immediate = (
-                    endpoint_observed and samples and samples[0][0] <= 35
-                    and all(rgb == endpoint for _, rgb in samples)
-                )
-                if reduced and immediate:
-                    entry.update(status="verified", endpoint_ms=samples[0][0])
-                    break
-                if not reduced and intermediate_ms is not None:
-                    entry.update(status="verified", intermediate_ms=intermediate_ms)
-                    break
-            if entry["status"] == "unverified":
-                entry["reason"] = (
-                    "Capture did not establish the settled color in the first sample within 35 ms"
-                    if reduced else "Capture did not establish the settled state and an intermediate color"
-                )
+        toolbar_button_height = px(34)  # The fresh regular-density profile.
+        try:
+            with client_for(self.smoke, self.frame) as client:
+                menu = client.find(client.children(), "Astra menu", ROLE_MENU_BUTTON, prefix=True)
+                left, top, width, height = client.location(menu)
+            if height not in (px(30), px(34)) or width < px(20):
+                raise SmokeFailure(f"Unexpected menu bounds {width} × {height} pixels")
+            toolbar_button_height = height
+            hover_x, hover_y = left + width // 2, top + height // 2
+            title.expect_hit("Astra menu client target", (hover_x, hover_y), HTCLIENT)
+            hover_point = packed_point(hover_x - client_x, hover_y - client_y)
+            # The middle of the left edge clears the rounded corners and the glyph.
+            menu_strip = [(left + px(5) - client_x, hover_y + px(i) - client_y) for i in range(-2, 3)]
+            self.measure_motion(result, "menu_hover", menu_strip,
+                                lambda: self.command(WM_MOUSEMOVE, 0, hover_point), leave_menu,
+                                (offset_x, offset_y), reduced)
+        except (OSError, SmokeFailure) as error:
+            result["menu_hover"] = {"status": "unverified", "reason": str(error)}
+        finally:
+            leave_menu()
+        pad = px(1) if toolbar_button_height == px(34) else 0
+        border_y = address_y - toolbar_button_height // 2 - pad
+        address_strip = [(address_x + px(i), border_y) for i in range(-2, 3)]
+        self.measure_motion(result, "address_focus", address_strip, focus_address, focus_reset,
+                            (offset_x, offset_y), reduced, active=focused)
         after = w.BOOL()
         stable = (
             query(SPI_GETCLIENTAREAANIMATION, 0, ctypes.byref(after), 0)
@@ -510,9 +546,53 @@ class FrameProbe:
         )
         if not stable:
             result["reason"] = "The Windows appearance preference changed during sampling"
-        elif all(result[name]["status"] == "verified" for name, *_ in cases):
+        elif all(result[name]["status"] == "verified" for name in ("menu_hover", "address_focus")):
             result["status"] = "verified"
-        self.command(WM_MOUSELEAVE)
+
+    def measure_motion(self, result, name, strip, enter, leave, offset, reduced, *, active=None):
+        points = [(x + offset[0], y + offset[1]) for x, y in strip]
+        entry = result[name] = {"status": "unverified", "capture_points_px": points, "attempts": []}
+        for flags in (PW_RENDERFULLCONTENT, 0):
+            attempt = {"flags": flags}
+            entry["attempts"].append(attempt)
+
+            def sample():
+                image = self.browser.capture(self.frame, flags, top_height=1 + max(y for _, y in points))
+                if not all(0 <= x < image.width and 0 <= y < image.height for x, y in points):
+                    raise SmokeFailure(f"{name} sampling strip fell outside the frame capture")
+                return solid_color([pixel(image, x, y) for x, y in points])
+
+            def trace(action, expected_active):
+                started_active = bool(active()) if active is not None else None
+                baselines = [sample(), sample()]
+                began = time.perf_counter()
+                action()
+                samples = []
+                while len(samples) < 12 and time.perf_counter() - began < 0.12:
+                    rgb = sample()
+                    samples.append([round(1000 * (time.perf_counter() - began), 2), rgb])
+                    time.sleep(0.008)
+                time.sleep(0.15)
+                endpoints = [sample(), sample()]
+                evidence = classify_transition(baselines, samples, endpoints, reduced=reduced)
+                if active is not None and (started_active == expected_active or bool(active()) != expected_active):
+                    evidence["reason"] = "The native address edit did not change to the requested focus state"
+                return {"baselines": baselines, "samples": samples, "endpoints": endpoints, **evidence}
+
+            try:
+                leave()
+                time.sleep(0.15)
+                attempt["enter"] = trace(enter, True)
+                attempt["leave"] = trace(leave, False)
+            except (OSError, SmokeFailure) as error:
+                attempt["error"] = str(error)
+                continue
+            gain, loss = attempt["enter"], attempt["leave"]
+            if "reason" not in gain and "reason" not in loss:
+                if gain["baselines"] == loss["endpoints"] and gain["endpoints"] == loss["baselines"]:
+                    entry["status"] = "verified"
+                    return
+                attempt["error"] = "Entry and exit did not return to the same two settled colors"
 
 
 def exercise(smoke, isolated, report, *, dpi_only):
@@ -529,7 +609,9 @@ def exercise(smoke, isolated, report, *, dpi_only):
         probe.motion()
         probe.appearance()
         check_resize_viewports(probe)
-    probe.monitor_dpi(check_secondary=not dpi_only)
+    if dpi_only:
+        smoke.navigate(frame, "one")
+    probe.monitor_dpi(check_secondary=not dpi_only, check_viewport=dpi_only)
     browser.post(frame, WM_CLOSE)
     assert_equal(browser.process.wait(timeout=smoke.args.timeout), 0, "Astra clean exit")
 
@@ -560,12 +642,11 @@ def main():
             "reason": "Composited outer corner pixels are outside the non-input desktop probe.",
         }
     if args.dpi_only:
-        report["scope"] = ("Owned frame on a non-input desktop. Physical monitor DPI, native address height "
-                           "and glyph advances during sizing, including the return to the original display.")
+        report["scope"] = ("Owned frame on a non-input desktop. Independent Windows monitor DPI, native "
+                           "address and caption layout, and loopback WebView scaling across monitor round trips.")
     try:
         with physical_pixels(), disposable_workspace() as workspace, loopback_fixture() as server:
-            if not args.dpi_only:
-                install_viewport_probe(server)
+            install_viewport_probe(server)
             isolated = IsolatedWheel()
             profile = workspace / "data"
             smoke = Smoke(args, profile, server)
@@ -582,6 +663,10 @@ def main():
             print(f"mixed_dpi {mixed['status']}", flush=True)
         else:
             report["status"] = "completed_with_unverified_checks"
+            hover = report["snap"]["caption_hover_rearm"]["status"]
+            print(f"caption_hover_rearm {hover}", flush=True)
+            if hover != "verified":
+                report["status"] = "unverified"  # Preserve non-zero exit for a missing control.
             for name in ("snap", "resize", "motion", "corner_preference", "mica_backdrop",
                          "window_corner_presentation", "split_resize", "dpi", "secondary_monitor"):
                 print(f"{name} {report[name].get('status', report[name].get('hit_status'))}", flush=True)

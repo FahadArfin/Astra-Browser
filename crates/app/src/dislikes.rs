@@ -2,6 +2,8 @@
 use super::App;
 mod provider;
 
+pub(super) use model::youtube::{video_id, VideoId};
+
 use std::{
     cell::RefCell,
     mem::size_of,
@@ -11,7 +13,6 @@ use std::{
     time::{Duration, Instant},
 };
 use ui::dialog;
-use url::Url;
 use windows_sys::{
     core::w,
     Win32::{
@@ -31,74 +32,6 @@ const ESTIMATE_LIFETIME: Duration = Duration::from_secs(120);
 const NO_ESTIMATE_LIFETIME: Duration = Duration::from_secs(30);
 const START_FAILED: &str = "Astra could not start the dislike lookup.";
 const NO_ESTIMATE: &str = "Return YouTube Dislike has no estimate for this video.";
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct VideoId([u8; 11]);
-
-impl VideoId {
-    fn parse(id: &str) -> Option<Self> {
-        let bytes: [u8; 11] = id.as_bytes().try_into().ok()?;
-        bytes
-            .iter()
-            .all(|&byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
-            .then_some(Self(bytes))
-    }
-
-    fn as_str(&self) -> &str {
-        std::str::from_utf8(&self.0).expect("video IDs contain only ASCII")
-    }
-}
-
-pub(super) fn video_id(raw: &str) -> Option<VideoId> {
-    if raw.starts_with(model::player::ROOT) {
-        let model::player::Target::YouTube(id) = model::player::local(raw)? else {
-            return None;
-        };
-        return VideoId::parse(&id);
-    }
-    let url = Url::parse(raw).ok()?;
-    if url.scheme() != "https"
-        || url.port().is_some()
-        || !url.username().is_empty()
-        || url.password().is_some()
-    {
-        return None;
-    }
-    let path = url.path().strip_suffix('/').unwrap_or(url.path());
-    match url.host_str()? {
-        "youtu.be" | "www.youtu.be" => VideoId::parse(path.strip_prefix('/')?),
-        "youtube.com" | "www.youtube.com" | "m.youtube.com" | "music.youtube.com" => match path {
-            "/watch" | "/watch_popup" => watch_id(&url),
-            "/attribution_link" => {
-                let mut destinations = url.query_pairs().filter(|(key, _)| key == "u");
-                let (_, destination) = destinations.next()?;
-                // Resolve only local watch links without following a redirect.
-                if destinations.next().is_some() || !destination.starts_with("/watch?") {
-                    return None;
-                }
-                watch_id(&url.join(&destination).ok()?)
-            }
-            _ => VideoId::parse(
-                ["/shorts/", "/live/", "/embed/", "/v/"]
-                    .into_iter()
-                    .find_map(|prefix| path.strip_prefix(prefix))?,
-            ),
-        },
-        "youtube-nocookie.com" | "www.youtube-nocookie.com" => {
-            VideoId::parse(path.strip_prefix("/embed/")?)
-        }
-        _ => None,
-    }
-}
-
-fn watch_id(url: &Url) -> Option<VideoId> {
-    let mut ids = url.query_pairs().filter(|(key, _)| key == "v");
-    let (_, first) = ids.next()?;
-    if ids.next().is_some() {
-        return None;
-    }
-    VideoId::parse(&first)
-}
 
 enum Failure {
     Unavailable(&'static str),
@@ -141,8 +74,37 @@ enum PendingResult {
 struct Pending {
     owner: HWND,
     window: u64,
+    tab: u64,
+    document: engine::DocumentStamp,
     video: VideoId,
     result: PendingResult,
+}
+
+impl Pending {
+    fn result_frame<'a>(&self, app: &'a mut App) -> Option<&'a mut crate::frame::Frame> {
+        if app.closing.is_some()
+            || !source_is_current(
+                &app.state.session,
+                self.window,
+                self.tab,
+                self.document.is_current(),
+            )
+        {
+            return None;
+        }
+        app.frames
+            .get_mut(&self.window)
+            .filter(|frame| frame.hwnd == self.owner)
+    }
+}
+
+fn source_is_current(
+    session: &model::Session,
+    window: u64,
+    tab: u64,
+    document_current: bool,
+) -> bool {
+    document_current && session.window_for_tab(tab) == Some(window)
 }
 
 #[derive(Clone, Copy)]
@@ -203,11 +165,26 @@ thread_local! {
     };
 }
 
-pub(super) fn open(owner: HWND, window: u64, video: VideoId, cache: &Cache) {
+pub(super) fn open(
+    owner: HWND,
+    window: u64,
+    tab: u64,
+    video: VideoId,
+    cache: &Cache,
+    document: &engine::DocumentStamp,
+) {
+    if !document.is_current() {
+        return;
+    }
     let should_confirm = LOOKUP.with(|lookup| {
         let mut lookup = lookup.borrow_mut();
         if let Some(pending) = &lookup.pending {
-            if pending.window == window && pending.owner == owner && pending.video == video {
+            if pending.window == window
+                && pending.owner == owner
+                && pending.tab == tab
+                && pending.video == video
+                && pending.document.is_current()
+            {
                 return Err(format!(
                     "Looking up estimated dislikes for {}. The result will appear in this window.",
                     video.as_str()
@@ -225,6 +202,8 @@ pub(super) fn open(owner: HWND, window: u64, video: VideoId, cache: &Cache) {
             lookup.pending = Some(Pending {
                 owner,
                 window,
+                tab,
+                document: document.clone(),
                 video,
                 result: PendingResult::Cached(estimate),
             });
@@ -258,7 +237,7 @@ pub(super) fn open(owner: HWND, window: u64, video: VideoId, cache: &Cache) {
     );
     let confirmed = dialog::confirm(owner, TITLE, &consent);
     LOOKUP.with(|lookup| lookup.borrow_mut().confirming = false);
-    if !confirmed {
+    if !confirmed || !document.is_current() {
         return;
     }
 
@@ -277,6 +256,8 @@ pub(super) fn open(owner: HWND, window: u64, video: VideoId, cache: &Cache) {
         lookup.borrow_mut().pending = Some(Pending {
             owner,
             window,
+            tab,
+            document: document.clone(),
             video,
             result: PendingResult::Request(result),
         });
@@ -310,14 +291,9 @@ impl App {
         let Some((request, reply, cached_age)) = completed else {
             return;
         };
-        if self.closing.is_some() {
-            return;
-        }
-        let Some(frame) = self
-            .frames
-            .get_mut(&request.window)
-            .filter(|frame| frame.hwnd == request.owner)
-        else {
+        // An approved request can complete while the source tab is moving,
+        // closing, or navigating to an unrelated document.
+        let Some(frame) = request.result_frame(self) else {
             return;
         };
         if let (None, Ok(outcome)) = (cached_age, &reply) {
@@ -326,6 +302,10 @@ impl App {
                 .remember(request.video, *outcome, Instant::now());
         }
         if !show_result(request.owner, request.video.as_str(), reply, cached_age) {
+            return;
+        }
+        // The result dialog pumps native messages before returning the action.
+        if request.result_frame(self).is_none() {
             return;
         }
 
@@ -461,6 +441,25 @@ mod tests {
     }
 
     #[test]
+    fn lookup_results_require_the_original_document_and_tab_owner() {
+        let mut session = model::Session::default();
+        let original = session.new_window("https://example.test/source".into());
+        let tab = session.window(original).unwrap().active;
+        let other = session.new_window("https://example.test/other".into());
+        session.new_tab(original, "https://example.test/background".into(), true);
+
+        assert!(source_is_current(&session, original, tab, true));
+        assert!(!source_is_current(&session, original, tab, false));
+        session.move_tab(tab, original, 1);
+        assert!(source_is_current(&session, original, tab, true));
+
+        session.move_tab(tab, other, 0);
+        assert!(!source_is_current(&session, original, tab, true));
+        session.close_tab(tab);
+        assert!(!source_is_current(&session, other, tab, true));
+    }
+
+    #[test]
     fn alternating_videos_reuse_results_only_in_the_requesting_window() {
         let mut first_window = Cache::default();
         let second_window = Cache::default();
@@ -517,16 +516,5 @@ mod tests {
         assert_eq!(share(Some(u64::MAX), u64::MAX), Some(500));
         assert_eq!(share(Some(0), 0), None);
         assert_eq!(share(None, 8), None);
-    }
-
-    #[test]
-    fn lightweight_youtube_and_watch_urls_share_an_estimate_key() {
-        let id = "8aGhZQkoFbQ";
-        let local = format!("{}youtube/{id}", model::player::ROOT);
-        let watch = format!("https://www.youtube.com/watch?v={id}");
-        assert!(video_id(&local).is_some());
-        assert!(video_id(&local) == video_id(&watch));
-        assert!(video_id(&format!("{local}?v={id}")).is_none());
-        assert!(video_id(&format!("{}twitch/monstercat", model::player::ROOT)).is_none());
     }
 }

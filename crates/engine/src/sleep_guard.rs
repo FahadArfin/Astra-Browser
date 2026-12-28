@@ -61,6 +61,12 @@ pub(super) fn install(core: &ICoreWebView2) {
 }
 
 #[cfg(test)]
+pub(super) fn document_start_script() -> String {
+    // SAFETY: w! provides a static, NUL-terminated UTF-16 string.
+    unsafe { DOCUMENT_START.to_string() }.unwrap()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -98,11 +104,9 @@ mod tests {
                 assert.equal(listeners.size, 0);
             }
         "#;
-        // SAFETY: w! provides a static, NUL-terminated UTF-16 string.
-        let guard = unsafe { DOCUMENT_START.to_string() }.unwrap();
         let status = std::process::Command::new("node")
             .arg("-e")
-            .arg(fixture.replace("$GUARD", &guard))
+            .arg(fixture.replace("$GUARD", &document_start_script()))
             .status()
             .unwrap();
         assert!(status.success());

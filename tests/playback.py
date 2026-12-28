@@ -34,16 +34,20 @@ PAGE = b"""<!doctype html><meta charset=utf-8><title>Astra playback check</title
 <script>
 const v = document.querySelector("video");
 const mode = "PLAYBACK_MODE";
-let waiting = 0, hidden = false, measuring = false, previous = 0;
+let waiting = 0, pauses = 0, seeks = 0;
+let hidden = false, measuring = false, previous = 0;
 const intervals = [];
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 v.addEventListener("waiting", () => ++waiting);
+v.addEventListener("pause", () => ++pauses);
+v.addEventListener("seeking", () => ++seeks);
 function report(event, extra = {}) {
     const q = v.getVideoPlaybackQuality();
     return fetch("report", {
         method: "POST", keepalive: true, headers: {"Content-Type": "application/json"},
         body: JSON.stringify({event, wall_ms: performance.now(), position: v.currentTime,
-            width: v.videoWidth, height: v.videoHeight, paused: v.paused, waiting, muted:v.muted,
+            width: v.videoWidth, height: v.videoHeight, paused: v.paused, waiting, pauses, seeks,
+            muted: v.muted,
             activated: navigator.userActivation.hasBeenActive,
             visibility: document.visibilityState, total: q.totalVideoFrames,
             dropped: q.droppedVideoFrames, ...extra})
@@ -275,11 +279,25 @@ def assess(result):
         "interaction": ((result["mode"] == "autoplay" or e["begin"]["activated"])
                         and e["begin"]["muted"] == (result["mode"] != "click-aac")),
         "hidden_clock": bg["wall_seconds"] >= 2.9 and .9 <= bg["speed"] <= 1.1,
+        "hidden_continuity": (
+            not any(e[phase]["paused"] for phase in ("foreground", "hidden", "shown"))
+            and all(e["foreground"][counter] == e["shown"][counter]
+                    for counter in ("pauses", "seeks", "waiting"))
+        ),
+        "hidden_progress": False,
         "restored_playback": restored["media_seconds"] >= .75 and restored["non_dropped_fps"] > 0,
     }
-    if "midpoint" in e:
-        midpoint = interval(e["hidden"], e["midpoint"])
-        checks["hidden_progress"] = not e["midpoint"]["paused"] and .9 <= midpoint["speed"] <= 1.1
+    midpoint = e.get("midpoint")
+    # A throttled or missing midpoint leaves continuity unverified. Give each
+    # segment enough time to distinguish playback from a near-end timer report.
+    if (midpoint and midpoint["wall_ms"] - e["hidden"]["wall_ms"] >= 500
+            and e["shown"]["wall_ms"] - midpoint["wall_ms"] >= 500):
+        first = interval(e["hidden"], midpoint)
+        second = interval(midpoint, e["shown"])
+        result["hidden_segments"] = [first, second]
+        checks["hidden_progress"] = not midpoint["paused"] and all(
+            .9 <= segment["speed"] <= 1.1 for segment in (first, second)
+        )
     result["checks"] = checks
     result["passed"] = all(checks.values())
 

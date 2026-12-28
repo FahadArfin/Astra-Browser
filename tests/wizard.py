@@ -38,6 +38,7 @@ BM_GETCHECK = 0x00F0
 IDOK = 1
 CHOOSE_FILE = 100
 ROLLBACK = 102
+BACK = 103
 COMMIT = 104
 TRANSFER_DETAILS = 105
 DETAIL_TEXT = 100
@@ -132,7 +133,10 @@ def disposable_workspace():
             try:
                 shutil.rmtree(workspace)
             except OSError as error:
-                if getattr(error, "winerror", None) not in (32, 33, 145):
+                # A mapped BrowserMetrics file can surface as access denied
+                # until the WebView2 broker releases it. Retry within the
+                # existing deadline without changing permissions.
+                if getattr(error, "winerror", None) not in (5, 32, 33, 145):
                     raise
                 if time.monotonic() >= deadline:
                     raise SmokeFailure(f"Disposable wizard profile is still in use: {workspace}") from error
@@ -474,6 +478,15 @@ def run(exe, out, timeout, observe):
                 if original[name] == value:
                     raise SmokeFailure(f"Fixture must propose a different value for {name}")
             browser.click_task(welcome, CHOOSE_FILE)
+            sources = browser.dialog(SOURCE_TITLE)
+            browser.click_task(sources, BACK)
+            welcome = browser.dialog("Astra setup")
+            cancelled, checkpoint = browser.wait("the profile after returning to setup",
+                                                lambda: read_session(database))
+            assert_equal(cancelled[(0, 0, 0)]["first_run"], True, "Pending first-run setup")
+            assert_equal(checkpoint, None, "Cancelled import checkpoint")
+            assert_equal(layout(cancelled), layout(before), "Profile after returning to setup")
+            browser.click_task(welcome, CHOOSE_FILE)
 
             browser.choose_export(malformed)
             browser.post(browser.control(browser.dialog("Could not open the export"), IDOK), BM_CLICK)
@@ -495,6 +508,7 @@ def run(exe, out, timeout, observe):
                 lambda: _imported_session(database),
             )
             verify_import(imported, checkpoint, data)
+            assert_equal(imported[(0, 0, 0)]["first_run"], False, "Completed first-run setup")
             opted_in = migration_preferences(imported)
             assert_equal(opted_in, proposed, "Opted-in preferences")
             print(f"PASS  Imported {TABS} tabs with only the selected URL fetched", flush=True)
@@ -525,6 +539,7 @@ def run(exe, out, timeout, observe):
             confirm = browser.dialog("Undo the last import")
             browser.post(browser.control(confirm, IDOK), BM_CLICK)
             reverted, _ = browser.wait("rollback to restore the original layout", lambda: _rolled_back(database, before))
+            assert_equal(reverted[(0, 0, 0)]["first_run"], False, "Completed setup after rollback")
             after_rollback = migration_preferences(reverted)
             assert_equal(after_rollback, original, "Preferences after rollback")
             print("PASS  Rollback restored the original layout and preferences and consumed its checkpoint", flush=True)
@@ -554,7 +569,8 @@ def run(exe, out, timeout, observe):
             return {"tabs": TABS, "requests_by_path": requests, "observation_seconds": observe,
                     "restart_requests": {active_path: restarted[active_path] - requests[active_path]},
                     **preference_results,
-                    "restart_layout_verified": True, "rollback": True, "malformed_export_recovered": True, "history_deselected": True}
+                    "first_run_back_verified": True, "restart_layout_verified": True,
+                    "rollback": True, "malformed_export_recovered": True, "history_deselected": True}
         finally:
             browser.cleanup()
 

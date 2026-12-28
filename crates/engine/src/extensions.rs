@@ -193,6 +193,9 @@ fn summary(manifest: &Manifest, name: &str, shortcut_settings: Option<&model::Se
             &external.ids,
         );
     }
+    if let Some(resources) = &manifest.web_accessible_resources {
+        resources.append_scope(&mut summary);
+    }
     manifest.append_compatibility(&mut summary);
     summary
 }
@@ -445,6 +448,7 @@ struct Manifest {
     #[serde(default)]
     content_scripts: Vec<ContentScript>,
     externally_connectable: Option<ExternallyConnectable>,
+    web_accessible_resources: Option<WebAccessibleResources>,
 }
 
 impl Manifest {
@@ -533,6 +537,45 @@ struct OAuth {
 #[derive(Deserialize)]
 struct Action {
     default_popup: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum WebAccessibleResources {
+    Scoped(Vec<WebAccessibleRule>),
+    Legacy(Vec<String>),
+}
+
+#[derive(Deserialize)]
+struct WebAccessibleRule {
+    resources: Vec<String>,
+    #[serde(default)]
+    matches: Vec<String>,
+    #[serde(default)]
+    extension_ids: Vec<String>,
+}
+
+impl WebAccessibleResources {
+    fn append_scope(&self, out: &mut String) {
+        match self {
+            Self::Scoped(rules) => {
+                for (index, rule) in rules.iter().enumerate() {
+                    let _ = write!(out, "\n\nExposed extension resources · rule {}", index + 1);
+                    append_values(out, "Files exposed by this rule", &rule.resources);
+                    append_values(out, "Sites that can load these files", &rule.matches);
+                    append_values(
+                        out,
+                        "Extensions that can load these files",
+                        &rule.extension_ids,
+                    );
+                }
+            }
+            Self::Legacy(files) if !files.is_empty() => {
+                append_values(out, "Extension resources exposed to all sites", files);
+            }
+            Self::Legacy(_) => {}
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -718,6 +761,36 @@ mod tests {
         let changed = report(rules.clone());
         rules["content_scripts"][1]["all_frames"] = json!(false);
         assert_ne!(changed, report(rules));
+    }
+
+    #[test]
+    fn keeps_exposed_extension_resource_scopes_together() {
+        let review = report(json!({
+            "web_accessible_resources": [
+                {"resources": ["catalog.json"], "matches": ["https://example.test/*"]},
+                {"resources": ["icon.png"], "extension_ids": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]}
+            ]
+        }));
+        let (first, second) = review
+            .split_once("Exposed extension resources · rule 2")
+            .unwrap();
+        assert!(first.contains("Files exposed by this rule\n\"catalog.json\""));
+        assert!(first.contains("Sites that can load these files\n\"https://example.test/*\""));
+        assert!(first.contains("Extensions that can load these files\nNone declared"));
+        assert!(second.contains("Files exposed by this rule\n\"icon.png\""));
+        assert!(second.contains("Sites that can load these files\nNone declared"));
+        assert!(second.contains(
+            "Extensions that can load these files\n\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\""
+        ));
+    }
+
+    #[test]
+    fn reports_legacy_exposed_resources_as_available_to_all_sites() {
+        let review = report(json!({
+            "manifest_version": 2,
+            "web_accessible_resources": ["images/*"]
+        }));
+        assert!(review.contains("Extension resources exposed to all sites\n\"images/*\""));
     }
 
     #[test]

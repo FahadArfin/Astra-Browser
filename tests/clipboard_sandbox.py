@@ -28,6 +28,7 @@ FIXTURE_FILES = (
     "tests/address_ops_live.py",
     "tests/features.py",
     "tests/fixtures/smoke.html",
+    "tests/hosted_clipboard.py",
     "tests/isolated_checks.py",
     "tests/isolated_desktop.py",
     "tests/keyboard_nav.py",

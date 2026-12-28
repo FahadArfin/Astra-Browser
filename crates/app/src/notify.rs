@@ -63,6 +63,7 @@ struct DownloadBanner {
 struct NavigationBanner {
     owner: HWND,
     hwnd: HWND,
+    reason: NavigationBlock,
 }
 
 thread_local! {
@@ -106,7 +107,9 @@ pub(super) fn download_warning(owner: HWND, warning: Warning) -> bool {
 
 pub(super) fn navigation_block(owner: HWND, reason: NavigationBlock) -> bool {
     // Coalesce repeated page requests. Download protection takes precedence.
-    if NAVIGATION_BANNER.get().is_some()
+    let current = NAVIGATION_BANNER.get();
+    if current
+        .is_some_and(|banner| banner.owner != owner || !reason.takes_precedence_over(banner.reason))
         || DOWNLOAD_BANNER
             .get()
             .is_some_and(|banner| banner.owner == owner)
@@ -129,7 +132,14 @@ pub(super) fn navigation_block(owner: HWND, reason: NavigationBlock) -> bool {
     ) else {
         return false;
     };
-    NAVIGATION_BANNER.set(Some(NavigationBanner { owner, hwnd }));
+    NAVIGATION_BANNER.set(Some(NavigationBanner {
+        owner,
+        hwnd,
+        reason,
+    }));
+    if let Some(previous) = current {
+        unsafe { DestroyWindow(previous.hwnd) };
+    }
     true
 }
 

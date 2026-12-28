@@ -1,4 +1,4 @@
-"""Verify recovery from a renderer exit in a single-page Astra Job.
+"""Verify repeated renderer recovery and session restore in isolated Astra jobs.
 
     python -B tests/renderer_recovery.py --exe target/release/astra.exe
 
@@ -15,6 +15,7 @@ from pathlib import Path
 import sys
 
 from features import ChildProcess, WAIT_TIMEOUT, windows_arguments
+from isolated_desktop import run_on_desktop
 from smoke import loopback_fixture
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "benchmarks"))
@@ -23,6 +24,7 @@ from runner import (  # noqa: E402
     Job,
     Unsupported,
     Windows,
+    astra_session,
     browser_command,
     define,
     disposable_profile,
@@ -35,7 +37,6 @@ from runner import (  # noqa: E402
 
 
 FAILED = "This tab stopped responding. Press F5 to restore. — Astra"
-RELOADED = "Reloaded fixture — Astra"
 
 
 class UnicodeString(ctypes.Structure):
@@ -136,40 +137,97 @@ def stop_renderer(job, profile):
         return target.pid
 
 
-def check(job, server, profile, timeout, report):
+def main_frame(job, timeout):
     frame = wait_for(lambda: job.main_window("Astra"), timeout)
     if not frame:
         raise RuntimeError("Astra frame did not appear")
+    return frame
 
-    def expect(title, beacon=None):
-        def matches():
-            if (
-                job.api.wait_handle(job.process.process, 0) != WAIT_TIMEOUT
-                or job.api.pid(frame) != job.process.pid
-            ):
-                raise RuntimeError("Original Astra process or frame disappeared")
-            return job.owned_title(frame) == title and (
-                not beacon or server.beacons(beacon)
-            )
 
-        if not wait_for(matches, timeout):
-            raise RuntimeError(
-                f"Did not observe {title!r} and its expected fixture state"
-            )
-        report["titles"].append(title)
+def expect(job, frame, server, timeout, report, title, beacon=None):
+    def matches():
+        if (
+            job.api.wait_handle(job.process.process, 0) != WAIT_TIMEOUT
+            or job.api.pid(frame) != job.process.pid
+        ):
+            raise RuntimeError("Expected Astra process or frame disappeared")
+        return job.owned_title(frame) == title and (
+            beacon is None or server.beacons(beacon) > 0
+        )
 
-    report["astra_pid"] = job.process.pid
-    expect("Astra Fixture One — Astra", "one")
-    report["renderer_pid"] = stop_renderer(job, profile)
-    expect(FAILED)
-    # Only a fresh GET can receive this replacement page and its second beacon.
-    server.html = b"""<!doctype html><title>Reloaded fixture</title>
-    <h1>Restored</h1><script>requestAnimationFrame(() => requestAnimationFrame(
-        () => fetch('/smoke/ready/two', {cache:'no-store'})))</script>"""
-    job.key(frame, 0x74)  # F5
-    expect(RELOADED, "two")
-    report["reload_beacons"] = server.beacons("two")
-    job.graceful_exit("Astra")
+    if not wait_for(matches, timeout):
+        raise RuntimeError(f"Did not observe {title!r} and its expected fixture state")
+    report["titles"].append(title)
+
+
+def next_document(server, title, beacon):
+    # Each phase serves a distinct document at the original saved URL. A
+    # cached title or beacon from the previous renderer cannot satisfy it.
+    server.html = f"""<!doctype html><title>{title}</title><h1>{title}</h1>
+    <script>
+    const frames = new Promise(resolve =>
+        requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const background = new Promise(resolve => setTimeout(resolve, 500));
+    Promise.race([frames, background]).then(() => fetch('/smoke/ready/{beacon}', {{cache:'no-store'}}));
+    </script>""".encode("utf-8")
+
+
+def check(browser, server, profile, timeout, report, desktop):
+    url = server.url("one")
+    argv, env = browser_command(browser, profile, [url], "fresh")
+    with Job(Windows(), argv, env, desktop=desktop) as job:
+        frame = main_frame(job, timeout)
+        report["astra_pid"] = job.process.pid
+        expect(job, frame, server, timeout, report, "Astra Fixture One — Astra", "one")
+        initial = astra_session(profile, timeout)
+        if not initial.dirty or initial.urls != (url,):
+            raise RuntimeError("Initial fixture tab and running marker were not saved")
+
+        for title, beacon in (
+            ("Reloaded fixture", "two"),
+            ("Reloaded fixture again", "three"),
+        ):
+            pid = stop_renderer(job, profile)
+            report["renderer_pids"].append(pid)
+            expect(job, frame, server, timeout, report, FAILED)
+            next_document(server, title, beacon)
+            job.key(frame, 0x74)  # F5
+            expect(job, frame, server, timeout, report, f"{title} — Astra", beacon)
+            report["reload_beacons"][beacon] = server.beacons(beacon)
+
+        # Close with the renderer still down, then restore without adding a URL.
+        report["renderer_pids"].append(stop_renderer(job, profile))
+        expect(job, frame, server, timeout, report, FAILED)
+        if not job.graceful_exit("Astra"):
+            raise RuntimeError("Astra did not close while the renderer was down")
+
+    def verify_saved_layout(dirty):
+        try:
+            current = astra_session(profile, timeout)
+        except Unsupported as error:
+            raise RuntimeError("Previously saved fixture session became unreadable") from error
+        if current.dirty != dirty or current.layout != initial.layout:
+            raise RuntimeError("The run marker or saved tab identity changed unexpectedly")
+
+    verify_saved_layout(dirty=False)
+    report["closed_session_preserved"] = True
+    next_document(server, "Restored fixture after restart", "four")
+    argv, env = browser_command(browser, profile, [], "restore")
+    with Job(Windows(), argv, env, desktop=desktop) as job:
+        report["restored_astra_pid"] = job.process.pid
+        frame = main_frame(job, timeout)
+        expect(
+            job, frame, server, timeout, report, "Restored fixture after restart — Astra", "four"
+        )
+        verify_saved_layout(dirty=True)
+        report["restored_session"] = {
+            "window_id": initial.window_id,
+            "tab_id": initial.active_id,
+            "beacons": server.beacons("four"),
+        }
+        if not job.graceful_exit("Astra"):
+            raise RuntimeError("Restored Astra session did not close cleanly")
+    verify_saved_layout(dirty=False)
 
 
 def main():
@@ -183,15 +241,21 @@ def main():
         parser.error("Run on Windows with an existing Astra executable")
     args.out.mkdir(parents=True, exist_ok=True)
     with exe.open("rb") as stream:
-        report = {"executable": str(exe), "sha256": hashlib_file(stream), "titles": []}
+        report = {
+            "executable": str(exe),
+            "sha256": hashlib_file(stream),
+            "titles": [],
+            "renderer_pids": [],
+            "reload_beacons": {},
+        }
     browser = Browser("Astra", exe, "")
     profile = disposable_profile()
     try:
         verify_profile_policy(browser)
         with loopback_fixture() as server:
-            argv, env = browser_command(browser, profile, [server.url("one")], "fresh")
-            with Job(Windows(), argv, env) as job:
-                check(job, server, profile, args.timeout, report)
+            run_on_desktop(
+                lambda desktop: check(browser, server, profile, args.timeout, report, desktop)
+            )
         report["status"] = "passed"
     except Unsupported as error:
         report.update(status="unsupported", reason=str(error))

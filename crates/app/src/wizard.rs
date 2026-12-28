@@ -17,7 +17,7 @@ use crate::import_adapter::{
 use crate::multi_import::source_label;
 use crate::multi_import::{self, SelectedExports, SourceError, MAX_SOURCE_FILES};
 use migration::{ImportCounts, ImportError, ImportPreview, ImportReport, ImportSelection};
-use model::State;
+use model::{Settings, State};
 use ui::dialog;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -72,7 +72,7 @@ pub enum Decision {
     Rollback,
 }
 
-pub fn welcome(hwnd: HWND) -> bool {
+fn welcome(hwnd: HWND) -> bool {
     let content = format!(
         "Bring over tabs, bookmarks and more from Edge or Chrome, or set up a fresh Astra profile.\n\n{SIGN_IN}"
     );
@@ -108,7 +108,29 @@ pub fn welcome(hwnd: HWND) -> bool {
     }
 }
 
-pub fn run(hwnd: HWND, state: &State, profile: &crate::profiles::Profile) -> Option<Decision> {
+pub fn run(
+    hwnd: HWND,
+    state: &State,
+    profile: &crate::profiles::Profile,
+    from_setup: bool,
+) -> Option<Decision> {
+    if !from_setup {
+        return run_sources(hwnd, state, profile, false);
+    }
+    while welcome(hwnd) {
+        if let Some(decision) = run_sources(hwnd, state, profile, true) {
+            return Some(decision);
+        }
+    }
+    None
+}
+
+fn run_sources(
+    hwnd: HWND,
+    state: &State,
+    profile: &crate::profiles::Profile,
+    from_setup: bool,
+) -> Option<Decision> {
     let source_buttons = [
         (
             CHOOSE_FILE,
@@ -122,10 +144,14 @@ pub fn run(hwnd: HWND, state: &State, profile: &crate::profiles::Profile) -> Opt
             CHOOSE_FAVORITES_FILE,
             "Choose an Edge Favorites file\nSelect the HTML file exported from Edge Favorites.",
         ),
-        (
-            ROLLBACK,
-            "Undo the last import\nRestore the last import checkpoint in this Astra profile.",
-        ),
+        if from_setup {
+            (BACK, "Back to setup")
+        } else {
+            (
+                ROLLBACK,
+                "Undo the last import\nRestore the last import checkpoint in this Astra profile.",
+            )
+        },
     ];
     let source_page = TaskPage {
         title: "Import from Edge or Chrome · 1 of 3",
@@ -133,6 +159,7 @@ pub fn run(hwnd: HWND, state: &State, profile: &crate::profiles::Profile) -> Opt
         content: "You can keep Edge or Chrome open during the import.",
         buttons: &source_buttons,
         command_links: true,
+        hide_cancel: from_setup,
         footer: PRIVACY,
         details: GUIDE,
         details_label: "How to export from Edge or Chrome",
@@ -280,10 +307,8 @@ pub fn run(hwnd: HWND, state: &State, profile: &crate::profiles::Profile) -> Opt
             context
                 .conflicting_preferences
                 .clone_from(&selected.conflicting_preferences);
-            let preferences = planned_preferences(&plan.report);
-            let has_changes =
-                plan.report.imported != ImportCounts::default() || !preferences.is_empty();
-            let summary = report_summary(plan.report.imported, preferences);
+            let destination = (!draft.new_profile).then_some(&state.settings);
+            let (has_changes, summary) = import_review(&plan.report, destination);
             let content = report_content(&context, &summary);
             let details = skipped_details(&TransferCounts::from(&plan.report), &context);
             let buttons = [(COMMIT, "Import"), (BACK, "Back")];
@@ -495,21 +520,46 @@ fn report_summary(counts: ImportCounts, preferences: Vec<String>) -> String {
     lines.join("\n")
 }
 
-fn planned_preferences(report: &ImportReport) -> Vec<String> {
-    let mut lines = Vec::new();
+fn import_review(report: &ImportReport, destination: Option<&Settings>) -> (bool, String) {
+    let defaults;
+    let settings = match destination {
+        Some(settings) => settings,
+        None => {
+            defaults = Settings::default();
+            &defaults
+        }
+    };
+    let mut preferences = Vec::new();
+    let mut has_changes = report.imported != ImportCounts::default();
+    let mut add_preference = |label, value: Option<String>, already_set| {
+        let outcome = match (value, already_set) {
+            (Some(value), true) => format!("{value} · Already set"),
+            (Some(value), false) => value,
+            (None, true) => "Already set".into(),
+            (None, false) => "Will update".into(),
+        };
+        // Creating a profile is still a change when the selected value is a default.
+        has_changes |= !already_set || destination.is_none();
+        preferences.push(format!("{label}: {outcome}"));
+    };
     if let Some(provider) = &report.search_engine {
-        lines.push(format!("Default search engine: {provider}"));
+        add_preference(
+            "Default search engine",
+            Some(provider.clone()),
+            provider == &settings.search,
+        );
     }
-    if report.home_page.is_some() {
-        lines.push("Home page: Selected".into());
+    if let Some(home_page) = &report.home_page {
+        add_preference("Home page", None, home_page == &settings.home);
     }
     if let Some(factor) = report.default_zoom_factor {
-        lines.push(format!(
-            "Default zoom: {}%",
-            crate::settings::zoom_percent(factor)
-        ));
+        add_preference(
+            "Default zoom",
+            Some(format!("{}%", crate::settings::zoom_percent(factor))),
+            factor == settings.default_zoom,
+        );
     }
-    lines
+    (has_changes, report_summary(report.imported, preferences))
 }
 
 fn applied_report_text(report: &AppliedImport) -> (String, String) {
@@ -1346,6 +1396,73 @@ mod tests {
     use super::*;
     use crate::import_adapter::{apply, existing_data};
     use migration::parse_export;
+
+    #[test]
+    fn merge_review_requires_a_transfer_and_identifies_matching_preferences() {
+        let export = parse_export(
+            br#"{
+                "version": 1,
+                "source": "chrome",
+                "searchEngine": "Google",
+                "homePage": "https://home.example.test/private",
+                "defaultZoomFactor": 1.25,
+                "bookmarks": [{"title": "Bookmark", "url": "https://example.test/"}]
+            }"#,
+        )
+        .unwrap();
+        let preferences_only = ImportSelection {
+            bookmarks: false,
+            search_engine: true,
+            home_page: true,
+            default_zoom_factor: true,
+            ..ImportSelection::default()
+        };
+        let existing = migration::ExistingData::default();
+        let plan = export.plan(preferences_only, &existing);
+        let mut destination = Settings {
+            home: "https://home.example.test/private".into(),
+            default_zoom: 1.25,
+            ..Settings::default()
+        };
+
+        let (has_changes, summary) = import_review(&plan.report, Some(&destination));
+        assert!(!has_changes);
+        assert_eq!(
+            summary,
+            "Default search engine: Google · Already set\nHome page: Already set\nDefault zoom: 125% · Already set"
+        );
+
+        let with_bookmarks = export.plan(
+            ImportSelection {
+                bookmarks: true,
+                ..preferences_only
+            },
+            &existing,
+        );
+        assert!(import_review(&with_bookmarks.report, Some(&destination)).0);
+
+        destination.default_zoom = 1.0;
+        let (has_changes, summary) = import_review(&plan.report, Some(&destination));
+        assert!(has_changes);
+        assert!(summary.ends_with("Default zoom: 125%"));
+
+        let (has_changes, summary) = import_review(&plan.report, None);
+        assert!(has_changes);
+        assert!(summary.contains("Home page: Will update"));
+        assert!(!summary.contains("home.example.test"));
+    }
+
+    #[test]
+    fn create_profile_review_allows_a_selected_default_preference() {
+        let settings = Settings::default();
+        let report = ImportReport {
+            search_engine: Some(settings.search.clone()),
+            ..ImportReport::default()
+        };
+        assert!(import_review(&report, None).0);
+        assert!(!import_review(&report, Some(&settings)).0);
+        assert!(!import_review(&ImportReport::default(), None).0);
+    }
 
     #[test]
     fn transfer_report_identifies_profiles_and_reports_only_imported_windows() {

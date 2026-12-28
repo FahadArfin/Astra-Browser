@@ -459,12 +459,13 @@ def exercise(browser, profile, fixture, reader, evidence):
 
         restored.select(3, READING_TWO, requests=[READING_ONE, READING_TWO])
         restored.check_group()
-        restored.select(1, PINNED, requests=[READING_ONE, READING_TWO, PINNED])
-        expected_requests = [READING_ONE, READING_TWO, PINNED, PROJECT]
+        workspace_requests = [READING_ONE, READING_TWO, PROJECT]
         restored.switch_workspace(WORKSPACE)
-        restored.at(PROJECT, f"switch to {WORKSPACE}", requests=expected_requests)
+        restored.at(PROJECT, f"switch to {WORKSPACE}", requests=workspace_requests)
         restored.switch_workspace("Default")
-        restored.at(PINNED, "switch back to Default", requests=expected_requests)
+        restored.at(READING_TWO, "resume the last selected Default tab", requests=workspace_requests)
+        expected_requests = [*workspace_requests, PINNED]
+        restored.select(1, PINNED, requests=expected_requests)
         restored.select(2, READING_ONE, requests=expected_requests)
         restored.close()
     final = read_layout(profile)

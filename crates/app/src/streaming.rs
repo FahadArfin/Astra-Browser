@@ -193,6 +193,15 @@ fn resume_pair(window: &Window) -> Option<[u64; 2]> {
         .iter()
         .filter(|tab| tab.workspace == NAME && navigation::allowed(&tab.url))
         .map(|tab| tab.id);
+    // Selecting the companion swaps the active and split tabs. Resume the
+    // explicitly chosen roles regardless of temporary changes to the split.
+    if let Some([left, right]) = window.streaming_pair {
+        return (left != right
+            && tabs.clone().any(|id| id == left)
+            && tabs.clone().any(|id| id == right))
+        .then_some([left, right]);
+    }
+    // Older sessions can have a Streaming split without a saved pair.
     if window.workspace == NAME {
         if let Some(right) = window.split.filter(|&id| id != window.active) {
             let left = window.active;
@@ -200,14 +209,6 @@ fn resume_pair(window: &Window) -> Option<[u64; 2]> {
                 return Some([left, right]);
             }
         }
-    }
-    // The chooser can pair an older companion with a newer player. Preserve
-    // those roles across workspace changes and restarts without reordering tabs.
-    if let Some([left, right]) = window.streaming_pair {
-        return (left != right
-            && tabs.clone().any(|id| id == left)
-            && tabs.clone().any(|id| id == right))
-        .then_some([left, right]);
     }
     let pair = [tabs.next()?, tabs.next()?];
     tabs.next().is_none().then_some(pair)
@@ -321,11 +322,11 @@ mod tests {
     }
 
     #[test]
-    fn resume_prefers_the_live_split_with_extra_streaming_tabs() {
+    fn resume_preserves_selected_roles_after_live_split_changes() {
         let mut s = Session::default();
         let wid = s.new_window(String::new());
         s.set_workspace(wid, NAME.into());
-        s.new_tab(wid, "https://example.com/older".into(), false);
+        let other = s.new_tab(wid, "https://example.com/older".into(), false);
         let right = s.new_tab(wid, BROWSE[0].1.into(), false);
         let left = s.new_tab(wid, PLAYERS[0].1.into(), false);
         assert_eq!(resume_pair(s.window(wid).unwrap()), None);
@@ -338,10 +339,32 @@ mod tests {
             [None; 2],
         );
         assert_eq!(resume_pair(s.window(wid).unwrap()), Some([left, right]));
+        s.select(right);
+        let swapped = s.window(wid).unwrap();
+        assert_eq!((swapped.active, swapped.split), (right, Some(left)));
+        assert_eq!(resume_pair(swapped), Some([left, right]));
+        s.select(other);
+        let browsing = s.window(wid).unwrap();
+        assert_eq!((browsing.active, browsing.split), (other, Some(left)));
+        assert_eq!(resume_pair(browsing), Some([left, right]));
+
         s.set_workspace(wid, String::new());
         assert_eq!(resume_pair(s.window(wid).unwrap()), Some([left, right]));
         s.move_to_workspace(left, String::new());
         assert_eq!(resume_pair(s.window(wid).unwrap()), None);
+    }
+
+    #[test]
+    fn resume_uses_the_live_split_in_a_legacy_session_with_extra_tabs() {
+        let mut s = Session::default();
+        let wid = s.new_window(String::new());
+        s.set_workspace(wid, NAME.into());
+        s.new_tab(wid, "https://example.com/older".into(), false);
+        let left = s.new_tab(wid, PLAYERS[0].1.into(), false);
+        let right = s.new_tab(wid, BROWSE[0].1.into(), false);
+        s.select(left);
+        s.toggle_split(wid, right);
+        assert_eq!(resume_pair(s.window(wid).unwrap()), Some([left, right]));
     }
 
     #[test]

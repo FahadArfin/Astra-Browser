@@ -199,6 +199,17 @@ enum StreamingTool {
     Segments,
     Dislikes(crate::dislikes::VideoId),
     Emotes,
+    TwitchChat,
+}
+
+fn twitch_chat_url(address: &str) -> Option<String> {
+    use model::player::{self, Target};
+
+    let Target::Twitch(login) = player::local(address).or_else(|| player::from_site(address))?
+    else {
+        return None;
+    };
+    Some(format!("https://www.twitch.tv/popout/{login}/chat"))
 }
 
 fn pick<T: Copy>(hwnd: HWND, title: &str, choices: &[(&str, T)]) -> Option<T> {
@@ -538,7 +549,7 @@ impl App {
         let Some(control) = pick(hwnd, TITLE, &choices) else {
             return Ok(());
         };
-        let Some(core) = target.core(self) else {
+        let Some((_, live)) = target.current(self) else {
             dialog::info(
                 hwnd,
                 TITLE,
@@ -546,17 +557,18 @@ impl App {
             );
             return Ok(());
         };
+        let core = &live.view.core;
 
         match control {
             Control::Transport(command) => media::command(core, command),
             Control::WindowsTransport => self.toggle_transport(target.id),
-            Control::Pip => toggle_page_pip(hwnd, core),
+            Control::Pip => toggle_page_pip(hwnd, core, target.document.clone()),
             Control::Float => {
                 if let Some(window) = self.state.session.window_for_tab(target.id) {
                     return self.float_tab(window, target.id);
                 }
             }
-            Control::Statistics => playback_statistics(hwnd, core, target.document.clone()),
+            Control::Statistics => playback_statistics(hwnd, &live.view, target.document.clone()),
             Control::SetVolume => {
                 let Some(percent) = volume(hwnd) else {
                     return Ok(());
@@ -637,7 +649,11 @@ impl App {
                     document_note(hwnd, report_title, summary, document);
                 });
             }
-            Control::StreamingTools => self.streaming_tools(hwnd, target, core),
+            Control::StreamingTools => {
+                if let Some((window, url)) = self.streaming_tools(hwnd, target, core) {
+                    return self.handle(Msg::DroppedLink(window, url));
+                }
+            }
         }
         Ok(())
     }
@@ -730,11 +746,19 @@ impl App {
         Ok(())
     }
 
-    fn streaming_tools(&self, hwnd: HWND, target: &Target, core: &ICoreWebView2) {
-        let Some(tab) = self.state.session.tab(target.id) else {
-            return;
-        };
-        let mut choices = Vec::with_capacity(3);
+    fn streaming_tools(
+        &self,
+        hwnd: HWND,
+        target: &Target,
+        core: &ICoreWebView2,
+    ) -> Option<(u64, String)> {
+        let tab = self.state.session.tab(target.id)?;
+        let twitch_chat = self
+            .state
+            .session
+            .window_for_tab(target.id)
+            .zip(twitch_chat_url(&tab.url));
+        let mut choices = Vec::with_capacity(4);
         if crate::segments::available(core) {
             choices.push(("SponsorBlock segments…", StreamingTool::Segments));
         }
@@ -745,16 +769,17 @@ impl App {
             ));
         }
         choices.push(("Chat emote codes…", StreamingTool::Emotes));
-        let Some(tool) = pick(hwnd, "Streaming tools", &choices) else {
-            return;
-        };
-        if !target.document.is_current() {
+        if twitch_chat.is_some() {
+            choices.push(("Open Twitch chat in a new tab", StreamingTool::TwitchChat));
+        }
+        let tool = pick(hwnd, "Streaming tools", &choices)?;
+        if target.current(self).is_none() {
             dialog::info(
                 hwnd,
                 TITLE,
                 "The selected page changed. Open media controls again.",
             );
-            return;
+            return None;
         }
         match tool {
             StreamingTool::Segments => crate::segments::open(hwnd, core, target.document.clone()),
@@ -762,12 +787,27 @@ impl App {
                 // The media picker can target a tab in another window.
                 if let Some(window) = self.state.session.window_for_tab(target.id) {
                     if let Some(frame) = self.frames.get(&window) {
-                        crate::dislikes::open(frame.hwnd, window, video, &frame.dislike_cache);
+                        crate::dislikes::open(
+                            frame.hwnd,
+                            window,
+                            target.id,
+                            video,
+                            &frame.dislike_cache,
+                            &target.document,
+                        );
                     }
                 }
             }
             StreamingTool::Emotes => crate::emotes::open(hwnd, &tab.url),
+            StreamingTool::TwitchChat => {
+                let (window, url) = twitch_chat?;
+                // Media controls can target a tab in another window.
+                return (self.state.session.window_for_tab(target.id) == Some(window)
+                    && self.frames.contains_key(&window))
+                .then_some((window, url));
+            }
         }
+        None
     }
 }
 
@@ -785,4 +825,44 @@ fn volume(hwnd: HWND) -> Option<u8> {
         dialog::info(hwnd, "Set volume", "Enter a whole number from 0 to 100.");
     }
     percent
+}
+
+#[cfg(test)]
+mod tests {
+    use super::twitch_chat_url;
+
+    #[test]
+    fn twitch_chat_uses_only_the_validated_channel_name() {
+        let local = format!("{}twitch/example_stream", model::player::ROOT);
+        for address in [
+            local.as_str(),
+            "https://www.twitch.tv/Example_Stream?token=private#chat",
+            "https://m.twitch.tv/Example_Stream/",
+        ] {
+            assert_eq!(
+                twitch_chat_url(address).as_deref(),
+                Some("https://www.twitch.tv/popout/example_stream/chat")
+            );
+        }
+    }
+
+    #[test]
+    fn twitch_chat_rejects_other_origins_and_non_channel_routes() {
+        for address in [
+            "https://www.twitch.tv.example/Example_Stream",
+            "https://user@www.twitch.tv/Example_Stream",
+            "https://www.twitch.tv:123/Example_Stream",
+            "http://www.twitch.tv/Example_Stream",
+            "https://www.twitch.tv/%2Fexample_stream",
+            "https://www.twitch.tv/directory",
+            "https://www.twitch.tv/videos/42",
+            "https://www.twitch.tv/popout/example_stream/chat",
+            "https://dashboard.twitch.tv/popout/u/example_stream/stream-manager/chat",
+            "https://youtu.be/8aGhZQkoFbQ",
+        ] {
+            assert_eq!(twitch_chat_url(address), None, "{address}");
+        }
+        let modified_local = format!("{}twitch/example_stream?private=1", model::player::ROOT);
+        assert_eq!(twitch_chat_url(&modified_local), None);
+    }
 }

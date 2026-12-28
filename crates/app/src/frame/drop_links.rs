@@ -43,7 +43,11 @@ thread_local! {
     static CONFIRMING: Cell<bool> = const { Cell::new(false) };
 }
 
-pub(super) struct Registration(HWND);
+pub(super) struct Registration {
+    hwnd: HWND,
+    #[cfg(test)]
+    target: IDropTarget,
+}
 
 impl Registration {
     pub(super) unsafe fn new(hwnd: HWND) -> Option<Self> {
@@ -54,15 +58,19 @@ impl Registration {
         }
         .into();
         RegisterDragDrop(OleHwnd(hwnd), &target).ok()?;
-        Some(Self(hwnd))
+        Some(Self {
+            hwnd,
+            #[cfg(test)]
+            target,
+        })
     }
 }
 
 impl Drop for Registration {
     fn drop(&mut self) {
-        discard(self.0);
+        discard(self.hwnd);
         unsafe {
-            let _ = RevokeDragDrop(OleHwnd(self.0));
+            let _ = RevokeDragDrop(OleHwnd(self.hwnd));
         }
     }
 }
@@ -127,6 +135,18 @@ impl LinkTarget {
             .filter(|&format| format != 0)
             .map(|format| self.format(format))
             .find(|format| data.QueryGetData(format) == S_OK)
+    }
+
+    unsafe fn data_url(&self, data: &IDataObject) -> Option<Url> {
+        let format = self.offered_format(data)?;
+        let mut medium = data.GetData(&format).ok()?;
+        let url = if medium.tymed == TYMED_HGLOBAL.0 as u32 {
+            read_url(medium.u.hGlobal.0)
+        } else {
+            None
+        };
+        ReleaseStgMedium(&mut medium);
+        url
     }
 
     unsafe fn effect(&self, point: &POINTL, allowed: DROPEFFECT) -> DROPEFFECT {
@@ -216,21 +236,7 @@ impl IDropTarget_Impl for LinkTarget_Impl {
         let Some(data) = data.as_ref() else {
             return Ok(());
         };
-        let Some(format) = (unsafe { self.offered_format(data) }) else {
-            return Ok(());
-        };
-        let Ok(mut medium) = (unsafe { data.GetData(&format) }) else {
-            return Ok(());
-        };
-        let url = unsafe {
-            let url = if medium.tymed == TYMED_HGLOBAL.0 as u32 {
-                read_url(medium.u.hGlobal.0)
-            } else {
-                None
-            };
-            ReleaseStgMedium(&mut medium);
-            url
-        };
+        let url = unsafe { self.data_url(data) };
         if let Some(url) = url.filter(|_| unsafe { self.effect(point, allowed) != DROPEFFECT_NONE })
         {
             PENDING.with(|pending| *pending.borrow_mut() = Some((self.hwnd, url)));
@@ -284,14 +290,24 @@ unsafe fn read_url(handle: HGLOBAL) -> Option<Url> {
 mod tests {
     use super::*;
     use std::{mem::size_of_val, ptr};
+
+    mod registered_target;
+    use windows::{
+        core::{BOOL, HRESULT},
+        Win32::{
+            Foundation::{DV_E_FORMATETC, E_NOTIMPL, HGLOBAL as OleHglobal},
+            System::Com::{
+                IAdviseSink, IDataObject_Impl, IEnumFORMATETC, IEnumSTATDATA, STGMEDIUM,
+                STGMEDIUM_0,
+            },
+        },
+    };
     use windows_sys::Win32::{
         Foundation::GlobalFree,
         System::Memory::{GlobalAlloc, GMEM_MOVEABLE},
     };
 
-    fn read_payload(units: &[u16]) -> Option<Url> {
-        // Use the same OLE memory representation without registering a drop target
-        // or reading or writing the clipboard.
+    fn allocate_payload(units: &[u16]) -> HGLOBAL {
         unsafe {
             let handle = GlobalAlloc(GMEM_MOVEABLE, size_of_val(units));
             assert!(!handle.is_null(), "GlobalAlloc failed");
@@ -305,6 +321,15 @@ mod tests {
             ptr::write_bytes(memory.cast::<u8>(), b'A', GlobalSize(handle));
             ptr::copy_nonoverlapping(units.as_ptr(), memory, units.len());
             GlobalUnlock(handle);
+            handle
+        }
+    }
+
+    fn read_payload(units: &[u16]) -> Option<Url> {
+        // Use the same OLE memory representation without registering a drop target
+        // or reading or writing the clipboard.
+        unsafe {
+            let handle = allocate_payload(units);
             let result = read_url(handle);
             assert!(GlobalFree(handle).is_null(), "GlobalFree failed");
             result
@@ -313,6 +338,140 @@ mod tests {
 
     fn utf16(text: &str) -> Vec<u16> {
         text.encode_utf16().chain([0]).collect()
+    }
+
+    const WIDE_URL: u16 = 0xc001;
+
+    #[implement(IDataObject)]
+    struct DropFixture {
+        formats: Vec<(u16, Option<&'static str>)>,
+        requests: Rc<RefCell<Vec<u16>>>,
+    }
+
+    impl IDataObject_Impl for DropFixture_Impl {
+        fn GetData(&self, format: *const FORMATETC) -> windows::core::Result<STGMEDIUM> {
+            let format = unsafe { format.as_ref() }.ok_or(DV_E_FORMATETC)?;
+            self.requests.borrow_mut().push(format.cfFormat);
+            let text = self
+                .formats
+                .iter()
+                .find(|entry| entry.0 == format.cfFormat)
+                .and_then(|entry| entry.1)
+                .ok_or(DV_E_FORMATETC)?;
+            Ok(STGMEDIUM {
+                tymed: TYMED_HGLOBAL.0 as u32,
+                u: STGMEDIUM_0 {
+                    hGlobal: OleHglobal(allocate_payload(&utf16(text))),
+                },
+                ..Default::default()
+            })
+        }
+
+        fn QueryGetData(&self, format: *const FORMATETC) -> HRESULT {
+            if unsafe { format.as_ref() }.is_some_and(|format| {
+                format.ptd.is_null()
+                    && format.dwAspect == DVASPECT_CONTENT.0
+                    && format.lindex == -1
+                    && format.tymed == TYMED_HGLOBAL.0 as u32
+                    && self.formats.iter().any(|entry| entry.0 == format.cfFormat)
+            }) {
+                S_OK
+            } else {
+                DV_E_FORMATETC
+            }
+        }
+
+        fn GetDataHere(&self, _: *const FORMATETC, _: *mut STGMEDIUM) -> windows::core::Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn GetCanonicalFormatEtc(&self, _: *const FORMATETC, _: *mut FORMATETC) -> HRESULT {
+            E_NOTIMPL
+        }
+
+        fn SetData(
+            &self,
+            _: *const FORMATETC,
+            _: *const STGMEDIUM,
+            _: BOOL,
+        ) -> windows::core::Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn EnumFormatEtc(&self, _: u32) -> windows::core::Result<IEnumFORMATETC> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn DAdvise(
+            &self,
+            _: *const FORMATETC,
+            _: u32,
+            _: Ref<'_, IAdviseSink>,
+        ) -> windows::core::Result<u32> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn DUnadvise(&self, _: u32) -> windows::core::Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn EnumDAdvise(&self) -> windows::core::Result<IEnumSTATDATA> {
+            Err(E_NOTIMPL.into())
+        }
+    }
+
+    fn drop_fixture(formats: Vec<(u16, Option<&'static str>)>) -> (Option<Url>, Vec<u16>) {
+        let requests = Rc::new(RefCell::new(Vec::new()));
+        let data: IDataObject = DropFixture {
+            formats,
+            requests: requests.clone(),
+        }
+        .into();
+        let target = LinkTarget {
+            hwnd: ptr::null_mut(),
+            format: WIDE_URL,
+            offered: Cell::new(false),
+        };
+        let url = unsafe { target.data_url(&data) };
+        drop(data);
+        let requested = requests.take();
+        (url, requested)
+    }
+
+    #[test]
+    fn ole_link_drop_prefers_native_url_and_falls_back_to_unicode_text() {
+        let native = "https://preferred.example/path";
+        let text = "https://fallback.example/path";
+        let (url, requests) =
+            drop_fixture(vec![(CF_UNICODETEXT, Some(text)), (WIDE_URL, Some(native))]);
+        assert_eq!(url.unwrap().as_str(), native);
+        assert_eq!(requests, [WIDE_URL]);
+        let (url, requests) = drop_fixture(vec![(CF_UNICODETEXT, Some(text))]);
+        assert_eq!(url.unwrap().as_str(), text);
+        assert_eq!(requests, [CF_UNICODETEXT]);
+    }
+
+    #[test]
+    fn ole_link_drop_rejects_file_offer_before_requesting_any_payload() {
+        let (url, requests) = drop_fixture(vec![
+            (WIDE_URL, Some("https://preferred.example/path")),
+            (CF_UNICODETEXT, Some("https://fallback.example/path")),
+            (CF_HDROP, None),
+        ]);
+        assert!(url.is_none());
+        assert!(requests.is_empty());
+    }
+
+    #[test]
+    fn ole_link_drop_rejects_unreadable_or_invalid_preferred_payload() {
+        for invalid in [None, Some("file:///C:/fake.txt")] {
+            let (url, requests) = drop_fixture(vec![
+                (WIDE_URL, invalid),
+                (CF_UNICODETEXT, Some("https://fallback.example/path")),
+            ]);
+            assert!(url.is_none());
+            assert_eq!(requests, [WIDE_URL]);
+        }
     }
 
     #[test]

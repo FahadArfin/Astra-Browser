@@ -15,7 +15,7 @@ import sys
 from features import GW_OWNER, LB_GETCOUNT, LB_GETTEXT, LB_SETCURSEL
 from isolated_checks import check_desktop
 from performance_settings import START_FRESH, SettingsBrowser, WM_COMMAND
-from smoke import VK_SHIFT, WM_CLOSE, WM_SETTEXT, SmokeFailure, bind, loopback_fixture
+from smoke import VK_CONTROL, VK_SHIFT, WM_CLOSE, WM_SETTEXT, SmokeFailure, bind, loopback_fixture
 from tabflows import VK_ESCAPE
 from wheel_live import IsolatedWheel
 from wizard import IDOK, WM_CHAR, WM_CONTEXTMENU, disposable_workspace
@@ -31,6 +31,9 @@ ENABLED = f"Manage {NAME} · Enabled"
 DISABLED = f"Manage {NAME} · Disabled"
 OPTIONS = "Open extension settings…"
 POPUP = "Open extension action page…"
+POPUP_PICKER = "Open extension action"
+NO_POPUP_ACTIONS = "No extension actions available"
+VK_F7 = 0x76
 PANEL_CLASS = "AstraExtensionPanel"
 SETTINGS_KEY = "WHERE kind=0 AND owner=0 AND position=0"
 TASK_MANAGER = "Browser Task Manager"
@@ -48,8 +51,13 @@ def make_extension(folder):
         "version": "1.0",
         "options_ui": {"page": "options.html"},
         "action": {"default_popup": "popup.html"},
+        "web_accessible_resources": [{
+            "resources": ["exposed.txt"],
+            "matches": ["https://asset-scope.invalid/*"],
+        }],
     }
     (folder / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (folder / "exposed.txt").write_text("Astra fixture resource", encoding="utf-8")
     for page, title in [("options", "Fixture options"), ("popup", "Fixture action")]:
         (folder / f"{page}.html").write_text(
             f'<!doctype html><meta charset="utf-8"><title>{title}</title><h1>{title}</h1>',
@@ -114,6 +122,10 @@ class PanelBrowser(SettingsBrowser):
         manager = self.owned_dialog(frame, TASK_MANAGER)
         self.post(manager, WM_COMMAND, EXTENSIONS_BUTTON)
         return manager, self.owned_dialog(manager, TASK_INVENTORY)
+
+    def popup_shortcut(self, frame, title=POPUP_PICKER):
+        self.key(frame, VK_F7, VK_CONTROL, VK_SHIFT)
+        return self.owned_dialog(frame, title)
 
     def close_dialog(self, dialog):
         self.post(dialog, WM_CLOSE)
@@ -199,6 +211,7 @@ def enable_extensions(exe, profile, out, port):
         if settings.get("extensions") is not False:
             raise SmokeFailure("Expected the fresh profile's extension opt-in to be off")
         settings["extensions"] = True
+        settings.setdefault("shortcuts", {})["OpenExtensionAction"] = "Ctrl+Shift+F7"
         db.execute(f"UPDATE session_rows SET payload=? {SETTINGS_KEY}", (json.dumps(settings),))
 
 
@@ -300,6 +313,10 @@ def verify_permission_review(browser, frame, folder, checks):
     identity = (
         str(folder), NAME, "Version 1.0 (Manifest V3)", "No static content scripts declared.",
         "\n\nSite access\nNone declared\n\n",
+        "Exposed extension resources · rule 1",
+        'Files exposed by this rule\n"exposed.txt"',
+        'Sites that can load these files\n"https://asset-scope.invalid/*"',
+        "Extensions that can load these files\nNone declared",
     )
     no_required = "\n\nPermissions\nNone declared\n\n"
     optional_host = f'\n\nOptional site access\n"{optional_site}"\n\n'
@@ -336,7 +353,8 @@ def verify_permission_review(browser, frame, folder, checks):
     current = prompt(empty, no_required, optional_host)
     browser.post(current, WM_COMMAND, IDOK)
     enabled = browser.owned_dialog(frame, ENABLED)
-    checks.append("The native manager installed the freshly reviewed manifest declaring only optional site access")
+    checks.append("The native manager listed the exposed file and its site separately from optional site access, "
+                  "then installed the freshly reviewed manifest")
     return enabled
 
 
@@ -363,18 +381,37 @@ def verify(browser, folder, url, checks):
     checks.append("The fixture opened its separate native action panel")
     extension_id = verify_task_counters(browser, frame, checks)
 
+    browser.close_dialog(popup)
+    popup_row = f"{NAME}  ·  {extension_id}"
+    picker = browser.popup_shortcut(frame)
+    if browser.rows(picker)[1] != [popup_row]:
+        raise SmokeFailure("The keyboard picker did not show exactly the reviewed fixture ID")
+    browser.close_dialog(picker)
+    if set(browser.panels(frame)) != {options} or browser.state(frame) != state:
+        raise SmokeFailure("Cancelling the extension action picker changed the panels or tab")
+
+    browser.choose(browser.popup_shortcut(frame), popup_row)
+    popup = browser.panel_ready(frame, "Extension action")
+    if set(browser.panels(frame)) != {options, popup} or browser.state(frame) != state:
+        raise SmokeFailure("The shortcut did not open a distinct action panel without changing the tab")
+    checks.append("The remapped shortcut offered the exact reviewed ID, supported cancellation, "
+                  "and opened the action panel with the source tab preserved")
+
     browser.choose(manage("Enabled", browser.open_manager(frame, MANAGER)), "Disable")
     listing = browser.owned_dialog(frame, MANAGER)
     browser.wait("both native panels to close on disable",
                  lambda: not browser.owns(options) and not browser.owns(popup))
     browser.close_dialog(listing)
+    browser.close_dialog(browser.popup_shortcut(frame, NO_POPUP_ACTIONS))
+    if browser.panels(frame):
+        raise SmokeFailure("The keyboard shortcut opened a panel for the disabled extension")
     verify_disabled_attribution(browser, frame, extension_id, checks)
     listing = browser.open_manager(frame, MANAGER)
     disabled = manage("Disabled", listing)
     _, rows = browser.rows(disabled)
     if OPTIONS in rows or POPUP in rows:
         raise SmokeFailure("A disabled extension still offered a panel action")
-    checks.append("Disabling closed both panels and hid the actions in the manager")
+    checks.append("Disabling closed both panels and hid the actions in the keyboard picker and manager")
 
     browser.choose(disabled, "Enable…")
     browser.confirm(frame, "Enable this extension?", (NAME,))

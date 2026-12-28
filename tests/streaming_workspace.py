@@ -1,4 +1,4 @@
-"""Verify the streaming workspace keeps the selected pane roles across restart."""
+"""Verify the streaming workspace keeps the selected pane roles on resume and restart."""
 
 import argparse
 from collections import Counter
@@ -205,6 +205,13 @@ def exercise(browser, profile, fixture, evidence):
             "Choose a page for the right pane",
             f"Move here   ·   {PAGES[COMPANION]}   ·   {fixture.origin}",
         )
+        at(window, PLAYER)
+        # The companion is first in tab order. Selecting it swaps the live
+        # panes, but Resume should return the player to its chosen role.
+        job.key(window.frame, ord("1"), (CTRL,))
+        at(window, COMPANION)
+        open_streaming(window)
+        window.choose("Streaming workspace", "Resume the streaming workspace")
         at(window, PLAYER)
         window.switch_workspace("Default")
         at(window, DEFAULT)

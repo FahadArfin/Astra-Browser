@@ -1,11 +1,20 @@
 //! Profile actions that need WebView2 even when the only tab is the native start page.
 //! Consent and disabled-extension inventory do not require a controller.
 use super::*;
+use extension_ui::EntryPoint;
+
+#[derive(Clone, Copy)]
+pub(super) enum Tool {
+    ClearData,
+    PasswordStatus,
+    ClearSavedPasswords,
+    Extensions(EntryPoint),
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct Request {
     window: u64,
-    action: Action,
+    tool: Tool,
     pub(super) generation: Option<u64>,
 }
 
@@ -14,13 +23,13 @@ fn open_in_profile_tab(window: u64) -> Rc<dyn Fn(&'static str)> {
 }
 
 impl App {
-    pub(super) fn request_profile_tool(
-        &mut self,
-        window: u64,
-        action: Action,
-    ) -> Result<(), String> {
+    pub(super) fn request_profile_tool(&mut self, window: u64, tool: Tool) -> Result<(), String> {
         let hwnd = self.frames[&window].hwnd;
-        if action == Action::Extensions && !self.extensions {
+        if matches!(tool, Tool::PasswordStatus | Tool::ClearSavedPasswords) && self.profile.private
+        {
+            return Err("Password tools are available in regular Astra profiles.".into());
+        }
+        if matches!(tool, Tool::Extensions(EntryPoint::Manager)) && !self.extensions {
             extension_ui::disabled(
                 hwnd,
                 &self.state.inventory,
@@ -30,10 +39,18 @@ impl App {
             );
             return Ok(());
         }
+        if matches!(tool, Tool::Extensions(EntryPoint::ActionPicker(_))) && !self.extensions {
+            dialog::info(
+                hwnd,
+                "Extensions are turned off",
+                "Enable extension support in Settings and restart Astra to open extension actions.",
+            );
+            return Ok(());
+        }
         if self.profile_tool.is_some() {
             return Err("Astra is opening a profile tool. Try again in a moment.".into());
         }
-        if action == Action::ClearData
+        if matches!(tool, Tool::ClearData)
             && !dialog::confirm(
                 hwnd,
                 "Clear browsing data",
@@ -48,7 +65,7 @@ impl App {
         }
         let request = Request {
             window,
-            action,
+            tool,
             generation: None,
         };
         if let Some(live) = self.live.values().next() {
@@ -104,28 +121,41 @@ impl App {
         let Some(frame) = self.frames.get(&wid) else {
             return;
         };
-        if request.action == Action::ClearData {
-            engine::privacy::clear(core, move |ok| {
-                // Close the temporary controller after the COM callback returns.
-                if let Some(view) = temporary {
-                    queue(Msg::Exec(Box::new(move || drop(view))));
-                }
-                queue(Msg::Cleared(wid, ok));
-            });
-        } else {
-            // The manager retains its dispatch function across asynchronous operations.
-            let dispatch: Post = Rc::new(move |task| {
-                let _keep_alive = &temporary;
-                queue(Msg::Exec(task));
-            });
-            extension_ui::show(
-                frame.hwnd,
-                core,
-                &self.state.inventory,
-                dispatch,
-                open_in_profile_tab(wid),
-                &self.state.settings,
-            );
+        match request.tool {
+            Tool::PasswordStatus => site_ui::show_password_status(frame.hwnd, core),
+            Tool::ClearData => {
+                engine::privacy::clear(core, move |ok| {
+                    // Close the temporary controller after the COM callback returns.
+                    if let Some(view) = temporary {
+                        queue(Msg::Exec(Box::new(move || drop(view))));
+                    }
+                    queue(Msg::Cleared(wid, ok));
+                });
+            }
+            Tool::ClearSavedPasswords => {
+                engine::privacy::clear_saved_passwords(core, move |ok| {
+                    if let Some(view) = temporary {
+                        queue(Msg::Exec(Box::new(move || drop(view))));
+                    }
+                    queue(Msg::SavedPasswordsCleared(wid, ok));
+                });
+            }
+            Tool::Extensions(entry) => {
+                // The manager retains its dispatch function across asynchronous operations.
+                let dispatch: Post = Rc::new(move |task| {
+                    let _keep_alive = &temporary;
+                    queue(Msg::Exec(task));
+                });
+                extension_ui::show(
+                    frame.hwnd,
+                    entry,
+                    core,
+                    &self.state.inventory,
+                    dispatch,
+                    open_in_profile_tab(wid),
+                    &self.state.settings,
+                );
+            }
         }
     }
 }

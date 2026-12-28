@@ -15,20 +15,65 @@ use webview2_com::{
 };
 use windows::core::{Interface, Result, BOOL};
 
-// Count controllers separately in case a replacement WebView reuses a tab ID.
+// Count guards separately across admission and controller lifetimes.
 // The tree releases storage as tabs leave, even after a large burst of downloads.
-static ACTIVE: LazyLock<Mutex<BTreeMap<u64, usize>>> = LazyLock::new(Mutex::default);
+#[derive(Default)]
+struct Activity {
+    tabs: BTreeMap<u64, ActiveTab>,
+    last_admission: u64,
+}
 
-fn active_counts() -> MutexGuard<'static, BTreeMap<u64, usize>> {
+#[derive(Default)]
+struct ActiveTab {
+    holders: usize,
+    revision: u64,
+}
+
+static ACTIVE: LazyLock<Mutex<Activity>> = LazyLock::new(Mutex::default);
+
+fn activity() -> MutexGuard<'static, Activity> {
     ACTIVE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 pub fn active(id: u64) -> bool {
-    active_counts().contains_key(&id)
+    activity().tabs.contains_key(&id)
 }
 
 pub fn any_active() -> bool {
-    !active_counts().is_empty()
+    !activity().tabs.is_empty()
+}
+
+/// The download activity covered by this close prompt, limited to its tabs.
+pub struct CloseReview<'a> {
+    affected: &'a [u64],
+    reviewed: BTreeMap<u64, u64>,
+}
+
+impl<'a> CloseReview<'a> {
+    pub fn capture(affected: &'a [u64]) -> Self {
+        let active = activity();
+        let reviewed = affected
+            .iter()
+            .filter_map(|&id| active.tabs.get(&id).map(|tab| (id, tab.revision)))
+            .collect();
+        Self { affected, reviewed }
+    }
+
+    pub fn has_pending(&self) -> bool {
+        !self.reviewed.is_empty()
+    }
+
+    /// A newer attempt on an affected tab needs fresh consent while that
+    /// tab still has pending activity. Completions alone never block closing.
+    pub fn permits_close(&self) -> bool {
+        let active = activity();
+        self.affected.iter().all(|id| {
+            active
+                .tabs
+                .get(id)
+                .is_none_or(|tab| self.reviewed.get(id) == Some(&tab.revision))
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,12 +127,15 @@ pub fn install(core: &ICoreWebView2, id: u64, send: crate::SendEvent) -> Result<
     let registration = OnceCell::new();
     let core = core.cast::<ICoreWebView2_4>()?;
     let handler = DownloadStartingEventHandler::create(Box::new(move |sender, args| {
+        // Native calls below can dispatch callbacks. Protect this admission
+        // before querying the event or refreshing the bounded observer pool.
+        let admission = PendingDownload::begin(id);
         // Most tabs never start a download. Allocate their observer registry
         // and register the navigation fallback only when tracking is needed.
         let get_registration =
             || registration.get_or_init(|| continuity::Registration::new(key, id));
         let Some(args) = args else {
-            let _ = get_registration().transfers().track(None);
+            let _ = get_registration().transfers().track(admission, None);
             send(crate::Event::DownloadWarning(
                 id,
                 Warning::ControlsUnavailable,
@@ -103,29 +151,41 @@ pub fn install(core: &ICoreWebView2, id: u64, send: crate::SendEvent) -> Result<
         // Never hide the runtime's UI or change a verdict or destination.
         let required = sender
             .as_ref()
-            .is_some_and(|core| crate::reputation_checks_required(core).unwrap_or(false));
-        if !required {
-            let cancel = unsafe {
-                args.SetCancel(true)
-                    .or_else(|_| args.DownloadOperation()?.Cancel())
-            };
-            let warning = if cancel.is_err() {
-                let _ = get_registration().transfers().track(None);
-                Warning::CancellationFailed
-            } else {
-                Warning::ReputationRequired
-            };
+            .and_then(|core| crate::reputation_checks_required(core).ok());
+        let mut unresolved = None;
+        let (download, mode, outcome) = if let Some((warning, canceled)) = cancel_without_reputation(
+            required,
+            || unsafe { args.SetCancel(true) },
+            || {
+                let download = unsafe { args.DownloadOperation()? };
+                let canceled = unsafe { download.Cancel() };
+                if canceled.is_err() {
+                    unresolved = Some(download);
+                }
+                canceled
+            },
+        ) {
             send(crate::Event::DownloadWarning(id, warning));
-            return cancel;
-        }
+            if canceled.is_ok() {
+                return canceled;
+            }
+            // Keep reading native security outcomes if the rejected operation
+            // survives both cancellation attempts. Do not offer transfer controls.
+            (unresolved, ObservationMode::WarningOnly, canceled)
+        } else {
+            (
+                unsafe { args.DownloadOperation().ok() },
+                ObservationMode::Managed,
+                Ok(()),
+            )
+        };
         let registration = get_registration();
         let transfers = registration.transfers();
-        let download = unsafe { args.DownloadOperation().ok() };
         let observer = download.map(|download| {
             transfers.refresh_at_capacity();
-            Observer::new(download, id, send.clone())
+            Observer::new(download, id, send.clone(), mode)
         });
-        if let Some(operation) = transfers.track(observer) {
+        if let Some(operation) = transfers.track(admission, observer) {
             transfers.observe(&operation);
             if let Some(sender) = sender.as_ref() {
                 registration.watch_navigation(sender);
@@ -133,10 +193,27 @@ pub fn install(core: &ICoreWebView2, id: u64, send: crate::SendEvent) -> Result<
         }
 
         // WebView2 handles the destination, reputation checks, and progress UI.
-        Ok(())
+        outcome
     }));
     let mut token = 0;
     unsafe { core.add_DownloadStarting(&handler, &mut token) }
+}
+
+fn cancel_without_reputation(
+    required: Option<bool>,
+    cancel_start: impl FnOnce() -> Result<()>,
+    cancel_operation: impl FnOnce() -> Result<()>,
+) -> Option<(Warning, Result<()>)> {
+    if required == Some(true) {
+        return None;
+    }
+    let canceled = cancel_start().or_else(|_| cancel_operation());
+    let warning = if canceled.is_ok() {
+        Warning::ReputationRequired
+    } else {
+        Warning::CancellationFailed
+    };
+    Some((warning, canceled))
 }
 
 struct PendingDownload {
@@ -144,17 +221,22 @@ struct PendingDownload {
 }
 
 impl PendingDownload {
-    fn new(tab_id: u64) -> Self {
-        *active_counts().entry(tab_id).or_default() += 1;
+    fn begin(tab_id: u64) -> Self {
+        let mut active = activity();
+        active.last_admission += 1;
+        let revision = active.last_admission;
+        let tab = active.tabs.entry(tab_id).or_default();
+        tab.revision = revision;
+        tab.holders += 1;
         Self { tab_id }
     }
 }
 
 impl Drop for PendingDownload {
     fn drop(&mut self) {
-        if let Entry::Occupied(mut entry) = active_counts().entry(self.tab_id) {
-            *entry.get_mut() -= 1;
-            if *entry.get() == 0 {
+        if let Entry::Occupied(mut entry) = activity().tabs.entry(self.tab_id) {
+            entry.get_mut().holders -= 1;
+            if entry.get().holders == 0 {
                 entry.remove();
             }
         }
@@ -194,10 +276,9 @@ impl<T> Transfers<T> {
         }
     }
 
-    fn track(&self, operation: Option<T>) -> Option<Rc<T>> {
-        self.veto
-            .borrow_mut()
-            .get_or_insert_with(|| PendingDownload::new(self.id));
+    fn track(&self, admission: PendingDownload, operation: Option<T>) -> Option<Rc<T>> {
+        debug_assert_eq!(self.id, admission.tab_id);
+        self.veto.borrow_mut().get_or_insert(admission);
         let Some(operation) = operation else {
             self.untracked.set(true);
             return None;
@@ -265,6 +346,11 @@ impl<T> Transfers<T> {
     }
 
     #[cfg(test)]
+    fn admit(&self, operation: Option<T>) -> Option<Rc<T>> {
+        self.track(PendingDownload::begin(self.id), operation)
+    }
+
+    #[cfg(test)]
     fn refresh(&self, finished: impl Fn(&T) -> bool) {
         // Never hold a borrow of the registry across a COM call.
         let snapshot = self.operations.borrow().clone();
@@ -276,22 +362,48 @@ impl<T> Transfers<T> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ObservationMode {
+    Managed,
+    WarningOnly,
+}
+
+impl ObservationMode {
+    fn allows_controls(self) -> bool {
+        self == Self::Managed
+    }
+
+    fn close_observation(self, state: Observation) -> Observation {
+        if self == Self::WarningOnly && state == Observation::InProgress {
+            return Observation::NeedsReview;
+        }
+        state
+    }
+}
+
 struct Observer {
     download: ICoreWebView2DownloadOperation,
     token: Cell<Option<i64>>,
     id: u64,
     send: crate::SendEvent,
     warning: Cell<Option<COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON>>,
+    mode: ObservationMode,
 }
 
 impl Observer {
-    fn new(download: ICoreWebView2DownloadOperation, id: u64, send: crate::SendEvent) -> Self {
+    fn new(
+        download: ICoreWebView2DownloadOperation,
+        id: u64,
+        send: crate::SendEvent,
+        mode: ObservationMode,
+    ) -> Self {
         Self {
             download,
             token: Cell::new(None),
             id,
             send,
             warning: Cell::new(None),
+            mode,
         }
     }
 }
@@ -318,8 +430,7 @@ impl Transfers<Observer> {
             return;
         }
         self.last_capacity_refresh.set(Some(now));
-        // Keep the new transfer protected during reentrant native callbacks.
-        let _admission = PendingDownload::new(self.id);
+        // The DownloadStarting handler holds the new admission across calls.
         self.refresh_states();
     }
 
@@ -344,10 +455,8 @@ impl Transfers<Observer> {
     }
 
     fn check(&self, observer: &Rc<Observer>) -> bool {
-        self.update(
-            observer,
-            observer.read_state().unwrap_or(Observation::NeedsReview),
-        )
+        let state = observer.read_state().unwrap_or(Observation::NeedsReview);
+        self.update(observer, observer.mode.close_observation(state))
     }
 
     fn refresh_states(&self) {
@@ -373,9 +482,8 @@ impl Observer {
         if state != COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED {
             self.warning.set(None);
             return Ok(match state {
-                COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS if self.token.get().is_some() => {
-                    Observation::InProgress
-                }
+                // The foreground wait refreshes this state when no event arrives.
+                COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS => Observation::InProgress,
                 COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED => Observation::Finished,
                 _ => Observation::NeedsReview,
             });
@@ -462,6 +570,83 @@ fn interruption_finished(
 mod tests {
     use super::*;
 
+    use windows::Win32::Foundation::{E_ACCESSDENIED, E_FAIL};
+
+    #[test]
+    fn download_admission_requires_a_confirmed_reputation_setting() {
+        assert!(cancel_without_reputation(
+            Some(true),
+            || panic!("confirmed transfer must reach the runtime"),
+            || panic!("confirmed transfer must reach the runtime"),
+        )
+        .is_none());
+
+        for required in [Some(false), None] {
+            let (warning, canceled) = cancel_without_reputation(
+                required,
+                || Ok(()),
+                || panic!("operation cancellation is unused when SetCancel succeeds"),
+            )
+            .expect("disabled or unavailable reputation must cancel the download");
+            assert_eq!(warning, Warning::ReputationRequired);
+            assert!(canceled.is_ok());
+        }
+    }
+
+    #[test]
+    fn download_admission_preserves_the_operation_cancellation_result() {
+        for fallback_succeeds in [true, false] {
+            let set_cancel_called = Cell::new(false);
+            let (warning, canceled) = cancel_without_reputation(
+                None,
+                || {
+                    set_cancel_called.set(true);
+                    Err(E_FAIL.into())
+                },
+                || {
+                    assert!(set_cancel_called.get());
+                    if fallback_succeeds {
+                        Ok(())
+                    } else {
+                        Err(E_ACCESSDENIED.into())
+                    }
+                },
+            )
+            .expect("unavailable reputation must cancel the download");
+            if fallback_succeeds {
+                assert_eq!(warning, Warning::ReputationRequired);
+                assert!(canceled.is_ok());
+            } else {
+                assert_eq!(warning, Warning::CancellationFailed);
+                assert_eq!(canceled.unwrap_err().code(), E_ACCESSDENIED);
+            }
+        }
+    }
+
+    #[test]
+    fn download_admission_warning_only_operation_keeps_review_until_terminal() {
+        let mode = ObservationMode::WarningOnly;
+        let id = u64::MAX - 5;
+        let transfers = Transfers::new(id);
+        let operation = transfers.admit(Some(())).unwrap();
+
+        assert!(!mode.allows_controls());
+        assert!(ObservationMode::Managed.allows_controls());
+        for state in [
+            Observation::InProgress,
+            Observation::NeedsReview,
+            Observation::WaitingForRuntime,
+        ] {
+            assert!(transfers.update(&operation, mode.close_observation(state)));
+            assert_eq!(transfers.wait_disposition(), WaitDisposition::Review);
+            assert!(active(id));
+        }
+
+        assert!(!transfers.update(&operation, mode.close_observation(Observation::Finished)));
+        assert_eq!(transfers.wait_disposition(), WaitDisposition::Idle);
+        assert!(!active(id));
+    }
+
     #[test]
     fn distinguishes_malware_from_policy_and_failed_checks() {
         assert_eq!(
@@ -541,8 +726,8 @@ mod tests {
     fn navigation_rechecks_missed_completion_without_losing_other_transfers() {
         let id = u64::MAX;
         let transfers = Transfers::new(id);
-        let first = transfers.track(Some(Cell::new(false))).unwrap();
-        let second = transfers.track(Some(Cell::new(false))).unwrap();
+        let first = transfers.admit(Some(Cell::new(false))).unwrap();
+        let second = transfers.admit(Some(Cell::new(false))).unwrap();
         transfers.refresh(Cell::get);
         assert!(active(id));
         first.set(true);
@@ -558,8 +743,8 @@ mod tests {
     fn waiting_requires_known_progress_but_interruptions_still_protect_the_tab() {
         let id = u64::MAX - 4;
         let transfers = Transfers::new(id);
-        let interrupted = transfers.track(Some(1)).unwrap();
-        let other = transfers.track(Some(2)).unwrap();
+        let interrupted = transfers.admit(Some(1)).unwrap();
+        let other = transfers.admit(Some(2)).unwrap();
         assert_eq!(transfers.wait_disposition(), WaitDisposition::Review);
 
         transfers.update(&interrupted, Observation::WaitingForRuntime);
@@ -580,16 +765,39 @@ mod tests {
     fn overflow_retains_a_single_veto_until_controller_teardown() {
         let id = u64::MAX - 1;
         let transfers = Transfers::new(id);
-        for i in 0..(MAX_OBSERVERS * 3) {
-            assert_eq!(transfers.track(Some(i)).is_some(), i < MAX_OBSERVERS);
+        for i in 0..MAX_OBSERVERS {
+            assert!(transfers.admit(Some(i)).is_some());
         }
+        let affected = [id];
+        let reviewed = CloseReview::capture(&affected);
+        for i in MAX_OBSERVERS..(MAX_OBSERVERS * 3) {
+            assert!(transfers.admit(Some(i)).is_none());
+        }
+        assert!(!reviewed.permits_close());
         assert_eq!(transfers.operations.borrow().len(), MAX_OBSERVERS);
         transfers.refresh(|_| true);
         assert!(transfers.operations.borrow().is_empty());
         assert_eq!(transfers.wait_disposition(), WaitDisposition::Review);
-        assert!(transfers.track(Some(1)).is_some());
-        assert_eq!(active_counts().get(&id), Some(&1));
+        assert!(transfers.admit(Some(1)).is_some());
+        assert_eq!(activity().tabs.get(&id).map(|tab| tab.holders), Some(1));
         drop(transfers);
+        assert!(!active(id));
+    }
+
+    #[test]
+    fn admission_keeps_the_tab_protected_until_the_new_transfer_is_tracked() {
+        let id = u64::MAX - 5;
+        let transfers = Transfers::new(id);
+        let previous = transfers.admit(Some(1)).unwrap();
+        let admitted = {
+            let admission = PendingDownload::begin(id);
+            transfers.finish(&previous);
+            assert!(active(id));
+            transfers.track(admission, Some(2)).unwrap()
+        };
+
+        assert!(active(id));
+        transfers.finish(&admitted);
         assert!(!active(id));
     }
 
@@ -597,10 +805,10 @@ mod tests {
     fn reentrant_finish_during_navigation_keeps_a_new_transfer_alive() {
         let id = u64::MAX - 3;
         let transfers = Transfers::new(id);
-        let old = transfers.track(Some(1)).unwrap();
+        let old = transfers.admit(Some(1)).unwrap();
         transfers.refresh(|_| {
             transfers.finish(&old);
-            assert!(transfers.track(Some(2)).is_some());
+            assert!(transfers.admit(Some(2)).is_some());
             true
         });
         assert!(active(id));
@@ -612,12 +820,58 @@ mod tests {
     fn closing_one_controller_does_not_clear_a_replacement_with_the_same_id() {
         let id = u64::MAX - 2;
         let old = Transfers::<()>::new(id);
-        old.track(None);
+        old.admit(None);
         let replacement = Transfers::new(id);
-        let operation = replacement.track(Some(())).unwrap();
+        let operation = replacement.admit(Some(())).unwrap();
         drop(old);
         assert!(active(id));
         replacement.finish(&operation);
         assert!(!active(id));
+    }
+
+    #[test]
+    fn a_second_download_requires_fresh_close_consent_from_admission_onward() {
+        let id = u64::MAX - 5;
+        let affected = [id];
+        let transfers = Transfers::new(id);
+        let first = transfers.admit(Some(1)).unwrap();
+        let reviewed = CloseReview::capture(&affected);
+        assert!(reviewed.has_pending());
+        assert!(reviewed.permits_close());
+
+        let admission = PendingDownload::begin(id);
+        assert!(!reviewed.permits_close());
+        transfers.finish(&first);
+        assert!(!reviewed.permits_close());
+        let second = transfers.track(admission, Some(2)).unwrap();
+        assert!(!reviewed.permits_close());
+        assert!(CloseReview::capture(&affected).permits_close());
+
+        transfers.finish(&second);
+        assert!(reviewed.permits_close());
+    }
+
+    #[test]
+    fn close_consent_is_scoped_and_does_not_follow_a_reused_tab_id() {
+        let id = u64::MAX - 6;
+        let affected = [id];
+        let original = Transfers::<()>::new(id);
+        original.admit(None);
+        let reviewed = CloseReview::capture(&affected);
+
+        let unrelated = PendingDownload::begin(id - 1);
+        assert!(reviewed.permits_close());
+        drop(original);
+        assert!(reviewed.permits_close());
+        let idle = CloseReview::capture(&affected);
+        assert!(!idle.has_pending());
+
+        let replacement = Transfers::<()>::new(id);
+        replacement.admit(None);
+        assert!(!idle.permits_close());
+        assert!(!reviewed.permits_close());
+        drop(replacement);
+        assert!(idle.permits_close());
+        drop(unrelated);
     }
 }

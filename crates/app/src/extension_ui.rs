@@ -612,8 +612,21 @@ pub fn disabled(
     }));
 }
 
-pub fn show(
+#[derive(Clone, Copy)]
+pub(crate) enum EntryPoint {
+    Manager,
+    ActionPicker(ActionScope),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ActionScope {
+    All,
+    PasswordManagers,
+}
+
+pub(crate) fn show(
     hwnd: HWND,
+    entry: EntryPoint,
     core: &ICoreWebView2,
     inventory: &[String],
     post: Post,
@@ -644,7 +657,10 @@ pub fn show(
     });
     post(Box::new(move || {
         if unsafe { IsWindow(hwnd) } != 0 {
-            manager.refresh();
+            match entry {
+                EntryPoint::Manager => manager.refresh(),
+                EntryPoint::ActionPicker(scope) => manager.refresh_actions(scope),
+            }
         }
     }));
 }
@@ -700,6 +716,84 @@ impl Drop for Manager {
 }
 
 impl Manager {
+    fn refresh_actions(self: Rc<Self>, scope: ActionScope) {
+        extensions::list(
+            &self.core,
+            self.defer(move |manager, result| manager.choose_action(scope, result)),
+        );
+    }
+
+    fn choose_action(self: Rc<Self>, scope: ActionScope, result: Result<Vec<Item>, String>) {
+        let items = match result {
+            Ok(items) => items,
+            Err(error) => {
+                dialog::info(self.hwnd, "Could not list extension actions", &error);
+                return;
+            }
+        };
+        let mut actions = items
+            .iter()
+            .filter(|item| {
+                scope == ActionScope::All || extensions::is_password_manager_candidate(item)
+            })
+            .filter_map(|item| {
+                let pages = reviewed_pages(item)?;
+                let url = pages.extension_url(&item.id, PageKind::Popup)?;
+                Some((item, url))
+            })
+            .collect::<Vec<_>>();
+        actions.sort_by(|(a, _), (b, _)| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+        let (title, empty_title, empty_detail) = match scope {
+            ActionScope::All => (
+                "Open extension action",
+                "No extension actions available",
+                "Open Extensions to install or enable an extension with a reviewed action page.",
+            ),
+            ActionScope::PasswordManagers => (
+                "Open password manager extension",
+                "No password manager actions available",
+                "Open Extensions to review, install or enable a password manager with an action page.",
+            ),
+        };
+        if actions.is_empty() {
+            dialog::info(self.hwnd, empty_title, empty_detail);
+            return;
+        }
+
+        let choices = actions
+            .iter()
+            .map(|(item, _)| format!("{}  ·  {}", display(&item.name), display(&item.id)))
+            .collect::<Vec<_>>();
+        let Some((item, selected_url)) =
+            dialog::pick(self.hwnd, title, &choices).and_then(|index| actions.get(index))
+        else {
+            return;
+        };
+        if unsafe { IsWindow(self.hwnd) } == 0 {
+            return;
+        }
+        // Another browser window could update or remove the package while
+        // the picker is open. Use the current review and verify its address.
+        let result = reviewed_pages(item)
+            .filter(|pages| {
+                pages.extension_url(&item.id, PageKind::Popup).as_ref() == Some(selected_url)
+            })
+            .ok_or_else(|| "The selected action page changed. Open the picker again.".to_owned())
+            .and_then(|pages| {
+                window::open(
+                    self.hwnd,
+                    &self.core,
+                    item,
+                    &pages,
+                    PageKind::Popup,
+                    Rc::clone(&self.post),
+                )
+            });
+        if let Err(error) = result {
+            dialog::info(self.hwnd, "Extension action unavailable", &error);
+        }
+    }
+
     fn refresh(self: Rc<Self>) {
         self.refresh_for(None);
     }
@@ -923,6 +1017,11 @@ impl Manager {
             .into(),
             "Remove…".into(),
         ];
+        let control_center =
+            offers_frankerfacez_control_center(&item.name, item.enabled).then_some(choices.len());
+        if control_center.is_some() {
+            choices.push("Open Control Center on Twitch…".into());
+        }
         let first_page = choices.len();
         let mut kinds = Vec::with_capacity(2);
         if let Some(pages) = pages {
@@ -987,10 +1086,15 @@ impl Manager {
                         return true;
                     }
                 }
+                index if control_center == Some(index) => {
+                    if self.open_frankerfacez_control_center(&item.id) {
+                        return true;
+                    }
+                }
                 index if index >= first_page => {
                     let Some(kind) = kinds.get(index - first_page) else { break };
                     let Some(pages) = reviewed_pages(item) else { break };
-                    match window::open(self.hwnd, &self.core, item, &pages, *kind) {
+                    match window::open(self.hwnd, &self.core, item, &pages, *kind, Rc::clone(&self.post)) {
                         Ok(()) => return true,
                         Err(error) => dialog::info(self.hwnd, "Extension page unavailable", &error),
                     }
@@ -999,6 +1103,46 @@ impl Manager {
             }
         }
         false
+    }
+
+    fn open_frankerfacez_control_center(self: &Rc<Self>, id: &str) -> bool {
+        const TITLE: &str = "Open FrankerFaceZ Control Center on Twitch?";
+        if !dialog::confirm(
+            self.hwnd,
+            TITLE,
+            &format!(
+                "Open {FRANKERFACEZ_CONTROL_CENTER} in a new tab?\n\n\
+                 Twitch can use this profile’s existing sign-in. FrankerFaceZ supplies the Control Center on the page."
+            ),
+        ) {
+            return false;
+        }
+
+        // The manager's original inventory can change while the dialog is open.
+        let id = id.to_owned();
+        extensions::list(
+            &self.core,
+            self.defer(
+                move |manager, result: Result<Vec<Item>, String>| match result {
+                    Ok(items)
+                        if items.iter().any(|item| {
+                            item.id == id
+                                && !item.is_runtime_component()
+                                && offers_frankerfacez_control_center(&item.name, item.enabled)
+                        }) =>
+                    {
+                        (manager.open_url)(FRANKERFACEZ_CONTROL_CENTER);
+                    }
+                    Ok(_) => dialog::info(
+                        manager.hwnd,
+                        "FrankerFaceZ unavailable",
+                        "The selected extension is no longer enabled in this profile.",
+                    ),
+                    Err(error) => dialog::info(manager.hwnd, "Could not check extensions", &error),
+                },
+            ),
+        );
+        true
     }
 
     fn password_manager_details(&self, details: &str) {
@@ -1050,6 +1194,15 @@ impl Manager {
             }));
         }
     }
+}
+
+// The publisher's popout entry point in avalon.js opens its Control Center.
+const FRANKERFACEZ_CONTROL_CENTER: &str = "https://twitch.tv/popout/frankerfacez/chat?ffz-settings";
+
+fn offers_frankerfacez_control_center(name: &str, enabled: bool) -> bool {
+    // The display name only suggests a shortcut. The destination is fixed and
+    // independent of the package, the active page and the installed ID.
+    enabled && name == "FrankerFaceZ"
 }
 
 fn review_only(
@@ -1172,6 +1325,31 @@ fn state_label(enabled: bool) -> &'static str {
 fn display(value: &str) -> String {
     // Escape control characters and invisible formatting while preserving Windows paths.
     value.escape_debug().to_string().replace("\\\\", "\\")
+}
+
+#[cfg(test)]
+#[test]
+fn frankerfacez_control_center_uses_only_the_fixed_twitch_route() {
+    assert!(offers_frankerfacez_control_center("FrankerFaceZ", true));
+    assert!(!offers_frankerfacez_control_center("FrankerFaceZ", false));
+    for name in [
+        "",
+        "FrankerFaceZ Extra",
+        "FrankerFaceZ\u{200b}",
+        "BetterTTV",
+    ] {
+        assert!(!offers_frankerfacez_control_center(name, true));
+    }
+
+    let url = url::Url::parse(FRANKERFACEZ_CONTROL_CENTER).unwrap();
+    assert_eq!(url.scheme(), "https");
+    assert_eq!(url.host_str(), Some("twitch.tv"));
+    assert_eq!(url.path(), "/popout/frankerfacez/chat");
+    assert_eq!(url.query(), Some("ffz-settings"));
+    assert!(url.fragment().is_none());
+    assert!(url.username().is_empty());
+    assert!(url.password().is_none());
+    assert!(url.port().is_none());
 }
 
 #[cfg(test)]

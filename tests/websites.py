@@ -32,30 +32,32 @@ class Case:
     host: str
     path: str
     markers: tuple[tuple[str, ...], ...] = ()
+    document_title: str | None = None
 
 
 # Each marker group requires at least one matching name under the web document.
 # The direct deep links are intentionally stable and unauthenticated.
 CASES = (
     Case("x", "https://x.com/NASA", "Public NASA profile", "x.com", "/nasa",
-         (("NASA",), ("Followers", "Posts", "Following"))),
+         (("NASA",), ("Followers",))),
     Case("youtube", "https://www.youtube.com/results?search_query=NASA+Artemis",
          "Public NASA Artemis search results", "youtube.com", "/results",
-         (("Artemis",), ("NASA",), ("Filters", "View full playlist", "views"))),
+         (("Artemis",), ("NASA",), ("Filters", "View full playlist", "views")),
+         document_title="NASA Artemis - YouTube"),
     Case("twitch", "https://www.twitch.tv/directory/category/just-chatting",
          "Just Chatting channel directory", "twitch.tv", "/directory/category/just-chatting",
-         (("Just Chatting",), ("viewers", "Live Channels", "Streams", "Videos"))),
+         (("Just Chatting",), ("viewers",), ("Live Channels",))),
     Case("kick", "https://kick.com/category/just-chatting",
          "Just Chatting channel directory", "kick.com", "/category/just-chatting",
-         (("Just Chatting",), ("viewers", "Live Channels", "Streams", "Videos"))),
+         (("Just Chatting",),)),
     Case("reddit", "https://www.reddit.com/r/rust/", "Public Rust community feed",
          "reddit.com", "/r/rust", (("Rust",), ("Join", "Community", "Posts"))),
     Case("discord", "https://discord.com/channels/@me", "Web client entry",
          "discord.com", "/channels/@me"),
     Case("github", "https://github.com/rust-lang/rust", "Public Rust repository and file listing",
-         "github.com", "/rust-lang/rust", (("rust-lang",), ("Cargo.toml", "README.md", "compiler"))),
+         "github.com", "/rust-lang/rust", (("rust-lang",),)),
     Case("chatgpt", "https://chatgpt.com/", "Anonymous composer entry",
-         "chatgpt.com", "/", (("Attach", "Search", "Voice", "Log in"),)),
+         "chatgpt.com", "/", (("Attach", "Voice"),)),
     Case("google-search", "https://www.google.com/search?q=Rust+programming+language+ownership",
          "Ownership search and result text", "google.com", "/search",
          (("Ownership",), ("Rust Programming Language", "Understanding Ownership"))),
@@ -249,11 +251,32 @@ def outcome(case: Case, url: str, frame_title: str, ui: dict) -> tuple[str, list
     if host.startswith("consent.") and (host.endswith(".google.com") or host.endswith(".youtube.com")):
         return "consent_boundary_observed", ["Google consent route"]
 
+    if case.name == "gmail":
+        gmail_title = any(title.strip().casefold() == "gmail" for title in titles)
+        sign_in = matching_name(nodes, ("Sign in",))
+        has_editor = any(node.get("type") == "ControlType.Edit" for node in nodes)
+        if (parsed.scheme == "https" and host == "accounts.google.com"
+                and path == "/v3/signin/identifier" and gmail_title and sign_in and has_editor):
+            return "auth_boundary_observed", ["Google sign-in route", "Gmail document", sign_in, "Editable control"]
+        return "rendering_inconclusive", []
+
+    if case.name == "google-drive":
+        drive_sign_in = (
+            parsed.scheme == "https" and host == "accounts.google.com"
+            and path == "/v3/signin/identifier"
+            and any(title.strip().casefold() == "google drive: sign-in" for title in titles)
+        )
+        if drive_sign_in and matching_name(nodes, ("Sign in",)):
+            return "auth_boundary_observed", ["Google Drive sign-in document", "Sign in"]
+        return "rendering_inconclusive", []
+
     auth_host = host in {"accounts.google.com", "auth.openai.com", "auth0.openai.com"}
     auth_route = path in {"/login", "/signin", "/auth/login", "/i/flow/login"}
     site_host = host == case.host or host.endswith("." + case.host)
     if case.name == "x" and host in {"twitter.com", "www.twitter.com"}:
         site_host = True
+    if case.name == "reddit" and host in {"reddit.com", "www.reddit.com"}:
+        auth_route = auth_route or path == "/account/login"
     auth_marker = matching_name(nodes + title_nodes, (
         "Sign in", "Log in", "Email or Phone Number", "Welcome back", "Choose an account",
     ))
@@ -266,21 +289,58 @@ def outcome(case: Case, url: str, frame_title: str, ui: dict) -> tuple[str, list
     if not site_host or path != case.path:
         return "rendering_inconclusive", []
 
+    # The scrubbed search route omits the query, so require evidence from the document.
+    if case.document_title is not None and case.document_title not in titles:
+        return "rendering_inconclusive", []
+
+    if case.name == "kick":
+        if parsed.scheme != "https" or host not in {"kick.com", "www.kick.com"}:
+            return "rendering_inconclusive", []
+        category = matching_name(nodes, case.markers[0])
+        viewer_count = re.compile(
+            r"(?<!\w)[0-9]+(?:[.,\s][0-9]+)*\s*[KMB]?\s+viewers?\b", re.IGNORECASE
+        )
+        has_viewers = any(viewer_count.search(node["name"]) for node in nodes)
+        signals = [category] if category else []
+        if has_viewers:
+            signals.append("Numeric viewer count")
+        if category and has_viewers:
+            return "public_surface_observed", signals
+        return "rendering_inconclusive", signals
+
     if case.name == "discord":
-        handoff = [matching_name(nodes, (marker,)) for marker in ("Discord App Detected", "Continue in Browser")]
-        if all(handoff):
-            return "external_app_prompt_observed", handoff
+        detected = any(node["name"].strip().casefold() == "discord app detected" for node in nodes)
+        continuation = any(
+            node.get("type") in {"ControlType.Button", "ControlType.Hyperlink"}
+            and node["name"].strip().casefold() == "continue in browser"
+            for node in nodes
+        )
+        if detected and continuation:
+            return "external_app_prompt_observed", ["Discord App Detected", "Continue in Browser"]
 
     if not case.markers and auth_marker:
         return "auth_boundary_observed", [auth_marker]
 
     marker_hits = [matching_name(nodes, terms) for terms in case.markers]
     signals = [hit for hit in marker_hits if hit]
+    if case.name == "github":
+        link_names = {node["name"].strip().casefold() for node in nodes
+                      if node.get("type") == "ControlType.Hyperlink"}
+        for entry, kind in (("Cargo.toml", "File"), ("README.md", "File"), ("compiler", "Directory")):
+            if {entry.casefold(), f"{entry}, ({kind})".casefold()} & link_names:
+                signals.append(f"{entry} link")
+                break
+        else:
+            return "rendering_inconclusive", signals
     if case.name == "chatgpt":
-        composer = matching_name(nodes, ("What can I help with", "Where should we begin", "Ask anything",
-                                         "Ask ChatGPT", "Message ChatGPT", "ChatGPT Prompt"))
-        has_editor = any(node.get("type") == "ControlType.Edit" for node in nodes)
-        if not composer or not has_editor:
+        prompt_names = ("What can I help with", "Where should we begin", "Ask anything",
+                        "Ask ChatGPT", "Message ChatGPT", "ChatGPT Prompt")
+        editors = [node for node in nodes if node.get("type") == "ControlType.Edit"]
+        composer = matching_name(editors, prompt_names)
+        # A contenteditable prompt can have an empty UIA name and a nearby heading.
+        if not composer and any(not node["name"].strip() for node in editors):
+            composer = matching_name(nodes, prompt_names)
+        if not composer:
             return "rendering_inconclusive", signals
         signals.extend((composer, "Editable control"))
     if case.markers and all(marker_hits):

@@ -3,7 +3,6 @@
 from contextlib import contextmanager
 import ctypes
 
-from appearance_live import WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE
 from smoke import SmokeFailure, WM_SETTEXT
 from wizard import assert_equal
 
@@ -25,7 +24,7 @@ def glyph_span(browser, edit):
 
 @contextmanager
 def measure_address_dpi(probe):
-    """Measure the same text before and inside Astra's sizing state."""
+    """Keep the same fixture text until both sizing and settled measurements finish."""
     browser = probe.browser
     edit = probe.edit
     initial_dpi = probe.title.dpi
@@ -62,10 +61,6 @@ def measure_address_dpi(probe):
                 "span_px": span,
             }
 
-        probe.command(WM_ENTERSIZEMOVE)
-        try:
-            yield read_destination
-        finally:
-            probe.command(WM_EXITSIZEMOVE)
+        yield read_destination
     finally:
         set_text(original)

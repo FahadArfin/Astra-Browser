@@ -136,6 +136,29 @@ class CodecReportTests(unittest.TestCase):
         self.assertIn("0/4 samples", codec_report.render_trial_table(pairs))
         self.assertIn("3 of 4 trials", codec_report.render_drops(pairs))
 
+    def test_shared_gpu_lower_bound_is_reported_separately_from_exact_readings(self):
+        samples = self.data["runs"][0]["samples"]
+        for sample, lower_bound in zip(samples, (4, 6, None, None), strict=True):
+            sample["shared_gpu_memory_bytes"] = None
+            if lower_bound is not None:
+                sample["shared_gpu_memory_lower_bound_bytes"] = lower_bound * 1048576
+
+        report = codec_report.load_report(self.write_source())
+        pairs = report.pairs["av1"]
+        table = codec_report.render_trial_table(pairs)
+        self.assertIn("Shared GPU lower bound (MiB)", table)
+        self.assertIn(
+            "<td>Unavailable<small>0/4 samples</small></td><td>5.0<small>2/4 samples</small></td>",
+            table,
+        )
+        self.assertIn(
+            "3 of 4 measured pairs",
+            codec_report.render_medians(pairs, codec_report.METRICS[-1]),
+        )
+        self.assertNotIn(
+            "Shared GPU lower bound (MiB)", codec_report.render_trial_table(report.pairs["h264"])
+        )
+
     def test_rejects_unmatched_and_duplicate_trials(self):
         trial = self.data["runs"].pop()
         with self.assertRaisesRegex(

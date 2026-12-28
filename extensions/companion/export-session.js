@@ -228,6 +228,7 @@ export async function listExportWindows(api, source) {
 // A tab can already show a safe destination while its previous callback
 // address remains in the title. Check the full label before truncation.
 function exportPageTitle(value) {
+  if (value && sensitiveJsonKeys(value)) return '';
   if (value && (value.includes('=') || value.includes('://') || value.includes('eyJ'))) {
     for (const [word] of value.matchAll(/\S+/g)) {
       const punctuation = '"\'()<>,';

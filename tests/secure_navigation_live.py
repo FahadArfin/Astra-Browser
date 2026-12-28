@@ -219,6 +219,22 @@ class SecureNavigation(FeatureRun):
         self.close_dialog(dialog)
         return detail.value
 
+    def check_certificate_rejection(self, address, expected_address):
+        server = self.fixture
+        client_hellos = server.count("client_hello")
+        self.browser.navigate(self.frame, address)
+        self.wait("a new matching TLS ClientHello and the expected HTTPS address", lambda:
+                  server.count("client_hello") > client_hellos
+                  and (self.browser.state(self.frame) or (None, None))[1] == expected_address)
+        diagnostic = self.certificate_report(server.https)
+        tls_gets = server.count("tls_get")
+        require(tls_gets == 0, "The document with an untrusted certificate received a request")
+        return {
+            "native_report": diagnostic,
+            "tls_gets": tls_gets,
+            "matching_name_client_hellos": server.count("client_hello") - client_hellos,
+        }
+
     def run(self, checks):
         server = self.fixture
         env = {key: value for key, value in os.environ.items() if not key.upper().startswith("WEBVIEW2_")}
@@ -238,23 +254,26 @@ class SecureNavigation(FeatureRun):
                     "The control did not use one plaintext redirect and landing request")
 
             checks["control_requests"] = dict(server.hits)
+            self.blank_tab()
+            secure_address = server.https + UPGRADE_ADDRESS
+            checks["ASTRA-0629"] = {
+                "direct_https_with_default_settings": self.check_certificate_rejection(secure_address, secure_address),
+            }
+
             self.enable_https_only()
             self.blank_tab()
+            connects = server.count("connect")
             checks["after_enable"] = dict(server.hits)
             self.browser.navigate(self.frame, redirect)
             self.wait("the native HTTPS-only redirect rejection", lambda:
                       server.count("redirect") == 2 and self.title(self.frame) ==
                       "HTTPS-only mode blocked this navigation — Astra")
             checks["after_redirect"] = dict(server.hits)
-            require(server.count("landing_get") == 1 and server.count("connect") == 0,
+            require(server.count("landing_get") == 1 and server.count("connect") == connects,
                     "The blocked redirect reached its target or was replayed as HTTPS")
 
             self.blank_tab()
-            self.browser.navigate(self.frame, server.http + UPGRADE_ADDRESS)
-            self.wait("the upgraded address and local TLS ClientHello", lambda:
-                      server.count("client_hello") > 0 and (self.browser.state(self.frame) or (None, None))[1] ==
-                      server.https + UPGRADE_ADDRESS)
-            diagnostic = self.certificate_report(server.https)
+            checks["ASTRA-0606"] = self.check_certificate_rejection(server.http + UPGRADE_ADDRESS, secure_address)
 
             recovery = f"http://{server.loopback}/recovery"
             self.browser.navigate(self.frame, recovery)
@@ -264,8 +283,6 @@ class SecureNavigation(FeatureRun):
             require(server.count("landing_get") == 1 and server.count("upgrade_plaintext_get") == 0
                     and server.count("tls_get") == 0,
                     "An insecure target or rejected TLS document received a request")
-            checks["ASTRA-0606"] = {"native_report": diagnostic, "tls_gets": server.count("tls_get"),
-                                    "matching_name_client_hellos": server.count("client_hello")}
             checks["ASTRA-0607"] = {
                 "upgraded_address": server.https + UPGRADE_ADDRESS,
                 "plaintext_fallbacks": server.count("upgrade_plaintext_get"),

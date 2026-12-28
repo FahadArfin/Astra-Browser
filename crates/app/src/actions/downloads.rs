@@ -42,7 +42,11 @@ impl App {
             Some(index) if index == close => return Ok(DownloadDecision::Close),
             Some(2) => {
                 self.refresh_downloads(affected);
-                match waiting::wait(hwnd, &|| self.download_wait_disposition(affected))? {
+                match waiting::wait(
+                    hwnd,
+                    &|| self.download_wait_disposition(affected),
+                    &|| self.refresh_downloads(affected),
+                )? {
                     waiting::Outcome::Idle if !self.pending_downloads(affected) => {
                         if dialog::confirm(
                             hwnd,
@@ -85,8 +89,8 @@ impl App {
     }
 
     fn refresh_downloads(&self, affected: &[u64]) {
-        for id in affected {
-            if let Some(live) = self.live.get(id) {
+        for id in affected.iter().copied().filter(|&id| downloads::active(id)) {
+            if let Some(live) = self.live.get(&id) {
                 downloads::refresh(&live.view.core);
             }
         }

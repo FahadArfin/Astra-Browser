@@ -29,6 +29,10 @@ GWL_STYLE = -16
 WS_EX_TOPMOST = 0x00000008
 WS_EX_NOACTIVATE = 0x08000000
 WS_THICKFRAME = 0x00040000
+WM_MOUSEACTIVATE = 0x0021
+WM_NCLBUTTONDOWN = 0x00A1
+HTCAPTION = 2
+MA_NOACTIVATE = 3
 SWP_NOMOVE = 0x0002
 SWP_NOZORDER = 0x0004
 SWP_NOACTIVATE = 0x0010
@@ -191,6 +195,25 @@ class AutoFloat(smoke.Smoke):
     def topmost(self, hwnd):
         return bool(self.style(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST)
 
+    def companion_mouse_activation(self, hwnd):
+        # Query the native activation policy without sending a mouse click.
+        self.browser.require_owned(hwnd)
+        result = ctypes.c_size_t()
+        flags = smoke.SMTO_BLOCK | smoke.SMTO_ABORTIFHUNG | smoke.SMTO_ERRORONEXIT
+        ctypes.set_last_error(0)
+        if not self.browser.native.send_timeout(
+            hwnd,
+            WM_MOUSEACTIVATE,
+            hwnd,
+            HTCAPTION | (WM_NCLBUTTONDOWN << 16),
+            flags,
+            750,
+            ctypes.byref(result),
+        ):
+            raise smoke.win_error("SendMessageTimeoutW")
+        require(result.value == MA_NOACTIVATE, "Companion accepts mouse activation")
+        return result.value
+
     def resize_companion(self, hwnd):
         user = ctypes.WinDLL("user32", use_last_error=True)
         get_window = smoke.bind(user, "GetWindow", wintypes.HWND, wintypes.HWND, wintypes.UINT)
@@ -335,6 +358,7 @@ class AutoFloat(smoke.Smoke):
                 and result["quality_total_frames"] >= decoded + 3,
             )
             result["frame_after_float"] = latest()
+            result["mouse_activation_result"] = self.companion_mouse_activation(floating)
             result["resize_window_pixels"] = self.resize_companion(floating)
             baseline = latest()
             decoded = result["quality_total_frames"]
@@ -393,13 +417,24 @@ class AutoFloat(smoke.Smoke):
             browser.key(main, 9, smoke.VK_CONTROL)
             floating = self.wait("companion after switching away again", companion)
             browser.post(floating, smoke.WM_CLOSE)
-            self.wait("companion dismissal", lambda: self.windows() == [main])
+            self.wait(
+                "companion dismissal",
+                lambda: self.windows() == [main] and not browser.owns(floating),
+            )
             result["destination_preserved_after_dismissal"] = browser.state(main) == destination
             require(result["destination_preserved_after_dismissal"], "Dismissing PiP changed the selected tab")
             require(self.get_foreground() == main, "Dismissing PiP changed foreground focus")
-            browser.key(main, ord("1"), smoke.VK_CONTROL)
             baseline = latest()
-            self.wait("video resumed before navigation case", lambda: browser.state(main) == playing and latest() > baseline)
+            decoded = result["quality_total_frames"]
+            browser.key(main, ord("1"), smoke.VK_CONTROL)
+            self.wait(
+                "the dismissed companion's document to render in its original tab",
+                lambda: browser.state(main) == playing
+                and self.windows() == [main]
+                and latest() >= baseline + 3
+                and result["quality_total_frames"] >= decoded + 3,
+            )
+            result["frame_after_dismissal_return"] = latest()
             browser.key(main, 9, smoke.VK_CONTROL)
             self.wait("companion before its page navigates", companion)
             self.server.advance.set()

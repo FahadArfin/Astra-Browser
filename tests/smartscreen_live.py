@@ -6,13 +6,16 @@ native Site information dialog with normal Windows policy in effect.
 """
 
 import argparse
+from contextlib import contextmanager
 import ctypes
 import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 
 from features import LB_SETCURSEL, WM_COMMAND
 from isolated_checks import check_desktop
@@ -30,6 +33,53 @@ REQUIRED = "This tab requires SmartScreen reputation checks."
 OVERRIDE = "Windows can override this setting."
 VERDICT = "Astra cannot confirm whether SmartScreen checked this page or whether it is safe."
 DISCLOSURE = "It sends information about sites and downloads it checks to Microsoft."
+NAVIGATION_TITLE = "Astra SmartScreen navigation fixture"
+SITE_CHANGED = "The site changed. Open Site information again."
+
+
+class NavigationHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/":
+            body = f"""<!doctype html><title>{NAVIGATION_TITLE}</title><link rel="icon" href="data:,">
+<script>
+fetch('/destination', {{cache: 'no-store', credentials: 'omit'}}).then(async response => {{
+    if (response.ok) location.assign(await response.text());
+}});
+</script>""".encode("utf-8")
+            content_type = "text/html; charset=utf-8"
+        elif self.path == "/destination":
+            self.server.requested_destination.set()
+            if not self.server.release_destination.wait(12):
+                return self.send_error(408)
+            body = self.server.destination.encode("ascii")
+            content_type = "text/plain; charset=utf-8"
+        else:
+            return self.send_error(404)
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, _format, *_args):
+        pass
+
+
+@contextmanager
+def navigation_fixture(destination):
+    # Only the test controls when the rendered source page may navigate.
+    with ThreadingHTTPServer(("127.0.0.1", 0), NavigationHandler) as server:
+        server.destination = destination
+        server.requested_destination = threading.Event()
+        server.release_destination = threading.Event()
+        worker = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
+        worker.start()
+        try:
+            yield server
+        finally:
+            server.shutdown()
+            worker.join()
 
 
 class SmartScreenRun(OriginRun):
@@ -77,6 +127,10 @@ class SmartScreenRun(OriginRun):
             require(self.browser.state(self.frame) == loaded, "Cancel changed the active document")
             picker = self.open_site_picker(origin)
 
+        lines = self.read_report(picker, origin, loaded)
+        return {"dialog_text": lines, "menu_cancel_checked": cancel_first}
+
+    def read_report(self, picker, origin, loaded):
         require(self.select_row(picker, REPORT_ROW) == REPORT_ROW, "Unexpected SmartScreen action label")
         dialog = self.dialog(REPORT)
         lines = self.detail(dialog).splitlines()
@@ -86,7 +140,35 @@ class SmartScreenRun(OriginRun):
             require(text in message, f"The SmartScreen report omitted {text!r}. Dialog text was {message!r}")
         self.close_dialog(dialog)
         require(self.browser.state(self.frame) == loaded, "Reading the SmartScreen report changed the page")
-        return {"dialog_text": lines, "menu_cancel_checked": cancel_first}
+        return lines
+
+    def stale_picker(self, target):
+        destination = target.url("three")
+        before = target.beacons("three")
+        with navigation_fixture(destination) as source:
+            origin = f"http://127.0.0.1:{source.server_port}"
+            source_url = f"{origin}/"
+            self.browser.navigate(self.frame, source_url)
+            self.wait("the source page to wait for navigation", lambda:
+                      source.requested_destination.is_set() and self.browser.state(self.frame)
+                      == (f"{NAVIGATION_TITLE} — Astra", source_url))
+            picker = self.open_site_picker(origin)
+            source.release_destination.set()
+            self.wait("the destination document to render", lambda: target.beacons("three") > before)
+            require(picker in self.windows(), "The source picker closed before the stale action could be selected")
+            require(self.select_row(picker, REPORT_ROW) == REPORT_ROW, "Unexpected SmartScreen action label")
+            self.wait("the stale picker to close", lambda: picker not in self.windows())
+            changed = self.dialog(SITE)
+            require(self.detail(changed).strip() == SITE_CHANGED, "The stale SmartScreen action was not rejected")
+            require(not any(self.title(hwnd) == REPORT for hwnd in self.windows()),
+                    "The stale picker opened a SmartScreen report")
+            self.close_dialog(changed)
+
+        loaded = ("Astra Fixture Three — Astra", destination)
+        self.wait("the destination page to become active", lambda: self.browser.state(self.frame) == loaded)
+        target_origin = f"http://127.0.0.1:{target.server_port}"
+        lines = self.read_report(self.open_site_picker(target_origin), target_origin, loaded)
+        return {"source_origin": origin, "destination_report": lines, "stale_action_message": SITE_CHANGED}
 
     def run(self, second, *, private, checks):
         suffix = " Private" if private else ""
@@ -102,6 +184,7 @@ class SmartScreenRun(OriginRun):
                 self.wait("a fresh second tab", lambda:
                           self.browser.state(self.frame) == ("New tab — Astra", ""))
                 checks["second_tab"] = self.report_on(second, "two", suffix)
+                checks["cross_origin_while_picker_open"] = self.stale_picker(second)
         finally:
             try:
                 self.dismiss_dialogs()

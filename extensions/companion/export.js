@@ -18,6 +18,7 @@ const searchEngineInput = document.getElementById('search-engine');
 const homePageInput = document.getElementById('home-page');
 const download = document.getElementById('download');
 const status = document.getElementById('status');
+const pendingDownloads = new Map();
 
 document.getElementById('introduction').textContent =
   `Export this ${browserName} profile. To export another profile, switch to it in ${browserName} and reopen Astra Migration.`;
@@ -30,19 +31,34 @@ function showStatus(message, state) {
   status.dataset.state = state;
 }
 
+function releaseDownload(objectUrl) {
+  const timer = pendingDownloads.get(objectUrl);
+  if (timer === undefined) return;
+  pendingDownloads.delete(objectUrl);
+  clearTimeout(timer);
+  URL.revokeObjectURL(objectUrl);
+}
+
+window.addEventListener('pagehide', () => {
+  for (const objectUrl of pendingDownloads.keys()) releaseDownload(objectUrl);
+});
+
 function downloadSession(file) {
-  const objectUrl = URL.createObjectURL(file);
   const date = new Date().toISOString().replace(/[:.]/g, '-');
   const link = document.createElement('a');
-  link.href = objectUrl;
   link.download = `astra-${source}-${date}.json`;
   link.hidden = true;
-  document.body.append(link);
+  const objectUrl = URL.createObjectURL(file);
+  pendingDownloads.set(objectUrl, setTimeout(() => releaseDownload(objectUrl), 30_000));
   try {
+    link.href = objectUrl;
+    document.body.append(link);
     link.click();
+  } catch (error) {
+    releaseDownload(objectUrl);
+    throw error;
   } finally {
     link.remove();
-    setTimeout(() => URL.revokeObjectURL(objectUrl), 30_000);
   }
 }
 
@@ -75,9 +91,9 @@ windowScope.addEventListener('change', async () => {
   windowChoices.hidden = !choosing;
   download.disabled = choosing;
   showStatus('', '');
+  windowList.replaceChildren();
   if (!choosing) return;
 
-  windowList.replaceChildren();
   windowMessage.textContent = 'Finding open windows…';
   try {
     const windows = await listExportWindows(chrome, source);

@@ -114,6 +114,33 @@ fn site_cue_changed(before: &Tab, after: &Tab) -> bool {
         .is_some_and(|origin| crate::browser::has_serialized_origin(&after.url, origin))
 }
 
+// Tab labels use the address only while the page has no title. Compact
+// tabs can still use the site's initial, and split headers include the path.
+fn tab_visuals_changed(before: &Tab, after: &Tab, site_changed: bool, split_header: bool) -> bool {
+    if before.title != after.title
+        || before.pinned != after.pinned
+        || before.group != after.group
+        || before.loading != after.loading
+        || before.failed != after.failed
+        || before.sleeping != after.sleeping
+        || before.discarded != after.discarded
+        || before.muted != after.muted
+        || before.audio != after.audio
+    {
+        return true;
+    }
+
+    before.url != after.url
+        && (site_changed
+            || after.title.trim().is_empty()
+            || (split_header
+                && address_through_path(&before.url) != address_through_path(&after.url)))
+}
+
+fn address_through_path(url: &str) -> &str {
+    url.find(['?', '#']).map_or(url, |end| &url[..end])
+}
+
 pub fn register() -> Result<(), String> {
     unsafe {
         InitCommonControlsEx(&INITCOMMONCONTROLSEX {
@@ -169,6 +196,31 @@ fn monitor_info(monitor: HMONITOR) -> Option<MONITORINFO> {
         ..Default::default()
     };
     (unsafe { GetMonitorInfoW(monitor, &mut info) } != 0).then_some(info)
+}
+
+unsafe fn fullscreen_monitor_bounds(hwnd: HWND, suggested: Option<&RECT>) -> Option<RECT> {
+    // The frame style reflects fullscreen immediately, including nested
+    // window messages while entering or leaving it.
+    if GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_OVERLAPPEDWINDOW != 0 || IsIconic(hwnd) != 0 {
+        return None;
+    }
+    let monitor = match suggested {
+        Some(bounds) => MonitorFromRect(bounds, MONITOR_DEFAULTTONEAREST),
+        None => MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+    };
+    monitor_info(monitor).map(|info| info.rcMonitor)
+}
+
+unsafe fn place_window_rect(hwnd: HWND, r: RECT, flags: u32) {
+    SetWindowPos(
+        hwnd,
+        null_mut(),
+        r.left,
+        r.top,
+        r.right - r.left,
+        r.bottom - r.top,
+        flags,
+    );
 }
 
 fn fit(bounds: [i32; 4], work: RECT, dpi: u32, floating: bool) -> [i32; 4] {
@@ -481,14 +533,21 @@ impl Snapshot {
     fn changed_controls(&self, previous: &Self, mut redraw: impl FnMut(Action)) {
         debug_assert!(Rc::ptr_eq(&self.layout, &previous.layout));
         for (old, new) in previous.window.tabs.iter().zip(&self.window.tabs) {
-            if old != new
-                || self.site_muted_tabs.contains(&new.id)
-                    != previous.site_muted_tabs.contains(&old.id)
-            {
+            let mute_changed = self.site_muted_tabs.contains(&new.id)
+                != previous.site_muted_tabs.contains(&old.id);
+            if old == new && !mute_changed {
+                continue;
+            }
+
+            let active = new.id == self.window.active;
+            let split_header =
+                self.layout.second.is_some() && (active || self.window.split == Some(new.id));
+            let site_changed = site_cue_changed(old, new);
+            if mute_changed || tab_visuals_changed(old, new, site_changed, split_header) {
                 redraw(Action::Select(new.id));
-                if new.id == self.window.active && site_cue_changed(old, new) {
-                    redraw(Action::SiteInfo);
-                }
+            }
+            if active && site_changed {
+                redraw(Action::SiteInfo);
             }
         }
     }
@@ -653,6 +712,12 @@ fn host(hwnd: HWND) -> Option<Rc<Host>> {
     HOSTS.with(|hosts| hosts.borrow().get(&hwnd).cloned())
 }
 
+pub(super) fn popup_address_colors(hwnd: HWND) -> Option<(u32, u32)> {
+    let state = host(hwnd)?;
+    let view = state.view.borrow();
+    Some(ui::address_colors(&view.as_ref()?.settings))
+}
+
 pub struct Frame {
     pub hwnd: HWND,
     pub edit: HWND,
@@ -668,7 +733,11 @@ pub struct Frame {
 
 impl Frame {
     pub(super) fn address_paint_summary(&self) -> String {
-        self.host.address_paint.get().summary()
+        format!(
+            "{}\n{}",
+            self.host.address_paint.get().summary(),
+            self.host.preview.paint_summary()
+        )
     }
 
     pub fn new(
@@ -1193,15 +1262,7 @@ impl Frame {
                 }
                 let style = GetWindowLongW(self.hwnd, GWL_STYLE) as u32;
                 SetWindowLongW(self.hwnd, GWL_STYLE, (style & !WS_OVERLAPPEDWINDOW) as i32);
-                SetWindowPos(
-                    self.hwnd,
-                    null_mut(),
-                    r.left,
-                    r.top,
-                    r.right - r.left,
-                    r.bottom - r.top,
-                    flags,
-                );
+                place_window_rect(self.hwnd, r, flags);
             }
         }
     }
@@ -1535,7 +1596,7 @@ fn dormant_tab_tooltip_text(id: u64, view: &Snapshot, private: bool) -> Option<S
 
 fn tooltip_text(action: Action, view: &Snapshot) -> Option<String> {
     let w = &view.window;
-    let name = match action {
+    match action {
         Action::Select(_) => return None, // Tab tips are only registered on tab-strip hits.
         Action::ToggleGroup(id) => {
             let group = w.groups.iter().find(|g| g.id == id)?;
@@ -1546,6 +1607,18 @@ fn tooltip_text(action: Action, view: &Snapshot) -> Option<String> {
             };
             return Some(format!("{verb} group · {}", label(&group.name)));
         }
+        Action::SiteInfo => return Some(ui::site_tooltip(w.active_tab())),
+        _ => {}
+    }
+    let name = control_label(action, view)?;
+    Some(match model::shortcuts::display(action, &view.settings) {
+        Some(key) => format!("{name}  ({key})"),
+        None => name.into(),
+    })
+}
+
+fn control_label(action: Action, view: &Snapshot) -> Option<&'static str> {
+    Some(match action {
         Action::Close(_) => "Close tab",
         Action::Back => "Back",
         Action::Forward => "Forward",
@@ -1554,11 +1627,10 @@ fn tooltip_text(action: Action, view: &Snapshot) -> Option<String> {
         Action::Home => "Home",
         Action::Bookmarks => "Bookmarks",
         Action::Bookmark => "Bookmark this page",
-        Action::SiteInfo => return Some(ui::site_tooltip(w.active_tab())),
         Action::Menu => "Astra menu",
         Action::Downloads => "Downloads",
         Action::Split => {
-            if w.split.is_some() {
+            if view.window.split.is_some() {
                 "Exit split view"
             } else {
                 "Split view"
@@ -1583,10 +1655,6 @@ fn tooltip_text(action: Action, view: &Snapshot) -> Option<String> {
             }
         }
         _ => return None,
-    };
-    Some(match model::shortcuts::display(action, &view.settings) {
-        Some(key) => format!("{name}  ({key})"),
-        None => name.into(),
     })
 }
 
@@ -2067,6 +2135,13 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     ) {
         state.preview.cancel(hwnd);
     }
+    if matches!(msg, WM_MOVE | WM_SIZE | WM_DPICHANGED)
+        && state.caption_hover.get() == HTMAXBUTTON
+        && state.caption_pressed.get() == 0
+    {
+        // Require a fresh pointer move before a relocated maximize button can show Snap.
+        caption::highlight(hwnd, &state, &view, 0);
+    }
     match msg {
         drop_links::CONFIRM => drop_links::confirm(hwnd, &state, wid),
         WM_NCHITTEST => return caption::hit(hwnd, &view, p) as LRESULT,
@@ -2197,19 +2272,12 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         WM_DPICHANGED if lp != 0 => {
             state.resize.request(wid, true);
-            let r = *(lp as *const RECT);
+            let suggested = *(lp as *const RECT);
             // The native move/size loop can defer app sync until the drag ends.
             // Update the EDIT font before WM_SIZE lays out its new bounds.
             state.scale_edit((wp & 0xffff) as u32);
-            SetWindowPos(
-                hwnd,
-                null_mut(),
-                r.left,
-                r.top,
-                r.right - r.left,
-                r.bottom - r.top,
-                NO_REORDER,
-            );
+            let bounds = fullscreen_monitor_bounds(hwnd, Some(&suggested)).unwrap_or(suggested);
+            place_window_rect(hwnd, bounds, NO_REORDER);
             resize();
         }
         WM_MOVE => state.resize.request(wid, true),
@@ -2228,6 +2296,12 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_DISPLAYCHANGE => {
             state.resize.display_changed();
             state.transitions.invalidate_preferences(hwnd, layout);
+            if let Some(bounds) = fullscreen_monitor_bounds(hwnd, None) {
+                let mut current = RECT::default();
+                if GetWindowRect(hwnd, &mut current) != 0 && !same_rect(current, bounds) {
+                    place_window_rect(hwnd, bounds, NO_REORDER);
+                }
+            }
             resize();
         }
         WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED | WM_DWMCOMPOSITIONCHANGED => {
@@ -2665,15 +2739,17 @@ mod tests {
     }
 
     #[test]
-    fn cursor_rewrites_refresh_the_address_without_repainting_the_site_cue() {
+    fn titled_feed_cursor_rewrites_refresh_the_address_without_repainting_controls() {
         let mut session = model::Session::default();
         session.new_window("https://feed.test:8443/articles?cursor=1".into());
         let mut window = session.windows.remove(0);
         window.tabs[0].title = "Feed".into();
+        window.tabs[0].scroll = 1600;
         let settings = Settings::default();
         let geometry = (1280, 820, 96, false);
         let before = Snapshot::new(&window, &settings, geometry, None);
         window.tabs[0].url = "https://feed.test:8443/articles?cursor=2".into();
+        window.tabs[0].scroll = 0;
         let after = Snapshot::new(&window, &settings, geometry, Some(&before));
         let old_tab = before.window.active_tab();
         let new_tab = after.window.active_tab();
@@ -2683,7 +2759,7 @@ mod tests {
         assert_eq!(new_tab.url, window.tabs[0].url);
         let mut controls = Vec::new();
         after.changed_controls(&before, |action| controls.push(action));
-        assert_eq!(controls, [Action::Select(window.active)]);
+        assert!(controls.is_empty());
 
         let mut changed = new_tab.clone();
         changed.failed = true;
@@ -2693,6 +2769,53 @@ mod tests {
         assert!(site_cue_changed(new_tab, &changed));
         changed.url = "https://feed.test:8443@other.test/articles".into();
         assert!(site_cue_changed(new_tab, &changed));
+    }
+
+    #[test]
+    fn cursor_rewrites_repaint_untitled_tab_address_fallback() {
+        let mut session = model::Session::default();
+        session.new_window("https://feed.test/articles?cursor=1".into());
+        let mut window = session.windows.remove(0);
+        let settings = Settings::default();
+        let before = Snapshot::new(&window, &settings, (1280, 820, 96, false), None);
+        window.tabs[0].url = "https://feed.test/articles?cursor=2".into();
+        let after = Snapshot::new(&window, &settings, before.geometry, Some(&before));
+        let mut controls = Vec::new();
+        after.changed_controls(&before, |action| controls.push(action));
+
+        assert_eq!(controls, [Action::Select(window.active)]);
+    }
+
+    #[test]
+    fn split_feed_cursor_rewrites_repaint_only_when_the_displayed_path_changes() {
+        let mut session = model::Session::default();
+        let wid = session.new_window("https://feed.test/articles?cursor=1".into());
+        let other = session.new_tab(wid, "https://feed.test/other#start".into(), false);
+        let mut window = session.windows.remove(0);
+        window.split = Some(other);
+        window.tabs[0].title = "Feed".into();
+        window.tabs[1].title = "Other".into();
+        let settings = Settings::default();
+        let before = Snapshot::new(&window, &settings, (1280, 820, 96, false), None);
+        assert!(before.layout.second.is_some());
+
+        window.tabs[0].url = "https://feed.test/articles?cursor=2#page".into();
+        window.tabs[1].url = "https://feed.test/other#next".into();
+        let cursor = Snapshot::new(&window, &settings, before.geometry, Some(&before));
+        let mut controls = Vec::new();
+        cursor.changed_controls(&before, |action| controls.push(action));
+        assert!(controls.is_empty());
+
+        window.tabs[1].url = "https://feed.test/favorites#next".into();
+        let path = Snapshot::new(&window, &settings, cursor.geometry, Some(&cursor));
+        path.changed_controls(&cursor, |action| controls.push(action));
+        assert_eq!(controls, [Action::Select(other)]);
+
+        window.tabs[0].url = "https://other.test/articles?cursor=2#page".into();
+        let site = Snapshot::new(&window, &settings, path.geometry, Some(&path));
+        controls.clear();
+        site.changed_controls(&path, |action| controls.push(action));
+        assert_eq!(controls, [Action::Select(window.active), Action::SiteInfo]);
     }
 
     #[test]

@@ -25,6 +25,11 @@ pub struct Layout {
 }
 
 impl Layout {
+    /// Tabs eligible for this strip that do not fit in its current layout.
+    pub fn hidden_tab_count(&self) -> usize {
+        self.hidden
+    }
+
     /// Nested buttons (close, group, site information) precede their parent.
     pub fn hit(&self, x: i32, y: i32) -> Option<Action> {
         self.hits.iter().find_map(|(r, a)| {
@@ -289,18 +294,28 @@ pub fn layout(
     let d = |n| px(n, dpi);
     let mut l = Layout::default();
     let active = w.active_tab();
+    let second = w.split.filter(|_| !fullscreen).and_then(|id| {
+        w.tabs
+            .iter()
+            .find(|t| t.id == id && t.id != w.active && t.workspace == w.workspace)
+    });
+    let split_gap = d(6);
     if !fullscreen {
         let top = if s.vertical {
             0
         } else {
             d(if s.compact { 34 } else { 40 })
         };
+        let expanded_sidebar = d(if s.compact { 200 } else { 228 });
+        // A wider tab strip should leave room for two narrow page viewports.
+        let split_needs_space =
+            second.is_some() && width - expanded_sidebar - split_gap < 2 * d(320);
         let left = if !s.vertical {
             0
-        } else if s.collapsed || width < d(670) {
+        } else if s.collapsed || width < d(670) || split_needs_space {
             d(if s.compact { 42 } else { 48 })
         } else {
-            d(if s.compact { 200 } else { 228 })
+            expanded_sidebar
         };
         l.toolbar = rect(left, top, width, top + d(if s.compact { 40 } else { 46 }));
         let row = if s.vertical {
@@ -348,23 +363,17 @@ pub fn layout(
         width,
         height,
     );
-    let second = w.split.and_then(|id| {
-        w.tabs
-            .iter()
-            .find(|t| t.id == id && t.id != w.active && t.workspace == w.workspace)
-    });
-    if let Some(tab) = second.filter(|_| !fullscreen && width - l.content.left > d(16)) {
-        let gap = d(6);
-        let mid = (width + l.content.left - gap) / 2;
+    if let Some(tab) = second.filter(|_| width - l.content.left > d(16)) {
+        let mid = (width + l.content.left - split_gap) / 2;
         l.content.right = mid;
         let top = l.content.top;
         l.content.top = (top + d(if s.compact { 24 } else { 28 })).min(height);
         let left = rect(l.content.left, top, mid, l.content.top);
-        let right = rect(mid + gap, top, width, l.content.top);
+        let right = rect(mid + split_gap, top, width, l.content.top);
         l.headers = Some([left, right]);
         l.add(left, Action::Select(w.active));
         l.add(right, Action::Select(tab.id));
-        let pane = rect(mid + gap, l.content.top, width, height);
+        let pane = rect(mid + split_gap, l.content.top, width, height);
         l.second = Some(pane);
         if tab.url.is_empty() {
             let x = (pane.left + pane.right) / 2;
@@ -562,6 +571,53 @@ mod tests {
     }
 
     #[test]
+    fn web_panes_stay_outside_native_chrome() {
+        let mut w = window(2);
+        for split in [None, Some(1)] {
+            w.split = split;
+            for (vertical, collapsed) in [(false, false), (true, false), (true, true)] {
+                for compact in [false, true] {
+                    let s = Settings {
+                        vertical,
+                        collapsed,
+                        compact,
+                        ..Default::default()
+                    };
+                    for dpi in [96, 120, 144, 192] {
+                        for (width, height) in [(312, 232), (670, 580), (1280, 720)] {
+                            let l = layout(px(width, dpi), px(height, dpi), dpi, &w, &s, false);
+                            assert_eq!(l.second.is_some(), split.is_some());
+                            assert!(l.address.right > l.address.left);
+                            assert!(l.address.bottom > l.address.top);
+
+                            // Both panes have live documents, so every hit belongs to native chrome.
+                            let chrome = l
+                                .hits
+                                .iter()
+                                .map(|(bounds, _)| bounds)
+                                .chain(l.controls.iter().map(|(bounds, _)| bounds))
+                                .chain([&l.address, &l.drag, &l.toolbar, &l.caption_backdrop]);
+                            for pane in Some(l.content).into_iter().chain(l.second) {
+                                assert!(pane.left < pane.right && pane.top < pane.bottom);
+                                for bounds in chrome.clone() {
+                                    assert!(
+                                        bounds.left.max(pane.left) >= bounds.right.min(pane.right)
+                                            || bounds.top.max(pane.top)
+                                                >= bounds.bottom.min(pane.bottom),
+                                        "web pane overlaps native chrome at {width}x{height} DIP, \
+                                         DPI {dpi}, vertical={vertical}, collapsed={collapsed}, \
+                                         compact={compact}, split={split:?}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn fullscreen_and_split_bounds_preserve_site_content() {
         let mut w = window(2);
         let s = Settings::default();
@@ -614,6 +670,49 @@ mod tests {
             ),
             Some(Action::Select(1))
         );
+    }
+
+    #[test]
+    fn vertical_split_collapses_the_sidebar_until_both_panes_have_room() {
+        let mut w = window(2);
+        for dpi in [96, 120, 144, 168, 192] {
+            let d = |n| px(n, dpi);
+            for compact in [false, true] {
+                let mut s = Settings {
+                    vertical: true,
+                    compact,
+                    ..Default::default()
+                };
+                let expanded = d(if compact { 200 } else { 228 });
+                let collapsed = d(if compact { 42 } else { 48 });
+                let threshold = expanded + d(6) + 2 * d(320);
+                w.split = Some(1);
+                for (width, sidebar) in [
+                    (d(720), collapsed),
+                    (threshold - 1, collapsed),
+                    (threshold, expanded),
+                ] {
+                    let l = layout(width, d(720), dpi, &w, &s, false);
+                    let second = l.second.expect("show both tabs");
+                    assert_eq!(l.content.left, sidebar);
+                    assert!(l.content.right - l.content.left >= d(320));
+                    assert!(second.right - second.left >= d(320));
+                    assert_eq!(second.left - l.content.right, d(6));
+                    hit_center(&l, Action::Select(2));
+                    hit_center(&l, Action::SearchTabs);
+                }
+
+                s.collapsed = true;
+                let l = layout(threshold, d(720), dpi, &w, &s, false);
+                assert_eq!(l.content.left, collapsed);
+
+                s.collapsed = false;
+                w.split = Some(w.active);
+                let l = layout(d(720), d(720), dpi, &w, &s, false);
+                assert_eq!(l.content.left, expanded);
+                assert!(l.second.is_none());
+            }
+        }
     }
 
     #[test]

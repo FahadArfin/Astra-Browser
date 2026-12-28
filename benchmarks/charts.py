@@ -50,6 +50,7 @@ DISPLAY_UNITS = {
 METRIC_LABELS = {
     "private_ws_bytes": "Private working set",
     "unique_tree_ws_bytes": "Unique process-tree working set",
+    "unique_tree_ws_lower_bound_bytes": "Process-tree working set lower bound (sampled private pages)",
     "private_commit_bytes": "Private committed memory",
     "dedicated_vram_bytes": "Dedicated VRAM",
     "dedicated_vram_lower_bound_bytes": "Dedicated VRAM lower bound",
@@ -61,6 +62,7 @@ METRIC_LABELS = {
     "video_decode_percent": "Video decoder utilization",
     "video_codec_percent": "Video codec utilization",
     "startup_window_ms": "Time to visible browser window",
+    "startup_first_frame_ms": "Time to first visible fixture frame beacon",
     "video_frame_interval_p95_ms": "95th-percentile video frame interval",
     "memory_growth_bytes_per_min": "Memory growth",
     "memory_recovered_bytes": "Memory recovered",

@@ -12,12 +12,15 @@ from ctypes import wintypes
 import hashlib
 import json
 from pathlib import Path
+import re
 import sqlite3
 import subprocess
 import sys
 import time
 
 from performance_settings import (
+    CB_ERR,
+    CB_SELECTSTRING,
     PERFORMANCE_CHECKBOXES,
     START_FRESH,
     WM_COMMAND,
@@ -56,12 +59,37 @@ def pixels(dip, dpi):
     return (dip * dpi + 48) // 96
 
 
+
+def preview_counters(report):
+    pattern = r"Native tab preview +Direct2D hardware submissions ([0-9]+) · GDI fallbacks ([0-9]+)"
+    matches = [match for line in report.splitlines() if (match := re.fullmatch(pattern, line))]
+    if len(matches) != 1:
+        raise SmokeFailure("The GPU report must identify one native preview painter")
+    return tuple(map(int, matches[0].groups()))
+
+
+def assert_preview_renderer(before, after, renderer):
+    submissions, fallbacks = (end - start for start, end in zip(before, after))
+    expected = submissions > 0 if renderer == "hardware" else submissions == 0
+    if not expected or fallbacks != 0:
+        raise SmokeFailure(
+            f"Expected {renderer} preview paint, observed {submissions} new hardware "
+            f"submissions and {fallbacks} new fallbacks"
+        )
+    return {"hardware_submissions": submissions, "gdi_fallbacks": fallbacks}
+
+
 class PreviewBrowser(SettingsBrowser):
     def __init__(self, exe, profile, out, port):
         u = ctypes.WinDLL("user32", use_last_error=True)
         hwnd, point = wintypes.HWND, wintypes.POINT
         boolean, integer, uint = wintypes.BOOL, ctypes.c_int, wintypes.UINT
         self.get_dpi = bind(u, "GetDpiForWindow", uint, hwnd)
+        gdi = ctypes.WinDLL("gdi32", use_last_error=True)
+        dc = wintypes.HDC
+        self.screen_dc = bind(u, "GetDC", dc, hwnd)
+        self.release_screen_dc = bind(u, "ReleaseDC", integer, hwnd, dc)
+        self.screen_pixel = bind(gdi, "GetPixel", wintypes.DWORD, dc, integer, integer)
         self.client_rect = bind(
             u, "GetClientRect", boolean, hwnd, ctypes.POINTER(wintypes.RECT)
         )
@@ -186,6 +214,25 @@ class PreviewBrowser(SettingsBrowser):
             None,
         )
 
+    def visible_thumbnail(self, hwnd):
+        bounds = self.rect(hwnd, client=True)
+        # Sample only the middle of the fixture's thumbnail inside its owned
+        # popup. The desktop DC observes its presented pixels, not WM_PRINTCLIENT.
+        center = wintypes.POINT(bounds.right // 2, bounds.bottom * 3 // 5)
+        if not self.to_screen(hwnd, ctypes.byref(center)):
+            raise win_error("ClientToScreen")
+        dc = self.screen_dc(None)
+        if not dc:
+            raise win_error("GetDC")
+        try:
+            return [
+                self.screen_pixel(dc, center.x + dx, center.y + dy)
+                for dy in (-8, 0, 8)
+                for dx in (-8, 0, 8)
+            ]
+        finally:
+            self.release_screen_dc(None, dc)
+
     def request_menu_preview(self, frame):
         _, screen = self.target(frame)
         self.post(frame, WM_CONTEXTMENU, frame, mouse_coordinates((screen.x, screen.y)))
@@ -208,7 +255,7 @@ class PreviewBrowser(SettingsBrowser):
             self.key(menu, VK_ESCAPE)
 
 
-def verify(browser, fixture, profile, out, evidence, use_menu):
+def verify(browser, fixture, profile, out, evidence, use_menu, visible_renderer):
     browser.click_task(browser.dialog("Astra setup"), START_FRESH)
     frame = browser.wait(
         "native address edit",
@@ -216,6 +263,14 @@ def verify(browser, fixture, profile, out, evidence, use_menu):
             (hwnd for hwnd in browser.frames() if browser.address(hwnd)), None
         ),
     )
+    if visible_renderer:
+        expected_mode = "Performance" if visible_renderer == "hardware" else "Balanced"
+        dialog, mode, _ = browser.performance()
+        browser.send(mode, CB_SELECTSTRING, CB_ERR, ctypes.create_unicode_buffer(expected_mode))
+        assert_equal(browser.mode(mode), expected_mode, "Preview performance mode")
+        browser.post(dialog, WM_COMMAND, IDOK)
+        browser.wait("settings dialog closing", lambda: dialog not in browser.owned_windows())
+        evidence["performance_mode"] = expected_mode
     one = ("Astra Fixture One \u2014 Astra", fixture.url("one"))
     two = ("Astra Fixture Two \u2014 Astra", fixture.url("two"))
 
@@ -265,6 +320,8 @@ def verify(browser, fixture, profile, out, evidence, use_menu):
         info = browser.dialog("GPU and memory")
         summary = browser.edit_text(browser.control(info, 100))
         evidence["memory_before_preview"] = summary.splitlines()[:6]
+        if visible_renderer:
+            counters_before = preview_counters(summary)
         browser.post(info, WM_CLOSE)
         browser.wait(
             "memory dialog closing", lambda: info not in browser.owned_windows()
@@ -308,6 +365,19 @@ def verify(browser, fixture, profile, out, evidence, use_menu):
                 browser.hover(frame)
                 last_hover = time.monotonic()
             return None
+        if visible_renderer:
+            pixels_on_screen = browser.visible_thumbnail(hwnd)
+            expected_rgb = PAGES["two"]
+            matched = sum(
+                sample != 0xFFFFFFFF and all(
+                    abs(((sample >> (8 * channel)) & 255) - wanted) <= 8
+                    for channel, wanted in enumerate(expected_rgb)
+                )
+                for sample in pixels_on_screen
+            )
+            evidence["visible_thumbnail_pixels"] = {"matching": matched, "sampled": 9}
+            if matched < 8:
+                return None
         image = browser.capture(hwnd, PW_RENDERFULLCONTENT)
         assert_equal(
             (image.width, image.height), expected, "Native preview capture size"
@@ -333,6 +403,15 @@ def verify(browser, fixture, profile, out, evidence, use_menu):
             raise win_error("Restore owned frame order")
         browser.post(hwnd, WM_CLOSE)
         browser.wait("the preview popup to close", lambda: not browser.popup(frame))
+        if visible_renderer:
+            browser.key(frame, ord("G"), VK_CONTROL, VK_SHIFT)
+            info = browser.dialog("GPU and memory")
+            counters_after = preview_counters(browser.edit_text(browser.control(info, 100)))
+            evidence["preview_renderer_delta"] = assert_preview_renderer(
+                counters_before, counters_after, visible_renderer
+            )
+            browser.post(info, WM_CLOSE)
+            browser.wait("memory dialog closing", lambda: info not in browser.owned_windows())
     else:
         browser.scalar(frame, WM_MOUSELEAVE)
         browser.position(frame, original.left, original.top)
@@ -395,7 +474,13 @@ def main():
     parser.add_argument(
         "--menu", action="store_true", help="invoke the native tab context menu"
     )
+    parser.add_argument(
+        "--visible-renderer", choices=("hardware", "gdi"),
+        help="require on-screen thumbnail pixels and the expected renderer counters",
+    )
     args = parser.parse_args()
+    if args.visible_renderer and not args.menu:
+        parser.error("--visible-renderer requires --menu to keep the fixture frame visible")
     exe, out = args.exe.resolve(), args.out.resolve()
     if sys.platform != "win32" or not exe.is_file():
         parser.error(
@@ -413,7 +498,7 @@ def main():
             profile = workspace / "data"
             browser = PreviewBrowser(exe, profile, out, fixture.server_port)
             try:
-                verify(browser, fixture, profile, out, report, args.menu)
+                verify(browser, fixture, profile, out, report, args.menu, args.visible_renderer)
             finally:
                 browser.cleanup()
         report["status"] = "passed"

@@ -3,6 +3,7 @@ mod planes;
 #[cfg(test)]
 mod tests;
 
+use super::hdr::DesktopSource;
 use planes::Family::{Rgb, Yuv};
 use std::{
     cell::OnceCell,
@@ -43,7 +44,16 @@ struct OutputKey {
     rotation: DXGI_MODE_ROTATION,
     bits: u32,
     space: DXGI_COLOR_SPACE_TYPE,
+    source: Option<DesktopSource>,
     planes: Option<planes::Limits>,
+    composition: Option<u32>,
+}
+
+pub(super) struct Display<'a> {
+    pub(super) signal: Option<(LUID, &'a DXGI_OUTPUT_DESC1)>,
+    pub(super) source: Option<DesktopSource>,
+    pub(super) composition: Option<u32>,
+    pub(super) requesting: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -136,8 +146,8 @@ struct Device {
     _runtime: Runtime,
 }
 
-// Cache even a failed creation for this adapter's output loop. Only outputs
-// that report overlay support and expose per-format queries need a device.
+// Cache even a failed creation for this adapter's output loop. Only eligible
+// outputs that expose per-format queries need a device.
 pub(super) struct Probe<'a> {
     adapter: &'a IDXGIAdapter1,
     device: OnceCell<Option<Device>>,
@@ -219,17 +229,17 @@ impl<'a> Probe<'a> {
         &self,
         output: &IDXGIOutput,
         extended: Option<&IDXGIOutput6>,
-        signal: Option<(LUID, &DXGI_OUTPUT_DESC1)>,
+        display: Display<'_>,
         line: &mut String,
     ) {
         // The desktop signal query already acquired Output6 on modern systems.
         // Its inherited interfaces cover all three overlay queries.
         if let Some(o) = extended {
-            self.append_formats(o, Some(o), signal, line);
+            self.append_formats(o, Some(o), display, line);
         } else if let Ok(o) = output.cast::<IDXGIOutput4>() {
-            self.append_formats(&o, Some(&o), None, line);
+            self.append_formats(&o, Some(&o), display, line);
         } else if let Ok(o) = output.cast::<IDXGIOutput3>() {
-            self.append_formats(&o, None, None, line);
+            self.append_formats(&o, None, display, line);
         } else {
             let support = match output.cast::<IDXGIOutput2>() {
                 Ok(o) if unsafe { o.SupportsOverlays() }.as_bool() => "yes",
@@ -247,13 +257,20 @@ impl<'a> Probe<'a> {
         &self,
         output: &IDXGIOutput3,
         color_output: Option<&IDXGIOutput4>,
-        signal: Option<(LUID, &DXGI_OUTPUT_DESC1)>,
+        display: Display<'_>,
         line: &mut String,
     ) {
+        let Display {
+            signal,
+            source,
+            composition,
+            requesting,
+        } = display;
         let supported = unsafe { output.SupportsOverlays() }.as_bool();
         // The DXGI boolean is specific to the primary adapter. Query the
         // desktop source limits independently, even when DXGI returns false.
-        let planes = signal.and_then(|(adapter, desc)| planes::limits(adapter, &desc.DeviceName));
+        let planes =
+            signal.and_then(|(adapter, desc)| planes::limits(adapter, &desc.DeviceName, source));
         let key = signal.and_then(|(adapter, desc)| {
             (!desc.Monitor.0.is_null()).then_some(OutputKey {
                 adapter,
@@ -262,10 +279,12 @@ impl<'a> Probe<'a> {
                 rotation: desc.Rotation,
                 bits: desc.BitsPerColor,
                 space: desc.ColorSpace,
+                source,
                 planes,
+                composition,
             })
         });
-        let skip = planes::format_probe_skip(planes, supported);
+        let skip = planes::format_probe_skip(planes, supported, requesting);
         let cached = key.and_then(|key| recent(key, skip.is_none()));
         let support = if supported { "yes" } else { "no" };
         let _ = write!(
@@ -273,6 +292,11 @@ impl<'a> Probe<'a> {
             "\r\n    DXGI primary-adapter overlay check • {support}"
         );
         if let Some(limits) = planes {
+            if signal
+                .is_some_and(|(adapter, _)| source.is_some_and(|source| source.adapter != adapter))
+            {
+                line.push_str("\r\n    Desktop source plane limits queried on a different adapter than the DXGI output");
+            }
             limits.append(line);
         } else {
             line.push_str("\r\n    Desktop source plane limits unavailable");

@@ -22,6 +22,8 @@ PERFORMANCE_PANE = 2
 TAB_CONTROL = 100
 MEMORY_MODE = 130
 SLEEP_DELAY = 131
+MEMORY_TARGET = 132
+SLEEP_EXCLUSIONS = 133
 PERFORMANCE_CHECKBOXES = {"tab_previews": 134, "release_sleepers": 135}
 START_FRESH = 101
 TCM_GETCURSEL = 0x130B
@@ -34,6 +36,14 @@ CB_SELECTSTRING = 0x014D
 CB_ERR = ctypes.c_size_t(-1).value
 TARGET_MODE = "Maximum Memory Savings"
 TARGET_DELAY = "5"
+TARGET_MEMORY = "3072"
+EXCLUSION_INPUT = "\r\n".join((
+    "*.EXAMPLE.ORG.",
+    "https://media.example.net:8443/player",
+    "bücher.example",
+    "example.org",
+))
+EXPECTED_EXCLUSIONS = ["example.org", "media.example.net", "xn--bcher-kva.example"]
 
 
 class SettingsBrowser(WizardBrowser):
@@ -64,7 +74,17 @@ class SettingsBrowser(WizardBrowser):
             self.scalar(tabs, WM_LBUTTONDOWN, 1, point)
             self.scalar(tabs, WM_LBUTTONUP, 0, point)
         assert_equal(self.scalar(tabs, TCM_GETCURSEL), PERFORMANCE_PANE, "Native tab selection")
-        return dialog, self.control(dialog, MEMORY_MODE), self.control(dialog, SLEEP_DELAY)
+        return dialog
+
+    def preferences(self, dialog):
+        return {
+            "mode": self.mode(self.control(dialog, MEMORY_MODE)),
+            "sleep_minutes": int(self.edit_text(self.control(dialog, SLEEP_DELAY))),
+            "memory_mb": int(self.edit_text(self.control(dialog, MEMORY_TARGET))),
+            "exclusions": self.edit_text(self.control(dialog, SLEEP_EXCLUSIONS)).splitlines(),
+            **{key: self.checkbox_state(self.control(dialog, identifier))
+               for key, identifier in PERFORMANCE_CHECKBOXES.items()},
+        }
 
     def mode(self, combo):
         index = self.scalar(combo, CB_GETCURSEL)
@@ -81,10 +101,11 @@ class SettingsBrowser(WizardBrowser):
             raise SmokeFailure(f"Performance mode {TARGET_MODE!r} is missing")
         assert_equal(self.mode(combo), TARGET_MODE, "Selected performance mode")
 
-    def set_delay(self, edit):
-        if not self.send(edit, WM_SETTEXT, 0, ctypes.create_unicode_buffer(TARGET_DELAY)):
-            raise SmokeFailure("The sleep-delay field rejected the test input")
-        assert_equal(self.edit_text(edit), TARGET_DELAY, "Entered sleep delay")
+    def set_edit(self, dialog, identifier, value, label):
+        edit = self.control(dialog, identifier)
+        if not self.send(edit, WM_SETTEXT, 0, ctypes.create_unicode_buffer(value)):
+            raise SmokeFailure(f"The {label} field rejected the test input")
+        assert_equal(self.edit_text(edit), value, f"Entered {label}")
 
     def checkbox_state(self, checkbox):
         if not self.is_enabled(checkbox):
@@ -100,9 +121,10 @@ class SettingsBrowser(WizardBrowser):
 
 
 def run(exe, out, timeout):
-    defaults = {"mode": "Balanced", "sleep_minutes": 15,
+    defaults = {"mode": "Balanced", "sleep_minutes": 15, "memory_mb": 2048, "exclusions": [],
                 "tab_previews": True, "release_sleepers": False}
     expected = {"mode": TARGET_MODE, "sleep_minutes": int(TARGET_DELAY),
+                "memory_mb": int(TARGET_MEMORY), "exclusions": EXPECTED_EXCLUSIONS,
                 "tab_previews": False, "release_sleepers": True}
     with disposable_workspace() as workspace, run_server() as server:
         profile = workspace / "data"
@@ -111,16 +133,15 @@ def run(exe, out, timeout):
         try:
             browser.click_task(browser.dialog("Astra setup"), START_FRESH)
             browser.wait("initial settings to reach SQLite", lambda: read_session(database))
-            dialog, mode, delay = browser.performance()
-            previous = {"mode": browser.mode(mode), "sleep_minutes": int(browser.edit_text(delay))}
-            checkboxes = {key: browser.control(dialog, identifier)
-                          for key, identifier in PERFORMANCE_CHECKBOXES.items()}
-            previous.update({key: browser.checkbox_state(control)
-                             for key, control in checkboxes.items()})
+            dialog = browser.performance()
+            previous = browser.preferences(dialog)
             assert_equal(previous, defaults, "Fresh profile performance settings")
-            browser.set_mode(mode)
-            browser.set_delay(delay)
-            for key, control in checkboxes.items():
+            browser.set_mode(browser.control(dialog, MEMORY_MODE))
+            browser.set_edit(dialog, SLEEP_DELAY, TARGET_DELAY, "sleep delay")
+            browser.set_edit(dialog, MEMORY_TARGET, TARGET_MEMORY, "memory target")
+            browser.set_edit(dialog, SLEEP_EXCLUSIONS, EXCLUSION_INPUT, "site exclusions")
+            for key, identifier in PERFORMANCE_CHECKBOXES.items():
+                control = browser.control(dialog, identifier)
                 browser.post(control, BM_CLICK)
                 browser.wait(f"{key} checkbox to toggle",
                              lambda: browser.checkbox_state(control) == expected[key])
@@ -140,12 +161,8 @@ def run(exe, out, timeout):
         restart_out.mkdir(exist_ok=True)
         browser = SettingsBrowser(exe, profile, restart_out, server.server_port, timeout)
         try:
-            dialog, mode, delay = browser.performance()
-            assert_equal(browser.mode(mode), TARGET_MODE, "Relaunched performance mode")
-            assert_equal(browser.edit_text(delay), TARGET_DELAY, "Relaunched sleep delay")
-            for key, identifier in PERFORMANCE_CHECKBOXES.items():
-                state = browser.checkbox_state(browser.control(dialog, identifier))
-                assert_equal(state, expected[key], f"Relaunched {key} checkbox")
+            dialog = browser.performance()
+            assert_equal(browser.preferences(dialog), expected, "Relaunched performance settings")
             screenshot = browser.capture(dialog, PW_RENDERFULLCONTENT)
             if len(set(screenshot.samples())) < 4:
                 raise SmokeFailure("The native settings capture did not contain visible controls")
@@ -186,7 +203,7 @@ def main():
     (args.out / "performance-settings-result.json").write_text(
         json.dumps(report, indent=2) + "\n", encoding="utf-8"
     )
-    print("PASS  Verified default performance settings and all four changes after relaunch.")
+    print("PASS  Verified performance settings defaults, persistence and relaunch.")
 
 
 if __name__ == "__main__":

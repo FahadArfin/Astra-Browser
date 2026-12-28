@@ -292,10 +292,25 @@ def measure(job, port, wire, events, counters, result, *, report_track_color=Fal
     result["frame_intervals"] = len(end["intervals_ms"])
 
 
+def video_engine_activity(samples, counter):
+    activity = "unavailable"
+    for sample in samples:
+        value = sample.get(counter)
+        if value is not None:
+            if value > 0:
+                return "active"
+            activity = "idle"
+    return activity
+
+
 def evidence(result):
     media = result["players"]
     fg = result["foreground"]
     height = result["height"]
+    activity = {
+        "decode": video_engine_activity(result["samples"], "video_decode_percent"),
+        "codec": video_engine_activity(result["samples"], "video_codec_percent"),
+    }
     checks = {
         "stable_d3d11_platform_decoder": len(media) == 1 and media[0] == {
             "kVideoDecoderName": "D3D11VideoDecoder", "kIsPlatformVideoDecoder": True},
@@ -303,9 +318,7 @@ def evidence(result):
                    and fg["wall_seconds"] >= 3.9 and .9 <= fg["speed"] <= 1.1
                    and 0 <= fg["dropped_frames"] < fg["total_frames"]
                    and result["frame_intervals"] > 1),
-        "decode_or_codec_activity": any(
-            (s[k] or 0) > 0 for s in result["samples"]
-            for k in ("video_decode_percent", "video_codec_percent")),
+        "decode_or_codec_activity": "active" in activity.values(),
     }
     if result.get("mode") == "software-control":
         # Require positive identification. A missing GPU counter does not
@@ -317,6 +330,9 @@ def evidence(result):
                 for name in ("Dav1dVideoDecoder", "VpxVideoDecoder", "FFmpegVideoDecoder")
             ],
         }
+    elif result.get("require_video_decode_counter"):
+        checks["decode_only_activity"] = activity["decode"] == "active"
+    result["video_engine_activity"] = activity
     result["checks"] = checks
     result["passed"] = all(checks.values())
 
@@ -371,6 +387,8 @@ def main():
     parser.add_argument("--heights", type=int, nargs="+", choices=[1080, 1440, 2160],
                         default=[1080, 1440, 2160])
     parser.add_argument("--runs", type=int, default=1)
+    parser.add_argument("--require-video-decode-counter", action="store_true",
+                        help="Require positive Windows VideoDecode activity for each successful trial")
     args = parser.parse_args()
     if sys.platform != "win32" or not args.exe.is_file() or args.runs < 1:
         parser.error("Windows, an Astra --exe and a positive run count are required")
@@ -380,6 +398,7 @@ def main():
     browser = Browser("Astra", args.exe.resolve(), playback.digest(args.exe))
     api = Windows()
     report = {"utc": datetime.now(timezone.utc).isoformat(), "exe_sha256": browser.version,
+              "require_video_decode_counter": args.require_video_decode_counter,
               "fixtures": {}, "runs": []}
     with tempfile.TemporaryDirectory(prefix="astra-decoder-media-") as tmp:
         clips = {}
@@ -388,7 +407,8 @@ def main():
                 args.ffmpeg, height, Path(tmp), "autoplay")
         for run in range(1, args.runs + 1):
             for height, clip in clips.items():
-                result = {"run": run, "height": height, "passed": False, "samples": []}
+                result = {"run": run, "height": height, "passed": False, "samples": [],
+                          "require_video_decode_counter": args.require_video_decode_counter}
                 report["runs"].append(result)
                 try:
                     trial(api, browser, clip, result)

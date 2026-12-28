@@ -6,6 +6,8 @@ playback after confirming the tab is muted. Site prompts are untouched.
 An inconclusive result still includes the costs of the page that opened.
 --webrust2-player measures the WebRust2 media dispatch and reports the
 observed WebView2 process inventory and stream decoder separately.
+For a public YouTube video, --expect-60fps 1920x1080 requires a native
+observation at that size with near-60 non-dropped frames per second.
 """
 
 import argparse
@@ -32,6 +34,8 @@ from counters import WindowsMetrics  # noqa: E402
 CTRL_SHIFT = (smoke.VK_CONTROL, smoke.VK_SHIFT)
 NEW_TAB = "New tab — Astra"
 SETTLE = 6
+MIN_QUALITY_SECONDS = 5
+NEAR_60_FPS = (55, 65)
 EXPERIMENTS = {
     "default": "",
     "vulkan": "--use-angle=vulkan",
@@ -148,6 +152,16 @@ def parse_statistics(text):
             data["dropped"], data["total"] = map(int, match.groups())
         elif match := re.fullmatch(r"(\d+) s buffered ahead", item):
             data["buffered_ahead_seconds"] = int(match[1])
+        elif item.startswith("Keep playing in this tab and reopen statistics within 2 minutes"):
+            data["observation_started"] = True
+        elif match := re.fullmatch(r"(\d+\.\d) s observed", item):
+            data["observation_seconds"] = float(match[1])
+        elif match := re.fullmatch(r"Resolution changes (\d+)(?: \(.*\))?", item):
+            data["resolution_changes"] = int(match[1])
+        elif match := re.fullmatch(r"Rebuffers (\d+) \((\d+) ms total, (\d+) ms longest\)", item):
+            data["rebuffering"] = [int(value) for value in match.groups()]
+        elif match := re.fullmatch(r"Dropped (\d+)/(\d+) frames during observation", item):
+            data["observation_frame_counts"] = [int(value) for value in match.groups()]
         elif item in ("Live", "Live edge"):
             data["live_marker"] = item
         elif match := re.fullmatch(
@@ -206,6 +220,8 @@ def progress(first, last):
     if elapsed <= 0 or not 0 <= dropped < frames:
         return {**result, "reason": "no confirmed advance or counters reset"}
     interval = last["at_seconds"] - first["at_seconds"]
+    if interval <= 0:
+        return {**result, "reason": "invalid observation interval"}
     return {
         "status": "video_progress_observed",
         "interval_seconds": round(interval, 3),
@@ -216,6 +232,47 @@ def progress(first, last):
         "same_dimensions_at_endpoints": (first["width"], first["height"])
         == (last["width"], last["height"]),
     }
+
+
+def quality_window(first, last, playback, expected_size):
+    """Check bounded renderer observations for a YouTube video quality target."""
+    sizes = [(point.get("width"), point.get("height")) for point in (first, last)]
+    result = {
+        "status": "unconfirmed",
+        "expected_size": expected_size,
+        "endpoint_sizes": sizes,
+        "expected_non_dropped_fps_range": NEAR_60_FPS,
+        "observation_seconds": last.get("observation_seconds"),
+        "frame_counts": last.get("observation_frame_counts"),
+        "resolution_changes": last.get("resolution_changes"),
+        "rebuffering": last.get("rebuffering"),
+        "scope": (
+            "Intrinsic dimensions and non-dropped frame counters. Source content, nominal "
+            "source fps, playback rate and physical display cadence are unverified."
+        ),
+    }
+    if playback["status"] != "video_progress_observed":
+        return {**result, "reason": "playback progression unconfirmed"}
+    if any(size != expected_size for size in sizes):
+        return {**result, "reason": "intrinsic endpoint dimensions differ from the target"}
+    if not first.get("observation_started") or not result["observation_seconds"]:
+        return {**result, "reason": "matching renderer observation unavailable"}
+    seconds = result["observation_seconds"]
+    # The native dialog rounds renderer wall time to tenths and media time to seconds.
+    if seconds < MIN_QUALITY_SECONDS or abs(seconds - playback["interval_seconds"]) > 1:
+        return {**result, "reason": "renderer observation does not cover the sample interval"}
+    if abs(seconds - playback["position_delta_seconds"]) > 1.1:
+        return {**result, "reason": "media time did not advance near wall-clock time"}
+    if result["resolution_changes"] != 0 or result["rebuffering"] != [0, 0, 0]:
+        return {**result, "reason": "resolution changed, playback rebuffered or event coverage is missing"}
+    dropped, total = playback["dropped_delta"], playback["total_delta"]
+    if result["frame_counts"] != [dropped, total]:
+        return {**result, "reason": "renderer frame counters missing or inconsistent with the endpoints"}
+    rate = (total - dropped) / seconds
+    result["non_dropped_fps"] = round(rate, 2)
+    if not NEAR_60_FPS[0] <= rate <= NEAR_60_FPS[1]:
+        return {**result, "reason": "non-dropped frame rate outside the target range"}
+    return {**result, "status": "target_observed"}
 
 
 class OwnedBrowser(smoke.Browser):
@@ -676,9 +733,18 @@ def observe(job, args, report, fixtures, companion_url, *, player_host=None):
     if args.isolated_desktop and report["before"].get("error") == "dialog timeout":
         report["initial_timeout"] = report["before"]
         report["before"] = browser.diagnostics(args, "before-retry")
+    if args.expect_60fps and "observation_seconds" in report["before"]:
+        # An earlier diagnostics read can have started the one-shot observer.
+        # The read that consumed it must be followed by a fresh baseline.
+        report["prior_quality_observation"] = report["before"]
+        report["before"] = browser.diagnostics(args, "quality-baseline")
     report["active"] = measure(job, frame, args.seconds, player_host=player_host)
     report["after"] = browser.diagnostics(args, "after")
     report["playback"] = progress(report["before"], report["after"])
+    if args.expect_60fps:
+        report["playback_quality"] = quality_window(
+            report["before"], report["after"], report["playback"], args.expect_60fps
+        )
     if args.inspect_gpu:
         report["active_gpu"] = browser.diagnostics(args, "gpu", gpu=True)
     if args.frame_decoder:
@@ -846,6 +912,10 @@ def main():
         "--seconds", type=int, default=5, help="seconds per sample window (1-60)"
     )
     parser.add_argument(
+        "--expect-60fps", metavar="WIDTHxHEIGHT", type=runner.dimensions,
+        help="require matching intrinsic dimensions and near-60 fps on a public YouTube video",
+    )
+    parser.add_argument(
         "--play",
         action="store_true",
         help="mute this tab and request playback via the owned window",
@@ -924,6 +994,12 @@ def main():
         parser.error("--settle must be between 1 and 60")
     if not 1 <= args.seconds <= 60:
         parser.error("--seconds must be between 1 and 60")
+    if args.expect_60fps and (
+        page_id(args.url)[0] != "video" or args.seconds < MIN_QUALITY_SECONDS
+    ):
+        parser.error(
+            f"--expect-60fps requires a YouTube video URL and at least {MIN_QUALITY_SECONDS} sample seconds"
+        )
     args.out.mkdir(parents=True, exist_ok=False)
     report = {
         "started_utc": runner.timestamp(),
@@ -962,7 +1038,12 @@ def main():
             "split playback",
             report.get("split_playback", {}).get("status", "inconclusive"),
         )
-    return int(report["status"] != "collected")
+    quality = report.get("playback_quality", {})
+    if args.expect_60fps:
+        print("playback quality", quality.get("status", "unconfirmed"), quality.get("reason", ""))
+    return int(report["status"] != "collected" or (
+        args.expect_60fps is not None and quality.get("status") != "target_observed"
+    ))
 
 
 if __name__ == "__main__":

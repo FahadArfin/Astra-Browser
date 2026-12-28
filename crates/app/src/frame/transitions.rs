@@ -60,6 +60,24 @@ fn level(on: bool) -> u32 {
     }
 }
 
+fn hover_slot(entries: &[Option<(Action, Fade)>], action: Action, now: Instant) -> usize {
+    entries
+        .iter()
+        .position(|entry| entry.is_some_and(|(target, _)| target == action))
+        .or_else(|| entries.iter().position(Option::is_none))
+        .unwrap_or_else(|| {
+            // Eviction snaps a highlight to its endpoint. Keep the fades
+            // with the largest visible change left when the pointer moves fast.
+            entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, entry)| {
+                    entry.map(|(_, fade)| (fade.level(now).abs_diff(fade.to), fade.started))
+                })
+                .map_or(0, |(slot, _)| slot)
+        })
+}
+
 impl Transitions {
     fn enabled(&self) -> bool {
         self.enabled.get().unwrap_or_else(|| {
@@ -126,18 +144,7 @@ impl Transitions {
             let Some(action) = action.filter(|action| animate_hover(*action)) else {
                 continue;
             };
-            let existing = entries
-                .iter()
-                .position(|entry| entry.is_some_and(|(target, _)| target == action));
-            let slot = existing
-                .or_else(|| entries.iter().position(Option::is_none))
-                .unwrap_or_else(|| {
-                    entries
-                        .iter()
-                        .enumerate()
-                        .min_by_key(|(_, entry)| entry.map(|(_, fade)| fade.started))
-                        .map_or(0, |(slot, _)| slot)
-                });
+            let slot = hover_slot(&entries, action, now);
             let from = if let Some((target, fade)) = entries[slot] {
                 if target == action {
                     fade.level(now)
@@ -262,6 +269,39 @@ mod tests {
             CreateWindowExW, DestroyWindow, PeekMessageW, HWND_MESSAGE, MSG, PM_REMOVE, WM_TIMER,
         },
     };
+
+    #[test]
+    fn rapid_hover_preserves_the_most_visible_outgoing_highlights() {
+        let start = Instant::now();
+        let after = Duration::from_millis;
+        let leaving = |action, offset, from| {
+            Some((
+                action,
+                Fade {
+                    started: start + after(offset),
+                    from,
+                    to: 0,
+                },
+            ))
+        };
+        let mut entries = [
+            leaving(Action::Back, 0, FULL_LEVEL),
+            leaving(Action::Forward, 15, 30),
+            leaving(Action::Home, 25, 25),
+            leaving(Action::Reload, 28, 9),
+        ];
+        let now = start + after(35);
+
+        assert_eq!(hover_slot(&entries, Action::Back, now), 0);
+        assert_eq!(hover_slot(&entries, Action::Downloads, now), 3);
+
+        // A newer, already invisible highlight is safe to replace even
+        // before WM_TIMER gets a chance to remove it.
+        entries[2] = leaving(Action::Home, 25, 9);
+        assert_eq!(hover_slot(&entries, Action::Downloads, now), 2);
+        entries[1] = None;
+        assert_eq!(hover_slot(&entries, Action::Downloads, now), 1);
+    }
 
     #[test]
     fn preference_refresh_cancels_the_native_fade_timer() {

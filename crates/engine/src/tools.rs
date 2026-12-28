@@ -459,7 +459,11 @@ fn describe_certificate(origin: &str, result: Option<&Value>) -> String {
 fn leaf_fingerprint(certificate: &Value) -> Option<String> {
     // WebView2 reports the DER chain as Base64, with the server leaf first.
     // Use a temporary certificate context solely to read its fingerprint.
-    let leaf = certificate.pointer("/certificate/0")?.as_str()?;
+    let leaf = certificate
+        .get("certificate")?
+        .as_array()?
+        .first()?
+        .as_str()?;
     if leaf.is_empty() || leaf.len() > 128 * 1024 {
         return None;
     }
@@ -567,6 +571,44 @@ mod certificate_tests {
         let unavailable = describe_certificate(source, None);
         assert!(unavailable.contains("Connection security is unknown"));
         assert!(unavailable.contains("did not report certificate details"));
+    }
+
+    #[test]
+    fn windows_fingerprints_only_the_first_certificate_in_a_chain() {
+        // ISRG Root X2 public DER from the Mozilla CA bundle. Used only as
+        // fixed certificate data, with no trust or current-validity check.
+        let der = concat!(
+            "MIICGzCCAaGgAwIBAgIQQdKd0XLq7qeAwSxs6S+HUjAKBggqhkjOPQQDAzBPMQsw",
+            "CQYDVQQGEwJVUzEpMCcGA1UEChMgSW50ZXJuZXQgU2VjdXJpdHkgUmVzZWFyY2gg",
+            "R3JvdXAxFTATBgNVBAMTDElTUkcgUm9vdCBYMjAeFw0yMDA5MDQwMDAwMDBaFw00",
+            "MDA5MTcxNjAwMDBaME8xCzAJBgNVBAYTAlVTMSkwJwYDVQQKEyBJbnRlcm5ldCBT",
+            "ZWN1cml0eSBSZXNlYXJjaCBHcm91cDEVMBMGA1UEAxMMSVNSRyBSb290IFgyMHYw",
+            "EAYHKoZIzj0CAQYFK4EEACIDYgAEzZvVn4CDCuwJSvMWSj5cz3es3mcFDR0HttwW",
+            "+1qLFNvicWDEukWVEYmO6gbf9yoWHKS5xcUy4APgHoIYOIvXRdgKam7mAHf7AlF9",
+            "ItgKbppbd9/w+kHsOdx1ymgHDB/qo0IwQDAOBgNVHQ8BAf8EBAMCAQYwDwYDVR0T",
+            "AQH/BAUwAwEB/zAdBgNVHQ4EFgQUfEKWrt5LSDv6kviejM9ti6lyN5UwCgYIKoZI",
+            "zj0EAwMDaAAwZQIwe3lORlCEwkSHRhtFcP9Ymd70/aTSVaYgLXTWNLxBo1BfASdW",
+            "tL4ndQavEi51mI38AjEAi/V3bNTIZargCyzuFJ0nN6T5U6VR5CmD1/iQMVtCnwr1",
+            "/q4AaOeMSQ+2b1tbFfLn",
+        );
+        let expected =
+            "SHA-256 fingerprint: 69729B8E15A86EFC177A57AFB7171DFC64ADD28C2FCA8CF1507E34453CCB1470";
+        let details_for = |chain| {
+            let event = serde_json::json!({"visibleSecurityState": {
+                "certificateSecurityState": {"certificate": chain}
+            }});
+            describe_certificate("https://example.org", Some(&event))
+        };
+        assert!(details_for(serde_json::json!([der, "%%%"]))
+            .lines()
+            .any(|line| line == expected));
+
+        for chain in [
+            serde_json::json!(["%%%", der]),
+            serde_json::json!({"0": der}),
+        ] {
+            assert!(!details_for(chain).contains("SHA-256 fingerprint:"));
+        }
     }
 
     #[test]

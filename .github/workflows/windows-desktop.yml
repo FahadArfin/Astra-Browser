@@ -6,6 +6,10 @@ on:
         description: Successful build run for the current main commit
         required: true
         type: string
+      verify_display:
+        description: Verify accessibility preferences in the disposable session
+        type: boolean
+        default: false
 permissions:
   actions: read
   contents: read
@@ -15,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scope: [foreground, clipboard, edge]
+        scope: ${{ inputs.verify_display && fromJSON('["foreground","clipboard","edge","display"]') || fromJSON('["foreground","clipboard","edge"]') }}
     runs-on: windows-2022
     timeout-minutes: 6
     defaults:
@@ -71,12 +75,19 @@ jobs:
           "Build run $($run.id), artifact $($artifact.id), archive SHA-256 $archiveHash"
           "Candidate SHA-256 $digest"
       - name: Check foreground or private clipboard behavior
-        if: matrix.scope != 'edge'
+        if: matrix.scope == 'foreground' || matrix.scope == 'clipboard'
         timeout-minutes: 4
         env:
           ASTRA_DESKTOP_SCOPE: ${{ matrix.scope }}
           PYTHONUTF8: '1'
         run: python -B tests/hosted_desktop.py
+      - name: Verify contrast and reduced-motion rendering
+        if: matrix.scope == 'display' && inputs.verify_display
+        timeout-minutes: 4
+        env:
+          ASTRA_DESKTOP_SCOPE: display
+          PYTHONUTF8: '1'
+        run: python -B tests/hosted_display.py
       - name: Prepare installed-browser verification
         if: matrix.scope == 'edge'
         timeout-minutes: 2

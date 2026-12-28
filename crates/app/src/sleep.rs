@@ -3,7 +3,7 @@
 //! while a request is in flight.
 
 use super::{metrics, queue, App, Live, Msg};
-use engine::{downloads, media, privacy};
+use engine::{downloads, media, privacy, DocumentStamp};
 use model::{
     lifecycle::{self, Pressure, Risk, State},
     navigation, Settings, Tab,
@@ -162,9 +162,10 @@ fn reloadable(live: &Live, tab: &Tab, expect_suspended: bool) -> bool {
     }
 }
 
-pub(super) struct Pending {
+pub(super) struct Pending<D = DocumentStamp> {
     token: u64,
     url: Rc<str>,
+    document: D,
     started: Instant,
     hidden: Instant,
     manual: bool,
@@ -173,14 +174,14 @@ pub(super) struct Pending {
     discard: bool,
 }
 
-impl Pending {
+impl<D> Pending<D> {
     fn bulk(&self) -> bool {
         self.manual && self.release
     }
     fn interactive(&self) -> bool {
         self.manual && !self.release
     }
-    fn current(&self, hidden: Option<Instant>, shown: bool, tab: &Tab) -> bool {
+    fn matches_tab(&self, hidden: Option<Instant>, shown: bool, tab: &Tab) -> bool {
         !shown
             && hidden == Some(self.hidden)
             && self.url.as_ref() == tab.url
@@ -220,6 +221,12 @@ impl Pending {
     // In that case invalidate both, but leave a new observation alone.
     fn finish(slot: &mut Option<Self>, token: u64, ok: bool) -> Option<Self> {
         slot.take_if(|p| p.suspending && (p.token == token || ok))
+    }
+}
+
+impl Pending {
+    fn current(&self, hidden: Option<Instant>, shown: bool, tab: &Tab) -> bool {
+        self.matches_tab(hidden, shown, tab) && self.document.is_current()
     }
 }
 
@@ -273,8 +280,8 @@ fn hint_due(earliest: Option<Duration>, age: Duration, manual_low: bool) -> bool
 
 // The page probe completes before the UI queue processes its result. Recheck
 // the actual controller, including temporary visibility for preview capture,
-// and native media state at the point where a lower target would be applied.
-fn native_hint_clear(live: &Live) -> bool {
+// and native media state before applying or accepting reclamation.
+fn native_reclaim_clear(live: &Live) -> bool {
     use windows::core::BOOL;
     let mut visible = BOOL::from(true);
     let mut fullscreen = BOOL::from(true);
@@ -285,11 +292,12 @@ fn native_hint_clear(live: &Live) -> bool {
             && core.ContainsFullScreenElement(&mut fullscreen).is_ok()
             && !fullscreen.as_bool()
             && media::playing_audio(core) == Some(false)
+            && !live.view.may_be_sharing_screen()
     }
 }
 
 fn set_low(live: &mut Live, low: bool) {
-    let low = low && native_hint_clear(live);
+    let low = low && native_reclaim_clear(live);
     if !low {
         live.manual_low = false;
     }
@@ -479,7 +487,11 @@ impl App {
                 report(live, manual, "The page did not respond in time.");
             }
             let Some(hidden) = live.hidden else { continue };
-            if live.shown || live.inspecting || !background(&self.state.session, id) {
+            if live.shown
+                || live.inspecting
+                || live.view.may_be_sharing_screen()
+                || !background(&self.state.session, id)
+            {
                 set_low(live, false);
                 continue;
             }
@@ -569,6 +581,12 @@ impl App {
             report(live, interactive, "A sleep check is already in progress.");
             return;
         }
+        // WebView2 can report a navigation before the shell handles its
+        // queued events. Bind the whole observation to the native document.
+        let Some(document) = live.view.document_stamp() else {
+            report(live, interactive, "Wait for navigation to finish first.");
+            return;
+        };
         // A queued tab may have waited through a settings change.
         if release
             && !manual
@@ -597,6 +615,7 @@ impl App {
         }
         if self.closing.is_some()
             || live.inspecting
+            || live.view.may_be_sharing_screen()
             || !unprotected(
                 tab,
                 &self.state.settings,
@@ -619,6 +638,9 @@ impl App {
             live.cancel_sleep(tab);
             live.hidden = Some(hidden);
         }
+        if !document.is_current() {
+            return;
+        }
         // Multiple attempts can belong to a single document epoch. Give
         // each a unique token without invalidating unrelated page callbacks.
         self.serial += 1;
@@ -629,6 +651,7 @@ impl App {
         live.probe = Some(Pending {
             token,
             url,
+            document: document.clone(),
             started,
             hidden,
             manual,
@@ -652,7 +675,7 @@ impl App {
                 if target.upgrade().is_none() {
                     return;
                 }
-                if started.elapsed() > MAX_PROBE_AGE {
+                if !document.is_current() || started.elapsed() > MAX_PROBE_AGE {
                     queue(Msg::Probe(id, token, None, manual));
                     return;
                 }
@@ -700,6 +723,7 @@ impl App {
         let Some(snapshot) = snap.filter(|s| {
             !s.playing
                 && !live.inspecting
+                && !live.view.may_be_sharing_screen()
                 && self.closing.is_none()
                 && background
                 && pending.current(live.hidden, live.shown, tab)
@@ -764,6 +788,19 @@ impl App {
                     report(live, pending.interactive(), "The engine could not restore the normal memory target. This tab stayed awake.");
                     return;
                 }
+                // Visibility or fullscreen video can change while the probe
+                // completion is queued, before the app observes a media event.
+                if !native_reclaim_clear(live) {
+                    report(
+                        live,
+                        pending.interactive(),
+                        "The view is visible or may have active media. The tab stayed awake.",
+                    );
+                    return;
+                }
+                if !pending.current(live.hidden, live.shown, tab) {
+                    return;
+                }
                 if tab.scroll != snapshot.scroll {
                     tab.scroll = snapshot.scroll;
                     self.dirty = true;
@@ -800,6 +837,7 @@ impl App {
         // Undo a late success on this controller, even if the request was cancelled.
         if ok
             && !live.inspecting
+            && !live.view.may_be_sharing_screen()
             && background
             && self.closing.is_none()
             && pending.as_ref().is_some_and(|p| {
@@ -812,6 +850,7 @@ impl App {
                                 u64::from(self.state.settings.sleep_minutes) * 60,
                             ))
             })
+            && native_reclaim_clear(live)
         {
             let p = pending.as_ref().unwrap();
             let discard = p.discard
@@ -827,22 +866,25 @@ impl App {
                     let (mb, load) = metrics::memory(self.env.as_ref().map(|env| &env.raw));
                     let measured = Pressure::from_usage(&self.state.settings, mb, load);
                     self.reclaim.confirm_pressure(measured, p.release)
-                })
-                && p.current(live.hidden, live.shown, tab);
-            tab.sleeping = true;
-            tab.discarded = discard;
-            live.suspended_at = Some(Instant::now());
-            if discard {
-                self.live.remove(&id);
-                self.reclaim.recent_checks.remove(&id);
-                ui::previews::clear(id);
-                if p.bulk() {
-                    self.reclaim.released += 1;
-                } else {
-                    self.reclaim.automatic_released += 1;
+                });
+            // History and pressure reads can service native callbacks. A new
+            // document or capture request now vetoes the suspension result.
+            if !live.view.may_be_sharing_screen() && p.current(live.hidden, live.shown, tab) {
+                tab.sleeping = true;
+                tab.discarded = discard;
+                live.suspended_at = Some(Instant::now());
+                if discard {
+                    self.live.remove(&id);
+                    self.reclaim.recent_checks.remove(&id);
+                    ui::previews::clear(id);
+                    if p.bulk() {
+                        self.reclaim.released += 1;
+                    } else {
+                        self.reclaim.automatic_released += 1;
+                    }
                 }
+                return;
             }
-            return;
         }
         if ok {
             media::resume(&live.view.core);
@@ -985,11 +1027,12 @@ mod tests {
         }
     }
 
-    fn attempt() -> Pending {
+    fn attempt() -> Pending<()> {
         let now = Instant::now();
         Pending {
             token: 2,
             url: Rc::from("https://host.test/page"),
+            document: (),
             started: now,
             hidden: now,
             manual: false,
@@ -1058,18 +1101,18 @@ mod tests {
             url: request.url.to_string(),
             ..Tab::default()
         };
-        assert!(request.current(Some(now), false, &tab));
-        assert!(!request.current(None, false, &tab));
-        assert!(!request.current(Some(now), true, &tab));
-        assert!(!request.current(Some(now + Duration::from_millis(1)), false, &tab));
+        assert!(request.matches_tab(Some(now), false, &tab));
+        assert!(!request.matches_tab(None, false, &tab));
+        assert!(!request.matches_tab(Some(now), true, &tab));
+        assert!(!request.matches_tab(Some(now + Duration::from_millis(1)), false, &tab));
         tab.url.push_str("#editor");
-        assert!(!request.current(Some(now), false, &tab));
+        assert!(!request.matches_tab(Some(now), false, &tab));
         tab.url = request.url.to_string();
         let expired = Pending {
             started: now - MAX_PROBE_AGE - Duration::from_millis(1),
             ..request
         };
-        assert!(!expired.current(Some(now), false, &tab));
+        assert!(!expired.matches_tab(Some(now), false, &tab));
     }
 
     #[test]

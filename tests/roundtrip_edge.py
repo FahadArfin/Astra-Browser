@@ -87,3 +87,23 @@ def verify_hosted_profile(profile):
     )):
         raise SmokeFailure("The hosted test's disposable Edge profile contained account state")
     print("PASS  hosted Edge fixture profile had no signed-in account", flush=True)
+
+
+def open_native_tab(worker, window_id, index, timeout_ms):
+    """Open the stock browser's default new tab as an inactive workspace tab."""
+    return worker.evaluate(
+        """async ({windowId, index, timeout}) => {
+            const {id} = await chrome.tabs.create({windowId, index, active: false});
+            const deadline = performance.now() + timeout;
+            do {
+                const tab = await chrome.tabs.get(id);
+                if (tab.windowId !== windowId || tab.index !== index || tab.active) {
+                    throw new Error('The native Edge new tab was outside the selected tab layout');
+                }
+                if (tab.url === 'edge://newtab' || tab.url === 'edge://newtab/') return tab.url;
+                await new Promise(resolve => setTimeout(resolve, 50));
+            } while (performance.now() < deadline);
+            throw new Error('Stock Edge did not report a native new-tab address');
+        }""",
+        {"windowId": window_id, "index": index, "timeout": timeout_ms},
+    )

@@ -666,6 +666,38 @@ fn decode(bytes: &[u8], cancelled: &AtomicBool) -> Option<Image> {
     })
 }
 
+/// Read a cached preview with its aspect-fitted destination. The callback
+/// returns a value when it uses the bitmap successfully.
+pub fn with_cached_bitmap<T>(
+    id: u64,
+    rect: RECT,
+    use_bitmap: impl FnOnce(usize, usize, &[u8], RECT) -> Option<T>,
+) -> Option<T> {
+    // Borrow pixels only for the callback so revocation releases the allocation.
+    let mut state = STATE.try_lock().ok()?;
+    let entry = state.recent.iter_mut().rev().find(|entry| entry.id == id)?;
+    let image = &entry.image;
+    let w = rect.right.saturating_sub(rect.left);
+    let h = rect.bottom.saturating_sub(rect.top);
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let (dw, dh) = fit(image.width, image.height, w as usize, h as usize);
+    let (dw, dh) = (dw as i32, dh as i32);
+    let left = rect.left + (w - dw) / 2;
+    let top = rect.top + (h - dh) / 2;
+    let bounds = RECT {
+        left,
+        top,
+        right: left + dw,
+        bottom: top + dh,
+    };
+    let result = use_bitmap(image.width, image.height, &image.pixels, bounds)?;
+    // A hover extends retention, never the capture reuse window.
+    entry.last_used = Instant::now();
+    Some(result)
+}
+
 /// Paint an aspect-fitted preview centered in rect, leaving margins untouched.
 /// Returns false on a cache miss or GDI failure.
 ///
@@ -673,62 +705,44 @@ fn decode(bytes: &[u8], cancelled: &AtomicBool) -> Option<Image> {
 /// The caller must hold a valid DC on its owning thread, and must only request
 /// previews for non-private tabs.
 pub unsafe fn draw(dc: HDC, id: u64, rect: RECT) -> bool {
-    // Keep the image borrowed so revocation also releases its pixel allocation.
-    let Ok(mut state) = STATE.try_lock() else {
-        return false;
-    };
-    let Some(entry) = state.recent.iter_mut().rev().find(|entry| entry.id == id) else {
-        return false;
-    };
-    let image = &entry.image;
-    let (w, h) = (
-        rect.right.saturating_sub(rect.left),
-        rect.bottom.saturating_sub(rect.top),
-    );
-    if w <= 0 || h <= 0 {
-        return false;
-    }
-    let (dw, dh) = fit(image.width, image.height, w as usize, h as usize);
-    let (dw, dh) = (dw as i32, dh as i32);
-    let info = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: image.width as i32,
-            biHeight: -(image.height as i32),
-            biPlanes: 1,
-            biBitCount: 24,
-            biCompression: BI_RGB,
+    with_cached_bitmap(id, rect, |width, height, pixels, bounds| {
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width as i32,
+                biHeight: -(height as i32),
+                biPlanes: 1,
+                biBitCount: 24,
+                biCompression: BI_RGB,
+                ..Default::default()
+            },
             ..Default::default()
-        },
-        ..Default::default()
-    };
-    let saved = SaveDC(dc);
-    if saved == 0 {
-        return false;
-    }
-    SetStretchBltMode(dc, HALFTONE);
-    SetBrushOrgEx(dc, 0, 0, null_mut());
-    let lines = StretchDIBits(
-        dc,
-        rect.left + (w - dw) / 2,
-        rect.top + (h - dh) / 2,
-        dw,
-        dh,
-        0,
-        0,
-        image.width as i32,
-        image.height as i32,
-        image.pixels.as_ptr().cast(),
-        &info,
-        DIB_RGB_COLORS,
-        SRCCOPY,
-    );
-    RestoreDC(dc, saved);
-    if lines > 0 {
-        // A hover extends retention, never the capture reuse window.
-        entry.last_used = Instant::now();
-    }
-    lines > 0
+        };
+        let saved = SaveDC(dc);
+        if saved == 0 {
+            return None;
+        }
+        SetStretchBltMode(dc, HALFTONE);
+        SetBrushOrgEx(dc, 0, 0, null_mut());
+        let lines = StretchDIBits(
+            dc,
+            bounds.left,
+            bounds.top,
+            bounds.right - bounds.left,
+            bounds.bottom - bounds.top,
+            0,
+            0,
+            width as i32,
+            height as i32,
+            pixels.as_ptr().cast(),
+            &info,
+            DIB_RGB_COLORS,
+            SRCCOPY,
+        );
+        RestoreDC(dc, saved);
+        (lines > 0).then_some(())
+    })
+    .is_some()
 }
 
 #[cfg(test)]

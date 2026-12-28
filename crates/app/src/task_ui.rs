@@ -8,7 +8,12 @@ use crate::metrics::{
 use engine::video_info::PlaybackWatch;
 use model::{Action, State};
 use std::{
-    cell::RefCell, cmp::Ordering, collections::HashMap, mem::size_of, ptr::null_mut, time::Instant,
+    cell::{Cell, RefCell},
+    cmp::Ordering,
+    collections::HashMap,
+    mem::size_of,
+    ptr::null_mut,
+    time::Instant,
 };
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2, ICoreWebView2Environment, ICoreWebView2_8,
@@ -36,6 +41,7 @@ use windows_sys::{
 };
 
 mod resource_investigation;
+mod tab_network;
 
 const REFRESH_TIMER: usize = 1;
 const REFRESH_MS: u32 = 2_000;
@@ -43,6 +49,7 @@ const INSPECT: u16 = 101;
 const FIND_RENDERER: u16 = 111;
 const INVESTIGATE_RESOURCES: u16 = 114;
 const EXTENSIONS: u16 = 115;
+const TAB_NETWORK: u16 = 116;
 
 const TAB_ACTIONS: [(u16, &str, i32, Action); 7] = [
     (102, "&Suspend", 86, Action::Sleep),
@@ -85,6 +92,7 @@ const TAB_PLAYBACK_COLUMN: usize = 2;
 const TAB_HIDDEN_COLUMN: usize = 3;
 const TAB_RENDERER_PID_COLUMN: usize = 6;
 const TAB_RENDERER_RAM_COLUMN: usize = 7;
+type ProcessCells = [String; PROCESS_COLUMNS.len()];
 
 #[derive(Clone, Copy)]
 pub enum TabActivity {
@@ -139,12 +147,15 @@ struct TabRow {
 }
 
 impl TabRow {
-    fn watch_playback(&self) -> Option<PlaybackWatch> {
+    fn inspectable_view(&self) -> Option<ICoreWebView2> {
         if !self.can_inspect {
             return None;
         }
-        let core = self.audio_source.as_ref()?.cast::<ICoreWebView2>().ok()?;
-        PlaybackWatch::start(&core)
+        self.audio_source.as_ref()?.cast().ok()
+    }
+
+    fn watch_playback(&self) -> Option<PlaybackWatch> {
+        PlaybackWatch::start(&self.inspectable_view()?)
     }
 }
 
@@ -274,6 +285,7 @@ struct Controls {
     network_note: HWND,
     tab_label: HWND,
     find_renderer: HWND,
+    tab_network: HWND,
     tabs: HWND,
     actions: [HWND; TAB_ACTIONS.len()],
     close: HWND,
@@ -292,6 +304,9 @@ struct Manager {
     playback_watches: [Option<(u64, PlaybackObservation)>; 3],
     extra_playback_tab: Option<u64>,
     processes: Vec<Row>,
+    displayed_processes: Option<Vec<ProcessCells>>,
+    displayed_network_note: String,
+    allow_sleep_label: Cell<bool>,
     process_sampler: metrics::ProcessSampler,
     link_sampler: LinkSampler,
     process_sample: u64,
@@ -442,6 +457,9 @@ pub fn show(
         playback_watches: Default::default(),
         extra_playback_tab: None,
         processes: Vec::new(),
+        displayed_processes: None,
+        displayed_network_note: String::new(),
+        allow_sleep_label: Cell::new(false),
         process_sampler: metrics::ProcessSampler::new(),
         link_sampler: LinkSampler::default(),
         process_sample: 0,
@@ -644,6 +662,13 @@ unsafe extern "system" fn dialog_proc(
                 inspect_process(dialog, summary);
             } else if command == FIND_RENDERER {
                 manager.find_renderer();
+            } else if command == TAB_NETWORK {
+                let view = manager.selected_tab().and_then(TabRow::inspectable_view);
+                if let Some(view) = view {
+                    manager.playback_watches = Default::default();
+                    drop(manager);
+                    tab_network::show(dialog, &view);
+                }
             } else if command == EXTENSIONS {
                 if !manager.start_extension_lookup() {
                     drop(manager);
@@ -723,6 +748,7 @@ impl Manager {
             "Tabs · Activity at opening · Live playback and renderer samples",
         );
         self.controls.find_renderer = button(dialog, FIND_RENDERER, "Find re&nderer");
+        self.controls.tab_network = button(dialog, TAB_NETWORK, "Tab n&etwork");
         self.controls.tabs = list(dialog, 108);
         for (control, &(id, title, _, _)) in self.controls.actions.iter_mut().zip(&TAB_ACTIONS) {
             *control = button(dialog, id, title);
@@ -738,6 +764,11 @@ impl Manager {
             &PROCESS_COLUMNS,
             self.dpi,
             |index| index > 0,
+        );
+        update_sort_arrow(
+            self.controls.processes,
+            PROCESS_COLUMNS.len(),
+            self.process_sort,
         );
         add_columns(self.controls.tabs, &TAB_COLUMNS, self.dpi, |index| {
             index == TAB_RENDERER_RAM_COLUMN
@@ -884,8 +915,15 @@ impl Manager {
             self.controls.tab_label,
             px(14),
             tab_top - px(22),
-            width - px(145),
+            width - px(270),
             px(20),
+        );
+        place(
+            self.controls.tab_network,
+            rect.right - px(272),
+            tab_top - px(32),
+            px(118),
+            px(28),
         );
         place(
             self.controls.find_renderer,
@@ -921,14 +959,18 @@ impl Manager {
 
     unsafe fn refresh_processes(&mut self, resample: bool) {
         let list = self.controls.processes;
-        let selected = selected_index(list)
+        let selected_index_before = selected_index(list);
+        let selected = selected_index_before
             .and_then(|index| self.processes.get(index))
             .map(|row| (row.pid, row.started_at));
-        let old_count = self.processes.len();
         if resample {
             self.processes = self.process_sampler.rows(self.env.as_ref());
             let network_note = network_note(self.link_sampler.sample());
-            SetWindowTextW(self.controls.network_note, wide(&network_note).as_ptr());
+            if self.displayed_network_note != network_note
+                && SetWindowTextW(self.controls.network_note, wide(&network_note).as_ptr()) != 0
+            {
+                self.displayed_network_note = network_note;
+            }
             self.process_sample = self.process_sample.wrapping_add(1);
         }
         let extension_roles = &self.extension_roles;
@@ -936,18 +978,33 @@ impl Manager {
         self.processes.sort_by(|left, right| {
             compare_process(left, right, sort, |row| process_role(extension_roles, row))
         });
-        SendMessageW(list, WM_SETREDRAW, 0, 0);
-        for (index, row) in self.processes.iter().enumerate() {
-            let cells = process_cells(row, process_role(extension_roles, row));
-            set_row(
-                list,
-                index,
-                index >= old_count,
-                cells.each_ref().map(String::as_str),
-            );
-        }
-        for index in (self.processes.len()..old_count).rev() {
-            SendMessageW(list, LVM_DELETEITEM, index, 0);
+        let cells: Vec<_> = self
+            .processes
+            .iter()
+            .map(|row| process_cells(row, process_role(extension_roles, row)))
+            .collect();
+        // Raw samples can change below display precision. Keep a stationary list
+        // out of the paint queue while still publishing the new sample to callers.
+        let rows_changed = self.displayed_processes.as_ref() != Some(&cells);
+        if rows_changed {
+            SendMessageW(list, WM_SETREDRAW, 0, 0);
+            let old_count = SendMessageW(list, LVM_GETITEMCOUNT, 0, 0).max(0) as usize;
+            let mut updated = true;
+            for (index, row) in cells.iter().enumerate() {
+                let previous = self
+                    .displayed_processes
+                    .as_ref()
+                    .and_then(|rows| rows.get(index));
+                for (column, text) in process_cell_updates(previous, row) {
+                    updated &=
+                        set_cell(list, index, column, index >= old_count && column == 0, text);
+                }
+            }
+            for index in (cells.len()..old_count).rev() {
+                updated &= SendMessageW(list, LVM_DELETEITEM, index, 0) != 0;
+            }
+            // Retry every cell if a native mutation failed.
+            self.displayed_processes = updated.then_some(cells);
         }
         if let Some((pid, started_at)) = selected {
             let selected = self.processes.iter().position(|row| {
@@ -955,7 +1012,12 @@ impl Manager {
                     && row.started_at == started_at
                     && (!resample || started_at.is_some())
             });
-            if selected != selected_index(list) {
+            let current = if rows_changed {
+                selected_index(list)
+            } else {
+                selected_index_before
+            };
+            if selected != current {
                 select_row(list, None);
                 if let Some(index) = selected {
                     select_row(list, Some(index));
@@ -965,11 +1027,13 @@ impl Manager {
                 }
             }
         }
-        if !resample || old_count == 0 {
+        if !resample {
             update_sort_arrow(list, PROCESS_COLUMNS.len(), self.process_sort);
         }
-        SendMessageW(list, WM_SETREDRAW, 1, 0);
-        InvalidateRect(list, std::ptr::null(), 0);
+        if rows_changed {
+            SendMessageW(list, WM_SETREDRAW, 1, 0);
+            InvalidateRect(list, std::ptr::null(), 0);
+        }
         if resample {
             self.refresh_tab_renderers();
         }
@@ -1179,29 +1243,35 @@ impl Manager {
     }
 
     unsafe fn update_buttons(&self) {
-        EnableWindow(
+        set_enabled(
             self.controls.inspect,
-            selected_index(self.controls.processes).is_some() as i32,
+            selected_index(self.controls.processes).is_some(),
         );
-        EnableWindow(
+        set_enabled(
             self.controls.find_renderer,
-            self.selected_tab_renderer().is_some() as i32,
+            self.selected_tab_renderer().is_some(),
         );
         let tab = self.selected_tab();
-        for (&control, &(_, _, _, action)) in self.controls.actions.iter().zip(&TAB_ACTIONS) {
-            EnableWindow(
-                control,
-                tab.is_some_and(|tab| action_allowed(tab, action)) as i32,
-            );
-        }
-        SetWindowTextW(
-            self.controls.actions[3],
-            if tab.is_some_and(|tab| tab.keep_awake) {
-                w!("Allow slee&ping")
-            } else {
-                w!("&Keep awake")
-            },
+        set_enabled(
+            self.controls.tab_network,
+            tab.is_some_and(|tab| tab.can_inspect && tab.audio_source.is_some()),
         );
+        for (&control, &(_, _, _, action)) in self.controls.actions.iter().zip(&TAB_ACTIONS) {
+            set_enabled(control, tab.is_some_and(|tab| action_allowed(tab, action)));
+        }
+        let allow_sleep = tab.is_some_and(|tab| tab.keep_awake);
+        if self.allow_sleep_label.get() != allow_sleep
+            && SetWindowTextW(
+                self.controls.actions[3],
+                if allow_sleep {
+                    w!("Allow slee&ping")
+                } else {
+                    w!("&Keep awake")
+                },
+            ) != 0
+        {
+            self.allow_sleep_label.set(allow_sleep);
+        }
     }
 
     unsafe fn action(&self, command: u16) -> Option<(&TabRow, Action)> {
@@ -1358,6 +1428,7 @@ impl Controls {
             self.network_note,
             self.tab_label,
             self.find_renderer,
+            self.tab_network,
             self.tabs,
         ]
         .into_iter()
@@ -1632,7 +1703,7 @@ fn renderer_cells(usage: &Usage) -> [String; 2] {
     [pids, ram]
 }
 
-fn process_cells(row: &Row, role: &str) -> [String; PROCESS_COLUMNS.len()] {
+fn process_cells(row: &Row, role: &str) -> ProcessCells {
     [
         role.into(),
         row.pid.to_string(),
@@ -1647,6 +1718,20 @@ fn process_cells(row: &Row, role: &str) -> [String; PROCESS_COLUMNS.len()] {
         utilization_label(row.video_decode),
         utilization_label(row.video_codec),
     ]
+}
+
+fn process_cell_updates<'a>(
+    previous: Option<&'a ProcessCells>,
+    current: &'a ProcessCells,
+) -> impl Iterator<Item = (usize, &'a str)> {
+    current
+        .iter()
+        .enumerate()
+        .filter_map(move |(column, text)| {
+            previous
+                .is_none_or(|row| &row[column] != text)
+                .then_some((column, text.as_str()))
+        })
 }
 
 unsafe fn inspect_process(dialog: HWND, summary: Option<String>) {
@@ -1747,7 +1832,7 @@ unsafe fn set_row<const N: usize>(list: HWND, index: usize, insert: bool, cells:
     }
 }
 
-unsafe fn set_cell(list: HWND, index: usize, column: usize, insert: bool, text: &str) {
+unsafe fn set_cell(list: HWND, index: usize, column: usize, insert: bool, text: &str) -> bool {
     let mut text = wide(text);
     let item = LVITEMW {
         mask: LVIF_TEXT,
@@ -1761,7 +1846,18 @@ unsafe fn set_cell(list: HWND, index: usize, column: usize, insert: bool, text: 
     } else {
         LVM_SETITEMTEXTW
     };
-    SendMessageW(list, message, index, &item as *const LVITEMW as LPARAM);
+    let result = SendMessageW(list, message, index, &item as *const LVITEMW as LPARAM);
+    if insert {
+        result != -1
+    } else {
+        result != 0
+    }
+}
+
+unsafe fn set_enabled(control: HWND, enabled: bool) {
+    if (IsWindowEnabled(control) != 0) != enabled {
+        EnableWindow(control, i32::from(enabled));
+    }
 }
 
 unsafe fn selected_index(list: HWND) -> Option<usize> {
@@ -1847,6 +1943,31 @@ fn wide(text: &str) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn process_cell_updates_skip_values_at_the_same_display_precision() {
+        let mut row = Row {
+            pid: 42,
+            cpu: Some(12.31),
+            ..Row::default()
+        };
+        let previous = process_cells(&row, "Renderer");
+        row.cpu = Some(12.34);
+        let current = process_cells(&row, "Renderer");
+        assert_eq!(previous, current);
+        assert_eq!(process_cell_updates(Some(&previous), &current).count(), 0);
+
+        row.cpu = Some(12.39);
+        let current = process_cells(&row, "Renderer");
+        assert_eq!(
+            process_cell_updates(Some(&previous), &current).collect::<Vec<_>>(),
+            [(2, "12.4")]
+        );
+        assert_eq!(
+            process_cell_updates(None, &current).count(),
+            PROCESS_COLUMNS.len()
+        );
+    }
 
     #[test]
     fn extension_snapshot_label_requires_the_same_renderer_identity() {

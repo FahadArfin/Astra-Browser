@@ -382,6 +382,23 @@ test('keeps valid UTF-8 titles and only exports addresses within Astra’s lengt
   assert.equal(result.counts.omittedUrls, 1);
 });
 
+test('clears structured sign-in data echoed in titles on ordinary addresses', async () => {
+  const callbackTitle = String.raw` [{"login":{"\u0061ccess_token" : "synthetic-marker"}}]`;
+  const regularTitle = '{"topic":"password managers"}';
+  const url = 'https://example.test/docs';
+  const api = mockApi({ windows: [{ id: 1, focused: true, tabs: [
+    tab(1, { url, title: callbackTitle }),
+    tab(2, { index: 1, active: false, url, title: regularTitle }),
+  ] }] });
+
+  assert.deepEqual(await listExportWindows(api, 'edge'), [{ id: 1, tabCount: 2, title: '' }]);
+  const { session } = await collectSession(api, { source: 'edge', selection: {} });
+  assert.deepEqual(session.windows[0].tabs.map(({ url, title }) => [url, title]), [
+    [url, ''],
+    [url, regularTitle],
+  ]);
+});
+
 test('identifies Edge ahead of the shared Chrome user-agent component', () => {
   assert.equal(sourceBrowser('Mozilla/5.0 Chrome/144.0.0.0 Safari/537.36 Edg/144.0.0.0'), 'edge');
   assert.equal(sourceBrowser('Mozilla/5.0 Chrome/144.0.0.0 Safari/537.36'), 'chrome');

@@ -921,6 +921,7 @@ impl App {
                 engine::video_link::register(
                     &view,
                     !self.profile.private,
+                    crate::reddit::classic_link,
                     move |command, stamp| {
                         queue(Msg::LinkMenu(id, token, stamp, command));
                     },
@@ -1137,15 +1138,8 @@ impl App {
                 return Ok(());
             }
             Msg::Welcome(wid) => {
-                if let Some(f) = self.frames.get(&wid) {
-                    let import = wizard::welcome(f.hwnd);
-                    self.state.settings.first_run = false;
-                    self.dirty = true;
-                    if import {
-                        queue(Msg::Act(wid, Action::Import));
-                    } else {
-                        f.focus_address();
-                    }
+                if let Some(frame) = self.frames.get(&wid) {
+                    self.import(wid, frame.hwnd, true)?;
                 }
             }
             Msg::Engine(token, e) => return self.engine(token, e),
@@ -1181,16 +1175,29 @@ impl App {
                 if !valid() {
                     return Ok(());
                 }
+                let secondary = !frame.fullscreen
+                    && window.split == Some(id)
+                    && window
+                        .tabs
+                        .iter()
+                        .any(|tab| tab.id == id && tab.workspace == window.workspace);
+                let visible_tab = window.active == id || secondary;
                 match command {
                     engine::video_link::Command::CopyClean(url) => {
-                        let secondary = !frame.fullscreen
-                            && window.split == Some(id)
-                            && window
-                                .tabs
-                                .iter()
-                                .any(|tab| tab.id == id && tab.workspace == window.workspace);
-                        if (window.active == id || secondary) && !platform::copy(frame.hwnd, &url) {
+                        if visible_tab && !platform::copy(frame.hwnd, &url) {
                             return Err("The clipboard is unavailable.".into());
+                        }
+                    }
+                    engine::video_link::Command::EstimatedDislikes(video) => {
+                        if visible_tab {
+                            crate::dislikes::open(
+                                frame.hwnd,
+                                wid,
+                                id,
+                                video,
+                                &frame.dislike_cache,
+                                &stamp,
+                            );
                         }
                     }
                     engine::video_link::Command::OpenVideo(website) => {
@@ -1199,6 +1206,11 @@ impl App {
                             if let Some(request) = request.filter(|_| valid()) {
                                 return request.open_window();
                             }
+                        }
+                    }
+                    engine::video_link::Command::OpenClassicReddit(url) => {
+                        if visible_tab {
+                            return self.handle(Msg::DroppedLink(wid, url));
                         }
                     }
                 }
@@ -1385,6 +1397,11 @@ impl App {
                 }
                 if let Some(f) = self.frames.get(&wid) {
                     dialog::info(f.hwnd,"Privacy","History, cached files, site data and session backups were cleared. Open tabs and bookmarks remain.");
+                }
+            }
+            Msg::SavedPasswordsCleared(wid, ok) => {
+                if let Some(frame) = self.frames.get(&wid) {
+                    site_ui::report_saved_password_cleanup(frame.hwnd, ok);
                 }
             }
         }

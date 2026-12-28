@@ -1,4 +1,4 @@
-"""Verify the opt-in tracker preset and a site exception on an isolated desktop."""
+"""Verify the native privacy notice and tracker preset on an isolated desktop."""
 
 import argparse
 from collections import Counter
@@ -29,15 +29,22 @@ from performance_settings import (
     WM_LBUTTONUP,
     SettingsBrowser,
 )
-from smoke import SmokeFailure, WM_SETTEXT, win_error
+from smoke import SmokeFailure, WM_CLOSE, WM_SETTEXT, win_error
 from wizard import BM_CLICK, IDOK, assert_equal, disposable_workspace, read_session
 
 
 HOST = "127.0.0.1"
 TRACKER_HOST = "sc.omtrdc.net"
-PHASES = {"off": "loaded", "on": "rejected", "exception": "loaded"}
+# Exact-site exceptions apply to document requests from that origin.
+PHASES = {
+    "off": ("loaded", "loaded"),
+    "on": ("rejected", "rejected"),
+    "exception": ("loaded", "rejected"),
+}
 PRIVACY_PANE = 3
 TRACKING_PREVENTION = 140
+PRIVACY_DETAILS = 145
+DETAILS_TEXT = 100
 BLOCK_KNOWN_TRACKERS = 162
 TRACKER_EXCEPTIONS = 163
 
@@ -46,14 +53,36 @@ def page(phase, image_url):
     return f"""<!doctype html><meta charset="utf-8">
 <link rel="icon" href="data:,"><title>Tracker preset {phase} pending</title>
 <p>Loopback tracker preset fixture</p><script>
-const image = new Image();
-image.crossOrigin = 'anonymous';
-image.referrerPolicy = 'origin';
-image.onload = () => document.title = 'Tracker preset {phase} loaded';
-image.onerror = () => document.title = 'Tracker preset {phase} rejected';
-image.src = {json.dumps(image_url)};
-document.body.appendChild(image);
+const imageResult = new Promise(resolve => {{
+    const image = new Image();
+    image.crossOrigin = 'anonymous';
+    image.referrerPolicy = 'origin';
+    image.onload = () => resolve('loaded');
+    image.onerror = () => resolve('rejected');
+    image.src = {json.dumps(image_url)};
+    document.body.appendChild(image);
+}});
+const workerResult = new Promise((resolve, reject) => {{
+    const worker = new SharedWorker('/shared-worker/{phase}.js');
+    worker.onerror = reject;
+    worker.port.onmessageerror = reject;
+    worker.port.onmessage = event => resolve(event.data);
+}});
+Promise.all([imageResult, workerResult]).then(
+    results => document.title = 'Tracker preset {phase} ' + results.join(' '),
+    () => document.title = 'Tracker preset {phase} failed'
+);
 </script>""".encode("utf-8")
+
+
+def worker_script(fetch_url):
+    return f"""self.onconnect = async event => {{
+    const response = await fetch({json.dumps(fetch_url)}, {{
+        credentials: 'omit',
+        cache: 'no-store',
+    }}).catch(() => null);
+    event.ports[0].postMessage(response?.ok ? 'loaded' : 'rejected');
+}};""".encode("utf-8")
 
 
 class FixtureHandler(BaseHTTPRequestHandler):
@@ -69,10 +98,20 @@ class FixtureHandler(BaseHTTPRequestHandler):
             if phase is not None:
                 self.respond("document", phase, page(phase, server.image_url(phase)), "text/html")
                 return
+            phase = server.workers.get(path)
+            if phase is not None:
+                self.respond(
+                    "worker", phase, worker_script(server.fetch_url(phase)), "text/javascript"
+                )
+                return
         if authority == server.tracker_authority:
             phase = server.images.get(self.path)
             if phase is not None:
                 self.respond("image", phase, IMAGE, "image/svg+xml")
+                return
+            phase = server.fetches.get(self.path)
+            if phase is not None:
+                self.respond("fetch", phase, b"tracker fetch", "text/plain")
                 return
         self.send_error(403)
 
@@ -98,12 +137,17 @@ class FixtureServer(ThreadingHTTPServer):
         self.origin = f"http://{self.authority}"
         self.tracker_authority = f"{TRACKER_HOST}:{self.server_port}"
         self.documents = {f"/document/{phase}": phase for phase in PHASES}
+        self.workers = {f"/shared-worker/{phase}.js": phase for phase in PHASES}
         self.images = {self.image_url(phase): phase for phase in PHASES}
+        self.fetches = {self.fetch_url(phase): phase for phase in PHASES}
         self.hits = Counter()
         self.lock = threading.Lock()
 
     def image_url(self, phase):
         return f"http://{self.tracker_authority}/tracker-preset/{phase}.svg"
+
+    def fetch_url(self, phase):
+        return f"http://{self.tracker_authority}/tracker-preset/{phase}.txt"
 
 
 @contextmanager
@@ -138,6 +182,26 @@ class TrackerBrowser(SettingsBrowser):
         assert_equal(self.scalar(tabs, TCM_GETCURSEL), PRIVACY_PANE, "Privacy tab selection")
         return dialog
 
+    def check_privacy_notice(self):
+        settings = self.privacy()
+        self.post(self.control(settings, PRIVACY_DETAILS), BM_CLICK)
+        details = self.dialog("Privacy and diagnostics")
+        notice = self.edit_text(self.control(details, DETAILS_TEXT))
+        for expected in (
+            "Astra has no usage analytics or crash upload service.",
+            "Microsoft WebView2 sends required diagnostic data.",
+            "To manage optional diagnostic data, search Windows Settings",
+            "Astra asks WebView2 to disable its default crash uploads.",
+            "Microsoft Defender SmartScreen",
+            "It sends information about the sites and downloads it checks to Microsoft.",
+        ):
+            if expected not in notice:
+                raise SmokeFailure(f"The native privacy notice omits {expected!r}")
+        self.post(self.control(details, IDOK), BM_CLICK)
+        self.wait("privacy notice to close", lambda: details not in self.owned_windows())
+        self.post(settings, WM_CLOSE)
+        self.wait("privacy settings to close", lambda: settings not in self.owned_windows())
+
     def save_privacy(self, previous, enabled, exception):
         dialog = self.privacy()
         checkbox = self.control(dialog, BLOCK_KNOWN_TRACKERS)
@@ -160,25 +224,40 @@ class TrackerBrowser(SettingsBrowser):
 
     def check_phase(self, frame, server, phase, result):
         url = f"{server.origin}/document/{phase}"
-        titles = {f"Tracker preset {phase} {event} — Astra": event
-                  for event in ("loaded", "rejected")}
+        prefix = f"Tracker preset {phase} "
+        suffix = " — Astra"
         self.navigate(frame, url)
 
-        def image_event():
+        def probe_events():
             title, address = self.state(frame) or (None, None)
-            return titles.get(title) if address == url else None
+            if address == url and title and title.startswith(prefix) and title.endswith(suffix):
+                events = title.removeprefix(prefix).removesuffix(suffix)
+                if events != "pending":
+                    image, _, worker = events.partition(" ")
+                    return image, worker
+            return None
 
-        event = self.wait(f"the {phase} image result", image_event)
+        events = self.wait(f"the {phase} document and worker results", probe_events)
         with server.lock:
             result.update(
-                image_event=event,
+                image_event=events[0],
+                worker_event=events[1],
                 document_requests=server.hits[("document", phase)],
                 tracker_requests=server.hits[("image", phase)],
+                worker_script_requests=server.hits[("worker", phase)],
+                worker_tracker_requests=server.hits[("fetch", phase)],
             )
-        expected = PHASES[phase]
-        assert_equal(result["image_event"], expected, f"{phase} image event")
+        expected_image, expected_worker = PHASES[phase]
+        assert_equal(events, (expected_image, expected_worker), f"{phase} probe events")
         assert_equal(result["document_requests"], 1, f"{phase} document requests")
-        assert_equal(result["tracker_requests"], int(expected == "loaded"), f"{phase} tracker requests")
+        assert_equal(result["worker_script_requests"], 1, f"{phase} worker script requests")
+        assert_equal(
+            result["tracker_requests"], int(expected_image == "loaded"), f"{phase} tracker images"
+        )
+        assert_equal(
+            result["worker_tracker_requests"], int(expected_worker == "loaded"),
+            f"{phase} worker tracker fetches",
+        )
 
 
 def run(exe, out, timeout, checks):
@@ -197,6 +276,8 @@ def run(exe, out, timeout, checks):
             frame = browser.wait("an Astra window with an address field", lambda: next(
                 (hwnd for hwnd in browser.frames() if browser.address(hwnd)), None
             ))
+            browser.check_privacy_notice()
+            checks["privacy_notice"] = {"status": "passed"}
 
             def persisted(expected):
                 snapshot = read_session(database)
@@ -246,7 +327,10 @@ def main():
     try:
         run(args.exe, args.out, args.timeout, checks)
         report["status"] = "passed"
-        print("PASS  Verified the tracker preset off, on and with an exact-site exception.")
+        print(
+            "PASS  Verified the privacy notice and document and shared-worker tracker "
+            "requests with the preset and site exception."
+        )
     except (OSError, RuntimeError, SmokeFailure, sqlite3.Error, subprocess.SubprocessError) as error:
         report.update(status="failed", error=str(error))
         print(f"FAIL  {error}", file=sys.stderr)

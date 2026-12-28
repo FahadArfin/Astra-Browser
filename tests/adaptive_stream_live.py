@@ -32,6 +32,7 @@ SEGMENT_SECONDS = 3
 SEGMENT_RATES = (4_000_000, 4_000_000, 540_000, 4_000_000, 4_000_000)
 LADDER = (("low", 320, 180, 150_000), ("high", 640, 360, 960_000))
 SELECTION = ["high", "high", "low", "high", "high"]
+SWITCH_TOLERANCE_SECONDS = 0.25
 PROBE = bytes(48 * 1024)
 
 PAGE = """<!doctype html><meta charset="utf-8"><title>Astra adaptive stream fixture</title>
@@ -99,19 +100,28 @@ async function play() {
         video.addEventListener(event, () => interruptions.push(event));
     }
     const phases = {};
+    const frameSwitches = [];
     let started, finished;
     const playing = new Promise(resolve => { started = resolve; });
     const adapted = new Promise(resolve => { finished = resolve; });
     let previous = null, longestGap = 0;
     function presented(now, metadata) {
         const {mediaTime, width, height} = metadata;
+        const size = `${width}×${height}`;
         const phase = Math.floor(mediaTime / segmentSeconds);
         const offset = mediaTime % segmentSeconds;
-        if (previous !== null && mediaTime >= 2) longestGap = Math.max(longestGap, now - previous);
-        previous = now;
+        if (previous !== null) {
+            if (mediaTime >= 2) longestGap = Math.max(longestGap, now - previous.now);
+            // Two switches are expected. Keep a third to expose extra changes
+            // without growing the progress beacon on every subsequent frame.
+            if (size !== previous.size && frameSwitches.length < 3) {
+                frameSwitches.push({from: previous.size, to: size,
+                    before: previous.mediaTime, after: mediaTime});
+            }
+        }
+        previous = {now, mediaTime, size};
         if (offset >= 0.25 && offset < segmentSeconds - 0.25) {
             const sample = phases[phase] ??= {first: mediaTime, count: 0, sizes: []};
-            const size = `${width}×${height}`;
             if (!sample.sizes.includes(size)) sample.sizes.push(size);
             sample.last = mediaTime;
             sample.count++;
@@ -132,7 +142,7 @@ async function play() {
     await response('/advance');
     for (let number = 3; number <= segmentCount; ++number) await queueSegment(number);
     await adapted;
-    await report({event: 'complete', choices, phases, longestGap, interruptions,
+    await report({event: 'complete', choices, phases, frameSwitches, longestGap, interruptions,
         sameSource: video.currentSrc === url, playing: !video.paused && !video.ended && !video.error});
 }
 
@@ -267,6 +277,20 @@ def verify_playback(event, variants):
         phase = event["phases"].get(str(index))
         if not phase or phase["sizes"] != [expected] or phase["count"] < 3 or phase["last"] - phase["first"] < 0.2:
             raise SmokeFailure(f"Missing presented frames at {expected} in segment {index + 1}: {phase!r}")
+    expected_switches = [
+        (index * SEGMENT_SECONDS, ladder[prior]["size"], ladder[current]["size"])
+        for index, (prior, current) in enumerate(zip(SELECTION, SELECTION[1:]), start=1)
+        if prior != current
+    ]
+    switches = event["frameSwitches"]
+    if len(switches) != len(expected_switches):
+        raise SmokeFailure(f"Unexpected number of presented resolution changes: {switches!r}")
+    for switch, (boundary, old_size, new_size) in zip(switches, expected_switches):
+        before, after = switch["before"], switch["after"]
+        if (switch["from"] != old_size or switch["to"] != new_size
+                or not 0 < after - before <= SWITCH_TOLERANCE_SECONDS
+                or not abs(after - boundary) <= SWITCH_TOLERANCE_SECONDS):
+            raise SmokeFailure(f"Unexpected presented resolution change near {boundary} s: {switch!r}")
 
 
 def run(args, ffmpeg, result):
@@ -312,6 +336,10 @@ def run(args, ffmpeg, result):
                 down_elapsed, down_position, up_elapsed, up_position = map(float, timeline.groups())
                 if not (0 < down_elapsed < up_elapsed and 0 < down_position < up_position):
                     raise SmokeFailure(f"Native statistics reported out-of-order transitions: {timeline.group()!r}")
+                for position, change in zip((down_position, up_position), completed["frameSwitches"]):
+                    if abs(position - change["after"]) > SWITCH_TOLERANCE_SECONDS:
+                        raise SmokeFailure(f"Native statistics reported a change at {position} s, "
+                                           f"compared with presented frames {change!r}")
             finally:
                 browser.cleanup()
 

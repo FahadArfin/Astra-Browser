@@ -9,7 +9,7 @@ use url::Url;
 
 // Cached global endpoint used by the BetterTTV extension.
 pub(super) const API: &str = "https://api.betterttv.net/3/cached/emotes/global";
-const CHANNEL_API: &str = "https://api.betterttv.net/3/cached/users/twitch/";
+pub(super) const CHANNEL_API: &str = "https://api.betterttv.net/3/cached/users/twitch/";
 const YOUTUBE_CHANNEL_API: &str = "https://api.betterttv.net/3/cached/users/youtube/";
 const MAX_RECORDS: usize = 10_000;
 const ID_HEX_LEN: usize = 24;

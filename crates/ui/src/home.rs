@@ -30,45 +30,87 @@ pub struct HomeLayout {
     import: Option<RECT>,
 }
 
+struct HomeSpacing {
+    top_margin: i32,
+    cell_min: i32,
+    hero_height: i32,
+    search_gap: i32,
+    search_height: i32,
+    grid_gap: i32,
+    heading_height: i32,
+    row_height: i32,
+    import_gap: i32,
+    import_height: i32,
+}
+
+impl HomeSpacing {
+    fn new(dpi: u32, compact: bool) -> Self {
+        let px = |value| scale(value, dpi);
+        Self {
+            top_margin: px(if compact { 8 } else { 10 }),
+            cell_min: px(if compact { 60 } else { 82 }).max(1),
+            hero_height: px(if compact { 52 } else { 76 }),
+            search_gap: px(if compact { 6 } else { 15 }),
+            search_height: px(if compact { 40 } else { 54 }),
+            grid_gap: px(if compact { 8 } else { 24 }),
+            heading_height: px(if compact { 0 } else { 27 }),
+            row_height: px(if compact { 49 } else { 73 }),
+            import_gap: px(if compact { 8 } else { 20 }),
+            import_height: px(if compact { 30 } else { 35 }),
+        }
+    }
+
+    fn columns(&self, width: i32) -> usize {
+        (width / self.cell_min).clamp(1, 6) as usize
+    }
+
+    fn block_height(&self, columns: usize) -> i32 {
+        self.hero_height
+            + self.search_gap
+            + self.search_height
+            + self.grid_gap
+            + self.heading_height
+            + LINKS.len().div_ceil(columns) as i32 * self.row_height
+            + self.import_gap
+            + self.import_height
+    }
+}
+
 pub fn layout(body: RECT, dpi: u32) -> HomeLayout {
     let px = |value| scale(value, dpi);
     let width = (body.right - body.left).max(0);
     let height = (body.bottom - body.top).max(0);
-    let compact = height < px(420) || width < px(480);
     let margin = px(24).min(width / 8);
     let available = width - 2 * margin;
     let center = body.left + width / 2;
     let search_width = available.min(px(552));
-    let cell_min = px(if compact { 66 } else { 82 }).max(1);
-    let columns = (search_width / cell_min).clamp(1, 6) as usize;
+    let regular = HomeSpacing::new(dpi, false);
+    let regular_height = regular.block_height(regular.columns(search_width)) + regular.top_margin;
+    let compact = height < px(420).max(regular_height) || width < px(480);
+    let spacing = if compact {
+        HomeSpacing::new(dpi, true)
+    } else {
+        regular
+    };
+    let columns = spacing.columns(search_width);
     let rows = LINKS.len().div_ceil(columns) as i32;
     let cell_width = search_width / columns as i32;
     let grid_width = columns as i32 * cell_width;
-    let hero_height = px(if compact { 52 } else { 76 });
-    let search_gap = px(if compact { 8 } else { 15 });
-    let search_height = px(if compact { 42 } else { 54 });
-    let grid_gap = px(if compact { 9 } else { 24 });
-    let heading_height = px(if compact { 19 } else { 27 });
-    let row_height = px(if compact { 59 } else { 73 });
-    let import_gap = px(if compact { 8 } else { 20 });
-    let import_height = px(if compact { 30 } else { 35 });
-    let block_height = hero_height
-        + search_gap
-        + search_height
-        + grid_gap
-        + heading_height
-        + rows * row_height
-        + import_gap
-        + import_height;
-    let top = body.top + ((height - block_height) / 3).clamp(px(10), px(142));
-    let brand = centered(center, top, available.min(px(220)), hero_height);
+    let block_height = spacing.block_height(columns);
+    let top = body.top + ((height - block_height) / 3).clamp(spacing.top_margin, px(142));
+    let brand = centered(center, top, available.min(px(220)), spacing.hero_height);
     let search = centered(
         center,
-        brand.bottom + search_gap,
+        brand.bottom + spacing.search_gap,
         search_width,
-        search_height,
+        spacing.search_height,
     );
-    let quick_heading = centered(center, search.bottom + grid_gap, grid_width, heading_height);
+    let quick_heading = centered(
+        center,
+        search.bottom + spacing.grid_gap,
+        grid_width,
+        spacing.heading_height,
+    );
     let mut hits = Vec::with_capacity(LINKS.len() + 2);
     let mut links = Vec::with_capacity(LINKS.len());
     if search.right > search.left && search.bottom <= body.bottom {
@@ -79,8 +121,13 @@ pub fn layout(body: RECT, dpi: u32) -> HomeLayout {
         let in_row = columns.min(LINKS.len() - row * columns);
         let left =
             center - (in_row as i32 * cell_width) / 2 + (index % columns) as i32 * cell_width;
-        let top = quick_heading.bottom + row as i32 * row_height;
-        let link = rect(left + px(2), top, cell_width - px(4), row_height - px(2));
+        let top = quick_heading.bottom + row as i32 * spacing.row_height;
+        let link = rect(
+            left + px(2),
+            top,
+            cell_width - px(4),
+            spacing.row_height - px(2),
+        );
         if link.right > link.left && link.bottom <= body.bottom {
             links.push((index, link));
             hits.push((link, Action::Quick(index)));
@@ -88,9 +135,9 @@ pub fn layout(body: RECT, dpi: u32) -> HomeLayout {
     }
     let import = centered(
         center,
-        quick_heading.bottom + rows * row_height + import_gap,
+        quick_heading.bottom + rows * spacing.row_height + spacing.import_gap,
         available.min(px(226)),
-        import_height,
+        spacing.import_height,
     );
     let import = (import.right > import.left && import.bottom <= body.bottom).then_some(import);
     if let Some(bounds) = import {
@@ -176,7 +223,7 @@ pub unsafe fn paint(
         arrow.path(&[(2, -4), (6, 0), (2, 4)], search_ink);
     }
 
-    if !layout.links.is_empty() {
+    if !compact && !layout.links.is_empty() {
         let heading = layout.quick_heading;
         label.draw(hdc, "Quick links", heading, colors.quiet, DT_LEFT);
         let rule_x = heading.left + px(77);
@@ -325,17 +372,18 @@ unsafe fn paint_link(
     if selected {
         round_box(hdc, bounds, px(12), hover_fill, Some(colors.border));
     }
-    let side = px(if compact { 34 } else { 41 }).min((bounds.right - bounds.left).max(1));
+    let inset = px(if compact { 2 } else { 4 });
+    let side = px(if compact { 24 } else { 41 }).min((bounds.right - bounds.left).max(1));
     let center = midpoint(bounds.left, bounds.right);
-    let tile = centered(center, bounds.top + px(4), side, side);
-    round_box(hdc, tile, px(if compact { 9 } else { 11 }), tile_fill, None);
+    let tile = centered(center, bounds.top + inset, side, side);
+    round_box(hdc, tile, px(if compact { 6 } else { 11 }), tile_fill, None);
     if side >= px(24) {
         let icon = Glyph::new(hdc, dpi, center, midpoint(tile.top, tile.bottom));
         paint_service(&icon, index, glyph_ink, tile_fill);
     }
     let text = rect(
         bounds.left,
-        tile.bottom + px(4),
+        tile.bottom + inset,
         bounds.right - bounds.left,
         px(17),
     );
@@ -788,4 +836,39 @@ fn mix(front: COLORREF, back: COLORREF, percent: u32) -> COLORREF {
         ((a * percent + b * (100 - percent) + 50) / 100) << shift
     };
     channel(0) | channel(8) | channel(16)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_home_keeps_all_actions_inside_the_content_area() {
+        for dpi in [96, 120, 144, 192] {
+            for (width, height) in [(430, 260), (360, 310), (500, 430)] {
+                let body = rect(24, 40, scale(width, dpi), scale(height, dpi));
+                let home = layout(body, dpi);
+                assert!(home.compact);
+                assert_eq!(home.quick_heading.top, home.quick_heading.bottom);
+                let expected = std::iter::once(Action::FocusAddress)
+                    .chain((0..LINKS.len()).map(Action::Quick))
+                    .chain(std::iter::once(Action::Import));
+                assert!(home.hits.iter().map(|(_, action)| *action).eq(expected));
+                for (bounds, _) in home.hits {
+                    assert!(bounds.left >= body.left && bounds.right <= body.right);
+                    assert!(bounds.top >= body.top && bounds.bottom <= body.bottom);
+                    assert!(bounds.left < bounds.right && bounds.top < bounds.bottom);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn roomy_home_keeps_the_quick_links_heading() {
+        let home = layout(rect(0, 80, 800, 600), 96);
+        assert!(!home.compact);
+        assert!(home.quick_heading.bottom > home.quick_heading.top);
+        assert_eq!(home.links.len(), LINKS.len());
+        assert!(home.import.is_some());
+    }
 }

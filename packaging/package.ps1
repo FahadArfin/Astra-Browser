@@ -8,11 +8,14 @@ param(
     [ValidatePattern('^\d{1,5}\.\d{1,5}\.\d{1,5}$')]
     [string]$Version,
 
-    [string]$MakensisPath
+    [string]$MakensisPath,
+
+    [Security.Cryptography.X509Certificates.X509Certificate2]$ManifestSigner
 )
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+. (Join-Path $PSScriptRoot 'release-manifest.ps1')
 
 # Keep output names and installer metadata aligned with the Rust package.
 $manifest = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\crates\app\Cargo.toml') -Raw
@@ -149,6 +152,10 @@ $sourceExe = (Resolve-Path -LiteralPath $ExePath).Path
 Assert-X64Executable $sourceExe
 $repoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $destination = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDir)
+$publishedSignature = Join-Path $destination 'SHA256SUMS.p7s'
+if ($null -eq $ManifestSigner -and (Test-Path -LiteralPath $publishedSignature)) {
+    throw 'Choose a separate output directory for packages without a publisher signature.'
+}
 $cacheRoot = Join-Path $repoRoot '.local\packaging'
 $stageName = 'build-' + [Guid]::NewGuid().ToString('N')
 $stage = Join-Path $cacheRoot $stageName
@@ -216,22 +223,27 @@ try {
 
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
-    $releaseName = "Astra-Browser-$Version-win-x64"
-    $setupName = "$releaseName-Setup.exe"
-    $zipName = "$releaseName-portable.zip"
+    $zipName = "Astra-Browser-$Version-win-x64-portable.zip"
     $packageFiles['Launch Astra Portable.cmd'] = Join-Path $PSScriptRoot 'Launch Astra Portable.cmd'
     Write-PortableZip (Join-Path $artifacts $zipName) $packageFiles
     Copy-PackageFile $packageFiles['astra.exe'] (Join-Path $artifacts 'astra.exe')
 
     Copy-PackageFile $packageFiles['THIRD_PARTY_NOTICES.txt'] (Join-Path $artifacts 'THIRD_PARTY_NOTICES.txt')
-    $releaseFiles = @('astra.exe', $setupName, $zipName, 'THIRD_PARTY_NOTICES.txt')
+    $releaseFiles = @(Get-ReleaseFileNames $Version)
     $releaseHashes = @{}
     $manifestLines = foreach ($name in $releaseFiles) {
         $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $artifacts $name)).Hash.ToLowerInvariant()
         $releaseHashes[$name] = $hash
         "$hash  $name"
     }
-    Set-Content -LiteralPath (Join-Path $artifacts 'SHA256SUMS') -Value $manifestLines -Encoding Ascii
+    $manifestPath = Join-Path $artifacts 'SHA256SUMS'
+    Set-Content -LiteralPath $manifestPath -Value $manifestLines -Encoding Ascii
+    if ($null -ne $ManifestSigner) {
+        $signature = Join-Path $artifacts 'SHA256SUMS.p7s'
+        $fingerprint = Get-ReleaseCertificateFingerprint $ManifestSigner
+        Write-ReleaseManifestSignature $manifestPath $signature $ManifestSigner
+        Confirm-SignedReleaseDistribution $artifacts $Version $fingerprint
+    }
 
     foreach ($name in $releaseFiles) {
         $publishedPath = Join-Path $destination $name
@@ -240,7 +252,12 @@ try {
             throw "Final SHA-256 verification failed for $publishedPath."
         }
     }
-    Copy-PackageFile (Join-Path $artifacts 'SHA256SUMS') (Join-Path $destination 'SHA256SUMS')
+    Copy-PackageFile $manifestPath (Join-Path $destination 'SHA256SUMS')
+    if ($null -ne $ManifestSigner) {
+        Copy-PackageFile $signature $publishedSignature
+        Confirm-SignedReleaseDistribution $destination $Version $fingerprint
+        Write-Host "Publisher certificate SHA-256: $fingerprint"
+    }
     Write-Host "Verified release files in $destination"
 }
 finally {

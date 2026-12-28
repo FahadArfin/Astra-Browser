@@ -9,12 +9,15 @@ use serde_json::value::RawValue;
 use super::MAX_CODE_BYTES;
 
 pub(super) const API: &str = "https://7tv.io/v3/emote-sets/global";
-const CHANNEL_API: &str = "https://7tv.io/v3/users/twitch/";
+pub(super) const CHANNEL_API: &str = "https://7tv.io/v3/users/twitch/";
 const KICK_CHANNEL_API: &str = "https://api.7tv.app/v3/users/kick/";
 const SET_API: &str = "https://7tv.io/v3/emote-sets/";
 const SET_PAGE: &str = "https://7tv.app/emote-sets/";
 const PROFILE_API: &str = "https://api.7tv.app/v3/users/";
 const PROFILE_PAGE: &str = "https://7tv.app/users/";
+const EMOTE_PAGE: &str = "https://7tv.app/emotes/";
+const LEGACY_ID_BYTES: usize = 24;
+const MAX_ID_BYTES: usize = 26;
 const MAX_RECORDS: usize = 10_000;
 // A JSON escape can use six bytes per decoded byte, plus the enclosing quotes.
 const MAX_ALIAS_TOKEN_BYTES: usize = MAX_CODE_BYTES * 6 + 2;
@@ -53,42 +56,84 @@ fn public_id<'a>(input: &'a str, page: &str, api: &str) -> Option<&'a str> {
             let path = path.split_once(['?', '#']).map_or(path, |(path, _)| path);
             path.strip_suffix('/').unwrap_or(path)
         });
-    let valid = match id.len() {
-        24 => id.bytes().all(|byte| byte.is_ascii_hexdigit()),
-        26 => id.bytes().all(|byte| {
+    valid_id(id).then_some(id)
+}
+
+fn valid_id(id: &str) -> bool {
+    match id.len() {
+        LEGACY_ID_BYTES => id.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        MAX_ID_BYTES => id.bytes().all(|byte| {
             matches!(
                 byte.to_ascii_uppercase(),
                 b'0'..=b'9' | b'A'..=b'H' | b'J'..=b'K' | b'M'..=b'N' | b'P'..=b'T' | b'V'..=b'Z'
             )
         }),
         _ => false,
-    };
-    valid.then_some(id)
+    }
 }
 
-pub(super) fn channel_codes(response: &[u8]) -> serde_json::Result<Vec<String>> {
+pub(super) struct Emote {
+    pub(super) code: String,
+    pub(super) id: Option<EmoteId>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct EmoteId([u8; MAX_ID_BYTES]);
+
+impl EmoteId {
+    fn parse(value: &RawValue) -> Option<Self> {
+        let token = value.get();
+        if token.len() > MAX_ID_BYTES * 6 + 2 {
+            return None;
+        }
+        let mut id = token.strip_prefix('"')?.strip_suffix('"')?;
+        let decoded;
+        if id.contains('\\') {
+            decoded = serde_json::from_str::<String>(token).ok()?;
+            id = &decoded;
+        }
+        if !valid_id(id) {
+            return None;
+        }
+        let mut bytes = [0; MAX_ID_BYTES];
+        bytes[..id.len()].copy_from_slice(id.as_bytes());
+        Some(Self(bytes))
+    }
+
+    pub(super) fn page_url(self) -> String {
+        let len = if self.0[LEGACY_ID_BYTES] == 0 {
+            LEGACY_ID_BYTES
+        } else {
+            MAX_ID_BYTES
+        };
+        let id = std::str::from_utf8(&self.0[..len]).expect("validated ASCII emote ID");
+        format!("{EMOTE_PAGE}{id}")
+    }
+}
+
+pub(super) fn channel_emotes(response: &[u8]) -> serde_json::Result<Vec<Emote>> {
     let channel: Channel = parse_catalog(response)?;
-    Ok(channel.emote_set.unwrap_or_default().into_codes())
+    Ok(channel.emote_set.unwrap_or_default().into_emotes())
 }
 
-pub(super) fn codes(response: &[u8]) -> serde_json::Result<Vec<String>> {
+pub(super) fn emotes(response: &[u8]) -> serde_json::Result<Vec<Emote>> {
     let set: EmoteSet = parse_catalog(response)?;
-    Ok(set.into_codes())
+    Ok(set.into_emotes())
 }
 
-pub(super) fn profile_codes(response: &[u8]) -> serde_json::Result<Vec<String>> {
+pub(super) fn profile_emotes(response: &[u8]) -> serde_json::Result<Vec<Emote>> {
     let profile: Profile<'_> = parse_catalog(response)?;
-    attached_codes(profile.connections.and_then(|sets| sets.twitch))
+    attached_emotes(profile.connections.and_then(|sets| sets.twitch))
 }
 
-pub(super) fn kick_profile_codes(response: &[u8]) -> serde_json::Result<Vec<String>> {
+pub(super) fn kick_profile_emotes(response: &[u8]) -> serde_json::Result<Vec<Emote>> {
     let profile: Profile<'_> = parse_catalog(response)?;
-    attached_codes(profile.connections.and_then(|sets| sets.kick))
+    attached_emotes(profile.connections.and_then(|sets| sets.kick))
 }
 
-fn attached_codes(set: Option<&RawValue>) -> serde_json::Result<Vec<String>> {
+fn attached_emotes(set: Option<&RawValue>) -> serde_json::Result<Vec<Emote>> {
     match set {
-        Some(set) => serde_json::from_str::<EmoteSet>(set.get()).map(EmoteSet::into_codes),
+        Some(set) => serde_json::from_str::<EmoteSet>(set.get()).map(EmoteSet::into_emotes),
         None => Ok(Vec::new()),
     }
 }
@@ -178,12 +223,12 @@ struct EmoteSet {
 }
 
 impl EmoteSet {
-    fn into_codes(self) -> Vec<String> {
+    fn into_emotes(self) -> Vec<Emote> {
         self.emotes.map_or_else(Vec::new, |aliases| aliases.0)
     }
 }
 
-struct Aliases(Vec<String>);
+struct Aliases(Vec<Emote>);
 
 impl<'de> Deserialize<'de> for Aliases {
     fn deserialize<D: Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
@@ -201,21 +246,21 @@ impl<'de> Visitor<'de> for AliasList {
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut entries: A) -> Result<Self::Value, A::Error> {
-        let mut codes = Vec::new();
+        let mut emotes = Vec::new();
         for _ in 0..MAX_RECORDS {
-            let Some(ActiveEmote(code)) = entries.next_element()? else {
-                return Ok(Aliases(codes));
+            let Some(ActiveEmote(emote)) = entries.next_element()? else {
+                return Ok(Aliases(emotes));
             };
-            if let Some(code) = code {
-                codes.push(code);
+            if let Some(emote) = emote {
+                emotes.push(emote);
             }
         }
         while entries.next_element::<IgnoredAny>()?.is_some() {}
-        Ok(Aliases(codes))
+        Ok(Aliases(emotes))
     }
 }
 
-struct ActiveEmote(Option<String>);
+struct ActiveEmote(Option<Emote>);
 
 impl<'de> Deserialize<'de> for ActiveEmote {
     fn deserialize<D: Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
@@ -227,6 +272,7 @@ impl<'de> Deserialize<'de> for ActiveEmote {
 #[serde(field_identifier, rename_all = "snake_case")]
 enum EmoteField {
     Name,
+    Id,
     #[serde(other)]
     Other,
 }
@@ -241,15 +287,23 @@ impl<'de> Visitor<'de> for ActiveEmoteVisitor {
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut fields: A) -> Result<Self::Value, A::Error> {
-        // Decode only the active alias. Image and owner metadata stay in the
-        // input and are skipped once by the same response deserializer.
+        // Decode only the active alias and top-level ID. Image and owner
+        // metadata are skipped by the same response deserializer.
         let mut name = None;
         let mut duplicate_name = false;
+        let mut id = None;
         while let Some(field) = fields.next_key()? {
             match field {
                 EmoteField::Name if name.is_none() => name = Some(fields.next_value()?),
                 EmoteField::Name => {
                     duplicate_name = true;
+                    fields.next_value::<IgnoredAny>()?;
+                }
+                EmoteField::Id if id.is_none() => {
+                    id = Some(EmoteId::parse(fields.next_value()?));
+                }
+                EmoteField::Id => {
+                    id = Some(None);
                     fields.next_value::<IgnoredAny>()?;
                 }
                 EmoteField::Other => {
@@ -262,7 +316,10 @@ impl<'de> Visitor<'de> for ActiveEmoteVisitor {
         } else {
             name.and_then(active_code)
         };
-        Ok(ActiveEmote(code))
+        Ok(ActiveEmote(code.map(|code| Emote {
+            code,
+            id: id.flatten(),
+        })))
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Self::Value, A::Error> {
@@ -313,6 +370,14 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn aliases(result: serde_json::Result<Vec<Emote>>) -> Vec<String> {
+        result
+            .unwrap()
+            .into_iter()
+            .map(|emote| emote.code)
+            .collect()
+    }
+
     #[test]
     fn kick_endpoint_accepts_only_a_numeric_user_id() {
         assert_eq!(
@@ -341,8 +406,8 @@ mod tests {
             "emote_set": {"emotes": [{"name": "KickAlias", "data": {"name": "Canonical"}}]},
             "user": {"emote_sets": [{"emotes": [{"name": "Unlinked"}]}]}
         }"#;
-        assert_eq!(channel_codes(response).unwrap(), ["KickAlias"]);
-        assert!(channel_codes(br#"{"platform":"KICK","emote_set":null}"#)
+        assert_eq!(aliases(channel_emotes(response)), ["KickAlias"]);
+        assert!(channel_emotes(br#"{"platform":"KICK","emote_set":null}"#)
             .unwrap()
             .is_empty());
     }
@@ -358,9 +423,9 @@ mod tests {
             ],
             "emote_sets": [{"emotes": [{"name": "UnlinkedAlias"}]}]
         }"#;
-        assert_eq!(kick_profile_codes(response).unwrap(), ["KickAlias"]);
-        assert_eq!(profile_codes(response).unwrap(), ["TwitchAlias"]);
-        assert!(kick_profile_codes(br#"{"connections":[{"platform":"TWITCH","emote_set":{"emotes":[{"name":"TwitchOnly"}]}}]}"#)
+        assert_eq!(aliases(kick_profile_emotes(response)), ["KickAlias"]);
+        assert_eq!(aliases(profile_emotes(response)), ["TwitchAlias"]);
+        assert!(kick_profile_emotes(br#"{"connections":[{"platform":"TWITCH","emote_set":{"emotes":[{"name":"TwitchOnly"}]}}]}"#)
             .unwrap()
             .is_empty());
     }
@@ -394,8 +459,8 @@ mod tests {
             ],
             "emote_sets": [{"emotes": [{"name": "UnlinkedAlias"}]}]
         }"#;
-        assert_eq!(profile_codes(profile).unwrap(), ["TwitchAlias"]);
-        assert!(profile_codes(br#"{"connections":[{"platform":"KICK"}]}"#)
+        assert_eq!(aliases(profile_emotes(profile)), ["TwitchAlias"]);
+        assert!(profile_emotes(br#"{"connections":[{"platform":"KICK"}]}"#)
             .unwrap()
             .is_empty());
     }
@@ -425,7 +490,7 @@ mod tests {
         });
 
         assert_eq!(
-            codes(&serde_json::to_vec(&set).unwrap()).unwrap(),
+            aliases(emotes(&serde_json::to_vec(&set).unwrap())),
             ["FirstAlias", "(SecondAlias)", "firstalias"]
         );
     }
@@ -443,12 +508,101 @@ mod tests {
         });
 
         assert_eq!(
-            codes(&serde_json::to_vec(&set).unwrap()).unwrap(),
+            aliases(emotes(&serde_json::to_vec(&set).unwrap())),
             ["ValidAlias"]
         );
-        assert!(codes(br#"{"emotes":{"name":"NotASet"}}"#).is_err());
-        assert!(codes(br#"{"status":"Service unavailable"}"#)
+        assert!(emotes(br#"{"emotes":{"name":"NotASet"}}"#).is_err());
+        assert!(emotes(br#"{"status":"Service unavailable"}"#)
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn links_use_validated_active_ids_and_skip_ambiguous_or_malformed_ids() {
+        let records = emotes(
+            br#"{"emotes":[
+                {"id":"60a115d3ae3bdf669d182b30","name":"LegacyAlias"},
+                {"name":"CurrentAlias","id":"01ARZ3NDEKTSV4RRFFQ69G5FAV"},
+                {"id":"\u00360a115d3ae3bdf669d182b30","name":"EscapedAlias"},
+                {"id":"60a115d3ae3bdf669d182b30","name":"DuplicateId",
+                 "id":"01ARZ3NDEKTSV4RRFFQ69G5FAV"},
+                {"id":"60a115d3ae3bdf669d182/30","name":"BadId",
+                 "data":{"id":"60a115d3ae3bdf669d182b30","name":"Canonical"}},
+                {"id":{"unexpected":"value"},"name":"ObjectId"},
+                {"name":"NoId"}
+            ]}"#,
+        )
+        .unwrap();
+        let links: Vec<_> = records
+            .iter()
+            .map(|emote| (emote.code.as_str(), emote.id.map(EmoteId::page_url)))
+            .collect();
+        let legacy = Some("https://7tv.app/emotes/60a115d3ae3bdf669d182b30".to_owned());
+        assert_eq!(
+            links,
+            [
+                ("LegacyAlias", legacy.clone()),
+                (
+                    "CurrentAlias",
+                    Some("https://7tv.app/emotes/01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned()),
+                ),
+                ("EscapedAlias", legacy),
+                ("DuplicateId", None),
+                ("BadId", None),
+                ("ObjectId", None),
+                ("NoId", None),
+            ]
+        );
+    }
+
+    #[test]
+    fn channel_and_profile_catalogs_keep_only_their_own_emote_links() {
+        let channel = br#"{
+            "emote_set": {"emotes": [
+                {"name": "Attached", "id": "60a115d3ae3bdf669d182b30", "data": {"id": "01ARZ3NDEKTSV4RRFFQ69G5FAV"}},
+                {"name": "NestedOnly", "data": {"id": "60a115d3ae3bdf669d182b30"}},
+                {"name": "EncodedSeparator", "id": "60a115d3ae3bdf669d182\u002f30"},
+                {"name": "DuplicateField", "id": "60a115d3ae3bdf669d182b30", "id": "01ARZ3NDEKTSV4RRFFQ69G5FAV"}
+            ]}
+        }"#;
+        let entries = channel_emotes(channel).unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.code.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "Attached",
+                "NestedOnly",
+                "EncodedSeparator",
+                "DuplicateField"
+            ]
+        );
+        assert_eq!(
+            entries[0].id.unwrap().page_url(),
+            "https://7tv.app/emotes/60a115d3ae3bdf669d182b30"
+        );
+        assert!(entries[1..].iter().all(|entry| entry.id.is_none()));
+
+        let profile = br#"{
+            "connections": [
+                {"platform": "KICK", "emote_set": {"emotes": [{"name": "SharedAlias", "id": "01ARZ3NDEKTSV4RRFFQ69G5FAV"}]}},
+                {"platform": "TWITCH", "emote_set": {"emotes": [{"name": "SharedAlias", "id": "60a115d3ae3bdf669d182b30"}]}}
+            ]
+        }"#;
+        let twitch = profile_emotes(profile).unwrap();
+        let kick = kick_profile_emotes(profile).unwrap();
+        assert_eq!(twitch.len(), 1);
+        assert_eq!(kick.len(), 1);
+        assert_eq!(twitch[0].code, "SharedAlias");
+        assert_eq!(kick[0].code, "SharedAlias");
+        assert_eq!(
+            twitch[0].id.unwrap().page_url(),
+            "https://7tv.app/emotes/60a115d3ae3bdf669d182b30"
+        );
+        assert_eq!(
+            kick[0].id.unwrap().page_url(),
+            "https://7tv.app/emotes/01ARZ3NDEKTSV4RRFFQ69G5FAV"
+        );
     }
 }

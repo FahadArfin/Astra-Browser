@@ -1,4 +1,4 @@
-//! Windows owns the credential editor. Astra only reads profile preferences.
+//! Profile password controls and a confirmed handoff to Windows Credential Manager.
 use super::{confirm, info, pick, Site};
 use engine::extensions::{browser_autofill, BrowserAutofill};
 use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2;
@@ -14,6 +14,14 @@ use windows_sys::Win32::Foundation::HWND;
 pub(super) const TITLE: &str = "Password storage and Windows Credential Manager";
 const PROFILE_TITLE: &str = "Passwords and autofill";
 const STATUS_TITLE: &str = "Built-in password and autofill status";
+const REMOVE_TITLE: &str = "Remove saved WebView2 passwords";
+
+pub(crate) enum PasswordManagerAction {
+    ViewStatus,
+    OpenExtension,
+    Extensions,
+    ClearSavedPasswords,
+}
 
 fn profile_status(state: Option<BrowserAutofill>) -> &'static str {
     match state {
@@ -43,29 +51,63 @@ fn prompt(state: Option<BrowserAutofill>) -> String {
     )
 }
 
-/// Return true when the user chooses Astra's extension manager.
-pub(crate) fn show_profile(hwnd: HWND, core: Option<&ICoreWebView2>) -> bool {
-    let actions = [
+/// A profile name is present only for a regular Astra profile.
+pub(crate) fn show_profile(
+    hwnd: HWND,
+    core: Option<&ICoreWebView2>,
+    profile_name: Option<&str>,
+) -> Option<PasswordManagerAction> {
+    let mut actions = vec![
         "View built-in password and autofill status".into(),
+        "Open password manager extension…".into(),
         "Open Extensions to review a password manager…".into(),
         "Open Windows Credential Manager…".into(),
     ];
+    if profile_name.is_some() {
+        actions.push(format!("{REMOVE_TITLE}…"));
+    }
     loop {
         match pick(hwnd, PROFILE_TITLE, &actions) {
-            Some(0) => {
-                let state = core.and_then(browser_autofill);
-                info(hwnd, STATUS_TITLE, &profile_report(state));
-            }
-            Some(1) => return true,
-            Some(2) => {
+            Some(0) => return Some(PasswordManagerAction::ViewStatus),
+            Some(1) => return Some(PasswordManagerAction::OpenExtension),
+            Some(2) => return Some(PasswordManagerAction::Extensions),
+            Some(3) => {
                 if confirm(hwnd, TITLE, &prompt(core.and_then(browser_autofill))) {
                     open_or_report(hwnd);
-                    return false;
+                    return None;
                 }
             }
-            _ => return false,
+            Some(4) => {
+                let confirmed = profile_name
+                    .is_some_and(|name| confirm(hwnd, REMOVE_TITLE, &remove_prompt(name)));
+                if confirmed {
+                    return Some(PasswordManagerAction::ClearSavedPasswords);
+                }
+            }
+            _ => return None,
         }
     }
+}
+
+fn remove_prompt(profile_name: &str) -> String {
+    format!(
+        "Remove all saved WebView2 passwords from the Astra profile {profile_name}? This applies \
+         to every website in this profile and cannot be undone.\n\nOther Astra profiles, Windows \
+         Credential Manager, and password manager extensions keep their own entries."
+    )
+}
+
+pub(crate) fn report_saved_password_cleanup(hwnd: HWND, ok: bool) {
+    let message = if ok {
+        "WebView2 reported that saved passwords were cleared for this profile."
+    } else {
+        "WebView2 could not confirm that it cleared saved passwords for this profile."
+    };
+    info(hwnd, REMOVE_TITLE, message);
+}
+
+pub(crate) fn show_status(hwnd: HWND, core: &ICoreWebView2) {
+    info(hwnd, STATUS_TITLE, &profile_report(browser_autofill(core)));
 }
 
 fn profile_report(state: Option<BrowserAutofill>) -> String {
@@ -137,11 +179,23 @@ mod tests {
     }
 
     #[test]
-    fn blank_start_reports_unavailable_status_and_storage_scope() {
+    fn failed_preference_read_reports_unavailable_status_and_storage_scope() {
         let report = profile_report(None);
         assert!(report.starts_with("Astra could not verify"));
         assert!(report.contains("across apps and profiles"));
         assert!(report.contains("depending on WebView2 compatibility"));
         assert!(report.contains("are not used for Astra website autofill"));
+    }
+
+    #[test]
+    fn cleanup_confirmation_identifies_the_profile_and_affected_entries() {
+        let prompt = remove_prompt("Work Profile");
+        assert!(prompt.starts_with(
+            "Remove all saved WebView2 passwords from the Astra profile Work Profile?"
+        ));
+        assert!(prompt.contains("every website in this profile and cannot be undone"));
+        assert!(prompt.contains(
+            "Other Astra profiles, Windows Credential Manager, and password manager extensions keep their own entries."
+        ));
     }
 }

@@ -39,6 +39,8 @@ TITLES = {
 CHAT_SCRIPT = """
 <script>
 const socket = new WebSocket(SOCKET_URL);
+const shadow = document.querySelector('#chat').attachShadow({mode: 'open'});
+const log = shadow.appendChild(document.createElement('ol'));
 const visibility = () => ({visibility: document.visibilityState});
 function reportVisibility() {
     if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(visibility()));
@@ -46,12 +48,14 @@ function reportVisibility() {
 socket.addEventListener('open', reportVisibility);
 document.addEventListener('visibilitychange', reportVisibility);
 socket.addEventListener('message', event => {
-    const log = document.querySelector('[role=log]');
+    const {message, mount_log} = JSON.parse(event.data);
+    if (mount_log) log.setAttribute('role', 'log');
     const entry = document.createElement('li');
-    entry.textContent = event.data;
+    entry.textContent = message;
     log.append(entry);
     const transcript = Array.from(log.children, item => item.textContent);
-    socket.send(JSON.stringify({...visibility(), message: event.data, transcript}));
+    const live_log = log.getAttribute('role') === 'log';
+    socket.send(JSON.stringify({...visibility(), message, transcript, live_log}));
 });
 </script>
 """
@@ -81,7 +85,7 @@ class Page(BaseHTTPRequestHandler):
         title = f"{TITLES[page]} {visit}"
         body = f"<!doctype html><meta charset=utf-8><title>{title}</title><h1>{title}</h1>"
         if page == CHAT:
-            body += '<ol role="log" aria-live="polite"></ol>'
+            body += '<div id="chat"></div>'
             body += CHAT_SCRIPT.replace("SOCKET_URL", json.dumps(fixture.socket_url))
         data = body.encode("utf-8")
         self.send_response(200)
@@ -135,6 +139,7 @@ class Fixture(ThreadingHTTPServer):
                                 "connection": identity,
                                 "message": data["message"],
                                 "transcript": data["transcript"],
+                                "live_log": data["live_log"],
                                 "visibility": self.visibility,
                             }
                         )
@@ -218,7 +223,7 @@ def exercise(job, fixture, reader, report):
         job.key(frame, ord("1") + tuple(TITLES).index(page), (0x11,))  # Ctrl+number
         expect(f"{page} visit {visit}", lambda: at(page, visit))
 
-    def deliver(phase, visibility):
+    def deliver(phase, visibility, *, mount_log=False):
         def ready():
             state = fixture.snapshot()
             return (
@@ -231,15 +236,19 @@ def exercise(job, fixture, reader, report):
         with fixture.lock:
             connection = fixture.connection
             sequence = len(fixture.acks) + 1
+            live_log = mount_log or (
+                bool(fixture.acks) and fixture.acks[-1]["live_log"]
+            )
         message = str(sequence)
         if connection is None:
             raise RuntimeError("The original chat socket closed before message delivery")
-        connection.send(message)
+        connection.send(json.dumps({"message": message, "mount_log": mount_log}))
 
         expected_ack = {
             "connection": 1,
             "message": message,
             "transcript": [str(index) for index in range(1, sequence + 1)],
+            "live_log": live_log,
             "visibility": visibility,
         }
 
@@ -250,7 +259,7 @@ def exercise(job, fixture, reader, report):
 
         report["delivery"][phase] = expect(f"message {message} acknowledged", acknowledged)
 
-    def sees_activity(phase, expected):
+    def activity(phase):
         rows = task_rows(job, frame, reader, expect)
         names = {f"{title} 1": page for page, title in TITLES.items()}
         if len(rows) != len(names) or {row["name"] for row in rows} != names.keys():
@@ -263,7 +272,7 @@ def exercise(job, fixture, reader, report):
                 raise RuntimeError(f"Unexpected Task Manager address for {page}")
             result[page] = details.get("Activity")
         report[phase] = result
-        return result == expected
+        return result
 
     expect("the initial chat document", lambda: at(CHAT, 1))
     deliver("foreground", "visible")
@@ -271,7 +280,7 @@ def exercise(job, fixture, reader, report):
     select(FRONT)
     deliver("before_reclaim", "hidden")
     before = {CHAT: "Background", QUIET: "Background", FRONT: "Foreground"}
-    expect("three loaded fixture tabs", lambda: sees_activity("activity_before", before))
+    expect("three loaded fixture tabs", lambda: activity("activity_before") == before)
 
     job.key(frame, 0x77, (0x11, 0x10))  # Ctrl+Shift+F8
     # Low memory confirms this ordinary scripted page passed through the hint
@@ -279,11 +288,25 @@ def exercise(job, fixture, reader, report):
     after = {CHAT: "Low memory", QUIET: "Unloaded", FRONT: "Foreground"}
     expect(
         "the quiet tab unloaded and the chat tab given a low memory target",
-        lambda: sees_activity("activity_after", after),
+        lambda: activity("activity_after") == after,
     )
     if not at(FRONT, 1):
         raise RuntimeError("Foreground changed during reclaim")
     deliver("after_reclaim", "hidden")
+
+    # Turn the same list into a live transcript while the original socket
+    # and low-memory target are still active. A second sweep must revoke the
+    # hint without a tab switch, which would also clear the hint.
+    deliver("mounted_live_log", "hidden", mount_log=True)
+    job.key(frame, 0x77, (0x11, 0x10))  # Ctrl+Shift+F8
+    expect(
+        "the prior low-memory target cleared with the live transcript mounted",
+        lambda: activity("activity_live_log")
+        in ({**after, CHAT: "Background"}, {**after, CHAT: "Idle"}),
+    )
+    if not at(FRONT, 1):
+        raise RuntimeError("Foreground changed during live chat reclaim")
+    deliver("after_live_log_reclaim", "hidden")
 
     if fixture.snapshot()["visits"] != dict.fromkeys(TITLES, 1):
         raise RuntimeError("A fixture reloaded before tab reselection")
@@ -328,7 +351,7 @@ def exercise(job, fixture, reader, report):
         or final["connections"] != 1
         or not final["chat_open"]
         or final["protocol_error"]
-        or len(final["acknowledgments"]) != 7
+        or len(final["acknowledgments"]) != 9
     ):
         raise RuntimeError(f"Unexpected document or socket changes: {final!r}")
 
@@ -376,7 +399,10 @@ def main():
         "action": "Ctrl+Shift+F8",
         "delivery": {},
         "streaming": {},
-        "scope": "A WebView2 loopback chat across manual reclaim and Streaming workspace changes.",
+        "scope": (
+            "An unmarked WebView2 loopback chat and the same semantic live log "
+            "across manual reclaim and Streaming workspace changes."
+        ),
     }
     try:
         if "ASTRA_DIAGNOSTIC_DESKTOP" in os.environ:
@@ -391,7 +417,10 @@ def main():
     finally:
         report["seconds"] = round(time.perf_counter() - started, 3)
         (args.out / "results.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    print(f"One chat socket survived reclaim and workspace changes in {report['seconds']:.2f}s")
+    print(
+        "One chat socket survived both reclaim passes and workspace changes "
+        f"in {report['seconds']:.2f}s"
+    )
 
 
 if __name__ == "__main__":

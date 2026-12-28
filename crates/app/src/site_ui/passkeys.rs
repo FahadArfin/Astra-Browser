@@ -1,6 +1,7 @@
 //! Only query capability. WebView2 and Windows own registration and sign-in.
 
 use super::Site;
+use engine::DocumentStamp;
 use serde_json::{json, Value};
 use std::mem::size_of_val;
 use std::ptr::{null, null_mut};
@@ -33,51 +34,73 @@ const PROBE: &str = r#"(async () => {
     return await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable();
 })()"#;
 
+#[derive(Clone)]
 struct Check {
     site: Site,
     source: String,
 }
 
 pub(super) fn show(site: Site) {
+    if site.document.is_none() {
+        return info(
+            site.hwnd,
+            TITLE,
+            "Wait for the webpage to finish loading and reopen Site information.",
+        );
+    }
     let Some(source) = site.checked_source() else {
         return;
     };
-    Check { site, source }.call(w!("Page.getFrameTree"), json!({}), Check::isolate);
+    let check = Check { site, source };
+    if check.ensure_current() {
+        check.call(w!("Page.getFrameTree"), json!({}), Check::isolate);
+    }
 }
 
 impl Check {
+    fn ensure_current(&self) -> bool {
+        // A reload can replace the document without changing the source URL.
+        let current = self.site.source().as_deref() == Some(self.source.as_str())
+            && self
+                .site
+                .document
+                .as_ref()
+                .is_some_and(DocumentStamp::is_current);
+        if !current {
+            self.site.show_changed();
+        }
+        current
+    }
+
     fn call(self, method: PCWSTR, parameters: Value, next: fn(Self, Value)) {
         let core = self.site.core.clone();
-        let fallback = self.site.clone();
+        let fallback = self.clone();
+        let Self { site, source } = self;
         let completed =
             CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |status, body| {
                 let result = status.ok().and_then(|()| serde_json::from_str(&body).ok());
-                self.site.defer(move |site| {
-                    if site.source().as_deref() != Some(self.source.as_str()) {
-                        site.show_changed();
-                    } else if let Some(value) = result {
-                        next(
-                            Self {
-                                site,
-                                source: self.source,
-                            },
-                            value,
-                        );
-                    } else {
-                        display(site, Status::Failed);
-                    }
-                });
+                site.defer(move |site| Self { site, source }.complete(result, next));
                 Ok(())
             }));
         let args = HSTRING::from(parameters.to_string());
         if unsafe { core.CallDevToolsProtocolMethod(method, &args, &completed) }.is_err() {
-            display(fallback, Status::Failed);
+            fallback.complete(None, next);
+        }
+    }
+
+    fn complete(self, result: Option<Value>, next: fn(Self, Value)) {
+        if self.ensure_current() {
+            if let Some(value) = result {
+                next(self, value);
+            } else {
+                display(&self, Status::Failed);
+            }
         }
     }
 
     fn isolate(self, tree: Value) {
         let Some(frame) = tree["frameTree"]["frame"]["id"].as_str() else {
-            return display(self.site, Status::Failed);
+            return display(&self, Status::Failed);
         };
         // A page can replace WebAuthn in its own JS world. Use a separate
         // top-level world without universal access or any host objects.
@@ -90,7 +113,7 @@ impl Check {
 
     fn evaluate(self, world: Value) {
         let Some(context) = world["executionContextId"].as_u64() else {
-            return display(self.site, Status::Failed);
+            return display(&self, Status::Failed);
         };
         self.call(
             w!("Runtime.evaluate"),
@@ -99,7 +122,7 @@ impl Check {
                 "awaitPromise": true, "returnByValue": true, "silent": true,
                 "userGesture": false, "timeout": 5000
             }),
-            |check, reply| display(check.site, classify(&reply)),
+            |check, reply| display(&check, classify(&reply)),
         );
     }
 }
@@ -128,7 +151,8 @@ fn classify(reply: &Value) -> Status {
     }
 }
 
-fn display(site: Site, status: Status) {
+fn display(check: &Check, status: Status) {
+    let site = &check.site;
     let detail = match status {
         Status::Insecure => "Passkeys require a secure context. Try opening the HTTPS version of this page.",
         Status::Unsupported => "WebView2 does not expose WebAuthn on this page.",
@@ -138,19 +162,23 @@ fn display(site: Site, status: Status) {
         Status::Failed => "Could not check WebAuthn availability in this page's WebView2 context.",
     };
     let windows = windows_authenticator_status();
+    let offer_settings = settings_supported();
+    if !check.ensure_current() {
+        return;
+    }
     let message = format!(
         "{}\n\nBrowser capability\n{detail}\n\nWindows capability\n{windows}\n\n\
          Website sign-in\nCheck the website's sign-in options to see whether it accepts passkeys. \
          This check does not look for saved passkeys.",
         site.origin
     );
-    if !settings_supported() {
+    if !offer_settings {
         info(site.hwnd, TITLE, &message);
     } else if confirm(
         site.hwnd,
         TITLE,
         &format!("{message}\n\nOpen Windows Settings to manage passkeys for all sites?"),
-    ) && site.checked_source().is_some()
+    ) && check.ensure_current()
         && !open_settings(site.hwnd)
     {
         info(site.hwnd, TITLE, "Could not open Windows passkey settings.");

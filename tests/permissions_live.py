@@ -4,8 +4,12 @@ Run on the isolated desktop:
 
     python -B tests/isolated_checks.py --exe target/release/astra.exe --out out/permissions-live --seconds 60 permissions_live
 
+The permissions_origin_live case checks two same-host loopback origins in
+one disposable profile, including a read-only query after the first Block.
+
 On GitHub-hosted Windows, --hosted-foreground tests the notification prompt
 with foreground ownership, a disposable profile, and loopback traffic.
+The --hosted-protocol case checks unregistered protocol cancellation.
 """
 
 import argparse
@@ -16,11 +20,13 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import subprocess
 import sys
 import time
 from unittest.mock import patch
+from urllib.parse import urlsplit
 import winreg
 
 from features import FeatureRun, GW_OWNER, powershell
@@ -48,8 +54,10 @@ EVENTS = {
     "sharing": {"ready", "unsupported", "trusted", "denied", "unexpected"},
     "permission": {"ready", "unsupported", "trusted", "denied", "prompt", "unexpected",
                    "focused", "unfocused", "visible", "hidden"},
-    "notification": {"ready", "unsupported", "trusted", "denied", "default", "unexpected",
+    "notification": {"ready", "unsupported", "insecure", "trusted", "denied", "default", "unexpected",
                      "focused", "unfocused", "visible", "hidden"},
+    "notification-readback": {"denied", "unexpected"},
+    "permission-readback": {"denied", "prompt", "unexpected"},
 }
 
 PAGE = """<!doctype html><meta charset="utf-8">
@@ -57,20 +65,34 @@ PAGE = """<!doctype html><meta charset="utf-8">
 <style>#probe { position:fixed; inset:12%; display:grid; place-items:center; }</style>
 __CONTROL__
 <script>
-const mark = name => navigator.sendBeacon(location.pathname + '/' + name);
+const mark = name => fetch(location.pathname + '/' + name, {
+    method: 'POST', mode: 'same-origin', credentials: 'omit', cache: 'no-store', keepalive: true,
+}).catch(() => {});
 const test = '__TEST__';
 const probe = document.querySelector('#probe');
 addEventListener('load', async () => {
-    if (!isSecureContext || location.hostname !== '127.0.0.1') return;
-    if (test === 'permission') {
+    if (location.hostname !== '127.0.0.1') return;
+    if (!isSecureContext) {
+        if (test === 'notification') mark('insecure');
+        return;
+    }
+    if (test === 'notification-readback') {
+        mark(globalThis.Notification?.permission === 'denied' ? 'denied' : 'unexpected');
+        return;
+    }
+    if (test === 'permission' || test === 'permission-readback') {
         try {
             const decision = await navigator.permissions.query({name:'idle-detection'});
+            if (test === 'permission-readback') {
+                mark(['denied', 'prompt'].includes(decision.state) ? decision.state : 'unexpected');
+                return;
+            }
             if (decision.state !== 'prompt' || typeof globalThis.IdleDetector?.requestPermission !== 'function') {
                 mark('unsupported');
                 return;
             }
         } catch {
-            mark('unsupported');
+            mark(test === 'permission-readback' ? 'unexpected' : 'unsupported');
             return;
         }
     }
@@ -88,7 +110,7 @@ addEventListener('load', async () => {
     }
     mark('ready');
 });
-probe.addEventListener('click', async event => {
+probe?.addEventListener('click', async event => {
     if (!event.isTrusted || !navigator.userActivation?.isActive) {
         event.preventDefault();
         return;
@@ -135,38 +157,56 @@ probe.addEventListener('click', async event => {
 </script>"""
 
 
+def protocol_unregistered(scheme):
+    paths = (
+        (winreg.HKEY_CLASSES_ROOT, scheme),
+        (winreg.HKEY_CURRENT_USER, rf"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\{scheme}"),
+    )
+    for root, path in paths:
+        for view in (winreg.KEY_WOW64_32KEY, winreg.KEY_WOW64_64KEY):
+            try:
+                with winreg.OpenKey(root, path, 0, winreg.KEY_READ | view):
+                    return False
+            except FileNotFoundError:
+                continue
+    return True
+
+
 def absent_protocol():
     """Find a fresh name with no Windows URL protocol association."""
     for _ in range(3):
         scheme = "astra-fixture-" + secrets.token_hex(16)
-        paths = (
-            (winreg.HKEY_CLASSES_ROOT, scheme),
-            (winreg.HKEY_CURRENT_USER, rf"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\{scheme}"),
-        )
-
-        def registered(path):
-            try:
-                with winreg.OpenKey(*path):
-                    return True
-            except FileNotFoundError:
-                return False
-
-        if not any(registered(path) for path in paths):
+        if protocol_unregistered(scheme):
             return scheme
     raise SmokeFailure("Could not verify a fresh unregistered fixture protocol")
 
 
 class Handler(FixtureHandler):
+    def fixture_path(self):
+        # Accept origin-form requests or exact loopback absolute-form proxy
+        # requests. Never forward or serve an unrelated host or arbitrary path.
+        try:
+            target = urlsplit(self.path)
+        except ValueError:
+            return ""
+        if (self.headers.get("Host") != self.server.authority or target.query or target.fragment
+                or ((target.scheme or target.netloc)
+                    and (target.scheme, target.netloc) != ("http", self.server.authority))):
+            return ""
+        return target.path
+
     def do_GET(self):
         prefix = self.server.prefix + "/"
-        case = self.path.removeprefix(prefix)
-        if self.path != prefix + case or case not in EVENTS:
+        path = self.fixture_path()
+        case = path.removeprefix(prefix)
+        if path != prefix + case or case not in EVENTS:
             return self.send_error(404)
-        protocol = case == "protocol"
-        control = (
-            f'<a id="probe" href="{self.server.scheme}:fixture">Run fixture</a>'
-            if protocol else '<button id="probe">Run fixture</button>'
-        )
+        if case == "protocol":
+            control = f'<a id="probe" href="{self.server.scheme}:fixture">Run fixture</a>'
+        elif case in ("notification-readback", "permission-readback"):
+            control = ""
+        else:
+            control = '<button id="probe">Run fixture</button>'
         body = (PAGE.replace("__TITLE__", TITLE)
                 .replace("__CONTROL__", control).replace("__TEST__", case).encode())
         self.send_response(200)
@@ -179,9 +219,11 @@ class Handler(FixtureHandler):
         self.send_header("Permissions-Policy", f"camera=(), microphone=(), geolocation=(), display-capture={display}")
         self.end_headers()
         self.wfile.write(body)
+        with self.server.lock:
+            self.server.ready[(case, "document_get")] += 1
 
     def do_POST(self):
-        path, _, event = self.path.rpartition("/")
+        path, _, event = self.fixture_path().rpartition("/")
         prefix = self.server.prefix + "/"
         case = path.removeprefix(prefix)
         if (path != prefix + case or event not in EVENTS.get(case, ())
@@ -200,7 +242,8 @@ class Handler(FixtureHandler):
 def fixture():
     with loopback_fixture() as server:
         server.RequestHandlerClass = Handler
-        server.origin = f"http://127.0.0.1:{server.server_port}"
+        server.authority = f"127.0.0.1:{server.server_port}"
+        server.origin = f"http://{server.authority}"
         server.prefix = "/" + secrets.token_hex(16)
         server.scheme = absent_protocol()
         yield server
@@ -334,13 +377,17 @@ class PermissionRun(FeatureRun):
     def event(self, case, key):
         return self.fixture.beacons((case, key))
 
-    def load(self, case):
+    def load(self, case, *, navigate=True):
         self.url = self.fixture.origin + self.fixture.prefix + "/" + case
-        self.browser.navigate(self.frame, self.url)
-        self.wait(f"the loopback {case} document", lambda: (
-            (self.event(case, "ready") or self.event(case, "unsupported"))
-            and self.browser.state(self.frame) == (f"{TITLE} — Astra", self.url)
-        ))
+        if navigate:
+            self.browser.navigate(self.frame, self.url)
+
+        def fixture_loaded():
+            require(not self.event(case, "insecure"), "The loopback page did not have a secure context")
+            return ((self.event(case, "ready") or self.event(case, "unsupported"))
+                    and self.browser.state(self.frame) == (f"{TITLE} — Astra", self.url))
+
+        self.wait(f"the loopback {case} document", fixture_loaded)
         return bool(self.event(case, "ready"))
 
     def click(self, case):
@@ -388,8 +435,18 @@ class PermissionRun(FeatureRun):
         return buffer.value
 
     def protocol(self):
-        require(self.load("protocol"), "The protocol page did not load")
-        _, pids, before = self.click("protocol")
+        case = "protocol"
+        require(self.load(case), "The protocol page did not load")
+        require(protocol_unregistered(self.fixture.scheme), "The fixture protocol acquired an association")
+        require(self.event(case, "ready") == 1 and not self.event(case, "trusted") and not self.event(case, "stayed"),
+                "The fixture reported an unexpected document or activation before the click")
+        self.assert_same_tab()
+        if self.args.hosted_foreground:
+            self.browser.require_owned(self.frame)
+            if self.input.foreground() != self.frame:
+                self.input.activate(self.frame)
+            self.wait("the disposable Astra frame to become foreground", lambda: self.input.foreground() == self.frame)
+        target, pids, before = self.click(case)
 
         banner = self.wait("Astra's native navigation protection banner", lambda: next((
             hwnd for hwnd in self.windows() if hwnd not in before and self.title(hwnd) == NAVIGATION_BANNER
@@ -406,16 +463,18 @@ class PermissionRun(FeatureRun):
             status = self.control_text(label)
             require(status in BLOCKED_PROTOCOLS, f"Unexpected navigation protection reason: {status!r}")
             self.wait("the original protocol document to retain execution",
-                      lambda: self.event("protocol", "stayed") == 1)
+                      lambda: self.event(case, "stayed") == 1)
             self.assert_same_tab()
             require(self.browser.state(self.frame) == (f"{TITLE} — Astra", self.url),
                     "The protocol cancellation changed the original tab title")
             require(self.related_windows(pids) - before == {banner},
                     "The protocol opened another related native window")
+            if self.args.hosted_foreground:
+                require(self.input.foreground() == self.frame, "The protocol warning took focus from Astra")
         finally:
             if banner in self.windows():
                 self.close_dialog(banner)
-        return {
+        evidence = {
             "status": "passed",
             "origin": self.fixture.origin,
             "native_notice": status,
@@ -425,6 +484,19 @@ class PermissionRun(FeatureRun):
             "original_document_retained": True,
             "external_scheme_hook_observed": status == BLOCKED_PROTOCOLS[0],
         }
+        if self.args.hosted_foreground:
+            self.assert_same_tab()
+            current = self.input.target(self.browser, self.frame)
+            require(current and current[0] == target, "The original WebView renderer changed after cancellation")
+            require(self.input.foreground() == self.frame, "The source frame lost focus after the warning closed")
+            require(not (self.related_windows(pids) - before), "A related native window remained after cancellation")
+            require(self.event(case, "ready") == self.event(case, "trusted") == self.event(case, "stayed") == 1,
+                    "The fixture reloaded or did not retain its original trusted click")
+            require(protocol_unregistered(self.fixture.scheme), "The fixture protocol acquired an association")
+            evidence.update(mode="hosted-unregistered-protocol", native_banner_owned=True,
+                            source_kept_foreground=True, original_renderer_retained=True,
+                            trusted_activation=True, extra_related_windows=0)
+        return evidence
 
     def dialog(self, title):
         dialog = super().dialog(title)
@@ -495,11 +567,13 @@ class PermissionRun(FeatureRun):
         require(state == "denied", f"Blocking idle detection returned {state!r}")
         self.assert_same_tab()
         return {"status": "passed", "origin": self.fixture.origin, "native_prompt": prompt,
-                "permission": "idle-detection", "web_outcome": state}
+                "permission": "idle-detection", "initial_web_permission": "prompt",
+                "trusted_activation": True, "web_outcome": state}
 
     def notification_permission(self, evidence):
         case = "notification"
-        require(self.load(case), "Notifications did not start in their default permission state")
+        require(self.load(case, navigate=not self.args.hosted_foreground),
+                "Notifications did not start in their default permission state")
         evidence["initial_web_permission"] = "default"
         foreground = bind(self.input.user, "GetForegroundWindow", wintypes.HWND)
         if self.args.hosted_foreground:
@@ -606,6 +680,21 @@ ConvertTo-Json -InputObject $result -Compress
         self.close_dialog(permissions)
         evidence["saved_site_permission"] = "Block"
 
+        # Read from a new same-origin document before any permission request.
+        readback = "notification-readback"
+        self.url = f"{self.fixture.origin}{self.fixture.prefix}/{readback}"
+        self.browser.navigate(self.frame, self.url)
+
+        def saved_in_document():
+            require(not self.event(readback, "unexpected"),
+                    "The fresh document did not start with notifications denied")
+            return (self.event(readback, "denied") == 1
+                    and self.browser.state(self.frame) == (f"{TITLE} — Astra", self.url))
+
+        self.wait("the denied permission in a fresh same-origin document", saved_in_document)
+        self.assert_same_tab()
+        evidence["fresh_document_permission"] = "denied"
+
     def notification_check(self):
         notification = {"origin": self.fixture.origin, "mode": (
             "hosted-foreground" if self.args.hosted_foreground else "background_guard"
@@ -617,6 +706,11 @@ ConvertTo-Json -InputObject $result -Compress
             self.dismiss_dialogs()
         else:
             notification["status"] = "passed"
+        finally:
+            notification["fixture_document"] = {
+                key: self.event("notification", key)
+                for key in ("document_get", "ready", "unsupported", "insecure")
+            }
         return notification
 
     def permission(self):
@@ -624,16 +718,59 @@ ConvertTo-Json -InputObject $result -Compress
         guard = self.notification_check()
         return {"status": guard["status"], "idle_detection": idle, "background_guard": guard}
 
+    def idle_detection_origin_scope(self, evidence):
+        first = self.fixture
+        with fixture() as other:
+            require(first.origin != other.origin, "Expected distinct loopback origins")
+            evidence["first_prompt"] = self.idle_detection()
+
+            case = "permission-readback"
+            self.url = f"{first.origin}{first.prefix}/{case}"
+            self.browser.navigate(self.frame, self.url)
+
+            def first_origin_blocked():
+                require(not (self.event(case, "prompt") or self.event(case, "unexpected")),
+                        "A fresh first-origin document did not retain the idle detection Block")
+                return (self.event(case, "denied") == 1
+                        and self.browser.state(self.frame) == (f"{TITLE} — Astra", self.url))
+
+            self.wait("denied idle detection in a fresh first-origin document", first_origin_blocked)
+            self.assert_same_tab()
+            evidence["first_origin_fresh_document"] = "denied"
+
+            self.fixture = other
+            try:
+                # idle_detection() establishes that the new origin starts at Ask,
+                # and then requires its own native prompt and explicit Block.
+                evidence["second_prompt"] = self.idle_detection()
+            finally:
+                self.fixture = first
+
     def run(self, checks):
         env = {key: value for key, value in os.environ.items() if not key.upper().startswith("WEBVIEW2_")}
         env["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = (
             f"--disable-background-networking --proxy-server=http://127.0.0.1:{self.fixture.server_port}"
+            " --proxy-bypass-list=127.0.0.1"
         )
+        launch_args = ()
+        if self.args.hosted_foreground and not self.args.hosted_protocol:
+            launch_args = (f"{self.fixture.origin}{self.fixture.prefix}/notification",)
         with patch.dict(os.environ, env, clear=True):
-            self.browser = Browser(self.native, self.args.exe, self.profile, self.args.out, restore=False)
+            self.browser = Browser(self.native, self.args.exe, self.profile, self.args.out,
+                                   restore=False, launch_args=launch_args)
         try:
             self.frame = self.wait("disposable Astra frame", self.first_frame)
             self.input.window_thread(self.browser, self.frame)
+            if self.args.isolated_origin_scope:
+                evidence = {}
+                check = {"status": "failed", "idle_detection_origin_scope": evidence}
+                checks["ASTRA-0609"] = check
+                self.idle_detection_origin_scope(evidence)
+                check["status"] = "passed"
+                return
+            if self.args.hosted_protocol:
+                checks["ASTRA-0618"] = self.protocol()
+                return
             if self.args.hosted_foreground:
                 notification = self.notification_check()
                 checks["ASTRA-0609"] = {"status": notification["status"], "notification": notification}
@@ -661,22 +798,41 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--exe", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--hosted-foreground", action="store_true",
-                        help="Test notifications on a dedicated GitHub-hosted Windows runner")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--hosted-foreground", action="store_true",
+                       help="Test notifications on a dedicated GitHub-hosted Windows runner")
+    modes.add_argument("--hosted-protocol", action="store_true",
+                       help="Test an unregistered scheme on a dedicated GitHub-hosted Windows runner")
+    modes.add_argument("--isolated-origin-scope", action="store_true",
+                       help="Check idle detection Block across two origins on the isolated desktop")
     args = parser.parse_args()
     args.exe, args.out = args.exe.resolve(), args.out.resolve()
     if sys.platform != "win32" or ctypes.sizeof(ctypes.c_void_p) != 8 or not args.exe.is_file():
         parser.error("Provide an Astra executable and run with 64-bit Python on Windows")
-    if args.hosted_foreground:
-        expected = {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted", "RUNNER_OS": "Windows"}
-        if any(os.environ.get(key) != value for key, value in expected.items()):
-            parser.error("--hosted-foreground requires a GitHub-hosted Windows runner")
+    if args.hosted_protocol or args.hosted_foreground:
+        expected = {
+            "GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "workflow_dispatch",
+            "GITHUB_REF": "refs/heads/main", "RUNNER_ENVIRONMENT": "github-hosted",
+            "RUNNER_OS": "Windows", "RUNNER_ARCH": "X64", "ASTRA_DESKTOP_SCOPE": "foreground",
+        }
+        repository = os.environ.get("GITHUB_REPOSITORY", "")
+        workspace = os.environ.get("GITHUB_WORKSPACE", "")
+        workflow = f"{repository}/.github/workflows/windows-desktop.yml@refs/heads/main"
+        if (any(os.environ.get(k) != v for k, v in expected.items()) or not repository or not workspace
+                or os.environ.get("GITHUB_WORKFLOW_REF") != workflow
+                or not re.fullmatch(r"[0-9]+", os.environ.get("GITHUB_RUN_ID", ""))
+                or "ASTRA_DIAGNOSTIC_DESKTOP" in os.environ
+                or args.exe != Path(workspace).resolve() / "candidate" / "astra.exe"):
+            parser.error("Hosted permission checks require the verified candidate on a GitHub-hosted Windows runner")
+        args.hosted_foreground = True
     else:
         check_desktop()
     args.timeout = 8 if args.hosted_foreground else 4
-    args.out.mkdir(parents=True, exist_ok=True)
     with args.exe.open("rb") as executable:
         report = {"sha256": hashlib.file_digest(executable, "sha256").hexdigest(), "checks": {}}
+    if args.hosted_foreground and report["sha256"] != os.environ.get("ASTRA_BUILD_SHA256"):
+        parser.error("The selected binary changed after download")
+    args.out.mkdir(parents=True, exist_ok=not args.hosted_foreground)
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "benchmarks"))
     from runner import Browser as BenchmarkBrowser, Unsupported, verify_profile_policy

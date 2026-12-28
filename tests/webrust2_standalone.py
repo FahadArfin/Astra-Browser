@@ -69,15 +69,28 @@ def verify_playback(samples):
         dropped = after["droppedVideoFrames"] - before["droppedVideoFrames"]
         if elapsed <= 0 or not 0 <= dropped < frames:
             return {**result, "reason": "Video time or presented frames stopped advancing"}
-    return {
+    total = last["totalVideoFrames"] - first["totalVideoFrames"]
+    dropped = last["droppedVideoFrames"] - first["droppedVideoFrames"]
+    playback = {
         **result,
         "status": "video_progress_observed",
         "width": dimensions[0],
         "height": dimensions[1],
         "position_delta_seconds": round(last["currentTime"] - first["currentTime"], 3),
-        "total_delta": last["totalVideoFrames"] - first["totalVideoFrames"],
-        "dropped_delta": last["droppedVideoFrames"] - first["droppedVideoFrames"],
+        "total_delta": total,
+        "dropped_delta": dropped,
     }
+    # The native streaming probe supplies its own elapsed clock. Media time
+    # can advance at a different rate during live catch-up or playback stalls.
+    clock_ms = [sample.get("elapsed_ms") for sample in samples]
+    if (
+        all(type(stamp) is int and 0 <= stamp < 2**53 for stamp in clock_ms)
+        and all(before < after for before, after in zip(clock_ms, clock_ms[1:]))
+    ):
+        interval = (clock_ms[-1] - clock_ms[0]) / 1000
+        playback["probe_interval_seconds"] = interval
+        playback["approx_presented_fps"] = round((total - dropped) / interval, 2)
+    return playback
 
 
 def owned_frame(job):

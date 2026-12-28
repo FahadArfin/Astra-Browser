@@ -40,6 +40,8 @@ CHECK_ACTION = "Check for Astra updates"
 CHECK_DISCLOSURE = "Check for Astra updates contacts GitHub for public release metadata."
 EXIT_ID = 104
 EXIT_ACTION = "Close this Astra session"
+RESTART_ID = 105
+RESTART_ACTION = "Restart this Astra profile"
 ASTRA_VERSION = re.compile(r"\bAstra Browser [0-9]+\.[0-9]+\.[0-9]+\b")
 COMMAND_LINK_ID = re.compile(r"CommandLink_([0-9]+)")
 
@@ -80,7 +82,12 @@ class UpdateRun(FeatureRun):
 
         self.browser.require_owned(dialog)
         self.enum_children(dialog, collect, 0)
-        actions = {**RELEASE_LINKS, CHECK_ID: CHECK_ACTION, EXIT_ID: EXIT_ACTION}
+        actions = {
+            **RELEASE_LINKS,
+            CHECK_ID: CHECK_ACTION,
+            EXIT_ID: EXIT_ACTION,
+            RESTART_ID: RESTART_ACTION,
+        }
         controls = {}
         text = []
         for child in children:
@@ -167,6 +174,10 @@ ConvertTo-Json -Compress -InputObject $found
                 expected[CHECK_ID] = (CHECK_ACTION, True)
             if restart:
                 expected[EXIT_ID] = (EXIT_ACTION, True)
+                if not private:
+                    expected[RESTART_ID] = (RESTART_ACTION, True)
+                    require("saves the session and reopens it." in text,
+                            "About did not explain profile restoration on restart")
             require(controls == expected and (CHECK_DISCLOSURE in text) == (not private),
                     f"Unexpected About release actions or disclosure for private={private}: {controls!r}")
             require(not private or CHECK_ACTION not in text, "Private About exposed an online check action")
@@ -192,7 +203,8 @@ ConvertTo-Json -Compress -InputObject $found
                 require(running == "Inactive" and "WebView2 is inactive." in text and not restart,
                         "The blank start page reported an active runtime or pending restart")
             return {"running": running, "installed": installed, "restart": restart,
-                    "online_check_action": CHECK_ID in controls, "session_exit_action": EXIT_ID in controls}
+                    "online_check_action": CHECK_ID in controls, "session_exit_action": EXIT_ID in controls,
+                    "session_restart_action": RESTART_ID in controls}
         finally:
             self.close_dialog(dialog)
 

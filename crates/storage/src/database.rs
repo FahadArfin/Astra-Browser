@@ -107,7 +107,7 @@ impl Database {
                 .optional()
                 .map_err(sql_message)?
                 .unwrap_or(true);
-            mark_open(&conn)?;
+            write_run_marker(&conn, true)?;
             dirty
         };
         let database = Self {
@@ -250,10 +250,7 @@ impl Database {
     }
 
     pub(crate) fn mark_clean(&self) -> Result<(), String> {
-        self.conn
-            .execute("UPDATE run_state SET dirty = 0 WHERE id = 1", [])
-            .map_err(sql_message)?;
-        Ok(())
+        write_run_marker(&self.conn, false)
     }
 }
 
@@ -379,17 +376,17 @@ fn repair(conn: &mut Connection, state: &State) -> Result<Arc<Snapshot>, String>
     let tx = conn.transaction().map_err(sql_message)?;
     write_changes(&tx, &changes).map_err(sql_message)?;
     // An interruption after repair must still prompt for recovery on restart.
-    mark_open(&tx)?;
+    write_run_marker(&tx, true)?;
     tx.commit().map_err(sql_message)?;
     Ok(next)
 }
 
-fn mark_open(conn: &Connection) -> Result<(), String> {
+fn write_run_marker(conn: &Connection, dirty: bool) -> Result<(), String> {
     let updated = conn
         .execute(
-            "INSERT INTO run_state (id, dirty) VALUES (1, 1)
-             ON CONFLICT(id) DO UPDATE SET dirty = 1",
-            [],
+            "INSERT INTO run_state (id, dirty) VALUES (1, ?1)
+             ON CONFLICT(id) DO UPDATE SET dirty = excluded.dirty",
+            [dirty],
         )
         .map_err(sql_message)?;
     if updated != 1 {
@@ -465,7 +462,12 @@ fn io_message(error: io::Error) -> String {
 }
 
 fn sql_message(error: rusqlite::Error) -> String {
-    format!("Session database error ({error})")
+    // Connection-specific messages can include stored URLs and session data.
+    // The SQLite error code describes the failure without formatting that data.
+    match error.sqlite_error() {
+        Some(code) => format!("Session database error ({code})"),
+        None => "Session database error".into(),
+    }
 }
 
 const LIVE_SCHEMA: &str = "
@@ -497,6 +499,82 @@ const BACKUP_SCHEMA: &str = "
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_schema_initialization_rolls_back_ddl_and_can_retry() {
+        let directory = crate::tests::Directory::new();
+        let path = directory.0.join(LIVE_FILE);
+        let conn = Connection::open(&path).unwrap();
+        conn.execute("CREATE TABLE import_checkpoint (id INTEGER)", [])
+            .unwrap();
+        drop(conn);
+
+        assert!(matches!(
+            connect(&path, LIVE_SCHEMA),
+            Err(OpenError::Sql(_))
+        ));
+        let conn = Connection::open(&path).unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        let tables: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_schema WHERE type = 'table'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, 0);
+        assert_eq!(tables, 1);
+        conn.execute("DROP TABLE import_checkpoint", []).unwrap();
+        drop(conn);
+
+        let conn =
+            connect(&path, LIVE_SCHEMA).unwrap_or_else(|error| panic!("{}", error.message()));
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        let journal: String = conn
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .unwrap();
+        let sync: i64 = conn
+            .pragma_query_value(None, "synchronous", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 1);
+        assert_eq!(journal, "delete");
+        assert_eq!(sync, 3); // SQLITE synchronous EXTRA
+    }
+
+    #[test]
+    fn close_retries_an_ignored_clean_marker_and_recreates_a_missing_marker() {
+        let directory = crate::tests::Directory::new();
+        let (store, mut state, _) = crate::Store::open(&directory.0).unwrap();
+        state.session.new_window("https://new.invalid/".into());
+        store.save_ref(&state).unwrap();
+        store.flush().unwrap();
+
+        let conn = Connection::open(directory.0.join(LIVE_FILE)).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER ignore_clean BEFORE UPDATE ON run_state WHEN new.dirty = 0 BEGIN
+                 SELECT RAISE(IGNORE);
+             END;",
+        )
+        .unwrap();
+        assert_eq!(store.close().unwrap_err(), "Missing session run marker");
+        let dirty: bool = conn
+            .query_row("SELECT dirty FROM run_state", [], |row| row.get(0))
+            .unwrap();
+        assert!(dirty);
+        conn.execute_batch("DROP TRIGGER ignore_clean; DELETE FROM run_state;")
+            .unwrap();
+        drop(conn);
+
+        store.close().unwrap();
+        let (reopened, restored, dirty) = crate::Store::open(&directory.0).unwrap();
+        assert_eq!(restored, state);
+        assert!(!dirty);
+        reopened.close().unwrap();
+    }
 
     #[test]
     fn missing_marker_preserves_newer_live_rows_and_rearms_recovery() {
@@ -604,18 +682,18 @@ mod tests {
         conn.execute_batch(
             "CREATE TRIGGER fail_rotation BEFORE INSERT ON snapshots
              WHEN (SELECT count(*) FROM snapshots) = 4 BEGIN
-                 SELECT RAISE(ABORT, 'interrupted after pruning');
+                 SELECT RAISE(ABORT, json_extract(NEW.payload, '$.settings.home'));
              END;",
         )
         .unwrap();
         state.session.next_id = 6;
+        state.settings.home = "https://backup-import.invalid/private-home".into();
         database
             .save(&Arc::new(Snapshot::capture(&state, None)))
             .unwrap();
-        assert!(database
-            .backup(true)
-            .unwrap_err()
-            .contains("interrupted after pruning"));
+        let error = database.backup(true).unwrap_err();
+        assert!(error.contains("constraint failed"));
+        assert!(!error.contains("backup-import.invalid"));
         assert_eq!(saved_ids(), [1, 2, 3, 4, 5]);
         conn.execute_batch("DROP TRIGGER fail_rotation").unwrap();
         database.backup(true).unwrap();

@@ -1,5 +1,7 @@
 //! Policy for untrusted web content. Install once, before the first navigation.
 
+pub(super) mod reputation;
+
 use crate::{Event, SendEvent};
 use model::{navigation, navigation::allowed, Settings};
 use serde_json::Value;
@@ -7,7 +9,7 @@ use std::{cell::Cell, rc::Rc};
 use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_WEB_ERROR_STATUS;
 use webview2_com::{
     take_pwstr, ExecuteScriptCompletedHandler, LaunchingExternalUriSchemeEventHandler,
-    Microsoft::Web::WebView2::Win32::{ICoreWebView2, ICoreWebView2Settings8, ICoreWebView2_18},
+    Microsoft::Web::WebView2::Win32::{ICoreWebView2, ICoreWebView2_18},
     NavigationStartingEventHandler, NewWindowRequestedEventHandler,
 };
 use windows::{
@@ -23,6 +25,14 @@ pub enum NavigationBlock {
 }
 
 impl NavigationBlock {
+    /// A canceled OS handoff is more specific than a rejected navigation URL.
+    pub fn takes_precedence_over(self, previous: Self) -> bool {
+        matches!(
+            (self, previous),
+            (Self::ExternalApp, Self::UnsafeDestination)
+        )
+    }
+
     pub fn message(self) -> &'static str {
         match self {
             Self::UnsafeDestination => "Blocked unsafe navigation",
@@ -351,10 +361,20 @@ pub(super) fn install(
     // The callbacks retain no controller and only enqueue native UI events.
     unsafe {
         let core = core.cast::<ICoreWebView2_18>()?;
-        let options = core.Settings()?.cast::<ICoreWebView2Settings8>()?;
+        let options = reputation::settings(&core)?;
         options.SetAreHostObjectsAllowed(false)?;
         options.SetIsWebMessageEnabled(false)?;
-        options.SetIsReputationCheckingRequired(true)?;
+        // Check the controller's native bridge settings before accepting it.
+        let mut host_objects = BOOL::from(true);
+        let mut web_messages = BOOL::from(true);
+        options.AreHostObjectsAllowed(&mut host_objects)?;
+        options.IsWebMessageEnabled(&mut web_messages)?;
+        if host_objects.as_bool() || web_messages.as_bool() {
+            return Err(windows::core::Error::new(
+                windows::Win32::Foundation::E_ACCESSDENIED,
+                "WebView2 left host objects or web messaging enabled",
+            ));
+        }
         options.SetIsBuiltInErrorPageEnabled(true)?;
         // Both preferences apply to the whole WebView2 profile.
         options.SetIsPasswordAutosaveEnabled(false)?;
@@ -505,6 +525,7 @@ pub(super) fn install(
             })),
             &mut token,
         )?;
+        reputation::require(&options)?;
     }
     Ok(())
 }

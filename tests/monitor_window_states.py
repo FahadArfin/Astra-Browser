@@ -8,6 +8,7 @@ from titlebar import BUTTON_HITS, SC_RESTORE, VK_F11, WM_SYSCOMMAND
 
 
 SC_MAXIMIZE = 0xF030
+WM_DISPLAYCHANGE = 0x007E
 MONITOR_DEFAULTTONULL = 0
 WORK_AREA_TOLERANCE = 2  # Allow a native edge reveal strip for an auto-hide taskbar.
 
@@ -80,6 +81,15 @@ def check_window_states(probe, monitor, result):
     observe("native maximize", zoomed=True, address_visible=True, work_area=work)
     browser.key(frame, VK_F11)
     observe("F11 fullscreen", zoomed=False, address_visible=False, window_bounds=bounds)
+    # Reproduce stale fullscreen bounds on this display without changing its mode.
+    left, top, right, bottom = bounds
+    inset_x, inset_y = (right - left) // 8, (bottom - top) // 8
+    inset = (left + inset_x, top + inset_y, right - inset_x, bottom - inset_y)
+    probe.position(inset[0], inset[1], inset[2] - inset[0], inset[3] - inset[1])
+    observe("stale fullscreen bounds", zoomed=False, address_visible=False, window_bounds=inset)
+    probe.command(WM_DISPLAYCHANGE)
+    observe("fullscreen after display notification", zoomed=False, address_visible=False,
+            window_bounds=bounds)
     browser.key(frame, VK_F11)
     observe("F11 exit to maximized", zoomed=True, address_visible=True, work_area=work)
     probe.command(WM_SYSCOMMAND, SC_RESTORE)

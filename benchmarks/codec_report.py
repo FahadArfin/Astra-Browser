@@ -21,6 +21,8 @@ CODECS = {
 MODES = {"auto": "Automatic D3D11", "software-control": "Software control"}
 TRIAL_NUMBERS = range(1, 5)
 MIB = 1024**2
+SHARED_GPU_KEY = "shared_gpu_memory_bytes"
+SHARED_GPU_LOWER_BOUND_KEY = "shared_gpu_memory_lower_bound_bytes"
 
 
 @dataclass(frozen=True)
@@ -36,7 +38,7 @@ METRICS = (
     Metric("system_cpu_percent", "Browser job CPU", "% of machine", "pp", 2),
     Metric("private_ws_bytes", "Private working set", "MiB", "MiB", 1),
     Metric("dedicated_vram_bytes", "Dedicated GPU memory", "MiB", "MiB", 1),
-    Metric("shared_gpu_memory_bytes", "Shared GPU memory", "MiB", "MiB", 1),
+    Metric(SHARED_GPU_KEY, "Shared GPU memory", "MiB", "MiB", 1),
 )
 SAMPLE_COLUMNS = (
     ("seconds_after_begin", "Time (s)"),
@@ -44,9 +46,9 @@ SAMPLE_COLUMNS = (
     ("private_ws_bytes", "Private working set (bytes)"),
     ("private_commit_bytes", "Private commit (bytes)"),
     ("dedicated_vram_bytes", "Dedicated GPU (bytes)"),
-    ("shared_gpu_memory_bytes", "Shared GPU (bytes)"),
+    (SHARED_GPU_KEY, "Shared GPU (bytes)"),
     ("dedicated_vram_lower_bound_bytes", "Dedicated GPU lower bound (bytes)"),
-    ("shared_gpu_memory_lower_bound_bytes", "Shared GPU lower bound (bytes)"),
+    (SHARED_GPU_LOWER_BOUND_KEY, "Shared GPU lower bound (bytes)"),
     ("gpu_percent", "GPU (%)"),
     ("video_decode_percent", "VideoDecode (%)"),
     ("video_codec_percent", "VideoCodec (%)"),
@@ -385,12 +387,23 @@ def render_table(label: str, headings: tuple[str, ...], rows: list[str]) -> str:
 
 
 def render_trial_table(pairs: list[Pair]) -> str:
+    show_shared_bound = any(
+        sample.get(SHARED_GPU_KEY) is None
+        and sample.get(SHARED_GPU_LOWER_BOUND_KEY) is not None
+        for pair in pairs
+        for trial in pair.trials
+        for sample in trial.record["samples"]
+    )
+    shared_bound = Metric(
+        SHARED_GPU_LOWER_BOUND_KEY, "Shared GPU lower bound", "MiB", "MiB", 1
+    )
+    trial_metrics = (*METRICS, shared_bound) if show_shared_bound else METRICS
     rows = []
     for pair in pairs:
         for trial in pair.trials:
             foreground = trial.record["foreground"]
             metric_cells = []
-            for metric in METRICS:
+            for metric in trial_metrics:
                 value = format_value(trial.value(metric), metric.decimals)
                 coverage = (
                     f"<small>{trial.coverage(metric)}/{len(trial.record['samples'])} samples</small>"
@@ -412,6 +425,7 @@ def render_trial_table(pairs: list[Pair]) -> str:
             "Private working set (MiB)",
             "Dedicated GPU (MiB)",
             "Shared GPU (MiB)",
+            *(("Shared GPU lower bound (MiB)",) if show_shared_bound else ()),
             "Drops before",
             "Drops during",
             "Frames during",
@@ -628,7 +642,8 @@ def render(report: Report, source_name: str) -> str:
         Each metric uses a common zero-based scale across its trials and codecs.</p>
       <p>Private working set, dedicated GPU memory, and shared GPU memory have separate accounting scopes.
         Shared GPU memory can use system RAM. Some GPU counters were unavailable.
-        Unavailable values stay missing, and raw lower bounds appear separately from full readings.</p>
+        Unavailable values stay missing. Trial rows include a separate median lower bound when one or more
+        samples have only a lower-bound reading. Comparison charts use full readings.</p>
       <p>These roughly four-second windows cover visible playback of silent synthetic clips. Long sessions, live streams,
         HDR, DRM, audio synchronization, and power use fall outside the measurement.</p>
       <p class="digest">Source <code>{escape(source_name)}</code> · Recorded <time datetime="{report.utc.isoformat()}">{report.utc:%Y-%m-%d %H:%M %Z}</time><br>

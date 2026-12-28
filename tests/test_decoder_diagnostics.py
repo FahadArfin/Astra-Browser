@@ -58,6 +58,33 @@ class EvidenceTests(unittest.TestCase):
                 self.assertEqual(result["checks"]["decode_or_codec_activity"], expected)
                 self.assertEqual(result["passed"], expected)
 
+    def test_strict_evidence_requires_decode_only_activity_in_the_playback_window(self):
+        for decode, codec, expected_activity, expected_pass in (
+            (None, 12, "unavailable", False),
+            (0, 12, "idle", False),
+            (4, None, "active", True),
+            (4, 12, "active", True),
+        ):
+            with self.subTest(decode=decode, codec=codec):
+                result = trial(
+                    require_video_decode_counter=True,
+                    samples=[{"video_decode_percent": None, "video_codec_percent": None},
+                             {"video_decode_percent": decode, "video_codec_percent": codec}],
+                )
+                decoder.evidence(result)
+                self.assertEqual(result["video_engine_activity"]["decode"], expected_activity)
+                self.assertEqual(result["video_engine_activity"]["codec"],
+                                 "active" if codec else "unavailable")
+                self.assertTrue(result["checks"]["decode_or_codec_activity"])
+                self.assertEqual(result["checks"]["decode_only_activity"], expected_pass)
+                self.assertEqual(result["passed"], expected_pass)
+
+        result = trial(require_video_decode_counter=True, players=[player(platform=False)],
+                       samples=[{"video_decode_percent": 4, "video_codec_percent": None}])
+        decoder.evidence(result)
+        self.assertTrue(result["checks"]["decode_only_activity"])
+        self.assertFalse(result["passed"])
+
     def test_hardware_needs_one_unambiguous_platform_d3d11_player(self):
         for players in ([], [player(), player()], [player(platform=False)],
                         [player("D3D12VideoDecoder")], [player("MojoVideoDecoder")],

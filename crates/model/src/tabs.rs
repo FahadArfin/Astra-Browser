@@ -9,20 +9,29 @@ const CLOSED_BUDGET: ArchiveSize = ArchiveSize {
 };
 
 impl Window {
-    /// The tabs in this workspace, showing one representative for each collapsed group.
+    /// Collect the tabs shown in this workspace, including collapsed group representatives.
     pub fn visible(&self) -> Vec<&Tab> {
+        self.visible_tabs().collect()
+    }
+
+    /// Iterate over this workspace with one representative per collapsed group.
+    pub fn visible_tabs(&self) -> impl Iterator<Item = &Tab> {
         let collapsed: HashSet<_> = self
             .groups
             .iter()
             .filter(|group| group.collapsed)
             .map(|group| group.id)
             .collect();
-        let active = self.active_tab();
+        let active = if collapsed.is_empty() {
+            None
+        } else {
+            self.active_tab()
+        };
         let mut displayed_groups = HashSet::new();
         self.tabs
             .iter()
-            .filter(|tab| tab.workspace == self.workspace)
-            .filter_map(|tab| {
+            .filter(move |tab| tab.workspace == self.workspace)
+            .filter_map(move |tab| {
                 let Some(group) = tab.group.filter(|id| collapsed.contains(id)) else {
                     return Some(tab);
                 };
@@ -32,7 +41,6 @@ impl Window {
                         .unwrap_or(tab)
                 })
             })
-            .collect()
     }
 
     pub fn active_tab(&self) -> Option<&Tab> {
@@ -46,17 +54,29 @@ impl Window {
         if steps == 0 {
             return None;
         }
-        let visible = self.visible();
-        let target = match visible.iter().position(|tab| tab.id == self.active) {
-            Some(index) => {
-                let index = (index as i64 + i64::from(steps)).rem_euclid(visible.len() as i64);
-                visible.get(index as usize)
+        let mut visible = self.visible_tabs();
+        let first = visible.next()?;
+        // Single-step switches can stop at the adjacent tab without building a list.
+        let target = match steps {
+            1 => {
+                if first.id != self.active {
+                    let _ = visible.find(|tab| tab.id == self.active);
+                }
+                visible.next().unwrap_or(first)
             }
-            None if steps == 1 => visible.first(),
-            None if steps == -1 => visible.last(),
-            None => None,
+            -1 if first.id == self.active => visible.last().unwrap_or(first),
+            -1 => visible
+                .take_while(|tab| tab.id != self.active)
+                .last()
+                .unwrap_or(first),
+            _ => {
+                let visible: Vec<_> = std::iter::once(first).chain(visible).collect();
+                let index = visible.iter().position(|tab| tab.id == self.active)?;
+                let index = (index as i64 + i64::from(steps)).rem_euclid(visible.len() as i64);
+                visible[index as usize]
+            }
         };
-        target.map(|tab| tab.id)
+        Some(target.id)
     }
 
     pub fn workspaces(&self) -> BTreeSet<&str> {
@@ -68,15 +88,26 @@ impl Window {
     }
 
     fn select_tab(&mut self, id: u64) {
-        let Some(tab) = self.tabs.iter().find(|tab| tab.id == id) else {
+        let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
             return;
         };
+        if self.tabs[index].workspace != self.workspace {
+            self.remember_workspace_selection();
+        }
         if self.split == Some(id) {
             self.split = Some(self.active);
         }
         self.active = id;
-        self.workspace.clone_from(&tab.workspace);
+        self.workspace.clone_from(&self.tabs[index].workspace);
         self.validate_split();
+    }
+
+    fn remember_workspace_selection(&mut self) {
+        for tab in &mut self.tabs {
+            if tab.workspace == self.workspace {
+                tab.workspace_selected = tab.id == self.active;
+            }
+        }
     }
 
     fn validate_split(&mut self) {
@@ -493,6 +524,7 @@ impl Session {
         let dest = &mut self.windows[dest];
         tab.group = None;
         tab.workspace.clone_from(&dest.workspace);
+        tab.workspace_selected = false;
         dest.insert_tab(index, tab);
         dest.select_tab(id);
         if self.windows[source].tabs.is_empty() {
@@ -580,10 +612,13 @@ impl Session {
         if window.workspace == workspace {
             return;
         }
-        window.active = window
-            .tabs
-            .iter()
-            .find(|tab| tab.workspace == workspace)
+        window.remember_workspace_selection();
+        let mut tabs = window.tabs.iter().filter(|tab| tab.workspace == workspace);
+        let first = tabs.next();
+        window.active = first
+            .filter(|tab| tab.workspace_selected)
+            .or_else(|| tabs.find(|tab| tab.workspace_selected))
+            .or(first)
             .map_or(0, |tab| tab.id);
         window.workspace = workspace;
         window.validate_split();
@@ -594,7 +629,11 @@ impl Session {
             return;
         };
         let window = &mut self.windows[window];
+        if window.tabs[index].workspace == workspace {
+            return;
+        }
         window.tabs[index].workspace = workspace;
+        window.tabs[index].workspace_selected = false;
         if window.active == id {
             window.select_tab(id);
         } else {
@@ -857,6 +896,7 @@ fn shrink_sparse<T>(entries: &mut Vec<T>) {
 }
 
 fn reset_runtime(tab: &mut Tab) {
+    tab.workspace_selected = false;
     tab.loading = false;
     tab.audio = false;
     tab.sleeping = false;
@@ -1011,6 +1051,31 @@ mod tests {
     }
 
     #[test]
+    fn switching_workspaces_restores_the_last_selection_until_it_moves_away() {
+        let mut session = Session::default();
+        let wid = session.new_window("https://first.test/".into());
+        let first = session.window(wid).unwrap().active;
+        let second = session.new_tab(wid, "https://second.test/".into(), true);
+        session.set_workspace(wid, "Projects".into());
+        let project = session.new_tab(wid, "https://project.test/".into(), true);
+
+        session.set_workspace(wid, String::new());
+        assert_eq!(session.window(wid).unwrap().active, second);
+
+        session.select(project); // Tab search can enter a different workspace directly.
+        session.set_workspace(wid, String::new());
+        assert_eq!(session.window(wid).unwrap().active, second);
+
+        session.set_workspace(wid, "Writing".into());
+        session.new_tab(wid, "https://writing.test/".into(), true);
+        session.move_to_workspace(second, "Projects".into());
+        session.set_workspace(wid, String::new());
+        assert_eq!(session.window(wid).unwrap().active, first);
+        session.set_workspace(wid, "Projects".into());
+        assert_eq!(session.window(wid).unwrap().active, project);
+    }
+
+    #[test]
     fn consecutive_wheel_packets_use_the_current_workspace_selection() {
         let mut session = Session::default();
         let wid = session.new_window("https://first.test/".into());
@@ -1026,11 +1091,37 @@ mod tests {
         session.set_group(member, Some(group));
         session.toggle_group(wid, group);
 
-        for (steps, expected) in [(2, last), (2, middle), (-2, last), (3, last), (1, first)] {
+        for (steps, expected) in [
+            (2, last),
+            (2, middle),
+            (-2, last),
+            (3, last),
+            (1, first),
+            (-1, last),
+            (-1, middle),
+            (1, last),
+        ] {
             let target = session.window(wid).unwrap().cycle_destination(steps);
             assert_eq!(target, Some(expected));
             session.select(expected);
         }
+    }
+
+    #[test]
+    fn adjacent_cycles_choose_workspace_edges_when_the_selection_is_absent() {
+        let mut session = Session::default();
+        let wid = session.new_window("https://first.test/".into());
+        let first = session.window(wid).unwrap().active;
+        let last = session.new_tab(wid, "https://last.test/".into(), false);
+        let window = session.window_mut(wid).unwrap();
+        window.active = 0;
+        assert_eq!(window.cycle_destination(1), Some(first));
+        assert_eq!(window.cycle_destination(-1), Some(last));
+        assert_eq!(window.cycle_destination(2), None);
+
+        window.workspace = "Empty".into();
+        assert_eq!(window.cycle_destination(1), None);
+        assert_eq!(window.cycle_destination(-1), None);
     }
 
     #[test]

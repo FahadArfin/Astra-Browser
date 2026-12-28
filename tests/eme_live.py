@@ -4,8 +4,9 @@
 
 Uses a disposable profile and an interactive Windows desktop. The loopback
 fixture negotiates the baseline and all reported encrypted streaming profiles.
-A separate Clear Key fixture checks detached MediaKeys initialization. Neither
-fixture opens sessions or requests licenses.
+It also queries the output policy of available Widevine and PlayReady components.
+A separate Clear Key fixture checks a detached temporary session with a built-in
+test key and a local license response. These checks play no encrypted media.
 """
 
 import argparse
@@ -31,6 +32,23 @@ BASELINES = {
     "widevine": "Widevine",
     "playready": "PlayReady (recommendation)",
     "clearkey": "Clear Key",
+}
+COMPONENT_DIALOGS = {
+    "clearkey": "Clear Key component check",
+    "widevine": "Widevine component check",
+    "playready": "PlayReady component check",
+}
+POLICY_COMPONENTS = ("widevine", "playready")
+OUTPUT_STATUS_TEXT = {
+    "usable": "Policy satisfied",
+    "output-restricted": "Output restricted",
+    "output-downscaled": "Output downscaled",
+    "status-pending": "Status pending",
+    "unsupported": "Policy query unavailable",
+    "denied": "Access denied",
+    "skipped": "Skipped after policy access was denied",
+    "absent": "Output policy API unavailable",
+    "unknown": "Unknown",
 }
 STATUS_TEXT = {
     "accepted": "Configuration accepted",
@@ -120,35 +138,107 @@ PROBE = b"""(async () => {
                 (scheme === undefined || selected[0].encryptionScheme === scheme);
         }
 
-        function matchesAccess(access, system, videoType, audioType, scheme) {
+        function matchesAccess(access, system, videoType, audioType, scheme, initDataType = "cenc") {
             if (access?.keySystem !== system) return false;
             const selected = access.getConfiguration();
             return selected.distinctiveIdentifier === "not-allowed" &&
                 selected.persistentState === "not-allowed" &&
                 selected.sessionTypes?.length === 1 && selected.sessionTypes[0] === "temporary" &&
-                selected.initDataTypes?.length === 1 && selected.initDataTypes[0] === "cenc" &&
+                selected.initDataTypes?.length === 1 && selected.initDataTypes[0] === initDataType &&
                 matchesTracks(selected.videoCapabilities, videoType, scheme) &&
                 matchesTracks(selected.audioCapabilities, audioType, scheme);
         }
 
-        async function baseline(system, initialize) {
+        async function baseline(system, initDataType = "cenc") {
             try {
                 const access = await navigator.requestMediaKeySystemAccess(system, [{
                     ...restrictions,
-                    initDataTypes: ["cenc"],
+                    initDataTypes: [initDataType],
                     videoCapabilities: [{contentType: baselineType}]
                 }]);
-                if (!matchesAccess(access, system, baselineType)) return "unexpected-configuration";
-                if (!initialize) return "accepted";
-                try {
-                    return (await access.createMediaKeys()) instanceof MediaKeys
-                        ? "initialized" : "initialization-unknown";
-                } catch (error) {
-                    return error?.name === "QuotaExceededError" ? "quota" : "initialization-" + errorStatus(error);
-                }
+                return matchesAccess(access, system, baselineType, undefined, undefined, initDataType)
+                    ? access : "unexpected-configuration";
             } catch (error) {
                 return errorStatus(error);
             }
+        }
+
+        async function checkClearKey() {
+            const access = await baseline(systems.clearkey, "keyids");
+            if (typeof access === "string") return access;
+            let keys;
+            try {
+                keys = await access.createMediaKeys();
+                if (!(keys instanceof MediaKeys)) return "initialization-unknown";
+            } catch (error) {
+                return error?.name === "QuotaExceededError" ? "quota" : "initialization-" + errorStatus(error);
+            }
+
+            const kid = "ICEiIyQlJicoKSorLC0uLw";
+            const key = "MDEyMzQ1Njc4OTo7PD0-Pw";
+            const encode = value => new TextEncoder().encode(JSON.stringify(value));
+            let session;
+            let started = false;
+            try {
+                session = keys.createSession("temporary");
+                const message = new Promise(resolve => session.addEventListener("message", resolve, {once: true}));
+                await session.generateRequest("keyids", encode({kids: [kid]}));
+                started = true;
+                const event = await message;
+                const request = JSON.parse(new TextDecoder().decode(event.message));
+                if (event.messageType !== "license-request" || request?.type !== "temporary" ||
+                    JSON.stringify(request.kids) !== JSON.stringify([kid])) return "unexpected-request";
+
+                const statusChanged = new Promise(resolve => {
+                    session.addEventListener("keystatuseschange", resolve, {once: true});
+                });
+                await session.update(encode({type: "temporary", keys: [{kid, kty: "oct", k: key}]}));
+                if (session.keyStatuses.size === 0) await statusChanged;
+                const entries = Array.from(session.keyStatuses, ([id, status]) => [
+                    btoa(String.fromCharCode(...new Uint8Array(id))).replace(/=+$/, ""), status
+                ]);
+                if (JSON.stringify(entries) !== JSON.stringify([[kid, "usable"]])) return "key-unusable";
+                return "session-usable";
+            } catch (error) {
+                if (error?.name === "QuotaExceededError") return "session-quota";
+                return "session-" + errorStatus(error);
+            } finally {
+                if (started) {
+                    await session.close();
+                    await session.closed;
+                }
+            }
+        }
+
+        async function readOutputPolicy(system) {
+            const access = await baseline(system);
+            if (typeof access === "string") return {configuration: access};
+
+            let keys;
+            try {
+                keys = await access.createMediaKeys();
+                if (!(keys instanceof MediaKeys)) return {initialization: "unknown"};
+            } catch (error) {
+                return {initialization: error?.name === "QuotaExceededError" ? "quota" : errorStatus(error)};
+            }
+
+            const outcomes = {};
+            for (const version of ["1.4", "2.2"]) {
+                if (typeof keys.getStatusForPolicy !== "function") {
+                    outcomes[version] = "absent";
+                } else if (outcomes["1.4"] === "denied") {
+                    outcomes[version] = "skipped";
+                } else {
+                    try {
+                        const value = await keys.getStatusForPolicy({minHdcpVersion: version});
+                        outcomes[version] = ["usable", "output-restricted", "output-downscaled", "status-pending"]
+                            .includes(value) ? value : "unknown";
+                    } catch (error) {
+                        outcomes[version] = errorStatus(error);
+                    }
+                }
+            }
+            return {outcomes};
         }
 
         function rejectsTrack(track) {
@@ -193,10 +283,16 @@ PROBE = b"""(async () => {
         }
 
         if (location.pathname === "/components") {
-            result.component = await baseline(systems.clearkey, true);
+            result.component = await checkClearKey();
+        } else if (location.pathname === "/output-policy") {
+            result.outputPolicy = {};
+            for (const name of ["widevine", "playready"]) {
+                result.outputPolicy[name] = await readOutputPolicy(systems[name]);
+            }
         } else {
             await Promise.all(Object.entries(systems).map(async ([name, system]) => {
-                result.systems[name] = await baseline(system, false);
+                const access = await baseline(system);
+                result.systems[name] = typeof access === "string" ? access : "accepted";
                 let denied = result.systems[name] === "denied";
                 for (const [profile, video, scheme, audio] of profiles[name]) {
                     const outcome = await estimate(system, video, scheme, audio, denied);
@@ -215,6 +311,7 @@ TITLES = {
     "/allowed": "Astra EME allowed fixture",
     "/blocked": "Astra EME blocked fixture",
     "/components": "Astra EME Clear Key fixture",
+    "/output-policy": "Astra EME output policy fixture",
 }
 
 
@@ -280,7 +377,7 @@ def fixture():
             thread.join()
 
 
-def observe(browser, frame, server, path, *, component=False):
+def observe(browser, frame, server, path, *, component=None):
     url = f"http://127.0.0.1:{server.server_port}{path}"
     title = TITLES[path]
 
@@ -294,14 +391,14 @@ def observe(browser, frame, server, path, *, component=False):
     return page, read_report(browser, frame, title, component=component)
 
 
-def read_report(browser, frame, page_title, *, component=False):
+def read_report(browser, frame, page_title, *, component=None):
     menu_title = COMPONENT_TITLE if component else REPORT_TITLE
     browser.open_media_controls(frame)
     browser.choose("Control media on a tab", page_title, single=True)
     browser.choose("Media controls", f"{menu_title}…")
     if component:
-        browser.choose(COMPONENT_PICKER, "Clear Key")
-    dialog = browser.dialog("Clear Key component check" if component else REPORT_TITLE)
+        browser.choose(COMPONENT_PICKER, BASELINES[component])
+    dialog = browser.dialog(COMPONENT_DIALOGS[component] if component else REPORT_TITLE)
     text = browser.edit_text(browser.control(dialog, DIALOG_TEXT)).strip()
     browser.post(dialog, WM_CLOSE)
     browser.wait("EME dialog to close", lambda: dialog not in browser.owned_windows())
@@ -373,18 +470,65 @@ def verify_component(page, text):
         return
     outcome = page.get("component")
     expected = {
-        "initialized": "Component initialization    MediaKeys created",
+        "session-usable": "Temporary Clear Key session    Test key accepted and session closed",
+        "session-quota": "Temporary Clear Key session    Resource limit reached",
+        "session-unsupported": "Temporary Clear Key session    Temporary session unavailable",
+        "session-denied": "Temporary Clear Key session    Access denied",
         "quota": "Component initialization    Resource limit reached",
         "initialization-unsupported": "Component initialization    Initialization unavailable",
         "initialization-denied": "Component initialization    Access denied",
         "initialization-unknown": "Component initialization    Unknown",
-        "unsupported": "Temporary H.264/MP4 configuration    Configuration unavailable",
-        "denied": "Temporary H.264/MP4 configuration    Access denied",
+        "unsupported": "Temporary Clear Key configuration    Configuration unavailable",
+        "denied": "Temporary Clear Key configuration    Access denied",
     }.get(outcome)
     if expected is None or expected != text.partition("\n")[0].rstrip("\r"):
         raise SmokeFailure(f"Clear Key component check disagreed with WebView2's {outcome!r}: {text!r}")
-    if "Protected playback requires a separate test" not in text:
+    if "The license exchange is local" not in text or "Protected playback requires a separate test" not in text:
         raise SmokeFailure("The component check omitted the scope of its result")
+
+
+def verify_output_policy(page, component, text):
+    if page.get("secure") is not True or page.get("allowed") is not True:
+        raise SmokeFailure("The output policy fixture did not have EME permission")
+    if page.get("exposed") is False:
+        if text != "WebView2 does not expose the EME API on this page.":
+            raise SmokeFailure("The output policy report disagreed with the unavailable EME API")
+        return False
+
+    report = page.get("outputPolicy", {}).get(component)
+    if not isinstance(report, dict):
+        raise SmokeFailure(f"The fixture omitted the {component} output policy result")
+    lines = text.splitlines()
+    outcomes = report.get("outcomes")
+    if outcomes is None:
+        if "configuration" in report:
+            stage = "Temporary H.264/MP4 configuration"
+            status = {
+                "unsupported": "Configuration unavailable", "denied": "Access denied",
+                "unknown": "Unknown", "unexpected-configuration": "Unknown",
+            }.get(report["configuration"])
+        else:
+            stage = "Component initialization"
+            status = {
+                "unsupported": "Initialization unavailable", "denied": "Access denied",
+                "unknown": "Unknown", "quota": "Resource limit reached",
+            }.get(report.get("initialization"))
+        if status is None or lines[:1] != [f"{stage}    {status}"] or "HDCP" in text:
+            raise SmokeFailure(f"{component} initialization result disagreed with loopback: {report!r}, {text!r}")
+        return False
+
+    if not isinstance(outcomes, dict) or set(outcomes) != {"1.4", "2.2"}:
+        raise SmokeFailure(f"Invalid {component} output policy outcomes: {outcomes!r}")
+    expected = ["Component initialization    MediaKeys created", "",
+                "Minimum output protection · Component policy check"]
+    for version in ("1.4", "2.2"):
+        status = OUTPUT_STATUS_TEXT.get(outcomes[version])
+        if status is None:
+            raise SmokeFailure(f"Unknown {component} HDCP {version} outcome: {outcomes[version]!r}")
+        expected.append(f"HDCP {version}    {status}")
+    if lines[:len(expected)] != expected or "Protected playback requires a separate test" not in text:
+        raise SmokeFailure(f"{component} output policy report disagreed with loopback: {outcomes!r}, {text!r}")
+    return any(value in {"usable", "output-restricted", "output-downscaled"} for value in outcomes.values())
 
 
 def verify(args, report):
@@ -404,14 +548,24 @@ def verify(args, report):
             report["blocked_report"] = text
             if page.get("secure") is not True or page.get("allowed") is not False or text != POLICY_TEXT:
                 raise SmokeFailure("The native dialog did not report the loopback Permissions-Policy denial")
-            report["blocked_component_report"] = read_report(browser, frame, TITLES["/blocked"], component=True)
+            report["blocked_component_report"] = read_report(browser, frame, TITLES["/blocked"], component="clearkey")
             if report["blocked_component_report"] != POLICY_TEXT:
                 raise SmokeFailure("The component check did not honor the loopback Permissions-Policy denial")
 
-            page, text = observe(browser, frame, server, "/components", component=True)
+            page, text = observe(browser, frame, server, "/components", component="clearkey")
             report["clearkey_component"] = page.get("component")
             report["clearkey_component_report"] = text
             verify_component(page, text)
+            report["clearkey_temporary_session_verified"] = page.get("component") == "session-usable"
+
+            page, widevine = observe(browser, frame, server, "/output-policy", component="widevine")
+            playready = read_report(browser, frame, TITLES["/output-policy"], component="playready")
+            report["output_policy_probe"] = page.get("outputPolicy")
+            report["output_policy_reports"] = {"widevine": widevine, "playready": playready}
+            report["output_policy_observed"] = [
+                component for component in POLICY_COMPONENTS
+                if verify_output_policy(page, component, report["output_policy_reports"][component])
+            ]
         finally:
             browser.cleanup()
 
@@ -441,8 +595,9 @@ def main():
         print("Accepted temporary configurations: " + (", ".join(accepted) or "none observed"))
         if "streaming_estimates" in report:
             print("Compared six encrypted streaming estimates with WebView2")
-        if report["clearkey_component"] == "initialized":
-            print("Clear Key initialized a detached MediaKeys object")
+        if report["clearkey_temporary_session_verified"]:
+            print("Clear Key accepted a test key and closed a detached temporary session")
+        print("Conclusive output policy responses: " + (", ".join(report["output_policy_observed"]) or "none observed"))
     (args.out / "eme-live-result.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     return int(report["status"] != "passed")
 

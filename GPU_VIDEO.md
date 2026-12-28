@@ -2,11 +2,11 @@
 
 **Keep hardware decoding automatic.** In four paired runs, Astra used 131.6 MiB of private resident RAM for AV1 with GPU decoding and 398.0 MiB with software decoding. The GPU path saved about 266 MiB of RAM and used about 158 MiB more dedicated VRAM. CPU use fell from 8.13% to 1.11% of this PC's total capacity. These short local measurements cover one video window.
 
-## WebRust2 MSE with Astra 0.1.17
+## WebRust2 MSE with Astra 0.1.18
 
 The current [short decoder comparison](benchmarks/D3D-DECODE.md) uses H.264 and AV1 at 1080p60. Direct D3D12 output reduced the cost of a D3D12 decoder feeding D3D11 textures. D3D11 still had the smallest private working set on the tested RX 9070 XT. See the separate [official player results](docs/RAM-AND-VIDEO.md#astra-0117-and-webrust2-mse) for the cost of JavaScript, media handling and rendering together.
 
-The [native streaming prerelease](https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.3) decodes supported video through GStreamer D3D11, converts color on the GPU and supplies textures to Servo through ANGLE. The producer copies into a shared D3D11 texture and the consumer copies to an instance local to ANGLE. This uses two GPU copies. The devices must use a compatible adapter and synchronize access. Presentation textures are reused. A redraw of the same frame generation can reuse the completed texture and skip both GPU copies. A software or CPU staging path remains possible on a different driver or a page that explicitly requests pixels.
+The [native streaming prerelease](https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.5) decodes supported video through GStreamer D3D11, converts color on the GPU and supplies textures to Servo through ANGLE. The producer copies into a shared D3D11 texture. ANGLE normally samples it directly under a keyed mutex. The fallback copies the texture into an ANGLE resource. Set `WEBRUST2_ANGLE_DIRECT=0` before launch to compare that fallback. The devices must use a compatible adapter and synchronize access. Presentation textures are reused. A redraw of the same frame generation can reuse the completed texture and skip the transfer. A software or CPU staging path remains possible on a different driver or a page that explicitly requests pixels.
 
 On the Radeon RX 9070 XT, the [Windows release](https://github.com/FahadArfin/WebRust2/actions/runs/52255131820) decoded and presented public YouTube AV1 at 720p and Twitch H.264 at 1080p. The native bridge reported zero presentation readbacks or interop fallbacks in these brief checks. See [system RAM, commit, dedicated and shared GPU memory](docs/RAM-AND-VIDEO.md#astra-0117-and-webrust2-mse). The older WebView2 results below are a separate set of experiments.
 

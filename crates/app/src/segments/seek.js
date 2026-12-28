@@ -1,4 +1,4 @@
-((id, page, current, timings, undo) => {
+((id, page, current, timings, undo, automatic = false) => {
     const allowed = ['https://youtube.com', 'https://www.youtube.com'];
     const lightweight = page === 'lightweight';
     // The native frame dispatcher verifies the exact embed URL and its Astra
@@ -31,13 +31,18 @@
         return { result: 'page_changed' };
     }
     if (!playerId) return { result: 'unavailable' };
+    if (automatic && (video.paused || video.seeking || video.ended)) {
+        return { result: 'unavailable' };
+    }
     const ranges = video.seekable;
-    const canSeek = time => {
+    const seekableEnd = time => {
         for (let range = 0; range < ranges.length; ++range) {
-            if (ranges.start(range) <= time && time <= ranges.end(range)) return true;
+            const end = ranges.end(range);
+            if (ranges.start(range) <= time && time <= end) return end;
         }
-        return false;
+        return null;
     };
+    const canSeek = time => seekableEnd(time) !== null;
     if (undo) {
         if (undo.position > video.duration || Math.abs(undo.duration - video.duration) > 2.5) {
             return { result: 'timing_mismatch' };
@@ -47,18 +52,25 @@
         return { result: 'restored' };
     }
     const now = video.currentTime;
+    const automaticLimit = automatic ? seekableEnd(now) : null;
     let active = false;
     let matchingDuration = false;
     let destination = -1;
     let row = -1;
     for (let i = 0; i < timings.length; ++i) {
+        if (timings[i] === null) continue;
         const [start, end, submittedDuration] = timings[i];
-        if (current && !(start <= now && now < end)) continue;
+        // Native results are sorted by start time. Once an automatic jump
+        // covers the current position, it can extend through touching rows.
+        const coversNow = start <= now && now < end;
+        const continuesJump = automatic && now <= start && start <= destination;
+        if (current && !coversNow && !continuesJump) continue;
         active = true;
         if (end > video.duration || (submittedDuration !== null && submittedDuration > 0 &&
             Math.abs(submittedDuration - video.duration) > 2.5)) continue;
         matchingDuration = true;
-        if (end > destination && canSeek(end)) {
+        const seekable = automatic ? automaticLimit !== null && end <= automaticLimit : canSeek(end);
+        if (end > destination && seekable) {
             destination = end;
             row = i;
         }
@@ -69,6 +81,7 @@
     if (now === destination) return { result: 'already_there' };
     const previous = now >= 0 && canSeek(now) && now <= video.duration
         ? { position: now, duration: video.duration } : null;
+    if (automatic && !previous) return { result: 'unavailable' };
     video.currentTime = destination;
     return { result: 'jumped', row: current ? row : null, undo: previous };
 })

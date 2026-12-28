@@ -53,6 +53,12 @@ struct Target {
     available: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct DesktopSource {
+    pub(super) adapter: LUID,
+    pub(super) id: u32,
+}
+
 pub(super) struct Displays(Result<Vec<Target>, WIN32_ERROR>);
 
 impl Displays {
@@ -125,12 +131,12 @@ impl Displays {
 
     pub(super) fn append(
         &self,
-        adapter: LUID,
+        adapter: Option<LUID>,
         name: &[u16],
         desktop_signal: Option<Signal>,
         show_target_name: bool,
         line: &mut String,
-    ) {
+    ) -> Option<DesktopSource> {
         let targets = match &self.0 {
             Ok(targets) => targets,
             Err(error) => {
@@ -141,33 +147,22 @@ impl Displays {
                     _ => "Windows display configuration query failed",
                 };
                 let _ = write!(line, "\r\n    Windows HDR state unavailable ({reason})");
-                return;
+                return None;
             }
         };
         let name = without_nul(name);
         let named_targets = targets
             .iter()
             .filter(|target| !name.is_empty() && without_nul(&target.source_name) == name);
-        // Prefer the desktop source. If DXGI identifies the physical target adapter,
-        // recover the source only when those paths agree on its adapter and ID.
-        let mut source_matches = named_targets
-            .clone()
-            .filter(|target| target.source_adapter == adapter);
-        let source = if let Some(first) = source_matches.next() {
-            source_matches
-                .all(|target| target.same_source(first))
-                .then_some(first)
-        } else {
-            let mut physical_matches = named_targets
-                .clone()
-                .filter(|target| target.adapter == adapter && target.available);
-            physical_matches
-                .next()
-                .filter(|first| physical_matches.all(|target| target.same_source(first)))
+        let source = match adapter {
+            Some(adapter) => matching_source(named_targets.clone(), adapter),
+            // A GDI window can identify a desktop source by name. Reject a
+            // name that identifies multiple sources, even on one adapter.
+            None => unambiguous_source(named_targets.clone()),
         };
         let Some(source) = source else {
             line.push_str("\r\n    Windows HDR state unavailable");
-            return;
+            return None;
         };
         let mut matches = named_targets
             .filter(|target| target.same_source(source))
@@ -179,15 +174,48 @@ impl Displays {
                 target.append_name(line);
             }
             target.append_color_info(desktop_signal, line);
-            return;
+        } else {
+            for (index, target) in std::iter::once(target).chain(matches).enumerate() {
+                let _ = write!(line, "\r\n    Mirrored target {} • ", index + 1);
+                target.append_name(line);
+                // The DXGI desktop signal is shared by the mirrored source.
+                target.append_color_info(None, line);
+            }
         }
-        for (index, target) in std::iter::once(target).chain(matches).enumerate() {
-            let _ = write!(line, "\r\n    Mirrored target {} • ", index + 1);
-            target.append_name(line);
-            // The DXGI desktop signal is shared by the mirrored source.
-            target.append_color_info(None, line);
-        }
+        Some(DesktopSource {
+            adapter: source.source_adapter,
+            id: source.source_id,
+        })
     }
+}
+
+fn unambiguous_source<'a>(mut targets: impl Iterator<Item = &'a Target>) -> Option<&'a Target> {
+    let first = targets.next()?;
+    targets
+        .all(|target| target.same_source(first))
+        .then_some(first)
+}
+
+fn matching_source<'a>(
+    named_targets: impl Iterator<Item = &'a Target> + Clone,
+    adapter: LUID,
+) -> Option<&'a Target> {
+    // Prefer the desktop source. If DXGI identifies the physical target adapter,
+    // recover the source only when those paths agree on its adapter and ID.
+    let mut source_matches = named_targets
+        .clone()
+        .filter(|target| target.source_adapter == adapter);
+    if let Some(first) = source_matches.next() {
+        return source_matches
+            .all(|target| target.same_source(first))
+            .then_some(first);
+    }
+    let mut physical_matches =
+        named_targets.filter(|target| target.adapter == adapter && target.available);
+    let first = physical_matches.next()?;
+    physical_matches
+        .all(|target| target.same_source(first))
+        .then_some(first)
 }
 
 fn active_paths<'a>(
@@ -433,14 +461,75 @@ mod tests {
             available: false,
         };
         let mut text = String::new();
-        Displays(Ok(vec![make_target(2), make_target(3)])).append(
-            adapter,
+        let source = Displays(Ok(vec![make_target(2), make_target(3)])).append(
+            Some(adapter),
             &source_name,
             None,
             true,
             &mut text,
         );
+        assert_eq!(source, None);
         assert_eq!(text.trim(), "Windows HDR state unavailable");
+    }
+
+    #[test]
+    fn window_display_name_keeps_mirrors_and_rejects_ambiguous_sources() {
+        let adapter = LUID::default();
+        let mut name = [0; 32];
+        name[0] = u16::from(b'D');
+        let make_target = |id, source_id| Target {
+            source_adapter: adapter,
+            source_id,
+            source_name: name,
+            adapter,
+            id,
+            // Pure test. No target or Advanced Color system calls.
+            available: false,
+        };
+
+        let mirrors = Displays(Ok(vec![make_target(4, 2), make_target(5, 2)]));
+        let mut text = String::new();
+        let source = mirrors.append(None, &name, None, true, &mut text);
+        assert_eq!(source, Some(DesktopSource { adapter, id: 2 }));
+        assert!(text.contains("Mirrored target 1"));
+        assert!(text.contains("Mirrored target 2"));
+
+        let ambiguous = Displays(Ok(vec![make_target(4, 2), make_target(5, 3)]));
+        text.clear();
+        assert_eq!(ambiguous.append(None, &name, None, true, &mut text), None);
+        assert_eq!(text.trim(), "Windows HDR state unavailable");
+        text.clear();
+        assert_eq!(mirrors.append(None, &[], None, true, &mut text), None);
+    }
+
+    #[test]
+    fn hybrid_targets_must_agree_on_the_desktop_source() {
+        let source_adapter = LUID {
+            LowPart: 1,
+            ..Default::default()
+        };
+        let target_adapter = LUID {
+            LowPart: 2,
+            ..Default::default()
+        };
+        let make_target = |id, source_id, available| Target {
+            source_adapter,
+            source_id,
+            source_name: [0; 32],
+            adapter: target_adapter,
+            id,
+            available,
+        };
+        let mut targets = [make_target(10, 4, true), make_target(12, 4, true)];
+        let source = matching_source(targets.iter(), target_adapter).unwrap();
+        assert_eq!(source.source_adapter, source_adapter);
+        assert_eq!(source.source_id, 4);
+
+        targets[1].source_id = 6;
+        assert!(matching_source(targets.iter(), target_adapter).is_none());
+        targets[1].available = false;
+        let source = matching_source(targets.iter(), target_adapter).unwrap();
+        assert_eq!(source.source_id, 4);
     }
 
     #[test]

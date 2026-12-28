@@ -118,6 +118,11 @@ class ServoSwitch(UnloadLive):
         if not get_policy(process, 13, ctypes.byref(flags), ctypes.sizeof(flags)):
             raise win_error("GetProcessMitigationPolicy(ProcessChildProcessPolicy)")
         observed["block_child_processes"] = flags.value & 5 == 1
+        # Query the live, pinned player selected by the Tools menu.
+        flags.value = 0
+        if not get_policy(process, 6, ctypes.byref(flags), ctypes.sizeof(flags)):
+            raise win_error("GetProcessMitigationPolicy(ProcessExtensionPointDisablePolicy)")
+        observed["disable_legacy_extension_points"] = bool(flags.value & 1)
         require(all(observed.values()), f"The pinned Servo process lacks launch policies: {observed}")
         return observed
 

@@ -16,19 +16,21 @@ import uuid
 from keyboard_nav import Keyboard
 from smoke import Smoke, SmokeFailure, VK_CONTROL, WM_SETTEXT, bind, loopback_fixture, win_error
 from titlebar import TitleBar
-from visual import resize
+from visual import edit_rect, resize
 
 
 S_OK, S_FALSE = 0, 1
 OBJID_CLIENT = -4
+EVENT_OBJECT_STATECHANGE = 0x800A
 EVENT_OBJECT_LOCATIONCHANGE = 0x800B
+EVENT_OBJECT_DESCRIPTIONCHANGE = 0x800D
 EVENT_OBJECT_SELECTION = 0x8006
 WINEVENT_OUTOFCONTEXT, PM_REMOVE = 0, 1
 GW_OWNER = 4
 VT_EMPTY, VT_I4, VT_DISPATCH = 0, 3, 9
 ROLE_LIST, ROLE_LIST_ITEM = 33, 34
 ROLE_PAGE_TAB, ROLE_PUSH_BUTTON, ROLE_MENU_BUTTON = 37, 43, 57
-STATE_FOCUSED, STATE_SELECTED = 4, 2
+STATE_FOCUSED, STATE_SELECTED, STATE_PRESSED = 4, 2, 8
 TAKE_FOCUS, TAKE_SELECTION = 1, 2
 VK_DOWN = 0x28
 IID_ACCESSIBLE = "618736e0-3c3d-11cf-810c-00aa00389b71"
@@ -356,6 +358,132 @@ def verify_location_events(smoke, frame, client):
     smoke.passed("Cross-process MSAA received the menu location event and read its resized bounds")
 
 
+def verify_site_information(smoke, frame, client):
+    def site():
+        return client.find(client.children(), "Site information", ROLE_PUSH_BUTTON)
+
+    require(client.string(12, "accDescription", site()) == "New tab · No site connection",
+            "Blank tab did not expose a no-connection description")
+    smoke.navigate(frame, "one")
+    # Let the native child tree settle before watching an origin-only update.
+    # First navigation creates a WebView and can shift integer MSAA child IDs.
+    with loopback_fixture() as second:
+        destination = second.url("two")
+        with watch_child_event(smoke, frame, EVENT_OBJECT_DESCRIPTIONCHANGE) as received:
+            smoke.browser.navigate(frame, destination)
+            smoke.wait("the second loopback origin to render", lambda: second.beacons("two")
+                       and smoke.browser.state(frame) == ("Astra Fixture Two — Astra", destination))
+            child = site()
+            smoke.wait("description WinEvent for Site information", lambda: received(child))
+        origin = destination.removesuffix("/smoke/two")
+        expected = ["HTTP is unencrypted. Avoid entering passwords or payment details.", origin]
+        require(client.string(12, "accDescription", child).splitlines() == expected,
+                "Site information did not expose the HTTP warning and origin")
+        smoke.navigate(frame, "one")
+    smoke.passed("Cross-process MSAA retained the site name and announced a changed origin")
+
+
+def verify_sidebar(smoke, frame, client, address):
+    def control(label):
+        return client.find(client.children(), label, ROLE_PUSH_BUTTON)
+
+    def state(child):
+        return client.integer(14, "accState", child)
+
+    def action(child):
+        return client.string(20, "accDefaultAction", child)
+
+    def address_left():
+        return edit_rect(smoke, frame, address)["left"]
+
+    horizontal = address_left()
+    vertical = control("Vertical tabs")
+    require(not state(vertical) & STATE_PRESSED, "Vertical tabs starts pressed in horizontal mode")
+    require(action(vertical) == "Use vertical tabs", "Missing action to enable vertical tabs")
+    client.invoke(vertical)
+    smoke.wait("the address edit to move right of the expanded sidebar",
+               lambda: address_left() > horizontal)
+    expanded = address_left()
+    vertical = control("Vertical tabs")
+    require(state(vertical) & STATE_PRESSED, "Vertical tabs lacks pressed state")
+    require(action(vertical) == "Use horizontal tabs", "Missing action to restore horizontal tabs")
+
+    def sidebar(pressed, expected_action):
+        child = control("Keep tab sidebar collapsed")
+        require(bool(state(child) & STATE_PRESSED) == pressed,
+                f"Incorrect sidebar preference state for {expected_action}")
+        require(action(child) == expected_action, f"Incorrect sidebar action for {expected_action}")
+        return child
+
+    toggle = sidebar(False, "Keep sidebar collapsed")
+    with watch_child_event(smoke, frame, EVENT_OBJECT_STATECHANGE) as received:
+        client.invoke(toggle)
+        smoke.wait("the address edit to move left when the sidebar collapses",
+                   lambda: address_left() < expanded)
+        smoke.wait("state-change WinEvent for the sidebar preference", lambda: received(toggle))
+    client.invoke(sidebar(True, "Allow sidebar to expand"))
+    smoke.wait("the address edit to return after the sidebar expands",
+               lambda: address_left() == expanded)
+    sidebar(False, "Keep sidebar collapsed")
+    client.invoke(control("Vertical tabs"))
+    smoke.wait("the address edit to return to the horizontal layout",
+               lambda: address_left() == horizontal)
+    smoke.passed("Cross-process MSAA toggled vertical tabs and announced the sidebar preference")
+
+
+def verify_tab_search_overflow(smoke, frame, client):
+    title = TitleBar(smoke, frame)
+    _, top, _, bottom = title.bounds(frame)
+    height = bottom - top
+    wide, narrow = title.px(1250), title.px(600)
+    total_tabs = 6
+    search_help = "Search open tabs by name, address, or workspace."
+
+    def search_button():
+        return client.find(client.children(), "Search tabs", ROLE_PUSH_BUTTON)
+
+    def tab_count():
+        return sum(client.integer(13, "accRole", child) == ROLE_PAGE_TAB
+                   for child in client.children())
+
+    resize(smoke, frame, wide, height)
+    require(tab_count() == 2, "Overflow fixture did not start with two visible tabs")
+    for count in range(3, total_tabs + 1):
+        button = client.find(client.children(), "New tab", ROLE_PUSH_BUTTON)
+        client.invoke(button)
+        smoke.wait(f"{count} visible tabs in the wide strip", lambda: tab_count() == count)
+
+    search = search_button()
+    require(client.string(12, "accDescription", search) == search_help,
+            "Search tabs reported overflow while all tabs fit")
+    require(client.string(17, "accKeyboardShortcut", search) == "Ctrl+Shift+A",
+            "Search tabs lost its separately exposed shortcut")
+    require(client.string(20, "accDefaultAction", search) == "Open",
+            "Search tabs did not expose an Open action")
+
+    with watch_child_event(smoke, frame, EVENT_OBJECT_DESCRIPTIONCHANGE) as received:
+        resize(smoke, frame, narrow, height)
+        smoke.wait("tab overflow in the narrow strip", lambda: 0 < tab_count() < total_tabs)
+        # Simple child IDs can change when tabs leave the visible accessibility tree.
+        search = search_button()
+        smoke.wait("Search tabs overflow description event", lambda: received(search))
+        hidden = total_tabs - tab_count()
+        expected = ("1 tab is outside the visible strip." if hidden == 1
+                    else f"{hidden} tabs are outside the visible strip.")
+        require(client.string(12, "accDescription", search) == expected,
+                "Search tabs did not expose the number of omitted tabs")
+
+    with watch_child_event(smoke, frame, EVENT_OBJECT_DESCRIPTIONCHANGE) as received:
+        resize(smoke, frame, wide, height)
+        smoke.wait("all overflowed tabs to return to the wide strip",
+                   lambda: tab_count() == total_tabs)
+        search = search_button()
+        smoke.wait("Search tabs overflow clearance event", lambda: received(search))
+        require(client.string(12, "accDescription", search) == search_help,
+                "Search tabs retained a stale overflow description")
+    smoke.passed("Cross-process MSAA exposed and cleared the Search tabs overflow count")
+
+
 def verify_suggestions(smoke, frame):
     keyboard = Keyboard(smoke, frame)
     keyboard.key(ord("L"), VK_CONTROL)
@@ -419,13 +547,15 @@ def verify_suggestions(smoke, frame):
 def run(smoke):
     (frame,) = smoke.wait("one owned browser window", lambda: smoke.window_count(1))
     smoke.blank_tab(frame)
-    smoke.navigate(frame, "one")
     with client_for(smoke, frame) as client:
         require(client.owner() == frame, "IOleWindow did not return the owned frame")
+        verify_site_information(smoke, frame, client)
         address = smoke.browser.address(frame)
         require(address, "Owned frame does not have a native address edit")
         ids = client.children(verify_address=address)
-        new_tab = client.find(ids, "New tab", ROLE_PUSH_BUTTON, prefix=True)
+        new_tab = client.find(ids, "New tab", ROLE_PUSH_BUTTON)
+        require(client.string(17, "accKeyboardShortcut", new_tab) == "Ctrl+T",
+                "New tab shortcut was not exposed separately as Ctrl+T")
         client.invoke(new_tab)
         smoke.blank_tab(frame)
         smoke.navigate(frame, "two")
@@ -459,7 +589,10 @@ def run(smoke):
         client.verify_selection(selected=two, focused=two, other=one)
         smoke.passed("Combined MSAA selection and focus stayed on the chosen painted tab")
         verify_location_events(smoke, frame, client)
+        verify_sidebar(smoke, frame, client, address)
     verify_suggestions(smoke, frame)
+    with client_for(smoke, frame) as client:
+        verify_tab_search_overflow(smoke, frame, client)
 
 
 def main():

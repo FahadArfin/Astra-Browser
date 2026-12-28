@@ -4,13 +4,16 @@ mod cookies;
 mod credentials;
 mod passkeys;
 
-pub(crate) use credentials::show_profile as show_password_managers;
+pub(crate) use credentials::{
+    report_saved_password_cleanup, show_profile as show_password_managers,
+    show_status as show_password_status, PasswordManagerAction,
+};
 
 use std::rc::Rc;
 
 use engine::{
     privacy::{self, SiteStorage, SiteStorageUsage},
-    tools,
+    tools, DocumentStamp,
 };
 use model::navigation;
 use ui::dialog::{confirm, info, pick, report};
@@ -201,6 +204,7 @@ struct Site {
     origin: String,
     post: Post,
     share_blocked: Option<bool>,
+    document: Option<DocumentStamp>,
     set_share_blocked: Rc<dyn Fn(bool)>,
 }
 
@@ -688,6 +692,7 @@ pub fn show(
     url: &str,
     post: Post,
     share_blocked: Option<bool>,
+    document: Option<DocumentStamp>,
     set_share_blocked: Rc<dyn Fn(bool)>,
 ) {
     let site = Site {
@@ -696,6 +701,7 @@ pub fn show(
         origin: navigation::origin(url),
         post,
         share_blocked,
+        document,
         set_share_blocked,
     };
     site.defer(Site::menu);

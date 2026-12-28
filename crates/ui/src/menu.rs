@@ -261,6 +261,7 @@ pub fn main_menu(
                 tools.when("&Float this tab above other windows", Float, web_page);
                 tools.when("&Picture-in-picture", Pip, web_page);
                 tools.when("&Extensions", Extensions, !private);
+                tools.when("Open extension action…", OpenExtensionAction, !private);
                 tools.when("Pass&words and autofill…", PasswordManagers, !private);
                 tools.item("Free memory now", FreeMemory);
                 let address = active.map_or("", |t| t.url.as_str());

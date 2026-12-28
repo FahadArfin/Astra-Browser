@@ -45,30 +45,47 @@ try {
         throw 'The selected binary changed after download.'
     }
 
-    $stage = 'runner identity checks'
-    if (-not [Environment]::Is64BitProcess -or
-        -not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) -or
-        (Get-LocalUser -SID $identity.User).PrincipalSource -ne 'Local' -or
-        (Get-CimInstance -ClassName Win32_ComputerSystem).PartOfDomain) {
-        throw 'An elevated local, unjoined runner account is required.'
+    $stage = 'runner process architecture'
+    if (-not [Environment]::Is64BitProcess) { throw 'An x64 runner process is required.' }
+
+    $stage = 'runner administrator token'
+    if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw 'The runner requires an elevated token.'
     }
+
+    $stage = 'runner local account source'
+    if ((Get-LocalUser -SID $identity.User).PrincipalSource -ne 'Local') {
+        throw 'The runner must use a local account.'
+    }
+
+    $stage = 'runner computer domain membership'
+    if ((Get-CimInstance -ClassName Win32_ComputerSystem).PartOfDomain) {
+        throw 'The runner must be outside a Windows domain.'
+    }
+
+    $stage = 'runner directory registration query'
     $joinStatus = (& "$env:SystemRoot/System32/dsregcmd.exe" /status 2>&1) -join "`n"
     if ($LASTEXITCODE -ne 0) { throw 'Account registration state is unavailable.' }
     foreach ($field in 'AzureAdJoined', 'EnterpriseJoined', 'DomainJoined', 'WorkplaceJoined') {
+        $stage = "runner directory registration ($field)"
         if ($joinStatus -notmatch "(?m)^\s*${field}\s*:\s*NO\s*$") {
             throw 'The runner must have no work or school registration.'
         }
     }
+
+    $stage = 'runner saved Microsoft identity check'
     if (Test-Path -LiteralPath 'HKCU:\Software\Microsoft\IdentityCRL\StoredIdentities') {
         if (Get-ChildItem -LiteralPath 'HKCU:\Software\Microsoft\IdentityCRL\StoredIdentities' |
                 Select-Object -First 1) {
             throw 'The runner account has a saved Microsoft identity.'
         }
     }
-    if ((Get-Process -Name msedge -ErrorAction SilentlyContinue) -or
-        (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'Microsoft/Edge/User Data/Local State'))) {
-        throw 'The runner must have no existing Edge profile or session.'
+    $stage = 'runner active Edge process check'
+    if (Get-Process -Name msedge -ErrorAction SilentlyContinue) {
+        throw 'The runner must have no existing Edge session.'
     }
+    # The image may contain first-run data for the default Edge profile. The fixture
+    # passes a fresh user-data path and verifies it from Edge before installing anything.
 
     $stage = 'installed Edge discovery'
     $edge = @(${env:ProgramFiles(x86)}, $env:ProgramW6432, $env:ProgramFiles) |
@@ -175,6 +192,7 @@ try {
         $stage = switch -Regex ($log) {
             'PASS  edge downloaded' { 'Astra import after Edge export'; break }
             'disposable Edge profile contained account state' { 'unsigned Edge profile verification'; break }
+            'native (Edge new tab|new-tab address)' { 'stock Edge native new-tab fixture'; break }
             '(?m)^FAIL  .*?(folder dialog|Select Folder)' { 'stock Edge Load unpacked folder picker'; break }
             'dev-mode|dev-switch|disabled its developer mode' { 'Edge developer-mode UI'; break }
             'serviceworker|load-unpacked|Load unpacked' { 'loading the companion into Edge'; break }
@@ -196,7 +214,14 @@ try {
         $result.installed_browser_version -notmatch '^([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)(?:\s|$)' -or
         'Microsoft Edge' -cnotin $result.source_user_agent_brands -or
         $result.companion_install_type -cne 'development' -or $result.offered_source_windows -ne 2 -or
-        $result.selected_source_windows -ne 1 -or $result.tabs -ne 3 -or $result.session_verified -ne $true -or
+        $result.selected_source_windows -ne 1 -or $result.tabs -ne 4 -or $result.session_verified -ne $true -or
+        $result.native_edge_source_address -cnotin @('edge://newtab', 'edge://newtab/') -or
+        $result.native_edge_tab_transferred -ne $true -or
+        $result.source_remained_open_during_import -ne $true -or
+        $result.source_request_during_preview -cne '/imported/96' -or
+        $result.source_request_after_import -cne '/imported/97' -or
+        $result.source_requests_by_path.'/imported/96' -ne 1 -or
+        $result.source_requests_by_path.'/imported/97' -ne 1 -or
         $requests.Count -ne 1 -or $requests[0] -cne '/imported/0' -or
         $result.astra_requests_by_path.'/imported/0' -lt 1 -or
         $log -notmatch 'PASS  hosted Edge fixture profile had no signed-in account') {
@@ -213,7 +238,11 @@ try {
         offered_source_windows = $result.offered_source_windows
         selected_source_windows = $result.selected_source_windows
         tabs = $result.tabs
+        native_edge_tab_transferred = $true
         session_verified = $true
+        source_remained_open_during_import = $true
+        source_request_during_preview = $result.source_request_during_preview
+        source_request_after_import = $result.source_request_after_import
         active_tab_only = $true
         signed_in = $false
     }

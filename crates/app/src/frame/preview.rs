@@ -1,5 +1,7 @@
 //! Hover reads only the last native snapshot and the in-memory thumbnail cache.
 //! It never requests a capture, creates a web view or changes tab lifecycle.
+mod gpu;
+
 use super::*;
 
 const PREVIEW_CLASS: PCWSTR = w!("AstraTabPreview");
@@ -21,6 +23,8 @@ pub(super) struct Preview {
     id: Cell<Option<u64>>,
     popup: Cell<HWND>,
     image: RefCell<Option<Rc<Picture>>>,
+    hardware_submissions: Cell<u32>,
+    hardware_fallbacks: Cell<u32>,
 }
 
 fn tab_rect(view: &Snapshot, id: u64) -> Option<RECT> {
@@ -45,6 +49,14 @@ fn tab(view: &Snapshot, id: u64) -> Option<&Tab> {
 }
 
 impl Preview {
+    pub(super) fn paint_summary(&self) -> String {
+        format!(
+            "Native tab preview    Direct2D hardware submissions {} · GDI fallbacks {}",
+            self.hardware_submissions.get(),
+            self.hardware_fallbacks.get()
+        )
+    }
+
     pub(super) unsafe fn arm(&self, owner: HWND, id: u64) {
         if SetTimer(owner, HOVER_TIMER, 450, None) != 0 {
             self.id.set(Some(id));
@@ -79,6 +91,8 @@ impl Preview {
                 || v.window.active != after.window.active
                 || v.window.split != after.window.split
                 || v.settings.theme != after.settings.theme
+                || gpu::eligible(&v.settings, &v.window)
+                    != gpu::eligible(&after.settings, &after.window)
                 || bounds(v) != bounds(after)
                 || tab(v, id) != tab(after, id)
         }) {
@@ -286,6 +300,7 @@ struct Label {
     bounds: RECT,
     size: i32,
     weight: i32,
+    is_origin: bool,
 }
 
 struct Picture {
@@ -296,6 +311,7 @@ struct Picture {
     height: i32,
     ink: u32,
     paper: u32,
+    gpu: Option<gpu::Painter>,
 }
 
 impl Picture {
@@ -322,14 +338,18 @@ impl Picture {
         let show_title = !title.is_empty() && (lines.is_empty() || title != origin);
         // ui::address_colors already substitutes the user's system colors
         // in high contrast. Use the full foreground for both labels.
-        Some(Self::layout(
+        let mut picture = Self::layout(
             dpi,
             show_title.then_some(title),
             lines,
             ui::TabDormancy::of(t).map(|status| status.description()),
             thumbnail.then_some(t.id),
             state.colors.get(),
-        ))
+        );
+        if gpu::eligible(&view.settings, &view.window) && !ui::high_contrast() {
+            picture.gpu = Some(gpu::Painter::default());
+        }
+        Some(picture)
     }
 
     fn layout(
@@ -349,7 +369,7 @@ impl Picture {
             right: width - d(12),
             bottom: d(9),
         };
-        let mut add_label = |text, height, size, weight| {
+        let mut add_label = |text, height, size, weight, is_origin| {
             row.top = row.bottom;
             row.bottom += height;
             labels.push(Label {
@@ -357,16 +377,17 @@ impl Picture {
                 bounds: row,
                 size,
                 weight,
+                is_origin,
             });
         };
         if let Some(title) = title {
-            add_label(title, d(31) - d(9), d(14), 600);
+            add_label(title, d(31) - d(9), d(14), 600, false);
         }
         for line in lines {
-            add_label(line, d(18), d(12), 400);
+            add_label(line, d(18), d(12), 400, true);
         }
         if let Some(status) = status {
-            add_label(status.into(), d(19), d(12), 600);
+            add_label(status.into(), d(19), d(12), 600, false);
         }
         let text_height = row.bottom + d(9);
         let thumbnail = thumbnail.map(|id| {
@@ -388,6 +409,7 @@ impl Picture {
             height: thumbnail.map_or(text_height, |(_, r)| r.bottom + d(12)),
             ink,
             paper,
+            gpu: None,
         }
     }
 
@@ -530,12 +552,35 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             let image = state.preview.image.borrow().clone();
             let mut ps = PAINTSTRUCT::default();
             let dc = BeginPaint(hwnd, &mut ps);
+            let mut repaint = false;
             if let Some(image) = image {
-                if let Some(drawn) = image.paint(dc, ps.rcPaint) {
-                    image.thumbnail_drawn.set(drawn);
+                let dirty = ps.rcPaint;
+                if !dc.is_null() && dirty.left < dirty.right && dirty.top < dirty.bottom {
+                    let hardware = image.gpu.as_ref().filter(|_| !ui::high_contrast());
+                    let drawn = match hardware.map(|painter| painter.paint(hwnd, &image)) {
+                        Some(gpu::PaintResult::Submitted(thumbnail)) => {
+                            let count = &state.preview.hardware_submissions;
+                            count.set(count.get().saturating_add(1));
+                            Some(thumbnail)
+                        }
+                        Some(gpu::PaintResult::Fallback { repaint: full }) => {
+                            repaint = full;
+                            let count = &state.preview.hardware_fallbacks;
+                            count.set(count.get().saturating_add(1));
+                            image.paint(dc, dirty)
+                        }
+                        Some(gpu::PaintResult::Gdi) | None => image.paint(dc, dirty),
+                    };
+                    if let Some(drawn) = drawn {
+                        image.thumbnail_drawn.set(drawn);
+                    }
                 }
             }
             EndPaint(hwnd, &ps);
+            if repaint && state.preview.popup.get() == hwnd {
+                // A lost window surface can invalidate more than rcPaint.
+                InvalidateRect(hwnd, null(), 0);
+            }
         }
         WM_TIMER | WM_CLOSE if state.preview.popup.get() == hwnd => state.preview.cancel(owner),
         WM_NCDESTROY if state.preview.popup.get() == hwnd => {
@@ -573,6 +618,8 @@ mod tests {
             assert_eq!((text_only.width, text_only.height), (d(304), text_height));
             assert!(text_only.thumbnail.is_none());
             assert_eq!(text_only.labels.len(), 4);
+            assert!(text_only.labels[1..3].iter().all(|label| label.is_origin));
+            assert!(!text_only.labels[0].is_origin && !text_only.labels[3].is_origin);
             assert_eq!(text_only.labels[0].bounds.top, d(9));
             assert_eq!(text_only.labels[3].bounds.bottom, text_height - d(9));
 

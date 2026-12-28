@@ -23,6 +23,8 @@ pub mod transport;
 pub mod video_info;
 pub mod video_link;
 
+pub use security::reputation::reputation_checks_required;
+
 use model::{shortcuts, Action, PageTheme, Settings};
 use std::{
     cell::{Cell, RefCell},
@@ -33,11 +35,11 @@ use std::{
 };
 use webview2_com::{
     take_pwstr, AcceleratorKeyPressedEventHandler, ContainsFullScreenElementChangedEventHandler,
-    CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
-    CreateCoreWebView2EnvironmentCompletedHandler, DocumentTitleChangedEventHandler,
-    IsDocumentPlayingAudioChangedEventHandler, Microsoft::Web::WebView2::Win32::*,
-    NavigationCompletedEventHandler, NavigationStartingEventHandler, ProcessFailedEventHandler,
-    SourceChangedEventHandler,
+    ContentLoadingEventHandler, CoreWebView2EnvironmentOptions,
+    CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
+    DocumentTitleChangedEventHandler, IsDocumentPlayingAudioChangedEventHandler,
+    Microsoft::Web::WebView2::Win32::*, NavigationCompletedEventHandler,
+    NavigationStartingEventHandler, ProcessFailedEventHandler, SourceChangedEventHandler,
 };
 use windows::{
     core::{w, Error, Interface, Result, BOOL, HSTRING, PCWSTR, PWSTR},
@@ -364,19 +366,6 @@ fn set_page_theme(profile: &ICoreWebView2Profile, settings: &Settings) -> Result
     }
 }
 
-/// Read this controller's SmartScreen requirement. Windows can override it,
-/// and the getter cannot attest to a check of a particular URL or download.
-pub fn reputation_checks_required(core: &ICoreWebView2) -> Result<bool> {
-    let mut required = BOOL::default();
-    // SAFETY: Called on the controller's UI apartment with a live out parameter.
-    unsafe {
-        core.Settings()?
-            .cast::<ICoreWebView2Settings8>()?
-            .IsReputationCheckingRequired(&mut required)?;
-    }
-    Ok(required.as_bool())
-}
-
 impl View {
     /// Track the document through native dialogs, which can pump COM callbacks
     /// before the shell processes its queued navigation events.
@@ -394,6 +383,11 @@ impl View {
     /// True only if this controller registered the native screen capture handler.
     pub fn screen_share_control_available(&self) -> bool {
         self.screen_share_control
+    }
+
+    /// The chooser may be open or an admitted request may still be sharing.
+    pub fn may_be_sharing_screen(&self) -> bool {
+        self.navigation.display_share_requested.get()
     }
 
     /// Update the system color preference for every view in this WebView2 profile.
@@ -467,14 +461,6 @@ impl View {
             view.preferences.profile.clone(),
             send.clone(),
         )?;
-        // install requests SmartScreen. Discard the hidden controller before
-        // first navigation if WebView2 cannot confirm the requested setting.
-        if !reputation_checks_required(&view.core)? {
-            return Err(Error::new(
-                E_ACCESSDENIED,
-                "WebView2 did not retain the SmartScreen reputation check requirement",
-            ));
-        }
         privacy::set_tracking(&view.core, &settings.tracking)?;
         downloads::install(&view.core, id, send.clone())?;
         // WebView2 does not display a built-in notification permission prompt.
@@ -513,6 +499,7 @@ impl View {
         let pending = self.navigation.clone();
         let started = pending.clone();
         let source_navigation = pending.clone();
+        let capture_navigation = pending.clone();
         let loading = send.clone();
         let source = send.clone();
         let document_icon = self.icons.as_ref().map(Rc::downgrade).unwrap_or_default();
@@ -582,6 +569,18 @@ impl View {
                 })),
                 &mut token,
             )?;
+            // ContentLoading is for replacement documents, including reloads.
+            // If it is unavailable, keep the capture veto until the view closes.
+            let _ = self.core.add_ContentLoading(
+                &ContentLoadingEventHandler::create(Box::new(move |_, args| {
+                    let args = args.ok_or(E_POINTER)?;
+                    let mut nav = 0;
+                    args.NavigationId(&mut nav)?;
+                    capture_navigation.content_loading(nav);
+                    Ok(())
+                })),
+                &mut token,
+            );
             self.core.add_NavigationCompleted(
                 &NavigationCompletedEventHandler::create(Box::new(move |_, args| {
                     let args = args.ok_or(E_POINTER)?;
@@ -803,6 +802,7 @@ struct Navigation {
     pending: Cell<Option<u64>>,
     revision: Cell<u64>,
     closed: Cell<bool>,
+    display_share_requested: Cell<bool>,
 }
 
 #[derive(Clone)]
@@ -835,6 +835,12 @@ impl Navigation {
             self.advance_revision();
         }
         changed.then_some(true)
+    }
+
+    fn content_loading(&self, id: u64) {
+        if self.pending.get() == Some(id) {
+            self.display_share_requested.set(false);
+        }
     }
 
     fn finish(&self, id: u64) -> bool {
@@ -1007,6 +1013,27 @@ mod tests {
         assert_eq!(nav.start(2, false), None);
         assert_eq!(nav.start(2, true), Some(false));
         assert!(!nav.finish(2));
+    }
+
+    #[test]
+    fn screen_share_veto_survives_until_matching_replacement_content() {
+        let navigation = Navigation::default();
+        let other_tab = Navigation::default();
+        navigation.display_share_requested.set(true);
+
+        navigation.advance_revision();
+        assert!(navigation.display_share_requested.get());
+        assert_eq!(navigation.start(1, false), Some(true));
+        assert_eq!(navigation.start(1, true), Some(false));
+        navigation.content_loading(1);
+        assert!(navigation.display_share_requested.get());
+        assert!(!other_tab.display_share_requested.get());
+
+        assert_eq!(navigation.start(2, false), Some(true));
+        navigation.content_loading(1);
+        assert!(navigation.display_share_requested.get());
+        navigation.content_loading(2);
+        assert!(!navigation.display_share_requested.get());
     }
 
     #[test]

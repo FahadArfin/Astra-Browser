@@ -34,7 +34,12 @@ from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[1]
 CONTRACT_VERSION = 2
+YOUTUBE_MIN_PRESENTED_FPS = 55
 WINDOW_SIZE = (1280, 800)
+MIXED_SCROLL_MIN_BEACONS = 2
+MIXED_SCROLL_MAX_GAP_SECONDS = 2.0
+HEAVY_FIXTURE_BYTES = 32 * 1024 * 1024
+MIN_VIDEO_FRAME_INTERVALS = 14
 HTTP = build_opener(ProxyHandler({}))
 
 
@@ -52,6 +57,7 @@ class Scenario:
     seconds: float = 5
     action: str = ""
     media: tuple[str, ...] = ()
+    youtube_resolution: tuple[int, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -94,7 +100,7 @@ SCENARIOS = {
     s.name: s for s in (
         Scenario("empty", 1),
         Scenario("search", 1),
-        Scenario("five-social", 5, 25, "social"),
+        Scenario("five-social", 5, 30, "social"),
         Scenario("ten-mixed", 10, action="browse"),
         Scenario("ten-idle", 10),
         Scenario("thirty-mixed", 30),
@@ -102,7 +108,8 @@ SCENARIOS = {
         Scenario("hundred-restored", 100, action="restore"),
         Scenario("twitch-live", seconds=60, media=("twitch",)),
         Scenario("kick-live", seconds=60, media=("kick",)),
-        Scenario("youtube-4k60", seconds=60, media=("youtube",)),
+        Scenario("youtube-1440p60", seconds=60, media=("youtube",), youtube_resolution=(2560, 1440)),
+        Scenario("youtube-4k60", seconds=60, media=("youtube",), youtube_resolution=(3840, 2160)),
         Scenario("live-plus-social", 5, 60, "social", ("twitch",)),
         Scenario("simultaneous-streams", seconds=60, media=("twitch", "kick")),
         Scenario("idle-30m", 10, 30 * 60),
@@ -121,6 +128,7 @@ COUNTERS = {
     "private_ws_bytes": "bytes",
     "private_ws_processes_sampled": "processes",
     "unique_tree_ws_bytes": "bytes",
+    "unique_tree_ws_lower_bound_bytes": "bytes",
     "private_commit_bytes": "bytes",
     "private_commit_processes_sampled": "processes",
     "dedicated_vram_bytes": "bytes",
@@ -141,9 +149,12 @@ SAMPLE_METRICS = {
     "video_width_px": "px",
     "video_height_px": "px",
     "presented_video_fps": "frames/sec",
+    "video_buffer_ahead_seconds": "seconds",
+    "video_waiting_for_data_tabs": "tabs",
 }
 EVENT_METRICS = {
     "startup_window_ms": "ms",
+    "startup_first_frame_ms": "ms",
     "page_load_ms": "ms",
     "tab_switch_ms": "ms",
     "sleeping_tab_restore_ms": "ms",
@@ -260,6 +271,10 @@ class JobAccounting(ctypes.Structure):
     )] + [(name, w.DWORD) for name in ("faults", "total", "active", "terminated")]
 
 
+class MonitorInfo(ctypes.Structure):
+    _fields_ = [("size", w.DWORD), ("monitor", w.RECT), ("work", w.RECT), ("flags", w.DWORD)]
+
+
 def define(dll, name, argtypes, restype=w.BOOL):
     function = getattr(dll, name)
     function.argtypes = argtypes
@@ -303,6 +318,8 @@ class Windows:
         self.map_key = define(user, "MapVirtualKeyW", [w.UINT, w.UINT], w.UINT)
         self.window_pid = define(user, "GetWindowThreadProcessId", [w.HWND, ctypes.POINTER(w.DWORD)], w.DWORD)
         self.rect = define(user, "GetWindowRect", [w.HWND, ctypes.POINTER(w.RECT)])
+        self.monitor_from_window = define(user, "MonitorFromWindow", [w.HWND, w.DWORD], w.HANDLE)
+        self.get_monitor_info = define(user, "GetMonitorInfoW", [w.HANDLE, ctypes.POINTER(MonitorInfo)])
         self.resize = define(user, "SetWindowPos", [w.HWND, w.HWND, ctypes.c_int, ctypes.c_int,
                                                    ctypes.c_int, ctypes.c_int, w.UINT])
         self.post = define(user, "PostMessageW", [w.HWND, w.UINT, w.WPARAM, w.LPARAM])
@@ -342,6 +359,14 @@ class Windows:
     def bounds(self, hwnd):
         rect = w.RECT()
         if self.rect(hwnd, ctypes.byref(rect)):
+            return (rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top)
+        return None
+
+    def monitor_bounds(self, hwnd):
+        monitor = self.monitor_from_window(hwnd, 2)  # MONITOR_DEFAULTTONEAREST
+        info = MonitorInfo(size=ctypes.sizeof(MonitorInfo))
+        if monitor and self.get_monitor_info(monitor, ctypes.byref(info)):
+            rect = info.monitor
             return (rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top)
         return None
 
@@ -395,6 +420,18 @@ class Windows:
             if state == 2 and socket.ntohs(local_port & 0xFFFF) == port:
                 return address == int.from_bytes(socket.inet_aton("127.0.0.1"), "little") and pid in pids
         return False
+
+
+@dataclass(frozen=True)
+class JobCpuSample:
+    at: float
+    total_seconds: float
+
+    def percent_since(self, previous: JobCpuSample, logical_cpus: int) -> float | None:
+        elapsed = self.at - previous.at
+        if elapsed <= 0:
+            return None
+        return (self.total_seconds - previous.total_seconds) * 100 / (elapsed * logical_cpus)
 
 
 class Job:
@@ -459,18 +496,22 @@ class Job:
             capacity *= 2
         raise RuntimeError("Job Object PID list exceeded its safety limit")
 
-    def cpu_seconds(self):
+    def cpu_sample(self) -> JobCpuSample:
         accounting = JobAccounting()
+        before = time.perf_counter()
         if not self.api.query_job(self.handle, 1, ctypes.byref(accounting), ctypes.sizeof(accounting), None):
             raise ctypes.WinError(ctypes.get_last_error())
-        return (accounting.total_user + accounting.total_kernel) / 10_000_000
+        after = time.perf_counter()
+        return JobCpuSample((before + after) / 2, (accounting.total_user + accounting.total_kernel) / 10_000_000)
 
-    def main_window(self, browser):
+    def browser_windows(self, browser, pids):
         window_class = {
             "Astra": "AstraBrowserFrame", "Firefox": "MozillaWindowClass",
         }.get(browser, "Chrome_WidgetWin_1")
-        windows = self.api.windows(self.pids())
-        matching = [hwnd for hwnd in windows if self.api.class_name(hwnd) == window_class]
+        return [hwnd for hwnd in self.api.windows(pids) if self.api.class_name(hwnd) == window_class]
+
+    def main_window(self, browser):
+        matching = self.browser_windows(browser, self.pids())
         return max(matching, key=lambda hwnd: math.prod(self.api.bounds(hwnd)[2:]), default=None)
 
     def post_owned(self, hwnd, msg, wparam=0, lparam=0):
@@ -606,8 +647,11 @@ function visible() {
   if (!document.hidden) requestAnimationFrame(() => event('frame'));
 }
 addEventListener('load', () => setTimeout(() => {
-  const navigation = performance.getEntriesByType('navigation')[0];
-  if (navigation) event('loaded', {load_ms: navigation.loadEventEnd});
+  const navigation = performance.getEntriesByType?.('navigation')[0];
+  event('loaded', {
+    load_ms: navigation?.loadEventEnd ?? null,
+    payload_bytes: window.benchmarkPayload?.byteLength
+  });
   visible();
 }, 0));
 document.addEventListener('visibilitychange', visible);
@@ -627,11 +671,52 @@ if (location.pathname.includes('/active-')) {
   }, 250);
 }
 if (location.pathname.includes('/heavy-')) {
-  const cells = new Uint8Array(32 * 1024 * 1024);
+  const cells = new Uint8Array(__HEAVY_FIXTURE_BYTES__);
   for (let i = 0; i < cells.length; i += 4096) cells[i] = i / 4096 % 255 + 1;
   window.benchmarkPayload = cells;
 }
-"""
+""".replace("__HEAVY_FIXTURE_BYTES__", str(HEAVY_FIXTURE_BYTES))
+
+
+def search_results_html():
+    results = (
+        ("Browser benchmark methodology", "Benchmarks › Methodology",
+         "Compare browser performance using identical workloads, display settings, and observation windows."),
+        ("Browser memory counters", "Windows diagnostics › Memory",
+         "Investigate browser performance with private working set, private commit, and process-tree samples."),
+        ("Browser CPU sampling", "Windows diagnostics › CPU",
+         "Measure browser performance across renderer, GPU, and helper processes over fixed intervals."),
+        ("Browser GPU metrics", "Windows diagnostics › Graphics",
+         "Review browser performance alongside dedicated and shared memory and hardware decoder activity."),
+        ("Browser startup measurements", "Benchmarks › Startup",
+         "Compare browser performance during cold launches, warm launches, and disposable profile restores."),
+        ("Browser tab activity", "Benchmarks › Tabs",
+         "Sample browser performance while visible, hidden, and restored pages occupy the same window."),
+    )
+    items = "".join(f"<li><article><p>{source}</p><h2>{title}</h2><p>{snippet}</p></article></li>"
+                    for title, source, snippet in results)
+    return rf"""
+<form id="query" role="search">
+  <input type="search" aria-label="Search" value="Browser performance">
+  <button type="submit">Search</button>
+</form>
+<p id="result-count" role="status">{len(results)} results</p>
+<ol id="results">{items}</ol>
+<script>
+const query = document.getElementById('query');
+const results = Array.from(document.querySelectorAll('#results > li'));
+query.addEventListener('submit', (event) => {{
+  event.preventDefault();
+  const terms = query.querySelector('input').value.toLowerCase().trim().split(/\s+/);
+  let count = 0;
+  for (const item of results) {{
+    const text = item.textContent.toLowerCase();
+    item.hidden = !terms.every((term) => text.includes(term));
+    if (!item.hidden) count++;
+  }}
+  document.getElementById('result-count').textContent = `${{count}} ${{count === 1 ? 'result' : 'results'}}`;
+}});
+</script>"""
 
 
 def fixture_html(kind, index):
@@ -640,6 +725,8 @@ def fixture_html(kind, index):
         return f"<!doctype html><html><meta charset=utf-8><title>Blank</title><script>{FIXTURE_SCRIPTS}</script>".encode("utf-8")
     if theme == "search":
         rows = "<form><input aria-label='Search' value='Windows browser performance' readonly></form>"
+    elif theme == "search-results":
+        rows = search_results_html()
     else:
         subtitle = {"feed": "Thread replies", "docs": "Release notes", "store": "Specifications",
                     "news": "Local headlines", "heavy": "Project details"}.get(theme, "Articles")
@@ -647,7 +734,7 @@ def fixture_html(kind, index):
                        for i in range(40))
     html = f"""<!doctype html><html lang="en"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Browser benchmark {theme} {index}</title>
+<title>Browser benchmark {theme.replace('-', ' ')} {index}</title>
 <style>body {{font: 16px system-ui; max-width: 840px; margin: 40px auto; padding: 0 20px;}}
 article {{padding: 10px 20px; border: 1px solid #bbb; margin: 12px 0;}}
 input {{width: 85%; padding: 12px;}}</style>
@@ -728,11 +815,37 @@ class Fixtures:
     def is_fixture(self, url):
         return url.startswith(f"http://127.0.0.1:{self.http.server_port}/")
 
-    def matching(self, urls, start, event="loaded"):
+    def matching(self, urls, start, event="loaded", *, first=False, end=math.inf):
         paths = {urlsplit(url).path for url in urls if self.is_fixture(url)}
         with self.lock:
-            return {path: (at, data) for at, path, data in self.events
-                    if path in paths and at >= start and data["type"] == event}
+            events = reversed(self.events) if first else self.events
+            return {path: (at, data) for at, path, data in events
+                    if path in paths and start <= at <= end and data["type"] == event}
+
+    def scroll_coverage(self, urls, started, finished):
+        paths = {urlsplit(url).path for url in urls if self.is_fixture(url)}
+        scroll_times = {}
+        with self.lock:
+            for at, path, data in self.events:
+                if path in paths and started <= at <= finished and data["type"] == "scroll":
+                    scroll_times.setdefault(path, []).append(at)
+        coverage = {}
+        for path, times in scroll_times.items():
+            boundaries = [started, *times, finished]
+            coverage[fixture_label(path)] = {
+                "beacons": len(times),
+                "max_gap_seconds": max(after - before for before, after in zip(boundaries, boundaries[1:])),
+            }
+        return coverage
+
+    def first_frame_at(self, url, start):
+        if not self.is_fixture(url):
+            return None
+        target = urlsplit(url).path
+        with self.lock:
+            # Receipt timestamps are appended in order under this lock.
+            return next((at for at, path, data in self.events
+                         if at >= start and path == target and data["type"] == "frame"), None)
 
     def forget(self, key):
         prefix = f"/{key}/"
@@ -896,10 +1009,28 @@ VIDEO_SCRIPT = """JSON.stringify((() => {
       video.requestVideoFrameCallback(frame);
     }
   }
+  const time = video.currentTime;
+  let bufferAhead = null;
+  let waitingForData = null;
+  if (!video.paused && !video.ended && !video.seeking) {
+    waitingForData = video.readyState < video.HAVE_FUTURE_DATA;
+    if (Number.isFinite(time)) {
+      const ranges = video.buffered;
+      bufferAhead = 0;
+      for (let i = 0; i < ranges.length; i++) {
+        if (ranges.start(i) > time) break;
+        const end = ranges.end(i);
+        if (time <= end) {
+          bufferAhead = end - time;
+          break;
+        }
+      }
+    }
+  }
   const quality = video.getVideoPlaybackQuality?.();
   return {width: video.videoWidth, height: video.videoHeight, live: video.duration === Infinity,
-          paused: video.paused, time: video.currentTime, frames: quality?.totalVideoFrames,
-          dropped: quality?.droppedVideoFrames, history: video[key]};
+          paused: video.paused, time, frames: quality?.totalVideoFrames,
+          dropped: quality?.droppedVideoFrames, history: video[key].splice(0), bufferAhead, waitingForData};
 })())"""
 
 
@@ -912,13 +1043,32 @@ def video_state(protocol, targets):
     return {url: protocol.evaluate(tab, VIDEO_SCRIPT) for url, tab in targets.items()}
 
 
+def simultaneous_streams_advanced(previous, current, urls):
+    """Check both live players across the same two measurement samples."""
+    if len(urls) < 2:
+        return False
+    for url in urls:
+        before, after = previous.get(url), current.get(url)
+        if not before or not after:
+            return False
+        if any(state["paused"] or not state["live"] for state in (before, after)):
+            return False
+        if any(state.get(field) is None for state in (before, after) for field in ("time", "frames", "dropped")):
+            return False
+        frame_delta = after["frames"] - before["frames"]
+        dropped_delta = after["dropped"] - before["dropped"]
+        if after["time"] <= before["time"] or not 0 <= dropped_delta < frame_delta:
+            return False
+    return True
+
+
 def video_sample(states, initial):
     established = {key: state for key, state in states.items()
                    if state and not state["paused"] and state["width"] and state["height"]}
     if not established:
         return {}
     dropped = []
-    intervals = []
+    pacing = []
     rates = []
     for key, state in established.items():
         before = initial.get(key) or {}
@@ -927,16 +1077,28 @@ def video_sample(states, initial):
             if delta >= 0:
                 dropped.append(delta)
         history = state.get("history", [])
-        if len(history) < 15:
+        if len(history) <= MIN_VIDEO_FRAME_INTERVALS:
+            continue
+        gaps = [(b[0] - a[0], b[1] - a[1]) for a, b in zip(history, history[1:])]
+        if any(elapsed < 0 or frames <= 0 for elapsed, frames in gaps):
             continue
         elapsed_ms = history[-1][0] - history[0][0]
-        if elapsed_ms > 0:
-            rates.append((history[-1][1] - history[0][1]) * 1000 / elapsed_ms)
-        intervals.extend(b[0] - a[0] for a, b in zip(history, history[1:]) if b[0] > a[0])
-    intervals.sort()
+        if elapsed_ms <= 0:
+            continue
+        rates.append((history[-1][1] - history[0][1]) * 1000 / elapsed_ms)
+        # A callback can miss intervening presentations. Their timestamps are unknown.
+        observed_intervals = [elapsed for elapsed, frames in gaps if frames == 1]
+        if len(observed_intervals) >= MIN_VIDEO_FRAME_INTERVALS:
+            observed_intervals.sort()
+            pacing.append(observed_intervals[math.ceil(len(observed_intervals) * 0.95) - 1])
+    buffered = [state.get("bufferAhead") for state in established.values()]
+    waiting = [state.get("waitingForData") for state in established.values()]
+    complete = len(established) == len(states)
     return {
+        "video_buffer_ahead_seconds": min(buffered) if complete and None not in buffered else None,
+        "video_waiting_for_data_tabs": sum(waiting) if complete and None not in waiting else None,
         "dropped_video_frames": sum(dropped) if len(dropped) == len(states) else None,
-        "video_frame_interval_p95_ms": intervals[math.ceil(len(intervals) * 0.95) - 1] if intervals else None,
+        "video_frame_interval_p95_ms": max(pacing) if len(pacing) == len(states) else None,
         "video_width_px": min(state["width"] for state in established.values()),
         "video_height_px": min(state["height"] for state in established.values()),
         "presented_video_fps": min(rates) if len(rates) == len(states) else None,
@@ -997,7 +1159,9 @@ def fixture_urls(args, fixtures, scenario, key):
         if len(args.social_url) != 5:
             raise Unsupported("Supply five distinct --social-url public test pages for this workload")
         urls = list(args.social_url)
-    elif scenario.name in {"search", "cold-start", "warm-start"}:
+    elif scenario.name == "search":
+        urls = [fixtures.add(key, 0, "search-results")]
+    elif scenario.name in {"cold-start", "warm-start"}:
         urls = [fixtures.add(key, 0, "search")]
     elif scenario.action == "recover":
         urls = [fixtures.add(key, 0, "search")]
@@ -1012,6 +1176,8 @@ def fixture_urls(args, fixtures, scenario, key):
         if not url:
             raise Unsupported(f"Supply an authorized --{service}-url for this workload")
         media.append(url)
+    if scenario.name == "live-plus-social" and media[0] in urls:
+        raise Unsupported("The Twitch URL must be distinct from the five social URLs")
     return urls, media
 
 
@@ -1050,6 +1216,24 @@ def fixture_ready(fixtures, urls, started, timeout):
                     timeout, 0.1) or fixtures.matching(urls, started)
 
 
+def record_fixture_page_loads(events, details, loaded):
+    durations = []
+    missing = []
+    for path, (_, event) in loaded.items():
+        value = event.get("load_ms")
+        # A zero loadEventEnd means the navigation timing is still unavailable.
+        if type(value) in (int, float) and 0 < value < math.inf:
+            durations.append(value)
+        else:
+            missing.append(fixture_label(path))
+    details["fixture_page_load_timing"] = {
+        "loaded": len(loaded), "timed": len(durations), "missing": sorted(missing),
+    }
+    # Comparing only timed pages can silently change the page mix between browsers.
+    if not missing and durations:
+        events["page_load_ms"] = durations
+
+
 def fixture_label(path):
     return path.rsplit("/", 1)[-1].removeprefix("active-")
 
@@ -1075,11 +1259,11 @@ def title_fixture(job, hwnd, fixtures, urls):
     return None
 
 
-def selected_fixture(job, hwnd, fixtures, urls, started):
+def selected_fixture(job, hwnd, fixtures, urls, started, *, first_frame=False):
     url = title_fixture(job, hwnd, fixtures, urls)
     if not url:
         return FixtureSelection()
-    frames = fixtures.matching([url], started, event="frame")
+    frames = fixtures.matching([url], started, event="frame", first=first_frame)
     return FixtureSelection(url, next(iter(frames.values()))[0] if frames else None)
 
 
@@ -1194,15 +1378,15 @@ def endurance_step(job, hwnd, fixtures, info, events):
     target = urls[(urls.index(prior) + 1) % len(urls)]
     started = time.perf_counter()
     job.key(hwnd, 0x09, (0x11,))
-    frame = wait_for(lambda: fixtures.matching([target], started, event="frame"), 2)
+    frame_at = wait_for(lambda: fixtures.first_frame_at(target, started), 2)
     selected = title_fixture(job, hwnd, fixtures, urls)
     entry = {"from": fixture_label(prior), "target": fixture_label(target),
              "selected": fixture_label(selected) if selected else None,
              "utc": timestamp(), "frame_ms": None}
     if selected == target:
         info["actions"] += 1
-        if frame:
-            entry["frame_ms"] = 1000 * (next(iter(frame.values()))[0] - started)
+        if frame_at is not None:
+            entry["frame_ms"] = 1000 * (frame_at - started)
             observation(events, "tab_switch_ms", entry["frame_ms"])
     # Keep a record for every attempt. A failed confirmation excludes this
     # trial from matched charts but does not stop later independent switches.
@@ -1213,30 +1397,122 @@ def endurance_step(job, hwnd, fixtures, info, events):
               f"{len(events.get('tab_switch_ms', []))} frame confirmations", flush=True)
 
 
+def five_social_step(protocol, job, hwnd, info, cycle):
+    urls = info["urls"]
+    targets = info["tabs"]
+    if targets.keys() != set(urls):
+        raise Unsupported("All five exact social page targets are required before scrolling")
+    if cycle == 0 and Counter(protocol.tabs().values()) != Counter(urls):
+        raise Unsupported("The browser did not expose exactly the five requested social pages")
+    index = (cycle + 1) % len(urls)
+    url = urls[index]
+    target = targets[url]
+    number = index + 1
+    if info["browser"] == "Astra":
+        job.key(hwnd, ord("1") + index, (0x11,))
+    else:
+        protocol.activate(target)
+
+    scroll = f"""JSON.stringify((() => {{
+      const root = document.scrollingElement;
+      if (document.hidden || document.readyState === 'loading' || !root || location.href !== {json.dumps(url)}) return false;
+      const before = root.scrollTop;
+      const down = root.scrollHeight - root.clientHeight - before >= 1;
+      root.scrollBy({{top: down ? 300 : -300, behavior: 'instant'}});
+      return root.scrollTop !== before;
+    }})())"""
+    if not wait_for(lambda: protocol.evaluate(target, scroll) is True, 2, 0.1):
+        raise Unsupported(f"Social tab {number} did not verify visible document scrolling")
+    covered = info.setdefault("scrolled_social_tabs", [])
+    if number not in covered:
+        covered.append(number)
+    info["actions"] += 1
+
+
+LIVE_SOCIAL_SCROLL = """((url) => {
+    const root = document.scrollingElement;
+    if (!root || document.visibilityState !== 'visible' || location.href !== url) return null;
+    const before = window.scrollY;
+    const down = before < root.scrollHeight - root.clientHeight - 1;
+    window.scrollBy({top: down ? 300 : -300, behavior: 'instant'});
+    return Math.abs(window.scrollY - before);
+})"""
+
+
+def select_live_social_tab(protocol, job, hwnd, info, index):
+    url = info["urls"][index]
+    target = info["tabs"].get(url)
+    if target is None:
+        raise Unsupported(f"Social page {index + 1} has no exact URL target")
+    if info["browser"] == "Astra":
+        # The disposable Astra window opens its positional arguments in order.
+        job.key(hwnd, ord("1") + index, (0x11,))
+    else:
+        protocol.activate(target)
+    expected = json.dumps(url)
+    visible = f"JSON.stringify(document.visibilityState === 'visible' && location.href === {expected})"
+    if not wait_for(lambda: protocol.evaluate(target, visible), 1, 0.1):
+        raise Unsupported(f"Social page {index + 1} did not become visible at its exact URL")
+    return target
+
+
+def live_social_step(protocol, job, hwnd, info, cycle):
+    urls = info["urls"]
+    index = (cycle + 1) % len(urls)
+    target = select_live_social_tab(protocol, job, hwnd, info, index)
+    expression = f"JSON.stringify({LIVE_SOCIAL_SCROLL}({json.dumps(urls[index])}))"
+    distance = protocol.evaluate(target, expression)
+    if distance is None or distance < 1:
+        raise Unsupported(f"Social page {index + 1} did not scroll in its visible document")
+    info.setdefault("social_scroll_steps", []).append({"page": index + 1, "pixels": distance})
+    info["actions"] += 1
+
+
 def active_action(scenario, protocol, job, hwnd, fixtures, info, events, cycle):
+    if scenario.name == "five-social":
+        return five_social_step(protocol, job, hwnd, info, cycle)
     if scenario.name == "endurance" and info["browser"] == "Astra":
         return endurance_step(job, hwnd, fixtures, info, events)
+    if scenario.name == "live-plus-social":
+        return live_social_step(protocol, job, hwnd, info, cycle)
     action = scenario.action
     targets = info["tabs"]
     if action == "churn":
         url = fixtures.add(info["key"], 200 + cycle, "feed")
+        original_url = info["urls"][0]
         started = time.perf_counter()
         if info["browser"] == "Astra":
+            wait_astra_caption(job, hwnd, original_url)
             job.key(hwnd, ord("T"), (0x11,))
             if not wait_for(lambda: job.owned_title(hwnd).startswith("New tab —"), 2):
                 raise Unsupported("Astra did not open a native new tab")
             job.astra_navigate(hwnd, url)
             if not fixture_ready(fixtures, [url], started, 5):
                 raise Unsupported("Astra's new tab did not report a fixture load")
+            wait_astra_caption(job, hwnd, url)
             job.key(hwnd, ord("W"), (0x11,))
-            wait_astra_caption(job, hwnd, info["urls"][0])
+            wait_astra_caption(job, hwnd, original_url)
         else:
+            original_tab = targets.get(original_url)
+            if original_tab is None:
+                raise Unsupported("Automation did not identify the original churn tab")
             tab = protocol.open_tab(url)
+            if tab == original_tab:
+                raise Unsupported("Opening a churn tab returned the original tab")
             try:
                 if not fixture_ready(fixtures, [url], started, 5):
                     raise Unsupported("New churn tab did not report a fixture load")
+                if protocol.tabs().get(tab) != url:
+                    raise Unsupported("The new churn target did not contain the loaded fixture")
             finally:
                 protocol.close_tab(tab)
+
+            def closed_and_restored():
+                current_tabs = protocol.tabs()
+                return tab not in current_tabs and current_tabs.get(original_tab) == original_url
+
+            if not wait_for(closed_and_restored, 2, 0.1):
+                raise Unsupported("The churn target did not disappear with the original tab preserved")
         info["actions"] += 1
     elif action == "recover" and not info["actions"]:
         if cycle >= 4:
@@ -1254,14 +1530,21 @@ def active_action(scenario, protocol, job, hwnd, fixtures, info, events, cycle):
                     protocol.close_tab(target)
             info["actions"] = 1
     elif action == "fullscreen":
+        entering = cycle % 2 == 0
+        windowed = info["window_bounds"]
+        fullscreen = info["fullscreen_monitor_bounds"]
+        before, expected = (windowed, fullscreen) if entering else (fullscreen, windowed)
+        if job.api.bounds(hwnd) != before:
+            missing = "original window bounds" if entering else "fullscreen monitor bounds"
+            raise Unsupported(f"Owned frame was outside its expected {missing} before the transition")
         started = time.perf_counter()
-        before = job.api.bounds(hwnd)
         if info["browser"] == "Astra":
             job.key(hwnd, 0x7A)  # F11
         else:
-            protocol.fullscreen(next(iter(targets.values())), not bool(cycle % 2))
-        if not wait_for(lambda: (bounds := job.api.bounds(hwnd)) and bounds != before, 2):
-            raise Unsupported("No fullscreen bounds transition was verified")
+            protocol.fullscreen(next(iter(targets.values())), entering)
+        if not wait_for(lambda: job.api.bounds(hwnd) == expected, 2):
+            missing = "fullscreen monitor bounds" if entering else "original window bounds"
+            raise Unsupported(f"Owned frame did not reach its {missing} after the transition")
         observation(events, "fullscreen_transition_ms", 1000 * (time.perf_counter() - started))
         info["actions"] += 1
     elif action in {"browse", "social"}:
@@ -1290,10 +1573,10 @@ def active_action(scenario, protocol, job, hwnd, fixtures, info, events, cycle):
             if not visible:
                 raise Unsupported("An active social tab did not report visible scrolling")
         else:
-            rendered = wait_for(lambda: fixtures.matching([url], started, event="frame"), 2)
-            if not rendered:
+            frame_at = wait_for(lambda: fixtures.first_frame_at(url, started), 2)
+            if frame_at is None:
                 raise Unsupported("Activated fixture did not report its next visible frame")
-            observation(events, "tab_switch_ms", 1000 * (next(iter(rendered.values()))[0] - started))
+            observation(events, "tab_switch_ms", 1000 * (frame_at - started))
         info["actions"] += 1
 
 
@@ -1360,16 +1643,30 @@ def measure_job(args, scenario, browser, profile, fixtures, key, urls, video_url
                         notes.append("Astra's reopened session did not preserve its seeded window, ordered tabs, and selection")
             elif urls and scenario.action != "social":
                 loaded = fixture_ready(fixtures, urls, job.started, args.timeout)
+                details["fixture_load_evidence"] = {
+                    "expected": len(urls),
+                    "verified": sorted(fixture_label(path) for path in loaded),
+                }
+                if scenario.name == "fifty-tabs":
+                    details["verified_fixture_loads"] = len(loaded)
                 if len(loaded) != len(urls):
                     notes.append(f"Verified {len(loaded)}/{len(urls)} fixture page loads")
-                for _, event in loaded.values():
-                    if event.get("load_ms", 0) > 0:
-                        observation(events, "page_load_ms", event["load_ms"])
+                record_fixture_page_loads(events, details, loaded)
+                if scenario.action == "recover":
+                    heavy_paths = {urlsplit(url).path for url in urls[1:]}
+                    verified = sum(event.get("payload_bytes") == HEAVY_FIXTURE_BYTES
+                                   for path, (_, event) in loaded.items() if path in heavy_paths)
+                    details["heavy_allocations_verified"] = verified
+                    if verified != len(heavy_paths):
+                        raise Unsupported(f"Verified touched allocations in {verified}/{len(heavy_paths)} heavy tabs")
 
             media_targets = {}
             initial_video = {}
             latest_video = {}
+            simultaneous_streams = scenario.name == "simultaneous-streams"
+            simultaneous_progress_intervals = 0
             media_quality_ok = True
+            stream_resolution = (scenario.youtube_resolution or args.stream_resolution) if video_urls else None
             if arm_remote:
                 protocol = Protocol(job, browser.name, port, args.timeout)
                 if mode == "restore":
@@ -1396,22 +1693,44 @@ def measure_job(args, scenario, browser, profile, fixtures, key, urls, video_url
                         if not initial_video:
                             notes.append("Playback was not verified in every media tab before sampling")
 
+            if scenario.name == "live-plus-social":
+                select_live_social_tab(protocol, job, hwnd, details, 0)
+
             if args.settle:
                 time.sleep(args.settle)
+            metrics.sample(job.pids())  # Prime rate-based GPU counters.
+            logical_cpus = os.cpu_count() or 1
+            cpu_base = previous_cpu = job.cpu_sample()
+            start = cpu_base.at
             if mode == "restore":
-                restored_loaded = fixtures.matching(urls, job.started)
+                restored_loaded = fixtures.matching(urls, job.started, end=start)
                 details["restored_loaded_tabs"] = len(restored_loaded)
                 observation(events, "restored_loaded_tabs", len(restored_loaded))
-                for _, event in restored_loaded.values():
-                    if event.get("load_ms", 0) > 0:
-                        observation(events, "page_load_ms", event["load_ms"])
-            start = time.perf_counter()
+                record_fixture_page_loads(events, details, restored_loaded)
+            if media_targets and initial_video:
+                try:
+                    video_state(protocol, media_targets)  # Discard startup and settle callbacks.
+                except Exception as error:
+                    notes.append(f"Media telemetry stopped ({type(error).__name__})")
+                    media_targets = {}
             expected_foreground = job.api.pid(job.api.foreground()) in job.pids()
-            initial_selection = selected_fixture(job, hwnd, fixtures, urls, job.started)
+            startup_scenario = scenario.name in {"cold-start", "warm-start"}
+            initial_selection = selected_fixture(job, hwnd, fixtures, urls, job.started,
+                                                 first_frame=startup_scenario)
+            if startup_scenario and initial_selection.frame_at is not None:
+                observation(events, "startup_first_frame_ms", (initial_selection.frame_at - job.started) * 1000)
             initial_fixture = initial_selection.label
             focus_label = "foreground" if expected_foreground else "background"
             details["observed_condition"] = {"window_focus": focus_label, "initial_selected_fixture": initial_fixture}
             run_base["condition_id"] += "-" + focus_label
+            if scenario.action == "fullscreen":
+                monitor = job.api.monitor_bounds(hwnd)
+                if not monitor or not details["window_bounds"] or monitor == details["window_bounds"]:
+                    raise Unsupported("The configured window and its monitor need distinct native bounds")
+                details["fullscreen_monitor_bounds"] = monitor
+                width, height = monitor[2:]
+                details["observed_condition"]["fullscreen_monitor_pixels"] = (width, height)
+                run_base["condition_id"] += f"-monitor{width}x{height}"
             if any(fixtures.is_fixture(url) for url in urls):
                 details["observed_condition"]["selected_fixture_evidence"] = initial_selection.evidence
                 run_base["condition_id"] += f"-{initial_fixture or 'unknown'}-{initial_selection.evidence}"
@@ -1419,61 +1738,67 @@ def measure_job(args, scenario, browser, profile, fixtures, key, urls, video_url
                     notes.append("The owned native window title did not identify the selected fixture")
                 elif initial_selection.frame_at is None:
                     details["selection_note"] = "The owned native title matched the fixture. Its visible-frame beacon was unavailable at sampling start."
+                    if scenario.name == "ten-mixed":
+                        notes.append(details["selection_note"])
             if mode == "restore":
                 load_count = details["restored_loaded_tabs"]
                 details["observed_condition"]["restored_loaded_tabs"] = load_count
                 run_base["condition_id"] += f"-loaded{load_count}"
             details["effective_condition_id"] = run_base["condition_id"]
-            cpu_base = job.cpu_seconds()
-            previous = start, cpu_base
-            metrics.sample(job.pids())  # Prime rate-based GPU counters.
             duration = user_duration(args, scenario)
             sample_index = 0
             sampled = 0
             focused = 0
             placement_samples = 0
+            verified_blank_window_samples = 0
             selection_changes = 0
             action_cycle = 0
             action_failed = False
             memory_timeline = []
             def counter_sample():
-                sample_at = time.perf_counter()
+                cpu = job.cpu_sample()
                 pids = job.pids()
                 if not pids or job.api.pid(hwnd) not in pids:
                     raise RuntimeError("Browser window or process tree exited during measurement")
                 observed_pids.update(pids)
-                counters = metrics.sample(pids)
-                return sample_at, pids, counters
+                counters = metrics.sample(pids, job_handle=job.handle)
+                return cpu, pids, counters
 
             while True:
                 target = min(start + (sample_index + 1) * args.interval, start + duration)
                 if target > time.perf_counter():
                     time.sleep(target - time.perf_counter())
-                sample_at, pids, counters = counter_sample()
+                cpu, pids, counters = counter_sample()
                 sampled += 1
                 if job.api.pid(job.api.foreground()) in pids:
                     focused += 1
                 if args.unoccluded and job.api.topmost(hwnd) and job.api.bounds(hwnd) == details["window_bounds"]:
                     placement_samples += 1
-                if scenario.name in {"ten-idle", "ten-mixed"} and initial_selection.url:
+                if (scenario.name == "empty" and job.browser_windows(browser.name, pids) == [hwnd]
+                        and title_fixture(job, hwnd, fixtures, urls) == urls[0]):
+                    verified_blank_window_samples += 1
+                if scenario.name in {"search", "ten-idle", "ten-mixed", "fifty-tabs"} and initial_selection.url:
                     if title_fixture(job, hwnd, fixtures, urls) != initial_selection.url:
                         selection_changes += 1
-                elapsed = sample_at - start
-                cpu_total = job.cpu_seconds()
-                prior_at, prior_cpu = previous
-                counters["cpu_time_seconds"] = cpu_total - cpu_base
-                counters["cpu_percent"] = (cpu_total - prior_cpu) * 100 / (max(sample_at - prior_at, 0.001) * (os.cpu_count() or 1))
-                previous = sample_at, cpu_total
+                elapsed = cpu.at - start
+                counters["cpu_time_seconds"] = cpu.total_seconds - cpu_base.total_seconds
+                counters["cpu_percent"] = cpu.percent_since(previous_cpu, logical_cpus)
+                previous_cpu = cpu
 
                 if media_targets and initial_video:
                     try:
+                        previous_video = latest_video
                         latest_video = video_state(protocol, media_targets)
+                        if simultaneous_streams and simultaneous_streams_advanced(
+                            previous_video, latest_video, video_urls
+                        ):
+                            simultaneous_progress_intervals += 1
                         readout = video_sample(latest_video, initial_video)
                         counters.update(readout)
-                        for url, service in zip(video_urls, scenario.media):
+                        for url in video_urls:
                             measured = latest_video.get(url)
-                            wanted = (3840, 2160) if service == "youtube" else args.stream_resolution
-                            if (not measured or measured["paused"] or (measured["width"], measured["height"]) != wanted):
+                            if (not measured or measured["paused"]
+                                    or (measured["width"], measured["height"]) != stream_resolution):
                                 media_quality_ok = False
                     except Exception as error:
                         notes.append(f"Media telemetry stopped ({type(error).__name__})")
@@ -1504,6 +1829,12 @@ def measure_job(args, scenario, browser, profile, fixtures, key, urls, video_url
 
             details["elapsed_seconds"] = elapsed
             details["samples"] = sampled
+            if mode == "restore":
+                initial_load_count = details["restored_loaded_tabs"]
+                final_load_count = len(fixtures.matching(urls, job.started, end=cpu.at))
+                details["restored_loaded_tabs_at_last_sample"] = final_load_count
+                if final_load_count != initial_load_count:
+                    notes.append(f"Restored fixture loads changed during sampling ({initial_load_count} to {final_load_count})")
             details["foreground_samples"] = focused
             details["benchmark_images_at_last_sample"] = api.image_names(pids)
             stable_focus = focused == (sampled if expected_foreground else 0)
@@ -1514,14 +1845,31 @@ def measure_job(args, scenario, browser, profile, fixtures, key, urls, video_url
                 details["centered_topmost_samples"] = placement_samples
                 if placement_samples != sampled:
                     notes.append("The owned benchmark frame lost its measured centered topmost placement during sampling")
-            if selection_changes:
+            if scenario.name == "empty":
+                details["verified_blank_window_samples"] = verified_blank_window_samples
+                if verified_blank_window_samples != sampled:
+                    notes.append(
+                        f"Verified the selected blank fixture in the sole visible browser frame at "
+                        f"{verified_blank_window_samples}/{sampled} sample checkpoints"
+                    )
+            if selection_changes or (scenario.name == "fifty-tabs" and initial_selection.url):
                 details["selected_fixture_changes"] = selection_changes
+            if selection_changes:
                 notes.append("The selected fixture title changed during sampling")
-            if scenario.action == "browse":
+            if scenario.name == "ten-mixed":
+                scroll_coverage = fixtures.scroll_coverage(urls, start, cpu.at)
+                details["scroll_coverage"] = scroll_coverage
+                details["scrolled_fixtures"] = sorted(scroll_coverage)
+                if scroll_coverage.keys() != {initial_fixture}:
+                    notes.append("The initially selected fixture did not exclusively verify visible scrolling during capture")
+                else:
+                    selected_scroll = scroll_coverage[initial_fixture]
+                    if (selected_scroll["beacons"] < MIXED_SCROLL_MIN_BEACONS or
+                            selected_scroll["max_gap_seconds"] > MIXED_SCROLL_MAX_GAP_SECONDS):
+                        notes.append("The selected fixture did not verify repeated visible scrolling throughout capture")
+            elif scenario.action == "browse":
                 scroll_sources = {fixture_label(path) for path in fixtures.matching(urls, start, event="scroll")}
                 details["scrolled_fixtures"] = sorted(scroll_sources)
-                if scenario.name == "ten-mixed" and (not initial_fixture or scroll_sources != {initial_fixture}):
-                    notes.append("The initially selected fixture did not exclusively verify visible scrolling during capture")
                 if scenario.name == "endurance" and len(scroll_sources) < 2:
                     notes.append("Fewer than two selected fixtures verified visible scrolling during endurance")
             if scenario.name in {"idle-30m", "endurance"} and duration < scenario.seconds:
@@ -1534,11 +1882,23 @@ def measure_job(args, scenario, browser, profile, fixtures, key, urls, video_url
                 expected = max(0, math.ceil(duration / max(args.interval, 5)) - 1)
                 if len(switches) < expected:
                     notes.append(f"Recorded {len(switches)} of {expected} scheduled tab switches")
-            if active_tab_operation:
+            if scenario.action == "fullscreen":
+                details["fullscreen_cycles"] = details["actions"] // 2
+            if scenario.name == "five-social":
+                covered = len(details.get("scrolled_social_tabs", []))
+                if covered != scenario.tabs:
+                    notes.append(f"Verified visible scrolling in {covered}/{scenario.tabs} distinct social tabs")
+            elif active_tab_operation:
                 minimum = {"social": 2, "churn": 3, "recover": 1, "fullscreen": 4, "browse": 2}[scenario.action]
+                if scenario.name == "live-plus-social":
+                    pages = {step["page"] for step in details.get("social_scroll_steps", [])}
+                    if len(pages) < scenario.tabs:
+                        notes.append(f"Verified visible scrolling on {len(pages)}/{scenario.tabs} social pages")
                 if details["actions"] < minimum:
                     notes.append(f"Completed {details['actions']}/{minimum} required active operations")
             if video_urls:
+                pacing_samples = len(values.get("video_frame_interval_p95_ms", []))
+                details["video_pacing_samples"] = pacing_samples
                 if not initial_video or not latest_video or not media_quality_ok:
                     notes.append("Matched, continuous playback at the requested video dimensions was not verified")
                 else:
@@ -1548,10 +1908,20 @@ def measure_job(args, scenario, browser, profile, fixtures, key, urls, video_url
                             notes.append(f"Playback progression was not verified for {service}")
                         elif service != "youtube" and not (first["live"] and last["live"]):
                             notes.append(f"A live stream timeline was not verified for {service}")
-                    if "youtube" in scenario.media:
+                    if not pacing_samples:
+                        notes.append("No sample captured enough consecutive presentations in every media tab for frame pacing")
+                    if scenario.youtube_resolution is not None:
                         rates = values.get("presented_video_fps", [])
-                        if len(rates) < 2 or statistics.median(rates) < 55:
-                            notes.append("A sustained 4K stream at 60 fps could not be verified")
+                        if len(rates) < 2 or statistics.median(rates) < YOUTUBE_MIN_PRESENTED_FPS:
+                            notes.append(
+                                f"Fewer than two presented frame-rate samples or a median below "
+                                f"{YOUTUBE_MIN_PRESENTED_FPS} frames per second"
+                            )
+            if simultaneous_streams:
+                details["simultaneous_progress_intervals"] = simultaneous_progress_intervals
+                if not simultaneous_progress_intervals:
+                    notes.append("No shared measurement interval verified media-clock and non-dropped-frame "
+                                 "progress for both live players")
             if scenario.action == "recover":
                 before = [amount for _, amount, phase in memory_timeline if phase == "measure"]
                 after = [amount for _, amount, phase in memory_timeline if phase == "post-close"]
@@ -1635,20 +2005,46 @@ def condition(args, scenario, host):
     external = list(args.social_url) if scenario.action == "social" else []
     external.extend(getattr(args, f"{service}_url") for service in scenario.media)
     recipe = {
-        "contract": 3 if scenario.action in {"warm", "restore", "recover"} else CONTRACT_VERSION,
+        "contract": 3 if scenario.action in {"warm", "restore", "recover", "churn"} else CONTRACT_VERSION,
+        "cpu_accounting": "job-query-midpoint",
         "scenario": scenario.name, "fixture_tabs": scenario.tabs,
         "seconds": user_duration(args, scenario), "settle_seconds": args.settle,
         "interval_seconds": args.interval, "timeout_seconds": args.timeout,
         "outer_window_pixels": WINDOW_SIZE, "profile_mode": scenario.action if scenario.action in {"warm", "restore"} else "fresh",
-        "stream_resolution": args.stream_resolution if scenario.media else None,
+        "stream_resolution": (scenario.youtube_resolution or args.stream_resolution) if scenario.media else None,
         "external_urls": [None if url is None else {"host": urlsplit(url).hostname, "sha256": sha256(url.encode()).hexdigest()}
                           for url in external],
         "hardware": {name: host.get(name) for name in ("os", "cpu", "logical_cpus", "gpu", "ram_bytes", "primary_monitor_pixels")},
     }
+    if scenario.youtube_resolution is not None:
+        recipe["minimum_presented_fps"] = YOUTUBE_MIN_PRESENTED_FPS
+    if scenario.name == "empty":
+        recipe["blank_window_validation"] = "each-sample"
     if scenario.name == "endurance":
+        recipe["contract"] = 5
+    elif scenario.action == "restore":
         recipe["contract"] = 4
+    if scenario.name == "search":
+        recipe["search_fixture"] = "local-results-v1"
+    if scenario.name == "five-social":
+        recipe["social_coverage"] = "ordered-visible-document-scroll-v1"
+    if scenario.name == "ten-mixed":
+        recipe["scroll_min_beacons"] = MIXED_SCROLL_MIN_BEACONS
+        recipe["scroll_max_gap_seconds"] = MIXED_SCROLL_MAX_GAP_SECONDS
+    if scenario.name == "fifty-tabs":
+        recipe["selection_stability"] = "native-title-at-each-sample"
+    if scenario.name == "live-plus-social":
+        recipe["social_scroll"] = "ordered-visible-document-v1"
+    if scenario.action == "recover":
+        recipe["heavy_fixture_payload_bytes"] = HEAVY_FIXTURE_BYTES
+    if scenario.media:
+        recipe["video_pacing_contract"] = 2
+    if scenario.action == "fullscreen":
+        recipe["fullscreen_confirmation"] = "exact-monitor-and-original-window-bounds"
     if args.unoccluded:
         recipe["window_placement"] = "primary-work-area-center-topmost-without-activation"
+    if scenario.name == "simultaneous-streams":
+        recipe["media_progress"] = "shared-sample-interval"
     key = sha256(json.dumps(recipe, sort_keys=True).encode()).hexdigest()[:16]
     return key, recipe
 

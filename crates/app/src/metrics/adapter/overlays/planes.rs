@@ -1,4 +1,5 @@
 //! Current source limits. Plane counts are maxima, not usage or free slots.
+use super::super::hdr::DesktopSource;
 use std::fmt::Write;
 use windows::{
     Wdk::Graphics::Direct3D::{
@@ -44,10 +45,12 @@ impl Family {
 pub(super) fn format_probe_skip(
     limits: Option<Limits>,
     primary_support: bool,
+    requesting: bool,
 ) -> Option<&'static str> {
     // SupportsOverlays also returns false for outputs on non-primary
-    // adapters. A reported source plane warrants per-device format queries.
-    if !primary_support && limits.is_none() {
+    // adapters. Query the requesting output even without current plane limits;
+    // a successful per-format answer can resolve that ambiguity.
+    if !requesting && !primary_support && limits.is_none() {
         return Some("primary-adapter check returned no and desktop source limits are unavailable");
     }
     if !Family::Yuv.allows_probe(limits) && !Family::Rgb.allows_probe(limits) {
@@ -58,6 +61,7 @@ pub(super) fn format_probe_skip(
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct Limits {
+    source_adapter: LUID,
     source: u32,
     total: u32,
     rgb: u32,
@@ -67,7 +71,11 @@ pub(super) struct Limits {
     shrink: f32,
 }
 
-pub(super) fn limits(adapter: LUID, name: &[u16; 32]) -> Option<Limits> {
+pub(super) fn limits(
+    adapter: LUID,
+    name: &[u16; 32],
+    source: Option<DesktopSource>,
+) -> Option<Limits> {
     if name[0] == 0 || !name.contains(&0) {
         return None;
     }
@@ -94,9 +102,9 @@ pub(super) fn limits(adapter: LUID, name: &[u16; 32]) -> Option<Limits> {
         VidPnSourceId: open.VidPnSourceId,
         ..Default::default()
     };
-    // Topology can change while the report is open. Only query the source
-    // returned for this adapter and close its handle even on a mismatch.
-    let valid = open.AdapterLuid == adapter && unsafe { query(&mut caps) }.0 == 0;
+    // Topology can change between DisplayConfig and opening the GDI name.
+    // Only query the confirmed source, and close the handle even on mismatch.
+    let valid = matches_source(adapter, source, &open) && unsafe { query(&mut caps) }.0 == 0;
     let _ = unsafe {
         D3DKMTCloseAdapter(&D3DKMT_CLOSEADAPTER {
             hAdapter: open.hAdapter,
@@ -106,6 +114,7 @@ pub(super) fn limits(adapter: LUID, name: &[u16; 32]) -> Option<Limits> {
         return None;
     }
     Some(Limits {
+        source_adapter: open.AdapterLuid,
         source: open.VidPnSourceId,
         total: caps.MaxPlanes,
         rgb: caps.MaxRGBPlanes,
@@ -114,6 +123,17 @@ pub(super) fn limits(adapter: LUID, name: &[u16; 32]) -> Option<Limits> {
         stretch: caps.MaxStretchFactor,
         shrink: caps.MaxShrinkFactor,
     })
+}
+
+fn matches_source(
+    adapter: LUID,
+    source: Option<DesktopSource>,
+    open: &D3DKMT_OPENADAPTERFROMGDIDISPLAYNAME,
+) -> bool {
+    match source {
+        Some(source) => open.AdapterLuid == source.adapter && open.VidPnSourceId == source.id,
+        None => open.AdapterLuid == adapter,
+    }
 }
 
 impl Limits {
@@ -152,8 +172,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn accepts_a_hybrid_source_only_when_gdi_confirms_adapter_and_id() {
+        let dxgi_adapter = LUID {
+            LowPart: 1,
+            ..Default::default()
+        };
+        let source_adapter = LUID {
+            LowPart: 2,
+            ..Default::default()
+        };
+        let source = Some(DesktopSource {
+            adapter: source_adapter,
+            id: 5,
+        });
+        let mut open = D3DKMT_OPENADAPTERFROMGDIDISPLAYNAME {
+            AdapterLuid: source_adapter,
+            VidPnSourceId: 5,
+            ..Default::default()
+        };
+
+        assert!(matches_source(dxgi_adapter, source, &open));
+        assert!(!matches_source(dxgi_adapter, None, &open));
+        open.VidPnSourceId = 8;
+        assert!(!matches_source(dxgi_adapter, source, &open));
+        open.AdapterLuid = dxgi_adapter;
+        open.VidPnSourceId = 5;
+        assert!(!matches_source(dxgi_adapter, source, &open));
+        assert!(matches_source(dxgi_adapter, None, &open));
+    }
+
+    #[test]
     fn windowed_overlay_counts_account_for_the_primary_plane() {
         let mut limits = Limits {
+            source_adapter: LUID::default(),
             source: 0,
             total: 1,
             rgb: 1,
@@ -166,14 +217,16 @@ mod tests {
         assert!(Family::Rgb.allows_probe(None));
         assert!(!Family::Yuv.allows_probe(Some(limits)));
         assert!(!Family::Rgb.allows_probe(Some(limits)));
-        assert!(format_probe_skip(Some(limits), true).is_some());
-        assert!(format_probe_skip(Some(limits), false).is_some());
-        assert!(format_probe_skip(None, true).is_none());
-        assert!(format_probe_skip(None, false).is_some());
+        assert!(format_probe_skip(Some(limits), true, false).is_some());
+        assert!(format_probe_skip(Some(limits), false, false).is_some());
+        assert!(format_probe_skip(Some(limits), false, true).is_some());
+        assert!(format_probe_skip(None, true, false).is_none());
+        assert!(format_probe_skip(None, false, true).is_none());
+        assert!(format_probe_skip(None, false, false).is_some());
         limits.total = 2;
         assert!(Family::Yuv.allows_probe(Some(limits)));
         assert!(!Family::Rgb.allows_probe(Some(limits)));
-        assert!(format_probe_skip(Some(limits), false).is_none());
+        assert!(format_probe_skip(Some(limits), false, false).is_none());
         limits.rgb = 2;
         limits.yuv = 0;
         assert!(!Family::Yuv.allows_probe(Some(limits)));

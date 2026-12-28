@@ -1,4 +1,4 @@
-use crate::frame::motion;
+use crate::frame::{motion, popup_address_colors};
 use std::{
     cell::RefCell,
     mem::{size_of, size_of_val},
@@ -254,18 +254,41 @@ impl Popup {
         let row = ((y - inset) / px(ROW_HEIGHT, self.dpi)) as usize;
         (row < self.items.len()).then_some(row)
     }
+
+    fn row_bounds(&self, row: usize) -> RECT {
+        let inset = px(INSET, self.dpi);
+        let height = px(ROW_HEIGHT, self.dpi);
+        let top = inset + row as i32 * height;
+        RECT {
+            left: inset,
+            top,
+            right: self.width - inset,
+            bottom: top + height,
+        }
+    }
+
+    fn invalidate_row(&self, row: Option<usize>) {
+        if let Some(row) = row.filter(|_| !self.window.is_null()) {
+            unsafe { InvalidateRect(self.window, &self.row_bounds(row), 0) };
+        }
+    }
 }
 
 fn select(data: &RefCell<Popup>, row: usize) {
     let (window, changed) = {
         let mut popup = data.borrow_mut();
-        let changed = popup.selected.replace(row) != Some(row);
-        popup.hovered = None;
+        let previous = popup.selected.replace(row);
+        let hovered = popup.hovered.take();
+        let changed = previous != Some(row);
+        if changed {
+            popup.invalidate_row(previous);
+            popup.invalidate_row(Some(row));
+        }
+        if hovered != previous && hovered != Some(row) {
+            popup.invalidate_row(hovered);
+        }
         (popup.window, changed)
     };
-    unsafe {
-        InvalidateRect(window, std::ptr::null(), 0);
-    }
     if changed {
         notify(window, EVENT_OBJECT_SELECTION, row as i32 + 1);
     }
@@ -394,8 +417,20 @@ unsafe extern "system" fn window_proc(
         WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
         WM_ERASEBKGND => 1,
         WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED | WM_DWMCOMPOSITIONCHANGED => {
+            let owner = data.borrow().owner;
+            if let Some((ink, surface)) = popup_address_colors(owner) {
+                data.borrow_mut().palette = Palette::new(ink, surface);
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+            }
             motion::apply_popup_preference(hwnd);
             DefWindowProcW(hwnd, message, wparam, lparam)
+        }
+        WM_PRINTCLIENT if wparam != 0 => {
+            let mut bounds = RECT::default();
+            if GetClientRect(hwnd, &mut bounds) != 0 {
+                draw(wparam as HDC, bounds, &data.borrow());
+            }
+            0
         }
         WM_PAINT => {
             let mut paint = PAINTSTRUCT::default();
@@ -409,11 +444,15 @@ unsafe extern "system" fn window_proc(
             0
         }
         WM_MOUSEMOVE => {
-            let (track, repaint) = {
+            let track = {
                 let mut popup = data.borrow_mut();
                 let row = popup.hit(lparam);
                 let old = std::mem::replace(&mut popup.hovered, row);
-                (old.is_none() && row.is_some(), old != row)
+                if old != row {
+                    popup.invalidate_row(old);
+                    popup.invalidate_row(row);
+                }
+                old.is_none() && row.is_some()
             };
             if track {
                 TrackMouseEvent(&mut TRACKMOUSEEVENT {
@@ -423,17 +462,13 @@ unsafe extern "system" fn window_proc(
                     dwHoverTime: 0,
                 });
             }
-            if repaint {
-                InvalidateRect(hwnd, std::ptr::null(), 0);
-            }
             0
         }
         WM_MOUSELEAVE => {
             let mut popup = data.borrow_mut();
-            popup.hovered = None;
+            let hovered = popup.hovered.take();
             popup.pressed = None;
-            drop(popup);
-            InvalidateRect(hwnd, std::ptr::null(), 0);
+            popup.invalidate_row(hovered);
             0
         }
         WM_LBUTTONDOWN => {
@@ -554,7 +589,11 @@ unsafe fn draw(dc: HDC, mut bounds: RECT, popup: &Popup) {
     SetBkMode(dc, TRANSPARENT as i32);
     let mut utf16 = [0; 4096];
     for (row, (label, url)) in popup.items.iter().enumerate() {
-        let top = d(INSET) + row as i32 * d(ROW_HEIGHT);
+        let row_bounds = popup.row_bounds(row);
+        if RectVisible(dc, &row_bounds) == 0 {
+            continue;
+        }
+        let top = row_bounds.top;
         let selected = popup.selected == Some(row);
         let hovered = popup.hovered == Some(row);
         if selected || hovered {
@@ -568,10 +607,10 @@ unsafe fn draw(dc: HDC, mut bounds: RECT, popup: &Popup) {
             );
             RoundRect(
                 dc,
-                d(INSET),
+                row_bounds.left,
                 top,
-                popup.width - d(INSET),
-                top + d(ROW_HEIGHT),
+                row_bounds.right,
+                row_bounds.bottom,
                 d(11),
                 d(11),
             );
@@ -700,7 +739,28 @@ fn mix(ink: COLORREF, surface: COLORREF, percent: u32) -> COLORREF {
 
 #[cfg(test)]
 mod tests {
-    use super::row_detail;
+    use super::{row_detail, Popup};
+
+    #[test]
+    fn row_damage_matches_pointer_hit_bounds_at_scaled_dpi() {
+        let popup = Popup {
+            dpi: 144,
+            width: 400,
+            items: vec![(String::new(), String::new()); 2],
+            ..Popup::default()
+        };
+        let first = popup.row_bounds(0);
+        let second = popup.row_bounds(1);
+        assert_eq!(first.top, 8);
+        assert_eq!(first.bottom, 80);
+        assert_eq!(second.top, first.bottom);
+        assert_eq!(popup.hit_point(first.left - 1, first.top), None);
+        assert_eq!(popup.hit_point(first.right, first.top), None);
+        assert_eq!(popup.hit_point(first.left, first.top), Some(0));
+        assert_eq!(popup.hit_point(first.right - 1, first.bottom - 1), Some(0));
+        assert_eq!(popup.hit_point(second.left, second.top), Some(1));
+        assert_eq!(popup.hit_point(second.left, second.bottom), None);
+    }
 
     #[test]
     fn search_rows_show_the_provider_and_other_rows_show_the_address() {

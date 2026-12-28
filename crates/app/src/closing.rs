@@ -1,12 +1,14 @@
 //! A WebView2 controller close does not run beforeunload. Inspect affected web
 //! documents asynchronously and give the user a chance to keep possible edits.
 use super::*;
-#[derive(Clone, Copy)]
+use engine::downloads::CloseReview;
 pub(super) enum Operation {
     Tab(u64),
     Neighbors(u64, bool),
+    Duplicates(Vec<u64>),
     Window,
     Exit,
+    RestartForUpdate,
     Home(u64),
     Rollback,
 }
@@ -14,6 +16,18 @@ pub(crate) enum DownloadDecision {
     Stay,
     CheckAgain,
     Close,
+}
+
+fn downloads_allow_close(hwnd: HWND, reviewed: &CloseReview<'_>) -> bool {
+    if reviewed.permits_close() {
+        return true;
+    }
+    dialog::info(
+        hwnd,
+        "Download activity changed",
+        "These pages are still open. Review Downloads before trying to close again.",
+    );
+    false
 }
 
 pub(super) struct Closing {
@@ -27,6 +41,16 @@ pub(super) struct Closing {
     scrolls: HashMap<u64, i32>,
 }
 impl Closing {
+    fn close_targets(&self, current: &[(u64, Option<u64>)]) -> Option<Vec<u64>> {
+        let same_targets = current == self.targets.as_slice();
+        let eligible = match self.op {
+            Operation::Home(id) => same_targets && matches!(current, [(tab, _)] if *tab == id),
+            Operation::Neighbors(..) | Operation::Duplicates(_) => same_targets,
+            _ => true,
+        };
+        eligible.then(|| current.iter().map(|&(id, _)| id).collect())
+    }
+
     fn receive(&mut self, token: u64, id: u64, risk: bool, scroll: Option<i32>) -> bool {
         if self.token != token || !self.pending.remove(&id) {
             return false;
@@ -47,12 +71,12 @@ impl Closing {
     }
 }
 impl App {
-    fn affected(&self, wid: u64, op: Operation) -> Vec<(u64, Option<u64>)> {
+    fn affected(&self, wid: u64, op: &Operation) -> Vec<(u64, Option<u64>)> {
         let mut keys = Vec::new();
         let mut add = |id| keys.push((id, self.live.get(&id).map(|l| l.epoch)));
         let s = &self.state.session;
         match op {
-            Operation::Exit | Operation::Rollback => {
+            Operation::Exit | Operation::RestartForUpdate | Operation::Rollback => {
                 for w in &s.windows {
                     for t in &w.tabs {
                         add(t.id)
@@ -67,17 +91,17 @@ impl App {
                 }
             }
             Operation::Tab(id) | Operation::Home(id) => {
-                if s.window_for_tab(id) == Some(wid) {
-                    add(id)
+                if s.window_for_tab(*id) == Some(wid) {
+                    add(*id)
                 }
             }
             Operation::Neighbors(id, right) => {
                 if let Some(w) = s.window(wid) {
-                    if let Some((index, tab)) = w.tabs.iter().enumerate().find(|(_, t)| t.id == id)
+                    if let Some((index, tab)) = w.tabs.iter().enumerate().find(|(_, t)| t.id == *id)
                     {
                         for (i, t) in w.tabs.iter().enumerate() {
-                            if (!right || i > index)
-                                && t.id != id
+                            if (!*right || i > index)
+                                && t.id != *id
                                 && !t.pinned
                                 && t.workspace == tab.workspace
                             {
@@ -87,6 +111,11 @@ impl App {
                     }
                 }
             }
+            Operation::Duplicates(ids) => {
+                for id in library::eligible_duplicate_closes(s, wid, ids) {
+                    add(id);
+                }
+            }
         }
         keys
     }
@@ -94,7 +123,7 @@ impl App {
         if self.closing.is_some() || !self.frames.contains_key(&wid) {
             return Ok(());
         }
-        let targets = self.affected(wid, op);
+        let targets = self.affected(wid, &op);
         self.serial += 1;
         let token = self.serial;
         let mut pending = HashSet::new();
@@ -161,7 +190,17 @@ impl App {
             return Ok(());
         };
         let hwnd = f.hwnd;
-        let current = self.affected(wid, p.op);
+        let current = self.affected(wid, &p.op);
+        // Home and Close Other/Right Tabs target the tabs selected when the
+        // action began. An async edit check can outlast a move or pin change.
+        let Some(affected) = p.close_targets(&current) else {
+            dialog::info(
+                hwnd,
+                "Tabs changed",
+                "The affected tabs changed. Try the action again.",
+            );
+            return Ok(());
+        };
         let changed = current != p.targets;
         if (p.risk || changed)
             && !dialog::confirm(
@@ -172,19 +211,19 @@ impl App {
         {
             return Ok(());
         }
-        let affected: Vec<_> = current.into_iter().map(|(id, _)| id).collect();
         for id in &affected {
             if let Some(live) = self.live.get(id) {
                 engine::downloads::refresh(&live.view.core);
             }
         }
-        if affected.iter().any(|&id| engine::downloads::active(id)) {
+        let reviewed = CloseReview::capture(&affected);
+        if reviewed.has_pending() {
             match self.review_closing_downloads(wid, hwnd, &affected)? {
                 DownloadDecision::Stay => return Ok(()),
                 DownloadDecision::CheckAgain => {
                     // The modal transfer UI can outlive an entire page load.
                     // Never reuse a pre-wait edit veto or extend it to new tabs.
-                    if self.affected(wid, p.op) != p.targets {
+                    if self.affected(wid, &p.op) != p.targets {
                         return Ok(());
                     }
                     return self.request_close(wid, p.op);
@@ -192,15 +231,51 @@ impl App {
                 DownloadDecision::Close => {}
             }
         }
+        // The modal warning can deliver a new DownloadStarting event. The
+        // Close anyway choice covers the activity present when it opened.
+        if !downloads_allow_close(hwnd, &reviewed) {
+            return Ok(());
+        }
+        // A modal prompt can change the set of pages selected for a bulk close.
+        if self.affected(wid, &p.op) != current {
+            return Ok(());
+        }
         match p.op {
-            Operation::Exit => {
+            Operation::Exit | Operation::RestartForUpdate => {
+                let restart = if matches!(p.op, Operation::RestartForUpdate) {
+                    let options = self
+                        .restart_options
+                        .as_ref()
+                        .filter(|_| self.state.settings.restore)
+                        .ok_or("Enable session restore to restart this profile.")?;
+                    let environment = self
+                        .env
+                        .as_ref()
+                        .ok_or("The WebView2 runtime is no longer active.")?;
+                    Some(runtime_restart::Restart::prepare(
+                        &self.profile,
+                        environment,
+                        options,
+                    )?)
+                } else {
+                    None
+                };
+                // Preparing a restart queries WebView2 and can dispatch
+                // callbacks before the store is closed for the restart.
+                if restart.is_some() && !downloads_allow_close(hwnd, &reviewed) {
+                    return Ok(());
+                }
                 self.apply_exit_scrolls(&p);
-                return self.exit_checked(hwnd);
+                self.exit_checked(hwnd, restart.is_some(), &reviewed)?;
+                if !self.running {
+                    self.restart = restart;
+                }
+                return Ok(());
             }
             Operation::Window => {
                 if self.frames.len() == 1 {
                     self.apply_exit_scrolls(&p);
-                    return self.exit_checked(hwnd);
+                    return self.exit_checked(hwnd, false, &reviewed);
                 }
                 if let Some(w) = self.state.session.window_mut(wid) {
                     w.bounds = f.bounds().or(w.bounds);
@@ -208,6 +283,9 @@ impl App {
                 self.state.session.close_window(wid);
             }
             Operation::Home(id) => {
+                if self.state.session.window_for_tab(id) != Some(wid) {
+                    return Ok(());
+                }
                 if let Some(t) = self.state.session.tab_mut(id) {
                     t.url.clear();
                     t.sleeping = false;
@@ -222,8 +300,8 @@ impl App {
                     w.split = None
                 }
             }
-            Operation::Neighbors(..) => {
-                for (id, _) in p.targets.into_iter().rev() {
+            Operation::Neighbors(..) | Operation::Duplicates(_) => {
+                for &id in affected.iter().rev() {
                     if self.state.session.window_for_tab(id) == Some(wid) {
                         self.state.session.close_tab(id)
                     }
@@ -237,7 +315,7 @@ impl App {
                         let previous = self.state.session.clone();
                         self.apply_exit_scrolls(&p);
                         self.state.session.close_tab(id);
-                        self.exit_checked(hwnd)?;
+                        self.exit_checked(hwnd, false, &reviewed)?;
                         if self.running {
                             self.state.session = previous;
                             self.dirty = true;
@@ -284,14 +362,37 @@ impl App {
             }
         }
     }
-    fn exit_checked(&mut self, hwnd: HWND) -> Result<(), String> {
+    fn exit_checked(
+        &mut self,
+        hwnd: HWND,
+        restarting: bool,
+        reviewed: &CloseReview<'_>,
+    ) -> Result<(), String> {
         self.dirty = true;
-        let flush = self
-            .save()
-            .and_then(|_| self.store.as_ref().map_or(Ok(()), |s| s.flush()));
-        if let Err(e) = flush {
+        let saved = self.save().and_then(|_| match &self.store {
+            Some(store) if restarting => store.close(),
+            Some(store) => store.flush(),
+            None if restarting => Err("The profile session store is unavailable.".into()),
+            None => Ok(()),
+        });
+        if let Err(e) = saved {
             self.dirty = true;
-            if !dialog::confirm(hwnd,"Could not save your session",&format!("{e}\n\nExit without saving the latest changes? Choose No to keep Astra open and retry.")){return Ok(())}
+            if restarting {
+                return Err(format!(
+                    "Could not save and close this session before restarting.\n\n{e}"
+                ));
+            }
+            if !dialog::confirm(
+                hwnd,
+                "Could not save your session",
+                &format!("{e}\n\nExit without saving the latest changes? Choose No to keep Astra open and retry."),
+            ) || !downloads_allow_close(hwnd, reviewed)
+            {
+                return Ok(());
+            }
+            self.store.take();
+        } else if restarting {
+            // The store has marked the session clean and released its lock.
             self.store.take();
         }
         self.running = false;
@@ -302,6 +403,57 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pending(op: Operation, targets: Vec<(u64, Option<u64>)>) -> Closing {
+        Closing {
+            wid: 1,
+            op,
+            token: 21,
+            started: Instant::now(),
+            pending: HashSet::new(),
+            risk: false,
+            targets,
+            scrolls: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn close_right_targets_keep_the_download_review_and_teardown_in_scope() {
+        let originally_right = [(2, Some(20)), (3, Some(30))];
+        let closing = pending(Operation::Neighbors(1, true), originally_right.to_vec());
+        assert_eq!(closing.close_targets(&originally_right), Some(vec![2, 3]));
+
+        // Tab 2 was pinned while the edit check was outstanding.
+        assert_eq!(closing.close_targets(&[(3, Some(30))]), None);
+        // A fourth tab moved into scope after the action began.
+        assert_eq!(
+            closing.close_targets(&[(2, Some(20)), (3, Some(30)), (4, None)]),
+            None
+        );
+    }
+
+    #[test]
+    fn home_stays_in_the_window_that_requested_it() {
+        let closing = pending(Operation::Home(2), vec![(2, Some(20))]);
+        assert_eq!(closing.close_targets(&[(2, Some(20))]), Some(vec![2]));
+        // A tab in a different window no longer appears in the affected set.
+        assert_eq!(closing.close_targets(&[]), None);
+        // A request that originally had no in-window tab cannot reset one.
+        assert_eq!(pending(Operation::Home(2), vec![]).close_targets(&[]), None);
+    }
+
+    #[test]
+    fn whole_window_and_session_actions_can_review_the_current_scope() {
+        for op in [
+            Operation::Window,
+            Operation::Exit,
+            Operation::RestartForUpdate,
+            Operation::Rollback,
+        ] {
+            let closing = pending(op, vec![(1, Some(10))]);
+            assert_eq!(closing.close_targets(&[(2, Some(20))]), Some(vec![2]));
+        }
+    }
 
     #[test]
     fn exit_scroll_results_belong_to_the_pending_check_and_document() {

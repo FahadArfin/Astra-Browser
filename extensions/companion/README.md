@@ -11,7 +11,7 @@ Export open windows, tabs, and tab groups from a running desktop Chrome or Edge 
 
 To migrate work and personal profiles, switch profiles using the Chrome or Edge profile menu and open Astra Migration from each profile. Download and import one file per profile. Window selection limits the exported tabs and groups. Optional bookmarks, history, inventory, and preferences apply to the whole source profile.
 
-The JSON file contains personal browsing information. Keep it on your computer and delete it once you have verified the import. Removing the extension after use revokes its permissions. Open imported pages in Astra and follow each website’s sign-in flow.
+The JSON file contains personal browsing information. The source browser controls where the download goes. If its Downloads folder syncs or is shared, enable the browser’s prompt to choose where to save each download and select a private local folder. Delete the JSON file once you have verified the import. Removing the extension after use revokes its permissions. Open imported pages in Astra and follow each website’s sign-in flow.
 
 The browser may label the tab-access permission as reading browsing history. The companion uses that permission to read the addresses of open tabs. Reading visited pages from browser history requires selecting **Browsing history** and granting the separate history permission. [Chrome permissions reference](https://developer.chrome.com/docs/extensions/reference/permissions-list)
 

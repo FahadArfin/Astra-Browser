@@ -17,7 +17,8 @@ const TITLE: &str = "Sign in to your sites";
 const GUIDANCE: &str = "Imported tabs carry page addresses. Sign-ins stay with the original browser profile. Use the website’s sign-in flow to start a session in Astra.";
 
 struct Site {
-    first_tab: u64,
+    preferred_tab: u64,
+    preference: (bool, bool),
     tabs: usize,
 }
 
@@ -30,7 +31,7 @@ enum Choice {
 }
 
 pub fn show(hwnd: HWND, state: &mut State, wid: u64) -> Option<u64> {
-    let sites: Vec<_> = workspace_sites(state).into_iter().collect();
+    let sites: Vec<_> = workspace_sites(state, wid).into_iter().collect();
     if sites.is_empty() {
         info(
             hwnd,
@@ -66,27 +67,38 @@ pub fn show(hwnd: HWND, state: &mut State, wid: u64) -> Option<u64> {
     }
 }
 
-fn workspace_sites(state: &State) -> BTreeMap<String, Site> {
+fn workspace_sites(state: &State, wid: u64) -> BTreeMap<String, Site> {
     let mut sites: BTreeMap<String, Site> = BTreeMap::new();
-    for tab in state.session.windows.iter().flat_map(|window| &window.tabs) {
-        let Some(url) = navigation::web_url(&tab.url).filter(|url| url.scheme() == "https") else {
-            continue;
-        };
-        sites
-            .entry(url.origin().ascii_serialization())
-            .and_modify(|site| site.tabs += 1)
-            .or_insert(Site {
-                first_tab: tab.id,
-                tabs: 1,
-            });
+    for window in &state.session.windows {
+        for tab in &window.tabs {
+            let Some(url) = navigation::web_url(&tab.url).filter(|url| url.scheme() == "https")
+            else {
+                continue;
+            };
+            // Prefer a selected tab so returning to a site can resume work in progress.
+            // Within the same rank, favor this window and keep the first tab on ties.
+            let preference = (window.active == tab.id, window.id == wid);
+            let site = sites
+                .entry(url.origin().ascii_serialization())
+                .or_insert(Site {
+                    preferred_tab: tab.id,
+                    preference,
+                    tabs: 0,
+                });
+            site.tabs += 1;
+            if preference > site.preference {
+                site.preferred_tab = tab.id;
+                site.preference = preference;
+            }
+        }
     }
     sites
 }
 
 fn select_existing(state: &mut State, site: &Site) -> Option<u64> {
-    state.session.tab(site.first_tab)?;
-    state.session.select(site.first_tab);
-    Some(site.first_tab)
+    state.session.tab(site.preferred_tab)?;
+    state.session.select(site.preferred_tab);
+    Some(site.preferred_tab)
 }
 
 fn open_home(state: &mut State, wid: u64, home: String) -> Option<u64> {
@@ -98,7 +110,7 @@ fn choose_action(hwnd: HWND, origin: &str) -> Option<Choice> {
     let options = [
         (
             Choice::Existing,
-            "Return to a tab in Astra\nSwitch to the first open tab for this site.",
+            "Return to a tab in Astra\nContinue in an open tab for this site.",
         ),
         (
             Choice::New,
@@ -184,31 +196,67 @@ mod tests {
             .session
             .new_window("https://example.test/other-window".into());
 
-        let sites = workspace_sites(&state);
+        let sites = workspace_sites(&state, window);
         assert_eq!(sites.len(), 4);
         assert_eq!(sites["https://example.test"].tabs, 3);
-        assert_eq!(sites["https://example.test"].first_tab, first_tab);
+        assert_eq!(sites["https://example.test"].preferred_tab, first_tab);
         assert_eq!(sites["https://example.test:8443"].tabs, 1);
         assert_eq!(sites["https://dev.example.test"].tabs, 1);
         assert_eq!(sites["https://[::1]:8443"].tabs, 1);
     }
 
     #[test]
+    fn returning_to_a_site_prefers_selected_tabs_then_the_current_window() {
+        let mut state = State::default();
+        let earlier = state.session.new_window("https://elsewhere.test/".into());
+        let remote = state
+            .session
+            .new_tab(earlier, "https://example.test/return".into(), false);
+        let current = state
+            .session
+            .new_window("https://example.test:8443/".into());
+        let local_first =
+            state
+                .session
+                .new_tab(current, "https://example.test/inbox".into(), false);
+        let local_later =
+            state
+                .session
+                .new_tab(current, "https://example.test/settings".into(), false);
+        let origin = "https://example.test";
+
+        let sites = workspace_sites(&state, current);
+        assert_eq!(sites[origin].tabs, 3);
+        assert_eq!(sites[origin].preferred_tab, local_first);
+
+        state.session.select(remote);
+        let sites = workspace_sites(&state, current);
+        assert_eq!(select_existing(&mut state, &sites[origin]), Some(remote));
+
+        state.session.select(local_later);
+        let sites = workspace_sites(&state, current);
+        assert_eq!(
+            select_existing(&mut state, &sites[origin]),
+            Some(local_later)
+        );
+    }
+
+    #[test]
     fn selecting_an_existing_tab_and_starting_at_home_preserve_original_addresses() {
         let mut state = State::default();
-        let original = "https://example.test:8443/return-to?token=sensitive#section";
+        let original = "https://example.test:8443/return-to?view=grid#section";
         let other = state.session.new_window("https://elsewhere.test/".into());
         let window = state.session.new_window(original.into());
         let first_tab = state.session.window(window).unwrap().active;
-        state
+        let recent = state
             .session
             .new_tab(window, "https://example.test:8443/recent".into(), true);
-        let (origin, site) = workspace_sites(&state)
+        let (origin, site) = workspace_sites(&state, other)
             .remove_entry("https://example.test:8443")
             .unwrap();
 
-        assert_eq!(select_existing(&mut state, &site), Some(first_tab));
-        assert_eq!(state.session.window(window).unwrap().active, first_tab);
+        assert_eq!(select_existing(&mut state, &site), Some(recent));
+        assert_eq!(state.session.window(window).unwrap().active, recent);
         let tab = open_home(&mut state, other, format!("{origin}/")).unwrap();
         assert_eq!(state.session.window(other).unwrap().active, tab);
         assert_eq!(

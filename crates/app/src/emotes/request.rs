@@ -44,11 +44,11 @@ impl Drop for InternetHandle {
     }
 }
 
-pub(super) fn get_entries<T>(
+pub(super) fn get_json<T>(
     endpoint: &str,
     closed: &AtomicBool,
-    decode: super::Decode<T>,
-) -> Result<Vec<T>, &'static str> {
+    decode: impl FnOnce(&[u8]) -> serde_json::Result<T>,
+) -> Result<T, &'static str> {
     let response = get_body(endpoint, closed)?;
     limit_json_structure(&response)?;
     decode(&response).map_err(|_| BAD_DATA)

@@ -6,22 +6,35 @@ pub(crate) use media_controls::MediaControlsReady;
 
 use super::*;
 use engine::{privacy, tools};
+use extension_ui::{ActionScope, EntryPoint};
 use model::Action::*;
 use model::PageTheme;
+use profile_tools::Tool;
 
 enum AboutOutcome {
     Dismissed,
     ExitRequested,
+    RestartRequested,
 }
 
-fn about_astra(hwnd: HWND, environment: Option<&Environment>, private: bool) -> AboutOutcome {
+fn about_astra(
+    hwnd: HWND,
+    environment: Option<&Environment>,
+    private: bool,
+    can_restart: bool,
+) -> AboutOutcome {
     use engine::runtime_updates::InstalledVersion;
-    use std::{mem::size_of, ptr::null_mut};
+    use std::{
+        mem::size_of,
+        ptr::{null, null_mut, without_provenance},
+    };
     use windows_sys::w;
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::{
         Controls::{
-            TaskDialogIndirect, TASKDIALOGCONFIG, TASKDIALOG_BUTTON, TDCBF_CLOSE_BUTTON,
-            TDF_ALLOW_DIALOG_CANCELLATION, TDF_POSITION_RELATIVE_TO_WINDOW, TDF_USE_COMMAND_LINKS,
+            TaskDialogIndirect, TASKDIALOGCONFIG, TASKDIALOGCONFIG_0, TASKDIALOG_BUTTON,
+            TDCBF_CLOSE_BUTTON, TDF_ALLOW_DIALOG_CANCELLATION, TDF_POSITION_RELATIVE_TO_WINDOW,
+            TDF_USE_COMMAND_LINKS,
         },
         WindowsAndMessaging::IDCLOSE,
     };
@@ -35,6 +48,7 @@ fn about_astra(hwnd: HWND, environment: Option<&Environment>, private: bool) -> 
     const OPEN_WEBRUST2_RELEASES: i32 = 102;
     const CHECK_ASTRA_RELEASE: i32 = 103;
     const EXIT_FOR_WEBVIEW2_UPDATE: i32 = 104;
+    const RESTART_FOR_WEBVIEW2_UPDATE: i32 = 105;
 
     let report = engine::runtime_updates::report(environment);
     let guidance = if report.restart {
@@ -106,15 +120,28 @@ fn about_astra(hwnd: HWND, environment: Option<&Environment>, private: bool) -> 
             pszButtonText: w!("Close this Astra session"),
         });
     }
+    if report.restart && can_restart {
+        content.push_str(
+            "\n\nRestart this Astra profile saves the session and reopens it. Close other Astra sessions first.",
+        );
+        buttons.push(TASKDIALOG_BUTTON {
+            nButtonID: RESTART_FOR_WEBVIEW2_UPDATE,
+            pszButtonText: w!("Restart this Astra profile"),
+        });
+    }
     let content = wide(&content);
     let config = TASKDIALOGCONFIG {
         cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
         hwndParent: hwnd,
+        hInstance: unsafe { GetModuleHandleW(null()) },
         dwFlags: TDF_ALLOW_DIALOG_CANCELLATION
             | TDF_POSITION_RELATIVE_TO_WINDOW
             | TDF_USE_COMMAND_LINKS,
         dwCommonButtons: TDCBF_CLOSE_BUTTON,
         pszWindowTitle: title.as_ptr(),
+        Anonymous1: TASKDIALOGCONFIG_0 {
+            pszMainIcon: without_provenance(1), // MAKEINTRESOURCEW(ASTRA_ICON)
+        },
         pszMainInstruction: heading_wide.as_ptr(),
         pszContent: content.as_ptr(),
         cButtons: buttons.len() as u32,
@@ -149,6 +176,9 @@ fn about_astra(hwnd: HWND, environment: Option<&Environment>, private: bool) -> 
             return AboutOutcome::Dismissed;
         }
         EXIT_FOR_WEBVIEW2_UPDATE if report.restart => return AboutOutcome::ExitRequested,
+        RESTART_FOR_WEBVIEW2_UPDATE if report.restart && can_restart => {
+            return AboutOutcome::RestartRequested;
+        }
         _ => return AboutOutcome::Dismissed,
     };
     if !platform::open_external(hwnd, destination) {
@@ -169,9 +199,12 @@ fn note(hwnd: HWND, title: &'static str, msg: String) {
     })));
 }
 
-pub(super) fn toggle_page_pip(hwnd: HWND, core: &ICoreWebView2) {
+pub(super) fn toggle_page_pip(hwnd: HWND, core: &ICoreWebView2, document: engine::DocumentStamp) {
     use media::PipOutcome;
 
+    if !document.is_current() {
+        return;
+    }
     media::toggle_pip(core, move |outcome| {
         let guidance = match outcome {
             PipOutcome::Opened | PipOutcome::Closed => return,
@@ -188,10 +221,11 @@ pub(super) fn toggle_page_pip(hwnd: HWND, core: &ICoreWebView2) {
             }
             PipOutcome::Unavailable => "WebView2 could not complete the picture-in-picture request.",
         };
-        note(
+        document_note(
             hwnd,
             "Picture-in-picture",
             format!("{guidance}\n\nTo keep the entire tab above other windows, choose Float this tab above other windows from the Tools menu."),
+            document,
         );
     });
 }
@@ -204,14 +238,22 @@ fn document_note(hwnd: HWND, title: &'static str, msg: String, document: engine:
     })));
 }
 
-fn playback_statistics(hwnd: HWND, core: &ICoreWebView2, document: engine::DocumentStamp) {
-    let active = core.clone();
-    media::probe(core, move |snap| {
-        let summary = snap.map_or_else(|| "Page statistics unavailable".into(), |s| s.summary);
+fn playback_statistics(hwnd: HWND, view: &engine::View, document: engine::DocumentStamp) {
+    let active = view.core.clone();
+    let controller = view.controller.clone();
+    media::probe(&view.core, move |snap| {
+        let (mut summary, has_video) = snap.map_or_else(
+            || ("Page statistics unavailable".into(), false),
+            |s| (s.summary, s.has_video),
+        );
         // Avoid a nested WebView2 call while its script completion is on the stack.
         queue(Msg::Exec(Box::new(move || {
             if !document.is_current() || unsafe { IsWindow(hwnd) } == 0 {
                 return;
+            }
+            if has_video {
+                summary.push_str("\n\n");
+                summary.push_str(&playback_display(&controller));
             }
             let fallback = summary.clone();
             let inspected = document.clone();
@@ -235,6 +277,22 @@ fn playback_statistics(hwnd: HWND, core: &ICoreWebView2, document: engine::Docum
         })));
     });
 }
+
+fn playback_display(controller: &ICoreWebView2Controller) -> String {
+    let mut visible = windows::core::BOOL::default();
+    if unsafe { controller.IsVisible(&mut visible) }.is_err() {
+        return "Tab host display at probe • WebView2 visibility unavailable".into();
+    }
+    if !visible.as_bool() {
+        return "Tab host display at probe • WebView2 controller hidden".into();
+    }
+    let mut parent = windows::Win32::Foundation::HWND::default();
+    if unsafe { controller.ParentWindow(&mut parent) }.is_err() {
+        return "Tab host display at probe • WebView2 parent unavailable".into();
+    }
+    metrics::adapter::window_hdr(parent.0)
+}
+
 fn check(r: windows::core::Result<()>) -> Result<(), String> {
     r.map_err(|e| {
         format!(
@@ -305,6 +363,7 @@ impl App {
                     | Bookmarks
                     | History
                     | Extensions
+                    | OpenExtensionAction
                     | PasswordManagers
                     | Profiles
                     | Translate
@@ -431,13 +490,22 @@ impl App {
             Streaming => streaming::open(hwnd, &mut self.state.session, wid),
             Float => self.float_tab(wid, id)?,
             Pip => {
-                if let Some(live) = self.live.get(&id) {
-                    toggle_page_pip(hwnd, &live.view.core);
+                let target = self
+                    .live
+                    .get(&id)
+                    .filter(|live| live.suspended_at.is_none())
+                    .and_then(|live| {
+                        live.view
+                            .document_stamp()
+                            .map(|document| (&live.view.core, document))
+                    });
+                if let Some((core, document)) = target {
+                    toggle_page_pip(hwnd, core, document);
                 } else {
                     dialog::info(
                         hwnd,
                         "Picture-in-picture",
-                        "Open or wake the tab and start a video to use picture-in-picture.",
+                        "Open or wake the tab, wait for the page to load, and start a video.",
                     );
                 }
             }
@@ -527,7 +595,18 @@ impl App {
                 return self.request_close(wid, Operation::Home(id));
             }
             Bookmark | Bookmarks | BookmarkGroup | History | SearchTabs | Duplicates => {
-                if let Some(tab) = library::show(hwnd, &mut self.state, wid, a) {
+                let selected = if a == Duplicates {
+                    match library::duplicates(hwnd, &self.state.session, wid) {
+                        Some(library::DuplicateOutcome::Switch(tab)) => Some(tab),
+                        Some(library::DuplicateOutcome::Close(ids)) => {
+                            return self.request_close(wid, Operation::Duplicates(ids));
+                        }
+                        None => None,
+                    }
+                } else {
+                    library::show(hwnd, &mut self.state, wid, a)
+                };
+                if let Some(tab) = selected {
                     self.state.session.select(tab);
                     if let Some(dest) = self
                         .state
@@ -560,7 +639,7 @@ impl App {
                     }
                 }
             }
-            Import => self.import(wid, hwnd)?,
+            Import => self.import(wid, hwnd, false)?,
             Settings => {
                 let old_theme = self.state.settings.theme.clone();
                 let old_page_theme = self.state.settings.page_theme;
@@ -620,8 +699,13 @@ impl App {
                 }
             }
             About => {
-                if let AboutOutcome::ExitRequested = about_astra(hwnd, self.env.as_ref(), private) {
-                    return self.request_close(wid, Operation::Exit);
+                let can_restart = self.restart_options.is_some() && self.state.settings.restore;
+                match about_astra(hwnd, self.env.as_ref(), private, can_restart) {
+                    AboutOutcome::Dismissed => {}
+                    AboutOutcome::ExitRequested => return self.request_close(wid, Operation::Exit),
+                    AboutOutcome::RestartRequested => {
+                        return self.request_close(wid, Operation::RestartForUpdate);
+                    }
                 }
             }
             Help => dialog::info(
@@ -834,13 +918,42 @@ impl App {
                 }
             }
             Translate => translation::open(hwnd, self.live.get(&id).map(|l| &l.view.core)),
-            ClearData | Extensions => return self.request_profile_tool(wid, a),
+            ClearData => return self.request_profile_tool(wid, Tool::ClearData),
+            Extensions => {
+                return self.request_profile_tool(wid, Tool::Extensions(EntryPoint::Manager))
+            }
+            OpenExtensionAction => {
+                return self.request_profile_tool(
+                    wid,
+                    Tool::Extensions(EntryPoint::ActionPicker(ActionScope::All)),
+                )
+            }
             PasswordManagers => {
+                use site_ui::PasswordManagerAction;
+
                 let core = self.live.get(&id).map(|live| &live.view.core);
-                if site_ui::show_password_managers(hwnd, core) {
-                    return self.request_profile_tool(wid, Extensions);
+                let profile_name = (!self.profile.private).then_some(self.profile.name.as_str());
+                match site_ui::show_password_managers(hwnd, core, profile_name) {
+                    Some(PasswordManagerAction::ViewStatus) => {
+                        return self.request_profile_tool(wid, Tool::PasswordStatus);
+                    }
+                    Some(PasswordManagerAction::OpenExtension) => {
+                        return self.request_profile_tool(
+                            wid,
+                            Tool::Extensions(EntryPoint::ActionPicker(
+                                ActionScope::PasswordManagers,
+                            )),
+                        );
+                    }
+                    Some(PasswordManagerAction::Extensions) => {
+                        return self
+                            .request_profile_tool(wid, Tool::Extensions(EntryPoint::Manager));
+                    }
+                    Some(PasswordManagerAction::ClearSavedPasswords) => {
+                        return self.request_profile_tool(wid, Tool::ClearSavedPasswords);
+                    }
+                    None => return Ok(()),
                 }
-                return Ok(());
             }
             Downloads => self.open_downloads(w, hwnd, id)?,
             Media => return self.media_controls(wid, hwnd, id),
@@ -946,7 +1059,7 @@ impl App {
                     SeekBack => media::command(c, media::Command::SeekBack),
                     PlaybackStats => {
                         if let Some(document) = l.view.document_stamp() {
-                            playback_statistics(hwnd, c, document);
+                            playback_statistics(hwnd, &l.view, document);
                         }
                     }
                     ImageZoomIn | ImageZoomOut | ImageZoomReset => {
@@ -990,6 +1103,7 @@ impl App {
                             &url,
                             post(),
                             blocked,
+                            l.view.document_stamp(),
                             Rc::new(move |block| queue(Msg::ScreenShare(origin.clone(), block))),
                         );
                     }
@@ -999,11 +1113,21 @@ impl App {
         }
         self.sync()
     }
-    fn import(&mut self, wid: u64, hwnd: HWND) -> Result<(), String> {
+    pub(super) fn import(&mut self, wid: u64, hwnd: HWND, from_setup: bool) -> Result<(), String> {
         let Some(store) = &self.store else {
             return Ok(());
         };
-        let Some(decision) = wizard::run(hwnd, &self.state, &self.profile) else {
+        let decision = wizard::run(hwnd, &self.state, &self.profile, from_setup);
+        if from_setup {
+            self.state.settings.first_run = false;
+            self.dirty = true;
+            if decision.is_none() {
+                if let Some(frame) = self.frames.get(&wid) {
+                    frame.focus_address();
+                }
+            }
+        }
+        let Some(decision) = decision else {
             return Ok(());
         };
         match decision {

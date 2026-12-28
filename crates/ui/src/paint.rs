@@ -1229,15 +1229,17 @@ impl<'a> Canvas<'a> {
     fn button(&self, r: RECT, action: Action, base: u32, state: &ChromeState<'_>, hidden: usize) {
         let w = state.window;
         let private = state.private;
-        let hot = state.hover == Some(action);
-        let hot_level = (state.hover_level)(action);
         let p = self.colors;
         let d = |n| self.d(n);
         let wide = r.right - r.left >= d(86);
         let mut label = "";
         let mut mini = false;
-        let highlighted = hot || (action == Action::Split && w.split.is_some());
-        let mut color = if highlighted { p.hover_text } else { p.ink };
+        let amount = if action == Action::Split && w.split.is_some() {
+            100
+        } else {
+            (state.hover_level)(action)
+        };
+        let mut color = blend(p.ink, p.hover_text, amount);
         let icon = match action {
             Action::Back => "\u{e72b}",
             Action::Forward => "\u{e72a}",
@@ -1282,13 +1284,12 @@ impl<'a> Canvas<'a> {
             }
             Action::Close(id) => {
                 mini = true;
-                if !hot {
-                    color = if p.high && id == w.active {
-                        p.hover_text
-                    } else {
-                        p.sub
-                    };
-                }
+                let rest = if p.high && id == w.active {
+                    p.hover_text
+                } else {
+                    p.sub
+                };
+                color = blend(rest, p.hover_text, amount);
                 "\u{e711}"
             }
             Action::SiteInfo => {
@@ -1309,8 +1310,7 @@ impl<'a> Canvas<'a> {
                             0x884500
                         }
                     }
-                    _ if !hot => p.sub,
-                    _ => color,
+                    _ => blend(p.sub, p.hover_text, amount),
                 };
                 match cue {
                     SiteCue::NewTab => "\u{e721}",
@@ -1325,11 +1325,6 @@ impl<'a> Canvas<'a> {
             blend(p.tray, p.accent, 18)
         } else {
             base
-        };
-        let amount = if action == Action::Split && w.split.is_some() {
-            100
-        } else {
-            hot_level
         };
         let background = blend(base, p.hover, amount);
         if amount != 0 || private_workspace {
@@ -1954,6 +1949,74 @@ pub unsafe fn paint(
         }
     }
     EndPaint(hwnd, &ps);
+}
+
+#[test]
+fn split_button_paints_foreground_and_fill_at_the_same_hover_level() {
+    let bounds = rect(0, 0, 34, 34);
+    let resources = PaintResources {
+        fonts: Default::default(),
+        text: RefCell::new([0; 512]),
+        buffer_dc: OnceCell::new(),
+    };
+    let muted = HashSet::new();
+    for theme in ["dark", "light"] {
+        let settings = Settings {
+            theme: theme.into(),
+            ..Settings::default()
+        };
+        let colors = Palette::new(&settings, false, false);
+        let cases = [
+            (None, false, 0, 0),
+            (None, true, 25, 25),
+            (None, true, 70, 70),
+            (None, true, 100, 100),
+            (None, false, 70, 70),
+            (None, false, 25, 25),
+            (None, false, 0, 0),
+            (Some(2), false, 0, 100),
+        ];
+        let actual = unsafe {
+            let dc = CreateCompatibleDC(null_mut());
+            assert!(!dc.is_null());
+            let bitmap = CreateBitmap(bounds.right, bounds.bottom, 1, 32, null_mut());
+            let original = SelectObject(dc, bitmap);
+            assert!(!original.is_null());
+            let samples = cases.map(|(split, hot, amount, _)| {
+                let window = Window {
+                    split,
+                    ..Window::default()
+                };
+                let state = ChromeState {
+                    window: &window,
+                    site_muted_tabs: &muted,
+                    hover: hot.then_some(Action::Split),
+                    hover_level: &|_| amount,
+                    private: false,
+                    focus_level: 0,
+                };
+                let canvas = Canvas::new(dc, 96, colors, &resources, bounds).unwrap();
+                canvas.fill(bounds, colors.surface);
+                canvas.button(bounds, Action::Split, colors.surface, &state, 0);
+                // The split mark uses a solid center stroke and a background clear of the icon.
+                (GetPixel(dc, 17, 17), GetPixel(dc, 5, 17))
+            });
+            SelectObject(dc, original);
+            DeleteObject(bitmap);
+            DeleteDC(dc);
+            samples
+        };
+        for ((split, hot, amount, expected), (ink, fill)) in cases.into_iter().zip(actual) {
+            assert_eq!(
+                (ink, fill),
+                (
+                    rgb(blend(colors.ink, colors.hover_text, expected)),
+                    rgb(blend(colors.surface, colors.hover, expected)),
+                ),
+                "{theme} with split {split:?}, hover {hot}, level {amount}"
+            );
+        }
+    }
 }
 
 #[test]

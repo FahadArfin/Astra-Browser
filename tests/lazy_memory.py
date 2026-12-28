@@ -2,8 +2,9 @@
 
     python -B tests/lazy_memory.py --exe target/release/astra.exe --out out/lazy-memory
 
-Only the selected fixture should make an HTTP request on restore. The report
-records the job's private working set and private commit after that page loads.
+Only the selected fixture should make an HTTP request on restore. After
+measuring private working set and private commit, check that the last tab loads
+on selection and that returning to the first tab reuses its live page.
 """
 
 import argparse
@@ -23,6 +24,10 @@ MEMORY = ("private_ws_bytes", "private_commit_bytes")
 TIMEOUT = 5
 
 
+def page_title(phase, path):
+    return f"Lazy memory {phase} {path}"
+
+
 class Page(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
@@ -39,7 +44,7 @@ class Page(BaseHTTPRequestHandler):
         if self.path not in PATHS:
             self.send_error(404)
             return
-        label = f"Lazy memory {self.phase}"
+        label = page_title(self.phase, self.path)
         # The data URL suppresses a separate favicon request. The restored
         # title differs from the title persisted during the seed launch.
         data = (
@@ -55,13 +60,19 @@ class Page(BaseHTTPRequestHandler):
 
 
 def loaded_frame(job, phase):
-    caption = f"Lazy memory {phase} — Astra"
     frame = runner.wait_for(lambda: job.main_window("Astra"), TIMEOUT)
-    if not frame or not runner.wait_for(
-        lambda: job.owned_title(frame) == caption, TIMEOUT
-    ):
-        raise RuntimeError(f"The selected {phase} fixture did not load")
+    if not frame:
+        raise RuntimeError(f"The {phase} window did not open")
+    expect_page(job, frame, phase, PATHS[0])
     return frame
+
+
+def expect_page(job, frame, phase, path):
+    caption = page_title(phase, path) + " — Astra"
+    if not runner.wait_for(lambda: job.owned_title(frame) == caption, TIMEOUT):
+        raise RuntimeError(
+            f"Expected window title {caption!r}, got {job.owned_title(frame)!r}"
+        )
 
 
 def live_tab_count(job, frame):
@@ -122,6 +133,8 @@ def run(api, metrics, browser, profile, server, report):
         server.phase = "restore"
         server.hits.clear()
     argv, env = runner.browser_command(browser, profile, (), "restore")
+    startup_requests = {f"GET {PATHS[0]}": 1}
+    selection_requests = {**startup_requests, f"GET {PATHS[-1]}": 1}
     try:
         with runner.Job(api, argv, env) as job:
             frame = loaded_frame(job, "restore")
@@ -145,15 +158,28 @@ def run(api, metrics, browser, profile, server, report):
                 raise RuntimeError(
                     f"Expected {len(urls)} tabs, got {report['restored_tab_count']}"
                 )
+
+            with server.lock:
+                report["restore_requests"] = dict(server.hits)
+                report["restore_request_count"] = sum(server.hits.values())
+                server.phase = "activate"
+            if report["restore_requests"] != startup_requests:
+                raise RuntimeError(
+                    f"Expected one selected-page request, got {report['restore_requests']}"
+                )
+
+            job.key(frame, 0x39, (0x11,))  # Ctrl+9 selects the last tab.
+            expect_page(job, frame, "activate", PATHS[-1])
+            job.key(frame, 0x31, (0x11,))  # Ctrl+1 returns to the live first tab.
+            expect_page(job, frame, "restore", PATHS[0])
             if not job.graceful_exit("Astra", TIMEOUT):
                 raise RuntimeError("The restored job did not close cleanly")
     finally:
         with server.lock:
-            report["restore_requests"] = dict(server.hits)
-            report["restore_request_count"] = sum(server.hits.values())
-    if report["restore_requests"] != {f"GET {PATHS[0]}": 1}:
+            report["requests_through_exit"] = dict(server.hits)
+    if report["requests_through_exit"] != selection_requests:
         raise RuntimeError(
-            f"Expected one selected-page request, got {report['restore_requests']}"
+            f"Expected one request per selected page, got {report['requests_through_exit']}"
         )
 
 
@@ -202,7 +228,7 @@ def main():
 
     memory = report["startup_memory"]["median"]
     print(
-        f"Restored {report['restored_tab_count']} tabs with one HTTP request, "
+        f"Restored {report['restored_tab_count']} tabs with one initial HTTP request, "
         f"{memory['private_ws_bytes'] / 2**20:.1f} MiB private WS and "
         f"{memory['private_commit_bytes'] / 2**20:.1f} MiB private commit"
     )

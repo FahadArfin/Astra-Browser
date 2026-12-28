@@ -36,6 +36,13 @@ VIEWPORT_SCRIPT = b"""
       if (sample === sequence) return send();
     }).catch(() => {});
   }
+  function watchScale() {
+    matchMedia(`(resolution: ${devicePixelRatio}dppx)`).addEventListener('change', () => {
+      watchScale();
+      report();
+    }, {once: true});
+  }
+  watchScale();
   addEventListener('pageshow', report);
   addEventListener('resize', report);
   document.addEventListener('visibilitychange', report);

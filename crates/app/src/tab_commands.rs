@@ -10,11 +10,11 @@ pub fn run(hwnd: HWND, state: &mut State, wid: u64, id: u64, action: Action) -> 
         }
         Action::SelectIndex(index) => {
             let tab = session.window(wid).and_then(|window| {
-                let visible = window.visible();
+                let mut visible = window.visible_tabs();
                 let tab = if index == 8 {
                     visible.last()
                 } else {
-                    visible.get(index)
+                    visible.nth(index)
                 };
                 tab.map(|tab| tab.id)
             });

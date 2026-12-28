@@ -52,6 +52,20 @@ impl Clock {
     }
 }
 
+// Large surfaces can already span the full deferral window. Read the frame
+// counter only when a successful resize can be followed by an earlier update.
+pub(super) fn observe_submission(
+    resized: bool,
+    started: Instant,
+    next: Instant,
+    read_completed: impl FnOnce() -> Option<u64>,
+) -> Option<(u64, Instant)> {
+    if !resized || next >= started + SLOWEST {
+        return None;
+    }
+    read_completed().map(|id| (id, started))
+}
+
 // Never extend a deferral from the time of a subsequent mouse event.
 // A stalled counter must not prevent a live resize from progressing.
 pub(super) fn defer_until(
@@ -68,6 +82,25 @@ pub(super) fn defer_until(
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn only_successful_submissions_with_headroom_read_the_compositor() {
+        let start = Instant::now();
+        let early = start + Duration::from_millis(17);
+        assert_eq!(
+            observe_submission(false, start, early, || panic!("no resized surface")),
+            None
+        );
+        assert_eq!(
+            observe_submission(true, start, start + SLOWEST, || panic!("deadline reached")),
+            None
+        );
+        let last = observe_submission(true, start, early, || Some(43));
+        assert_eq!(last, Some((43, start)));
+        assert_eq!(defer_until(last, Some(43), early), Some(start + SLOWEST));
+        assert_eq!(defer_until(last, Some(44), early), None);
+        assert_eq!(observe_submission(true, start, early, || None), None);
+    }
 
     #[test]
     fn a_stalled_compositor_cannot_move_the_deadline() {

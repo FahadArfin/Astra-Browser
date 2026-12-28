@@ -12,6 +12,7 @@ const FAILED: &str = "WebView2 could not check encrypted media on the selected p
 
 // Keep the inputs fixed and the results in the on-demand browser dialog.
 // Only the separate component check creates a detached MediaKeys object.
+// Its Clear Key branch uses a temporary session with a public test key.
 const PROBE: &str = r#"(async (component) => {
     if (!isSecureContext) return {state: "insecure"};
     const policy = document.permissionsPolicy ?? document.featurePolicy;
@@ -84,7 +85,7 @@ const PROBE: &str = r#"(async (component) => {
             && (encryptionScheme === undefined || capabilities[0].encryptionScheme === encryptionScheme);
     }
 
-    function wasSelected(access, system, videoType, encryptionScheme, audioType) {
+    function wasSelected(access, system, initDataType, videoType, encryptionScheme, audioType) {
         const selected = access?.getConfiguration();
         return access?.keySystem === system
             && selected?.distinctiveIdentifier === restrictions.distinctiveIdentifier
@@ -92,7 +93,7 @@ const PROBE: &str = r#"(async (component) => {
             && selected.sessionTypes?.length === 1
             && selected.sessionTypes[0] === "temporary"
             && selected.initDataTypes?.length === 1
-            && selected.initDataTypes[0] === "cenc"
+            && selected.initDataTypes[0] === initDataType
             && matchesTrack(selected.videoCapabilities, videoType, encryptionScheme)
             && matchesTrack(selected.audioCapabilities, audioType, encryptionScheme);
     }
@@ -106,13 +107,13 @@ const PROBE: &str = r#"(async (component) => {
         }
     }
 
-    async function baselineAccess(system) {
+    async function baselineAccess(system, initDataType = "cenc") {
         const access = await navigator.requestMediaKeySystemAccess(system, [{
             ...restrictions,
-            initDataTypes: ["cenc"],
+            initDataTypes: [initDataType],
             videoCapabilities: [{contentType: baselineVideo}]
         }]);
-        return wasSelected(access, system, baselineVideo) ? access : null;
+        return wasSelected(access, system, initDataType, baselineVideo) ? access : null;
     }
 
     async function baseline(system) {
@@ -142,7 +143,7 @@ const PROBE: &str = r#"(async (component) => {
             const info = await capabilities.decodingInfo(configuration);
             if (info.supported === false) return {status: "unsupported"};
             if (info.supported === true &&
-                wasSelected(info.keySystemAccess, system, video.contentType, encryptionScheme, audio?.contentType)) {
+                wasSelected(info.keySystemAccess, system, "cenc", video.contentType, encryptionScheme, audio?.contentType)) {
                 return {
                     status: "accepted",
                     smooth: typeof info.smooth === "boolean" ? info.smooth : null,
@@ -164,9 +165,99 @@ const PROBE: &str = r#"(async (component) => {
             resolve();
         }, 3000);
     });
+    const withinDeadline = () => !expired && performance.now() < deadline;
+
+    async function checkOutputPolicy(keys, report, activeMedia) {
+        const policies = [["hdcp14", "1.4"], ["hdcp22", "2.2"]];
+        let accessDenied = false;
+        for (const [name] of policies) report[name] = "queued";
+        for (const [name, minHdcpVersion] of policies) {
+            if (!withinDeadline()) return;
+            if (accessDenied) {
+                report[name] = "skipped-after-denial";
+                continue;
+            }
+            if (activeMedia()) {
+                report[name] = "deferred";
+                continue;
+            }
+            if (typeof keys.getStatusForPolicy !== "function") {
+                report[name] = "absent";
+                continue;
+            }
+            report[name] = "timeout";
+            let outcome;
+            try {
+                const response = await keys.getStatusForPolicy({minHdcpVersion});
+                outcome = ["usable", "output-restricted", "output-downscaled", "status-pending"]
+                    .includes(response) ? response : "unknown";
+            } catch (error) {
+                outcome = status(error);
+            }
+            if (!withinDeadline()) return;
+            report[name] = outcome;
+            accessDenied = outcome === "denied";
+        }
+    }
+
+    async function checkClearKeySession(keys) {
+        // Public test data for this detached session. The request is answered
+        // locally and only if it asks for this exact key ID.
+        const kid = "AAECAwQFBgcICQoLDA0ODw";
+        const key = "EBESExQVFhcYGRobHB0eHw";
+        const keyId = Uint8Array.from(atob(kid), byte => byte.charCodeAt(0));
+        const encoder = new TextEncoder();
+        const encode = value => encoder.encode(JSON.stringify(value));
+        const listeners = new AbortController();
+        const session = keys.createSession("temporary");
+        let opened = false;
+        try {
+            const message = new Promise(resolve => {
+                session.addEventListener("message", resolve, {once: true, signal: listeners.signal});
+            });
+            await session.generateRequest("keyids", encode({kids: [kid]}));
+            opened = true;
+            const event = await Promise.race([message, timeout]);
+            if (!event || !withinDeadline()) return "timeout";
+            if (event.messageType !== "license-request" || event.message.byteLength > 4096) {
+                return "unexpected-request";
+            }
+            let request;
+            try {
+                request = JSON.parse(new TextDecoder("utf-8", {fatal: true}).decode(event.message));
+            } catch {
+                return "unexpected-request";
+            }
+            if (request?.type !== "temporary" || !Array.isArray(request.kids) ||
+                request.kids.length !== 1 || request.kids[0] !== kid) {
+                return "unexpected-request";
+            }
+            if (!withinDeadline()) return "timeout";
+
+            const statusChanged = new Promise(resolve => {
+                session.addEventListener("keystatuseschange", resolve, {once: true, signal: listeners.signal});
+            });
+            const update = session.update(encode({keys: [{kty: "oct", kid, k: key}], type: "temporary"}));
+            await Promise.race([update, timeout]);
+            if (!withinDeadline()) return "timeout";
+            if (session.keyStatuses.size === 0) await Promise.race([statusChanged, timeout]);
+            if (!withinDeadline()) return "timeout";
+            return session.keyStatuses.size === 1 && session.keyStatuses.get(keyId) === "usable"
+                ? "usable" : "key-unusable";
+        } finally {
+            listeners.abort();
+            // EME calls cannot be canceled. Request close at timeout for an
+            // opened session, or after a pending generateRequest opens it.
+            if (opened) {
+                await session.close();
+                await session.closed;
+            }
+        }
+    }
 
     if (component !== null) {
-        const componentResult = {state: "component", stage: "configuration", status: "timeout"};
+        const clearKey = component === "clearkey";
+        const componentResult = {state: "component", component, stage: "configuration", status: "timeout"};
         const activeMedia = () => {
             for (const tag of ["video", "audio"]) {
                 const elements = document.getElementsByTagName(tag);
@@ -182,9 +273,9 @@ const PROBE: &str = r#"(async (component) => {
                     componentResult.status = "deferred";
                     return;
                 }
-                if (performance.now() >= deadline) return;
-                const access = await baselineAccess(systems[component]);
-                if (expired || performance.now() >= deadline) return;
+                if (!withinDeadline()) return;
+                const access = await baselineAccess(systems[component], clearKey ? "keyids" : "cenc");
+                if (!withinDeadline()) return;
                 if (!access) {
                     componentResult.status = "unknown";
                     return;
@@ -193,16 +284,31 @@ const PROBE: &str = r#"(async (component) => {
                     componentResult.status = "deferred";
                     return;
                 }
-                if (performance.now() >= deadline) return;
+                if (!withinDeadline()) return;
                 componentResult.stage = "initialization";
-                // Drop the detached result immediately. Never attach it or create a session.
-                const initialized = (await access.createMediaKeys()) instanceof MediaKeys;
-                if (!expired && performance.now() < deadline) {
-                    componentResult.status = initialized ? "initialized" : "unknown";
+                const keys = await access.createMediaKeys();
+                if (!withinDeadline()) return;
+                if (!(keys instanceof MediaKeys)) {
+                    componentResult.status = "unknown";
+                    return;
                 }
+                if (!clearKey) {
+                    componentResult.status = "initialized";
+                    componentResult.outputPolicies = {};
+                    await checkOutputPolicy(keys, componentResult.outputPolicies, activeMedia);
+                    return;
+                }
+                if (activeMedia()) {
+                    componentResult.status = "deferred";
+                    return;
+                }
+                if (!withinDeadline()) return;
+                componentResult.stage = "temporary-session";
+                const outcome = await checkClearKeySession(keys);
+                if (withinDeadline()) componentResult.status = outcome;
             } catch (error) {
-                if (!expired && performance.now() < deadline) {
-                    componentResult.status = componentResult.stage === "initialization" &&
+                if (withinDeadline()) {
+                    componentResult.status = componentResult.stage !== "configuration" &&
                         error?.name === "QuotaExceededError" ? "quota" : status(error);
                 }
             }
@@ -352,35 +458,76 @@ fn report(reply: &Value) -> String {
     text
 }
 
+fn output_policy_status(value: &Value) -> &'static str {
+    match value.as_str() {
+        Some("usable") => "Policy satisfied",
+        Some("output-restricted") => "Output restricted",
+        Some("output-downscaled") => "Output downscaled",
+        Some("status-pending") => "Status pending",
+        Some("unsupported") => "Policy query unavailable",
+        Some("denied") => "Access denied",
+        Some("skipped-after-denial") => "Skipped after policy access was denied",
+        Some("absent") => "Output policy API unavailable",
+        Some("deferred") => "Deferred during playback",
+        Some("queued") => "Time limit reached before check started",
+        Some("timeout") => "Timed out",
+        _ => "Unknown",
+    }
+}
+
 fn component_report(reply: &Value) -> String {
     let result = match checked_result(reply) {
         Ok(result) if result["state"].as_str() == Some("component") => result,
         Ok(_) => return FAILED.into(),
         Err(message) => return message.into(),
     };
+    let clear_key = result["component"].as_str() == Some("clearkey");
+    if result["status"].as_str() == Some("deferred") {
+        return "Pause playback on the selected page to check this component.".into();
+    }
     let stage = match result["stage"].as_str() {
+        Some("configuration") if clear_key => "Temporary Clear Key configuration",
         Some("configuration") => "Temporary H.264/MP4 configuration",
         Some("initialization") => "Component initialization",
+        Some("temporary-session") if clear_key => "Temporary Clear Key session",
         _ => return FAILED.into(),
     };
     let status = match (result["stage"].as_str(), result["status"].as_str()) {
-        (Some("configuration"), Some("deferred")) => {
-            return "Pause playback on the selected page to check this component.".into();
-        }
         (Some("initialization"), Some("initialized")) => "MediaKeys created",
-        (Some("initialization"), Some("quota")) => "Resource limit reached",
+        (Some("initialization" | "temporary-session"), Some("quota")) => "Resource limit reached",
         (Some("initialization"), Some("unsupported")) => "Initialization unavailable",
+        (Some("temporary-session"), Some("usable")) => "Test key accepted and session closed",
+        (Some("temporary-session"), Some("unexpected-request")) => "Unexpected test key request",
+        (Some("temporary-session"), Some("key-unusable")) => "Test key unavailable for decoding",
+        (Some("temporary-session"), Some("unsupported")) => "Temporary session unavailable",
         _ => configuration_status(&result["status"]),
     };
-    format!(
-        "{stage}    {status}\n\n\
-         This check allows only temporary sessions and disallows persistent state and distinctive \
+    let scope = if clear_key {
+        "Clear Key uses a temporary session and a built-in test key. The license exchange is local, \
+         with persistent state and distinctive identifiers disallowed. Protected playback requires \
+         a separate test."
+    } else {
+        "This check allows only temporary sessions and disallows persistent state and distinctive \
          identifiers. It starts no sessions and requests no licenses. Protected playback requires \
          a separate test."
-    )
+    };
+    let output_policies = &result["outputPolicies"];
+    if matches!(result["component"].as_str(), Some("widevine" | "playready"))
+        && result["stage"].as_str() == Some("initialization")
+        && result["status"].as_str() == Some("initialized")
+        && output_policies.is_object()
+    {
+        return format!(
+            "{stage}    {status}\n\nMinimum output protection · Component policy check\n\
+             HDCP 1.4    {}\nHDCP 2.2    {}\n\n{scope}",
+            output_policy_status(&output_policies["hdcp14"]),
+            output_policy_status(&output_policies["hdcp22"]),
+        );
+    }
+    format!("{stage}    {status}\n\n{scope}")
 }
 
-/// Test one component on demand without starting playback or opening a session.
+/// Test output policy on demand, or exercise a detached Clear Key session.
 pub fn inspect_component(
     core: &ICoreWebView2,
     document: DocumentStamp,
@@ -473,5 +620,44 @@ mod tests {
         assert!(
             !component_report(&reply("initialization", "private error")).contains("private error")
         );
+    }
+
+    #[test]
+    fn clear_key_report_requires_a_completed_temporary_session() {
+        let reply = |component, stage, status| {
+            json!({"result": {"value": {
+                "state": "component", "component": component, "stage": stage, "status": status
+            }}})
+        };
+        let completed = component_report(&reply("clearkey", "temporary-session", "usable"));
+        assert!(completed
+            .contains("Temporary Clear Key session    Test key accepted and session closed"));
+        assert!(completed.contains("The license exchange is local"));
+        let timed_out = component_report(&reply("clearkey", "temporary-session", "timeout"));
+        assert!(timed_out.contains("Temporary Clear Key session    Timed out"));
+        assert!(!timed_out.contains("session closed"));
+        assert_eq!(
+            component_report(&reply("widevine", "temporary-session", "usable")),
+            FAILED
+        );
+    }
+
+    #[test]
+    fn output_policy_report_keeps_each_outcome_and_redacts_unknown_values() {
+        let reply = |component, status| {
+            json!({"result": {"value": {
+                "state": "component", "component": component, "stage": "initialization",
+                "status": status, "outputPolicies": {
+                    "hdcp14": "usable", "hdcp22": "driver details"
+                }
+            }}})
+        };
+        let text = component_report(&reply("playready", "initialized"));
+        assert!(text.contains("HDCP 1.4    Policy satisfied"));
+        assert!(text.contains("HDCP 2.2    Unknown"));
+        assert!(text.contains("Protected playback requires a separate test"));
+        assert!(!text.contains("driver details"));
+        assert!(!component_report(&reply("widevine", "timeout")).contains("HDCP"));
+        assert!(!component_report(&reply("clearkey", "initialized")).contains("HDCP"));
     }
 }

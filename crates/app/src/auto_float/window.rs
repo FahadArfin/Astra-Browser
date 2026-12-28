@@ -80,6 +80,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
     let id = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as usize as u64;
     if id != 0 {
         match msg {
+            // Pass the click through without taking focus from the browser.
+            WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
             WM_CLOSE => {
                 queue(Msg::Close(id));
                 return 0;

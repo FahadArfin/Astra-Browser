@@ -1,11 +1,15 @@
 """Verify the manual memory reclaim shortcut in a disposable Astra instance.
 
 python -B tests/reclaim_guards.py --exe target/release/astra.exe
+
+Pass --muted-clip with a local MP4 test clip long enough to play throughout the
+check to compare playing and paused pages with the same finite video source.
 """
 
 import argparse
 from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -25,9 +29,11 @@ DYNAMIC = "/dynamic"
 DRAFT = "/draft"
 MEDIA = "/media"
 REMOVED = "/removed"
+PAUSED_MEDIA = "/paused-media"
+CLIP = "/muted-fixture.mp4"
+MAX_CLIP_BYTES = 16 * 1024 * 1024
 PAGES = (FOREGROUND, ARTICLE, DYNAMIC, DRAFT, MEDIA, REMOVED)
 PROTECTED = (DYNAMIC, DRAFT, MEDIA, REMOVED)
-NORMAL = {**dict.fromkeys(PAGES, "Background"), FOREGROUND: "Foreground"}
 
 # The script-only page keeps its script element. The form and media pages remove
 # the setup element so their controls supply separate reasons to stay awake.
@@ -54,6 +60,23 @@ setInterval(draw, 150);
 function state() { return video.muted && !video.paused ? video.currentTime : 0; }
 document.currentScript.remove();
 """
+FINITE_MEDIA_HTML = """<video muted playsinline preload="auto"></video><script>
+const video = document.querySelector('video');
+const pausedFixture = location.pathname === '/paused-media';
+fetch('/muted-fixture.mp4').then(response => {
+  if (!response.ok) throw new Error('No fixture clip');
+  return response.blob();
+}).then(blob => {
+  video.src = URL.createObjectURL(blob);
+  if (!pausedFixture) return video.play();
+}).catch(error => console.error(error));
+function state() {
+  if (!video.muted || video.srcObject !== null || video.mediaKeys || video.seeking
+      || !Number.isFinite(video.duration) || video.duration <= 0 || video.ended
+      || video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return null;
+  return pausedFixture ? video.paused : (video.paused ? null : video.currentTime);
+}
+"""
 SIGNAL = """
 let tick = 0;
 function signal() {
@@ -75,9 +98,9 @@ class Fixture(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
-    def respond(self, data):
+    def respond(self, data, content_type="text/html; charset=utf-8"):
         self.send_response(200 if data else 204)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Type", content_type)
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
@@ -85,7 +108,9 @@ class Fixture(BaseHTTPRequestHandler):
             self.wfile.write(data)
 
     def do_GET(self):
-        if self.path not in PAGES:
+        if self.path == CLIP and self.server.muted_clip:
+            return self.respond(self.server.muted_clip, "video/mp4")
+        if self.path not in self.server.pages:
             self.send_error(404)
             return
         with self.server.lock:
@@ -99,6 +124,8 @@ class Fixture(BaseHTTPRequestHandler):
             DRAFT: DRAFT_HTML,
             MEDIA: MEDIA_HTML,
         }.get(self.path)
+        if self.server.muted_clip and self.path in (MEDIA, PAUSED_MEDIA):
+            script = FINITE_MEDIA_HTML
         if script:
             body += script + SIGNAL.replace("VISIT", str(visit))
         self.respond(body.encode())
@@ -106,7 +133,8 @@ class Fixture(BaseHTTPRequestHandler):
     def do_POST(self):
         page = self.path.removesuffix("/signal")
         size = self.headers.get("Content-Length", "")
-        if self.path != page + "/signal" or page not in PROTECTED:
+        protected = getattr(self.server, "protected", PROTECTED)
+        if self.path != page + "/signal" or page not in protected:
             self.send_error(404)
             return
         if not size.isdecimal() or not 1 <= int(size) <= 256:
@@ -141,16 +169,20 @@ def advanced(path, signal, before, since=0):
     ):
         return False
     if path == MEDIA:
-        return signal["state"] > before["state"]
+        current = signal["state"]
+        previous = before["state"]
+        return type(current) in (int, float) and current > (
+            previous if type(previous) in (int, float) else 0
+        )
     return signal["state"] is True
 
 
-def progressed(signals, previous, since=0):
+def progressed(signals, previous, since=0, *, protected=PROTECTED):
     return all(
         advanced(
             path, signals.get(path), previous.get(path, {"tick": 0, "state": 0}), since
         )
-        for path in PROTECTED
+        for path in protected
     )
 
 
@@ -188,7 +220,10 @@ def task_rows(job, frame, reader, expect):
 
 
 def check(job, server, reader, report):
-    deadline = job.started + 6.5
+    deadline = job.started + (16 if server.muted_clip else 6.5)
+    pages = server.pages
+    protected = server.protected
+    normal = {**dict.fromkeys(pages, "Background"), FOREGROUND: "Foreground"}
 
     def expect(description, condition):
         result = runner.wait_for(condition, deadline - time.perf_counter(), 0.025)
@@ -204,7 +239,7 @@ def check(job, server, reader, report):
         return job.owned_title(frame) == caption(path, visit) + " \u2014 Astra"
 
     def select(path, visit=1):
-        job.key(frame, ord("1") + PAGES.index(path), (0x11,))  # Ctrl+number
+        job.key(frame, ord("1") + pages.index(path), (0x11,))  # Ctrl+number
         expect(caption(path, visit), lambda: on_page(path, visit))
 
     task_manager = report["task_manager"] = {}
@@ -214,7 +249,7 @@ def check(job, server, reader, report):
         task_manager[phase] = rows
         titles = {
             caption(path, article_visit if path == ARTICLE else 1): path
-            for path in PAGES
+            for path in pages
         }
         if len(rows) != len(titles) or {row["name"] for row in rows} != titles.keys():
             raise RuntimeError(f"Unexpected Task Manager titles at {phase}: {rows!r}")
@@ -233,20 +268,29 @@ def check(job, server, reader, report):
             )
 
     expect("the initial foreground page", lambda: on_page(FOREGROUND, 1))
-    for path in PAGES[1:]:
+    for path in pages[1:]:
         select(path)
+        if server.muted_clip and path in (MEDIA, PAUSED_MEDIA):
+            expect(
+                f"{path} ready while visible",
+                lambda: advanced(
+                    path, snapshot(server)["visible"].get(path), {"tick": 0, "state": 0}
+                ),
+            )
     select(FOREGROUND)
 
-    initial_requests = dict.fromkeys(PAGES, 1)
+    initial_requests = dict.fromkeys(pages, 1)
 
     def initial():
         data = snapshot(server)
-        if data["requests"] == initial_requests and progressed(data["hidden"], {}):
+        if data["requests"] == initial_requests and progressed(
+            data["hidden"], {}, protected=protected
+        ):
             return data
 
     expect("one navigation per fixture and live hidden fixtures", initial)
-    inspect("before", NORMAL)
-    before = snapshot(server)
+    inspect("before", normal)
+    before = expect("live hidden fixtures before reclaim", initial)
     report["before"] = before
     job.key(frame, 0x77, (0x11, 0x10))  # Ctrl+Shift+F8
     posted = time.perf_counter() - server.started
@@ -255,7 +299,9 @@ def check(job, server, reader, report):
     def after_reclaim():
         data = snapshot(server)
         # Allow the asynchronous reclaim probe to run before selecting a tab.
-        if progressed(data["hidden"], before["hidden"], since=posted + 0.45):
+        if progressed(
+            data["hidden"], before["hidden"], since=posted + 0.45, protected=protected
+        ):
             if on_page(FOREGROUND, 1):
                 return data
 
@@ -265,9 +311,13 @@ def check(job, server, reader, report):
     report["after_shortcut"] = after
     if after["requests"] != initial_requests:
         raise RuntimeError("A fixture navigated before reselection")
+    limited = {REMOVED: "Low memory"}
+    if server.muted_clip:
+        # Same script and finite source. Only the paused player may accept a hint.
+        limited[PAUSED_MEDIA] = "Low memory"
     inspect(
         "after_reclaim",
-        {**NORMAL, ARTICLE: "Unloaded", DYNAMIC: "Low memory", REMOVED: "Low memory"},
+        {**normal, **limited, ARTICLE: "Unloaded", DYNAMIC: "Low memory"},
     )
 
     select(ARTICLE, 2)
@@ -295,7 +345,7 @@ def check(job, server, reader, report):
     select(ARTICLE, 2)
     select(FOREGROUND)
     # A foreground row alone would conceal a stale low-memory flag.
-    inspect("after_wake_and_hide", {**NORMAL, REMOVED: "Low memory"}, article_visit=2)
+    inspect("after_wake_and_hide", {**normal, **limited}, article_visit=2)
     report["final"] = snapshot(server)
     if report["final"]["requests"] != expected_requests:
         raise RuntimeError(
@@ -303,7 +353,7 @@ def check(job, server, reader, report):
         )
 
 
-def run(exe, report):
+def run(exe, report, muted_clip=None):
     with exe.open("rb") as stream:
         report.update(exe=str(exe), sha256=runner.hashlib_file(stream))
     browser = runner.Browser("Astra", exe, runner.browser_version(exe))
@@ -311,11 +361,16 @@ def run(exe, report):
     profile = runner.disposable_profile()
     try:
         with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
+            server.muted_clip = muted_clip
+            server.pages = (*PAGES, PAUSED_MEDIA) if muted_clip else PAGES
+            server.protected = (*PROTECTED, PAUSED_MEDIA) if muted_clip else PROTECTED
             server.lock = Lock()
             server.hits = Counter()
             server.signals = {"visible": {}, "hidden": {}}
             server.started = time.perf_counter()
-            urls = [f"http://127.0.0.1:{server.server_port}{page}" for page in PAGES]
+            urls = [
+                f"http://127.0.0.1:{server.server_port}{page}" for page in server.pages
+            ]
             argv, env = runner.browser_command(browser, profile, urls, "fresh")
             thread = Thread(target=server.serve_forever, args=(0.05,), daemon=True)
             thread.start()
@@ -341,12 +396,25 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", type=Path, required=True)
     parser.add_argument("--out", type=Path, default=Path("out/reclaim-guards"))
+    parser.add_argument(
+        "--muted-clip", type=Path, help="local MP4 fixture, at most 16 MiB"
+    )
     args = parser.parse_args()
     exe = args.exe.resolve(strict=True)
     args.out.mkdir(parents=True, exist_ok=True)
     report = {"status": "failed", "action": "Ctrl+Shift+F8"}
     try:
-        run(exe, report)
+        muted_clip = None
+        if args.muted_clip:
+            with args.muted_clip.open("rb") as stream:
+                muted_clip = stream.read(MAX_CLIP_BYTES + 1)
+            if not muted_clip or len(muted_clip) > MAX_CLIP_BYTES:
+                raise ValueError("The MP4 fixture must be between 1 byte and 16 MiB")
+            report["muted_clip"] = {
+                "bytes": len(muted_clip),
+                "sha256": hashlib.sha256(muted_clip).hexdigest(),
+            }
+        run(exe, report, muted_clip)
         report["status"] = "passed"
     except Exception as error:
         report["error"] = str(error)

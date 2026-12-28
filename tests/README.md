@@ -48,9 +48,9 @@ foreach ($case in 'reload_stop','scroll_restore','session_layout','feed_render',
 
 Use `--sweep` on `modern_memory.py` to recheck activity after one 15-second maintenance interval. The shorter default checks immediately after cleanup.
 
-## Native WebRust2 MSE playback in Astra 0.1.17
+## Native WebRust2 MSE playback in Astra 0.1.18
 
-Install the [matching MSE release](https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.3) beside the exact Astra executable. Use only public content in this experimental, unsandboxed host. Run the two network checks separately and use fresh output directories. A private desktop isolates window input. It leaves the real graphics and media paths active.
+Install the [matching MSE release](https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.5) beside the exact Astra executable. Use only public content in this experimental, unsandboxed host. Run the two network checks separately and use fresh output directories. A private desktop isolates window input. It leaves the real graphics and media paths active.
 
 ~~~powershell
 $app = (Resolve-Path .\dist\astra.exe).Path
@@ -61,7 +61,7 @@ python -B tests/native_streaming.py --exe $hostExe --lightweight --startup-gc --
 python -B tests/native_streaming.py --exe $hostExe --lightweight --startup-gc --compact-cache --d3d11-interop --require-d3d11-decode --url 'https://www.twitch.tv/crittervision' --out out/mse-twitch
 ~~~
 
-Use FFmpeg with libx264 for `--playback`. The test appends generated fragmented media through a SourceBuffer and checks advancing video with the live image and child-process policies in force. The direct route also checks the host digest, a silent loopback document's MediaSource capabilities, process and module provenance, F8 counter display and clean exit. The menu check establishes that the original WebView2 group exits while Astra and Servo stay open on loopback content. The menu check also reads the native Task Manager row after unloading the source and checks that closing the player removes the row. The separate network checks require video and D3D11 progress. Compare --stream-uncached and --no-stream-uncached with otherwise identical settings. An ad, access prompt or missing sample can prevent a valid result. Use --memory only for a separate diagnostic run because observation changes the workload. For a compositor check with generated color fixtures, see [the native tests](https://github.com/FahadArfin/WebRust2/tree/mse-v0.1.3/mse/tests).
+Use FFmpeg with libx264 for `--playback`. The test appends generated fragmented media through a SourceBuffer and checks advancing video with the live image and child-process policies in force. The direct route also checks the host digest, a silent loopback document's MediaSource capabilities, process and module provenance, F8 counter display and clean exit. The menu check establishes that the original WebView2 group exits while Astra and Servo stay open on loopback content. The menu check also reads the native Task Manager row after unloading the source and checks that closing the player removes the row. The separate network checks require video and D3D11 progress. Compare --stream-uncached and --no-stream-uncached with otherwise identical settings. An ad, access prompt or missing sample can prevent a valid result. Use --memory only for a separate diagnostic run because observation changes the workload. For a compositor check with generated color fixtures, see [the native tests](https://github.com/FahadArfin/WebRust2/tree/mse-v0.1.5/mse/tests).
 
 ## Isolated Windows integration checks
 

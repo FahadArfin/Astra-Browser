@@ -274,6 +274,7 @@ class OriginRun(FeatureRun):
         return self.dialog(PASSWORD_TOOLS)
 
     def read_password_tools(self, expected_status):
+        before = self.browser.state(self.frame), self.tab_count()
         self.select_row(self.open_password_tools(), "View built-in password and autofill status")
         dialog = self.dialog(PASSWORD_STATUS)
         content = self.detail(dialog)
@@ -282,7 +283,9 @@ class OriginRun(FeatureRun):
                 and "depending on WebView2 compatibility" in content,
                 "Profile password status overstated credential storage or autofill support")
         self.close_dialog(dialog)
-        return self.dialog(PASSWORD_TOOLS)
+        require(self.browser.frames() == [self.frame]
+                and (self.browser.state(self.frame), self.tab_count()) == before,
+                "Reading the profile password preferences changed the browsing context")
 
     def decline_credential_manager(self):
         dialog = self.dialog(CREDENTIAL_STORAGE)
@@ -314,8 +317,9 @@ class OriginRun(FeatureRun):
         self.browser = Browser(self.native, self.args.exe, self.profile, self.args.out, restore=False)
         try:
             self.frame = self.wait("Astra main frame", self.first_frame)
-            password_tools = self.read_password_tools("Astra could not verify")
-            self.select_row(password_tools, "Open Extensions to review a password manager")
+            self.wait("native start page", lambda: self.browser.state(self.frame) == ("New tab — Astra", ""))
+            self.read_password_tools(PASSWORD_OFF)
+            self.select_row(self.open_password_tools(), "Open Extensions to review a password manager")
             review = self.dialog("Extensions are turned off")
             require("Review a local folder without installing…" in self.list_rows(review)[1],
                     "The profile handoff did not offer existing extension review")
@@ -350,15 +354,15 @@ class OriginRun(FeatureRun):
             checks["ASTRA-0609"] = "Astra saved Block for one origin, its synthetic location request was denied, and the second origin retained Ask. Vendor prompt presentation was not exercised."
             checks["ASTRA-0622"] = self.cancel_credential_manager(second)
             before = self.browser.state(self.frame)
-            password_tools = self.read_password_tools(PASSWORD_OFF)
-            self.select_row(password_tools, "Open Windows Credential Manager")
+            self.read_password_tools(PASSWORD_OFF)
+            self.select_row(self.open_password_tools(), "Open Windows Credential Manager")
             self.decline_credential_manager()
             self.close_dialog(self.dialog(PASSWORD_TOOLS))
             require(self.browser.frames() == [self.frame] and self.browser.state(self.frame) == before,
                     "The profile password tools changed the browsing context")
             checks["ASTRA-0622"]["profile_password_tools"] = (
-                "Opened on native start, reported unavailable status, and reached extension review. "
-                "A live tab reported both preferences off. The Windows handoff was canceled."
+                "Native start and a live tab each reported both preferences off without changing tabs. "
+                "Extension review opened and the Windows handoff was canceled."
             )
         finally:
             try:

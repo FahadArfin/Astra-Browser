@@ -14,6 +14,7 @@ use windows::{
 use windows_sys::Win32::{
     Foundation::HWND,
     Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFOEXW, MONITOR_DEFAULTTONULL},
+    UI::WindowsAndMessaging::{IsIconic, IsWindow, IsWindowVisible},
 };
 
 mod d3d12;
@@ -21,6 +22,7 @@ mod hdr;
 
 const MIB: u64 = 1024 * 1024;
 
+#[derive(PartialEq, Eq)]
 pub(super) struct WindowOutput {
     monitor: usize,
     device_name: [u16; 32],
@@ -62,6 +64,31 @@ impl WindowOutput {
             None => "Browser window display at request • monitor unavailable".into(),
         }
     }
+}
+
+/// Sample Windows color mode for the currently visible WebView2 host window.
+/// DisplayConfig supplies the state without opening a graphics device.
+pub(crate) fn window_hdr(hwnd: HWND) -> String {
+    fn capture(hwnd: HWND) -> Option<WindowOutput> {
+        // MonitorFromWindow would use the restored bounds of an iconic window.
+        if unsafe { IsWindow(hwnd) == 0 || IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 } {
+            return None;
+        }
+        WindowOutput::capture(hwnd)
+    }
+
+    let Some(window) = capture(hwnd) else {
+        return "Tab host display at probe • visible monitor unavailable".into();
+    };
+    let mut line = format!(
+        "Tab host display at probe • {}",
+        display_name(&window.device_name, 0)
+    );
+    hdr::Displays::snapshot().append(None, &window.device_name, None, true, &mut line);
+    if capture(hwnd).as_ref() != Some(&window) {
+        return "Tab host display at probe • monitor changed during capture".into();
+    }
+    line
 }
 
 pub(super) fn report(window: Option<&WindowOutput>) -> String {
@@ -234,10 +261,13 @@ fn display(
     } else {
         (format!("Output {index} • display state unavailable"), None)
     };
+    let composition = extended
+        .as_ref()
+        .and_then(|o| unsafe { o.CheckHardwareCompositionSupport() }.ok());
     if let Some((name, monitor, desktop_signal)) = attached {
         let is_window = window.is_some_and(|window| window.matches(monitor, &name));
         let hdr_start = line.len();
-        displays.append(adapter, &name, desktop_signal, is_window, &mut line);
+        let source = displays.append(Some(adapter), &name, desktop_signal, is_window, &mut line);
         if is_window {
             let headline = line[..hdr_start].lines().next().unwrap_or_default();
             let hdr_details = &line[hdr_start..];
@@ -248,14 +278,18 @@ fn display(
         overlays.append(
             output,
             extended.as_ref(),
-            output_desc.as_ref().map(|desc| (adapter, desc)),
+            overlays::Display {
+                signal: output_desc.as_ref().map(|desc| (adapter, desc)),
+                source,
+                composition,
+                requesting: is_window,
+            },
             &mut line,
         );
     } else {
         line.push_str("\r\n    Overlay support • skipped without a confirmed desktop output");
     }
-    if let Some(flags) = extended.and_then(|o| unsafe { o.CheckHardwareCompositionSupport() }.ok())
-    {
+    if let Some(flags) = composition {
         let modes = match (
             flags & DXGI_HARDWARE_COMPOSITION_SUPPORT_FLAG_WINDOWED.0 as u32 != 0,
             flags & DXGI_HARDWARE_COMPOSITION_SUPPORT_FLAG_FULLSCREEN.0 as u32 != 0,

@@ -43,7 +43,7 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python -B -m unittest discover -s benchmarks -p 'test_*.py'
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          node --test tests/sponsorblock_seek.js
+          node --test tests/sponsorblock_seek.js tests/eme_probe_unit.cjs tests/eme_output_policy_review.cjs
       - name: Migration companion tests
         run: npm test --prefix extensions/companion
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

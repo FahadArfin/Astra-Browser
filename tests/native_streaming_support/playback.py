@@ -16,7 +16,7 @@ NATIVE_BUFFER_COUNTERS = (
     "failedTransfers", "failedRegistrations", "failedUnlocks", "sameFrameHits",
 )
 ANGLE_COUNTERS = ("angleDirectUnlocks", "angleLocalCopies", "angleDirectFallbacks")
-NETWORK_BUFFER_COUNTERS = ("streamedResponses", "streamedBytes")
+NETWORK_BUFFER_COUNTERS = ("streamedResponses", "streamedBytes", "discardedOversizedReplays")
 SUSTAINED_BUFFER_OUTPUT = "sustained_buffer_output"
 HEAP_OPTIMIZATION_MIN_ELAPSED_MS = 8000
 
@@ -142,7 +142,8 @@ def gpu_evidence(windows):
     return {"status": "gpu_presentation_unconfirmed"}
 
 
-def angle_direct_evidence(windows):
+def angle_direct_evidence(windows, *, copied=False):
+    moving, idle = ("angleLocalCopies", "angleDirectUnlocks") if copied else ("angleDirectUnlocks", "angleLocalCopies")
     if not windows:
         return {"status": "no_qualified_playback_window"}
     status = "counters_unavailable"
@@ -150,16 +151,16 @@ def angle_direct_evidence(windows):
         counters = [row["native_buffers"] for row in window]
         if any(key not in row for row in counters for key in ANGLE_COUNTERS):
             continue
-        status = "angle_direct_unconfirmed"
+        status = "angle_copy_unconfirmed" if copied else "angle_direct_unconfirmed"
         # These counters are cumulative. Compare consecutive samples from the
         # same window that verified video progress.
         if any(
             before[key] != after[key]
             for before, after in zip(counters, counters[1:])
-            for key in ("angleLocalCopies", "angleDirectFallbacks")
+            for key in (idle, "angleDirectFallbacks")
         ):
             continue
-        evidence = buffer_evidence([window], ("angleDirectUnlocks",))
+        evidence = buffer_evidence([window], (moving,))
         if evidence["status"] == SUSTAINED_BUFFER_OUTPUT:
             return evidence
     return {"status": status}
@@ -196,7 +197,9 @@ MEMORY_CATEGORIES = (
     "imageCache", "jsGcHeapAdmin", "jsGcHeapDecommitted", "jsGcHeapUnused",
     "jsGcHeapUsed", "jsMallocHeap", "jsNonHeap", "layoutFontContext",
     "layoutStylist", "layoutTrees", "paintScrollTree", "systemFonts",
-    "webRenderDisplayList", "webRenderFonts", "webRenderImages",
+    "webRenderClipStores", "webRenderDisplayList", "webRenderFonts",
+    "webRenderFrameAllocator", "webRenderHitTesters", "webRenderImages",
+    "webRenderTextureCacheMetadata", "webRenderUploadStaging",
 )
 JS_RUNTIME_KINDS = ("window", "dedicated-worker", "shared-worker", "other-worker")
 JS_RUNTIME_COUNTERS = {
@@ -418,4 +421,5 @@ class Probe:
                 key in row["native_buffers"] for row in self.rows for key in ANGLE_COUNTERS
             ):
                 playback["native_d3d11"]["angle_direct"] = angle_direct_evidence(native_windows)
+                playback["native_d3d11"]["angle_copy"] = angle_direct_evidence(native_windows, copied=True)
         return playback

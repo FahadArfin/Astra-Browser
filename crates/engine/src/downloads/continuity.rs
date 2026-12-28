@@ -261,7 +261,7 @@ impl Control {
             .borrow()
             .iter()
             .any(|(entry, _)| Rc::ptr_eq(entry, &transfer));
-        if !is_current || !self.matches_path(&transfer) {
+        if !is_current || !transfer.mode.allows_controls() || !self.matches_path(&transfer) {
             return Err(STALE);
         }
         Ok(transfer)
@@ -285,6 +285,7 @@ pub fn controls(core: &ICoreWebView2, limit: usize) -> Vec<Control> {
     snapshot.retain(|(entry, _)| owner.check(entry));
     snapshot
         .iter()
+        .filter(|(entry, _)| entry.mode.allows_controls())
         .filter_map(|(entry, _)| {
             Some(Control {
                 transfer: Rc::downgrade(entry),

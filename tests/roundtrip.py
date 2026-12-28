@@ -7,6 +7,9 @@
 Requires a Windows desktop, Python 3.11+, and the WebView2 Evergreen Runtime.
 Both browsers use disposable profiles and synthetic loopback pages. This check
 covers windows, tabs, groups, and opt-in search engine, home page, and default zoom.
+The source stays open and makes loopback requests during Astra's preview and
+after the import, before either browser closes. The test also checks the source
+windows after export and the exported file after import.
 Use --source-browser chrome or --source-browser edge through isolated_checks.py
 to exercise the corresponding installed browser and its built-in extension loader.
 For Edge, use a disposable, unjoined Windows guest with a local test account,
@@ -17,7 +20,7 @@ On a fresh GitHub-hosted Windows runner, use tests/hosted_edge.ps1.
 
 import argparse
 from collections import Counter
-from contextlib import closing
+from contextlib import ExitStack, closing, contextmanager
 import hashlib
 import json
 from math import isclose
@@ -54,6 +57,8 @@ from wizard import (
 
 COMPANION = Path(__file__).resolve().parents[1] / "extensions" / "companion"
 FIXTURE_PATHS = ("imported/0", "imported/1", "imported/2")
+SOURCE_PREVIEW_PATH = "/imported/96"
+SOURCE_IMPORTED_PATH = "/imported/97"
 HOME_PATH = "imported/99"
 UNSELECTED_WINDOW_PATH = "imported/98"
 GROUP_TITLE = "Round-trip reading"
@@ -105,8 +110,32 @@ def load_companion_fixture(worker, urls):
     )
 
 
-def download_export(profile, destination, fixture_urls, home_url, port, timeout,
-                    browser, secondary_url, source, set_zoom):
+def source_workspace_state(extension_context, window_ids):
+    """Read the disposable fixture's tab and group state through browser APIs."""
+    # The companion's popup takes foreground focus during a normal export.
+    return extension_context.evaluate(
+        """async (windowIds) => Promise.all(windowIds.map(async (windowId) => {
+            const [browserWindow, groups] = await Promise.all([
+                chrome.windows.get(windowId, {populate: true}),
+                chrome.tabGroups.query({windowId}),
+            ]);
+            return {
+                bounds: [browserWindow.left, browserWindow.top, browserWindow.width, browserWindow.height],
+                state: browserWindow.state,
+                tabs: browserWindow.tabs.map(({id, index, url, active, pinned, groupId, mutedInfo}) => ({
+                    id, index, url, active, pinned, groupId, muted: mutedInfo?.muted ?? false,
+                })).sort((left, right) => left.index - right.index),
+                groups: groups.map(({id, title, color, collapsed}) => ({id, title, color, collapsed}))
+                    .sort((left, right) => left.id - right.id),
+            };
+        }))""",
+        window_ids,
+    )
+
+
+@contextmanager
+def export_from_running_source(profile, destination, fixture_urls, home_url, port, timeout,
+                               browser, secondary_url, source, set_zoom):
     edge_options = source.launch_options() if browser == "edge" else {}
     if source:
         if "ASTRA_DIAGNOSTIC_DESKTOP" not in os.environ:
@@ -186,6 +215,9 @@ def download_export(profile, destination, fixture_urls, home_url, port, timeout,
                     if source.LABEL not in brands:
                         raise SmokeFailure(f"Expected {source.LABEL} browser identity, found {brands!r}")
                 window_id = load_companion_fixture(worker, fixture_urls)
+                native_address = None
+                if browser == "edge":
+                    native_address = source.open_native_tab(worker, window_id, len(fixture_urls), timeout_ms)
                 unselected_id = None
                 if secondary_url:
                     with context.expect_page() as opened:
@@ -194,6 +226,8 @@ def download_export(profile, destination, fixture_urls, home_url, port, timeout,
                             secondary_url,
                         )
                     opened.value.wait_for_url(secondary_url, wait_until="load")
+                fixture_window_ids = [window_id] if unselected_id is None else [window_id, unselected_id]
+                original_workspace = source_workspace_state(worker, fixture_window_ids)
                 origin = worker.url.removesuffix("/background.js")
                 export_url = f"{origin}/export.html#{window_id}"
 
@@ -237,7 +271,9 @@ def download_export(profile, destination, fixture_urls, home_url, port, timeout,
                 if not re.fullmatch(rf"astra-{export_source}-[\dTZ-]+\.json", download.suggested_filename):
                     raise SmokeFailure("The companion provided an unexpected download name")
                 download.save_as(destination)
-                return {
+                if source_workspace_state(dialog, fixture_window_ids) != original_workspace:
+                    raise SmokeFailure("Export changed the source fixture's window, tab, or group state")
+                metadata = {
                     "source_browser": browser,
                     "installed_browser_version": installed_version,
                     "source_user_agent": user_agent,
@@ -246,9 +282,26 @@ def download_export(profile, destination, fixture_urls, home_url, port, timeout,
                     "companion_install_type": install_type,
                     "suggested_filename": download.suggested_filename,
                     "offered_source_windows": offered_window_count,
+                    "source_workspace_unchanged_after_export": True,
+                    **({"native_edge_source_address": native_address} if native_address else {}),
                 }
+                yield metadata, page
     except PlaywrightError as error:
-        raise SmokeFailure(f"{browser} companion export failed: {error}") from error
+        raise SmokeFailure(f"{browser} companion round trip failed: {error}") from error
+
+
+def request_from_source(page, server, fixture_url, probe_path, timeout):
+    assert_equal(page.url, fixture_url, "Source tab still open on its fixture page")
+    assert_equal(server.counts().get(probe_path, 0), 0, "Source probe requests before fetch")
+    status = page.evaluate(
+        """async ({path, timeoutMs}) => {
+            const response = await fetch(path, {cache: 'no-store', signal: AbortSignal.timeout(timeoutMs)});
+            return response.status;
+        }""",
+        {"path": probe_path, "timeoutMs": max(1, int(timeout * 1000))},
+    )
+    assert_equal(status, 200, "Running source tab fetched its probe")
+    assert_equal(server.counts().get(probe_path, 0), 1, "Source probe requests after fetch")
 
 
 def verify_zoom(value, description):
@@ -276,23 +329,30 @@ def verify_export(path, urls, home_url, browser, include_zoom):
         raise SmokeFailure("The export did not contain valid source window bounds")
 
     tabs = window["tabs"]
-    assert_equal([tab["url"] for tab in tabs], urls, "Exported address order")
-    assert_equal([tab["active"] for tab in tabs], [True, False, False], "Exported active state")
-    assert_equal([tab["pinned"] for tab in tabs], [True, False, False], "Exported pinned state")
-    assert_equal([tab["muted"] for tab in tabs], [False, False, True], "Exported muted state")
-    assert_equal([tab["title"] for tab in tabs], ["Astra import fixture"] * len(urls), "Exported titles")
+    native_blank = browser == "edge"
+    trailing_flags = [False] if native_blank else []
+    assert_equal([tab["url"] for tab in tabs], urls + (["about:blank"] if native_blank else []),
+                 "Exported address order")
+    assert_equal([tab["active"] for tab in tabs], [True, False, False] + trailing_flags,
+                 "Exported active state")
+    assert_equal([tab["pinned"] for tab in tabs], [True, False, False] + trailing_flags,
+                 "Exported pinned state")
+    assert_equal([tab["muted"] for tab in tabs], [False, False, True] + trailing_flags,
+                 "Exported muted state")
+    expected_titles = ["Astra import fixture"] * len(urls) + ([""] if native_blank else [])
+    assert_equal([tab["title"] for tab in tabs], expected_titles, "Exported titles")
     assert_equal(len(window["groups"]), 1, "Exported group count")
     group = window["groups"][0]
     assert_equal((group["title"], group["color"], group["collapsed"]),
                  (GROUP_TITLE, "purple", True), "Exported group metadata")
-    assert_equal([tab["groupId"] for tab in tabs], [-1, group["id"], group["id"]],
-                 "Exported group membership")
+    expected_groups = [-1, group["id"], group["id"]] + ([-1] if native_blank else [])
+    assert_equal([tab["groupId"] for tab in tabs], expected_groups, "Exported group membership")
     return window
 
 
 def verify_session(rows, checkpoint, exported_window):
     exported_tabs = exported_window["tabs"]
-    urls = [tab["url"] for tab in exported_tabs]
+    urls = [tab["url"] for tab in exported_tabs if tab["url"] != "about:blank"]
     imported = [
         (owner, tab) for (kind, owner, _), tab in sorted(rows.items())
         if kind == 4 and tab["url"] in urls
@@ -302,7 +362,8 @@ def verify_session(rows, checkpoint, exported_window):
     assert_equal(len(owners), 1, "Persisted imported window count")
     owner = owners.pop()
     tabs = [tab for (kind, window, _), tab in sorted(rows.items()) if kind == 4 and window == owner]
-    assert_equal([tab["url"] for tab in tabs], urls, "Persisted imported window contents")
+    stored_urls = ["" if tab["url"] == "about:blank" else tab["url"] for tab in exported_tabs]
+    assert_equal([tab["url"] for tab in tabs], stored_urls, "Persisted imported window contents")
     header = rows[(3, 0, owner)]
     assert_equal(header["active"], tabs[0]["id"], "Persisted imported active tab")
     bounds = header.get("bounds")
@@ -316,8 +377,8 @@ def verify_session(rows, checkpoint, exported_window):
     assert_equal(len(groups), 1, "Persisted imported group count")
     assert_equal((groups[0]["name"], groups[0]["color"], groups[0]["collapsed"]),
                  (GROUP_TITLE, "#9D39F3", True), "Persisted imported group metadata")
-    assert_equal([tab["group"] for tab in tabs], [None, groups[0]["id"], groups[0]["id"]],
-                 "Persisted imported group membership")
+    memberships = [None if tab["groupId"] == -1 else groups[0]["id"] for tab in exported_tabs]
+    assert_equal([tab["group"] for tab in tabs], memberships, "Persisted imported group membership")
     if checkpoint is None:
         raise SmokeFailure("The import did not persist a rollback checkpoint")
     return bounds
@@ -327,23 +388,23 @@ def run(exe, out, timeout, observe, browser="chromium"):
     installed = installed_source(browser)
     set_zoom = getattr(installed, "set_default_zoom", None) if installed else set_chrome_zoom
     include_zoom = set_zoom is not None
-    with disposable_workspace() as workspace, run_server() as server:
+    with disposable_workspace() as workspace, run_server() as server, ExitStack() as source_lifetime:
         urls = [server.url(path) for path in FIXTURE_PATHS]
         home_url = server.url(HOME_PATH)
         secondary_url = server.url(UNSELECTED_WINDOW_PATH) if installed else None
         export = out / "companion-export.json"
-        source = download_export(
+        source, source_page = source_lifetime.enter_context(export_from_running_source(
             workspace / browser, export, urls, home_url, server.server_port, timeout,
             browser, secondary_url, installed, set_zoom,
-        )
-        if browser == "edge":
-            installed.verify_hosted_profile(workspace / browser)
+        ))
+        original_export_sha256 = sha256(export)
         window = verify_export(export, urls, home_url, browser, include_zoom)
         source_visits = Counter(server.counts())
         expected_paths = {urlsplit(url).path for url in urls}
         if secondary_url:
             expected_paths.add(urlsplit(secondary_url).path)
         assert_equal(set(source_visits), expected_paths, "Pages requested by the source browser")
+        tab_count = len(window["tabs"])
         print(f"PASS  {browser} downloaded a companion export for three loopback tabs and preferences",
               flush=True)
 
@@ -363,6 +424,7 @@ def run(exe, out, timeout, observe, browser="chromium"):
             astra.click_task(welcome, CHOOSE_FILE)
             astra.choose_export(export)
             select = astra.dialog(SELECT_TITLE)
+            request_from_source(source_page, server, urls[-1], SOURCE_PREVIEW_PATH, timeout)
             brand = installed.LABEL if installed else CHROME.LABEL
             expected_source = f"Source: {brand} · Astra test profile"
             labels = [astra.edit_text(child) for child in astra.owned_windows(select)
@@ -371,14 +433,14 @@ def run(exe, out, timeout, observe, browser="chromium"):
                 raise SmokeFailure("The Astra preview did not identify the expected source browser and profile")
             workspace_label = astra.category(select, WORKSPACE, initially_checked=True)
             assert_equal(astra.edit_text(workspace_label).replace("&", ""),
-                         "Workspace · 3 tabs, 1 windows, 1 groups", "Astra workspace preview")
+                         f"Workspace · {tab_count} tabs, 1 windows, 1 groups", "Astra workspace preview")
             home = urlsplit(home_url)
             preferences = [
                 (SEARCH_ENGINE, "search engine", TEST_SEARCH_ENGINE),
                 (HOME_PAGE, "home page", f"{home.scheme}://{home.netloc}"),
             ]
             imported_report = [
-                "Window 1 · 3 tabs, 1 group, 1 pinned, 1 muted",
+                f"Window 1 · {tab_count} tabs, 1 group, 1 pinned, 1 muted",
                 f"Default search engine · {TEST_SEARCH_ENGINE} · Applied",
                 "Home page · Applied",
             ]
@@ -412,18 +474,29 @@ def run(exe, out, timeout, observe, browser="chromium"):
             else:
                 assert_equal(imported_default_zoom, initial_settings["default_zoom"], "Unselected Astra zoom")
             time.sleep(observe)
+            request_from_source(source_page, server, urls[-1], SOURCE_IMPORTED_PATH, timeout)
+            astra.ensure_running()
+            source_visits.update((SOURCE_PREVIEW_PATH, SOURCE_IMPORTED_PATH))
             astra_visits = Counter(server.counts()) - source_visits
             assert_equal(set(astra_visits), {active_path}, "Pages requested by Astra after import")
         finally:
             astra.cleanup()
 
-        print("PASS  Astra saved the tab layout and opted-in preferences, and loaded only the active tab",
+        source_lifetime.close()
+        if browser == "edge":
+            installed.verify_hosted_profile(workspace / browser)
+
+        if sha256(export) != original_export_sha256:
+            raise SmokeFailure("Astra changed the source export file during import")
+        print("PASS  Astra saved the export and loaded only the active tab while the source stayed open",
               flush=True)
         return {
             **source,
             "export": export.name,
-            "export_sha256": sha256(export),
-            "tabs": len(urls),
+            "export_sha256": original_export_sha256,
+            "source_export_bytes_unchanged_after_import": True,
+            "tabs": tab_count,
+            **({"native_edge_tab_transferred": True} if browser == "edge" else {}),
             "source_profile_label": "Astra test profile",
             "selected_source_windows": 1,
             "source_window_bounds": window["bounds"],
@@ -431,6 +504,9 @@ def run(exe, out, timeout, observe, browser="chromium"):
             "imported_search_engine": imported_search_engine,
             "imported_home_page": imported_home_page,
             "imported_default_zoom_factor": imported_default_zoom,
+            "source_remained_open_during_import": True,
+            "source_request_during_preview": SOURCE_PREVIEW_PATH,
+            "source_request_after_import": SOURCE_IMPORTED_PATH,
             "source_requests_by_path": dict(source_visits),
             **({"chromium_requests_by_path": dict(source_visits)} if browser == "chromium" else {}),
             "imported_preference_categories": [description for _, description, _ in preferences],

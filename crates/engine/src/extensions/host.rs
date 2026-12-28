@@ -381,11 +381,8 @@ fn configure(
             return Err(E_ACCESSDENIED.into());
         }
         crate::launch_policy::check_broker(&core)?;
-        if !crate::reputation_checks_required(&core)? {
-            return Err(E_ACCESSDENIED.into());
-        }
 
-        let settings = core.Settings()?.cast::<ICoreWebView2Settings6>()?;
+        let settings = crate::security::reputation::settings(&core)?;
         settings.SetAreHostObjectsAllowed(false)?;
         settings.SetIsWebMessageEnabled(false)?;
         settings.SetAreDefaultScriptDialogsEnabled(false)?;
@@ -406,6 +403,7 @@ fn configure(
         if host_objects.as_bool() || messages.as_bool() {
             return Err(E_ACCESSDENIED.into());
         }
+        crate::security::reputation::require(&settings)?;
 
         install_navigation(session, &core, extension)?;
         install_restrictions(session, &core, controller)?;

@@ -18,7 +18,14 @@ use windows_sys::Win32::UI::Controls::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-pub const PRIVACY_NOTICE: &str = "Astra uses Microsoft Defender SmartScreen to help protect you from unsafe sites and downloads. SmartScreen collects and sends information about the websites and downloads it checks to Microsoft. WebView2 also collects required diagnostic data. You can control optional diagnostic data in Windows Settings under Privacy & security, then Diagnostics & feedback. See https://privacy.microsoft.com/privacystatement and https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/data-privacy.";
+pub const PRIVACY_NOTICE: &str = "Astra has no usage analytics or crash upload service.\n\n\
+    Microsoft WebView2 sends required diagnostic data. To manage optional diagnostic data, \
+    search Windows Settings for Diagnostics & feedback. Astra asks WebView2 to disable its \
+    default crash uploads. Local crash dumps may contain private data.\n\n\
+    Microsoft Defender SmartScreen helps protect you from unsafe sites and downloads. \
+    It sends information about the sites and downloads it checks to Microsoft.\n\n\
+    https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/data-privacy\n\
+    https://privacy.microsoft.com/privacystatement";
 
 const TABS: u16 = 100;
 const THEME: u16 = 110;
@@ -284,11 +291,7 @@ fn layout() -> Template {
         "Save and clear browsing data…",
         [23, 78, 132, 18],
     );
-    form.button(
-        PRIVACY_DETAILS,
-        "WebView2 privacy details…",
-        [164, 78, 132, 18],
-    );
+    form.button(PRIVACY_DETAILS, "Privacy details…", [164, 78, 132, 18]);
     form.checkbox(
         EXTENSIONS,
         "Enable browser extensions (restart required)",
@@ -790,7 +793,9 @@ unsafe fn update_shortcut(hwnd: HWND, state: &RefCell<Editor>, reset: bool) {
         return;
     };
     let mut settings = state.borrow().settings.clone();
-    let mut initial = shortcuts::effective(id, &settings).unwrap_or_default();
+    let mut initial = shortcuts::effective(id, &settings)
+        .filter(|binding| shortcuts::validate(id, binding))
+        .unwrap_or_default();
     if !reset {
         loop {
             let prompt = format!("{label}\n\nEnter a shortcut such as Ctrl+Shift+Y. Enter Disabled to remove its binding.");
@@ -1068,7 +1073,7 @@ unsafe extern "system" fn dialog_proc(
                 (CLEAR_DATA, 0) => save(hwnd, state, Some(Action::ClearData)),
                 (POPUP_EXCEPTIONS, 0) => edit_popup_exceptions(hwnd, state),
                 (PRIVACY_DETAILS, 0) => {
-                    dialog::info(hwnd, "WebView2 privacy details", PRIVACY_NOTICE)
+                    dialog::info(hwnd, "Privacy and diagnostics", PRIVACY_NOTICE)
                 }
                 (MANAGE_EXTENSIONS, 0) => save(hwnd, state, Some(Action::Extensions)),
                 (IMPORT_FILTER_LIST, 0) => import_filter_list(hwnd),

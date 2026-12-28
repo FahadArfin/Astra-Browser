@@ -300,9 +300,11 @@ def exercise(job, server, wheel, report):
     result = report["sample"] = wait_for_event(job, server, "done", 3)
     check_sample(initial, result)
     expected_title = f"{TITLE} {result['cards']} — Astra"
-    if not runner.wait_for(lambda: job.owned_title(frame) == expected_title, 1):
-        raise SmokeFailure("Astra's selected window did not show the appended feed title")
+    expected_address = f"http://127.0.0.1:{server.server_port}/?cursor={result['cards']}"
+    if not runner.wait_for(lambda: browser.state(frame) == (expected_title, expected_address), 1):
+        raise SmokeFailure("Astra's selected window did not show the final feed title and address")
     report["final_window_title"] = expected_title
+    report["final_window_address"] = expected_address
 
 
 def run(exe, report):

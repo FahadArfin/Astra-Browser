@@ -3,7 +3,14 @@ use model::{navigation, Session, Tab, Window};
 use std::ptr::null_mut;
 use ui::dialog;
 
-pub(super) fn choose(session: &mut Session) -> Result<(), String> {
+pub(super) fn restore(session: &mut Session, interactive: bool) -> Result<(), String> {
+    if !interactive {
+        // With no startup prompt, keep saved pages paused until selected.
+        // Eagerly restoring the last active pages can repeat the same crash.
+        pause_except(session, None);
+        return Ok(());
+    }
+
     let windows = session.windows.len();
     let tabs: usize = session.windows.iter().map(|w| w.tabs.len()).sum();
     let mut labels = vec![
@@ -125,8 +132,17 @@ mod tests {
             .unwrap()
             .url
             .is_empty());
-        pause_except(&mut session, None);
-        pause_except(&mut session, None);
+        restore(&mut session, false).unwrap();
+        let paused_ids: Vec<_> = session.windows.iter().map(|window| window.active).collect();
+        restore(&mut session, false).unwrap();
+        assert_eq!(
+            session
+                .windows
+                .iter()
+                .map(|window| window.active)
+                .collect::<Vec<_>>(),
+            paused_ids
+        );
         assert!(session
             .windows
             .iter()

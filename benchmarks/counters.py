@@ -20,6 +20,7 @@ METRIC_FIELDS = (
     "private_commit_bytes",
     "private_commit_processes_sampled",
     "unique_tree_ws_bytes",
+    "unique_tree_ws_lower_bound_bytes",
     "dedicated_vram_bytes",
     "dedicated_vram_lower_bound_bytes",
     "shared_gpu_memory_bytes",
@@ -52,7 +53,7 @@ _GPU_PID_PATTERN = re.compile(r"pid_(?P<pid>\d+)_", re.IGNORECASE)
 _GPU_ADAPTER_PATTERN = r"luid_0x[0-9a-f]+_0x[0-9a-f]+_phys_\d+"
 _GPU_ENGINE_PATTERN = re.compile(
     _GPU_PID_PATTERN.pattern
-    + rf"(?P<engine>{_GPU_ADAPTER_PATTERN}_eng_\d+)_engtype_(?P<kind>[^#]+)(?:#\d+)?",
+    + rf"(?P<engine>(?P<adapter>{_GPU_ADAPTER_PATTERN})_eng_\d+)_engtype_(?P<kind>[^#]+)(?:#\d+)?",
     re.IGNORECASE,
 )
 _GPU_MEMORY_PATTERN = re.compile(
@@ -104,25 +105,30 @@ def _gpu_memory(rows: CounterRows | None, pids: set[int]) -> tuple[Metric, Metri
     """Return exact bytes if known, and a lower bound without shared-page duplication."""
     if rows is None:
         return None, None
-    usage = []
+    lower_bound = 0
+    positive_instances = 0
     known_instance_seen = False
+    incomplete = False
     for name, size in rows:
         match = _GPU_MEMORY_PATTERN.fullmatch(name)
         if match is None:
             if _owned_pid(name, pids):
-                return None, None
+                incomplete = True
             continue
         known_instance_seen = known_instance_seen or size is not None
         if int(match["pid"]) not in pids:
             continue
         if size is None:
-            return None, None
-        if size > 0:
-            usage.append(size)
+            incomplete = True
+        elif size > 0:
+            positive_instances += 1
+            lower_bound = max(lower_bound, size)
     if not known_instance_seen:
         return None, None
-    lower_bound = max(usage, default=0)
-    return (lower_bound if len(usage) <= 1 else None), lower_bound
+    if incomplete:
+        # A proven positive owned reading still bounds the total from below.
+        return None, lower_bound if lower_bound > 0 else None
+    return (lower_bound if positive_instances <= 1 else None), lower_bound
 
 
 def _gpu_utilization(rows: CounterRows | None, pids: set[int]) -> dict[str, Metric]:
@@ -133,6 +139,8 @@ def _gpu_utilization(rows: CounterRows | None, pids: set[int]) -> dict[str, Metr
     usage: dict[str, dict[str, float]] = {key: {} for key in _ENGINE_METRICS}
     available = set()
     incomplete = set()
+    owned_adapters = set()
+    decoder_adapters = set()
     for name, percent in rows:
         match = _GPU_ENGINE_PATTERN.fullmatch(name)
         if match is None:
@@ -141,9 +149,12 @@ def _gpu_utilization(rows: CounterRows | None, pids: set[int]) -> dict[str, Metr
             continue
 
         categories = [_GPU_ENGINE]
+        adapter = match["adapter"].casefold()
         kind = re.sub(r"[\s_-]+", "", match["kind"].casefold())
         if re.fullmatch(r"videodecode\d*", kind):
             categories.append(_VIDEO_DECODE_ENGINE)
+            if percent is not None:
+                decoder_adapters.add(adapter)
         elif re.fullmatch(r"videocodec(?:engine)?\d*", kind):
             # Some WDDM drivers, including AMD's RX 9070 XT, expose a combined codec engine.
             categories.append(_VIDEO_CODEC_ENGINE)
@@ -152,6 +163,7 @@ def _gpu_utilization(rows: CounterRows | None, pids: set[int]) -> dict[str, Metr
             available.update(categories)
         if int(match["pid"]) not in pids:
             continue
+        owned_adapters.add(adapter)
         if percent is None:
             incomplete.update(categories)
             continue
@@ -160,6 +172,10 @@ def _gpu_utilization(rows: CounterRows | None, pids: set[int]) -> dict[str, Metr
         for category in categories:
             engines = usage[category]
             engines[engine] = engines.get(engine, 0.0) + percent
+
+    # Decode-only coverage on one adapter does not imply coverage on another.
+    if not owned_adapters.issubset(decoder_adapters):
+        incomplete.add(_VIDEO_DECODE_ENGINE)
 
     return {
         category: min(100.0, max(usage[category].values(), default=0.0))
@@ -170,10 +186,10 @@ def _gpu_utilization(rows: CounterRows | None, pids: set[int]) -> dict[str, Metr
 
 
 def _gpu_3d_utilization(rows: CounterRows | None, pids: set[int]) -> Metric:
-    """Return the busiest valid 3D engine instance among these processes."""
+    """Return the busiest 3D engine's combined utilization by these processes."""
     if rows is None:
         return None
-    peak = None
+    engines: dict[str, float] = {}
     for name, percent in rows:
         match = _GPU_ENGINE_PATTERN.fullmatch(name)
         if not match or int(match["pid"]) not in pids:
@@ -183,8 +199,9 @@ def _gpu_3d_utilization(rows: CounterRows | None, pids: set[int]) -> Metric:
             continue
         if percent is None or percent > 100:
             return None
-        peak = percent if peak is None else max(peak, percent)
-    return peak
+        engine = match["engine"].casefold()
+        engines[engine] = engines.get(engine, 0.0) + percent
+    return min(100.0, max(engines.values())) if engines else None
 
 
 def _sum_complete(values: Iterable[int | None]) -> int | None:
@@ -333,6 +350,10 @@ class WindowsMetrics:
         self._kernel.OpenProcess.restype = wintypes.HANDLE
         self._kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
         self._kernel.CloseHandle.restype = wintypes.BOOL
+        self._kernel.IsProcessInJob.argtypes = (
+            wintypes.HANDLE, wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL)
+        )
+        self._kernel.IsProcessInJob.restype = wintypes.BOOL
         self._kernel.K32GetProcessMemoryInfo.argtypes = (
             wintypes.HANDLE,
             ctypes.c_void_p,
@@ -350,11 +371,19 @@ class WindowsMetrics:
     def close(self) -> None:
         self._gpu.close()
 
-    def _process_memory(self, pid: int) -> tuple[int | None, int | None]:
+    def _process_memory(
+        self, pid: int, job_handle: int | None
+    ) -> tuple[int | None, int | None]:
         process = self._kernel.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
         if not process:
             return None, None
         try:
+            if job_handle is not None:
+                # The PID list can race with exit and reuse before OpenProcess.
+                member = wintypes.BOOL()
+                checked = self._kernel.IsProcessInJob(process, job_handle, ctypes.byref(member))
+                if not checked or not member.value:
+                    return None, None
             read = self._kernel.K32GetProcessMemoryInfo
             extended = _ProcessMemoryCountersEx2()
             extended.cb = ctypes.sizeof(extended)
@@ -372,10 +401,12 @@ class WindowsMetrics:
 
     def sample(
         self, pids: Iterable[int], *, graphics_pids: Iterable[int] | None = None,
+        job_handle: int | None = None,
     ) -> dict[str, Metric]:
-        """Sample each distinct PID and leave incomplete process-tree totals blank."""
+        """Sample distinct PIDs, verifying memory-counter job membership when supplied."""
         owned_pids = set(pids)
-        memory = [self._process_memory(pid) for pid in sorted(owned_pids)]
+        memory = [self._process_memory(pid, job_handle) for pid in sorted(owned_pids)]
+        private_working_sets = [private_ws for private_ws, _ in memory if private_ws is not None]
         gpu = (
             self._gpu.sample(owned_pids)
             if graphics_pids is None
@@ -384,10 +415,11 @@ class WindowsMetrics:
         return {
             "process_count": len(owned_pids),
             "private_ws_bytes": _sum_complete(private_ws for private_ws, _ in memory),
-            "private_ws_processes_sampled": sum(private_ws is not None for private_ws, _ in memory),
+            "private_ws_processes_sampled": len(private_working_sets),
             "private_commit_bytes": _sum_complete(commit for _, commit in memory),
             "private_commit_processes_sampled": sum(commit is not None for _, commit in memory),
             # Process working sets do not identify physical pages shared across PIDs.
             "unique_tree_ws_bytes": None,
+            "unique_tree_ws_lower_bound_bytes": sum(private_working_sets) if private_working_sets else None,
             **gpu,
         }

@@ -1,5 +1,5 @@
 use crate::{DocumentStamp, View};
-use model::{navigation, player};
+use model::{navigation, player, youtube};
 use std::rc::Rc;
 use webview2_com::{
     take_pwstr, ContextMenuRequestedEventHandler, CustomItemSelectedEventHandler,
@@ -9,7 +9,9 @@ use windows::core::{w, Interface, Result, BOOL, PCWSTR, PWSTR};
 
 pub enum Command {
     CopyClean(String),
+    OpenClassicReddit(String),
     OpenVideo(String),
+    EstimatedDislikes(youtube::VideoId),
 }
 
 /// Register once per ordinary view. The callback must enqueue the request and
@@ -17,6 +19,7 @@ pub enum Command {
 pub fn register(
     view: &View,
     allow_video: bool,
+    classic_reddit: fn(&str) -> Option<String>,
     callback: impl Fn(Command, DocumentStamp) + 'static,
 ) {
     let Ok(core) = view.core.cast::<ICoreWebView2_11>() else {
@@ -45,7 +48,8 @@ pub fn register(
             revision: current.revision.get(),
         };
         if stamp.is_current() {
-            let _ = append_link_commands(&core, &args, stamp, allow_video, &callback);
+            let _ =
+                append_link_commands(&core, &args, stamp, allow_video, classic_reddit, &callback);
         }
         Ok(())
     }));
@@ -59,6 +63,7 @@ fn append_link_commands(
     args: &ICoreWebView2ContextMenuRequestedEventArgs,
     stamp: DocumentStamp,
     allow_video: bool,
+    classic_reddit: fn(&str) -> Option<String>,
     callback: &Rc<impl Fn(Command, DocumentStamp) + 'static>,
 ) -> Result<()> {
     // WebView2 supplies all menu targets and owns the menu display on this STA.
@@ -91,6 +96,17 @@ fn append_link_commands(
             .cast::<ICoreWebView2Environment9>()?;
 
         let index = after_copy_link(&menu)?;
+        if let Some(video) = youtube::video_id(&uri) {
+            let _ = insert_command(
+                &menu,
+                &env,
+                index,
+                w!("Estimated YouTube dislikes…"),
+                Command::EstimatedDislikes(video),
+                stamp.clone(),
+                callback,
+            );
+        }
         if let Some(website) = allow_video.then(|| player::focused_website(&uri)).flatten() {
             let _ = insert_command(
                 &menu,
@@ -98,6 +114,17 @@ fn append_link_commands(
                 index,
                 w!("Open video in WebRust2…"),
                 Command::OpenVideo(website),
+                stamp.clone(),
+                callback,
+            );
+        }
+        if let Some(url) = classic_reddit(&uri) {
+            let _ = insert_command(
+                &menu,
+                &env,
+                index,
+                w!("Open link in Old Reddit"),
+                Command::OpenClassicReddit(url),
                 stamp.clone(),
                 callback,
             );

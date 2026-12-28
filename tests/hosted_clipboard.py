@@ -1,0 +1,75 @@
+"""Fail-closed admission for clipboard fixtures on the hosted Windows VM."""
+
+import ctypes
+from ctypes import wintypes as w
+import hashlib
+import os
+from pathlib import Path
+import re
+import subprocess
+
+from smoke import SmokeFailure, bind, win_error
+
+
+HOSTED_CLIPBOARD = "github-hosted-vm"
+REPOSITORY = "FahadArfin/Astra-Browser"
+WORKFLOW = f"{REPOSITORY}/.github/workflows/windows-desktop.yml@refs/heads/main"
+EXPECTED_RUNNER = {
+    "GITHUB_ACTIONS": "true",
+    "GITHUB_EVENT_NAME": "workflow_dispatch",
+    "GITHUB_REPOSITORY": REPOSITORY,
+    "GITHUB_REF": "refs/heads/main",
+    "GITHUB_WORKFLOW_REF": WORKFLOW,
+    "GITHUB_JOB": "desktop",
+    "RUNNER_ENVIRONMENT": "github-hosted",
+    "RUNNER_OS": "Windows",
+    "RUNNER_ARCH": "X64",
+    "ImageOS": "win22",
+    "ASTRA_DESKTOP_SCOPE": "clipboard",
+}
+
+
+def valid_runner_context(env):
+    commit = env.get("GITHUB_SHA", "")
+    return (
+        all(env.get(key) == value for key, value in EXPECTED_RUNNER.items())
+        and re.fullmatch(r"[1-9][0-9]{0,17}", env.get("GITHUB_RUN_ID", "")) is not None
+        and re.fullmatch(r"[0-9a-f]{40}", commit) is not None
+        and env.get("GITHUB_WORKFLOW_SHA") == commit
+        and re.fullmatch(r"[0-9a-f]{64}", env.get("ASTRA_BUILD_SHA256", "")) is not None
+    )
+
+
+def require_hosted_candidate(candidate):
+    if os.name != "nt" or ctypes.sizeof(w.HANDLE) != 8 or not valid_runner_context(os.environ):
+        raise SmokeFailure("Hosted clipboard requires the public Windows 2022 workflow on main")
+    workspace = Path(os.environ.get("GITHUB_WORKSPACE", "")).resolve(strict=True)
+    if workspace != Path(__file__).resolve().parents[1] or candidate != workspace / "candidate" / "astra.exe":
+        raise SmokeFailure("Hosted clipboard requires the exact workflow candidate")
+    with candidate.open("rb") as executable:
+        if hashlib.file_digest(executable, "sha256").hexdigest() != os.environ["ASTRA_BUILD_SHA256"]:
+            raise SmokeFailure("The hosted clipboard candidate changed after download")
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    system_dir = bind(kernel, "GetSystemDirectoryW", w.UINT, w.LPWSTR, w.UINT)
+    path = ctypes.create_unicode_buffer(260)
+    if not 0 < system_dir(path, len(path)) < len(path):
+        raise win_error("GetSystemDirectoryW")
+    powershell = Path(path.value) / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    # Confirm the physical runtime context independently of process environment variables.
+    probe = r"""
+$ErrorActionPreference = 'Stop'
+$machine = Get-CimInstance Win32_ComputerSystem
+$os = Get-CimInstance Win32_OperatingSystem
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+if ($machine.Manufacturer -cne 'Microsoft Corporation' -or $machine.Model -cne 'Virtual Machine' -or
+    $machine.PartOfDomain -or $os.BuildNumber -cne '20348' -or $os.ProductType -ne 3 -or
+    $identity.Name -ine "$($machine.Name)\runneradmin") { exit 1 }
+"""
+    result = subprocess.run(
+        [str(powershell), "-NoProfile", "-NonInteractive", "-Command", probe],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        timeout=10, check=False,
+    )
+    if result.returncode != 0:
+        raise SmokeFailure("Hosted clipboard requires the dedicated unjoined Windows Server 2022 VM account")

@@ -4,6 +4,7 @@ import argparse
 from collections import Counter
 import ctypes
 from ctypes import wintypes
+from functools import partial
 import hashlib
 import json
 from pathlib import Path
@@ -15,6 +16,8 @@ import winreg
 
 from chrome_icon_probe import verify_chrome_icons
 from isolated_checks import check_desktop
+from local_suggestions import Omnibox, VK_DOWN
+from msaa_live import ROLE_LIST_ITEM, ROLE_PAGE_TAB, STATE_SELECTED, client_for
 from performance_settings import CB_ERR, CB_SELECTSTRING, SETTINGS_TITLE, START_FRESH, SettingsBrowser
 from smoke import (
     PW_RENDERFULLCONTENT, Smoke, SmokeFailure, WM_CLOSE, WM_SETTEXT, bind, loopback_fixture, win_error,
@@ -39,6 +42,8 @@ SPI_GETHIGHCONTRAST = 0x0042
 HCF_HIGHCONTRASTON = 1
 COLOR_WINDOW = 5
 COLOR_WINDOWTEXT = 8
+COLOR_HIGHLIGHT = 13
+COLOR_HIGHLIGHTTEXT = 14
 PW_CLIENTONLY = 1
 EM_POSFROMCHAR = 0x00D6
 ADDRESS_FONT_PREFIX = "|||"
@@ -68,6 +73,8 @@ def windows_appearance(user):
             "contrast": True,
             "window_rgb": system_rgb(COLOR_WINDOW),
             "window_text_rgb": system_rgb(COLOR_WINDOWTEXT),
+            "highlight_rgb": system_rgb(COLOR_HIGHLIGHT),
+            "highlight_text_rgb": system_rgb(COLOR_HIGHLIGHTTEXT),
         }
     registry_path = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
     try:
@@ -326,11 +333,60 @@ def verify_address_typography(smoke, title, edit, report):
     check["matching_references"] = matches
 
 
+def selected_tab_bounds(smoke, title):
+    with client_for(smoke, title.frame) as client:
+        selected = [
+            client.location(child) for child in client.children()
+            if client.integer(13, "accRole", child) == ROLE_PAGE_TAB
+            and client.integer(14, "accState", child) & STATE_SELECTED
+        ]
+    assert_equal(len(selected), 1, "Number of selected native tabs")
+    screen_x, screen_y, width, height = selected[0]
+    frame_x, frame_y, _, _ = title.bounds(title.frame)
+    inset = title.px(5)
+    left = screen_x - frame_x
+    top = screen_y - frame_y
+    return (left + inset, top + inset, left + width - inset, top + height - inset)
+
+
+def measure_contrast_tab(image, area, windows):
+    left, top, right, bottom = area
+    if not (0 <= left < right <= image.width and 0 <= top < bottom <= image.height):
+        raise SmokeFailure(f"Selected tab crop is outside the browser capture: {area}")
+    paper = tuple(windows["highlight_rgb"])
+    ink = tuple(windows["highlight_text_rgb"])
+    counts = Counter(pixel(image, x, y) for y in range(top, bottom) for x in range(left, right))
+    total = counts.total()
+    background = counts[paper]
+    # GDI may antialias the glyphs. Require near-foreground samples in all
+    # three channels so that an unrelated hue cannot supply the missing ink.
+    foreground = sum(
+        count for color, count in counts.items()
+        if all(abs(value - target) * 100 <= max(100, abs(target - base) * 17)
+               for value, target, base in zip(color, ink, paper))
+    )
+    distinguishable = (
+        paper != tuple(windows["window_rgb"])
+        and max(abs(target - base) for target, base in zip(ink, paper)) >= 16
+    )
+    return {
+        "crop": area,
+        "highlight_rgb": paper,
+        "highlight_text_rgb": ink,
+        "dominant_rgb": counts.most_common(1)[0][0],
+        "highlight_pixels": background,
+        "highlight_text_core_pixels": foreground,
+        "total_pixels": total,
+        "system_colors_distinguishable": distinguishable,
+        "passed": distinguishable and background * 2 > total and foreground >= 3,
+    }
+
+
 def capture(smoke, title, edit, name, theme, windows, *, expect_accent=True,
-            during_resize=False, check_rounding=None):
+            during_resize=False, check_rounding=None, check_contrast_tab=False):
     attempts = {}
 
-    def inspect(image, state, flags):
+    def inspect(image, state, flags, tab_area):
         if [image.width, image.height] != state["window_size"]:
             return None
         # The caption grip may expose system material. Sample the solid gutter
@@ -364,6 +420,9 @@ def capture(smoke, title, edit, name, theme, windows, *, expect_accent=True,
             correct = correct and all(control["passed"] for control in corners.values())
         elif check_rounding:
             result["rounded_chrome"] = {"status": "unverified", "reason": "Windows contrast theme is active"}
+        if tab_area:
+            result["contrast_selected_tab"] = measure_contrast_tab(image, tab_area, windows)
+            correct = correct and result["contrast_selected_tab"]["passed"]
         attempts[flags] = image, result
         if correct and all(count >= 2 for count in glyph_colors.values()):
             return image, result
@@ -373,6 +432,7 @@ def capture(smoke, title, edit, name, theme, windows, *, expect_accent=True,
         state = geometry(smoke, title, edit, during_resize=during_resize)
         if not state:
             return None
+        tab_area = selected_tab_bounds(smoke, title) if check_contrast_tab and not during_resize else None
         capture_error = None
         for flags in (PW_RENDERFULLCONTENT, 0):
             try:
@@ -380,7 +440,7 @@ def capture(smoke, title, edit, name, theme, windows, *, expect_accent=True,
             except OSError as error:
                 capture_error = error
                 continue
-            if result := inspect(image, state, flags):
+            if result := inspect(image, state, flags, tab_area):
                 return result
         if not attempts and capture_error:
             raise capture_error
@@ -458,6 +518,79 @@ def verify_contrast_address_hint(smoke, title, edit, windows, report):
     result.update(status="verified", screenshot=screenshot, print_window_flags=flags)
 
 
+def measure_suggestion_row(image, area, paper, ink):
+    left, top, right, bottom = area
+    if not (0 <= left < right <= image.width and 0 <= top < bottom <= image.height):
+        raise SmokeFailure(f"Suggestion row crop is outside the popup capture: {area}")
+    paper, ink = tuple(paper), tuple(ink)
+    separation = [abs(target - base) for target, base in zip(ink, paper)]
+    background = 0
+    foreground = [0, 0]
+    for y in range(top, bottom):
+        for x in range(left, right):
+            color = pixel(image, x, y)
+            if color == paper:
+                background += 1
+            elif all(abs(value - target) * 100 <= max(100, distance * 17)
+                     for value, target, distance in zip(color, ink, separation)):
+                foreground[int(y >= (top + bottom) // 2)] += 1
+    total = (right - left) * (bottom - top)
+    return {
+        "crop": area,
+        "expected_fill_rgb": paper,
+        "expected_text_rgb": ink,
+        "fill_pixels": background,
+        "upper_and_lower_text_core_pixels": foreground,
+        "total_pixels": total,
+        "passed": max(separation) >= 16 and background * 2 > total and min(foreground) >= 3,
+    }
+
+
+def verify_contrast_suggestions(smoke, isolated, title, windows, report):
+    if windows["window_rgb"] == windows["highlight_rgb"]:
+        raise SmokeFailure("The Windows palette cannot distinguish selected suggestion fill")
+    browser = smoke.browser
+    omnibox = Omnibox(smoke, title.frame)
+    query = "contrast palette fixture"
+    origin_x, origin_y, _, _ = omnibox.show(query)
+    popup = omnibox.popup()
+    if popup is None:
+        raise SmokeFailure("The owned Astra suggestions popup closed before capture")
+    isolated.window_thread(browser, popup)
+    evidence = report["contrast_suggestions"] = {"status": "unverified"}
+    with client_for(smoke, popup) as client:
+        assert_equal(client.owner(), popup, "Accessible lookup for the suggestions popup")
+        row = 1  # The unused phrase has only its search-provider fallback.
+        assert_equal(client.integer(13, "accRole", row), ROLE_LIST_ITEM, "Suggestion row role")
+        evidence["row"] = client.name(row)
+        if not evidence["row"].endswith(query):
+            raise SmokeFailure(f"Unexpected fixture suggestion: {evidence['row']!r}")
+        x, y, width, height = client.location(row)
+        x, y = x - origin_x, y - origin_y
+        inset = title.px(4)
+        area = x + inset, y + inset, x + width - inset, y + height - inset
+
+        def verify_state(name, selected, paper, ink):
+            def painted():
+                state = client.integer(14, "accState", row)
+                if bool(state & STATE_SELECTED) != selected or not omnibox.focused():
+                    return None
+                image = browser.capture(popup, PW_CLIENTONLY)
+                result = evidence[name] = measure_suggestion_row(image, area, paper, ink)
+                return image if result["passed"] else None
+
+            image = smoke.wait(f"contrast suggestion pixels for the {name} row", painted)
+            screenshot = f"contrast-suggestions-{name}.png"
+            image.save(smoke.args.out / screenshot)
+            evidence[name]["screenshot"] = screenshot
+
+        verify_state("unselected", False, windows["window_rgb"], windows["window_text_rgb"])
+        browser.key(omnibox.edit, VK_DOWN)
+        verify_state("selected", True, windows["highlight_rgb"], windows["highlight_text_rgb"])
+    omnibox.dismiss()
+    evidence["status"] = "verified"
+
+
 def exercise(smoke, isolated, database, report):
     browser = smoke.browser
     setup = browser.dialog("Astra setup")
@@ -471,15 +604,23 @@ def exercise(smoke, isolated, database, report):
     wide = title.px(1000), title.px(680)
     resize(smoke, frame, *wide)
 
-    windows = report["windows_appearance"] = windows_appearance(isolated.user)
+    windows = windows_appearance(isolated.user)
+    if smoke.args.require_high_contrast:
+        assert_equal(windows, report["windows_appearance"], "Windows contrast palette at startup")
+    report["windows_appearance"] = windows
+    capture_case = partial(
+        capture, smoke, title, edit, windows=windows, check_contrast_tab=smoke.args.require_high_contrast,
+    )
     report["dpi"] = title.dpi
     system_theme = windows.get("app_theme", "contrast")
     cases = report["captures"] = {}
-    baseline = cases["system_before"] = capture(
-        smoke, title, edit, "system-before", system_theme, windows,
+    baseline = cases["system_before"] = capture_case(
+        "system-before", system_theme,
         expect_accent=False, check_rounding="regular",
     )
     verify_contrast_address_hint(smoke, title, edit, windows, report)
+    if smoke.args.require_high_contrast:
+        assert_equal(report["contrast_address_hint"]["status"], "verified", "High contrast address hint")
     verify_address_typography(smoke, title, edit, report)
 
     dialog = browser.settings(isolated)
@@ -489,8 +630,8 @@ def exercise(smoke, isolated, database, report):
         browser.select_theme(dialog, theme)
         browser.save(dialog)
         palette = theme.lower()
-        regular = cases[f"{palette}_regular"] = capture(
-            smoke, title, edit, f"{palette}-regular", palette, windows,
+        regular = cases[f"{palette}_regular"] = capture_case(
+            f"{palette}-regular", palette,
             expect_accent=False, check_rounding="regular",
         )
         assert_equal(regular["address_edit_in_client"]["top"],
@@ -510,25 +651,21 @@ def exercise(smoke, isolated, database, report):
         )
 
     smoke.wait("compact address edit to move up within the client", compact_layout)
-    cases["light_compact"] = capture(
-        smoke, title, edit, "light-compact", "light", windows, check_rounding="compact",
-    )
+    cases["light_compact"] = capture_case("light-compact", "light", check_rounding="compact")
     verify_address_typography(smoke, title, edit, cases["light_compact"])
     verify_chrome_icons(smoke, title, cases["light_compact"], windows, report)
 
     dialog = browser.settings(isolated)
     browser.select_theme(dialog, "Dark")
     browser.save(dialog)
-    cases["dark_compact"] = capture(
-        smoke, title, edit, "dark-compact", "dark", windows, check_rounding="compact",
-    )
+    cases["dark_compact"] = capture_case("dark-compact", "dark", check_rounding="compact")
     verify_address_typography(smoke, title, edit, cases["dark_compact"])
     verify_chrome_icons(smoke, title, cases["dark_compact"], windows, report)
 
     dialog = browser.settings(isolated)
     browser.select_theme(dialog, "Follow system")
     browser.save(dialog)
-    cases["system_compact"] = capture(smoke, title, edit, "system-compact", system_theme, windows)
+    cases["system_compact"] = capture_case("system-compact", system_theme)
     verify_address_typography(smoke, title, edit, cases["system_compact"])
     widths = [cases["system_compact"]["address_edit_in_client"]["width"]]
     resize_samples = report["live_resize"] = []
@@ -543,9 +680,7 @@ def exercise(smoke, isolated, database, report):
         for width_dip, height_dip in ((850, 630), (650, 570)):
             resize(smoke, frame, title.px(width_dip), title.px(height_dip))
             widths.append(smoke.wait("address edit to narrow during resize", narrower_address))
-            resize_samples.append(capture(
-                smoke, title, edit, f"resizing-{width_dip}", system_theme, windows, during_resize=True,
-            ))
+            resize_samples.append(capture_case(f"resizing-{width_dip}", system_theme, during_resize=True))
     finally:
         browser.scalar(frame, WM_EXITSIZEMOVE)
     resize(smoke, frame, *wide)
@@ -554,6 +689,8 @@ def exercise(smoke, isolated, database, report):
     restored = smoke.wait("restored native caption geometry", lambda: geometry(smoke, title, edit))
     assert_equal(restored, {key: cases["system_compact"][key] for key in restored}, "Restored chrome geometry")
     report["restored_geometry"] = restored
+    if smoke.args.require_high_contrast:
+        verify_contrast_suggestions(smoke, isolated, title, windows, report)
 
     browser.post(frame, WM_CLOSE)
     assert_equal(browser.process.wait(timeout=smoke.args.timeout), 0, "Astra clean exit")
@@ -571,6 +708,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--require-high-contrast", action="store_true",
+                        help="Require a preconfigured Windows contrast theme and verify the selected tab colors.")
     args = parser.parse_args()
     args.exe, args.out = args.exe.resolve(), args.out.resolve()
     if sys.platform != "win32" or not args.exe.is_file() or args.exe.name.lower() != "astra.exe":
@@ -586,10 +725,13 @@ def main():
         "executable": str(args.exe),
         "sha256": checksum,
         "status": "failed",
+        "require_high_contrast": args.require_high_contrast,
         "scope": (
             "One isolated desktop at its current DPI and Windows appearance. When contrast is active, "
             "pixel checks cover the system palette and address hint, and the picker is verified "
-            "through its control and SQLite. "
+            "through its control and SQLite. The strict contrast case also measures the active tab's "
+            "system selection colors across Astra themes and with a saved custom accent, plus the "
+            "ordinary and keyboard-selected rows of the native suggestions popup. "
             "Address edit character advances are compared with Windows font references at that DPI "
             "in regular and compact density for system, light and dark theme settings. "
             "The resize samples exercise native layout while the sizing state is active. Desktop presentation, "
@@ -597,6 +739,10 @@ def main():
         ),
     }
     try:
+        if args.require_high_contrast:
+            windows = report["windows_appearance"] = windows_appearance(isolated.user)
+            if not windows["contrast"]:
+                raise SmokeFailure("Windows contrast themes are off in this session")
         with disposable_workspace() as workspace, loopback_fixture() as server:
             profile = workspace / "data"
             database = profile / "profiles" / "Default" / "session.sqlite3"
@@ -608,6 +754,10 @@ def main():
                 exercise(smoke, isolated, database, report)
             finally:
                 browser.cleanup()
+        if args.require_high_contrast:
+            assert_equal(
+                windows_appearance(isolated.user), windows, "Windows contrast palette at the end of the check",
+            )
         report["status"] = "passed"
         print("PASS  Native appearance controls, address typography, title bar pixels, compact layout, "
               "and in-progress resize")

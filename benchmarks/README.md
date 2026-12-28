@@ -26,24 +26,27 @@ python -m pip install "websockets>=15,<17"
 
 | Scenario | Workload and verification |
 | --- | --- |
-| `empty` | One inert local blank document with a load beacon, so every browser initializes its web runtime. |
-| `search` | One controlled search form fixture. |
+| `empty` | One inert local blank document with a load beacon, so every browser initializes its web runtime. Each sample must confirm the blank fixture title in the sole visible browser frame owned by the benchmark. |
+| `search` | One loopback search results tab with a fixed query and six preloaded results. Captures the idle results view and checks that the owned window keeps the tab selected. |
 | `five-social` | Five explicit public social pages with repeated tab selection and scrolling. |
-| `ten-mixed` | Ten deterministic feed, documentation, store, and news pages with verified scrolling in the selected fixture and a load beacon from every tab. |
+| `ten-mixed` | Ten deterministic feed, documentation, store, and news pages. Every tab must report loading. The selected page must report a visible frame and repeated scrolling during measurement. |
 | `ten-idle` | The same ten documents, fully loaded and sampled with scripted scrolling disabled. |
 | `thirty-mixed`, `fifty-tabs` | Thirty or fifty loaded mixed fixture tabs. |
 | `hundred-restored`, `session-restore` | Seed and close a disposable profile with 100 or 10 fixture tabs. Relaunch, verify the previously visible tab and logical tab inventory, and count loaded tabs separately. |
 | `twitch-live`, `kick-live` | Explicit public livestream URLs, with playback progression, a live timeline, and the requested resolution verified where exposed. |
-| `youtube-4k60` | Explicit public video URL, verified at 3,840 × 2,160 with a median present rate of at least 55 frames per second. |
-| `live-plus-social`, `simultaneous-streams` | Twitch with active scrolling across five social pages, or concurrent Twitch and Kick playback. |
+| `youtube-1440p60`, `youtube-4k60` | Explicit public video URL. Requires video dimensions of 2,560 × 1,440 or 3,840 × 2,160 respectively, with at least two presented frame-rate samples and a median of at least 55 frames per second. |
+| `live-plus-social` | Twitch with active scrolling across five social pages. |
+| `simultaneous-streams` | Twitch and Kick in separate tabs. Both live players must advance their media clocks and show non-dropped frame progress across at least one shared interval between two measurement samples. |
 | `idle-30m` | Ten loaded fixture tabs sampled for thirty minutes. |
 | `endurance` | One hour of fixture scrolling and repeated tab selection. |
-| `tab-churn` | Repeatedly open a fixture in a new tab, verify its load, and close it. |
-| `memory-recovery` | Open five fixtures that each touch a 32 MiB JavaScript allocation, close them, and track private working-set recovery. |
+| `tab-churn` | Repeatedly open and load a fixture in a new tab, then close it. Astra verifies selection of the new fixture and return to the original tab. Other browsers verify that the new target disappears and the original target remains. |
+| `memory-recovery` | Verify that each of five fixtures reports its retained 32 MiB JavaScript allocation after touching its pages. Close the five tabs, verify the remaining tab, and compare the last three whole-job private working-set samples from each phase. |
 | `cold-start`, `warm-start` | First launch of a new profile, or relaunch with the same disposable profile, origin, and page seeded and stored through a clean exit. The OS file cache remains in its current state. |
-| `fullscreen` | Repeatedly enter and leave fullscreen, verifying changes in the benchmark window's native bounds. |
+| `fullscreen` | Verify at least two complete cycles. Each entry must match the owned window's monitor bounds. Each exit must restore the original native window bounds. |
 
-Use `--social-url` five times for public test pages. Use `--twitch-url`, `--kick-url`, and `--youtube-url` for authorized test content on those services. Network workloads use exact navigated URLs for page and video target checks. Redirects, playback in inaccessible frames, lease expiry, sign-in prompts, autoplay blocks, or missing resolution and live timeline evidence can make a run incomplete. Twitch and Kick default to a required 1,920 × 1,080 resolution and accept `--stream-resolution WIDTHxHEIGHT`. Keep test media, player options, and any site-specific ad treatment consistent across runs.
+Use `--social-url` five times for public test pages. Use `--twitch-url`, `--kick-url`, and `--youtube-url` for authorized test content on those services. Network workloads use exact navigated URLs for page and video target checks. Redirects, playback in inaccessible frames, lease expiry, sign-in prompts, autoplay blocks, or missing resolution and live timeline evidence can make a run incomplete. Twitch and Kick default to a required 1,920 × 1,080 resolution and accept `--stream-resolution WIDTHxHEIGHT`. The YouTube scenario specifies the dimensions the harness must observe. YouTube selects the stream quality. The measured rate comes from video frame callbacks and reflects presentation cadence. Keep test media, player options, and any site-specific ad treatment consistent across runs.
+
+For `live-plus-social`, supply a Twitch URL distinct from all five social URLs. The runner starts on the first social tab and cycles through the five pages in the supplied order. Each operation verifies movement in the named tab's visible top-level document. The manifest records the page's position in the supplied list and the number of pixels moved. Runs without a verified scroll on every page are incomplete.
 
 `--all` includes the thirty-minute and one-hour workloads for every repetition and browser. Use `--timeout` to allow more time for 100-tab setup. `--seconds` allows shorter observations and produces a distinct condition ID. A shortened idle or endurance run remains incomplete for the specified duration.
 
@@ -53,7 +56,9 @@ Use `--social-url` five times for public test pages. Use `--twitch-url`, `--kick
 - Each browser begins suspended and enters a kill-on-close Job Object before its threads resume. Every sample uses that job's live PID list, including renderers, GPU processes, and other in-job helpers. System services and pre-existing browser processes remain outside the measured tree. The harness requests a clean close from owned windows and waits on process handles before removing its verified temporary directory. A directory still locked after retries is recorded in `manifest.json`.
 - The harness verifies outer window dimensions at 1,280 × 800 physical pixels. Browser chrome and the resulting content area can differ by product. `--unoccluded` centers the owned frame in the primary display work area and keeps it above other windows without activating it. Topmost placement has a separate comparison condition. Browser and GPU acceleration settings use their native defaults. Disposable profiles contain no user add-ons, and the Chromium launches disable extensions. Built-in tracking, content protections, and service-specific ads can differ by product.
 - Loopback fixtures use one origin within an invocation with distinct per-run paths. Fresh-profile, warm-profile, and restored-session results have distinct condition IDs. The condition records foreground or background window ownership, the fixture selected in the owned frame's native title, and whether that fixture also reported a visible frame. A change in foreground ownership during sampling makes the run incomplete. The active fixture reports actual scroll movement during the measurement. Idle fixtures do not scroll. The manifest records host hardware and versions, foreground sample counts, actual window bounds, and background browser or development process counts.
-- The measured footprint of an eager fixture workload requires a load beacon from every supplied page. Session restore has a separate contract. It permits lazy background loading and records the verified session tab count and the number of pages that completed loading before sampling. Astra's disposable session database supplies its logical tab inventory.
+- The measured footprint of an eager fixture workload requires a load beacon from every supplied page. Session restore has a separate contract. It permits lazy background loading and records the verified session tab count and the number of unique fixture pages that reported a load by the start and the final sample. A change in that count makes the footprint run incomplete. Astra's disposable session database supplies its logical tab inventory.
+
+For `ten-mixed`, the manifest records each scrolling fixture's beacon count and longest interval between measurement boundaries or scroll receipts. A comparable run requires at least two scroll beacons from the originally selected fixture, no scroll beacons from other fixtures, and a longest interval of at most two seconds. The condition ID includes this scroll rule.
 
 ## Metrics and output
 
@@ -64,11 +69,17 @@ Use `--social-url` five times for public test pages. Use `--twitch-url`, `--kick
 | `run_metrics.csv` | Per-run medians and observed peaks with units and status. |
 | `summary.csv`, `report.html` | Median of comparable run medians, highest observed run peak, and charts. |
 
-CPU time comes from Job Object totals, including owned processes that exit between samples. CPU percentage divides by the machine's logical CPU count. The manifest separates process identity and job membership from the sampled performance values. Private working set and private commit sum nonshared process quantities. Windows process counters lack a unique physical total for shared-plus-private process-tree pages, so `unique_tree_ws_bytes` is blank. A brief PID exit can also leave a memory sample blank when whole-tree coverage is incomplete.
+CPU time comes from Job Object totals, including owned processes that exit between samples. CPU percentage divides by the machine's logical CPU count. The manifest separates process identity and job membership from the sampled performance values. Private working set and private commit sum nonshared process quantities. The memory sampler confirms job membership on each process handle because a PID may be reused after it appears in the job list. Windows process counters lack a unique physical total for shared-plus-private process-tree pages, so `unique_tree_ws_bytes` is blank. `unique_tree_ws_lower_bound_bytes` sums the private resident pages that could be read. Use `private_ws_processes_sampled` and `process_count` to check coverage. A process exit can still leave `private_ws_bytes` blank when whole-tree coverage is incomplete.
 
 GPU engine rates are the busiest observed owned engine, with dedicated decoder and combined video codec engines reported separately. Where the driver exposes a combined engine, its utilization alone cannot identify the decoder path. Exact attributed GPU-memory readings require unambiguous ownership. Lower-bound GPU memory uses the largest owned allocation row where Windows can attribute one allocation to multiple processes. [Windows GPU counters](https://devblogs.microsoft.com/directx/gpus-in-the-task-manager/).
 
-Startup begins at the process creation call and ends when the owned main window first appears. Fixture page-load time uses `PerformanceNavigationTiming`. Session and tab switch times use the visible-frame beacon, including its loopback delivery. Fullscreen timing uses native bounds confirmation. Differences in native shortcuts and protocol activation include driver overhead. Video frame interval and dropped-frame readings come from the page's video element. A sleeping-tab restoration measurement requires verified suspension before activation, so that metric is currently unavailable.
+Startup begins when the runner starts the browser process. The first visible native window sets `startup_window_ms`. Cold and warm runs also report `startup_first_frame_ms` when the selected fixture supplies a frame beacon by sampling start and the native title matches. Session and tab switch timings include visible-frame beacon delivery over loopback. The separate lifecycle check measures sleeping-tab restoration only after a verified suspension.
+
+Fixture page-load times use `PerformanceNavigationTiming.loadEventEnd`. The manifest records timing coverage under `fixture_page_load_timing`. A missing timing for any completed fixture prevents aggregation. On restore, the sample covers only tabs that loaded before measurement began. This harness reports no page-load time for public pages and streams. Fullscreen timing starts at dispatch and ends at native bounds confirmation. The manifest records complete cycles and monitor dimensions. Different input and protocol paths can affect timings.
+
+Video pacing uses the expected display times reported by the page's video-frame callbacks. Each poll reads up to 240 fresh callbacks after startup and settling. The runner calculates a separate p95 from at least 14 consecutive-presentation intervals per player and reports the highest p95 when every target qualifies. It records the number of qualifying samples in the manifest. Callback gaps that skip presentation counters do not supply individual frame intervals. The separate presentation rate uses the callback counter delta, and dropped frames use the video element's playback quality counters. Monitor scanout requires a display-level measurement. Media condition recipes keep these samples separate from legacy rolling-history results.
+
+`video_buffer_ahead_seconds` records the smallest contiguous buffer ahead of the playhead across the tracked video tabs at each sample. A gap at the playhead yields zero even if a later range is buffered. `video_waiting_for_data_tabs` counts those tabs with an unpaused, non-seeking video below `HAVE_FUTURE_DATA` at the sample instant. Short rebuffering between samples can be missed. The two readings are blank when any tracked tab lacks an eligible observation for that metric.
 
 `ok` indicates a verified workload. Incomplete and unsupported measurements remain visible in the CSV and are excluded from the comparable charts. The harness can verify the controlled pages and their timing, process ownership and counters, and eligible DOM playback. Broader website compatibility, a specific video decoder path, and the engineering targets require workload-specific evidence.
 
@@ -77,6 +88,18 @@ python benchmarks/charts.py out/benchmarks/release-baseline/run_metrics.csv `
   --output out/benchmarks/release-baseline/report.html `
   --summary out/benchmarks/release-baseline/summary.csv
 ```
+
+## Astra release regression check
+
+Run the same workload for each Astra build in a fresh output directory. Use the same host, WebView2 runtime, window state and background load. Choose the full condition ID from `run_metrics.csv` and a release budget for one lower-is-better metric. This example allows a 4 MiB increase in median private working set across successful runs.
+
+```powershell
+python -B benchmarks/regression.py out/benchmarks/baseline out/benchmarks/candidate `
+  --scenario ten-mixed --condition $conditionId --metric private_ws_bytes `
+  --unit bytes --max-increase 4194304
+```
+
+The check requires independent completed batches, matching recorded host and workload conditions, and at least three valid runs per build for the exact metric and unit. It compares the median of run medians. Exit codes are `0` within budget, `1` over budget and `2` for inconclusive input. Use separate checks for each intended metric and condition. The manifests do not establish equality of runtime versions or background activity. Verify these conditions before the runs.
 
 ## Single-run timelines and GPU comparison
 

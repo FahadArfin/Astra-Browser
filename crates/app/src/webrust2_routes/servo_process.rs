@@ -1,4 +1,4 @@
-//! Start the pinned Servo executable and attest its launch policies while suspended.
+//! Start the pinned Servo executable in a private job and attest its policies while suspended.
 use std::{
     ffi::{OsStr, OsString},
     io,
@@ -12,34 +12,49 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::{HANDLE, WAIT_FAILED, WAIT_OBJECT_0},
+    System::JobObjects::{
+        CreateJobObjectW, IsProcessInJob, JobObjectExtendedLimitInformation,
+        QueryInformationJobObject, SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
+    },
     System::StationsAndDesktops::{
         GetProcessWindowStation, GetThreadDesktop, GetUserObjectInformationW, UOI_NAME,
     },
     System::Threading::{
         CreateProcessW, DeleteProcThreadAttributeList, GetCurrentThreadId, GetExitCodeProcess,
         GetProcessMitigationPolicy, InitializeProcThreadAttributeList, ProcessChildProcessPolicy,
-        ProcessImageLoadPolicy, ResumeThread, TerminateProcess, UpdateProcThreadAttribute,
-        WaitForSingleObject, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, DETACHED_PROCESS,
-        EXTENDED_STARTUPINFO_PRESENT, INFINITE, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
-        PROCESS_MITIGATION_POLICY, PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY,
+        ProcessExtensionPointDisablePolicy, ProcessImageLoadPolicy, ResumeThread, TerminateProcess,
+        UpdateProcThreadAttribute, WaitForSingleObject, CREATE_SUSPENDED,
+        CREATE_UNICODE_ENVIRONMENT, DETACHED_PROCESS, EXTENDED_STARTUPINFO_PRESENT, INFINITE,
+        LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROCESS_MITIGATION_POLICY,
+        PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, PROC_THREAD_ATTRIBUTE_JOB_LIST,
         PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, STARTUPINFOEXW,
     },
 };
 
-// PROCESS_CREATION_MITIGATION_POLICY_IMAGE_LOAD_*_ALWAYS_ON (winnt.h).
-// These options do not prohibit local drivers, JIT or Win32 UI calls.
-static IMAGE_POLICY: u64 = (1 << 52) | (1 << 56) | (1 << 60);
+// PROCESS_CREATION_MITIGATION_POLICY_*_ALWAYS_ON (WinBase.h).
+// Disable legacy extension points such as AppInit DLLs and global hooks. Keep
+// the existing image-load protections and allow the player's JIT and Win32 UI.
+static MITIGATION_POLICY: u64 = (1 << 32) | (1 << 52) | (1 << 56) | (1 << 60);
 // PROCESS_MITIGATION_IMAGE_LOAD_POLICY uses different bit positions on query.
 const REQUIRED_IMAGE_FLAGS: u32 = 0b111;
+// DisableExtensionPoints in PROCESS_MITIGATION_EXTENSION_POINT_DISABLE_POLICY.
+const DISABLE_EXTENSION_POINTS: u32 = 0b001;
 // PROCESS_CREATION_CHILD_PROCESS_RESTRICTED (winnt.h).
 static CHILD_PROCESS_POLICY: u32 = 1;
 // PROCESS_MITIGATION_CHILD_PROCESS_POLICY query flags (winnt.h).
 const NO_CHILD_PROCESS_CREATION: u32 = 0b001;
 const ALLOW_SECURE_PROCESS_CREATION: u32 = 0b100;
+const JOB_LIMITS: u32 = JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+const JOB_BREAKAWAY: u32 = JOB_OBJECT_LIMIT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
 
 pub(super) struct Process {
     handle: OwnedHandle,
     pid: u32,
+    // Keep the owner handle open while Astra waits for the player. If Astra
+    // exits first, closing this handle also ends the player.
+    _job: OwnedHandle,
 }
 
 impl Process {
@@ -56,7 +71,9 @@ impl Process {
                 .as_os_str(),
         )?;
         let mut desktop = current_desktop()?;
-        let mut attrs = Attributes::new()?;
+        let job = create_job()?;
+        let job_list = [job.as_raw_handle()];
+        let mut attrs = Attributes::new(&job_list)?;
         let mut startup = STARTUPINFOEXW::default();
         startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
         startup.StartupInfo.lpDesktop = desktop.as_mut_ptr();
@@ -64,7 +81,8 @@ impl Process {
         let mut result = PROCESS_INFORMATION::default();
         // SAFETY: the Win32 inputs are initialized and remain in scope, including
         // the mutable command line and the double-NUL-terminated environment.
-        // An explicit image and desktop avoid search and handle inheritance.
+        // The job list assigns the player before CreateProcessW returns.
+        // The explicit image avoids search, and bInheritHandles is false.
         unsafe {
             if CreateProcessW(
                 program.as_ptr(),
@@ -91,13 +109,7 @@ impl Process {
         let process = unsafe { OwnedHandle::from_raw_handle(result.hProcess) };
         let thread = unsafe { OwnedHandle::from_raw_handle(result.hThread) };
         let handle = process.as_raw_handle();
-        let started = attest_image_policy(handle).and_then(|()| {
-            let flags = mitigation_flags(handle, ProcessChildProcessPolicy)?;
-            if !child_creation_restricted(flags) {
-                return Err(io::Error::other(
-                    "Windows did not apply the Servo child process restriction",
-                ));
-            }
+        let started = attest_launch(handle, job.as_raw_handle()).and_then(|()| {
             // SAFETY: this handle owns the suspended primary thread.
             match unsafe { ResumeThread(thread.as_raw_handle()) } {
                 1 => Ok(()),
@@ -114,6 +126,7 @@ impl Process {
         Ok(Self {
             handle: process,
             pid: result.dwProcessId,
+            _job: job,
         })
     }
 
@@ -139,14 +152,85 @@ impl Process {
     }
 }
 
-fn attest_image_policy(process: HANDLE) -> io::Result<()> {
+fn create_job() -> io::Result<OwnedHandle> {
+    // SAFETY: null name and security attributes create a private,
+    // non-inheritable job handle owned by Astra.
+    let raw = unsafe { CreateJobObjectW(null(), null()) };
+    if raw.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a successful creation returns a unique owned kernel handle.
+    let job = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    limits.BasicLimitInformation.LimitFlags = JOB_LIMITS;
+    limits.BasicLimitInformation.ActiveProcessLimit = 1;
+    // SAFETY: the job handle is live and limits describes the requested class.
+    if unsafe {
+        SetInformationJobObject(
+            job.as_raw_handle(),
+            JobObjectExtendedLimitInformation,
+            from_ref(&limits).cast(),
+            size_of_val(&limits) as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(job)
+}
+
+fn attest_launch(process: HANDLE, job: HANDLE) -> io::Result<()> {
     let flags = mitigation_flags(process, ProcessImageLoadPolicy)?;
     if flags & REQUIRED_IMAGE_FLAGS != REQUIRED_IMAGE_FLAGS {
         return Err(io::Error::other(
             "Windows did not apply the Servo image load policy",
         ));
     }
+    let flags = mitigation_flags(process, ProcessExtensionPointDisablePolicy)?;
+    if flags & DISABLE_EXTENSION_POINTS == 0 {
+        return Err(io::Error::other(
+            "Windows did not disable legacy extension points for Servo",
+        ));
+    }
+    let flags = mitigation_flags(process, ProcessChildProcessPolicy)?;
+    if !child_creation_restricted(flags) {
+        return Err(io::Error::other(
+            "Windows did not apply the Servo child process restriction",
+        ));
+    }
+    let mut member = 0;
+    // SAFETY: both handles are live and member is a writable Win32 BOOL.
+    if unsafe { IsProcessInJob(process, job, &mut member) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if member == 0 {
+        return Err(io::Error::other("Servo is not in Astra's private job"));
+    }
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    // SAFETY: the live job handle and mutable structure match the query class.
+    if unsafe {
+        QueryInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            (&raw mut limits).cast(),
+            size_of_val(&limits) as u32,
+            null_mut(),
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let limits = limits.BasicLimitInformation;
+    if !job_restricted(limits.LimitFlags, limits.ActiveProcessLimit) {
+        return Err(io::Error::other(
+            "Windows did not apply the Servo job limits",
+        ));
+    }
     Ok(())
+}
+
+fn job_restricted(flags: u32, active_process_limit: u32) -> bool {
+    flags & (JOB_LIMITS | JOB_BREAKAWAY) == JOB_LIMITS && active_process_limit == 1
 }
 
 fn child_creation_restricted(flags: u32) -> bool {
@@ -155,8 +239,8 @@ fn child_creation_restricted(flags: u32) -> bool {
 
 fn mitigation_flags(process: HANDLE, policy: PROCESS_MITIGATION_POLICY) -> io::Result<u32> {
     let mut flags = 0_u32;
-    // SAFETY: the newly created process is still suspended. The SDK image
-    // and child-process policies each use one DWORD of flags.
+    // SAFETY: the newly created process is still suspended. The SDK image,
+    // extension-point and child-process policies each use one DWORD of flags.
     if unsafe {
         GetProcessMitigationPolicy(process, policy, (&raw mut flags).cast(), size_of::<u32>())
     } == 0
@@ -166,11 +250,14 @@ fn mitigation_flags(process: HANDLE, policy: PROCESS_MITIGATION_POLICY) -> io::R
     Ok(flags)
 }
 
-struct Attributes(Vec<u128>);
+struct Attributes<'a> {
+    storage: Vec<u128>,
+    _job_list: &'a [HANDLE; 1],
+}
 
-impl Attributes {
-    fn new() -> io::Result<Self> {
-        let count = 2;
+impl<'a> Attributes<'a> {
+    fn new(job_list: &'a [HANDLE; 1]) -> io::Result<Self> {
+        let count = 3;
         let mut bytes = 0;
         // SAFETY: a null list asks Windows for required storage only.
         unsafe { InitializeProcThreadAttributeList(null_mut(), count, 0, &mut bytes) };
@@ -186,18 +273,22 @@ impl Attributes {
         {
             return Err(io::Error::last_os_error());
         }
-        let mut attrs = Self(storage);
-        attrs.set(PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, &IMAGE_POLICY)?;
+        let mut attrs = Self {
+            storage,
+            _job_list: job_list,
+        };
+        attrs.set(PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, &MITIGATION_POLICY)?;
         attrs.set(
             PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY,
             &CHILD_PROCESS_POLICY,
         )?;
+        attrs.set(PROC_THREAD_ATTRIBUTE_JOB_LIST, job_list)?;
         Ok(attrs)
     }
 
-    fn set<T>(&mut self, attribute: u32, value: &'static T) -> io::Result<()> {
+    fn set<T>(&mut self, attribute: u32, value: &'a T) -> io::Result<()> {
         // SAFETY: the initialized list has space for the attribute and the
-        // static value remains live while Windows uses the list.
+        // borrowed value remains live while Windows uses the list.
         if unsafe {
             UpdateProcThreadAttribute(
                 self.as_mut_ptr(),
@@ -216,14 +307,14 @@ impl Attributes {
     }
 
     fn as_mut_ptr(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
-        self.0.as_mut_ptr().cast()
+        self.storage.as_mut_ptr().cast()
     }
 }
 
-impl Drop for Attributes {
+impl Drop for Attributes<'_> {
     fn drop(&mut self) {
         // SAFETY: this is an initialized list and its backing storage is live.
-        unsafe { DeleteProcThreadAttributeList(self.0.as_mut_ptr().cast()) };
+        unsafe { DeleteProcThreadAttributeList(self.storage.as_mut_ptr().cast()) };
     }
 }
 
@@ -338,6 +429,23 @@ fn environment_block(command: &Command) -> io::Result<Vec<u16>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn job_attestation_requires_one_process_without_breakaway() {
+        assert!(job_restricted(JOB_LIMITS, 1));
+        assert!(!job_restricted(JOB_LIMITS, 0));
+        assert!(!job_restricted(JOB_LIMITS, 2));
+        assert!(!job_restricted(JOB_OBJECT_LIMIT_ACTIVE_PROCESS, 1));
+        assert!(!job_restricted(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, 1));
+        assert!(!job_restricted(
+            JOB_LIMITS | JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+            1
+        ));
+        assert!(!job_restricted(
+            JOB_LIMITS | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
+            1,
+        ));
+    }
 
     #[test]
     fn child_process_attestation_requires_enforcement_without_secure_exception() {

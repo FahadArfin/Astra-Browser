@@ -87,6 +87,18 @@ class PlaybackExperimentTests(unittest.TestCase):
         self.assertEqual(probe.result()["native_d3d11"]["angle_direct"]["status"],
                          "counters_unavailable")
 
+    def test_copied_control_rejects_a_mixed_route(self):
+        probe = Probe(None, gecko=False)
+        probe.rows = [
+            playing_sample(index, {**ANGLE, "angleLocalCopies": 20 * index})
+            for index in range(1, 5)
+        ]
+        native = probe.result()["native_d3d11"]
+        self.assertEqual(native["angle_copy"]["status"], SUSTAINED_BUFFER_OUTPUT)
+        self.assertNotEqual(native["angle_direct"]["status"], SUSTAINED_BUFFER_OUTPUT)
+        probe.rows[-1]["native_buffers"]["angleDirectUnlocks"] += 1
+        self.assertNotEqual(probe.result()["native_d3d11"]["angle_copy"]["status"], SUSTAINED_BUFFER_OUTPUT)
+
     def test_direct_texture_unlocks_must_advance_across_the_verified_window(self):
         probe = Probe(None, gecko=False, angle_direct=True)
         probe.rows = [
@@ -257,7 +269,7 @@ class MemorySummaryTests(unittest.TestCase):
             **baseline,
             "networkBuffers": {
                 "streamedResponses": 1,
-                "streamedBytes": 123,
+                "streamedBytes": 123, "discardedOversizedReplays": 9,
                 "url": "https://example.test/private",
             },
         }
@@ -265,7 +277,7 @@ class MemorySummaryTests(unittest.TestCase):
         self.assertNotIn("network_buffers", normalize(valid, True, 0))
         self.assertEqual(
             normalize(valid, False, 0)["network_buffers"],
-            {"streamedResponses": 1, "streamedBytes": 123},
+            {"streamedResponses": 1, "streamedBytes": 123, "discardedOversizedReplays": 9},
         )
         partial = {
             **baseline,

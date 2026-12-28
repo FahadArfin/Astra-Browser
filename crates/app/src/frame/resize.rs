@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller;
 
 pub(super) const TIMER: usize = 0xA53B;
-const FASTEST: Duration = Duration::from_nanos(16_666_667);
+const DEFAULT_INTERVAL: Duration = Duration::from_nanos(16_666_667);
 const SLOWEST: Duration = Duration::from_nanos(33_333_333);
 
 // A small edge movement can require a whole new WebView surface. Pace
@@ -28,10 +28,15 @@ fn refresh_interval(n: u32, d: u32) -> Option<Duration> {
     if n == 0 || d == 0 {
         return None;
     }
-    Some(
-        Duration::from_nanos((u64::from(d) * 1_000_000_000).div_ceil(u64::from(n)))
-            .clamp(FASTEST, SLOWEST),
-    )
+    Some(Duration::from_nanos((u64::from(d) * 1_000_000_000).div_ceil(u64::from(n))).min(SLOWEST))
+}
+
+fn next_preview(started: Instant, finished: Instant, cadence: Duration, pixels: u64) -> Instant {
+    let surface = surface_interval(pixels);
+    // Large surface updates retain a rest period of at least half the
+    // default interval, including on a fast monitor.
+    let rest = cadence.max(surface.min(DEFAULT_INTERVAL)) / 2;
+    (started + cadence.max(surface)).max(finished + rest)
 }
 
 // Desktop timing is a fallback when the window's monitor mode is unavailable.
@@ -41,10 +46,10 @@ fn desktop_interval() -> Duration {
         ..Default::default()
     };
     if unsafe { DwmGetCompositionTimingInfo(null_mut(), &mut timing) } != 0 {
-        return FASTEST;
+        return DEFAULT_INTERVAL;
     }
     let rate = timing.rateCompose;
-    refresh_interval(rate.uiNumerator, rate.uiDenominator).unwrap_or(FASTEST)
+    refresh_interval(rate.uiNumerator, rate.uiDenominator).unwrap_or(DEFAULT_INTERVAL)
 }
 
 struct Pane {
@@ -68,12 +73,17 @@ fn pane_change(
         return None;
     }
     let [left, top, right, bottom] = previous;
+    let old_width = right.abs_diff(left);
+    let old_height = bottom.abs_diff(top);
     let width = r.right.abs_diff(r.left);
     let height = r.bottom.abs_diff(r.top);
-    let pixels = if width == right.abs_diff(left) && height == bottom.abs_diff(top) {
+    let pixels = if (width, height) == (old_width, old_height) {
         0
     } else {
-        u64::from(width) * u64::from(height)
+        // The outgoing surface can still be in flight when a pane shrinks.
+        let previous_area = u64::from(old_width) * u64::from(old_height);
+        let next_area = u64::from(width) * u64::from(height);
+        previous_area.max(next_area)
     };
     Some((bounds, pixels))
 }
@@ -153,6 +163,7 @@ impl Resize {
         // Full sync replaces the preview with its own measured client size.
         // The next preview must compare against that published snapshot.
         self.geometry.set(None);
+        self.submitted.set(None);
         self.layout.take().is_some()
     }
 
@@ -174,9 +185,6 @@ impl Resize {
         self.next.set(None);
         self.geometry.set(None);
         self.display_changed();
-        self.submitted.set(None);
-        self.clock.set(None);
-        self.clock_attempted.set(false);
     }
 
     pub(super) fn begin(&self) {
@@ -186,6 +194,9 @@ impl Resize {
 
     pub(super) fn display_changed(&self) {
         self.cadence.set(None);
+        self.submitted.set(None);
+        self.clock.set(None);
+        self.clock_attempted.set(false);
     }
 
     fn preview_interval(&self, hwnd: HWND) -> Duration {
@@ -430,17 +441,15 @@ impl Resize {
         // Leave input and paint room when a slow bounds call consumes the
         // entire composition interval. Never run a burst of overdue previews.
         let finished = Instant::now();
-        let interval = cadence.max(surface_interval(resized_pixels));
-        let next = (now + interval).max(finished + cadence / 2);
-        // Large surfaces can already span the full deferral window. Open
-        // DirectComposition only when another resize could arrive sooner.
-        let baseline = if self.active.get() && resized_pixels != 0 && next < now + SLOWEST {
-            completed
-                .or_else(|| self.completed_frame())
-                .map(|id| (id, now))
-        } else {
-            None
-        };
+        let next = next_preview(now, finished, cadence, resized_pixels);
+        // Sample after both bounds calls. A frame that completed while COM
+        // was updating a pane may predate its submitted surface change.
+        let baseline = compositor::observe_submission(
+            self.active.get() && resized_pixels != 0,
+            now,
+            next,
+            || self.completed_frame(),
+        );
         self.submitted.set(baseline);
         self.next.set(Some(next));
         if self.pending.take() && self.active.get() {
@@ -454,16 +463,50 @@ mod tests {
     use super::*;
 
     #[test]
-    fn preview_interval_accepts_fractional_refresh_and_bounds_the_cadence() {
+    fn preview_interval_uses_high_and_fractional_refresh_rates() {
         assert_eq!(refresh_interval(0, 1), None);
         assert_eq!(refresh_interval(60, 0), None);
-        assert_eq!(refresh_interval(280, 1), Some(FASTEST));
+        for (hz, ns) in [
+            (60, 16_666_667),
+            (120, 8_333_334),
+            (144, 6_944_445),
+            (165, 6_060_607),
+            (240, 4_166_667),
+            (360, 2_777_778),
+        ] {
+            assert_eq!(refresh_interval(hz, 1), Some(Duration::from_nanos(ns)));
+        }
         assert_eq!(
             refresh_interval(60_000, 1_001),
             Some(Duration::from_nanos(16_683_334))
         );
         assert_eq!(refresh_interval(50, 1), Some(Duration::from_millis(20)));
         assert_eq!(refresh_interval(24, 1), Some(SLOWEST));
+    }
+
+    #[test]
+    fn fast_monitor_advances_small_previews_within_the_surface_budget() {
+        let started = Instant::now();
+        let cadence = refresh_interval(240, 1).unwrap();
+        for pixels in [0, 640 * 360] {
+            assert_eq!(
+                next_preview(started, started, cadence, pixels),
+                started + cadence
+            );
+        }
+        assert_eq!(
+            next_preview(started, started, cadence, 1920 * 1080),
+            started + DEFAULT_INTERVAL
+        );
+        assert_eq!(
+            next_preview(started, started, cadence, 3840 * 2160),
+            started + SLOWEST
+        );
+        let finished = started + Duration::from_millis(20);
+        assert_eq!(
+            next_preview(started, finished, cadence, 1920 * 1080),
+            finished + DEFAULT_INTERVAL / 2
+        );
     }
 
     #[test]
@@ -497,15 +540,79 @@ mod tests {
         resize.size_changed.set(true);
         resize.geometry.set(Some((1024, 768, 96)));
         resize.layout.replace(Some((Rc::default(), 96)));
-        let deadline = Instant::now() + FASTEST;
+        let now = Instant::now();
+        let deadline = now + DEFAULT_INTERVAL;
         resize.next.set(Some(deadline));
+        resize.submitted.set(Some((1, now)));
 
         assert!(resize.clear_preview());
         assert!(resize.layout.borrow().is_none());
         assert!(resize.geometry.get().is_none());
+        assert!(resize.submitted.get().is_none());
         assert!(resize.active.get());
         assert!(resize.size_changed.get());
         assert_eq!(resize.next.get(), Some(deadline));
+    }
+
+    #[test]
+    fn shrinking_webview_accounts_for_the_previous_surface_size() {
+        let previous = [0, 72, 3840, 2232];
+        let target = RECT {
+            left: 0,
+            top: 72,
+            right: 1024,
+            bottom: 648,
+        };
+        let (_, pixels) = pane_change(7, Some(7), Some(target), previous).unwrap();
+        assert_eq!(pixels, 3840 * 2160);
+        assert_eq!(surface_interval(pixels), SLOWEST);
+    }
+
+    #[test]
+    fn mixed_axis_resize_charges_the_larger_full_surface_area() {
+        let tall = RECT {
+            left: -1280,
+            top: 72,
+            right: 0,
+            bottom: 1152,
+        };
+        let wide = RECT {
+            left: -1600,
+            top: 72,
+            right: 0,
+            bottom: 792,
+        };
+        let tall_bounds = [-1280, 72, 0, 1152];
+        let wide_bounds = [-1600, 72, 0, 792];
+        let larger_area = 1280 * 1080;
+
+        assert_eq!(
+            pane_change(7, Some(7), Some(wide), tall_bounds),
+            Some((wide_bounds, larger_area))
+        );
+        assert_eq!(
+            pane_change(7, Some(7), Some(tall), wide_bounds),
+            Some((tall_bounds, larger_area))
+        );
+    }
+
+    #[test]
+    fn display_change_clears_the_counter_baseline_during_drag() {
+        let resize = Resize::default();
+        resize.begin();
+        let now = Instant::now();
+        resize.cadence.set(Some((null_mut(), DEFAULT_INTERVAL)));
+        resize.clock_attempted.set(true);
+        resize.submitted.set(Some((1, now)));
+        resize.next.set(Some(now + DEFAULT_INTERVAL));
+
+        resize.display_changed();
+
+        assert!(resize.active.get());
+        assert!(resize.cadence.get().is_none());
+        assert!(!resize.clock_attempted.get());
+        assert!(resize.submitted.get().is_none());
+        assert_eq!(resize.next.get(), Some(now + DEFAULT_INTERVAL));
     }
 
     #[test]
@@ -515,7 +622,7 @@ mod tests {
         resize.pending.set(true);
         resize.clock_attempted.set(true);
         resize.geometry.set(Some((1024, 768, 96)));
-        resize.cadence.set(Some((null_mut(), FASTEST)));
+        resize.cadence.set(Some((null_mut(), DEFAULT_INTERVAL)));
         resize.layout.replace(Some((Rc::default(), 96)));
         resize.submitted.set(Some((1, Instant::now())));
         resize.next.set(Some(Instant::now() + SLOWEST));

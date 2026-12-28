@@ -6,6 +6,8 @@ All transfers use IPv4 loopback. Add --test-local-download to test the default
 download flow against a single disposable file in a verified local Downloads folder.
 Use --test-download-continuity on an isolated desktop to check the native
 close guard against a download that is still receiving a response.
+Use --test-download-close-race to check a second download admitted while
+the first close warning is already open.
 """
 
 import argparse
@@ -47,11 +49,31 @@ UNSAFE_FILE_ATTRIBUTES = (
     | 0x00040000 | 0x00080000 | 0x00100000 | 0x00400000  # Recall or cloud pinning.
 )
 WAIT_OPTION = "Wait for downloads in progress, then review closing"
+CLOSE_ANYWAY = "Close anyway. Pending downloads may be lost."
+CHANGED_TITLE = "Download activity changed"
+CHANGED_MESSAGE = "These pages are still open. Review Downloads before trying to close again."
 DOWNLOAD_PREFIX = 32 * 1024
+WEBVIEW_OVERRIDES = (
+    "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+    "WEBVIEW2_BROWSER_EXECUTABLE_FOLDER",
+    "WEBVIEW2_USER_DATA_FOLDER",
+)
 
 
 class DownloadUnavailable(Exception):
     pass
+
+
+CLOSE_RACE_ERRORS = (*TRANSFER_ERRORS, DownloadUnavailable)
+
+
+class LateDownload:
+    def __init__(self):
+        self.name = f"Astra-Late-Download-{secrets.token_hex(16)}.txt"
+        self.button = f"Download {self.name}"
+        self.payload = f"Astra late download {self.name}\n".encode() * 1024
+        self.release_headers = threading.Event()
+        self.release_body = threading.Event()
 
 
 def local_downloads():
@@ -207,6 +229,7 @@ class TransferServer(ThreadingHTTPServer):
         self.download_button = f"Download {self.download_name}"
         self.download_enabled = False
         self.download_release = None
+        self.late_download = None
         super().__init__(("127.0.0.1", 0), TransferHandler)
 
     def url(self, path):
@@ -222,7 +245,8 @@ class TransferServer(ThreadingHTTPServer):
 
 
 class TransferHandler(BaseHTTPRequestHandler):
-    def respond(self, status, media_type, body=b"", *, disposition=None, release=None):
+    def respond(self, status, media_type, body=b"", *, disposition=None, release=None,
+                event_prefix="download"):
         self.send_response(status)
         self.send_header("Content-Type", media_type)
         self.send_header("Content-Length", str(len(body)))
@@ -235,9 +259,9 @@ class TransferHandler(BaseHTTPRequestHandler):
             self.connection.settimeout(5)
             self.wfile.write(body[:DOWNLOAD_PREFIX])
             self.wfile.flush()
-            self.server.mark("download_prefix_sent")
+            self.server.mark(f"{event_prefix}_prefix_sent")
             if not release.wait(30):
-                self.server.mark("download_gate_timed_out")
+                self.server.mark(f"{event_prefix}_gate_timed_out")
                 return False
             body = body[DOWNLOAD_PREFIX:]
         self.wfile.write(body)
@@ -262,10 +286,15 @@ fetch('/upload', {{ method: 'POST', body: parts }}).then(response => {{
             self.respond(200, "application/pdf", self.server.pdf, disposition="inline")
             self.server.mark("inline_pdf")
         elif self.server.download_enabled and path == "/download":
+            late = self.server.late_download
+            deferred = "" if late is None else f"""
+<iframe name="late-download" title="Late attachment response" hidden></iframe>
+<form action="/attachment/{late.name}" target="late-download">
+<button type="submit">{late.button}</button></form>"""
             body = f"""<!doctype html><meta charset="utf-8">
 <title>Astra local download</title><link rel="icon" href="data:,">
 <form action="/attachment/{self.server.download_name}">
-<button type="submit">{self.server.download_button}</button></form>"""
+<button type="submit">{self.server.download_button}</button></form>{deferred}"""
             self.respond(200, "text/html; charset=utf-8", body.encode())
         elif self.server.download_enabled and path == f"/attachment/{self.server.download_name}":
             with self.server.lock:
@@ -283,8 +312,31 @@ fetch('/upload', {{ method: 'POST', body: parts }}).then(response => {{
                     self.server.mark("download_served")
             except (ConnectionError, TimeoutError):
                 self.server.mark("download_disconnected")
+        elif self.server.late_download and path == f"/attachment/{self.server.late_download.name}":
+            self.serve_late_download()
         else:
             self.respond(404, "text/plain")
+
+    def serve_late_download(self):
+        late = self.server.late_download
+        with self.server.lock:
+            requested = self.server.ready["late_download_requested"]
+            self.server.ready["late_download_requested"] += 1
+        if requested:
+            self.respond(410, "text/plain")
+            return
+        if not late.release_headers.wait(30):
+            self.server.mark("late_headers_gate_timed_out")
+            return
+        try:
+            if self.respond(
+                200, "text/plain; charset=utf-8", late.payload,
+                disposition=f'attachment; filename="{late.name}"',
+                release=late.release_body, event_prefix="late_download",
+            ):
+                self.server.mark("late_download_served")
+        except (ConnectionError, TimeoutError):
+            self.server.mark("late_download_disconnected")
 
     def do_POST(self):
         if urlsplit(self.path).path != "/upload":
@@ -334,6 +386,9 @@ def serve_fixture():
         finally:
             if server.download_release is not None:
                 server.download_release.set()
+            if server.late_download is not None:
+                server.late_download.release_headers.set()
+                server.late_download.release_body.set()
             server.shutdown()
             thread.join()
 
@@ -382,6 +437,39 @@ class DownloadCloseControls(FeatureRun):
             raise SmokeFailure("Astra did not acknowledge that the download finished")
         return confirm
 
+    def reject_stale_close(self, late):
+        before = self.browser.state(self.frame)
+        if self.fixture.observed("late_download_prefix_sent"):
+            raise SmokeFailure("Late response started before close consent")
+        self.browser.post(self.frame, WM_CLOSE)
+        prompt = self.owned_dialog("Closing may interrupt downloads")
+
+        # Release the attachment headers only after the native warning appears.
+        late.release_headers.set()
+        self.wait("late attachment bytes with the close warning open",
+                  lambda: self.fixture.observed("late_download_prefix_sent"))
+        if not self.browser.owns(prompt):
+            raise SmokeFailure("The close warning disappeared before stale consent")
+        for prefix in ("download", "late_download"):
+            if (self.fixture.observed(f"{prefix}_served")
+                    or self.fixture.observed(f"{prefix}_gate_timed_out")
+                    or self.fixture.observed(f"{prefix}_disconnected")):
+                raise SmokeFailure("Both transfers must still be pending at the close decision")
+
+        self.select_row(prompt, CLOSE_ANYWAY)
+        notice = self.owned_dialog(CHANGED_TITLE)
+        detail = self.child(notice, "Edit")
+        message = ctypes.create_unicode_buffer(512)
+        if detail is None:
+            raise SmokeFailure("The protective close notice had no status text")
+        self.browser.send(detail, WM_GETTEXT, len(message), message)
+        if message.value != CHANGED_MESSAGE:
+            raise SmokeFailure("The protective close notice did not keep the pages open")
+        self.browser.post(notice, WM_COMMAND, IDOK)
+        self.wait("the protective close notice to dismiss", lambda: not self.browser.owns(notice))
+        if self.browser.state(self.frame) != before:
+            raise SmokeFailure("Stale close consent changed the fixture page")
+
 
 class Transfers(Smoke):
     def upload(self, frame):
@@ -425,15 +513,16 @@ class Transfers(Smoke):
         capture.save(self.args.out / "inline-pdf.png")
         return {"screenshot": "inline-pdf.png", "ink_sample_matches": matches}
 
-    def invoke_download(self, frame):
+    def invoke_download(self, frame, *, button=None):
         self.browser.require_owned(frame)
+        button = self.server.download_button if button is None else button
         script = f"""
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 $root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]{frame})
 if (!$root -or $root.Current.ProcessId -ne {self.browser.process.pid}) {{ exit 2 }}
 $name = [System.Windows.Automation.PropertyCondition]::new(
-    [System.Windows.Automation.AutomationElement]::NameProperty, '{self.server.download_button}')
+    [System.Windows.Automation.AutomationElement]::NameProperty, '{button}')
 $type = [System.Windows.Automation.PropertyCondition]::new(
     [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
     [System.Windows.Automation.ControlType]::Button)
@@ -451,10 +540,7 @@ if ($button.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Patt
         return powershell(script).strip() == "Clicked"
 
     def local_download(self, frame, *, continuity=False):
-        if any(os.environ.get(key) for key in (
-            "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "WEBVIEW2_BROWSER_EXECUTABLE_FOLDER",
-            "WEBVIEW2_USER_DATA_FOLDER",
-        )):
+        if any(os.environ.get(key) for key in WEBVIEW_OVERRIDES):
             return {"status": "skipped", "reason": "WebView2 startup overrides are present"}
         try:
             destination = local_downloads()
@@ -549,6 +635,78 @@ if ($button.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Patt
             "test_filename": path.name,
         }
 
+    def close_download_race(self, frame):
+        if any(os.environ.get(key) for key in WEBVIEW_OVERRIDES):
+            raise SmokeFailure("WebView2 startup overrides are present")
+        destination = local_downloads()
+        late = LateDownload()
+        server = self.server
+        server.late_download = late
+        server.download_release = threading.Event()
+        server.download_payload *= 1024
+        attachments = {
+            "download": (destination[0] / server.download_name, server.download_payload),
+            "late_download": (destination[0] / late.name, late.payload),
+        }
+        for path, _ in attachments.values():
+            require_new_download(path)
+
+        problem = None
+        server.download_enabled = True
+        try:
+            url = server.url("/download")
+            self.browser.navigate(frame, url)
+            self.wait(
+                "owned download fixture page",
+                lambda: self.browser.state(frame) == ("Astra local download \u2014 Astra", url),
+            )
+            if local_downloads() != destination:
+                raise DownloadUnavailable("Local Downloads changed before the fixture clicks")
+            for path, _ in attachments.values():
+                require_new_download(path)
+            self.wait("the first attachment button", lambda: self.invoke_download(frame))
+            self.wait("the first attachment prefix", lambda: server.observed("download_prefix_sent"))
+            self.wait("the late attachment button", lambda: self.invoke_download(frame, button=late.button))
+            self.wait("the held late request", lambda: server.observed("late_download_requested"))
+            DownloadCloseControls(self, frame).reject_stale_close(late)
+        except CLOSE_RACE_ERRORS as error:
+            problem = str(error)
+        finally:
+            server.download_release.set()
+            late.release_headers.set()
+            late.release_body.set()
+
+        pending = {key: value for key, value in attachments.items() if server.observed(f"{key}_requested")}
+        verified = {}
+        deadline = time.monotonic() + self.args.timeout
+        while pending and time.monotonic() < deadline:
+            if local_downloads() != destination:
+                raise DownloadUnavailable("Local Downloads changed during fixture cleanup")
+            for key, (path, payload) in tuple(pending.items()):
+                if server.observed(f"{key}_served") and verify_and_remove_download(path, payload):
+                    verified[key] = {
+                        "bytes_received": len(payload),
+                        "sha256": hashlib.sha256(payload).hexdigest(),
+                    }
+                    del pending[key]
+            if pending:
+                time.sleep(0.15)
+        with server.lock:
+            report = {"server_events": dict(server.ready), "verified_downloads": verified}
+        if problem is not None:
+            return {"status": "failed", "reason": problem, **report}
+        if set(verified) != set(attachments):
+            return {"status": "failed", "reason": "Both protected downloads must match their fixture bytes", **report}
+        self.browser.post(frame, WM_CLOSE)
+        status = self.browser.process.wait(timeout=self.args.timeout)
+        with server.lock:
+            report["server_events"] = dict(server.ready)
+        if any(report["server_events"].get(f"{key}_requested") != 1 for key in attachments):
+            return {"status": "failed", "reason": "A protected attachment was requested again", **report}
+        if status != 0:
+            return {"status": "failed", "reason": "Astra did not exit cleanly on the new close request", **report}
+        return {"status": "passed", "stale_close_kept_page": True, "fresh_close_exited": True, **report}
+
     def finish_download_close(self, confirm):
         with self.server.lock:
             if self.server.ready["download_requested"] != 1:
@@ -572,6 +730,8 @@ def main():
                           help="Opt in to using Windows' verified local Downloads known folder")
     download.add_argument("--test-download-continuity", action="store_true",
                           help="Only test the download close guard using the verified local Downloads folder")
+    download.add_argument("--test-download-close-race", action="store_true",
+                          help="Only test stale close consent with a delayed second loopback attachment")
     args = parser.parse_args()
     args.exe = args.exe.resolve()
     if sys.platform != "win32" or not args.exe.is_file():
@@ -579,7 +739,7 @@ def main():
     if not 0 < args.timeout < float("inf"):
         parser.error("--timeout must be positive and finite")
     isolated = None
-    if args.test_download_continuity:
+    if args.test_download_continuity or args.test_download_close_race:
         check_desktop()
         isolated = IsolatedWheel()
     args.out.mkdir(parents=True, exist_ok=True)
@@ -610,7 +770,13 @@ def main():
                     except TRANSFER_ERRORS as error:
                         checks[name] = {"status": "failed", "error": str(error)}
                         print(f"FAIL  {name} - {error}", file=sys.stderr, flush=True)
-                if args.test_local_download or args.test_download_continuity:
+                if args.test_download_close_race:
+                    try:
+                        checks["download"] = test.close_download_race(frame)
+                    except CLOSE_RACE_ERRORS as error:
+                        checks["download"] = {"status": "failed", "reason": str(error)}
+                    print(f"{checks['download']['status'].upper()}  download close race", flush=True)
+                elif args.test_local_download or args.test_download_continuity:
                     checks["download"] = test.local_download(frame, continuity=args.test_download_continuity)
                     print(f"{checks['download']['status'].upper()}  download", flush=True)
             except TRANSFER_ERRORS as error:
@@ -619,8 +785,9 @@ def main():
             finally:
                 if test.browser is not None:
                     test.browser.cleanup()
+    required_download = args.test_download_continuity or args.test_download_close_race
     failed = (any(check["status"] == "failed" for check in checks.values())
-              or (args.test_download_continuity and checks["download"]["status"] != "passed"))
+              or (required_download and checks["download"]["status"] != "passed"))
     report["status"] = "failed" if failed else "passed"
     (args.out / "results.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     return int(failed)

@@ -52,6 +52,13 @@ impl FeedScope<'_> {
 }
 
 #[derive(Clone, Copy)]
+enum ThreadScope<'a> {
+    Sitewide,
+    Community(&'a str),
+    Profile(&'a str),
+}
+
+#[derive(Clone, Copy)]
 enum Page<'a> {
     Feed {
         scope: FeedScope<'a>,
@@ -65,7 +72,7 @@ enum Page<'a> {
         section: Option<&'a str>,
     },
     Thread {
-        subreddit: Option<&'a str>,
+        scope: ThreadScope<'a>,
         id: &'a str,
         focused: bool,
     },
@@ -82,7 +89,7 @@ impl<'a> Page<'a> {
                 subreddit: Some(name),
             }
             | Self::Thread {
-                subreddit: Some(name),
+                scope: ThreadScope::Community(name),
                 ..
             } => Some(FeedScope::Community(name)),
             _ => None,
@@ -150,7 +157,8 @@ fn reddit_url(raw: &str) -> Option<Url> {
     {
         return None;
     }
-    let url = navigation::web_url(raw)?;
+    // Both page commands and link commands can replay the path or fragment.
+    let url = navigation::storable_url(raw)?;
     (url.scheme() == "https" && url.port().is_none() && HOSTS.contains(&url.host_str()?))
         .then_some(url)
 }
@@ -182,7 +190,7 @@ fn feed_sort(segment: &str) -> bool {
 
 fn thread<'a>(
     mut segments: impl Iterator<Item = &'a str>,
-    subreddit: Option<&'a str>,
+    scope: ThreadScope<'a>,
 ) -> Option<Page<'a>> {
     let id = segments.next().filter(|id| post_id(id))?;
     let title = segments.next();
@@ -195,7 +203,7 @@ fn thread<'a>(
         return None;
     }
     Some(Page::Thread {
-        subreddit,
+        scope,
         id,
         focused: comment.is_some(),
     })
@@ -203,12 +211,12 @@ fn thread<'a>(
 
 fn page(url: &Url) -> Option<Page<'_>> {
     let path = url.path().strip_prefix('/')?;
-    let mut segments = path.strip_suffix('/').unwrap_or(path).split('/');
+    let mut segments = path.strip_suffix('/').unwrap_or(path).split('/').peekable();
     let first = segments.next()?;
 
     if url.host_str() == Some(SHORT) {
         return (post_id(first) && segments.next().is_none()).then_some(Page::Thread {
-            subreddit: None,
+            scope: ThreadScope::Sitewide,
             id: first,
             focused: false,
         });
@@ -228,7 +236,9 @@ fn page(url: &Url) -> Option<Page<'_>> {
                     scope: FeedScope::Community(subreddit),
                     sort: None,
                 }),
-                Some("comments") if !subreddit.contains('+') => thread(segments, Some(subreddit)),
+                Some("comments") if !subreddit.contains('+') => {
+                    thread(segments, ThreadScope::Community(subreddit))
+                }
                 Some("search") if !subreddit.contains('+') && segments.next().is_none() => {
                     Some(Page::Search {
                         subreddit: Some(subreddit),
@@ -241,11 +251,14 @@ fn page(url: &Url) -> Option<Page<'_>> {
                 _ => None,
             }
         }
-        "comments" => thread(segments, None),
+        "comments" => thread(segments, ThreadScope::Sitewide),
         "search" if segments.next().is_none() => Some(Page::Search { subreddit: None }),
         "u" | "user" => {
             let user = segments.next().filter(|name| user_name(name))?;
             let section = segments.next();
+            if section == Some("comments") && segments.peek().is_some() {
+                return thread(segments, ThreadScope::Profile(user));
+            }
             if section == Some("m") {
                 let name = segments.next().filter(|name| subreddit_name(name))?;
                 let sort = segments.next();
@@ -327,10 +340,11 @@ fn copy_search_options(source: &Url, destination: &mut Url) {
     }
 }
 
-fn set_thread_path(destination: &mut Url, subreddit: Option<&str>, id: &str) {
-    let path = match subreddit {
-        Some(name) => format!("/r/{name}/comments/{id}/"),
-        None => format!("/comments/{id}/"),
+fn set_thread_path(destination: &mut Url, scope: ThreadScope<'_>, id: &str) {
+    let path = match scope {
+        ThreadScope::Sitewide => format!("/comments/{id}/"),
+        ThreadScope::Community(name) => format!("/r/{name}/comments/{id}/"),
+        ThreadScope::Profile(user) => format!("/user/{user}/comments/{id}/"),
     };
     destination.set_path(&path);
 }
@@ -353,10 +367,19 @@ pub(super) fn destination(raw: &str, command: RedditCommand) -> Option<Url> {
         destination.set_host(Some(host)).ok()?;
     }
     if short || command == RedditCommand::AllComments {
-        let Page::Thread { subreddit, id, .. } = page else {
+        let Page::Thread { scope, id, .. } = page else {
             return None;
         };
-        set_thread_path(&mut destination, subreddit, id);
+        set_thread_path(&mut destination, scope, id);
+    } else if let (
+        Page::Thread {
+            scope: ThreadScope::Profile(_),
+            ..
+        },
+        Some(path),
+    ) = (page, source.path().strip_prefix("/u/"))
+    {
+        destination.set_path(&format!("/user/{path}"));
     }
     match command {
         RedditCommand::Classic | RedditCommand::Modern => match page {
@@ -407,6 +430,11 @@ pub(super) fn destination(raw: &str, command: RedditCommand) -> Option<Url> {
     Some(destination)
 }
 
+/// Turn an eligible public Reddit link into an Old Reddit navigation target.
+pub(super) fn classic_link(raw: &str) -> Option<String> {
+    destination(raw, RedditCommand::Classic).map(String::from)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -424,6 +452,121 @@ mod tests {
         ] {
             assert!(commands(raw).is_empty(), "{raw}");
             assert!(destination(raw, RedditCommand::Classic).is_none(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn classic_link_keeps_comment_context_and_expands_post_shortlinks() {
+        assert_eq!(
+            classic_link(concat!(
+                "https://www.reddit.com/r/rust/comments/ab12cd/thread/cd12ef/",
+                "?context=3&utm_source=fixture#comment"
+            ))
+            .as_deref(),
+            Some(concat!(
+                "https://old.reddit.com/r/rust/comments/ab12cd/thread/cd12ef/",
+                "?context=3#comment"
+            ))
+        );
+        assert_eq!(
+            classic_link("https://redd.it/ab12cd").as_deref(),
+            Some("https://old.reddit.com/comments/ab12cd/")
+        );
+    }
+
+    #[test]
+    fn classic_link_rejects_sensitive_and_unsupported_links() {
+        for raw in [
+            "https://example.test/r/rust/",
+            "https://old.reddit.com/r/rust/",
+            "https://www.reddit.com/r/rust/s/sharecode",
+            "https://www.reddit.com/r/rust/?signature=marker",
+            "https://www.reddit.com/r/rust/#access_token=marker",
+        ] {
+            assert!(classic_link(raw).is_none(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn profile_post_permalinks_keep_their_owner_and_comment_context() {
+        let raw = concat!(
+            "https://www.reddit.com/u/alex-dev/comments/ab12cd/thread_title/cd12ef/",
+            "?context=3&depth=2&utm_source=fixture#cd12ef"
+        );
+        let classic = concat!(
+            "https://old.reddit.com/user/alex-dev/comments/ab12cd/thread_title/cd12ef/",
+            "?context=3&depth=2#cd12ef"
+        );
+        let menu = commands(raw);
+        assert!(menu.contains(&("Open in Old Reddit", RedditCommand::Classic)));
+        assert!(menu.contains(&("Open full discussion", RedditCommand::AllComments)));
+        assert!(menu.contains(&("Sort comments by newest", RedditCommand::NewComments)));
+        assert!(!menu
+            .iter()
+            .any(|&(_, command)| command == RedditCommand::Community));
+        assert_eq!(classic_link(raw).as_deref(), Some(classic));
+
+        for (source, command, expected) in [
+            (
+                classic,
+                RedditCommand::Modern,
+                concat!(
+                    "https://www.reddit.com/user/alex-dev/comments/ab12cd/thread_title/cd12ef/",
+                    "?context=3&depth=2#cd12ef"
+                ),
+            ),
+            (
+                raw,
+                RedditCommand::AllComments,
+                "https://www.reddit.com/user/alex-dev/comments/ab12cd/",
+            ),
+            (
+                raw,
+                RedditCommand::NewComments,
+                concat!(
+                    "https://www.reddit.com/user/alex-dev/comments/ab12cd/thread_title/cd12ef/",
+                    "?context=3&depth=2&sort=new#cd12ef"
+                ),
+            ),
+        ] {
+            assert_eq!(destination(source, command).unwrap().as_str(), expected);
+        }
+    }
+
+    #[test]
+    fn profile_comment_listing_is_distinct_from_a_profile_post() {
+        let raw = "https://www.reddit.com/user/alex-dev/comments/";
+        assert_eq!(
+            commands(raw),
+            vec![("Open in Old Reddit", RedditCommand::Classic)]
+        );
+        assert_eq!(
+            classic_link(raw).as_deref(),
+            Some("https://old.reddit.com/user/alex-dev/comments/")
+        );
+        for raw in [
+            "https://www.reddit.com/user/alex-dev/saved/",
+            "https://www.reddit.com/user/alex-dev/comments/ab12cd.json",
+            "https://www.reddit.com/user/alex-dev/comments/ab12cd/thread/vote/extra",
+        ] {
+            assert!(commands(raw).is_empty(), "{raw}");
+            assert!(classic_link(raw).is_none(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn rejects_credential_bearing_urls_for_all_reddit_commands() {
+        for raw in [
+            "https://www.reddit.com/r/rust/?signature=marker",
+            "https://www.reddit.com/search/?q=rust#%61ccess_token=marker",
+            "https://www.reddit.com/user/alex-dev/comments/ab12cd/thread/#access_token=marker",
+            "https://old.reddit.com/user/alex-dev/comments/ab12cd/thread/?session_id=marker",
+        ] {
+            assert!(commands(raw).is_empty(), "{raw}");
+            for (_, command) in COMMANDS {
+                assert!(destination(raw, command).is_none(), "{raw}");
+            }
+            assert!(classic_link(raw).is_none(), "{raw}");
         }
     }
 

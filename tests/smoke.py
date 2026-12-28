@@ -59,6 +59,7 @@ class FixtureServer(http.server.ThreadingHTTPServer):
 
     def __init__(self):
         self.html = (Path(__file__).parent / "fixtures" / "smoke.html").read_bytes()
+        self.documents = Counter()
         self.ready = Counter()
         self.lock = threading.Lock()
         super().__init__(("127.0.0.1", 0), FixtureHandler)
@@ -76,12 +77,15 @@ class FixtureHandler(http.server.BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         page = path.removeprefix("/smoke/")
         if page in PAGES:
+            html = self.server.html
+            with self.server.lock:
+                self.server.documents[page] += 1
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(self.server.html)))
+            self.send_header("Content-Length", str(len(html)))
             self.send_header("Cache-Control", "no-cache")
             self.end_headers()
-            self.wfile.write(self.server.html)
+            self.wfile.write(html)
             return
 
         page = path.removeprefix("/smoke/ready/")
@@ -642,35 +646,46 @@ class Smoke:
         # The app batches saves on a 750 ms timer, then commits on its writer.
         time.sleep(2)
         before = {page: self.server.beacons(page) for page in ("three", "four")}
-        self.browser.ensure_running()
-        crash_exit = self.browser.kill()
-        if crash_exit == 0:
-            raise SmokeFailure("Forced termination returned a clean exit status")
-        self.start(restore=True)
+        with self.server.lock:
+            documents = self.server.documents.copy()
 
-        def restored_frames():
+        def paused_frames():
             frames = self.window_count(2)
-            if frames:
-                restored = {
-                    page: next(
-                        (frame for frame in frames if self.has_page(frame, page)), None
-                    )
-                    for page in before
-                }
-                if all(restored.values()):
-                    return restored
+            if frames and all(
+                self.browser.state(frame) == ("New tab \u2014 Astra", "") for frame in frames
+            ):
+                return frames
             return None
 
-        restored = self.wait(
-            "both active tabs to be restored after termination", restored_frames
+        for attempt in range(1, 3):
+            self.browser.ensure_running()
+            if self.browser.kill() == 0:
+                raise SmokeFailure("Forced termination returned a clean exit status")
+            self.start(restore=True)
+            frames = self.wait(f"both windows to open paused on restart {attempt}", paused_frames)
+            with self.server.lock:
+                if self.server.documents != documents:
+                    raise SmokeFailure("A saved page requested its URL before selection")
+        self.passed("Recovered both windows paused after two forced exits")
+
+        # The first window's second tab is the recovered page. The second
+        # window's second tab is its start page, leaving its only URL paused.
+        for frame in frames:
+            self.browser.key(frame, ord("2"), VK_CONTROL)
+        restored_first = self.wait(
+            "the original second tab to restore after selection",
+            lambda: next((frame for frame in frames if self.has_page(frame, "three")), None),
         )
-        for page, frame in restored.items():
-            self.page(frame, page, before[page])
-        self.passed(
-            "Recovered both windows and rendered their active tabs after forced termination"
-        )
+        (restored_second,) = (frame for frame in frames if frame != restored_first)
+        self.page(restored_first, "three", before["three"])
+        with self.server.lock:
+            if self.server.documents["four"] != documents["four"]:
+                raise SmokeFailure("Selecting a tab caused the other window to load")
+        self.browser.key(restored_second, ord("1"), VK_CONTROL)
+        self.page(restored_second, "four", before["four"])
+        self.passed("Restored both saved pages when their tabs were selected")
         self.verify_screenshot(
-            restored["four"],
+            restored_second,
             "restored-session.png",
             "Recovered window screenshot contains rendered fixture pixels",
             "four",

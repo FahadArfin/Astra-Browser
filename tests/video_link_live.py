@@ -16,7 +16,10 @@ import time
 from unittest.mock import patch
 
 from features import GW_OWNER, powershell
+from hosted_clipboard import HOSTED_CLIPBOARD, require_hosted_candidate
 from isolated_checks import check_desktop
+from isolated_desktop import run_on_desktop
+from msaa_live import ROLE_PAGE_TAB, client_for
 from smoke import (
     Browser, FixtureHandler, SmokeFailure, VK_CONTROL, VK_SHIFT, WM_GETTEXT, WM_KEYDOWN, WM_SETTEXT,
     bind, loopback_fixture, win_error,
@@ -27,16 +30,33 @@ from wizard import BM_CLICK
 
 
 MENU_ITEM = "Open video in WebRust2…"
+REDDIT_MENU = "Open link in Old Reddit"
+DISLIKES_MENU = "Estimated YouTube dislikes…"
 CLEAN_COPY = "Copy clean link"
 STANDARD_COPY = {"Copy link", "Copy link address"}
 PROMPT = "WebRust2 · Servo MSE"
 SHARED = "https://www.youtube.com/watch?v=8aGhZQkoFbQ&si=fixture"
 CLEAN = "https://www.youtube.com/watch?v=8aGhZQkoFbQ"
 ORDINARY_CLEAN = "/unvisited?q=%2F%20&flag&q=a+b&si=record-value#part"
+REDDIT_LINK = "https://www.reddit.com/r/rust/comments/ab12/fixture/?sort=new&utm_source=fixture#cd34"
+OLD_REDDIT = "https://old.reddit.com/r/rust/comments/ab12/fixture/?sort=new#cd34"
+REDDIT_PROFILE_LINK = (
+    "https://www.reddit.com/u/Astra-Fixture/comments/ab12/caf%C3%A9/cd34/"
+    "?sort=top&context=4&depth=2&utm_source=fixture#ef56"
+)
+OLD_REDDIT_PROFILE = (
+    "https://old.reddit.com/user/Astra-Fixture/comments/ab12/caf%C3%A9/cd34/?sort=top&context=4&depth=2#ef56"
+)
+REDDIT_DESTINATIONS = {"/reddit": OLD_REDDIT, "/reddit-profile": OLD_REDDIT_PROFILE}
+REDDIT_AUTHORITY = "www.reddit.com:443"
+OLD_REDDIT_AUTHORITY = "old.reddit.com:443"
+REDDIT_LOOKALIKE = "www.reddit.com.invalid:443"
+REDDIT_AUTHORITIES = (REDDIT_AUTHORITY, OLD_REDDIT_AUTHORITY, REDDIT_LOOKALIKE)
 WM_RBUTTONDOWN, WM_RBUTTONUP, MK_RBUTTON = 0x0204, 0x0205, 0x0002
 EDIT_ID, IDCANCEL = 100, 2
 VK_F9 = 0x78
 WM_PASTE = 0x0302
+CF_UNICODETEXT = 13
 
 PAGES = {
     "/video": ("Astra fixture public video", SHARED),
@@ -45,6 +65,21 @@ PAGES = {
         "/unvisited?q=%2F%20&utm_source=fixture&flag&q=a+b&si=record-value#part",
     ),
     "/signed": ("Astra fixture signed link", "/unvisited?signature=fixture&utm_source=fixture"),
+    "/sensitive": ("Astra fixture sensitive link", "/unvisited?access_token=fixture&utm_source=fixture"),
+    "/reddit": ("Astra fixture Reddit link", REDDIT_LINK),
+    "/reddit-classic": ("Astra fixture Old Reddit link", OLD_REDDIT),
+    "/reddit-signed": ("Astra fixture signed Reddit link", REDDIT_LINK.replace("?sort", "?signature=fixture&sort")),
+    "/reddit-lookalike": ("Astra fixture Reddit lookalike", "https://www.reddit.com.invalid/r/rust/"),
+    "/reddit-login": ("Astra fixture Reddit sign-in link", "https://www.reddit.com/account/login/"),
+    "/reddit-profile": ("Astra fixture profile comment permalink", REDDIT_PROFILE_LINK),
+    "/reddit-profile-signed": (
+        "Astra fixture signed profile comment permalink",
+        REDDIT_PROFILE_LINK.replace("?sort", "?signature=fixture&sort"),
+    ),
+    "/reddit-profile-unsupported": (
+        "Astra fixture profile API URL",
+        REDDIT_PROFILE_LINK.replace("caf%C3%A9/cd34/", "fixture.json/"),
+    ),
 }
 
 
@@ -89,21 +124,22 @@ addEventListener('load', () => mark('ready'));
         self.end_headers()
 
     def do_CONNECT(self):
+        authority = self.path.casefold()
         with self.server.lock:
             self.server.ready["blocked_connects"] += 1
-            if self.path.casefold() == "www.youtube.com:443":
+            if authority == "www.youtube.com:443":
                 self.server.ready["video_connects"] += 1
+            if authority in REDDIT_AUTHORITIES:
+                self.server.ready[authority] += 1
         self.send_error(403)
 
 
-def inspect_link_menu(windows, invoke, isolated):
+def inspect_link_menu(windows, invoke, require_clipboard_access):
     handles = ",".join(str(hwnd) for hwnd in windows)
-    if invoke not in (None, MENU_ITEM, CLEAN_COPY):
+    if invoke not in (None, MENU_ITEM, CLEAN_COPY, REDDIT_MENU, DISLIKES_MENU):
         raise ValueError("Only Astra fixture commands may be invoked")
     if invoke == CLEAN_COPY:
-        from address_ops_live import require_private_station
-
-        require_private_station(isolated)
+        require_clipboard_access()
     command = invoke or ""
     try:
         return json.loads(powershell(rf"""
@@ -226,12 +262,14 @@ class LinkCheck:
             self.require_clipboard_station(frame)
             if sequence() != clipboard_before:
                 raise SmokeFailure("The link context menu changed the private clipboard before invocation")
-        menu = inspect_link_menu(windows, invoke, self.isolated)
+        menu = inspect_link_menu(windows, invoke, lambda: self.require_clipboard_station(frame))
         names = menu["names"]
+        sensitive = {"/signed", "/reddit-signed", "/reddit-profile-signed", "/sensitive"}
         if (names.count(MENU_ITEM) != int(path == "/video") or menu["invoked"] != bool(invoke)
-                or names.count(CLEAN_COPY) != int(path != "/signed") or STANDARD_COPY.isdisjoint(names)):
+                or names.count(CLEAN_COPY) != int(path not in sensitive)
+                or names.count(REDDIT_MENU) != int(path in REDDIT_DESTINATIONS) or STANDARD_COPY.isdisjoint(names)):
             raise SmokeFailure(f"Unexpected link menu items for {path}: {names!r}")
-        custom = [name for name in (CLEAN_COPY, MENU_ITEM) if name in names]
+        custom = [name for name in (CLEAN_COPY, MENU_ITEM, REDDIT_MENU) if name in names]
         if custom:
             after_copy = next(index + 1 for index, name in enumerate(names) if name in STANDARD_COPY)
             if names[after_copy:after_copy + len(custom)] != custom:
@@ -247,13 +285,101 @@ class LinkCheck:
                 raise win_error("PostMessageW(Escape to link menu)")
         return menu
 
-    def require_clipboard_station(self, *windows):
-        from address_ops_live import require_private_station
+    def tab_count(self, frame):
+        with client_for(self, frame) as client:
+            return sum(client.integer(13, "accRole", child) == ROLE_PAGE_TAB for child in client.children())
 
-        require_private_station(self.isolated)
+    def run_reddit(self, report):
+        frame = self.wait("the isolated Astra frame", lambda: next(iter(self.browser.frames()), None))
+        self.isolated.window_thread(self.browser, frame)
+        self.wait("one native tab in the isolated frame", lambda: self.tab_count(frame) == 1)
+
+        menus = {}
+        for path in ("/reddit-classic", "/reddit-signed", "/reddit-lookalike", "/reddit-login",
+                     "/reddit-profile-signed", "/reddit-profile-unsupported"):
+            source = self.load(frame, path)
+            menus[path] = self.choose(frame, path)
+            if self.browser.frames() != [frame] or self.tab_count(frame) != 1 or self.browser.state(frame) != source:
+                raise SmokeFailure(f"Dismissing the menu changed the source tab at {path}")
+        if any(self.fixture.beacons(host) for host in REDDIT_AUTHORITIES):
+            raise SmokeFailure("Opening the link menu attempted a Reddit connection")
+
+        report["reddit_menus"] = menus
+        report["invoked_menu"], report["old_reddit_destination"] = self.open_reddit_link(
+            frame, "/reddit", REDDIT_DESTINATIONS["/reddit"],
+        )
+        report["profile_invoked_menu"], report["old_reddit_profile_destination"] = self.open_reddit_link(
+            frame, "/reddit-profile", REDDIT_DESTINATIONS["/reddit-profile"],
+        )
+        report["blocked_old_reddit_connects"] = self.fixture.beacons(OLD_REDDIT_AUTHORITY)
+        report["source_tab_preserved"] = True
+
+    def open_reddit_link(self, frame, path, expected):
+        source = self.load(frame, path)
+        before = self.fixture.beacons(OLD_REDDIT_AUTHORITY)
+        menu = self.choose(frame, path, invoke=REDDIT_MENU)
+
+        def new_tab_destination():
+            if self.browser.frames() != [frame] or self.tab_count(frame) != 2:
+                return None
+            state = self.browser.state(frame)
+            if state and state[1] == expected and self.fixture.beacons(OLD_REDDIT_AUTHORITY) > before:
+                return state[1]
+            return None
+
+        destination = self.wait(
+            f"one new tab with the exact Old Reddit destination for {path}", new_tab_destination,
+        )
+        if any(self.fixture.beacons(host) for host in (REDDIT_AUTHORITY, REDDIT_LOOKALIKE)):
+            raise SmokeFailure("The action attempted to connect to an alternate Reddit hostname")
+
+        # Close the new tab and observe the surviving source in the same frame.
+        self.browser.key(frame, ord("W"), VK_CONTROL)
+        self.wait("the original source remains after closing Old Reddit", lambda: (
+            self.browser.frames() == [frame] and self.tab_count(frame) == 1 and self.browser.state(frame) == source
+        ))
+        return menu, destination
+
+    def require_clipboard_station(self, *windows):
+        self.browser.require_clipboard_station()
         for hwnd in windows:
             self.browser.require_owned(hwnd)
             self.isolated.window_thread(self.browser, hwnd)
+
+    def require_exact_clipboard(self, frame, expected, path):
+        user = self.isolated.user
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        open_clipboard = bind(user, "OpenClipboard", w.BOOL, w.HWND)
+        close_clipboard = bind(user, "CloseClipboard", w.BOOL)
+        owner = bind(user, "GetClipboardOwner", w.HWND)
+        get_data = bind(user, "GetClipboardData", w.HANDLE, w.UINT)
+        size = bind(kernel, "GlobalSize", ctypes.c_size_t, w.HANDLE)
+        lock = bind(kernel, "GlobalLock", ctypes.c_void_p, w.HANDLE)
+        unlock = bind(kernel, "GlobalUnlock", w.BOOL, w.HANDLE)
+        expected_bytes = (expected + "\0").encode("utf-16-le")
+
+        def try_open():
+            self.require_clipboard_station(frame)
+            return open_clipboard(None)
+
+        self.wait("the isolated clipboard to be released after copy", try_open)
+        try:
+            if owner() != frame:
+                raise SmokeFailure(f"Astra did not own the isolated clipboard after copying {path}")
+            memory = get_data(CF_UNICODETEXT)
+            if not memory or size(memory) < len(expected_bytes):
+                raise SmokeFailure(f"The isolated clipboard lacks the expected Unicode text for {path}")
+            pointer = lock(memory)
+            if not pointer:
+                raise win_error("GlobalLock(isolated clipboard text)")
+            try:
+                if ctypes.string_at(pointer, len(expected_bytes)) != expected_bytes:
+                    raise SmokeFailure(f"The isolated clipboard contains unexpected Unicode text for {path}")
+            finally:
+                unlock(memory)
+        finally:
+            if not close_clipboard():
+                raise win_error("CloseClipboard(isolated readback)")
 
     def check_copied_link(self, frame, source, path, expected):
         edit = self.browser.address(frame)
@@ -262,12 +388,14 @@ class LinkCheck:
         before = sequence()
         menu = self.choose(frame, path, invoke=CLEAN_COPY)
         self.wait("new clipboard contents on the private station", lambda: sequence() != before)
+        self.require_exact_clipboard(frame, expected, path)
         if self.browser.frames() != [frame] or self.browser.state(frame) != source:
             raise SmokeFailure(f"Copying the link from {path} changed the source view")
 
         self.require_clipboard_station(frame, edit)
         if not self.browser.send(edit, WM_SETTEXT, 0, ctypes.create_unicode_buffer("")):
             raise SmokeFailure("Could not prepare the address field for the clipboard readback")
+        self.browser.require_clipboard_owner()
         self.browser.post(edit, WM_PASTE)
         observed = self.wait("the clean link in the native address field", lambda: (
             state[1] if (state := self.browser.state(frame)) and state[1] else None
@@ -277,6 +405,22 @@ class LinkCheck:
         if not self.browser.send(edit, WM_SETTEXT, 0, ctypes.create_unicode_buffer(source[1])):
             raise SmokeFailure("Could not restore the loopback address text")
         return menu, observed
+
+    def check_suppressed_link(self, frame, report, path, clipboard):
+        source = self.load(frame, path)
+        key = path.removeprefix("/")
+        if clipboard:
+            self.require_clipboard_station(frame)
+            sequence = bind(self.isolated.user, "GetClipboardSequenceNumber", w.DWORD)
+            before = sequence()
+        report[f"{key}_menu"] = self.choose(frame, path)
+        if clipboard:
+            self.require_clipboard_station(frame)
+            if sequence() != before:
+                raise SmokeFailure(f"Opening the {key} link menu changed the private clipboard")
+            report[f"{key}_clipboard_unchanged"] = True
+        if self.browser.frames() != [frame] or self.browser.state(frame) != source:
+            raise SmokeFailure(f"Opening the {key} link menu changed the source page")
 
     def cancel_prompt(self, frame):
         def prompt():
@@ -347,18 +491,14 @@ class LinkCheck:
             report["ordinary_menu"] = self.choose(frame, "/ordinary")
             if self.browser.state(frame) != ordinary:
                 raise SmokeFailure("Opening the tracked link menu changed the source page")
-        signed = self.load(frame, "/signed")
+        for path in ("/signed", "/sensitive"):
+            self.check_suppressed_link(frame, report, path, clipboard)
         if clipboard:
-            self.require_clipboard_station(frame)
-            sequence = bind(self.isolated.user, "GetClipboardSequenceNumber", w.DWORD)
-            before = sequence()
-        report["signed_menu"] = self.choose(frame, "/signed")
-        if clipboard:
-            self.require_clipboard_station(frame)
-            if sequence() != before:
-                raise SmokeFailure("Opening the signed link menu changed the private clipboard")
-            report["signed_clipboard_unchanged"] = True
-        if self.browser.state(frame) != signed or self.fixture.beacons("/unvisited"):
+            report["exact_clipboard"] = True
+            report["isolated_exact_clipboard"] = not self.browser.hosted_clipboard
+            report["clipboard_scope"] = HOSTED_CLIPBOARD if self.browser.hosted_clipboard else "private-station"
+            report["fixture_port"] = self.fixture.server_port
+        if self.fixture.beacons("/unvisited"):
             raise SmokeFailure("The unrelated link was unexpectedly followed")
         if self.fixture.beacons("video_connects"):
             raise SmokeFailure("The WebView2 test attempted to connect to the video site")
@@ -367,11 +507,14 @@ class LinkCheck:
 def launch_clipboard_worker(args):
     from address_ops_live import STATION_ENV, job_exit_code, launch_desktop_job, private_station
 
-    with private_station() as (station, desktop):
+    def launch(station, desktop):
         command = [sys.executable, "-B", str(Path(__file__).resolve()), "--clipboard-worker",
                    "--exe", str(args.exe), "--out", str(args.out)]
-        env = {**os.environ, STATION_ENV: station, "ASTRA_DIAGNOSTIC_DESKTOP": desktop,
-               "PYTHONUTF8": "1"}
+        env = {**os.environ, "ASTRA_DIAGNOSTIC_DESKTOP": desktop, "PYTHONUTF8": "1"}
+        if args.hosted_clipboard:
+            command.append("--hosted-clipboard")
+        else:
+            env[STATION_ENV] = station
         with launch_desktop_job(command, env, f"{station}\\{desktop}") as job:
             status = job_exit_code(job, 35000)
             if status is None:
@@ -380,15 +523,25 @@ def launch_clipboard_worker(args):
                 raise SmokeFailure(f"The isolated clipboard worker exited without results ({status})")
             return status
 
+    if args.hosted_clipboard:
+        require_hosted_candidate(args.exe)
+        return run_on_desktop(lambda desktop: launch("WinSta0", desktop))
+    with private_station() as (station, desktop):
+        return launch(station, desktop)
 
-def main():
+
+def main(check_class=LinkCheck):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--reddit", action="store_true", help="Check the Old Reddit menu using the deny proxy")
     mode.add_argument("--clipboard", action="store_true", help="Check exact copy on a new private Windows station")
     mode.add_argument("--clipboard-worker", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--hosted-clipboard", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.hosted_clipboard and not (args.clipboard or args.clipboard_worker):
+        parser.error("Hosted clipboard requires an explicit clipboard fixture")
     args.exe, args.out = args.exe.resolve(), args.out.resolve()
     if sys.platform != "win32" or not args.exe.is_file():
         parser.error("Provide an existing Windows Astra executable")
@@ -405,6 +558,8 @@ def main():
     try:
         check_desktop()
         isolated = IsolatedWheel()
+        if args.hosted_clipboard:
+            require_hosted_candidate(args.exe)
         with (tempfile.TemporaryDirectory(prefix="astra-video-link-", ignore_cleanup_errors=True) as temp,
               loopback_fixture() as fixture):
             # An unexpected launch cannot find a WebRust2 bundle beside this exact executable copy.
@@ -423,12 +578,18 @@ def main():
             if args.clipboard_worker:
                 from address_ops_live import StationBrowser
 
-                browser = StationBrowser(isolated.native(), executable, root / "profile", env, isolated)
+                browser = StationBrowser(
+                    isolated.native(), executable, root / "profile", env, isolated, hosted=args.hosted_clipboard,
+                )
             else:
                 with patch.dict(os.environ, env, clear=True):
                     browser = Browser(isolated.native(), executable, root / "profile", args.out, restore=False)
             try:
-                LinkCheck(browser, isolated, fixture).run(report, args.clipboard_worker)
+                check = check_class(browser, isolated, fixture)
+                if args.reddit:
+                    check.run_reddit(report)
+                else:
+                    check.run(report, args.clipboard_worker)
             finally:
                 if args.clipboard_worker:
                     browser.cleanup()

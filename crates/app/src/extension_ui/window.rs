@@ -50,6 +50,9 @@ struct Window {
     font: Cell<HFONT>,
     content: RefCell<Content>,
     completion: RefCell<Option<Result<Panel, String>>>,
+    // The native start page borrows a temporary profile controller. Keep it
+    // through the enabled-state query and creation of the panel's own controller.
+    startup_owner: RefCell<Option<super::Post>>,
 }
 
 pub(super) fn open(
@@ -58,6 +61,7 @@ pub(super) fn open(
     item: &extensions::Item,
     pages: &Pages,
     kind: PageKind,
+    startup_owner: super::Post,
 ) -> Result<(), String> {
     unsafe {
         if owner.is_null() || GetWindowThreadProcessId(owner, null_mut()) != GetCurrentThreadId() {
@@ -115,6 +119,7 @@ pub(super) fn open(
         font: Cell::new(null_mut()),
         content: RefCell::new(Content::Loading),
         completion: RefCell::new(None),
+        startup_owner: RefCell::new(Some(startup_owner)),
     });
 
     unsafe {
@@ -271,6 +276,7 @@ impl Window {
         match result {
             Ok(panel) => {
                 self.content.replace(Content::Ready(Rc::new(panel)));
+                self.startup_owner.take();
                 self.resize();
                 if self.panel().is_some() {
                     ShowWindow(self.status.get(), SW_HIDE);
@@ -293,6 +299,7 @@ impl Window {
         let host = self.host.replace(null_mut());
         self.content.replace(Content::Failed);
         self.completion.replace(None);
+        self.startup_owner.take();
         if !host.is_null() && self.hwnd.get() == hwnd {
             DestroyWindow(host);
         }

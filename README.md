@@ -1,4 +1,4 @@
-# Astra Browser 0.1.17
+# Astra Browser 0.1.18
 
 Astra is a local Windows x64 browser built in Rust. Its frame, address field, tabs, start page, menus, preferences, import wizard and task manager use Win32. Microsoft Edge WebView2 Evergreen renders websites. A new empty window starts without a web renderer.
 
@@ -14,8 +14,8 @@ Astra is a local Windows x64 browser built in Rust. Its frame, address field, ta
 
 **Experimental, for public test videos only.** WebRust2 MSE runs official YouTube and Twitch embeds in a separate player built with Servo and GStreamer. It has no browser security sandbox. Avoid private URLs, sign-ins and credentials. Your URL appears in process arguments.
 
-1. Extract the portable Astra 0.1.17 ZIP into a fresh user-writable directory on a local drive. This version requires WebRust2 MSE 0.1.3 for optional native playback. Keep older installations separate.
-2. Verify the MSE ZIP and use the installer from x64 PowerShell 7.3 or later. Pass `-AstraDirectory` with the folder containing astra.exe. The installer checks the required GStreamer packages and puts the private runtime under `WebRust2\mse`. [MSE 0.1.3 download and checksum](https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.3) · [Verification and setup](https://github.com/FahadArfin/WebRust2/blob/mse-v0.1.3/mse/package/INSTALL.md)
+1. Extract the portable Astra 0.1.18 ZIP into a fresh user-writable directory on a local drive. This version requires WebRust2 MSE 0.1.5 for optional native playback. Keep older installations separate.
+2. Verify the MSE ZIP and use the installer from x64 PowerShell 7.3 or later. Pass `-AstraDirectory` with the folder containing astra.exe. The installer checks the required GStreamer packages and puts the private runtime under `WebRust2\mse`. [MSE 0.1.5 download and checksum](https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.5) · [Verification and setup](https://github.com/FahadArfin/WebRust2/blob/mse-v0.1.5/mse/package/INSTALL.md)
 3. From the folder containing astra.exe, run one of these commands.
 
 ~~~powershell
@@ -25,7 +25,7 @@ Astra is a local Windows x64 browser built in Rust. Its frame, address field, ta
 
 Click Play if prompted. The command starts only the selected host and its launcher. The focused player uses compact JavaScript, D3D11 video and ANGLE composition on supported systems. The site chooses playback quality.
 
-WebRust2 MSE 0.1.2 fixed excess retention of GStreamer samples. Version 0.1.3 adds a compact response cache for focused playback. The cache has a 32 MiB budget for completed response bodies.
+WebRust2 MSE 0.1.5 uses direct ANGLE sampling on compatible D3D11 devices. Focused playback limits each cache to 32 MiB of completed response bodies. Eligible scripts release the extra replay buffer when a response exceeds 512 KiB. These limits exclude active media buffers and JavaScript.
 
 Astra requests one shrinking JavaScript garbage collection per eligible runtime after focused playback begins. For troubleshooting, close Astra and set `$env:WEBRUST2_STARTUP_GC = '0'` in PowerShell before launching Astra from that prompt. In a standalone MSE launch, set `$env:WEBRUST2_COMPACT_CACHE = '0'` before starting `webrust2-mse.exe --lightweight` to restore standard cache admission. Astra uses the compact cache for focused MSE playback.
 
@@ -95,6 +95,14 @@ Turn on **Tools → Lean streaming** and reload a YouTube watch page or Twitch c
 
 Lean streaming also defers extra launch URLs until you select them, lowers the native preview budget and allows quiet hidden pages to request lower memory after 15 seconds. Activity checks, sleep delays and exclusions still apply. **Tools → Free memory now** checks for idle tabs it can unload. Disable Lean streaming and reload to restore artwork. The launch option `--lean-streaming` turns it on for the selected profile. Use `--lazy` for a single launch with deferred background URLs only.
 
+## New in 0.1.18
+
+- Launch the optional WebRust2 MSE 0.1.5 player with stricter Windows process controls and direct sampling of shared D3D11 textures on supported hardware.
+- View network response activity by tab. Check the list of duplicate tabs before closing them.
+- Open supported extension actions from Astra, including a chooser for password manager action pages.
+- Open eligible Reddit links in Old Reddit. On supported YouTube links, request a dislike estimate after reviewing the disclosure.
+- Choose which SponsorBlock categories to skip for the current video. Close the segments window to stop automatic skipping.
+
 ## Introduced in 0.1.17
 
 - Play public streams with the optional pinned WebRust2 MSE 0.1.3 host. Astra verifies its native libraries, enforces image-load and child-process policies and can show the player in Task Manager.
@@ -123,7 +131,7 @@ Use Windows 11 x64 with the [WebView2 Evergreen Runtime](https://developer.micro
 
 - Run **astra.exe** to use regular storage in `%LOCALAPPDATA%\Astra`. A first-run dialog offers import or a fresh start.
 - For portable use, extract the entire ZIP to a writable directory and open **Launch Astra Portable.cmd**. This launcher keeps the data root in the adjacent `profile` folder. Opening the EXE directly uses regular local storage. Keep portable profiles private. Website sessions protected by Windows may not transfer between computers.
-- For a per-user installation, run **Astra-Browser-0.1.17-win-x64-Setup.exe**. Remove Astra from Windows **Settings → Apps → Installed apps**. The uninstaller leaves browsing data intact. Setup does not change the default browser.
+- For a per-user installation, run **Astra-Browser-0.1.18-win-x64-Setup.exe**. Remove Astra from Windows **Settings → Apps → Installed apps**. The uninstaller leaves browsing data intact. Setup does not change the default browser.
 
 For an isolated trial from a PowerShell prompt in the extracted folder, run
 
@@ -140,9 +148,16 @@ Supply a new empty directory or a previously initialized Astra root. Never use a
 2. Open **Astra Migration Companion** from the extensions menu. Windows, tabs and groups are included by default. You can label each source profile and choose individual windows. Optionally choose bookmarks, history or the extension list. Optionally choose **Search engine in Astra**, type your **Home page in Astra** and select **Default web zoom**. The companion asks Chromium for its default zoom, separate from individual site zoom levels. It never reads protected browser files. Review any requested permissions and select **Download export**.
 3. In Astra choose **Import from Chrome or Edge** on a new tab or **… → Import browser data**. Select up to eight companion JSON exports together, or choose **Add exports from different folders**. For bookmarks alone, choose the separate **Edge Favorites** HTML option. Review the source windows, counts and categories, then merge or choose a fresh profile. Select the search engine, home page and default zoom preferences you want to apply. Each starts unchecked. Existing per-site zoom overrides take precedence. Conflicting source preferences are skipped. One import supports at most 16 MiB of JSON in total and the resulting session can contain at most 32 windows.
 4. Check the transfer report and **Transfer details** for per-window counts and skipped items. Select a background tab to load it. A merge creates a local rollback point. The import wizard can return to that snapshot, replacing later changes to Astra's native state. Clearing browsing data removes that rollback point.
-5. Choose **… → Sign in to open sites** to group the restored tabs by HTTPS origin. Sign in again where supported. For a provider that disallows embedded sign-in, **… → Page → Open in default browser** opens the current URL there. A session in another browser stays there.
 
 The export contains sensitive URLs, titles and optional history. Keep the JSON local, remove it after verifying the import, and remove the companion if you no longer use it. It skips private windows, unsupported links and recognized credential parameters. It cannot identify every secret in arbitrary URLs. Passwords, keys, cookies and live logins are outside the migration. Extension inventory records names and IDs. It does not install or enable extensions. See the [companion guide](extensions/companion/README.md).
+
+### Sign in after importing
+
+Restored tabs carry page addresses. Existing sign-ins stay in their original browser profile.
+
+- **Sign in to a website.** In a regular Astra window, choose **… → Sign in to open sites** and select the site. Open its home page and use the site's own sign-in flow, including its passkey prompt when supported. If the provider rejects sign-in in Astra, choose the organizer's default-browser option to open only the site's home address. A session created there stays in that browser. A session created in Astra stays in the active Astra profile, subject to the site's sign-in rules.
+- **Use Edge or Chrome account sync in the source browser.** If you need bookmarks from another device, use the source browser's sync controls. Once the bookmarks appear in the source profile, include them in the companion export. Astra imports the selected local file and keeps its profiles local. [Edge sync settings](https://support.microsoft.com/en-us/edge/change-and-customize-sync-settings-in-microsoft-edge) · [Chrome bookmarks and history](https://support.google.com/chrome/answer/165139?hl=en)
+- **Use your password manager's official app or web vault.** If your manager supports an unpacked Chromium extension in WebView2, enable **Settings → Privacy → Enable browser extensions**, save, and restart Astra. Use **Tools → Extensions** to review and install the publisher's package. Use **Tools → Open extension action** if it provides an action. Vault and autofill compatibility depend on the package and runtime. With a page open, choose **Tools → Passwords and autofill → View built-in password and autofill status** to check the runtime's settings. [Sign-in and extension security](SECURITY.md#sign-in-migration-and-extensions)
 
 ## Browse
 
@@ -205,7 +220,7 @@ Use **Media controls** to pause main-page players across loaded tabs, mute one t
 
 Press **Ctrl+Shift+M** to set up a player and a companion page. On resume, choose which panes to keep awake. With **Tools → Media controls**, select a live tab to manage playback, switch to it or pause other tabs reporting audio. The encrypted media check reports capabilities only.
 
-**Streaming tools** is available from that player menu in regular profiles. Each optional network lookup asks first. On supported YouTube watch pages, SponsorBlock can look up community segments for a manual skip, and Return YouTube Dislike can provide an estimate. The Twitch picker searches global codes from BetterTTV, FrankerFaceZ or 7TV. For a channel, enter its numeric Twitch ID. FrankerFaceZ also accepts a Twitch username. It copies the selected code when requested. It never posts to chat. These native tools do not install the named extensions. Read [what leaves the computer](SECURITY.md#what-leaves-the-computer) before using them.
+**Streaming tools** is available from that player menu in regular profiles. Each optional network lookup asks first. On supported YouTube watch pages, SponsorBlock can look up community segments for manual or opt-in automatic skipping. Automatic skipping applies only to the selected categories while the segments window is open for that video. Return YouTube Dislike can provide an estimate from a watch page or a supported link. The emote picker searches global codes from BetterTTV, FrankerFaceZ or 7TV. For a Twitch channel, enter its login, channel link or numeric Twitch ID. The picker copies the selected code when requested. It never posts to chat. These native tools do not install the named extensions. Read [what leaves the computer](SECURITY.md#what-leaves-the-computer) before using them.
 
 ## GPU playback and memory
 

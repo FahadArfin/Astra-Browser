@@ -7,6 +7,7 @@ const VK_ADD: u32 = 0x6B;
 const VK_SUBTRACT: u32 = 0x6D;
 const VK_OEM_PLUS: u32 = 0xBB;
 const VK_OEM_MINUS: u32 = 0xBD;
+const SHORTCUT_IN_USE: &str = "In use by another action";
 
 #[derive(Clone, Copy)]
 enum Key {
@@ -158,6 +159,12 @@ const SHORTCUTS: &[Shortcut] = &[
     shortcut!(PasteGo, "Paste and go", "Ctrl+Shift+L"),
     shortcut!(Streaming, "Streaming workspace", "Ctrl+Shift+M"),
     shortcut!(SavePage, "Save page", "Ctrl+S"),
+    Shortcut {
+        id: "OpenExtensionAction",
+        action: Action::OpenExtensionAction,
+        label: "Open extension action",
+        chords: &[],
+    },
     shortcut!(ClearData, "Clear browsing data", "Ctrl+Shift+Delete"),
     shortcut!(Menu, "Browser menu", "Alt+F", "Alt+E"),
     shortcut!(Help, "Keyboard shortcuts", "F1"),
@@ -364,7 +371,7 @@ fn resolve(
     })
 }
 
-/// List action names and labels for actions with default shortcuts.
+/// List action names and labels for the keyboard shortcut editor.
 pub fn choices() -> impl Iterator<Item = (&'static str, &'static str)> {
     SHORTCUTS
         .iter()
@@ -457,7 +464,18 @@ pub fn effective(action_name: &str, settings: &Settings) -> Option<String> {
             Remap::Disable => "Disabled".to_owned(),
         });
     }
-    display(action, settings)
+    display(action, settings).or_else(|| {
+        SHORTCUTS
+            .iter()
+            .find(|shortcut| shortcut.action == action)
+            .map(|shortcut| {
+                if shortcut.chords.is_empty() {
+                    "Unassigned".to_owned()
+                } else {
+                    SHORTCUT_IN_USE.to_owned()
+                }
+            })
+    })
 }
 
 /// Return the default keyboard shortcut reference.
@@ -477,7 +495,8 @@ pub fn help_for(settings: &Settings) -> String {
                 .find(|(_, _, action, _)| *action == shortcut.action)
             {
                 Some((_, _, _, Remap::Disable)) => "Disabled".to_owned(),
-                _ => "In use by another action".to_owned(),
+                None if shortcut.chords.is_empty() => "Unassigned".to_owned(),
+                _ => SHORTCUT_IN_USE.to_owned(),
             }
         } else {
             active.join(", ")
@@ -488,7 +507,7 @@ pub fn help_for(settings: &Settings) -> String {
         if !SHORTCUTS.iter().any(|shortcut| shortcut.action == action) {
             let keys = match remap {
                 Remap::Bind(chord) if is_active(action, chord, settings) => value.trim(),
-                Remap::Bind(_) => "In use by another action",
+                Remap::Bind(_) => SHORTCUT_IN_USE,
                 Remap::Disable => "Disabled",
             };
             let _ = writeln!(help, "{name}    {keys}");
@@ -637,6 +656,67 @@ mod tests {
             conflict("FocusAddress", "Ctrl+NumpadAdd", &settings).as_deref(),
             Some("Zoom in")
         );
+    }
+
+    #[test]
+    fn editor_reports_conflicts_when_restoring_a_default_binding() {
+        let mut settings = Settings::default();
+        settings
+            .shortcuts
+            .insert("History".into(), "Ctrl+Shift+F7".into());
+        assert_eq!(conflict("Find", "Ctrl+H", &settings), None);
+        settings.shortcuts.insert("Find".into(), "Ctrl+H".into());
+        assert_eq!(
+            effective("History", &settings).as_deref(),
+            Some("Ctrl+Shift+F7")
+        );
+
+        settings.shortcuts.remove("History");
+        assert_eq!(
+            effective("History", &settings).as_deref(),
+            Some(SHORTCUT_IN_USE)
+        );
+        assert_eq!(display(Action::History, &settings), None);
+        assert_eq!(
+            lookup(0x48, true, false, false, &settings),
+            Some(Action::Find)
+        );
+
+        settings.shortcuts.insert("Find".into(), "F3".into());
+        assert_eq!(effective("FindNext", &settings).as_deref(), Some("Ctrl+G"));
+        assert_eq!(effective("History", &settings).as_deref(), Some("Ctrl+H"));
+    }
+
+    #[test]
+    fn extension_action_has_an_optional_shortcut_without_taking_paste_and_go() {
+        let mut settings = Settings::default();
+        assert_eq!(
+            effective("OpenExtensionAction", &settings).as_deref(),
+            Some("Unassigned")
+        );
+        assert_eq!(display(Action::OpenExtensionAction, &settings), None);
+        assert!(help_for(&settings)
+            .contains("Open extension action  (OpenExtensionAction)    Unassigned"));
+        assert_eq!(
+            conflict("OpenExtensionAction", "Ctrl+Shift+L", &settings).as_deref(),
+            Some("Paste and go")
+        );
+
+        settings
+            .shortcuts
+            .insert("OpenExtensionAction".into(), "Ctrl+Shift+F7".into());
+        assert_eq!(
+            lookup(0x76, true, true, false, &settings),
+            Some(Action::OpenExtensionAction)
+        );
+        assert_eq!(
+            lookup(u32::from(b'L'), true, true, false, &settings),
+            Some(Action::PasteGo)
+        );
+        settings
+            .shortcuts
+            .insert("PasteGo".into(), "Disabled".into());
+        assert_eq!(lookup(u32::from(b'L'), true, true, false, &settings), None);
     }
 
     #[test]

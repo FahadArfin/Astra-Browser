@@ -102,6 +102,10 @@ pub(super) fn install(
                     || !eligible()
                 {
                     args.SetCancel(true)?;
+                } else {
+                    // The event precedes the chooser. The engine does not tell
+                    // this handler whether a track is still being shared.
+                    navigation.display_share_requested.set(true);
                 }
                 // Preserve WebView2's chooser and any earlier denial otherwise.
                 Ok(())

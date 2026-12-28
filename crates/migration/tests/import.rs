@@ -94,6 +94,39 @@ fn round_trip_preserves_edge_folders_and_collapsed_groups() {
 }
 
 #[test]
+fn ignores_non_schema_fields_throughout_session_exports() {
+    let clean = read_export(CHROME).unwrap();
+    let mut fixture: serde_json::Value = serde_json::from_slice(CHROME).unwrap();
+    for (path, field) in [
+        ("", "cookies"),
+        ("", "tokens"),
+        ("", "passwords"),
+        ("", "encryptionKeys"),
+        ("", "credentialDatabase"),
+        ("/windows/0", "authentication"),
+        ("/windows/0/tabs/1", "sessionStorage"),
+        ("/windows/0/groups/0", "authentication"),
+        ("/bookmarks/0", "authentication"),
+        ("/bookmarks/0/children/0/children/0", "authentication"),
+        ("/history/0", "authentication"),
+        ("/extensions/0", "authentication"),
+    ] {
+        let object = fixture.pointer_mut(path).unwrap().as_object_mut().unwrap();
+        assert!(object
+            .insert(field.into(), json!({ "value": "synthetic" }))
+            .is_none());
+    }
+
+    let bytes = serde_json::to_vec(&fixture).unwrap();
+    let imported = read_export(bytes.as_slice()).unwrap();
+    assert_eq!(imported, clean);
+    assert_eq!(
+        serde_json::to_value(&imported).unwrap(),
+        serde_json::to_value(&clean).unwrap(),
+    );
+}
+
+#[test]
 fn compatible_search_engine_preferences_require_explicit_import_selection() {
     for name in ["Google", "Bing", "DuckDuckGo", "Brave", "Ecosia"] {
         let fixture = json!({ "version": 1, "source": "chrome", "searchEngine": name });
