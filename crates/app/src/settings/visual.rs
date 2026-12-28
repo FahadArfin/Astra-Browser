@@ -1,4 +1,4 @@
-use super::layout::{px, FontRole, ACCENT_SAMPLE, PAGE_SCROLLBAR, RAIL_DIVIDER};
+use super::layout::{px, FontRole, ACCENT_SAMPLE, HEADER, PAGE_SCROLLBAR};
 use super::{
     send, swap_red_blue, wide, Editor, BACKGROUND, COMMANDS, MODE, PAGE_THEME, SEARCH, THEME,
     TRACKING,
@@ -64,7 +64,7 @@ unsafe extern "system" fn backdrop_proc(
             let mut client = RECT::default();
             if !theme.high && GetClientRect(hwnd, &mut client) != 0 {
                 let dc = wp as HDC;
-                fill(dc, &client, theme.surface);
+                fill(dc, &client, theme.tray);
                 fill(dc, &rect(gutter), theme.tray);
                 let radius = px(22, GetDpiForWindow(hwnd));
                 for &card in &(*backdrop).cards {
@@ -87,7 +87,7 @@ fn rect([left, top, right, bottom]: [i32; 4]) -> RECT {
 }
 
 #[derive(Default)]
-pub(super) struct Fonts([HFONT; 5]);
+pub(super) struct Fonts([HFONT; 6]);
 
 impl Fonts {
     unsafe fn new(hwnd: HWND) -> Self {
@@ -105,7 +105,15 @@ impl Fonts {
         font.lfWidth = 0;
         let dpi = GetDpiForWindow(hwnd);
         Self(
-            [(15, 400), (31, 600), (19, 600), (14, 400), (15, 500)].map(|(height, weight)| {
+            [
+                (14, 400),
+                (19, 600),
+                (14, 600),
+                (13, 400),
+                (14, 400),
+                (24, 650),
+            ]
+            .map(|(height, weight)| {
                 font.lfHeight = -px(height, dpi);
                 font.lfWeight = weight;
                 CreateFontIndirectW(&font)
@@ -166,7 +174,15 @@ pub(super) unsafe fn refresh_fonts(hwnd: HWND, state: &RefCell<Editor>) {
         }
     }
     let dpi = GetDpiForWindow(hwnd);
-    for id in [THEME, PAGE_THEME, SEARCH, MODE, TRACKING, BACKGROUND] {
+    for id in [
+        THEME,
+        PAGE_THEME,
+        SEARCH,
+        MODE,
+        TRACKING,
+        BACKGROUND,
+        super::CATEGORY_COMBO,
+    ] {
         send(
             hwnd,
             id,
@@ -180,7 +196,12 @@ pub(super) unsafe fn refresh_fonts(hwnd: HWND, state: &RefCell<Editor>) {
 }
 
 pub(super) unsafe fn refresh_accent(hwnd: HWND) {
-    InvalidateRect(GetDlgItem(hwnd, i32::from(ACCENT_SAMPLE)), null(), 0);
+    for id in [ACCENT_SAMPLE, super::THEME_PREVIEW] {
+        let child = GetDlgItem(hwnd, i32::from(id));
+        if !child.is_null() {
+            InvalidateRect(child, null(), 0);
+        }
+    }
 }
 
 unsafe fn fill(dc: HDC, rect: &RECT, color: u32) {
@@ -443,6 +464,153 @@ unsafe fn draw_shortcut(item: &DRAWITEMSTRUCT, theme: Theme, font: HFONT) {
     RestoreDC(dc, saved);
 }
 
+unsafe fn draw_identity(
+    hwnd: HWND,
+    state: &RefCell<Editor>,
+    item: &DRAWITEMSTRUCT,
+    theme: Theme,
+    dpi: u32,
+) {
+    let dc = item.hDC;
+    let saved = SaveDC(dc);
+    if saved == 0 {
+        return;
+    }
+    let p = |d| px(d, dpi);
+    let (title, note, initial) = {
+        let editor = state.borrow();
+        (
+            editor.fonts.for_role(FontRole::Title),
+            editor.fonts.for_role(FontRole::Note),
+            editor.fonts.for_role(FontRole::RailTitle),
+        )
+    };
+    let label = super::read_text(hwnd, super::PROFILE_IDENTITY);
+    let (name, detail) = label.split_once('\n').unwrap_or((&label, ""));
+    fill(dc, &item.rcItem, theme.surface);
+    let y = item.rcItem.bottom / 2;
+    let radius = p(28);
+    let disc = RECT {
+        left: 0,
+        top: y - radius,
+        right: radius * 2,
+        bottom: y + radius,
+    };
+    round(dc, disc, theme.primary, theme.primary, radius * 2);
+    SelectObject(dc, initial);
+    SetBkMode(dc, TRANSPARENT as i32);
+    SetTextColor(dc, theme.primary_text);
+    let glyph: Vec<_> = name
+        .chars()
+        .find(|c| c.is_alphanumeric())
+        .unwrap_or('A')
+        .to_uppercase()
+        .take(1)
+        .collect::<String>()
+        .encode_utf16()
+        .collect();
+    let mut centered = disc;
+    DrawTextW(
+        dc,
+        glyph.as_ptr(),
+        glyph.len() as i32,
+        &mut centered,
+        DT_SINGLELINE | DT_NOPREFIX | DT_CENTER | DT_VCENTER,
+    );
+    let content = RECT {
+        left: p(74),
+        top: y - p(25),
+        right: item.rcItem.right,
+        bottom: y + p(1),
+    };
+    SelectObject(dc, title);
+    text(dc, name, content, theme.text);
+    SelectObject(dc, note);
+    text(
+        dc,
+        detail,
+        RECT {
+            top: y + p(3),
+            bottom: y + p(25),
+            ..content
+        },
+        theme.muted,
+    );
+    RestoreDC(dc, saved);
+}
+
+unsafe fn draw_canvas(hwnd: HWND, item: &DRAWITEMSTRUCT, theme: Theme, dpi: u32) {
+    let dc = item.hDC;
+    let saved = SaveDC(dc);
+    if saved == 0 {
+        return;
+    }
+    let p = |d| px(d, dpi);
+    let id = item.CtlID as u16;
+    let mut bounds = item.rcItem;
+    fill(dc, &bounds, theme.tray);
+    if id != HEADER {
+        let font = SendMessageW(item.hwndItem, WM_GETFONT, 0, 0) as HFONT;
+        if !font.is_null() {
+            SelectObject(dc, font);
+        }
+        let is_jump = (super::JUMP_ZOOM..=super::JUMP_WALLPAPER).contains(&id);
+        let mut ink = if id == super::SAVE_STATUS {
+            theme.muted
+        } else {
+            theme.text
+        };
+        if is_jump {
+            let focused = item.itemState & ODS_FOCUS != 0 && item.itemState & ODS_NOFOCUSRECT == 0;
+            let active = item.itemState
+                & (ODS_SELECTED | windows_sys::Win32::UI::Controls::ODS_HOTLIGHT)
+                != 0;
+            let edge = if focused { theme.primary } else { theme.edge };
+            let bg = if active { theme.hover } else { theme.tray };
+            ink = if active { theme.hover_text } else { theme.text };
+            round(dc, bounds, bg, edge, p(14));
+            let icon_left = p(10);
+            let icon_top = (bounds.bottom - p(15)) / 2;
+            let symbol = match id {
+                super::JUMP_ZOOM => 0xE8A3,
+                super::JUMP_HOME => 0xE80F,
+                super::JUMP_TABS => 0xE8F1,
+                _ => 0xE8E5,
+            };
+            let face = wide("Segoe MDL2 Assets");
+            let icon_font = CreateFontW(
+                -p(14),
+                0,
+                0,
+                0,
+                400,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET.into(),
+                0,
+                0,
+                CLEARTYPE_QUALITY.into(),
+                0,
+                face.as_ptr(),
+            );
+            if !icon_font.is_null() {
+                let before = SelectObject(dc, icon_font);
+                SetBkMode(dc, TRANSPARENT as i32);
+                SetTextColor(dc, ink);
+                TextOutW(dc, icon_left, icon_top, &symbol, 1);
+                SelectObject(dc, before);
+                DeleteObject(icon_font);
+            }
+            bounds.left += p(32);
+            bounds.right -= p(5);
+        }
+        let label = super::read_text(hwnd, id).replace('&', "");
+        text(dc, &label, bounds, ink);
+    }
+    RestoreDC(dc, saved);
+}
+
 pub(super) unsafe fn draw_item(hwnd: HWND, state: &RefCell<Editor>, item: &DRAWITEMSTRUCT) -> bool {
     let theme = Theme::for_window(hwnd);
     let dpi = GetDpiForWindow(hwnd);
@@ -453,8 +621,18 @@ pub(super) unsafe fn draw_item(hwnd: HWND, state: &RefCell<Editor>, item: &DRAWI
             let sample = inset(item.rcItem, px(2, dpi), px(6, dpi));
             round(item.hDC, sample, color, theme.edge, px(8, dpi));
         }
-        RAIL_DIVIDER => {
-            fill(item.hDC, &item.rcItem, theme.edge);
+        super::PROFILE_IDENTITY => draw_identity(hwnd, state, item, theme, dpi),
+        super::THEME_PREVIEW => {
+            let accent = state.borrow().settings.accent;
+            super::theme_preview::draw(item, theme, accent, dpi);
+        }
+        id if state
+            .borrow()
+            .controls
+            .iter()
+            .any(|control| control.id == id && control.on_canvas()) =>
+        {
+            draw_canvas(hwnd, item, theme, dpi);
         }
         COMMANDS => {
             let font = state.borrow().fonts.for_role(FontRole::Body);

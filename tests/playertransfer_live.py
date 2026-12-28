@@ -14,7 +14,7 @@ from types import SimpleNamespace
 from webrust2_routes import runner, checked_host, file_hash, SERVO_TITLE
 from sponsorblock_live import SponsorBrowser
 from smoke import Native, bind, loopback_fixture
-from msaa_live import client_for, require, ROLE_PAGE_TAB, STATE_SELECTED
+from msaa_live import client_for, click_main_menu, require, ROLE_PAGE_TAB, STATE_SELECTED
 from tabs_live import STATE_BUSY, description
 from unload_live import BLANK
 from wizard import disposable_workspace
@@ -24,7 +24,7 @@ from renderer_recovery import command_args
 PROMPT = "Move video to WebRust2"
 MENU_ITEM = "Move video to WebRust2 and &unload tab…"
 WATCH = "https://www.youtube.com/watch?v="
-WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_CHAR = 0x10, 0x111, 0x7B, 0x102
+WM_CLOSE, WM_COMMAND, WM_CHAR = 0x10, 0x111, 0x102
 MN_GETHMENU, MF_BYPOSITION = 0x1E1, 0x400
 
 
@@ -59,7 +59,7 @@ def owned_browser(job):
 
 
 def choose_move(browser, frame):
-    browser.post(frame, WM_CONTEXTMENU, frame, -1)
+    click_main_menu(browser, frame)
     root = browser.wait("the owned Astra menu", lambda: next(iter(browser.menus()), None))
     browser.post(root, WM_CHAR, ord("o"), 1)  # T&ools
     submenu = browser.wait("the owned Tools submenu",

@@ -1,9 +1,11 @@
 use super::{
-    read_text, send, set_text, wide, Page, ACCENT, AUTO_FLOAT_VIDEO, BACKGROUND, BLOCKED_HOSTS,
-    BLOCK_KNOWN_TRACKERS, CLEAR_DATA, COLLAPSED, COMMANDS, COMPACT, DEFAULT_BINDING, DEFAULT_ZOOM,
+    read_text, send, set_text, wide, Page, ABOUT_HELP, ABOUT_UPDATES, ACCENT, ACCESS_SHORTCUTS,
+    ACCESS_ZOOM, AUTO_FLOAT_VIDEO, BACKGROUND, BLOCKED_HOSTS, BLOCK_KNOWN_TRACKERS, CLEAR_DATA,
+    COLLAPSED, COMMANDS, COMPACT, DEFAULT_BINDING, DEFAULT_ZOOM, DOWNLOAD_FOLDER, DOWNLOAD_MANAGE,
     EXCLUSIONS, EXTENSIONS, HOME, HTTPS_ONLY, IMPORT_FILTER_LIST, MANAGE_EXTENSIONS, MEMORY, MICA,
-    MODE, PAGE_THEME, POPUPS, POPUP_EXCEPTIONS, PRIVACY_DETAILS, REBIND, RELEASE_SLEEPERS, RESTORE,
-    SEARCH, SLEEP, TAB_PREVIEWS, THEME, TRACKER_DETAILS, TRACKER_EXCEPTIONS, TRACKING, VERTICAL,
+    MODE, PAGE_THEME, PASSWORD_MANAGE, POPUPS, POPUP_EXCEPTIONS, PRIVACY_DETAILS, PROFILE_IMPORT,
+    PROFILE_MANAGE, REBIND, RELEASE_SLEEPERS, RESTORE, SEARCH, SLEEP, TAB_PREVIEWS, THEME,
+    TRACKER_DETAILS, TRACKER_EXCEPTIONS, TRACKING, VERTICAL,
 };
 use std::{
     mem::size_of,
@@ -43,7 +45,6 @@ use windows_sys::{
     },
 };
 
-pub(super) const FIRST_SECTION: u16 = 700;
 pub(super) const SEARCH_EDIT: u16 = 706;
 pub(super) const SEARCH_RESULTS: u16 = 707;
 pub(super) const SEARCH_EMPTY: u16 = 708;
@@ -113,12 +114,21 @@ impl Entry {
 static INDEX: &[Entry] = {
     use Page::*;
     &[
+        Entry::category(Profiles, "users people account import migration"),
+        Entry::category(Passwords, "password vault credential login address autofill"),
+        Entry::category(Privacy, "protection permissions safety"),
         Entry::category(Appearance, "look personalization design display"),
         Entry::category(Startup, "launch start homepage address navigation"),
+        Entry::category(Downloads, "files download folder location"),
+        Entry::category(Accessibility, "a11y readability zoom keyboard navigation"),
         Entry::category(Performance, "speed resources cpu ram energy"),
-        Entry::category(Privacy, "protection permissions safety"),
         Entry::category(Shortcuts, "keys hotkeys keybindings accelerators commands"),
         Entry::category(Filters, "blocking rules blocklist"),
+        Entry::category(Extensions, "add ons addons developer install unpacked"),
+        Entry::category(About, "astra browser version build updates help documentation"),
+        Entry::setting(Profiles, "Profile manager", PROFILE_MANAGE, "add create switch user profiles account"),
+        Entry::setting(Profiles, "Import browser data", PROFILE_IMPORT, "bookmarks favorites passwords history migrate transfer"),
+        Entry::setting(Passwords, "Password managers", PASSWORD_MANAGE, "credentials autofill login vault"),
         Entry::setting(Appearance, "Browser theme", THEME, "dark light system colors mode"),
         Entry::setting(Appearance, "New tab background", BACKGROUND, "wallpaper image alpine night dawn solid color gradient"),
         Entry::setting(Appearance, "Accent color", ACCENT, "colour highlight custom"),
@@ -133,6 +143,10 @@ static INDEX: &[Entry] = {
         Entry::setting(Startup, "Home page", HOME, "homepage start url address"),
         Entry::setting(Startup, "Search engine", SEARCH, "address bar google bing duckduckgo brave ecosia"),
         Entry::setting(Startup, "Require HTTPS for web pages", HTTPS_ONLY, "secure upgrade http https only"),
+        Entry::setting(Downloads, "Open downloads", DOWNLOAD_MANAGE, "files transfers download history"),
+        Entry::setting(Downloads, "Open downloads folder", DOWNLOAD_FOLDER, "directory location explorer files"),
+        Entry::setting(Accessibility, "Page zoom", ACCESS_ZOOM, "scale magnify content text readability"),
+        Entry::setting(Accessibility, "Keyboard shortcuts", ACCESS_SHORTCUTS, "keys navigation hotkeys commands"),
         Entry::setting(Performance, "Memory mode", MODE, "ram memory saver savings balanced maximum"),
         Entry::setting(Performance, "Sleep delay in minutes", SLEEP, "tab sleeping idle timeout"),
         Entry::setting(Performance, "Memory target in MB", MEMORY, "ram limit pressure threshold"),
@@ -145,8 +159,6 @@ static INDEX: &[Entry] = {
         Entry::setting(Privacy, "Block known tracker hosts", BLOCK_KNOWN_TRACKERS, "builtin blocklist tracking"),
         Entry::setting(Privacy, "View tracker hosts", TRACKER_DETAILS, "built in list tracking domains"),
         Entry::setting(Privacy, "Tracker exceptions", TRACKER_EXCEPTIONS, "tracking allowlist builtin list"),
-        Entry::setting(Privacy, "Enable extensions", EXTENSIONS, "addons restart"),
-        Entry::setting(Privacy, "Manage extensions", MANAGE_EXTENSIONS, "addons install unpacked developer"),
         Entry::setting(Privacy, "Clear browsing data", CLEAR_DATA, "delete cache cookies history storage"),
         Entry::setting(Privacy, "Privacy details", PRIVACY_DETAILS, "diagnostics telemetry crash smartscreen webview2"),
         Entry::setting(Shortcuts, "Browser commands", COMMANDS, "keyboard keys hotkeys commands"),
@@ -154,20 +166,15 @@ static INDEX: &[Entry] = {
         Entry::setting(Shortcuts, "Restore default shortcut", DEFAULT_BINDING, "keyboard reset hotkeys keybindings"),
         Entry::setting(Filters, "Blocked hosts", BLOCKED_HOSTS, "custom rules blocklist domains ip addresses"),
         Entry::setting(Filters, "Import filter list", IMPORT_FILTER_LIST, "adblock abp ublock domains blocklist"),
+        Entry::setting(Extensions, "Enable extensions", EXTENSIONS, "addons restart"),
+        Entry::setting(Extensions, "Manage extensions", MANAGE_EXTENSIONS, "addons install unpacked developer"),
+        Entry::setting(About, "About Astra and updates", ABOUT_UPDATES, "version build release check update"),
+        Entry::setting(About, "Help", ABOUT_HELP, "documentation support guide"),
     ]
 };
 
 fn section(id: u16) -> Option<(Page, &'static str)> {
-    Page::TABS
-        .get(usize::from(id.checked_sub(FIRST_SECTION)?))
-        .copied()
-}
-
-fn section_id(page: Page) -> Option<u16> {
-    Page::TABS
-        .iter()
-        .position(|(section, _)| *section == page)
-        .map(|index| FIRST_SECTION + index as u16)
+    Page::TABS.into_iter().find(|(page, _)| page.id() == id)
 }
 
 fn words(text: &str) -> impl Iterator<Item = &str> {
@@ -276,9 +283,9 @@ pub(super) unsafe fn clear_search(hwnd: HWND) {
 
 pub(super) unsafe fn select(hwnd: HWND, page: Page) {
     clear_search(hwnd);
-    for (index, (category, _)) in Page::TABS.iter().enumerate() {
-        let button = child(hwnd, FIRST_SECTION + index as u16);
-        let selected = *category == page;
+    for (category, _) in Page::TABS {
+        let button = child(hwnd, category.id());
+        let selected = category == page;
         let was_selected = !GetPropW(button, SELECTED).is_null();
         if selected == was_selected {
             continue;
@@ -310,7 +317,7 @@ pub(super) unsafe fn command(hwnd: HWND, id: u16, code: u16) -> Option<Destinati
             let entry = INDEX.get(result_index(list, row as usize)?)?;
             return Some(Destination {
                 page: entry.page,
-                focus: entry.control.or_else(|| section_id(entry.page)),
+                focus: entry.control.or(Some(entry.page.id())),
             });
         }
         (_, BN_CLICKED) => {
@@ -529,15 +536,21 @@ unsafe extern "system" fn section_proc(
         }
         WM_CHAR if key == VK_RETURN => return 0,
         WM_KEYDOWN if matches!(key, VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT | VK_HOME | VK_END) => {
-            let index = GetDlgCtrlID(button) - i32::from(FIRST_SECTION);
-            let count = Page::TABS.len() as i32;
+            let control_id = GetDlgCtrlID(button);
+            let Some(index) = Page::TABS
+                .iter()
+                .position(|(page, _)| i32::from(page.id()) == control_id)
+            else {
+                return DefSubclassProc(button, message, wparam, lparam);
+            };
+            let count = Page::TABS.len();
             let next = match key {
-                VK_UP | VK_LEFT => (index - 1).rem_euclid(count),
-                VK_DOWN | VK_RIGHT => (index + 1).rem_euclid(count),
+                VK_UP | VK_LEFT => (index + count - 1) % count,
+                VK_DOWN | VK_RIGHT => (index + 1) % count,
                 VK_HOME => 0,
                 _ => count - 1,
             };
-            let target = child(GetParent(button), FIRST_SECTION + next as u16);
+            let target = child(GetParent(button), Page::TABS[next].0.id());
             SetFocus(target);
             SendMessageW(target, BM_CLICK, 0, 0);
             return 0;
@@ -566,13 +579,8 @@ unsafe extern "system" fn section_proc(
 }
 
 pub(super) unsafe fn install(hwnd: HWND) {
-    for index in 0..Page::TABS.len() {
-        SetWindowSubclass(
-            child(hwnd, FIRST_SECTION + index as u16),
-            Some(section_proc),
-            SUBCLASS,
-            0,
-        );
+    for (page, _) in Page::TABS {
+        SetWindowSubclass(child(hwnd, page.id()), Some(section_proc), SUBCLASS, 0);
     }
     let edit = child(hwnd, SEARCH_EDIT);
     install_search_edit(edit);
@@ -629,7 +637,7 @@ unsafe fn window_dpi(hwnd: HWND) -> u32 {
 
 pub(super) unsafe fn refresh(hwnd: HWND) {
     let dpi = window_dpi(hwnd);
-    let leading = px(34, dpi) as LPARAM;
+    let leading = px(33, dpi) as LPARAM;
     let trailing = px(10, dpi) as LPARAM;
     send(
         hwnd,
@@ -643,7 +651,7 @@ pub(super) unsafe fn refresh(hwnd: HWND) {
         SEARCH_RESULTS,
         LB_SETITEMHEIGHT,
         0,
-        px(42, dpi) as LPARAM,
+        px(40, dpi) as LPARAM,
     );
     super::layout::fit_search_results(hwnd);
 }
@@ -658,7 +666,7 @@ unsafe fn draw_search_frame(edit: HWND, dc: HDC, theme: Theme) {
         return;
     }
     let dpi = window_dpi(edit);
-    let radius = px(18, dpi).min(height);
+    let radius = px(16, dpi).min(height);
     let shape = CreateRoundRectRgn(0, 0, width + 1, height + 1, radius, radius);
     let corners = CreateRectRgn(0, 0, width, height);
     let saved = SaveDC(dc);
@@ -666,11 +674,15 @@ unsafe fn draw_search_frame(edit: HWND, dc: HDC, theme: Theme) {
         let brush = GetStockObject(DC_BRUSH);
         SelectObject(dc, brush);
         CombineRgn(corners, corners, shape, RGN_DIFF);
-        SetDCBrushColor(dc, theme.surface);
+        SetDCBrushColor(dc, theme.tray);
         FillRgn(dc, corners, brush);
         let focused = GetFocus() == edit;
-        let edge = if focused { theme.primary } else { theme.edge };
-        let weight = px(if focused { 2 } else { 1 }, dpi);
+        let edge = if focused {
+            navigation_blue(theme)
+        } else {
+            mix_color(theme.field, theme.text, 23)
+        };
+        let weight = px(if focused { 2 } else { 1 }, dpi).max(1);
         SetDCBrushColor(dc, edge);
         FrameRgn(dc, shape, brush, weight, weight);
     }
@@ -691,28 +703,51 @@ unsafe fn draw_search_icon(edit: HWND, dc: HDC) {
         return;
     }
     let dpi = window_dpi(edit);
-    let x = px(10, dpi);
-    let y = (bounds.bottom - px(16, dpi)) / 2;
-    if y < 0 || x + px(16, dpi) > bounds.right {
+    let x = px(11, dpi);
+    let y = (bounds.bottom - px(14, dpi)) / 2;
+    if y < 0 || x + px(14, dpi) > bounds.right {
         return;
     }
     let theme = Theme::for_window(edit);
-    let ink = if theme.high {
-        theme.text
-    } else if GetFocus() == edit {
-        theme.primary
-    } else {
-        theme.muted
-    };
+    let ink = if theme.high { theme.text } else { theme.muted };
+    // The Windows cue banner can use dark gray on a charcoal field.
+    // Preserve the native name and input behavior, including during composition.
+    if !theme.high && GetWindowTextLengthW(edit) == 0 {
+        let saved = SaveDC(dc);
+        if saved != 0 {
+            let font = SendMessageW(edit, WM_GETFONT, 0, 0);
+            if font != 0 {
+                SelectObject(dc, font as _);
+            }
+            let mut hint = RECT {
+                left: px(34, dpi),
+                top: px(3, dpi),
+                right: bounds.right - px(8, dpi),
+                bottom: bounds.bottom - px(3, dpi),
+            };
+            if hint.right > hint.left && hint.bottom > hint.top {
+                fill(dc, &hint, theme.field);
+                hint.left += px(2, dpi);
+                text(
+                    dc,
+                    "Search settings",
+                    hint,
+                    theme.muted,
+                    DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
+                );
+            }
+            RestoreDC(dc, saved);
+        }
+    }
     let pen = CreatePen(PS_SOLID, px(1, dpi).max(1), ink);
     if pen.is_null() {
         return;
     }
     let old_pen = SelectObject(dc, pen);
     let old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-    Ellipse(dc, x, y, x + px(12, dpi), y + px(12, dpi));
-    MoveToEx(dc, x + px(10, dpi), y + px(10, dpi), null_mut());
-    LineTo(dc, x + px(16, dpi), y + px(16, dpi));
+    Ellipse(dc, x, y, x + px(11, dpi), y + px(11, dpi));
+    MoveToEx(dc, x + px(9, dpi), y + px(9, dpi), null_mut());
+    LineTo(dc, x + px(14, dpi), y + px(14, dpi));
     SelectObject(dc, old_brush);
     SelectObject(dc, old_pen);
     DeleteObject(pen);
@@ -756,56 +791,122 @@ fn inset(bounds: RECT, dx: i32, dy: i32) -> RECT {
     }
 }
 
-// Small 16-unit outline icons keep the category recognizable in narrow mode.
+// Outline icons share a 16-DIP square in the sidebar and search rows.
 unsafe fn glyph(dc: HDC, page: Page, origin: POINT, dpi: u32, ink: u32) {
-    const DISPLAY: &[&[(i32, i32)]] = &[
-        &[(1, 2), (15, 2), (15, 11), (1, 11), (1, 2)],
-        &[(8, 11), (8, 14)],
-        &[(5, 14), (11, 14)],
+    const PROFILE: &[&[(i32, i32)]] = &[
+        &[
+            (4, 1),
+            (12, 1),
+            (14, 3),
+            (14, 13),
+            (12, 15),
+            (4, 15),
+            (2, 13),
+            (2, 3),
+            (4, 1),
+        ],
+        &[(4, 13), (5, 11), (11, 11), (12, 13)],
     ];
-    const HOME: &[&[(i32, i32)]] = &[
-        &[(1, 7), (8, 1), (15, 7)],
+    const KEY: &[&[(i32, i32)]] = &[&[
+        (7, 8),
+        (1, 14),
+        (1, 15),
+        (4, 15),
+        (4, 13),
+        (6, 13),
+        (6, 11),
+        (8, 9),
+    ]];
+    const LOCK: &[&[(i32, i32)]] = &[
+        &[(4, 6), (4, 4), (6, 2), (10, 2), (12, 4), (12, 6)],
         &[
             (3, 6),
-            (3, 14),
-            (6, 14),
-            (6, 10),
-            (10, 10),
-            (10, 14),
-            (13, 14),
             (13, 6),
+            (14, 7),
+            (14, 13),
+            (13, 14),
+            (3, 14),
+            (2, 13),
+            (2, 7),
+            (3, 6),
         ],
+        &[(8, 9), (8, 11)],
     ];
-    const GAUGE: &[&[(i32, i32)]] = &[
-        &[
-            (3, 13),
-            (1, 10),
-            (1, 7),
-            (3, 4),
-            (6, 2),
-            (10, 2),
-            (13, 4),
-            (15, 7),
-            (15, 10),
-            (13, 13),
-        ],
-        &[(8, 10), (11, 6)],
-        &[(4, 7), (5, 8)],
-        &[(8, 4), (8, 5)],
-    ];
-    const SHIELD: &[&[(i32, i32)]] = &[
+    const PALETTE: &[&[(i32, i32)]] = &[
         &[
             (8, 1),
-            (14, 4),
-            (13, 10),
-            (11, 13),
-            (8, 15),
-            (5, 13),
-            (3, 10),
+            (4, 2),
             (2, 4),
+            (1, 7),
+            (2, 10),
+            (5, 11),
+            (7, 10),
+            (9, 11),
+            (9, 13),
+            (11, 15),
+        ],
+        &[
+            (11, 15),
+            (13, 14),
+            (15, 11),
+            (15, 7),
+            (13, 3),
+            (10, 1),
             (8, 1),
         ],
-        &[(5, 8), (7, 10), (11, 6)],
+        &[(5, 5), (6, 5)],
+        &[(8, 4), (9, 4)],
+        &[(11, 6), (12, 6)],
+        &[(12, 9), (13, 9)],
+    ];
+    const TAB: &[&[(i32, i32)]] = &[&[
+        (2, 2),
+        (6, 2),
+        (8, 4),
+        (13, 4),
+        (14, 5),
+        (14, 13),
+        (13, 14),
+        (2, 14),
+        (1, 13),
+        (1, 3),
+        (2, 2),
+    ]];
+    const DOWNLOAD: &[&[(i32, i32)]] = &[
+        &[(8, 1), (8, 12)],
+        &[(4, 8), (8, 12), (12, 8)],
+        &[(2, 15), (14, 15)],
+    ];
+    const PERSON: &[&[(i32, i32)]] = &[
+        &[
+            (6, 6),
+            (2, 5),
+            (1, 6),
+            (2, 7),
+            (5, 8),
+            (5, 10),
+            (3, 14),
+            (4, 15),
+            (5, 15),
+            (8, 11),
+        ],
+        &[
+            (8, 11),
+            (11, 15),
+            (12, 15),
+            (13, 14),
+            (11, 10),
+            (11, 8),
+            (14, 7),
+            (15, 6),
+            (14, 5),
+            (10, 6),
+            (6, 6),
+        ],
+    ];
+    const COMPUTER: &[&[(i32, i32)]] = &[
+        &[(2, 4), (14, 4), (14, 11), (2, 11), (2, 4)],
+        &[(1, 13), (15, 13)],
     ];
     const KEYBOARD: &[&[(i32, i32)]] = &[
         &[(1, 4), (15, 4), (15, 13), (1, 13), (1, 4)],
@@ -816,28 +917,81 @@ unsafe fn glyph(dc: HDC, page: Page, origin: POINT, dpi: u32, ink: u32) {
     ];
     const FILTER: &[&[(i32, i32)]] =
         &[&[(1, 2), (15, 2), (10, 8), (10, 12), (6, 15), (6, 8), (1, 2)]];
-    let strokes = match page {
-        Page::Appearance => DISPLAY,
-        Page::Startup => HOME,
-        Page::Performance => GAUGE,
-        Page::Privacy => SHIELD,
-        Page::Shortcuts => KEYBOARD,
-        Page::Filters => FILTER,
+    const PUZZLE: &[&[(i32, i32)]] = &[
+        &[
+            (2, 3),
+            (6, 3),
+            (6, 2),
+            (7, 1),
+            (9, 1),
+            (10, 2),
+            (10, 3),
+            (14, 3),
+            (14, 6),
+        ],
+        &[
+            (14, 6),
+            (13, 6),
+            (12, 7),
+            (12, 9),
+            (13, 10),
+            (14, 10),
+            (14, 14),
+            (10, 14),
+        ],
+        &[
+            (10, 14),
+            (10, 13),
+            (9, 12),
+            (7, 12),
+            (6, 13),
+            (6, 14),
+            (2, 14),
+            (2, 10),
+        ],
+        &[(2, 10), (1, 10), (0, 9), (0, 7), (1, 6), (2, 6), (2, 3)],
+    ];
+    const INFO: &[&[(i32, i32)]] = &[&[(8, 5), (8, 6)], &[(8, 8), (8, 12)]];
+    type Ellipses = &'static [(i32, i32, i32, i32)];
+    let (strokes, ellipses): (_, Ellipses) = match page {
+        Page::Profiles => (PROFILE, &[(5, 3, 11, 9)]),
+        Page::Passwords => (KEY, &[(6, 1, 16, 11), (10, 4, 13, 7)]),
+        Page::Privacy => (LOCK, &[]),
+        Page::Appearance => (PALETTE, &[]),
+        Page::Startup => (TAB, &[]),
+        Page::Downloads => (DOWNLOAD, &[]),
+        Page::Accessibility => (PERSON, &[(6, 1, 10, 5)]),
+        Page::Performance => (COMPUTER, &[]),
+        Page::Shortcuts => (KEYBOARD, &[]),
+        Page::Filters => (FILTER, &[]),
+        Page::Extensions => (PUZZLE, &[]),
+        Page::About => (INFO, &[(1, 1, 16, 16)]),
     };
     let pen = CreatePen(PS_SOLID, px(1, dpi).max(1), ink);
     if pen.is_null() {
         return;
     }
-    let old = SelectObject(dc, pen);
+    let old_pen = SelectObject(dc, pen);
+    let old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
     for stroke in strokes {
-        let mut points = [POINT::default(); 10];
+        let mut points = [POINT::default(); 11];
         for (point, (x, y)) in points.iter_mut().zip(stroke.iter()) {
             point.x = origin.x + px(*x, dpi);
             point.y = origin.y + px(*y, dpi);
         }
         Polyline(dc, points.as_ptr(), stroke.len() as i32);
     }
-    SelectObject(dc, old);
+    for &(left, top, right, bottom) in ellipses {
+        Ellipse(
+            dc,
+            origin.x + px(left, dpi),
+            origin.y + px(top, dpi),
+            origin.x + px(right, dpi),
+            origin.y + px(bottom, dpi),
+        );
+    }
+    SelectObject(dc, old_brush);
+    SelectObject(dc, old_pen);
     DeleteObject(pen);
 }
 
@@ -861,76 +1015,97 @@ unsafe fn draw_section(item: &DRAWITEMSTRUCT, page: Page, caption: &str, theme: 
     let dc = item.hDC;
     let button = item.hwndItem;
     let bounds = item.rcItem;
-    let pill = inset(bounds, px(2, dpi), px(2, dpi));
     let selected = !GetPropW(button, SELECTED).is_null();
-    let hovered = !GetPropW(button, HOVERED).is_null();
-    let (background, ink) = if selected && !theme.high {
-        (
-            mix_color(theme.selected, theme.primary, 13),
-            theme.selected_text,
-        )
-    } else if selected {
-        (theme.selected, theme.selected_text)
-    } else if hovered || item.itemState & ODS_SELECTED != 0 {
-        (theme.hover, theme.hover_text)
+    let hovered = !GetPropW(button, HOVERED).is_null() || item.itemState & ODS_SELECTED != 0;
+    let ink = if theme.high && selected {
+        theme.selected_text
+    } else if theme.high && hovered {
+        theme.hover_text
     } else {
-        (theme.surface, theme.text)
+        theme.text
     };
-    fill(dc, &bounds, theme.surface);
-    if theme.high {
-        fill(dc, &pill, background);
-    } else if selected || hovered || item.itemState & ODS_SELECTED != 0 {
-        rounded(dc, pill, background, px(12, dpi));
-    }
-    let width = bounds.right - bounds.left;
-    let full = width >= px(134, dpi);
-    if selected {
-        let marker = RECT {
-            left: pill.left + px(2, dpi),
-            right: pill.left + px(5, dpi),
-            top: pill.top + px(8, dpi),
-            bottom: pill.bottom - px(8, dpi),
-        };
-        if marker.bottom > marker.top {
-            if theme.high {
-                fill(dc, &marker, ink);
-            } else {
-                rounded(dc, marker, theme.primary, px(3, dpi));
-            }
+    fill(dc, &bounds, theme.tray);
+    if selected || hovered {
+        if theme.high {
+            fill(
+                dc,
+                &bounds,
+                if selected {
+                    theme.selected
+                } else {
+                    theme.hover
+                },
+            );
+        } else {
+            let amount = if selected { 15 } else { 8 };
+            let background = mix_color(theme.tray, theme.text, amount);
+            rounded(dc, bounds, background, px(16, dpi));
         }
     }
-    if full || width < px(72, dpi) {
-        let origin = POINT {
-            x: if full {
-                pill.left + px(13, dpi)
-            } else {
-                (pill.left + pill.right - px(16, dpi)) / 2
-            },
-            y: (pill.top + pill.bottom - px(16, dpi)) / 2,
+    let width = bounds.right - bounds.left;
+    let height = bounds.bottom - bounds.top;
+    let full = width >= px(180, dpi);
+    let icon_only = width < px(72, dpi);
+    let show_icon = icon_only || width >= px(106, dpi);
+    if selected {
+        let marker_height = px(17, dpi).min(height);
+        let top = bounds.top + (height - marker_height) / 2;
+        let left = bounds.left + px(if full { 10 } else { 3 }, dpi);
+        let marker = RECT {
+            left,
+            right: left + px(3, dpi),
+            top,
+            bottom: top + marker_height,
         };
-        glyph(dc, page, origin, dpi, ink);
-    }
-    if width >= px(72, dpi) {
-        let left = if full {
-            pill.left + px(39, dpi)
+        if theme.high {
+            fill(dc, &marker, ink);
         } else {
-            pill.left + px(9, dpi)
+            rounded(dc, marker, navigation_blue(theme), px(3, dpi));
+        }
+    }
+    if show_icon {
+        let origin = POINT {
+            x: if icon_only {
+                bounds.left + (width - px(16, dpi)) / 2
+            } else {
+                bounds.left + px(if full { 34 } else { 13 }, dpi)
+            },
+            y: bounds.top + (height - px(16, dpi)) / 2,
         };
-        let right = pill.right - px(7, dpi);
+        let icon_ink = if theme.high { ink } else { theme.muted };
+        glyph(dc, page, origin, dpi, icon_ink);
+    }
+    if !icon_only {
+        let left = if full {
+            58
+        } else if show_icon {
+            35
+        } else {
+            9
+        };
         text(
             dc,
             caption,
             RECT {
-                left,
-                right,
-                ..pill
+                left: bounds.left + px(left, dpi),
+                right: bounds.right - px(7, dpi),
+                ..bounds
             },
             ink,
-            if full { DT_LEFT } else { DT_CENTER },
+            if show_icon { DT_LEFT } else { DT_CENTER },
         );
     }
     if item.itemState & (ODS_FOCUS | ODS_NOFOCUSRECT) == ODS_FOCUS {
-        DrawFocusRect(dc, &inset(pill, px(3, dpi), px(2, dpi)));
+        DrawFocusRect(dc, &inset(bounds, px(3, dpi), px(2, dpi)));
+    }
+}
+
+fn navigation_blue(theme: Theme) -> u32 {
+    // Light and dark navigation accents, represented as COLORREFs.
+    if theme.dark {
+        0xffcaa9
+    } else {
+        0xb86500
     }
 }
 
@@ -946,17 +1121,29 @@ unsafe fn draw_result(item: &DRAWITEMSTRUCT, theme: Theme, dpi: u32) {
     let dc = item.hDC;
     let row = item.rcItem;
     let selected = item.itemState & ODS_SELECTED != 0;
-    let (background, ink) = if selected {
-        (theme.selected, theme.selected_text)
+    let ink = if selected && theme.high {
+        theme.selected_text
     } else {
-        (theme.field, theme.text)
+        theme.text
     };
-    fill(dc, &row, background);
+    fill(dc, &row, theme.field);
     let Some(entry) =
         result_index(item.hwndItem, item.itemID as usize).and_then(|index| INDEX.get(index))
     else {
         return;
     };
+    if selected {
+        if theme.high {
+            fill(dc, &row, theme.selected);
+        } else {
+            rounded(
+                dc,
+                inset(row, px(3, dpi), px(1, dpi)),
+                mix_color(theme.field, theme.text, 14),
+                px(8, dpi),
+            );
+        }
+    }
     glyph(
         dc,
         entry.page,
@@ -965,7 +1152,7 @@ unsafe fn draw_result(item: &DRAWITEMSTRUCT, theme: Theme, dpi: u32) {
             y: (row.top + row.bottom - px(16, dpi)) / 2,
         },
         dpi,
-        if selected { ink } else { theme.muted },
+        if theme.high { ink } else { theme.muted },
     );
     let bounds = RECT {
         left: row.left + px(36, dpi),
@@ -993,7 +1180,7 @@ unsafe fn draw_result(item: &DRAWITEMSTRUCT, theme: Theme, dpi: u32) {
                 bottom: row.bottom - px(3, dpi),
                 ..bounds
             },
-            if selected { ink } else { theme.muted },
+            if theme.high { ink } else { theme.muted },
             DT_LEFT,
         );
     } else {
@@ -1027,8 +1214,15 @@ pub(super) unsafe fn draw(hwnd: HWND, item: &DRAWITEMSTRUCT) -> bool {
         draw_result(item, theme, dpi);
     } else {
         let border = px(1, dpi).max(1);
-        fill(dc, &item.rcItem, theme.edge);
-        fill(dc, &inset(item.rcItem, border, border), theme.field);
+        let contents = inset(item.rcItem, border, border);
+        if theme.high {
+            fill(dc, &item.rcItem, theme.edge);
+            fill(dc, &contents, theme.field);
+        } else {
+            fill(dc, &item.rcItem, theme.tray);
+            rounded(dc, item.rcItem, theme.edge, px(12, dpi));
+            rounded(dc, contents, theme.field, px(10, dpi));
+        }
         let caption = read_text(hwnd, SEARCH_EMPTY);
         text(
             dc,

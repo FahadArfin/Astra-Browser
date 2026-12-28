@@ -23,6 +23,7 @@ mod import_adapter;
 mod library;
 mod media_keys;
 mod metrics;
+mod navigation_history;
 mod notices;
 mod notify;
 mod platform;
@@ -202,6 +203,8 @@ enum Msg {
     TransportButton(u64, usize, media::Command),
     MediaControlsReady(actions::MediaControlsReady),
     At(u64, Action, i32, i32),
+    NavigationHistory(u64, bool),
+    NavigationHistoryReady(navigation_history::Reply),
     Drag(u64, u64, u64, usize),
     TearOff(u64, u64, i32, i32),
     SettingsApply(u64, u64, Box<model::Settings>, Option<Action>),
@@ -360,6 +363,7 @@ struct App {
     compact_requested: Option<bool>,
     popup: suggestions::Suggestions,
     settings_tabs: HashMap<u64, settings_page::Tab>,
+    navigation_history: navigation_history::Pending,
     frames: HashMap<u64, Frame>,
     state: State,
     store: Option<Store>,
@@ -474,6 +478,7 @@ impl App {
             compact_requested: None,
             popup: Default::default(),
             settings_tabs: HashMap::new(),
+            navigation_history: Default::default(),
             frames: HashMap::new(),
             state,
             store,

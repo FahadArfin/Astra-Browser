@@ -9,6 +9,30 @@ from smoke import SmokeFailure, VK_CONTROL, WM_GETTEXT, bind, win_error
 SETTINGS_URL = "astra://settings"
 SETTINGS_TITLE = "Astra Browser Settings"
 SETTINGS_CATEGORIES = ("Appearance", "Startup", "Performance", "Privacy", "Shortcuts", "Filters")
+SETTINGS_CATEGORY_IDS = {
+    "Profiles": 710,
+    "Passwords": 711,
+    "Privacy": 703,
+    "Appearance": 700,
+    "Startup": 701,
+    "Downloads": 712,
+    "Accessibility": 713,
+    "Performance": 702,
+    "Shortcuts": 704,
+    "Filters": 705,
+    "Extensions": 714,
+    "About": 715,
+}
+SETTINGS_CATEGORY_CAPTIONS = {
+    "Passwords": "Passwords and sign-in",
+    "Privacy": "Privacy and security",
+    "Startup": "Start, home and search",
+    "Performance": "System and performance",
+    "Shortcuts": "Keyboard shortcuts",
+    "Filters": "Content filters",
+    "About": "About Astra",
+}
+SETTINGS_CATEGORY_PICKER = 716
 SAVE_CHANGES = 600
 RESET_EDITS = 601
 SETTINGS_STATUS = 602
@@ -18,6 +42,10 @@ BM_GETCHECK = 0x00F0
 BM_CLICK = 0x00F5
 WM_COMMAND = 0x0111
 CBN_SELCHANGE = 1
+CB_GETCURSEL = 0x0147
+CB_GETLBTEXT = 0x0148
+CB_SELECTSTRING = 0x014D
+CB_ERR = ctypes.c_size_t(-1).value
 EM_SETSEL = 0x00B1
 EM_REPLACESEL = 0x00C2
 
@@ -40,12 +68,12 @@ def wait_for_settings_tab(browser, wait, frame):
     return pane
 
 
-def get_settings_control(browser, pane, control_id):
+def get_settings_control(browser, pane, control_id, *, visible=True):
     if not browser.owns(pane):
         return None
     get_item = bind(ctypes.WinDLL("user32.dll"), "GetDlgItem", wintypes.HWND, wintypes.HWND, ctypes.c_int)
     control = get_item(pane, control_id)
-    if control and browser.owns(control) and browser.native.visible(control):
+    if control and browser.owns(control) and (not visible or browser.native.visible(control)):
         return control
     return None
 
@@ -63,18 +91,41 @@ def control_checked(browser, button):
 
 
 def settings_category_is_current(browser, pane, category):
-    control_id = 700 + SETTINGS_CATEGORIES.index(category)
-    return control_checked(browser, get_settings_control(browser, pane, control_id))
+    if not browser.owns(pane) or not browser.native.visible(pane):
+        return False
+    button = get_settings_control(browser, pane, SETTINGS_CATEGORY_IDS[category], visible=False)
+    if not control_checked(browser, button):
+        return False
+    picker = get_settings_control(browser, pane, SETTINGS_CATEGORY_PICKER)
+    if not picker:
+        return True
+    index = _scalar(browser, picker, CB_GETCURSEL)
+    if index < 0:
+        return False
+    label = ctypes.create_unicode_buffer(128)
+    browser.send(picker, CB_GETLBTEXT, index, label)
+    return label.value == SETTINGS_CATEGORY_CAPTIONS.get(category, category)
 
 
 def select_settings_category(browser, pane, category, wait):
-    control_id = 700 + SETTINGS_CATEGORIES.index(category)
-    button = wait(f"the {category} Settings button", lambda: get_settings_control(browser, pane, control_id))
-    value = ctypes.create_unicode_buffer(128)
-    browser.send(button, WM_GETTEXT, len(value), value)
-    if value.value != category:
-        raise SmokeFailure(f"Settings button is labeled {value.value!r}, expected {category!r}")
-    browser.post(button, BM_CLICK)
+    control_id = SETTINGS_CATEGORY_IDS[category]
+    control = wait(f"the {category} Settings navigation", lambda: (
+        get_settings_control(browser, pane, control_id)
+        or get_settings_control(browser, pane, SETTINGS_CATEGORY_PICKER)
+    ))
+    expected = SETTINGS_CATEGORY_CAPTIONS.get(category, category)
+    if control == get_settings_control(browser, pane, SETTINGS_CATEGORY_PICKER):
+        value = ctypes.create_unicode_buffer(expected)
+        if browser.send(control, CB_SELECTSTRING, CB_ERR, value) == CB_ERR:
+            raise SmokeFailure(f"Missing {category} in the Settings category picker")
+        notify_combo_changed(browser, pane, control, SETTINGS_CATEGORY_PICKER)
+    else:
+        value = ctypes.create_unicode_buffer(128)
+        browser.send(control, WM_GETTEXT, len(value), value)
+        if value.value != expected:
+            raise SmokeFailure(f"Settings button is labeled {value.value!r}, expected {expected!r}")
+        # The selected category may already be active. Do not let a queued click clear the next search.
+        _scalar(browser, control, BM_CLICK)
     wait(f"{category} Settings selected", lambda: settings_category_is_current(browser, pane, category))
 
 
@@ -89,7 +140,7 @@ def replace_settings_text(browser, control, value):
 
 
 def settings_status(browser, pane):
-    status = get_settings_control(browser, pane, SETTINGS_STATUS)
+    status = get_settings_control(browser, pane, SETTINGS_STATUS, visible=False)
     if not status:
         return ""
     value = ctypes.create_unicode_buffer(512)

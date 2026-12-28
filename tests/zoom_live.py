@@ -22,7 +22,8 @@ from smoke import (
     WM_SETTEXT,
     loopback_fixture,
 )
-from wizard import WM_CHAR, WM_CONTEXTMENU
+from msaa_live import click_main_menu
+from wizard import WM_CHAR
 
 
 DEFAULT_ZOOM_EDIT = 117
@@ -68,7 +69,7 @@ class ZoomFixtureHandler(FixtureHandler):
 
 class ZoomRun(FeatureRun):
     def set_default_zoom(self):
-        self.browser.post(self.frame, WM_CONTEXTMENU, self.frame, -1)
+        click_main_menu(self.browser, self.frame)
         menu = self.wait(
             "Astra's native menu",
             lambda: next(

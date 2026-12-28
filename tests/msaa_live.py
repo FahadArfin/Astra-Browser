@@ -11,11 +11,12 @@ import subprocess
 import sys
 import tempfile
 from threading import Timer
+from types import SimpleNamespace
 import uuid
 
 from keyboard_nav import Keyboard
 from smoke import Smoke, SmokeFailure, VK_CONTROL, WM_SETTEXT, bind, loopback_fixture, win_error
-from titlebar import TitleBar
+from titlebar import WM_LBUTTONDOWN, WM_LBUTTONUP, TitleBar, packed_point
 from visual import edit_rect, resize
 
 
@@ -285,6 +286,22 @@ def client_for(smoke, frame):
             yield Client(obj, accessibility, automation)
     finally:
         uninitialize()
+
+
+def click_main_menu(browser, frame):
+    """Click the real Astra menu button using messages to an owned frame."""
+    with client_for(SimpleNamespace(browser=browser), frame) as client:
+        button = client.find(client.children(), "Astra menu", ROLE_MENU_BUTTON, prefix=True)
+        x, y, width, height = client.location(button)
+    point = wintypes.POINT(x + width // 2, y + height // 2)
+    user = ctypes.WinDLL("user32", use_last_error=True)
+    to_client = bind(user, "ScreenToClient", wintypes.BOOL, wintypes.HWND, ctypes.POINTER(wintypes.POINT))
+    browser.require_owned(frame)
+    if not to_client(frame, byref(point)):
+        raise win_error("Translate the owned Astra menu button position")
+    position = packed_point(point.x, point.y)
+    browser.post(frame, WM_LBUTTONDOWN, 1, position)
+    browser.post(frame, WM_LBUTTONUP, 0, position)
 
 
 @contextmanager

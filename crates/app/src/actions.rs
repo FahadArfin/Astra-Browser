@@ -1,6 +1,6 @@
 //! Route shell commands on the owning UI thread, after COM callbacks have returned.
 mod astra_updates;
-mod downloads;
+pub(crate) mod downloads;
 mod media_controls;
 pub(crate) use astra_updates::command as update_check_command;
 pub(crate) use media_controls::MediaControlsReady;

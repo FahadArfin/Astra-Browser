@@ -193,7 +193,7 @@ pub fn main_menu(
     let web_page = !origin.is_empty();
     let grouped = active.is_some_and(|tab| tab.group.is_some());
     let zoom = s.page_zoom(&origin);
-    let zoom_label = format!("&Zoom ({:.0}%)", zoom * 100.0);
+    let zoom_label = format!("&Zoom\t{:.0}%", zoom * 100.0);
     let topmost = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST != 0;
 
     show(
@@ -207,9 +207,21 @@ pub fn main_menu(
             menu.item("New &window", NewWindow);
             menu.item("New p&rivate window", PrivateWindow);
             menu.separator();
+
+            menu.submenu(&zoom_label, |items| {
+                items.when("Zoom &in", ZoomIn, web_page);
+                items.when("Zoom &out", ZoomOut, web_page);
+                items.when("&Reset to default", ZoomReset, web_page);
+                items.separator();
+                items.when("&Enlarge image", ImageZoomIn, web_page);
+                items.when("&Shrink image", ImageZoomOut, web_page);
+                items.when("&Reset image size", ImageZoomReset, web_page);
+            });
+            menu.separator();
+
+            menu.when("&Bookmarks", Bookmarks, !private);
             menu.when("&History", History, !private);
             menu.item("&Downloads", Downloads);
-            menu.when("&Bookmarks", Bookmarks, !private);
             menu.submenu("&Tabs and workspaces", |tabs| {
                 tabs.item("&Search tabs…", SearchTabs);
                 tabs.when("&Reopen closed tab", Reopen, !private);
@@ -225,15 +237,10 @@ pub fn main_menu(
                 tabs.item("Find &duplicate tabs…", Duplicates);
             });
             menu.separator();
-            menu.submenu(&zoom_label, |items| {
-                items.when("Zoom &in", ZoomIn, web_page);
-                items.when("Zoom &out", ZoomOut, web_page);
-                items.when("&Reset to default", ZoomReset, web_page);
-                items.separator();
-                items.when("&Enlarge image", ImageZoomIn, web_page);
-                items.when("&Shrink image", ImageZoomOut, web_page);
-                items.when("&Reset image size", ImageZoomReset, web_page);
-            });
+
+            menu.when("&Clear browsing data…", ClearData, !private);
+            menu.when("Trans&late text…", Translate, !private);
+            menu.when("Find in pa&ge…", Find, web_page);
             menu.submenu("&View", |view| {
                 view.item("&Full screen", Fullscreen);
                 view.toggle_when(
@@ -253,7 +260,6 @@ pub fn main_menu(
                 view.toggle("Always on &top", Topmost, topmost);
             });
             menu.submenu("&Page", |page| {
-                page.when("&Find in page…", Find, web_page);
                 page.when("P&rint preview…", Print, web_page);
                 page.when("Print using s&ystem dialog…", PrintSystemDialog, web_page);
                 page.when("Print to &PDF…", PrintToPdf, web_page);
@@ -276,7 +282,6 @@ pub fn main_menu(
                 page.when("R&eader mode", Reader, web_page);
                 page.when("Website appearance…", PageAppearance, web_page);
                 page.when("Capture screensh&ot…", Screenshot, web_page);
-                page.when("&Translate text…", Translate, !private);
                 if !reddit_commands.is_empty() {
                     page.submenu("Reddit navigation", |reddit| {
                         for &(label, command) in reddit_commands {
@@ -356,11 +361,11 @@ pub fn main_menu(
                 tools.when("WebRust2 · Firefo&x Gecko window…", WebRust2Gecko, !private);
             });
             menu.separator();
-            menu.item("&Settings", Settings);
+
             menu.when("Pro&files…", Profiles, !private);
             menu.when("Sign in to open sites…", SignIn, !private);
             menu.when("&Import browser data…", Import, !private);
-            menu.when("&Clear browsing data…", ClearData, !private);
+            menu.item("&Settings", Settings);
             menu.item("H&elp", Help);
             menu.item(
                 if runtime_update {

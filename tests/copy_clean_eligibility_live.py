@@ -25,7 +25,8 @@ from features import VK_ESCAPE
 from isolated_checks import check_desktop
 from smoke import Browser, SmokeFailure, bind, loopback_fixture, win_error
 from wheel_live import IsolatedWheel
-from wizard import WM_CHAR, WM_CONTEXTMENU, assert_equal
+from msaa_live import click_main_menu
+from wizard import WM_CHAR, assert_equal
 
 
 COMMAND = "Copy &clean link"
@@ -41,8 +42,8 @@ class CopyCleanEligibility(AddressRun):
     def page_menu_flags(self):
         assert_equal(self.popup_window(), None, "Popup before opening the frame menu")
         self.isolated.window_thread(self.browser, self.frame)
-        self.browser.post(self.frame, WM_CONTEXTMENU, self.frame, -1)
-        root = self.wait("owned frame context menu", self.popup_window)
+        click_main_menu(self.browser, self.frame)
+        root = self.wait("owned Astra main menu", self.popup_window)
         self.isolated.window_thread(self.browser, root)
         self.browser.post(root, WM_CHAR, ord("p"), 1)  # &Page
         page = self.wait("owned Page submenu", lambda: self.popup_window(exclude=root))

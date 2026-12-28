@@ -215,6 +215,25 @@ struct Desktop {
     ~Desktop() { if (value) CloseDesktop(value); }
 };
 
+struct ObserverDesktop {
+    const HWINSTA original_station = GetProcessWindowStation();
+    const HDESK original_desktop = GetThreadDesktop(GetCurrentThreadId());
+
+    ObserverDesktop(HWINSTA station, HDESK desktop) {
+        check(original_station && original_desktop, L"identify the original observer desktop");
+        require(SetProcessWindowStation(station), L"select the private station for observation");
+        if (!SetThreadDesktop(desktop)) {
+            const DWORD error = GetLastError();
+            SetProcessWindowStation(original_station);
+            throw Failure{L"attach the observer to the private fixture desktop", error};
+        }
+    }
+
+    ~ObserverDesktop() {
+        if (SetProcessWindowStation(original_station)) SetThreadDesktop(original_desktop);
+    }
+};
+
 struct Attributes {
     std::vector<BYTE> storage;
     LPPROC_THREAD_ATTRIBUTE_LIST value = nullptr;
@@ -745,18 +764,31 @@ PCWSTR startup_dialog_title(HWND dialog) {
     return L"other";
 }
 
-PCWSTR startup_dialog_message(HWND dialog, HWND control, DWORD expected_pid) {
-    if (!control || GetParent(control) != dialog) return nullptr;
+struct StartupMessage {
+    PCWSTR category = nullptr;
+    std::array<wchar_t, 9> status{};
+};
+
+StartupMessage startup_dialog_message(HWND dialog, HWND control, DWORD expected_pid) {
+    if (!control || GetParent(control) != dialog) return {};
     DWORD control_pid = 0;
     GetWindowThreadProcessId(control, &control_pid);
-    if (control_pid != expected_pid) return nullptr;
+    if (control_pid != expected_pid) return {};
     wchar_t text[512]{};
     DWORD_PTR length = 0;
     if (!SendMessageTimeoutW(control, WM_GETTEXT, _countof(text), reinterpret_cast<LPARAM>(text),
                              SMTO_BLOCK | SMTO_ABORTIFHUNG, 125, &length) ||
-        length == 0 || length >= _countof(text)) return nullptr;
+        length == 0 || length >= _countof(text)) return {};
     text[length] = L'\0';
     CharLowerBuffW(text, static_cast<DWORD>(length));
+    // Report only a fixed-size status code rather than a raw dialog string.
+    StartupMessage result{L"other"};
+    for (PCWSTR code = std::wcsstr(text, L"0x"); code; code = std::wcsstr(code + 2, L"0x")) {
+        if (std::wcsspn(code + 2, L"0123456789abcdef") == 8) {
+            std::copy_n(code + 2, 8, result.status.begin());
+            break;
+        }
+    }
     static constexpr std::pair<PCWSTR, PCWSTR> categories[] = {
         {L"open astra primary token for label query", L"host-token-open"},
         {L"verify astra process-object label", L"host-process-label"},
@@ -770,8 +802,12 @@ PCWSTR startup_dialog_message(HWND dialog, HWND control, DWORD expected_pid) {
         {L"cannot open session lock", L"session-lock-open"},
         {L"cannot lock profile session", L"session-lock-acquire"},
         {L"could not open the browser window", L"frame-creation"},
+        {L"could not create the address field", L"address-creation"},
+        {L"could not disable address menu clipboard access", L"address-clipboard-policy"},
+        {L"webview2 could not start", L"webview2-initialization"},
         {L"webview2 startup failed", L"webview2-startup"},
         {L"webview2 tab setup failed", L"webview2-tab-setup"},
+        {L"unable to create this tab", L"webview2-tab-creation"},
         {L"0xc0000022", L"access-denied"},
         {L"0xc000007b", L"invalid-image"},
         {L"0xc0000135", L"missing-dependency"},
@@ -788,34 +824,43 @@ PCWSTR startup_dialog_message(HWND dialog, HWND control, DWORD expected_pid) {
         {L"the application was unable to start correctly", L"application-initialization"},
     };
     for (const auto& [phrase, category] : categories) {
-        if (std::wcsstr(text, phrase)) return category;
+        if (std::wcsstr(text, phrase)) {
+            result.category = category;
+            break;
+        }
     }
-    return L"other";
+    return result;
 }
 
 void report_startup_dialog(HWND dialog, DWORD expected_pid) {
     DWORD dialog_pid = 0;
-    GetWindowThreadProcessId(dialog, &dialog_pid);
-    if (dialog_pid != expected_pid) return;
+    SetLastError(ERROR_SUCCESS);
+    const DWORD thread = GetWindowThreadProcessId(dialog, &dialog_pid);
+    if (!thread || dialog_pid != expected_pid) {
+        std::wprintf(L"DIAG startup dialog identity %ls error %lu\n",
+                     thread ? L"changed" : L"unreadable", thread ? ERROR_SUCCESS : GetLastError());
+        return;
+    }
     // Astra's detail dialog uses Edit control 100. Windows message boxes use
     // Static controls. Only inspect direct, same-process controls and publish
     // fixed categories. Bound both the enumeration and the message time.
-    PCWSTR message = startup_dialog_message(dialog, GetDlgItem(dialog, 100), expected_pid);
+    StartupMessage message = startup_dialog_message(dialog, GetDlgItem(dialog, 100), expected_pid);
     const ULONGLONG deadline = GetTickCount64() + 500;
     HWND control = GetWindow(dialog, GW_CHILD);
     for (unsigned index = 0; control && index < 16 && GetTickCount64() < deadline &&
-         (!message || std::wcscmp(message, L"other") == 0); ++index, control = GetWindow(control, GW_HWNDNEXT)) {
+         (!message.category || std::wcscmp(message.category, L"other") == 0);
+         ++index, control = GetWindow(control, GW_HWNDNEXT)) {
         wchar_t control_class[16]{};
         if (!GetClassNameW(control, control_class, _countof(control_class)) ||
             _wcsicmp(control_class, L"Static") != 0) continue;
         const LONG_PTR type = GetWindowLongPtrW(control, GWL_STYLE) & SS_TYPEMASK;
         if (type == SS_ICON || type == SS_BITMAP || type == SS_ENHMETAFILE) continue;
-        if (const PCWSTR category = startup_dialog_message(dialog, control, expected_pid)) {
-            message = category;
-        }
+        const auto candidate = startup_dialog_message(dialog, control, expected_pid);
+        if (candidate.category) message = candidate;
     }
-    std::wprintf(L"DIAG startup dialog title %ls message %ls\n",
-                 startup_dialog_title(dialog), message ? message : L"unreadable");
+    std::wprintf(L"DIAG startup dialog title %ls message %ls status %ls\n", startup_dialog_title(dialog),
+                 message.category ? message.category : L"unreadable",
+                 message.status.front() ? message.status.data() : L"none");
 }
 
 void report_primary_thread(HANDLE thread, DWORD thread_id, const WindowObservation& window) {
@@ -1211,6 +1256,9 @@ void run(PCWSTR executable, PCWSTR scratch) {
     prepare_suspended_token(process.value, primary.value, low_sid.value, native_label, token_security);
     attest_restricted_profile_access(primary.value, profile);
     progress(L"Suspended Astra host token, object labels and job verified.");
+    // Read window state and child controls from the same noninteractive desktop
+    // that Astra uses. The observer never switches the guest's input desktop.
+    const ObserverDesktop observer(station.value, desktop.value);
     const DWORD suspend_count = ResumeThread(thread.value);
     require(suspend_count != static_cast<DWORD>(-1), L"resume restricted Astra");
     check(suspend_count == 1, L"attest Astra left the suspended state");

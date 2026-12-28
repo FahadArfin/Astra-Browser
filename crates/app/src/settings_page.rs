@@ -19,15 +19,22 @@ pub(super) fn is_address(text: &str) -> bool {
 pub(super) fn present(
     pages: &mut HashMap<u64, Tab>,
     parent: HWND,
-    wid: u64,
-    id: u64,
+    (wid, id): (u64, u64),
     prefs: &model::Settings,
+    profile: &crate::profiles::Profile,
     bounds: RECT,
     visible: bool,
 ) -> Result<HWND, String> {
     let tab = match pages.entry(id) {
         Entry::Vacant(slot) => slot.insert(Tab {
-            panel: settings::Panel::create(parent, wid, id, prefs, settings::StartAt::Appearance)?,
+            panel: settings::Panel::create(
+                parent,
+                wid,
+                id,
+                prefs,
+                profile,
+                settings::StartAt::Appearance,
+            )?,
             wid,
             opener: None,
         }),

@@ -25,6 +25,7 @@ import tempfile
 import threading
 import time
 
+from msaa_live import click_main_menu
 from smoke import Browser, Native, SmokeFailure, bind, WM_CLOSE, WM_GETTEXT, WM_SETTEXT
 
 
@@ -383,7 +384,7 @@ class WizardBrowser(Browser):
 
     def menu_command(self, key):
         frame = self.wait("Astra browser frame", lambda: next(iter(self.frames()), None))
-        self.post(frame, WM_CONTEXTMENU, frame, -1)
+        click_main_menu(self, frame)
         menu = self.wait("the owned browser popup menu", lambda: next((
             hwnd for hwnd in self.owned_windows() if self.class_of(hwnd) == "#32768"
         ), None))

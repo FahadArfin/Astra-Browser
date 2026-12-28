@@ -86,12 +86,14 @@ $exe = 'target/release/astra.exe'
 python -B tests/surfaces_live.py --exe $exe --out out/surfaces
 python -B tests/toolbar_flyout_live.py --exe $exe --out out/flyouts
 python -B tests/frame_edges_live.py --exe $exe --out out/edges
+python -B tests/context_live.py --exe $exe --out out/context
+python -B tests/travel_history_live.py --exe $exe --out out/travel
 python -B tests/isolated_checks.py --exe $exe --out out/ui --seconds 45 appearance_live performance_settings tabs_live closing origin_security_live
 ```
 
-The gallery captures both themes, the six Settings sections, narrow and restored layouts, and the direct Settings launch. The Appearance run checks accent selection, the wallpaper preview and the saved result after a restart. The toolbar check samples window bounds, opacity, hit regions and dismissal with Windows motion preferences intact. The frame check inspects the owned window edges in regular and private sessions.
+The gallery captures both themes, all 12 Settings sections, narrow and restored layouts, and the direct Settings launch. The Appearance run checks accent selection, the wallpaper preview and the saved result after a restart. The toolbar check samples window bounds, opacity, hit regions and dismissal with Windows motion preferences intact. The frame check inspects the owned window edges in regular and private sessions.
 
-## Native WebRust2 MSE playback in Astra 0.1.22
+## Native WebRust2 MSE playback in Astra 0.1.23
 
 Install the [matching MSE release](https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.8) beside the exact Astra executable. Use only public content in this experimental, unsandboxed host. Run the two network checks separately and use fresh output directories. A private desktop isolates window input. It leaves the real graphics and media paths active.
 

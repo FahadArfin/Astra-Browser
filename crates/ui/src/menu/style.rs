@@ -3,7 +3,7 @@ use windows_sys::{
     core::PCWSTR,
     w,
     Win32::{
-        Foundation::{HWND, POINT, RECT},
+        Foundation::{COLORREF, HWND, POINT, RECT},
         Graphics::Gdi::*,
         UI::{Controls::*, HiDpi::*, WindowsAndMessaging::*},
     },
@@ -11,8 +11,46 @@ use windows_sys::{
 
 use super::{Icon, Item, Theme};
 
+const LABEL_INSET: i32 = 42;
+const ICON_CENTER: i32 = 23;
+const SHORTCUT_GAP: i32 = 22;
+
+struct Colors {
+    surface: COLORREF,
+    hover: COLORREF,
+    line: COLORREF,
+    text: COLORREF,
+    secondary: COLORREF,
+    disabled: COLORREF,
+}
+
+impl Colors {
+    fn new(dark: bool) -> Self {
+        // All menu colors are neutral, so RGB and COLORREF byte order agree.
+        if dark {
+            Self {
+                surface: 0x222222,
+                hover: 0x383838,
+                line: 0x363636,
+                text: 0xf5f5f5,
+                secondary: 0xd0d0d0,
+                disabled: 0x909090,
+            }
+        } else {
+            Self {
+                surface: 0xfbfbfb,
+                hover: 0xebebeb,
+                line: 0xe2e2e2,
+                text: 0x222222,
+                secondary: 0x505050,
+                disabled: 0x686868,
+            }
+        }
+    }
+}
+
 pub(super) struct Style {
-    theme: Theme,
+    colors: Colors,
     dpi: i32,
     rtl: bool,
     font: HFONT,
@@ -51,14 +89,15 @@ impl Style {
             DeleteObject(font);
             font = create_font(font_height, w!("Segoe UI"));
         }
-        let small_font = create_font(font_height * 12 / 14, w!("Segoe UI"));
+        let small_font = create_font(font_height * 13 / 14, w!("Segoe UI"));
         let symbol_size = scale(dpi, 16);
         let mut symbol_font = create_font(symbol_size, w!("Segoe Fluent Icons"));
         if !font_is(dc, symbol_font, "Segoe Fluent Icons") {
             DeleteObject(symbol_font);
             symbol_font = create_font(symbol_size, w!("Segoe MDL2 Assets"));
         }
-        let background = CreateSolidBrush(theme.surface);
+        let colors = Colors::new(theme.dark);
+        let background = CreateSolidBrush(colors.surface);
         let monitor = MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST);
         let mut info = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
@@ -66,15 +105,15 @@ impl Style {
         };
         let (max_width, max_height) = if GetMonitorInfoW(monitor, &mut info) != 0 {
             (
-                (info.rcWork.right - info.rcWork.left - scale(dpi, 48)).max(scale(dpi, 160)),
+                (info.rcWork.right - info.rcWork.left - scale(dpi, 24)).clamp(1, scale(dpi, 560)),
                 // USER32 supplies scroll controls when the rows exceed the work area.
                 (info.rcWork.bottom - info.rcWork.top - scale(dpi, 8)).max(0) as u32,
             )
         } else {
-            (scale(dpi, 640), 0)
+            (scale(dpi, 560), 0)
         };
         let mut style = Self {
-            theme,
+            colors,
             dpi,
             rtl,
             font,
@@ -102,17 +141,21 @@ impl Style {
     }
 
     fn trailing(&self, has_submenus: bool) -> i32 {
-        self.px(if has_submenus { 30 } else { 18 })
+        self.px(if has_submenus { 36 } else { 18 })
     }
 
     pub(super) fn content_width(&self, label: i32, shortcut: i32) -> i32 {
-        let gap = if shortcut == 0 { 0 } else { self.px(24) };
+        let gap = if shortcut == 0 {
+            0
+        } else {
+            self.px(SHORTCUT_GAP)
+        };
         label + gap + shortcut
     }
 
     pub(super) fn menu_width(&self, content: i32, has_submenus: bool) -> i32 {
-        (self.px(38) + content + self.trailing(has_submenus))
-            .clamp(self.px(212).min(self.max_width), self.max_width)
+        (self.px(LABEL_INSET) + content + self.trailing(has_submenus))
+            .clamp(self.px(224).min(self.max_width), self.max_width)
     }
 
     pub(super) fn row_height(&self, item: &Item) -> i32 {
@@ -161,7 +204,7 @@ impl Style {
         };
         let middle = bounds.top + (bounds.bottom - bounds.top) / 2;
         if item.separator {
-            let line = axis.inner(self.px(14), self.px(14));
+            let line = axis.inner(self.px(8), self.px(8));
             fill(
                 dc,
                 RECT {
@@ -169,7 +212,7 @@ impl Style {
                     bottom: middle + self.px(1),
                     ..line
                 },
-                self.theme.edge,
+                self.colors.line,
             );
             RestoreDC(dc, saved);
             return;
@@ -178,45 +221,42 @@ impl Style {
         let disabled = info.itemState & (ODS_DISABLED | ODS_GRAYED) != 0 || !item.enabled();
         let highlighted = info.itemState & (ODS_SELECTED | ODS_HOTLIGHT) != 0;
         if highlighted {
-            let pill = axis.inner(self.px(4), self.px(4));
+            let pill = axis.inner(self.px(8), self.px(8));
             let pill = RECT {
-                top: pill.top + self.px(2),
-                bottom: pill.bottom - self.px(2),
+                top: pill.top + self.px(1),
+                bottom: pill.bottom - self.px(1),
                 ..pill
             };
             if pill.right > pill.left && pill.bottom > pill.top {
-                let fill = if disabled {
-                    self.theme.field
-                } else {
-                    self.theme.hover
-                };
-                round_fill(dc, pill, self.px(6), fill);
+                round_fill(dc, pill, self.px(7), self.colors.hover);
             }
         }
         let foreground = if disabled {
-            self.theme.muted
-        } else if highlighted {
-            self.theme.hover_text
+            self.colors.disabled
         } else {
-            self.theme.text
+            self.colors.text
         };
-        let subtle = if highlighted && !disabled {
-            foreground
+        let subtle = if disabled {
+            self.colors.disabled
         } else {
-            self.theme.muted
+            self.colors.secondary
         };
         SetBkMode(dc, TRANSPARENT as i32);
         let general = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
         let label_direction = if self.rtl { DT_RTLREADING } else { 0 };
         let label_align = if axis.reverse { DT_RIGHT } else { DT_LEFT };
         let shortcut_align = if axis.reverse { DT_LEFT } else { DT_RIGHT };
-        let leading = self.px(38);
+        let leading = self.px(LABEL_INSET);
         let trailing = self.trailing(item.has_submenus);
         let shortcut_width = item
             .key_width
             .min((axis.width() - leading - trailing) / 2)
             .max(0);
-        let shortcut_gap = if shortcut_width > 0 { self.px(16) } else { 0 };
+        let shortcut_gap = if shortcut_width > 0 {
+            self.px(SHORTCUT_GAP)
+        } else {
+            0
+        };
         let prefix = if info.itemState & ODS_NOACCEL != 0 {
             DT_HIDEPREFIX
         } else {
@@ -249,12 +289,13 @@ impl Style {
         }
 
         let checked = info.itemState & ODS_CHECKED != 0 || item.state & MFS_CHECKED != 0;
-        let icon = axis.leading_x(self.px(19));
+        let icon = axis.leading_x(self.px(ICON_CENTER));
         if checked {
             self.stroke(
                 dc,
                 POINT { x: icon, y: middle },
                 &[(-5, 0), (-2, 3), (5, -4)],
+                2,
                 foreground,
             );
         } else if let Some(mark) = item.icon {
@@ -264,7 +305,7 @@ impl Style {
             }
         }
         if item.submenu {
-            let arrow = axis.trailing_x(self.px(15));
+            let arrow = axis.trailing_x(self.px(17));
             let direction = if axis.reverse { -1 } else { 1 };
             self.stroke(
                 dc,
@@ -273,11 +314,12 @@ impl Style {
                     y: middle,
                 },
                 &[
-                    (-2 * direction, -4),
+                    (-2 * direction, -3),
                     (2 * direction, 0),
-                    (-2 * direction, 4),
+                    (-2 * direction, 3),
                 ],
-                foreground,
+                1,
+                subtle,
             );
         }
         RestoreDC(dc, saved);
@@ -324,8 +366,15 @@ impl Style {
         Ellipse(dc, x - radius, y - radius, x + radius, y + radius);
     }
 
-    unsafe fn stroke(&self, dc: HDC, center: POINT, points: &[(i32, i32); 3], ink: u32) {
-        let pen = CreatePen(PS_SOLID, self.px(2), ink);
+    unsafe fn stroke(
+        &self,
+        dc: HDC,
+        center: POINT,
+        points: &[(i32, i32); 3],
+        width: i32,
+        ink: u32,
+    ) {
+        let pen = CreatePen(PS_SOLID, self.px(width), ink);
         if !pen.is_null() {
             let previous = SelectObject(dc, pen);
             let points = points.map(|(x, y)| POINT {

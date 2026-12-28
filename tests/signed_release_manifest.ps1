@@ -26,7 +26,7 @@ function Expect-Rejection([scriptblock]$Action, [string]$ExpectedMessage) {
 $root = (Resolve-Path -LiteralPath $OutputRoot).ProviderPath
 $dist = Join-Path $root ("signed-release-" + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $dist | Out-Null
-$version = '0.1.22'
+$version = '0.1.23'
 $manifest = Join-Path $dist 'SHA256SUMS'
 $signature = Join-Path $dist 'SHA256SUMS.p7s'
 $rows = foreach ($name in Get-ReleaseFileNames $version) {

@@ -18,8 +18,9 @@ from performance_settings import CB_ERR, CB_SELECTSTRING, START_FRESH, SettingsB
 from settings_tab import notify_combo_changed, settings_status
 from smoke import FixtureHandler, FixtureServer, Smoke, SmokeFailure, WM_CLOSE, bind
 from wheel_live import IsolatedWheel
+from msaa_live import click_main_menu
 from wizard import (
-    BM_CLICK, DETAIL_TEXT, EDIT1, FILENAME_COMBO, IDOK, WM_CHAR, WM_CONTEXTMENU,
+    BM_CLICK, DETAIL_TEXT, EDIT1, FILENAME_COMBO, IDOK, WM_CHAR,
     assert_equal, disposable_workspace,
 )
 
@@ -103,7 +104,7 @@ class ReadingBrowser(SettingsBrowser):
                      if hwnd != exclude and self.class_of(hwnd) == "#32768"), None)
 
     def page_command(self, frame, isolated, key):
-        self.post(frame, WM_CONTEXTMENU, frame, -1)
+        click_main_menu(self, frame)
         root = self.wait("the Astra menu", self.popup)
         isolated.window_thread(self, root)
         self.post(root, WM_CHAR, ord("p"), 1)

@@ -19,7 +19,8 @@ from features import powershell
 from isolated_checks import check_desktop
 from smoke import SmokeFailure, VK_CONTROL, VK_SHIFT, loopback_fixture
 from wheel_live import IsolatedWheel
-from wizard import WM_CHAR, WM_CONTEXTMENU, disposable_workspace
+from msaa_live import click_main_menu
+from wizard import WM_CHAR, disposable_workspace
 
 
 PASSWORD_NAME = "Astra Fixture Password Manager"
@@ -53,7 +54,7 @@ def open_picker(browser, frame, expected=PICKER):
         return next((hwnd for hwnd in browser.owned_windows()
                      if hwnd != exclude and browser.class_of(hwnd) == "#32768"), None)
 
-    browser.post(frame, WM_CONTEXTMENU, frame, -1)
+    click_main_menu(browser, frame)
     main = browser.wait("Astra's main menu", menu)
     browser.post(main, WM_CHAR, ord("o"), 1)  # T&ools
     tools = browser.wait("Astra's Tools submenu", lambda: menu(main))

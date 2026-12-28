@@ -6,6 +6,7 @@ import ctypes
 from ctypes import wintypes as w
 import hashlib
 import json
+import os
 from pathlib import Path
 import sys
 import time
@@ -26,6 +27,43 @@ GW_HWNDNEXT, GW_OWNER = 2, 4
 SRCCOPY = 0x00CC0020
 TIMEOUT = 12
 ABOUT_TITLE = "About Astra and updates"
+FIXTURE_TITLE = "Astra Fixture One — Astra"
+
+
+def require_hosted_interface(exe, digest):
+    from hosted_display import hosted
+    from web_motion_live import require_input_desktop
+
+    root = Path(__file__).resolve().parents[1]
+    version = sys.getwindowsversion()
+    if (not hosted(os.environ, scope="interface") or version.platform_version[2] != 20348
+            or version.product_type != 3 or root != Path(os.environ["GITHUB_WORKSPACE"]).resolve()
+            or exe != root / "candidate" / "astra.exe" or digest != os.environ["ASTRA_BUILD_SHA256"]):
+        raise RuntimeError("Hosted interface checks require the exact candidate in the Windows desktop workflow")
+    require_input_desktop()
+
+
+def fixture_environment(env, server):
+    return {**env, "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS": (
+        "--disable-background-networking "
+        f"--proxy-server=http://127.0.0.1:{server.server_port} --proxy-bypass-list=127.0.0.1"
+    )}
+
+
+def wait_for_fixture(browser, frame, server, description, *, require_ready=False):
+    job = browser.job
+
+    def loaded():
+        return (job.owned_title(frame) == FIXTURE_TITLE
+                and browser.state(frame) == (FIXTURE_TITLE, server.url("one"))
+                and (not require_ready or server.beacons("one")))
+
+    if not runner.wait_for(loaded, TIMEOUT, 0.04):
+        with server.lock:
+            requests, callbacks = server.documents["one"], server.ready["one"]
+        raise RuntimeError(f"Timed out waiting for {description} "
+                           f"(fixture requests: {requests}, ready callbacks: {callbacks}, "
+                           f"frame title: {job.owned_title(frame)!r})")
 
 
 class WindowPixels:
@@ -39,6 +77,7 @@ class WindowPixels:
         self.client = bind(user, "GetClientRect", w.BOOL, w.HWND, ctypes.POINTER(w.RECT))
         self.screen = bind(user, "ClientToScreen", w.BOOL, w.HWND, ctypes.POINTER(w.POINT))
         self.foreground = bind(user, "GetForegroundWindow", w.HWND)
+        self.activate = bind(user, "SetForegroundWindow", w.BOOL, w.HWND)
         self.top = bind(user, "GetTopWindow", w.HWND, w.HWND)
         self.at_point = bind(user, "WindowFromPoint", w.HWND, w.POINT)
         self.flush_dwm = bind(ctypes.WinDLL("dwmapi"), "DwmFlush", ctypes.c_long)
@@ -348,18 +387,18 @@ def run(exe, out, desktop, report):
         runner.verify_profile_policy(candidate)
         with loopback_fixture() as server:
             argv, env = runner.browser_command(candidate, profile, (), "fresh")
-            env["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = (
-                "--disable-background-networking --proxy-server=http://127.0.0.1:9 --proxy-bypass-list=127.0.0.1"
-            )
-            with runner.Job(runner.Windows(), argv, env, desktop=desktop) as job:
+            with runner.Job(runner.Windows(), argv, fixture_environment(env, server), desktop=desktop) as job:
                 frame = wait_for("the owned Astra frame", lambda: job.main_window("Astra"))
                 browser = OwnedBrowser(job, frame)
                 pixels = WindowPixels(browser, desktop is None)
+                if report["desktop"] == "hosted_input" and pixels.foreground() != frame:
+                    browser.require_owned(frame)
+                    pixels.activate(frame)
                 phases = report["phases"] = {}
                 phases["startup"] = observe(browser, pixels, frame, out, "startup")
 
                 job.astra_navigate(frame, server.url("one"))
-                wait_for("the fixture title", lambda: job.owned_title(frame) == "Astra Fixture One — Astra")
+                wait_for_fixture(browser, frame, server, "the fixture title")
                 phases["title_change"] = observe(browser, pixels, frame, out, "title-change")
 
                 if not job.post_owned(frame, WM_SYSCOMMAND, SC_MINIMIZE):
@@ -380,8 +419,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
-    parser.add_argument("--visible-display", action="store_true",
-                        help="Read only the owned tab strip on an unattended Windows desktop")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--visible-display", action="store_true",
+                       help="Read only the owned tab strip on an unattended Windows desktop")
+    modes.add_argument("--hosted-display", action="store_true",
+                       help="Use the input desktop of the verified GitHub Actions candidate VM")
     args = parser.parse_args()
     exe = args.exe.resolve()
     if sys.platform != "win32" or exe.name.lower() != "astra.exe" or not exe.is_file():
@@ -391,8 +433,11 @@ def main():
         report = {"sha256": hashlib.file_digest(executable, "sha256").hexdigest(),
                   "capture": "GetDC/BitBlt", "desktop": "isolated_non_input", "status": "inconclusive"}
     try:
-        if args.visible_display:
-            report.update(capture="DwmFlush and guarded tab strip read", desktop="visible")
+        if args.hosted_display:
+            require_hosted_interface(exe, report["sha256"])
+        if args.visible_display or args.hosted_display:
+            report.update(capture="DwmFlush and guarded tab strip read",
+                          desktop="hosted_input" if args.hosted_display else "visible")
             run(exe, args.out, None, report)
         else:
             run_on_desktop(lambda desktop: run(exe, args.out, desktop, report))

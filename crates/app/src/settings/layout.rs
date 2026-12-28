@@ -1,4 +1,4 @@
-use super::navigation::{FIRST_SECTION, SEARCH_EDIT, SEARCH_EMPTY, SEARCH_RESULTS};
+use super::navigation::{SEARCH_EDIT, SEARCH_EMPTY, SEARCH_RESULTS};
 use super::theme_tiles::CHOICES;
 use super::{
     visual, Page, ACCENT, AUTO_FLOAT_VIDEO, BACKGROUND, BLOCKED_HOSTS, BLOCK_KNOWN_TRACKERS,
@@ -22,12 +22,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 pub(super) const ACCENT_SAMPLE: u16 = 119;
 pub(super) const PAGE_SCROLLBAR: u16 = 178;
-pub(super) const RAIL_DIVIDER: u16 = 179;
-
-const ACCENT_PICKER_WIDTH: i32 = 99;
-const ACCENT_SAMPLE_WIDTH: i32 = 40;
-const ACCENT_PRESET_MIN: i32 = 294;
-const ACCENT_FIELD_WIDTH: i32 = ACCENT_PICKER_WIDTH + ACCENT_SAMPLE_WIDTH;
+pub(super) const HEADER: u16 = 179;
 
 const BUTTON: u16 = 0x80;
 const EDIT: u16 = 0x81;
@@ -50,6 +45,7 @@ pub(super) enum FontRole {
     Section,
     Note,
     Navigation,
+    RailTitle,
 }
 
 #[derive(Clone, Copy)]
@@ -58,23 +54,20 @@ enum Wrap {
     Check(&'static str),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Lane {
-    Full,
-    Left,
-    Right,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Card {
-    index: u8,
-    lane: Lane,
-}
-
 #[derive(Clone, Copy)]
 enum Slot {
     RailTitle,
-    RailDivider,
+    Header,
+    CompactCategory,
+    Section,
+    ActionRow,
+    Jump(usize),
+    ModeLabel,
+    ModeNote,
+    PaletteTitle,
+    PaletteReset,
+    PaletteSample,
+    Preview,
     PageScroll,
     Search,
     Results,
@@ -83,7 +76,7 @@ enum Slot {
     Save,
     Reset,
     Status,
-    Title(&'static str),
+    Title,
     ThemeTile(usize),
     AccentPreset(usize),
     Row {
@@ -100,9 +93,7 @@ enum Slot {
     Field {
         width: i32,
         drop_height: i32,
-        accessory: bool,
     },
-    Sample,
     Buttons {
         index: usize,
         widths: [i32; 2],
@@ -132,7 +123,7 @@ pub(super) struct Placement {
     pub(super) id: u16,
     pub(super) font: FontRole,
     slot: Slot,
-    card: Option<Card>,
+    card: Option<u8>,
 }
 
 /// Build a child dialog resource, keeping all controls in a single native tab order.
@@ -140,7 +131,7 @@ pub(super) struct Template {
     words: Vec<u16>,
     count: u16,
     page: Option<Page>,
-    card: Option<Card>,
+    card: Option<u8>,
     pub(super) controls: Vec<Placement>,
 }
 
@@ -213,9 +204,9 @@ impl Template {
             title,
             SS_NOPREFIX,
             Slot::Row {
-                max_width: 620,
-                height: 20,
-                gap: 10,
+                max_width: i32::MAX,
+                height: 18,
+                gap: 9,
                 indent: 0,
                 wrap: Some(Wrap::Text(title)),
             },
@@ -223,14 +214,28 @@ impl Template {
         .font = FontRole::Note;
     }
 
-    fn card(&mut self, lane: Lane) {
-        let index = self.card.map_or(0, |previous| previous.index + 1);
-        self.card = Some(Card { index, lane });
+    fn card(&mut self) {
+        self.card = Some(self.card.map_or(0, |previous| previous + 1));
     }
 
-    fn group(&mut self, lane: Lane, title: &'static str) {
-        self.card(lane);
-        self.flow_label(title, 27, 8).font = FontRole::Section;
+    fn group(&mut self, title: &'static str) {
+        self.card();
+        self.heading(title, Slot::Section, FontRole::Section);
+    }
+
+    fn heading(&mut self, title: &str, slot: Slot, role: FontRole) {
+        self.control(200 + self.count, STATIC, title, SS_OWNERDRAW, slot)
+            .font = role;
+    }
+
+    fn action(&mut self, id: u16, title: &str) {
+        self.control(
+            id,
+            BUTTON,
+            title,
+            PUSH | BS_OWNERDRAW as u32,
+            Slot::ActionRow,
+        );
     }
 
     fn button_pair(&mut self, leading: (u16, &str, i32), trailing: (u16, &str, i32)) {
@@ -261,8 +266,8 @@ impl Template {
             CHECK,
             Slot::Row {
                 max_width: i32::MAX,
-                height: 32,
-                gap: 4,
+                height: 44,
+                gap: 2,
                 indent,
                 wrap: Some(Wrap::Check(title)),
             },
@@ -284,7 +289,6 @@ impl Template {
             Slot::Field {
                 width,
                 drop_height: 176,
-                accessory: false,
             },
         );
     }
@@ -300,7 +304,6 @@ impl Template {
             Slot::Field {
                 width,
                 drop_height: 35,
-                accessory: false,
             },
         );
     }
@@ -319,7 +322,7 @@ impl Template {
     fn page(&mut self, page: Page) {
         self.page = Some(page);
         self.card = None;
-        self.label(page.title(), Slot::Title(page.title())).font = FontRole::Title;
+        self.heading(page.title(), Slot::Title, FontRole::Title);
     }
 
     pub(super) fn template(&mut self) -> Vec<u32> {
@@ -333,8 +336,7 @@ impl Template {
 
 pub(super) fn layout() -> Template {
     let mut form = Template::new();
-    form.label("Settings", Slot::RailTitle).font = FontRole::Section;
-    form.control(RAIL_DIVIDER, STATIC, "", SS_OWNERDRAW, Slot::RailDivider);
+    form.heading("Settings", Slot::RailTitle, FontRole::RailTitle);
     form.control(SEARCH_EDIT, EDIT, "", ENTRY, Slot::Search);
     form.control(
         SEARCH_RESULTS,
@@ -354,9 +356,16 @@ pub(super) fn layout() -> Template {
         Slot::Empty,
     )
     .font = FontRole::Note;
-    for (index, (_, title)) in Page::TABS.iter().enumerate() {
+    form.control(
+        super::CATEGORY_COMBO,
+        COMBO,
+        "",
+        DROPDOWN,
+        Slot::CompactCategory,
+    );
+    for (index, (page, title)) in Page::TABS.iter().enumerate() {
         form.control(
-            FIRST_SECTION + index as u16,
+            page.id(),
             BUTTON,
             title,
             PUSH | BS_OWNERDRAW as u32,
@@ -372,11 +381,34 @@ pub(super) fn layout() -> Template {
         Slot::Save,
     );
     form.control(RESET_EDITS, BUTTON, "&Reset edits", PUSH, Slot::Reset);
-    form.control(SAVE_STATUS, STATIC, "", SS_NOPREFIX, Slot::Status)
+    form.control(SAVE_STATUS, STATIC, "", SS_OWNERDRAW, Slot::Status)
         .font = FontRole::Note;
+    // The sticky search background follows the interactive header controls
+    // and precedes the scrolling body in the native sibling z-order.
+    form.control(HEADER, STATIC, "", SS_OWNERDRAW, Slot::Header);
 
     form.page(Page::Appearance);
-    form.group(Lane::Full, "Browser theme");
+    for (index, (id, title)) in [
+        (super::JUMP_ZOOM, "Page zoom"),
+        (super::JUMP_HOME, "Home page"),
+        (super::JUMP_TABS, "Tabs"),
+        (super::JUMP_WALLPAPER, "New tab page"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        form.control(
+            *id,
+            BUTTON,
+            title,
+            PUSH | BS_OWNERDRAW as u32,
+            Slot::Jump(index),
+        );
+    }
+    form.card();
+    form.label("Overall appearance", Slot::ModeLabel).font = FontRole::Section;
+    form.label("Applies to new tabs, menus and dialogs.", Slot::ModeNote)
+        .font = FontRole::Note;
     for (index, (id, title)) in CHOICES.iter().enumerate() {
         let group = if index == 0 { GROUP } else { 0 };
         form.control(
@@ -388,13 +420,14 @@ pub(super) fn layout() -> Template {
         );
     }
     form.combo(THEME, "&Color mode");
-    form.group(Lane::Left, "Browser chrome");
-    form.label(
-        "&Accent color",
-        Slot::FieldLabel {
-            width: ACCENT_FIELD_WIDTH,
-            text: "&Accent color",
-        },
+    form.group("Theme");
+    form.label("&Accent color", Slot::PaletteTitle).font = FontRole::Section;
+    form.control(
+        super::DEFAULT_ACCENT,
+        BUTTON,
+        "Restore default",
+        PUSH,
+        Slot::PaletteReset,
     );
     for (index, (id, title, _)) in super::ACCENTS.into_iter().enumerate() {
         let group = if index == 0 { GROUP } else { 0 };
@@ -406,45 +439,43 @@ pub(super) fn layout() -> Template {
             Slot::AccentPreset(index),
         );
     }
+    form.control(ACCENT, BUTTON, "", PUSH | WS_GROUP, Slot::PaletteSample);
+    form.control(ACCENT_SAMPLE, STATIC, "", SS_OWNERDRAW, Slot::PaletteSample);
     form.control(
-        ACCENT,
-        BUTTON,
+        super::THEME_PREVIEW,
+        STATIC,
         "",
-        PUSH | WS_GROUP,
-        Slot::Field {
-            width: ACCENT_PICKER_WIDTH,
-            drop_height: 35,
-            accessory: true,
-        },
+        SS_OWNERDRAW,
+        Slot::Preview,
     );
-    form.control(ACCENT_SAMPLE, STATIC, "", SS_OWNERDRAW, Slot::Sample);
-    form.checkbox(MICA, "Use &Mica when available", 0);
-    form.group(Lane::Left, "Web pages");
-    form.combo(PAGE_THEME, "&Website appearance");
-    form.note("Websites can choose how to respond to this preference.");
-    form.number(DEFAULT_ZOOM, "Default page &zoom", false);
-    form.note("Choose a percentage from 25% to 500%.");
-    form.group(Lane::Right, "Tabs and toolbar");
+    form.group("Tabs and toolbar");
     form.checkbox(VERTICAL, "Show tabs &vertically", 0);
     form.checkbox(COLLAPSED, "Start with vertical tabs collapsed", 18);
     form.checkbox(COMPACT, "Use compact controls", 0);
     form.checkbox(AUTO_FLOAT_VIDEO, "Float playing videos on tab switch", 0);
-    form.group(Lane::Right, "New tab page");
+    form.checkbox(MICA, "Use &Mica when available", 0);
+    form.group("Web pages");
+    form.combo(PAGE_THEME, "&Website appearance");
+    form.note("Websites can choose how to respond to this preference.");
+    form.number(DEFAULT_ZOOM, "Default page &zoom", false);
+    form.note("Choose a percentage from 25% to 500%.");
+    form.group("New tab page");
     form.combo(BACKGROUND, "&Background");
     form.button(super::PREVIEW_BACKGROUND, "Preview in new tab", 174);
 
     form.page(Page::Startup);
-    form.group(Lane::Left, "On startup");
+    form.group("On startup");
     form.checkbox(RESTORE, "&Restore previous windows and tabs", 0);
+    form.group("Home button");
     form.text_field(HOME, "&Home page", 35);
     form.note("Leave blank to use the browser start page.");
-    form.group(Lane::Right, "Address bar");
+    form.group("Address bar");
     form.combo(SEARCH, "&Search engine");
     form.checkbox(HTTPS_ONLY, "Require HTTPS for &web pages", 0);
     form.note("Upgrade addresses to HTTPS and block insecure links and redirects. Localhost and loopback IP addresses can still use HTTP.");
 
     form.page(Page::Performance);
-    form.group(Lane::Left, "Memory management");
+    form.group("Memory management");
     form.combo(MODE, "Memory &mode");
     form.number(SLEEP, "&Sleep delay in minutes", true);
     form.note("0 turns off automatic sleep.");
@@ -455,14 +486,14 @@ pub(super) fn layout() -> Template {
         "Release sleeping tabs under memory pressure",
         0,
     );
-    form.group(Lane::Right, "Sites that stay a&wake");
+    form.group("Sites that stay a&wake");
     form.control(EXCLUSIONS, EDIT, "", AREA, Slot::row(i32::MAX, 136, 10));
     form.note("Enter one hostname or web address per line. Subdomains are included.");
-    form.group(Lane::Right, "Tabs");
+    form.group("Tabs");
     form.checkbox(TAB_PREVIEWS, "Show tab previews", 0);
 
     form.page(Page::Privacy);
-    form.group(Lane::Left, "Site protection");
+    form.group("Site protection");
     form.combo(TRACKING, "&Tracking prevention");
     form.checkbox(POPUPS, "&Block unsolicited pop-ups", 0);
     form.button(POPUP_EXCEPTIONS, "Pop-up e&xceptions…", 178);
@@ -473,18 +504,59 @@ pub(super) fn layout() -> Template {
         "Tracker &exceptions for the built-in list",
         90,
     );
-    form.group(Lane::Right, "Browsing data");
-    form.button_pair(
-        (CLEAR_DATA, "Save and clear browsing data…", 246),
-        (PRIVACY_DETAILS, "Privacy details…", 152),
+    form.group("Browsing data");
+    form.action(CLEAR_DATA, "Clear browsing data");
+    form.action(PRIVACY_DETAILS, "Privacy and diagnostics");
+
+    form.page(Page::Profiles);
+    form.card();
+    form.control(
+        super::PROFILE_IDENTITY,
+        STATIC,
+        "",
+        SS_OWNERDRAW,
+        Slot::row(i32::MAX, 78, 3),
     );
-    form.group(Lane::Right, "Extensions");
-    form.checkbox(EXTENSIONS, "Enable extensions (restart required)", 0);
-    form.note("Install extensions from unpacked folders you trust.");
-    form.button(MANAGE_EXTENSIONS, "Save and manage extensions…", 250);
+    form.action(super::PROFILE_MANAGE, "Create or switch profiles");
+    form.group("Profile settings");
+    form.action(super::PROFILE_IMPORT, "Import browser data");
+    form.note("Each profile keeps its own bookmarks, history and settings on this device.");
+
+    form.page(Page::Passwords);
+    form.group("Passwords");
+    form.action(super::PASSWORD_MANAGE, "Password managers and saving");
+    form.note("Choose how Astra handles passwords or open a password manager.");
+
+    form.page(Page::Downloads);
+    form.card();
+    form.action(super::DOWNLOAD_MANAGE, "View downloads");
+    form.action(super::DOWNLOAD_FOLDER, "Open the Windows Downloads folder");
+
+    form.page(Page::Accessibility);
+    form.group("Visibility");
+    form.action(super::ACCESS_ZOOM, "Default page zoom");
+    form.note("Change the size of text and images on websites.");
+    form.group("Keyboard");
+    form.action(super::ACCESS_SHORTCUTS, "Customize keyboard shortcuts");
+
+    form.page(Page::Extensions);
+    form.group("Manage extensions");
+    form.checkbox(EXTENSIONS, "Enable extensions", 0);
+    form.note("Restart Astra after changing this setting. Only install extensions from folders you trust.");
+    form.action(MANAGE_EXTENSIONS, "Manage installed extensions");
+
+    form.page(Page::About);
+    form.group("Astra Browser");
+    form.note(concat!(
+        "Version ",
+        env!("CARGO_PKG_VERSION"),
+        " for Windows"
+    ));
+    form.action(super::ABOUT_UPDATES, "About Astra and updates");
+    form.action(super::ABOUT_HELP, "Help and keyboard shortcuts");
 
     form.page(Page::Shortcuts);
-    form.card(Lane::Full);
+    form.card();
     form.note("Select a browser command to change its primary shortcut.");
     form.control(
         COMMANDS,
@@ -507,7 +579,7 @@ pub(super) fn layout() -> Template {
     );
 
     form.page(Page::Filters);
-    form.group(Lane::Left, "&Blocked hosts");
+    form.group("&Blocked hosts");
     form.control(
         BLOCKED_HOSTS,
         EDIT,
@@ -520,7 +592,7 @@ pub(super) fn layout() -> Template {
             grow_when_stacked: false,
         },
     );
-    form.group(Lane::Right, "Rule format");
+    form.group("Rule format");
     form.note("Enter up to 8,192 hostnames or IP addresses, one per line, such as example.com or [::1]. Leave out schemes, ports, paths and wildcards.");
     form.note("Domain rules include subdomains. IP addresses match exactly. Rules block page resources such as scripts and images. Navigation still works. Clear the list to turn off custom rules.");
     form.button(IMPORT_FILTER_LIST, "Import &filter list…", 164);
@@ -543,205 +615,142 @@ pub(super) fn px(dip: i32, dpi: u32) -> i32 {
 }
 
 struct Geometry {
+    client: RECT,
     dpi: u32,
     wide: bool,
-    fixed_rail: bool,
-    split_cards: bool,
-    wider_left_card: bool,
-    client: RECT,
+    editing: bool,
     rail_x: i32,
     rail_width: i32,
-    columns: usize,
     main_x: i32,
     main_width: i32,
-    main_top: i32,
-    title_height: i32,
+    header_height: i32,
+    stacked_picker: bool,
+    inline_actions: bool,
 }
 
 impl Geometry {
-    fn new(client: RECT, dpi: u32, page: Option<Page>) -> Self {
+    fn new(client: RECT, dpi: u32, editing: bool) -> Self {
         let p = |dip| px(dip, dpi);
-        let wide = client.right >= p(716);
-        let rail_x = p(if wide { 28 } else { 16 });
-        let rail_width = if wide {
-            p(192)
+        let wide = client.right >= p(780) && client.bottom >= p(495);
+        let rail_x = (client.right / 31).clamp(p(16), p(48));
+        let rail_width = (client.right * 22 / 100).clamp(p(232), p(286));
+        let min_x = if wide {
+            rail_x + rail_width + (client.right / 24).clamp(p(24), p(68))
         } else {
-            (client.right - 2 * rail_x).max(1)
+            p(18).min(client.right / 12)
         };
-        let columns = if wide || rail_width < p(236) {
-            1
-        } else if rail_width < p(375) {
-            2
-        } else {
-            3
-        };
-        let rail_bottom = p(106) + Page::TABS.len().div_ceil(columns) as i32 * p(42);
-        let work_x = if wide { p(247) } else { 0 };
-        let work_width = (client.right - work_x).max(1);
-        let margin = p(if wide { 36 } else { 16 });
-        let main_width = (work_width - 2 * margin).clamp(1, p(1060));
+        let right_margin = if wide { p(36) } else { p(24) };
+        let available = (client.right - min_x - right_margin).max(1);
+        let main_width = available.min(p(810));
+        let main_x = min_x + (available - main_width) / 2;
+        let stacked_picker = !wide && main_width < p(480);
+        let inline_actions = wide && main_width >= p(556);
+        let rows = i32::from(stacked_picker) + i32::from(editing && !inline_actions);
+        let header_height = p(if wide { 80 } else { 60 }) + rows * p(42);
         Self {
+            client,
             dpi,
             wide,
-            fixed_rail: wide && client.bottom >= rail_bottom + p(8),
-            split_cards: main_width >= p(770),
-            wider_left_card: page == Some(Page::Filters),
-            client,
+            editing,
             rail_x,
             rail_width,
-            columns,
-            main_x: work_x + (work_width - main_width) / 2,
+            main_x,
             main_width,
-            main_top: if wide { p(27) } else { rail_bottom + p(14) },
-            title_height: p(46),
+            header_height,
+            stacked_picker,
+            inline_actions,
         }
     }
 
-    fn navigation(&self, slot: Slot) -> Option<[i32; 4]> {
+    fn header(&self, slot: Slot) -> Option<([i32; 4], bool)> {
         let p = |dip| px(dip, self.dpi);
-        let rect = match slot {
-            Slot::RailTitle => [self.rail_x, p(26), self.rail_width, p(40)],
-            Slot::RailDivider => [p(246), 0, i32::from(self.wide) * p(1), self.client.bottom],
-            Slot::Search => [
-                self.rail_x,
-                p(68),
-                if self.wide {
-                    self.rail_width
-                } else {
-                    self.rail_width.min(p(420))
-                },
-                p(34),
-            ],
-            Slot::Results | Slot::Empty => [
-                self.rail_x,
-                p(106),
-                (self.client.right - self.rail_x - p(8)).clamp(1, p(352)),
-                if matches!(slot, Slot::Results) {
-                    results_limit(self.client.bottom, self.dpi)
-                } else {
-                    p(46)
-                },
-            ],
-            Slot::Category(index) => {
-                let gap = p(6);
-                let column_width =
-                    (self.rail_width - (self.columns as i32 - 1) * gap) / self.columns as i32;
+        let x = self.main_x;
+        let width = self.main_width;
+        let top = p(if self.wide { 28 } else { 13 });
+        let row = p(42);
+        let picker_width = if self.wide || self.stacked_picker {
+            0
+        } else {
+            p(216)
+        };
+        let search_top = top + i32::from(self.stacked_picker) * row;
+        let actions = if self.editing && self.inline_actions {
+            p(251)
+        } else {
+            0
+        };
+        let search_width = (width - picker_width - actions).max(1);
+        let action_y = search_top + i32::from(!self.inline_actions) * row;
+        let total_actions = width.min(p(239));
+        let reset_width = total_actions * 45 / 100;
+        let visible = |r| Some((r, true));
+        match slot {
+            Slot::RailTitle => Some(([self.rail_x, top - p(3), self.rail_width, p(40)], self.wide)),
+            Slot::Header => visible([x - p(1), 0, width + p(2), self.header_height]),
+            Slot::CompactCategory => Some((
                 [
-                    self.rail_x + (index % self.columns) as i32 * (column_width + gap),
-                    p(112) + (index / self.columns) as i32 * p(42),
-                    column_width,
-                    p(37),
-                ]
+                    x,
+                    top,
+                    if self.stacked_picker { width } else { p(204) },
+                    p(448),
+                ],
+                !self.wide,
+            )),
+            Slot::Search => visible([x + picker_width, search_top, search_width, p(34)]),
+            Slot::Results => visible([
+                x + picker_width,
+                search_top + p(37),
+                search_width,
+                results_limit(self.client.bottom, self.dpi),
+            ]),
+            Slot::Empty => visible([x + picker_width, search_top + p(37), search_width, p(44)]),
+            Slot::Category(index) => {
+                let i = index as i32;
+                let gap = i32::from(i >= 5) + i32::from(i >= 10);
+                let step = ((self.client.bottom - p(118)) / 12).clamp(p(31), p(34));
+                Some((
+                    [
+                        self.rail_x,
+                        p(91) + i * step + gap * p(10),
+                        self.rail_width,
+                        step.min(p(32)),
+                    ],
+                    self.wide,
+                ))
             }
-            _ => return None,
-        };
-        Some(rect)
-    }
-
-    fn actions(&self, slot: Slot) -> Option<[i32; 4]> {
-        let p = |dip| px(dip, self.dpi);
-        let compact = self.main_width < p(252);
-        let split = self.main_width < p(188);
-        let gap = p(8);
-        let inline = self.inline_actions();
-        let left = if inline {
-            self.main_x + self.main_width - p(250)
-        } else {
-            self.main_x
-        };
-        let top = if inline {
-            self.main_top + p(2)
-        } else {
-            self.main_top + self.title_height + p(7)
-        };
-        let save_width = if compact && !split {
-            (self.main_width - gap) / 2
-        } else {
-            self.main_width.min(p(132))
-        };
-        let rect = match slot {
-            Slot::Save => [left, top, save_width, p(34)],
-            Slot::Reset if split => [left, top + p(42), self.main_width.min(p(110)), p(34)],
-            Slot::Reset => [
-                left + save_width + gap,
-                top,
-                (self.main_width - save_width - gap).min(p(110)),
-                p(34),
-            ],
-            Slot::Status if inline => [left, top + p(40), p(250), p(20)],
-            Slot::Status if self.main_width >= p(428) => {
-                [left + p(264), top + p(8), self.main_width - p(264), p(25)]
-            }
-            Slot::Status => [
-                left,
-                top + p(if split { 83 } else { 43 }),
-                self.main_width,
-                p(25),
-            ],
-            _ => return None,
-        };
-        Some(rect)
-    }
-
-    fn inline_actions(&self) -> bool {
-        self.main_width >= px(592, self.dpi)
-    }
-
-    fn title_width(&self) -> i32 {
-        self.main_width
-            - if self.inline_actions() {
-                px(268, self.dpi)
-            } else {
-                0
-            }
-    }
-
-    fn body_top(&self) -> i32 {
-        if self.inline_actions() {
-            return self.main_top + self.title_height.max(px(62, self.dpi)) + px(8, self.dpi);
-        }
-        let offset = if self.main_width >= px(428, self.dpi) {
-            63
-        } else if self.main_width >= px(188, self.dpi) {
-            91
-        } else {
-            131
-        };
-        self.main_top + self.title_height + px(offset, self.dpi)
-    }
-
-    fn lane(&self, requested: Lane) -> Lane {
-        if self.split_cards {
-            requested
-        } else {
-            Lane::Full
+            Slot::Save => Some((
+                [
+                    x + width - total_actions,
+                    action_y,
+                    (total_actions - reset_width - p(8)).max(1),
+                    p(34),
+                ],
+                self.editing,
+            )),
+            Slot::Reset => Some((
+                [x + width - reset_width, action_y, reset_width.max(1), p(34)],
+                self.editing,
+            )),
+            Slot::Status => Some((
+                [x, action_y, (width - total_actions - p(8)).max(1), p(34)],
+                self.editing && !self.inline_actions && width >= p(390),
+            )),
+            _ => None,
         }
     }
+}
 
-    fn card(&self, requested: Lane, tops: [i32; 2]) -> [i32; 4] {
-        let lane = self.lane(requested);
-        let column_gap = px(26, self.dpi);
-        let available = self.main_width - column_gap;
-        let left = if self.wider_left_card {
-            available * 65 / 100
-        } else {
-            available / 2
-        };
-        let (x, y, width) = match lane {
-            Lane::Full => (self.main_x, tops[0].max(tops[1]), self.main_width),
-            Lane::Left => (self.main_x, tops[0], left),
-            Lane::Right => (self.main_x + left + column_gap, tops[1], available - left),
-        };
-        [x, y, x + width, y]
-    }
-
-    fn advance(&self, requested: Lane, bottom: i32, tops: &mut [i32; 2]) {
-        let next = bottom + px(16, self.dpi);
-        match self.lane(requested) {
-            Lane::Full => *tops = [next; 2],
-            Lane::Left => tops[0] = next,
-            Lane::Right => tops[1] = next,
-        }
+impl Placement {
+    pub(super) fn on_canvas(&self) -> bool {
+        matches!(
+            self.slot,
+            Slot::Title
+                | Slot::Section
+                | Slot::RailTitle
+                | Slot::Jump(_)
+                | Slot::Status
+                | Slot::Header
+        )
     }
 }
 
@@ -841,23 +850,140 @@ impl Body<'_> {
         let width = self.width;
         let y = self.y;
         match placement.slot {
-            Slot::Title(_) => [
-                left,
-                geometry.main_top,
-                geometry.title_width(),
-                geometry.title_height,
-            ],
-            Slot::ThemeTile(index) => {
-                let gap = p(13);
-                let count = CHOICES.len() as i32;
-                let available = width - (count - 1) * gap;
-                let start = available * index as i32 / count;
-                let end = available * (index as i32 + 1) / count;
-                let height = p(if width < p(450) { 112 } else { 142 });
-                if index + 1 == CHOICES.len() {
-                    self.y += height + p(4);
+            Slot::Title => {
+                self.y += p(40);
+                [left + p(6), y, (width - p(6)).max(1), p(30)]
+            }
+            Slot::Section => {
+                // Group titles belong to the page canvas, above the card outline.
+                [
+                    geometry.main_x + p(6),
+                    y - p(47),
+                    (geometry.main_width - p(10)).max(1),
+                    p(24),
+                ]
+            }
+            Slot::Jump(index) => {
+                let preferred = [113, 122, 80, 139].map(p);
+                let gap = p(8);
+                let compact = width < preferred.iter().sum::<i32>() + 3 * gap;
+                let (x, dy, w, lines) = if compact {
+                    let cells = if width >= p(258) { 2 } else { 1 };
+                    let w = (width - gap * (cells - 1)) / cells;
+                    (
+                        index as i32 % cells * (w + gap),
+                        index as i32 / cells * p(38),
+                        w,
+                        4 / cells,
+                    )
+                } else {
+                    (
+                        preferred[..index].iter().sum::<i32>() + index as i32 * gap,
+                        0,
+                        preferred[index],
+                        1,
+                    )
+                };
+                if index == 3 {
+                    self.y += lines * p(38) + p(11);
                 }
-                [left + start + index as i32 * gap, y, end - start, height]
+                [left + x, y + dy, w.max(1), p(32)]
+            }
+            Slot::ModeLabel | Slot::ModeNote => {
+                let wide = width >= p(586);
+                let w = if wide { width - p(318) } else { width };
+                if matches!(placement.slot, Slot::ModeLabel) {
+                    [left, y + p(3), w, p(23)]
+                } else {
+                    let h = p(19).max(
+                        wrap_height(
+                            self.dc,
+                            control,
+                            "Applies to new tabs, menus and dialogs.",
+                            w,
+                            false,
+                        ) + p(2),
+                    );
+                    if !wide {
+                        self.y += p(35) + h;
+                    }
+                    [left, y + p(26), w, h]
+                }
+            }
+            Slot::ThemeTile(index) => {
+                let wide = width >= p(586);
+                let area = width.min(p(300));
+                let x = if wide { left + width - area } else { left };
+                let start = area * index as i32 / 3;
+                let end = area * (index as i32 + 1) / 3;
+                if index == 2 {
+                    self.y += if wide { p(51) } else { p(44) };
+                }
+                [
+                    x + start,
+                    y + if wide { p(5) } else { 0 },
+                    end - start,
+                    p(40),
+                ]
+            }
+            Slot::PaletteTitle => {
+                let small = width < p(250);
+                if small {
+                    self.y += p(27);
+                }
+                [
+                    left,
+                    y + p(if small { 0 } else { 6 }),
+                    (if small { width } else { width - p(144) }).max(1),
+                    p(23),
+                ]
+            }
+            Slot::PaletteReset => {
+                self.y += p(46);
+                let w = p(133).min(width);
+                [left + width - w, y, w, p(32)]
+            }
+            Slot::AccentPreset(index) => {
+                let space = p(42);
+                let count = super::ACCENTS.len() as i32;
+                let inline = width >= space * count + p(150);
+                let cols = (width / space).clamp(1, count);
+                let step = if inline {
+                    ((width - p(154)) / count).max(space)
+                } else {
+                    space
+                };
+                let i = index as i32;
+                if i + 1 == count && !inline {
+                    self.y += (i / cols + 1) * p(44) + p(5);
+                }
+                [
+                    left + i % cols * step,
+                    y + i / cols * p(44),
+                    step.min(width),
+                    p(42),
+                ]
+            }
+            Slot::PaletteSample => {
+                let picker = p(105).min((width - p(40)).max(1));
+                let sample = p(32).min(width);
+                let start = left + (width - picker - sample - p(8)).max(0);
+                if placement.id == ACCENT {
+                    [start + sample + p(8), y + p(4), picker, p(34)]
+                } else {
+                    self.y += p(52);
+                    [start, y + p(4), sample, p(34)]
+                }
+            }
+            Slot::Preview => {
+                let height = (width / 4).clamp(p(110), p(184));
+                self.y += height + p(6);
+                [left, y + p(4), width, height]
+            }
+            Slot::ActionRow => {
+                self.y += p(54);
+                let inset = (left - geometry.main_x - p(5)).max(0);
+                [left - inset, y, width + 2 * inset, p(54)]
             }
             Slot::Row {
                 max_width,
@@ -869,7 +995,7 @@ impl Body<'_> {
                 let indent = p(indent);
                 let width = (width - indent)
                     .max(1)
-                    .min(px(max_width.min(752), geometry.dpi));
+                    .min(px(max_width.min(810), geometry.dpi));
                 let mut height = p(height);
                 if let Some(wrap) = wrap {
                     let (text, check) = match wrap {
@@ -901,57 +1027,21 @@ impl Body<'_> {
                 self.y += height + p(gap);
                 [left + indent, y, width, height]
             }
-            Slot::AccentPreset(index) => {
-                let step = p(28);
-                let start = if self.paired() {
-                    left + width - p(ACCENT_FIELD_WIDTH + 7) - step * super::ACCENTS.len() as i32
-                } else {
-                    left
-                };
-                [start + index as i32 * step, y, step, p(35)]
-            }
             Slot::FieldLabel { width: tail, text } => {
                 if self.paired() {
-                    let max_width = if tail == ACCENT_FIELD_WIDTH {
-                        p(106)
-                    } else {
-                        width - self.field(tail).1 - p(16)
-                    };
-                    [left, y + p(8), max_width, p(26)]
+                    let max_width = width - self.field(tail).1 - p(12);
+                    [left, y + p(15), max_width.max(1), p(25)]
                 } else {
                     let height = p(22).max(wrap_height(self.dc, control, text, width, true) + p(3));
-                    self.y += height + p(3);
+                    self.y += height + p(4);
                     [left, y, width, height]
                 }
             }
-            Slot::Field {
-                width,
-                drop_height,
-                accessory,
-            } => {
-                let extra = if accessory { ACCENT_SAMPLE_WIDTH } else { 0 };
-                let (x, width) = self.field(width + extra);
-                let x = if accessory && self.width >= p(ACCENT_PRESET_MIN) {
-                    left + self.width - width
-                } else {
-                    x
-                };
-                self.y += p(43);
-                [x, y, (width - p(extra)).max(1), p(drop_height)]
-            }
-            Slot::Sample => {
-                let (x, width) = self.field(ACCENT_FIELD_WIDTH);
-                let x = if self.width >= p(ACCENT_PRESET_MIN) {
-                    left + self.width - width
-                } else {
-                    x
-                };
-                [
-                    x + (width - p(34)).max(0),
-                    y - p(43),
-                    p(34).min(width),
-                    p(35),
-                ]
+            Slot::Field { width, drop_height } => {
+                let (x, width) = self.field(width);
+                let top_gap = if self.paired() { p(7) } else { 0 };
+                self.y += top_gap + p(42);
+                [x, y + top_gap, width, p(drop_height)]
             }
             Slot::Buttons { index, widths } => {
                 let gap = p(8);
@@ -977,7 +1067,7 @@ impl Body<'_> {
                 let list = placement.id == COMMANDS;
                 let stacked_buttons = list && width < 2 * p(158) + p(8);
                 let footer = p(footer + if stacked_buttons { 44 } else { 0 });
-                let mut height = if geometry.split_cards || grow_when_stacked {
+                let mut height = if grow_when_stacked {
                     minimum.max(geometry.client.bottom - y - footer)
                 } else {
                     minimum
@@ -1002,107 +1092,96 @@ pub(super) unsafe fn resize_controls(hwnd: HWND, controls: &[Placement]) {
     if GetClientRect(hwnd, &mut client) == 0 || client.right == 0 || client.bottom == 0 {
         return;
     }
-    let active_title = controls.iter().find_map(|placement| {
-        let Slot::Title(text) = placement.slot else {
+    let page = controls.iter().find_map(|placement| {
+        if !matches!(placement.slot, Slot::Title) {
             return None;
-        };
+        }
         let control = GetDlgItem(hwnd, i32::from(placement.id));
-        visible_style(control).then_some((placement.page, text, control))
+        placement.page.filter(|_| visible_style(control))
     });
-    let page = active_title.and_then(|(page, _, _)| page);
-    let appearance = page == Some(Page::Appearance);
-    let mut geometry = Geometry::new(client, GetDpiForWindow(hwnd), page);
+    let editing = visible_style(GetDlgItem(hwnd, SAVE_CHANGES.into()));
+    let geometry = Geometry::new(client, GetDpiForWindow(hwnd), editing);
     let p = |dip| px(dip, geometry.dpi);
-    let show_theme_tiles =
-        appearance && geometry.main_width >= p(338) && !Theme::for_window(hwnd).high;
+    let high = Theme::for_window(hwnd).high;
+    let show_segments = geometry.main_width >= p(264) && !high;
     let dc = GetDC(hwnd);
-    if let Some((_, text, control)) = active_title {
-        geometry.title_height = geometry
-            .title_height
-            .max(wrap_height(dc, control, text, geometry.title_width(), true) + p(4));
-    }
     let mut body = Body {
         geometry: &geometry,
         left: geometry.main_x,
         width: geometry.main_width,
-        y: geometry.body_top(),
+        y: geometry.header_height + p(4),
         dc,
     };
     let mut cards: Vec<[i32; 4]> = Vec::with_capacity(5);
-    let mut tops = [geometry.body_top(); 2];
-    let mut open_card: Option<Card> = None;
+    let mut open_card = None;
     let mut windows = Vec::with_capacity(controls.len());
     for placement in controls {
-        if matches!(placement.slot, Slot::PageScroll) {
+        if matches!(placement.slot, Slot::PageScroll)
+            || (placement.page.is_some() && placement.page != page)
+        {
             continue;
         }
         let control = GetDlgItem(hwnd, i32::from(placement.id));
         if control.is_null() {
             continue;
         }
-        if appearance && matches!(placement.slot, Slot::AccentPreset(_)) {
-            let show = body.width >= p(ACCENT_PRESET_MIN) && !Theme::for_window(hwnd).high;
-            if visible_style(control) != show {
-                ShowWindow(control, if show { SW_SHOWNA } else { SW_HIDE });
-            }
-        }
-        if appearance && placement.card.is_some_and(|card| card.index == 0) {
-            let show = match placement.slot {
-                Slot::ThemeTile(_) => Some(show_theme_tiles),
-                Slot::Field { .. } | Slot::FieldLabel { .. } => Some(!show_theme_tiles),
-                _ => None,
-            };
-            if let Some(show) = show {
-                if visible_style(control) != show {
-                    ShowWindow(control, if show { SW_SHOWNA } else { SW_HIDE });
-                }
-            }
-        }
-        if placement.page.is_some() && !visible_style(control) {
-            continue;
-        }
-        if let Some(card) = placement.card {
-            if open_card != Some(card) {
-                if let Some(previous) = open_card.replace(card) {
-                    let bottom = body.y + p(13);
-                    if let Some(bounds) = cards.last_mut() {
-                        bounds[3] = bottom;
-                    }
-                    geometry.advance(previous.lane, bottom, &mut tops);
-                }
-                let bounds = geometry.card(card.lane, tops);
-                cards.push(bounds);
-                let width = bounds[2] - bounds[0];
-                let pad = p(if width >= p(270) { 18 } else { 12 }).min((width - 1) / 2);
-                body.left = bounds[0] + pad;
-                body.width = width - 2 * pad;
-                body.y = bounds[1] + p(16);
-            }
-        }
-        let (bounds, fixed) = if let Some(mut bounds) = geometry.navigation(placement.slot) {
+        if let Some((mut bounds, show)) = geometry.header(placement.slot) {
             if matches!(placement.slot, Slot::Results) {
                 bounds[3] = results_height(control, bounds[3], geometry.dpi);
             }
-            (
-                bounds,
-                geometry.fixed_rail || matches!(placement.slot, Slot::RailDivider),
-            )
-        } else if let Some(bounds) = geometry.actions(placement.slot) {
-            (bounds, false)
-        } else {
-            (body.position(placement, control), false)
-        };
-        windows.push((control, bounds, fixed));
+            if !matches!(placement.slot, Slot::Results | Slot::Empty)
+                && visible_style(control) != show
+            {
+                ShowWindow(control, if show { SW_SHOWNA } else { SW_HIDE });
+            }
+            windows.push((control, bounds, true));
+            continue;
+        }
+        if placement.page == Some(Page::Appearance) {
+            let should_show = match placement.slot {
+                Slot::ThemeTile(_) | Slot::ModeLabel | Slot::ModeNote => show_segments,
+                Slot::Field { .. } | Slot::FieldLabel { .. } if placement.card == Some(0) => {
+                    !show_segments
+                }
+                Slot::AccentPreset(_) | Slot::Preview => !high && geometry.main_width >= p(214),
+                _ => true,
+            };
+            if visible_style(control) != should_show {
+                ShowWindow(control, if should_show { SW_SHOWNA } else { SW_HIDE });
+            }
+            if !should_show {
+                continue;
+            }
+        }
+        if let Some(card) = placement.card {
+            if open_card != Some(card) {
+                if let Some(previous) = cards.last_mut() {
+                    previous[3] = body.y + p(12);
+                    body.y = previous[3] + p(22);
+                }
+                open_card = Some(card);
+                let heading = matches!(placement.slot, Slot::Section);
+                let y = body.y + if heading { p(32) } else { 0 };
+                let left = geometry.main_x;
+                let width = geometry.main_width;
+                cards.push([left, y, left + width, y]);
+                let pad = p(if width >= p(410) { 24 } else { 14 }).min((width - 1) / 2);
+                body.left = left + pad;
+                body.width = width - 2 * pad;
+                body.y = y + p(15);
+            }
+        }
+        let bounds = body.position(placement, control);
+        windows.push((control, bounds, false));
     }
     if !dc.is_null() {
         ReleaseDC(hwnd, dc);
     }
     let mut content_bottom = body.y;
-    if let Some(bounds) = cards.last_mut() {
-        bounds[3] = body.y + p(13);
-        content_bottom = cards.iter().map(|card| card[3]).max().unwrap_or(body.y);
+    if let Some(last) = cards.last_mut() {
+        last[3] = body.y + p(12);
+        content_bottom = last[3];
     }
-
     let scrollbar = page_scrollbar(hwnd);
     let overflow = content_bottom > client.bottom;
     let mut range = scroll_info(SIF_RANGE | SIF_PAGE | SIF_POS);
@@ -1116,7 +1195,7 @@ pub(super) unsafe fn resize_controls(hwnd: HWND, controls: &[Placement]) {
     let offset = SetScrollInfo(scrollbar, SB_CTL, &range, 0);
 
     let flags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER;
-    let bar_width = px(19, geometry.dpi).min(client.right);
+    let bar_width = px(14, geometry.dpi).min(client.right);
     SetWindowPos(
         scrollbar,
         null_mut(),
@@ -1169,14 +1248,7 @@ pub(super) unsafe fn resize_controls(hwnd: HWND, controls: &[Placement]) {
         card[1] -= offset;
         card[3] -= offset;
     }
-    let gutter = cards.first().map(|first| {
-        [
-            if geometry.wide { p(247) } else { 0 },
-            (first[1] - p(8)).max(0),
-            client.right,
-            client.bottom,
-        ]
-    });
+    let gutter = Some([0, 0, client.right, client.bottom]);
     visual::set_cards(hwnd, gutter, cards);
 }
 
@@ -1267,9 +1339,22 @@ pub(super) unsafe fn reveal_control(hwnd: HWND, controls: &[Placement], id: u16)
         (&mut bounds as *mut RECT).cast::<POINT>(),
         2,
     );
-    let pad = px(8, GetDpiForWindow(hwnd));
-    let offset = if bounds.top < 0 || bounds.bottom - bounds.top > client.bottom {
-        bounds.top - pad
+    if !controls
+        .iter()
+        .any(|item| item.id == id && item.page.is_some())
+    {
+        return;
+    }
+    let dpi = GetDpiForWindow(hwnd);
+    let pad = px(8, dpi);
+    let header = Geometry::new(
+        client,
+        dpi,
+        visible_style(GetDlgItem(hwnd, SAVE_CHANGES.into())),
+    )
+    .header_height;
+    let offset = if bounds.top < header || bounds.bottom - bounds.top > client.bottom - header {
+        bounds.top - header - pad
     } else if bounds.bottom > client.bottom {
         bounds.bottom - client.bottom + pad
     } else {

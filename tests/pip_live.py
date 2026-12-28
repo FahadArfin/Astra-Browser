@@ -16,11 +16,11 @@ import smoke
 from auto_float import AutoFloat, Fixture
 from isolated_checks import check_desktop
 from lifecycle import require
+from msaa_live import click_main_menu
 from wheel_live import IsolatedWheel
 
 
 WM_CHAR = 0x0102
-WM_CONTEXTMENU = 0x007B
 GWL_STYLE = -16
 WS_THICKFRAME = 0x00040000
 SWP_NOMOVE = 0x0002
@@ -68,7 +68,7 @@ class ManualFloat(AutoFloat):
         return menus[0] if menus else None
 
     def float_from_menu(self):
-        self.browser.post(self.main, WM_CONTEXTMENU, self.main, -1)
+        click_main_menu(self.browser, self.main)
         menu = self.wait("the owned Astra menu", self.popup)
         self.confirm_background(self.main, menu)
         self.browser.post(menu, WM_CHAR, ord("o"), 1)  # T&ools

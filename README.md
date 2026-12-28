@@ -1,4 +1,4 @@
-# Astra Browser 0.1.22
+# Astra Browser 0.1.23
 
 Astra is a local Windows x64 browser built in Rust. Its frame, address field, tabs, start page, menus, preferences, import wizard and task manager use Win32. Microsoft Edge WebView2 Evergreen renders websites. A new empty window starts without a web renderer.
 
@@ -6,9 +6,9 @@ Astra is a local Windows x64 browser built in Rust. Its frame, address field, ta
 
 [Download the latest Windows release](https://github.com/FahadArfin/Astra-Browser/releases/latest) · [Privacy and security](SECURITY.md) · [Limitations](KNOWN_LIMITATIONS.md)
 
-This guide covers Astra 0.1.22. Check the version on the release page before following the WebRust2 setup steps.
+This guide covers Astra 0.1.23. Check the version on the release page before following the WebRust2 setup steps.
 
-![Astra 0.1.22 on Windows with the Alpine night new tab page](https://raw.githubusercontent.com/FahadArfin/Astra-Browser/main/assets/new-tab.png)
+![Astra 0.1.23 on Windows with the Alpine night new tab page](https://raw.githubusercontent.com/FahadArfin/Astra-Browser/main/assets/new-tab.png)
 
 [How Astra uses RAM and VRAM, including YouTube and Twitch measurements](https://github.com/FahadArfin/Astra-Browser/blob/main/docs/RAM-AND-VIDEO.md)
 
@@ -29,7 +29,7 @@ Reuse the same configuration to start a fresh session with the same Astra build.
 
 **Experimental, for public test videos only.** WebRust2 MSE runs official YouTube and Twitch embeds in a separate player built with Servo and GStreamer. The standard launch uses the current Windows user token with process and image controls. Avoid private URLs, sign-ins and credentials. Your URL appears in process arguments.
 
-1. Locate the Astra 0.1.22 installation or extract its portable ZIP into a fresh writable folder on a local drive. This version requires WebRust2 MSE 0.1.8. If you upgraded an existing installation, close Astra and the Servo player, then move the old `WebRust2\mse` folder out of that installation for rollback. The MSE installer requires that target folder to be absent.
+1. Locate the Astra 0.1.23 installation or extract its portable ZIP into a fresh writable folder on a local drive. This version requires WebRust2 MSE 0.1.8. If you upgraded an existing installation, close Astra and the Servo player, then move the old `WebRust2\mse` folder out of that installation for rollback. The MSE installer requires that target folder to be absent.
 2. Verify the MSE ZIP before extracting it. Use the installer from x64 PowerShell 7.3 or later. Pass `-AstraDirectory` with the folder containing astra.exe. The installer checks the required GStreamer packages and puts the private runtime under `WebRust2\mse`. [MSE 0.1.8 download and checksum](https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.8) · [Verification and setup](https://github.com/FahadArfin/WebRust2/blob/mse-v0.1.8/mse/package/INSTALL.md)
 3. From the folder containing astra.exe, run one of these commands.
 
@@ -128,20 +128,21 @@ Turn on **Tools → Lean streaming** and reload a YouTube watch page or Twitch c
 
 Lean streaming also defers extra launch URLs until you select them, lowers the native preview budget and allows quiet hidden pages to request lower memory after 15 seconds. Activity checks, sleep delays and exclusions still apply. **Tools → Free memory now** checks for idle tabs it can unload. Disable Lean streaming and reload to restore artwork. The launch option `--lean-streaming` turns it on for the selected profile. Use `--lazy` for a single launch with deferred background URLs only.
 
-## New in 0.1.22
+## New in 0.1.23
 
-- Open **Settings** from the menu, type `astra://settings` in the address bar or start Astra with `--settings`. Settings stays in a browser tab. Search all six sections or resize the window to stack the controls.
-- Select a theme preview and a color swatch in **Appearance**. Select the hex value to pick another color. Choose **Alpine night**, **Alpine dawn** or **Solid color** for new tabs, or let the landscape follow your browser theme. **Preview in new tab** opens the actual start page. Press Ctrl+W to return. The artwork is bundled locally.
+- Open **Settings** from the menu, type `astra://settings` in the address bar or start Astra with `--settings`. Settings stays in a browser tab. Search all 12 sections from the top of the page. Narrow windows replace the sidebar with a category picker. Save and Reset appear when you have pending edits.
+- Choose System, Light or Dark and select an accent in **Appearance**. The browser preview updates as you make changes. Select the hex value to pick another color. Choose **Alpine night**, **Alpine dawn** or **Solid color** for new tabs, or let the landscape follow your browser theme. **Preview in new tab** opens the actual start page. Press Ctrl+W to return. The artwork is bundled locally.
 - Drag a tab along the strip to reorder it or pull it away from the strip to create a window. To color-code related tabs, right-click a tab and choose **Add tab to group → New group**. Click the group name to collapse or expand it. Right-click the name to edit the group.
+- Right-click **Back** or **Forward** to revisit a page in the current tab. Right-clicking an empty area no longer opens the browser menu. Click the three dots or press Alt+F for that menu.
 - Bookmarks, Extensions, Downloads and Site information open next to their toolbar controls. Press Esc or click outside to dismiss them. The rounded panels follow the Windows animation preference.
 - Closing tabs and windows no longer raises the generic unsaved-page warning. Save drafts before closing. Astra still checks for active downloads.
 
 - Drag a tab to the left or right edge of a page. Release when the preview appears to place the tab on that side. Press Esc to cancel. To switch split view on or off without dragging, use **View → Split view** or `Ctrl+\`. Drag an empty part of the tab strip to snap the whole window with Windows.
 - Native menus, the address suggestions, Settings, the new tab page and browser dialogs now follow the same appearance. Short lists open directly. Longer lists keep their search field.
-- Open Bookmarks, Extensions or Downloads from a blank tab. **Extension settings** takes you directly to the enable option in **Settings → Privacy**. Enabling extensions still requires saving and restarting Astra.
+- Open Bookmarks, Extensions or Downloads from a blank tab. **Extension settings** takes you directly to the enable option in **Settings → Extensions**. Enabling extensions still requires saving and restarting Astra.
 - Fixed the white edges of restored windows and a frame painting issue that could cover the tab strip with a second title bar until you moved the pointer.
 
-![Astra Settings with theme previews, accent colors and layout controls](https://raw.githubusercontent.com/FahadArfin/Astra-Browser/main/assets/settings.png)
+![Astra Settings with the live browser preview, accent colors and layout controls](https://raw.githubusercontent.com/FahadArfin/Astra-Browser/main/assets/settings.png)
 
 ## Changes in 0.1.20
 
@@ -197,7 +198,7 @@ Use Windows 11 x64 with the [WebView2 Evergreen Runtime](https://developer.micro
 
 - Run **astra.exe** to use regular storage in `%LOCALAPPDATA%\Astra`. A first-run dialog offers import or a fresh start.
 - For portable use, extract the entire ZIP to a writable directory and open **Launch Astra Portable.cmd**. This launcher keeps the data root in the adjacent `profile` folder. Opening the EXE directly uses regular local storage. Keep portable profiles private. Website sessions protected by Windows may not transfer between computers.
-- For a per-user installation, run **Astra-Browser-0.1.22-win-x64-Setup.exe**. Remove Astra from Windows **Settings → Apps → Installed apps**. The uninstaller leaves browsing data intact. Setup does not change the default browser.
+- For a per-user installation, run **Astra-Browser-0.1.23-win-x64-Setup.exe**. Remove Astra from Windows **Settings → Apps → Installed apps**. The uninstaller leaves browsing data intact. Setup does not change the default browser.
 
 For an isolated trial from a PowerShell prompt in the extracted folder, run
 
@@ -227,15 +228,15 @@ Restored tabs carry page addresses. Existing sign-ins stay in their original bro
 
 - **Sign in to a website.** In a regular Astra window, choose **… → Sign in to open sites** and select the site. Open its home page and use the site's own sign-in flow, including its passkey prompt when supported. If the provider rejects sign-in in Astra, choose the organizer's default-browser option to open only the site's home address. A session created there stays in that browser. A session created in Astra stays in the active Astra profile, subject to the site's sign-in rules.
 - **Use Edge or Chrome account sync in the source browser.** If you need bookmarks from another device, use the source browser's sync controls. Once the bookmarks appear in the source profile, include them in the companion export. Astra imports the selected local file and keeps its profiles local. [Edge sync settings](https://support.microsoft.com/en-us/edge/change-and-customize-sync-settings-in-microsoft-edge) · [Chrome bookmarks and history](https://support.google.com/chrome/answer/165139?hl=en)
-- **Use your password manager's official app or web vault.** If your manager supports an unpacked Chromium extension in WebView2, enable **Settings → Privacy → Enable browser extensions**, save, and restart Astra. Use **Tools → Extensions** to review and install the publisher's package. Use **Tools → Open extension action** if it provides an action. Vault and autofill compatibility depend on the package and runtime. In a regular profile, choose **Tools → Passwords and autofill → View built-in password and autofill status** to check the runtime's settings. [Sign-in and extension security](SECURITY.md#sign-in-migration-and-extensions)
+- **Use your password manager's official app or web vault.** If your manager supports an unpacked Chromium extension in WebView2, enable **Settings → Extensions → Enable extensions**, save, and restart Astra. Use **Tools → Extensions** to review and install the publisher's package. Use **Tools → Open extension action** if it provides an action. Vault and autofill compatibility depend on the package and runtime. In a regular profile, choose **Tools → Passwords and autofill → View built-in password and autofill status** to check the runtime's settings. [Sign-in and extension security](SECURITY.md#sign-in-migration-and-extensions)
 
 ## Browse
 
 - Right-click the address field to check the spelling of a search using Windows dictionaries.
 - **Page → Print to PDF** creates a new file. Pick a different name if the destination already exists.
 - Under **Settings → Appearance**, set a separate light or dark preference for websites. Each site chooses how to honor it.
-- **Settings → Privacy** includes an optional tracker preset and exceptions. **Settings → Filters** can import a limited subset of local domain-blocking rules after review.
-- **Settings → Startup and search** can require HTTPS for public top-level navigations. **Site information** shows origin details, storage estimates, site permissions and cookie scope.
+- **Settings → Privacy and security** includes an optional tracker preset and exceptions. **Settings → Content filters** can import a limited subset of local domain-blocking rules after review.
+- **Settings → Start, home and search** can require HTTPS for public top-level navigations. **Site information** shows origin details, storage estimates, site permissions and cookie scope.
 - **About Astra** distinguishes the app version from WebView2. Restart to adopt an available runtime update. Updating Astra itself still requires a new package.
 
 Tabs and window controls share the top row. Drop one HTTPS link on the tab strip and confirm the displayed origin to open a new tab. File drops are excluded. Drag the empty space beside the tabs to move the window, or double-click it to maximize or restore. With vertical tabs, use the gap between the menu and the window controls. Press F11 for fullscreen.
@@ -264,7 +265,7 @@ Tabs and window controls share the top row. Drop one HTTPS link on the tab strip
 | Clear browsing data from a new tab | Ctrl+Shift+Delete |
 | View shortcuts and customize them | F1 and **… → Settings** |
 
-**Settings → Filters** accepts up to 256 hosts, one per line. Domain rules also cover subdomains. IP addresses match exactly. Save and reload to block matching scripts, images and other page resources. Remove all rules to turn filtering off. Navigation remains available. Current runtimes support dedicated, shared and service worker requests. Older runtimes have narrower coverage.
+**Settings → Content filters** accepts up to 256 hosts, one per line. Domain rules also cover subdomains. IP addresses match exactly. Save and reload to block matching scripts, images and other page resources. Remove all rules to turn filtering off. Navigation remains available. Current runtimes support dedicated, shared and service worker requests. Older runtimes have narrower coverage.
 
 **Translate text** lets you review or edit text before you press **Translate**. That button sends up to 500 UTF-8 bytes and the language pair to [MyMemory](https://mymemory.translated.net/doc/spec.php). Use public text and avoid personal information. Translation is unavailable in private windows.
 
@@ -296,13 +297,13 @@ Press **Ctrl+Shift+M** to set up a player and a companion page. On resume, choos
 
 **Free memory now** releases the live WebView for eligible background articles. Right-click a background tab and choose **Show preview** to inspect its cached image without opening the page. A down arrow means the page will reload on selection. A moon means the existing page is suspended. The command keeps selected tabs, split panes, pinned tabs, pages with navigation history and **Keep awake** tabs. It skips detected media, forms, downloads and other activity. A quiet page with scripts may get a [lower WebView2 memory target](https://learn.microsoft.com/en-us/microsoft-edge/webview2/reference/winrt/microsoft_web_webview2_core/corewebview2?view=webview2-winrt-1.0.3351.48#memoryusagetargetlevel) while its scripts continue. Selecting it restores the normal target.
 
-**Settings → Performance** lets you switch off previews and opt into releasing already suspended tabs after sustained memory pressure. This option starts off. Astra waits for the configured idle delay, at least a minute of suspension and at least 30 seconds of elevated pressure. It rechecks one eligible sleeper per sweep. Critical pressure can still unload eligible awake pages at their sleep deadline. Reloading requires site access and may lose in-page state. Exclude sites with important unsaved work.
+**Settings → System and performance** lets you switch off previews and opt into releasing already suspended tabs after sustained memory pressure. This option starts off. Astra waits for the configured idle delay, at least a minute of suspension and at least 30 seconds of elevated pressure. It rechecks one eligible sleeper per sweep. Critical pressure can still unload eligible awake pages at their sleep deadline. Reloading requires site access and may lose in-page state. Exclude sites with important unsaved work.
 
 **GPU and memory** shows WebView2 GPU process memory and a short sample of engine activity on demand. The busiest instance of each engine type is shown separately. A combined video codec reading can include both encoding and decoding. Dedicated GPU memory and shared system memory have different costs. The separate DXGI section describes adapter capabilities and the host process budget. Do not add logical adapter capacities together. The 4K60 checks estimate codec support, smoothness and power efficiency. Use **Playback statistics** to check the path your current player actually selected.
 
 Leave video format selection on automatic. On the tested Radeon RX 9070 XT, WebView2 selected hardware decoding for AV1, VP9 and H.264. See the [measurements with and without hardware decoding](GPU_VIDEO.md). The measurements cover short local playback. Websites choose from their own available streams.
 
-To favor lower RAM use, open **… → Settings → Performance**, choose **Maximum Memory Savings**, set **Sleep delay in minutes** to **5**, then save. Eligible background pages can enter low-memory mode before the sleep deadline. A five-minute delay is a suggested starting point. Use **Keep awake** for tabs that must stay active. Keep important video visible in split view or a floating window.
+To favor lower RAM use, open **… → Settings → System and performance**, choose **Maximum Memory Savings**, set **Sleep delay in minutes** to **5**, then save. Eligible background pages can enter low-memory mode before the sleep deadline. A five-minute delay is a suggested starting point. Use **Keep awake** for tabs that must stay active. Keep important video visible in split view or a floating window.
 
 **Shift+Escape** opens Task Manager. Compare the private working set with dedicated and shared GPU memory separately. **Ctrl+Shift+U** shows page-reported dimensions, dropped frames, elapsed time, contiguous buffer duration and, when WebView2 can identify one player, its decoder, codec and texture format. The separate canPlayType list describes playback capabilities. **Tools → Media controls** can also target another live tab and seek by ten seconds within its available playback range. **Set volume** accepts a whole number from 0 to 100 for the selected media player. Browser tab mute remains independent.
 

@@ -40,6 +40,7 @@ from settings_tab import (
 from smoke import Browser, FixtureHandler, SmokeFailure, VK_CONTROL, VK_RETURN, VK_SHIFT, WM_GETTEXT, WM_SETTEXT
 from smoke import Native, bind, loopback_fixture, win_error
 from wheel_live import IsolatedWheel, UOI_IO
+from msaa_live import click_main_menu
 from wizard import WM_CHAR, WM_CONTEXTMENU, assert_equal, disposable_workspace
 
 
@@ -311,8 +312,8 @@ class AddressRun(FeatureRun):
 
     def menu(self, key, submenu=None, *, owner=None, item=None):
         owner = self.frame if owner is None else owner
-        self.browser.post(owner, WM_CONTEXTMENU, owner, -1)
-        main = self.wait("owned Astra context menu", self.popup_window)
+        click_main_menu(self.browser, owner)
+        main = self.wait("owned Astra main menu", self.popup_window)
         menu = main
         if submenu:
             self.isolated.window_thread(self.browser, main)

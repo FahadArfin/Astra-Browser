@@ -1387,10 +1387,7 @@ impl Frame {
         anchor(&view.as_ref()?.layout)
     }
 
-    pub(super) fn track_chrome_menu(
-        &self,
-        show: impl FnOnce() -> Option<Action>,
-    ) -> Option<Action> {
+    pub(super) fn track_chrome_menu<T>(&self, show: impl FnOnce() -> Option<T>) -> Option<T> {
         let focus_before = unsafe { GetFocus() };
         let target_before = unsafe { self.host.keyboard.focused_target(self.hwnd) };
         let selected = show();
@@ -2938,11 +2935,20 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 {
                     return DefWindowProcW(hwnd, msg, wp, lp);
                 }
-                let menu = match layout.hit(at.x, at.y) {
-                    Some(Action::ToggleGroup(id)) => Action::EditGroup(id),
-                    _ => tab_at(layout, at).map_or(Action::Menu, Action::TabMenu),
-                };
-                queue(Msg::At(wid, menu, at.x, at.y));
+                match layout.hit(at.x, at.y) {
+                    Some(Action::Back) => queue(Msg::NavigationHistory(wid, true)),
+                    Some(Action::Forward) => queue(Msg::NavigationHistory(wid, false)),
+                    Some(Action::ToggleGroup(id)) => {
+                        queue(Msg::At(wid, Action::EditGroup(id), at.x, at.y));
+                    }
+                    _ => {
+                        if let Some(id) = tab_at(layout, at) {
+                            queue(Msg::At(wid, Action::TabMenu(id), at.x, at.y));
+                        } else {
+                            return DefWindowProcW(hwnd, msg, wp, lp);
+                        }
+                    }
+                }
             }
         }
         WM_MBUTTONDOWN | WM_MBUTTONDBLCLK => {

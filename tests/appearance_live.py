@@ -23,7 +23,8 @@ from local_suggestions import Omnibox, VK_DOWN
 from msaa_live import ROLE_LIST_ITEM, ROLE_PAGE_TAB, STATE_SELECTED, client_for
 from performance_settings import CB_ERR, CB_SELECTSTRING, START_FRESH, SettingsBrowser
 from settings_tab import (
-    find_settings_tab, get_settings_control, notify_combo_changed, settings_status, wait_for_settings_tab,
+    SETTINGS_CATEGORY_IDS, SETTINGS_CATEGORY_PICKER, SETTINGS_SEARCH, find_settings_tab,
+    get_settings_control, notify_combo_changed, settings_status, wait_for_settings_tab,
 )
 from smoke import (
     PW_RENDERFULLCONTENT, VK_CONTROL, Smoke, SmokeFailure, WM_CLOSE, WM_SETTEXT, bind, loopback_fixture, win_error,
@@ -41,10 +42,11 @@ COMPACT_CONTROL = 115
 VERTICAL_CONTROL = 113
 BACKGROUND_CONTROL = 123
 BACKGROUND_PREVIEW = 169
-ACCENT_PRESETS = (170, 171, 172, 173, 174)
+ACCENT_PRESETS = (*range(170, 175), *range(180, 189))
 ROSE_PRESET = 172
 ROSE_HEX = "#D64480"
-THEME_PREVIEWS = {"Follow system": (166, "System"), "Light": (167, "Light"), "Dark": (168, "Dark")}
+THEME_PREVIEW = 832
+THEME_CHOICES = {"Follow system": (166, "System"), "Light": (167, "Light"), "Dark": (168, "Dark")}
 BACKGROUNDS = {
     "Match browser theme": "auto", "Alpine night": "night", "Alpine dawn": "dawn", "Solid color": "plain",
 }
@@ -111,18 +113,19 @@ class AppearanceBrowser(SettingsBrowser):
         return dialog
 
     def theme_controls(self, dialog, contrast):
-        previews = {label: get_settings_control(self, dialog, identifier)
-                    for label, (identifier, _) in THEME_PREVIEWS.items()}
+        choices = {label: get_settings_control(self, dialog, identifier)
+                   for label, (identifier, _) in THEME_CHOICES.items()}
         combo = get_settings_control(self, dialog, THEME_CONTROL)
+        preview = get_settings_control(self, dialog, THEME_PREVIEW)
         if contrast:
-            if not combo or any(previews.values()):
+            if not combo or preview or any(choices.values()):
                 raise SmokeFailure("Expected the theme combo in Windows contrast mode")
             return combo
-        if combo or not all(previews.values()):
-            raise SmokeFailure("Expected three visible browser theme previews")
-        for label, control in previews.items():
-            self.require_radio(control, THEME_PREVIEWS[label][1])
-        return previews
+        if combo or not preview or not all(choices.values()):
+            raise SmokeFailure("Expected the preview and three visible browser theme choices")
+        for label, control in choices.items():
+            self.require_radio(control, THEME_CHOICES[label][1])
+        return choices
 
     def require_radio(self, control, label):
         style = bind(ctypes.WinDLL("user32.dll"), "GetWindowLongW", ctypes.c_long, wintypes.HWND, ctypes.c_int)
@@ -185,7 +188,7 @@ class AppearanceBrowser(SettingsBrowser):
             assert_equal(any(radios.values()), False, "Accent swatches visible in Windows contrast mode")
             return {"presentation": "custom picker"}
         if not all(radios.values()):
-            raise SmokeFailure("Expected five visible accent swatches")
+            raise SmokeFailure(f"Expected {len(ACCENT_PRESETS)} visible accent swatches")
         self.require_radio(radios[ROSE_PRESET], "Rose")
         custom = self.control(pane, ACCENT_CONTROL)
         self.post(radios[ROSE_PRESET], BM_CLICK)
@@ -697,30 +700,77 @@ def verify_contrast_suggestions(smoke, isolated, title, windows, report):
     evidence["status"] = "verified"
 
 
-def verify_appearance_columns(smoke, isolated, title, original_size):
+def verify_appearance_layout(smoke, isolated, title, original_size, contrast):
     browser, frame = smoke.browser, title.frame
     pane = browser.settings(isolated)
     mica = browser.control(pane, MICA_CONTROL)
     vertical = browser.control(pane, VERTICAL_CONTROL)
+    search = browser.control(pane, SETTINGS_SEARCH)
+    sidebar = get_settings_control(browser, pane, SETTINGS_CATEGORY_IDS["Appearance"], visible=False)
+    picker = get_settings_control(browser, pane, SETTINGS_CATEGORY_PICKER, visible=False)
+    if not sidebar or not picker:
+        raise SmokeFailure("Appearance requires desktop and compact category navigation")
+    preview = None if contrast else browser.control(pane, THEME_PREVIEW)
+    theme_choices = [] if contrast else [browser.control(pane, identifier) for identifier, _ in THEME_CHOICES.values()]
 
-    def reading(columns):
-        chrome, tabs = title.bounds(mica), title.bounds(vertical)
-        if columns == 2:
-            arranged = chrome[2] < tabs[0] and abs(chrome[1] - tabs[1]) < title.px(140)
+    def reading(compact):
+        left, top, right, bottom = title.bounds(pane)
+
+        def bounds(control):
+            x1, y1, x2, y2 = title.bounds(control)
+            return (x1 - left, y1 - top, x2 - left, y2 - top)
+
+        chrome, tabs, field = bounds(mica), bounds(vertical), bounds(search)
+        navigation = bounds(picker if compact else sidebar)
+        column_left = navigation[0] if compact else field[0]
+        width = field[2] - column_left
+        if compact:
+            navigation_fits = (
+                navigation[2] <= field[0] and abs(navigation[1] - field[1]) <= 2
+                or navigation[0] == field[0] and navigation[1] < field[1]
+            )
         else:
-            arranged = abs(chrome[0] - tabs[0]) <= 2 and tabs[1] > chrome[3]
-        return {"chrome_checkbox": chrome, "tabs_checkbox": tabs} if arranged else None
+            navigation_fits = navigation[2] < field[0]
+        if not (
+            abs(chrome[0] - tabs[0]) <= 2 and abs(chrome[2] - tabs[2]) <= 2
+            and (chrome[3] <= tabs[1] or tabs[3] <= chrome[1])
+            and column_left < chrome[0] < chrome[2] <= field[2] <= right - left
+            and title.px(300) <= width <= title.px(810) + 2
+            and browser.native.visible(picker) == compact and browser.native.visible(sidebar) != compact
+            and navigation_fits
+        ):
+            return None
+        result = {"pane_size": (right - left, bottom - top), "column_width": width, "navigation": navigation,
+                  "search": field, "chrome_checkbox": chrome, "tabs_checkbox": tabs}
+        if preview:
+            artwork = bounds(preview)
+            buttons = [bounds(control) for control in theme_choices]
+            if not (
+                all(browser.native.visible(control) for control in (preview, *theme_choices))
+                and column_left < artwork[0] < artwork[2] < field[2] and artwork[1] >= field[3]
+                and abs(width - (artwork[2] - artwork[0]) - title.px(48)) <= title.px(12)
+                and all(abs(x2 - x1 - title.px(100)) <= 1 and y2 - y1 == title.px(40)
+                        for x1, y1, x2, y2 in buttons)
+                and len({(y1, y2) for _, y1, _, y2 in buttons}) == 1
+                and all(first[2] <= second[0] for first, second in zip(buttons, buttons[1:]))
+            ):
+                return None
+            result.update(theme_preview=artwork, theme_choices=buttons)
+        return result
 
-    results = {}
     try:
-        for columns, width in ((2, 1260), (1, 650)):
-            resize(smoke, frame, title.px(width), original_size[1])
-            results[str(columns)] = smoke.wait(f"Appearance cards arranged in {columns} columns",
-                                               lambda: reading(columns))
+        desktop = smoke.wait("one Appearance column beside the desktop sidebar", lambda: reading(False))
+        try:
+            resize(smoke, frame, min(title.px(650), original_size[0] * 2 // 3), original_size[1])
+            narrow = smoke.wait("one Appearance column with the compact category picker", lambda: reading(True))
+        finally:
+            resize(smoke, frame, *original_size)
+        smoke.wait("the restored desktop Appearance layout", lambda: reading(False) == desktop)
+        if narrow["column_width"] >= desktop["column_width"]:
+            raise SmokeFailure("The Appearance column did not narrow after resizing")
+        return {"desktop": desktop, "narrow": narrow}
     finally:
-        resize(smoke, frame, *original_size)
         browser.close_settings(pane)
-    return results
 
 
 def capture_background(smoke, title, windows, stage, expected, result):
@@ -820,7 +870,8 @@ def exercise(smoke, isolated, database, report):
     smoke.blank_tab(frame)
     title = TitleBar(smoke, frame)
     edit = browser.address(frame)
-    wide = title.px(1000), title.px(680)
+    left, top, right, bottom = title.bounds(frame)
+    wide = min(title.px(1000), right - left), min(title.px(680), bottom - top)
     resize(smoke, frame, *wide)
 
     windows = windows_appearance(isolated.user)
@@ -845,7 +896,7 @@ def exercise(smoke, isolated, database, report):
     dialog = browser.settings(isolated)
     controls = browser.theme_controls(dialog, windows["contrast"])
     assert_equal(browser.selected_theme(controls), "Follow system", "Initial theme")
-    report["theme_control"] = "theme preview radios" if isinstance(controls, dict) else "contrast theme list"
+    report["theme_control"] = "segmented theme radios" if isinstance(controls, dict) else "contrast theme list"
     assert_equal(browser.checkbox_state(browser.control(dialog, COMPACT_CONTROL)), False, "Initial density")
     for theme in ("Light", "Dark"):
         browser.select_theme(dialog, theme, windows["contrast"])
@@ -900,7 +951,8 @@ def exercise(smoke, isolated, database, report):
     try:
         # These messages and SetWindowPos use only the disposable browser HWND.
         for width_dip, height_dip in ((850, 630), (650, 570)):
-            resize(smoke, frame, title.px(width_dip), title.px(height_dip))
+            width = min(title.px(width_dip), wide[0] * width_dip // 1000)
+            resize(smoke, frame, width, min(title.px(height_dip), wide[1]))
             widths.append(smoke.wait("address edit to narrow during resize", narrower_address))
             resize_samples.append(capture_case(f"resizing-{width_dip}", system_theme, during_resize=True))
     finally:
@@ -911,7 +963,7 @@ def exercise(smoke, isolated, database, report):
     restored = smoke.wait("restored native caption geometry", lambda: geometry(smoke, title, edit))
     assert_equal(restored, {key: cases["system_compact"][key] for key in restored}, "Restored chrome geometry")
     report["restored_geometry"] = restored
-    report["appearance_columns"] = verify_appearance_columns(smoke, isolated, title, wide)
+    report["appearance_layout"] = verify_appearance_layout(smoke, isolated, title, wide, windows["contrast"])
     backgrounds = report["backgrounds"] = {}
     verify_backgrounds(smoke, isolated, title, windows, backgrounds)
     if smoke.args.require_high_contrast:
@@ -938,6 +990,11 @@ def verify_restored_background(smoke, isolated, report):
     result = report["restored_background"] = {"choice": FINAL_BACKGROUND}
     capture_background(smoke, title, report["windows_appearance"], "restored", BACKGROUNDS[FINAL_BACKGROUND], result)
     pane = browser.settings(isolated)
+    theme = browser.selected_theme(browser.theme_controls(pane, report["windows_appearance"]["contrast"]))
+    accent = browser.edit_text(browser.control(pane, ACCENT_CONTROL)).rstrip("\u2026")
+    assert_equal(theme, "Follow system", "Browser theme after relaunch")
+    assert_equal(accent, ACCENT_HEX, "Browser accent after relaunch")
+    report["restored_appearance"] = {"theme": theme, "accent": accent}
     assert_equal(browser.mode(browser.background_control(pane, isolated)), FINAL_BACKGROUND,
                  "New tab background after relaunch")
     browser.close_settings(pane)

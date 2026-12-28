@@ -99,6 +99,7 @@ jobs:
         if: matrix.scope == 'interface'
         timeout-minutes: 3
         env:
+          ASTRA_DESKTOP_SCOPE: interface
           PYTHONUTF8: '1'
         run: |
           $ErrorActionPreference = 'Stop'
@@ -110,15 +111,18 @@ jobs:
           }
           $failed = @()
           foreach ($item in $checks.Keys) {
-            python -B "tests/$($checks[$item]).py" --exe candidate/astra.exe --out "out/$item"
+            # WebView2 can fail before making its first request on the hosted non-input desktop.
+            $desktopArg = @()
+            if ($item -in @('caption', 'flyouts')) { $desktopArg = @('--hosted-display') }
+            python -B "tests/$($checks[$item]).py" --exe candidate/astra.exe --out "out/$item" @desktopArg
             $exitCode = $LASTEXITCODE
             $report = Get-Content "out/$item/report.json" -Raw | ConvertFrom-Json
-            if ($report.sha256 -cne $env:ASTRA_BUILD_SHA256 -or !$report.profile_removed) {
-              throw "The $item run did not verify the candidate and remove its test profile."
-            }
             # Keep real window images and per-frame raw data on the guest.
             "$item returned $exitCode, status $($report.status)"
             if ($report.error) { Write-Output $report.error }
+            if ($report.sha256 -cne $env:ASTRA_BUILD_SHA256 -or !$report.profile_removed) {
+              throw "The $item run did not verify the candidate and remove its test profile."
+            }
             foreach ($section in 'phases','themes','sessions') {
               if ($null -eq $report.$section) { continue }
               foreach ($entry in $report.$section.PSObject.Properties) {

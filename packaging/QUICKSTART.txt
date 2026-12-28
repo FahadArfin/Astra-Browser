@@ -1,4 +1,4 @@
-Astra Browser 0.1.22 for Windows x64
+Astra Browser 0.1.23 for Windows x64
 Unsigned local evaluation build. See KNOWN_LIMITATIONS.md before use.
 
 Astra uses the Microsoft Edge WebView2 Evergreen Runtime. If it is missing,
@@ -62,7 +62,12 @@ the Astra menu using the three-dot button or Alt+F. Choose Settings or
 enter astra://settings in the address bar. Use the search field to find a
 preference. Select a theme and accent in Appearance, then choose a new tab
 background. Preview in new tab opens the start page. Press Ctrl+W to return.
-Some controls apply right away. For pending edits, choose Save changes.
+Appearance choices apply right away. Save changes and Reset edits appear
+when a setting needs an explicit save. In narrow windows, choose a category
+from the list next to the search field.
+
+Right-click Back or Forward for this tab's navigation history. Right-click a
+tab to see tab commands. Use the three dots or Alt+F for the browser menu.
 Choose Profiles in the menu to create or open a separate local profile.
 
 To check for Astra releases, choose About Astra and updates > Check for
@@ -92,7 +97,7 @@ WebRust2 MSE is an experimental player for public test videos. The regular
 launch runs with your Windows user permissions. Use public links and keep
 accounts and confidential URLs out of either launch mode.
 
-Use WebRust2 MSE 0.1.8 with Astra 0.1.22. Verify the MSE ZIP before extracting
+Use WebRust2 MSE 0.1.8 with Astra 0.1.23. Verify the MSE ZIP before extracting
 it. In x64 PowerShell 7.3 or later, run its installer with -AstraDirectory
 set to the folder containing astra.exe on your local drive. If you upgraded
 an existing installation, close Astra and the Servo player, then move its

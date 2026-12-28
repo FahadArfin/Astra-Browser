@@ -40,6 +40,8 @@ KEYEVENTF_EXTENDEDKEY = 0x01
 KEYEVENTF_KEYUP = 0x02
 KEYEVENTF_SCANCODE = 0x08
 UOI_IO = 6
+GA_ROOTOWNER = 3
+LEGACY_CANDIDATE_CLASSES = {"mscanduiwindow_candidate", "mscandui21.candidate"}
 
 
 class ImePage(FixtureHandler):
@@ -193,9 +195,10 @@ $textId = [Windows.Automation.PropertyCondition]::new($automationId, 'TEMPLATE_P
 $isSelected = [Windows.Automation.PropertyCondition]::new(
     [Windows.Automation.SelectionItemPattern]::IsSelectedProperty, $true)
 
-# The modern candidate menu is normally a child of Windows Input Experience.
-# Scope to those windows first, and retain exact-ID discovery for other hosts.
-$inputHosts = @(Get-Process -Name TextInputHost, InputApp -ErrorAction SilentlyContinue)
+# Scope the first search to Windows input processes on this desktop's session.
+$sessionId = (Get-Process -Id $PID).SessionId
+$inputHosts = @(Get-Process -Name TextInputHost, InputApp, ctfmon -ErrorAction SilentlyContinue |
+    Where-Object SessionId -eq $sessionId)
 $inputWindows = [Collections.Generic.List[string]]::new()
 $menus = @(
     if ($inputHosts.Count) {
@@ -209,14 +212,44 @@ $menus = @(
         }
     }
 )
-if (-not $menus.Count) { $menus = @($root.FindAll($descendants, $menuId)) }
+if (-not $menus.Count) {
+    # Some providers are reachable from their visible HWND even when a
+    # desktop tree search omits that popup.
+    $menus = @(foreach ($handle in @(__NATIVE_POPUPS__)) {
+        try {
+            $popup = [Windows.Automation.AutomationElement]::FromHandle([IntPtr]$handle)
+            if ($popup.Current.AutomationId -ceq 'IME_Candidate_Window') { $popup }
+            else { $popup.FindAll($descendants, $menuId) }
+        } catch [Windows.Automation.ElementNotAvailableException] {}
+          catch [ArgumentException] {}
+    })
+}
+if (__SEARCH_DESKTOP__ -and -not $menus.Count) {
+    $menus = @($root.FindAll($descendants, $menuId))
+}
 
-$panels = @(foreach ($menu in $menus) {
+# A legacy Microsoft popup is eligible only if Win32 independently found its
+# exact candidate class, visibility, overlap and Astra ownership.
+$legacyHandles = @(__LEGACY_POPUPS__)
+$legacyMenus = @(foreach ($handle in $legacyHandles) {
     try {
+        $popup = [Windows.Automation.AutomationElement]::FromHandle([IntPtr]$handle)
+        if ($popup.Current.NativeWindowHandle -eq $handle -and
+            $popup.Current.AutomationId -cne 'IME_Candidate_Window') { $popup }
+    } catch [Windows.Automation.ElementNotAvailableException] {}
+      catch [ArgumentException] {}
+})
+$allMenus = @($menus) + @($legacyMenus)
+$seen = [Collections.Generic.HashSet[string]]::new()
+$panels = @(foreach ($menu in $allMenus) {
+    try {
+        $runtimeId = $menu.GetRuntimeId() -join ','
+        if ($runtimeId -and -not $seen.Add($runtimeId)) { continue }
         $panel = $menu.FindFirst($descendants, $panelId)
         if (-not $panel) { $panel = $menu }
         $snapshot = [pscustomobject]@{
             automation_id = $menu.Current.AutomationId
+            legacy_owned_popup = $legacyHandles -contains $menu.Current.NativeWindowHandle
             menu_offscreen = $menu.Current.IsOffscreen
             panel_overlaps_astra = $panel.Current.BoundingRectangle.IntersectsWith($bounds)
             selected = $null
@@ -306,26 +339,64 @@ class HostedIme(FeatureRun):
                 if sequence > after_sequence
             ]
 
-    def candidate(self, focus, evidence):
+    def overlapping_popups(self, bounds):
+        windows = []
+
+        @self.native.enumerator
+        def visit(hwnd, _):
+            if hwnd == self.frame or not self.native.visible(hwnd):
+                return True
+            rect = w.RECT()
+            if (
+                not self.native.window_rect(hwnd, ctypes.byref(rect))
+                or max(rect.left, bounds.left) >= min(rect.right, bounds.right)
+                or max(rect.top, bounds.top) >= min(rect.bottom, bounds.bottom)
+            ):
+                return True
+            name = ctypes.create_unicode_buffer(256)
+            if not self.native.class_name(hwnd, name, len(name)):
+                return True
+            owned = self.inputs.native.root(hwnd, GA_ROOTOWNER) == self.frame
+            windows.append((hwnd, name.value, owned))
+            return True
+
+        if not self.native.enum_windows(visit, 0):
+            raise win_error("EnumWindows candidate popups")
+        return windows
+
+    def candidate(self, focus, evidence, *, first_conversion=False):
         if self.inputs.focus(self.frame) != focus:
             raise SmokeFailure("Astra lost focus while Windows was displaying a candidate")
         bounds = w.RECT()
         if not self.native.window_rect(self.frame, ctypes.byref(bounds)):
             raise win_error("GetWindowRect Astra")
+        popups = self.overlapping_popups(bounds)
+        known_popups = [
+            hwnd for hwnd, name, owned in popups
+            if owned or name.lower().startswith(("windows.ui.", "textinput", "msctf", "mscandui"))
+        ]
+        legacy = [hwnd for hwnd, name, owned in popups if owned and name.lower() in LEGACY_CANDIDATE_CLASSES]
         script = CANDIDATE_QUERY
         for key, value in {
             "X": bounds.left, "Y": bounds.top, "WIDTH": bounds.right - bounds.left,
             "HEIGHT": bounds.bottom - bounds.top,
+            "NATIVE_POPUPS": ",".join(str(hwnd) for hwnd in known_popups[:16]),
+            "LEGACY_POPUPS": ",".join(str(hwnd) for hwnd in legacy[:8]),
+            "SEARCH_DESKTOP": "$false" if first_conversion else "$true",
         }.items():
             script = script.replace(f"__{key}__", str(value))
         output = powershell(script)
         if self.inputs.focus(self.frame) != focus:
             raise SmokeFailure("Astra lost focus during the Windows candidate readback")
         probe = json.loads(output)
-        evidence["candidate_probe"] = probe
+        probe["overlapping_native_windows"] = [
+            {"class": name, "astra_owned": owned} for _, name, owned in popups[:16]
+        ]
+        evidence["after_first_conversion" if first_conversion else "candidate_probe"] = probe
         matches = [
             item for item in probe["panels"]
-            if item["automation_id"] == "IME_Candidate_Window"
+            if (item["automation_id"] == "IME_Candidate_Window" or item["legacy_owned_popup"])
+            and item["menu_offscreen"] is False
             and item["item_offscreen"] is False
             and (item["item_overlaps_astra"] or item["panel_overlaps_astra"])
             and JAPANESE.fullmatch(item["selected"] or "")
@@ -334,6 +405,9 @@ class HostedIme(FeatureRun):
 
     def select_candidate(self, focus, evidence):
         self.inputs.key(self.frame, focus, VK_SPACE)
+        # The first Space converts the preedit. Observe that stage before the
+        # second physical keypress requests the conversion list.
+        self.candidate(focus, evidence, first_conversion=True)
         self.inputs.key(self.frame, focus, VK_SPACE)
         current = self.wait(
             "the Windows conversion candidate list and selected row", lambda: self.candidate(focus, evidence),
@@ -344,7 +418,13 @@ class HostedIme(FeatureRun):
 
             def changed_selection():
                 after = self.candidate(focus, evidence)
-                return after if after and after["selected"] != current["selected"] else None
+                if (
+                    after and after["selected"] != current["selected"]
+                    and after["automation_id"] == current["automation_id"]
+                    and after["legacy_owned_popup"] == current["legacy_owned_popup"]
+                ):
+                    return after
+                return None
 
             current = self.wait("Windows to move the candidate selection by one row", changed_selection)
             evidence["selected_candidate"] = current
@@ -401,7 +481,8 @@ class HostedIme(FeatureRun):
             assert_equal(title, INITIAL_TITLE, "Page title during address preedit")
             if value == prefix + ROMAJI:
                 return "ascii"
-            if not self.suggestions():
+            suffix = value.removeprefix(prefix)
+            if value.startswith(prefix) and (not suffix or JAPANESE.fullmatch(suffix)) and not self.suggestions():
                 return "preedit"
             return None
 

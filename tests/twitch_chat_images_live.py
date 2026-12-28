@@ -11,10 +11,11 @@ import time
 from twitch_chat_reclaim_live import owned_page, loopback_controls, runner
 from decoder import DiagnosticError
 from isolated_desktop import run_on_desktop
+from msaa_live import click_main_menu
 
 
 TITLE = "Emote images in Twitch chat"
-WM_CONTEXTMENU, WM_CHAR, WM_COMMAND = 0x007B, 0x0102, 0x0111
+WM_CHAR, WM_COMMAND = 0x0102, 0x0111
 WM_GETTEXT, WM_GETTEXTLENGTH = 0x000D, 0x000E
 LB_GETCOUNT, LB_GETTEXTLEN, LB_GETTEXT, LB_SETCURSEL = 0x018B, 0x018A, 0x0189, 0x0186
 IDOK, IDCANCEL, GW_OWNER = 1, 2, 4
@@ -130,12 +131,15 @@ class Native:
     def post(self, hwnd, message, value=0, extra=0):
         require(self.job.post_owned(hwnd, message, value, extra), "Could not use a job-owned Astra control")
 
-    def send(self, hwnd, message, value=0, extra=0):
+    def require_owned(self, hwnd):
         job = self.job
         require(job.api.pid(hwnd) == job.process.pid and job.process.pid in job.pids(),
                 "The native control was outside disposable Astra")
+
+    def send(self, hwnd, message, value=0, extra=0):
+        self.require_owned(hwnd)
         result = ctypes.c_size_t()
-        require(job.api.send(hwnd, message, value, extra, 0x23, 500, ctypes.byref(result)),
+        require(self.job.api.send(hwnd, message, value, extra, 0x23, 500, ctypes.byref(result)),
                 "A job-owned Astra control did not respond")
         return ctypes.c_ssize_t(result.value).value
 
@@ -172,7 +176,7 @@ class Native:
         self.post(dialog, WM_COMMAND, IDOK)
 
     def open_emote_menu(self, choice):
-        self.post(self.frame, WM_CONTEXTMENU, self.frame, -1)
+        click_main_menu(self, self.frame)
         main = self.wait("Astra's main menu", lambda: next(iter(self.windows("#32768")), None))
         self.post(main, WM_CHAR, ord("o"), 1)  # T&ools
         tools = self.wait("Astra's Tools submenu", lambda: next(

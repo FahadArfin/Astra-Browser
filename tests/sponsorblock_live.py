@@ -33,6 +33,7 @@ from site_efficiency import runner
 from smoke import SmokeFailure, VK_CONTROL, VK_SHIFT, WM_CLOSE, bind, loopback_fixture
 from twitch_chat_reclaim_live import owned_page
 from wheel_live import IsolatedWheel
+from msaa_live import click_main_menu
 from wizard import BM_CLICK, IDOK, WM_CHAR, WM_CONTEXTMENU
 
 
@@ -304,7 +305,7 @@ class SponsorBrowser(MediaBrowser, MigrationBrowser):
 
     def tab_picker(self, frame, report):
         report["native_picker_step"] = "browser_menu"
-        self.post(frame, WM_CONTEXTMENU, frame, -1)
+        click_main_menu(self, frame)
         main = self.wait("the browser menu", lambda: next(iter(self.menus()), None))
         self.post(main, WM_CHAR, ord("o"), 1)
         report["native_picker_step"] = "tools_menu"

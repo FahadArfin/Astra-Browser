@@ -16,7 +16,8 @@ from isolated_checks import check_desktop
 from msaa_live import require
 from origin_live import DC_HASDEFID, DM_GETDEFID, IDCANCEL, PASSWORD_OFF, PASSWORD_TOOLS, OriginRun, local_origin
 from smoke import Browser, SmokeFailure, bind
-from wizard import WM_CHAR, WM_CONTEXTMENU, disposable_workspace
+from msaa_live import click_main_menu
+from wizard import WM_CHAR, disposable_workspace
 
 
 PROFILE = "Credential Fixture"
@@ -83,7 +84,7 @@ class CredentialRun(OriginRun):
             return next((hwnd for hwnd in self.windows()
                          if hwnd != exclude and self.class_name(hwnd) == "#32768"), None)
 
-        self.browser.post(self.frame, WM_CONTEXTMENU, self.frame, -1)
+        click_main_menu(self.browser, self.frame)
         main = self.wait("private Astra main menu", popup)
         self.browser.post(main, WM_CHAR, ord("o"), 1)  # T&ools
         tools = self.wait("private Astra Tools submenu", lambda: popup(main))

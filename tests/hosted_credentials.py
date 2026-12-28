@@ -28,7 +28,8 @@ from origin_live import DC_HASDEFID, DM_GETDEFID, GW_OWNER, IDCANCEL, PASSWORD_O
 from permissions_live import HostedPermissionInput
 from smoke import SmokeFailure, bind
 from wheel_live import GA_ROOT, Input as PointerInput, MouseInput, WheelInput
-from wizard import WM_CHAR, WM_CONTEXTMENU, disposable_workspace
+from msaa_live import click_main_menu
+from wizard import WM_CHAR, disposable_workspace
 
 
 USERNAME = "astra-fixture@example.invalid"
@@ -345,7 +346,7 @@ class HostedRun(CredentialRun):
                 return None
             return hwnd
 
-        self.browser.post(self.frame, WM_CONTEXTMENU, self.frame, -1)
+        click_main_menu(self.browser, self.frame)
         main = self.wait("Astra's main menu", lambda: choose("o"))  # T&ools
         self.wait("Astra's Tools submenu", lambda: choose("w", exclude=main))  # Pass&words and autofill
         return self.dialog(PASSWORD_TOOLS)

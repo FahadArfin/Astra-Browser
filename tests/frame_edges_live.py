@@ -13,7 +13,7 @@ from pathlib import Path
 import sys
 from types import SimpleNamespace
 
-from appearance_live import HCF_HIGHCONTRASTON, SPI_GETHIGHCONTRAST, THEME_CONTROL, THEME_PREVIEWS, HighContrast
+from appearance_live import HCF_HIGHCONTRASTON, SPI_GETHIGHCONTRAST, THEME_CHOICES, THEME_CONTROL, HighContrast
 from caption_paint_live import ABOUT_TITLE, IDCLOSE, TDM_CLICK_BUTTON, PopupTransitions, WM_CHAR, wait_for
 from frame_effects_live import physical_pixels
 from isolated_desktop import run_on_desktop
@@ -164,11 +164,11 @@ def select_dark_theme(browser, frame, popup):
     browser.post(popup.menu(), WM_CHAR, ord("s"), 1)  # &Settings
     pane = wait_for_settings_tab(browser, wait_for, frame)
     select_settings_category(browser, pane, "Appearance", wait_for)
-    preview = get_settings_control(browser, pane, THEME_PREVIEWS["Dark"][0])
-    already_dark = control_checked(browser, preview)
-    if preview:
-        browser.post(preview, BM_CLICK)
-        wait_for("the dark theme radio", lambda: control_checked(browser, preview))
+    dark = get_settings_control(browser, pane, THEME_CHOICES["Dark"][0])
+    already_dark = control_checked(browser, dark)
+    if dark:
+        browser.post(dark, BM_CLICK)
+        wait_for("the dark theme radio", lambda: control_checked(browser, dark))
     else:
         control = wait_for("the theme control", lambda: get_settings_control(browser, pane, THEME_CONTROL))
         if browser.send(control, CB_SELECTSTRING, CB_ERR, ctypes.create_unicode_buffer("Dark")) == CB_ERR:

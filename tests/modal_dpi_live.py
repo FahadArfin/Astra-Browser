@@ -14,7 +14,9 @@ from frame_effects_live import physical_pixels
 from isolated_checks import check_desktop
 from monitor_dpi_live import PER_MONITOR_V2, reference_dpis
 from performance_settings import START_FRESH
-from settings_tab import RESET_EDITS, SAVE_CHANGES, SETTINGS_SEARCH, discard_settings
+from settings_tab import (
+    RESET_EDITS, SAVE_CHANGES, SETTINGS_CATEGORY_IDS, SETTINGS_SEARCH, discard_settings, get_settings_control,
+)
 from smoke import Smoke, SmokeFailure, WM_CLOSE, bind, loopback_fixture, win_error
 from wheel_live import IsolatedWheel
 from wizard import assert_equal, disposable_workspace
@@ -23,7 +25,14 @@ from wizard import assert_equal, disposable_workspace
 PLACEMENT_FLAGS = 0x0015  # SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
 FRAME_WIDTH_DIP, FRAME_HEIGHT_DIP = 980, 690
 DEFAULT_ZOOM = 117
-CONTROLS = {"category": 700, "search": SETTINGS_SEARCH, "mica": 112, "save": SAVE_CHANGES, "reset": RESET_EDITS}
+PAGE_ZOOM_JUMP = 810
+CONTROLS = {
+    "category": SETTINGS_CATEGORY_IDS["Appearance"],
+    "search": SETTINGS_SEARCH,
+    "zoom_jump": PAGE_ZOOM_JUMP,
+    "save": SAVE_CHANGES,
+    "reset": RESET_EDITS,
+}
 
 
 def monitor_bounds(user):
@@ -206,6 +215,9 @@ def exercise(smoke, browser, isolated, report):
         raise SmokeFailure("Windows display topology or effective DPI changed while measuring Settings")
     discard_settings(browser, browser.wait, dialog)
     assert_equal(browser.edit_text(browser.control(dialog, DEFAULT_ZOOM)), saved_zoom, "Default zoom after Reset edits")
+    browser.wait("clean Settings to hide Save and Reset", lambda: all(
+        not get_settings_control(browser, dialog, control) for control in (SAVE_CHANGES, RESET_EDITS)
+    ))
     browser.close_settings(dialog)
     report["reset_and_closed"] = True
     browser.post(frame, WM_CLOSE)

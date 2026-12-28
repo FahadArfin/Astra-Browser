@@ -164,7 +164,7 @@ def run(exe, out, timeout):
             browser.wait("loopback page to load", lambda: browser.state(frame) == original)
             dialog = browser.open_settings("Appearance")
             browser.wait("the native address to identify Settings", lambda: browser.state(frame)[1] == SETTINGS_URL)
-            browser.search_settings(dialog, "sleep delay", "Sleep delay in minutes  ·  Performance")
+            browser.search_settings(dialog, "sleep delay", "Sleep delay in minutes  ·  System and performance")
             browser.wait("search to open Performance",
                          lambda: settings_category_is_current(browser, dialog, "Performance"))
             browser.wait_for_setting_focus(browser.control(dialog, SLEEP_DELAY))

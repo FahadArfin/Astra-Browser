@@ -18,7 +18,8 @@ from performance_settings import START_FRESH, SettingsBrowser, WM_COMMAND
 from smoke import VK_CONTROL, VK_SHIFT, WM_CLOSE, WM_SETTEXT, SmokeFailure, bind, loopback_fixture
 from tabflows import VK_ESCAPE
 from wheel_live import IsolatedWheel
-from wizard import IDOK, WM_CHAR, WM_CONTEXTMENU, disposable_workspace
+from msaa_live import click_main_menu
+from wizard import IDOK, WM_CHAR, disposable_workspace
 
 
 NAME = "Astra Panel Fixture"
@@ -88,7 +89,7 @@ class PanelBrowser(SettingsBrowser):
             return next((hwnd for hwnd in self.owned_windows()
                          if hwnd != exclude and self.class_of(hwnd) == "#32768"), None)
 
-        self.post(frame, WM_CONTEXTMENU, frame, -1)
+        click_main_menu(self, frame)
         main = self.wait("Astra's main menu", menu)
         self.post(main, WM_CHAR, ord("o"), 1)  # T&ools
         tools = self.wait("Astra's Tools submenu", lambda: menu(main))

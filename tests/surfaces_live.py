@@ -17,10 +17,15 @@ from isolated_desktop import run_on_desktop
 from keyboard_nav import GuiThreadInfo
 from msaa_live import ROLE_MENU_BUTTON, client_for
 from settings_tab import (
-    SETTINGS_CATEGORIES,
+    RESET_EDITS,
+    SAVE_CHANGES,
+    SETTINGS_CATEGORY_IDS,
+    SETTINGS_CATEGORY_PICKER,
+    SETTINGS_SEARCH,
     SETTINGS_URL,
     close_settings_tab,
     find_settings_tab,
+    get_settings_control,
     select_settings_category,
     settings_category_is_current,
     wait_for_settings_tab,
@@ -32,6 +37,7 @@ from smoke import BitmapHeader, Capture, PW_RENDERFULLCONTENT, WM_CLOSE, bind, w
 BLANK = "New tab — Astra", ""
 GW_OWNER = 4
 MF_BYPOSITION, MN_GETHMENU, WM_CHAR = 0x400, 0x1E1, 0x102
+VK_END, VK_HOME = 0x23, 0x24
 SRCCOPY = 0x00CC0020
 PW_CLIENTONLY = 0x1
 GWL_STYLE, WS_CAPTION = -16, 0x00C00000
@@ -177,10 +183,44 @@ class Review:
 
     def capture_settings(self):
         pane = wait_for_settings_tab(self.browser, wait_for, self.frame)
-        for category in SETTINGS_CATEGORIES:
+        desktop = self.api.bounds(pane)
+        if not desktop or desktop[2] <= 810 or desktop[3] <= 570:
+            raise RuntimeError(f"Desktop Settings capture needs a pane larger than 810×570 pixels, got {desktop}")
+        sidebar = {}
+        for name, control_id in SETTINGS_CATEGORY_IDS.items():
+            sidebar[name] = wait_for(f"the {name} Settings sidebar button", lambda: (
+                get_settings_control(self.browser, pane, control_id)
+            ))
+        search = wait_for("the Settings search field", lambda: get_settings_control(self.browser, pane, SETTINGS_SEARCH))
+        dpi = self.dpi(self.frame)
+        column_max = (810 * dpi + 48) // 96
+
+        # The native dialog briefly has its template size before placement.
+        # Wait for the real layout, not merely a visible child HWND.
+        def desktop_layout():
+            buttons = [self.api.bounds(button) for button in sidebar.values()]
+            search_x, _, search_width, _ = self.api.bounds(search)
+            return (
+                all(first[1] + first[3] <= second[1] for first, second in zip(buttons, buttons[1:]))
+                and all(left + width <= search_x for left, _, width, _ in buttons)
+                and 0 < search_width <= column_max + 2
+                and (desktop[2] < (1200 * dpi + 48) // 96 or abs(search_width - column_max) <= 2)
+            )
+
+        wait_for("the non-overlapping Settings rail and full search column", desktop_layout)
+        for category in SETTINGS_CATEGORY_IDS:
             select_settings_category(self.browser, pane, category, wait_for)
             stem = "settings" if category == "Appearance" else f"settings-{category.lower()}"
             self.capture(self.frame, stem, settings=(pane, category))
+        select_settings_category(self.browser, pane, "Appearance", wait_for)
+        self.browser.key(sidebar["Appearance"], VK_END)
+        wait_for("End to select About from the Settings sidebar", lambda: (
+            settings_category_is_current(self.browser, pane, "About")
+        ))
+        self.browser.key(sidebar["About"], VK_HOME)
+        wait_for("Home to select Profiles from the Settings sidebar", lambda: (
+            settings_category_is_current(self.browser, pane, "Profiles")
+        ))
         select_settings_category(self.browser, pane, "Appearance", wait_for)
         self.capture_resized_settings(pane)
         close_settings_tab(self.browser, wait_for, self.frame, pane)
@@ -193,8 +233,9 @@ class Review:
         desktop_pane = self.api.bounds(pane)
         if not desktop or not desktop_pane:
             raise RuntimeError("Could not read the desktop Settings bounds")
-        x, y, width, height = desktop
+        width, height = desktop[2:]
         narrow = width * 5 // 8  # 800 pixels at the standard 1280-pixel gallery width.
+        compact = min(narrow, (500 * self.dpi(self.frame) + 48) // 96)
         settings = pane, "Appearance"
         flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
 
@@ -203,20 +244,29 @@ class Review:
             if not self.position(self.frame, None, 0, 0, target_width, height, flags):
                 raise win_error("Resize Astra's disposable frame")
 
-        def narrowed():
+        def narrowed(target_width):
             current = self.api.bounds(pane)
-            return (self.api.bounds(self.frame) == (x, y, narrow, height)
-                    and current and current[2] < desktop_pane[2])
+            frame = self.api.bounds(self.frame)
+            return frame and current and frame[2:] == (target_width, height) and current[2] < desktop_pane[2]
 
         try:
             resize(narrow)
-            wait_for("the resized frame and narrow Settings pane", narrowed)
+            wait_for("the resized frame and narrow Settings pane", lambda: narrowed(narrow))
             self.capture(self.frame, "settings-narrow", settings=settings)
+            resize(compact)
+            wait_for("the compact Settings category picker", lambda: (
+                narrowed(compact) and get_settings_control(self.browser, pane, SETTINGS_CATEGORY_PICKER)
+            ))
+            select_settings_category(self.browser, pane, "Downloads", wait_for)
+            select_settings_category(self.browser, pane, "Appearance", wait_for)
+            self.capture(self.frame, "settings-compact", settings=settings)
         finally:
             resize(width)
-        wait_for("the restored desktop Settings frame and pane", lambda: (
-            self.api.bounds(self.frame) == desktop and self.api.bounds(pane) == desktop_pane
-        ))
+        def restored():
+            frame, current = self.api.bounds(self.frame), self.api.bounds(pane)
+            return frame and current and frame[2:] == desktop[2:] and current[2:] == desktop_pane[2:]
+
+        wait_for("the restored desktop Settings frame and pane", restored)
         self.capture(self.frame, "settings-desktop", settings=settings)
 
     def pixels(self, hwnd, width, height):
@@ -324,6 +374,8 @@ class Review:
                     or self.api.bounds(pane) != pane_bounds
                     or not settings_category_is_current(self.browser, pane, category)):
                 raise RuntimeError(f"Astra left the {category} Settings page during capture")
+            if any(get_settings_control(self.browser, pane, control) for control in (SAVE_CHANGES, RESET_EDITS)):
+                raise RuntimeError(f"Clean {category} Settings displayed save or reset actions")
 
         def settled_sample():
             nonlocal previous

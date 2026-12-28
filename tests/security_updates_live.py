@@ -23,7 +23,8 @@ from isolated_checks import check_desktop
 from msaa_live import require
 from private import ProfileBrowser
 from smoke import SmokeFailure, WM_GETTEXT, bind, loopback_fixture
-from wizard import WM_CHAR, WM_CONTEXTMENU, disposable_workspace
+from msaa_live import click_main_menu
+from wizard import WM_CHAR, disposable_workspace
 
 
 ABOUT = "About Astra and updates"
@@ -158,7 +159,7 @@ ConvertTo-Json -Compress -InputObject $found
             time.sleep(0.15)
 
     def about(self, *, active=False, private=False):
-        self.browser.post(self.frame, WM_CONTEXTMENU, self.frame, -1)
+        click_main_menu(self.browser, self.frame)
         popup = self.wait("Astra's native main menu", lambda: next(
             (hwnd for hwnd in self.windows() if self.class_name(hwnd) == "#32768"), None))
         self.browser.post(popup, WM_CHAR, ord("a"), 1)

@@ -26,7 +26,8 @@ from site_information import (
     open_site_subpanel, site_panel,
 )
 from smoke import Browser, SmokeFailure, WM_GETTEXT, bind
-from wizard import WM_CHAR, WM_CONTEXTMENU
+from msaa_live import click_main_menu
+from wizard import WM_CHAR
 
 
 TITLE = "Astra Origin Fixture"
@@ -294,7 +295,7 @@ class OriginRun(FeatureRun):
             return next((hwnd for hwnd in self.windows()
                          if hwnd != exclude and self.class_name(hwnd) == "#32768"), None)
 
-        self.browser.post(self.frame, WM_CONTEXTMENU, self.frame, -1)
+        click_main_menu(self.browser, self.frame)
         main = self.wait("Astra's main menu", menu)
         self.browser.post(main, WM_CHAR, ord("o"), 1)  # T&ools
         tools = self.wait("Astra's Tools submenu", lambda: menu(main))
@@ -356,8 +357,8 @@ class OriginRun(FeatureRun):
                     "The profile handoff did not offer existing extension review")
             self.select_row(review, "Extension settings…")
             settings = wait_for_settings_tab(self.browser, self.wait, self.frame)
-            self.wait("Privacy page selected",
-                      lambda: settings_category_is_current(self.browser, settings, "Privacy"))
+            self.wait("Extensions page selected",
+                      lambda: settings_category_is_current(self.browser, settings, "Extensions"))
             user = ctypes.WinDLL("user32", use_last_error=True)
             extensions = self.wait("the native Extensions checkbox",
                                    lambda: get_settings_control(self.browser, settings, 142))
@@ -368,7 +369,7 @@ class OriginRun(FeatureRun):
                       lambda: keyboard(thread(settings, None), ctypes.byref(info)) and info.focus == extensions)
             require(self.scalar(extensions, 0x00F0) == 0, "Opening extension settings enabled extensions")
             close_settings_tab(self.browser, self.wait, self.frame, settings)
-            checks["extension_settings"] = "Focused the unchecked option on the Privacy page, then canceled."
+            checks["extension_settings"] = "Focused the unchecked option on the Extensions page, then canceled."
             self.probe(first, "seed", "seeded")
             first_address = self.site_address(first)
             self.probe(second, "seed", "seeded")

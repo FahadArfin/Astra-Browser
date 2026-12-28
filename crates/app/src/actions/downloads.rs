@@ -3,7 +3,7 @@ use engine::downloads::{self, WaitDisposition};
 use storage::DownloadSource;
 
 mod recovery;
-mod surface;
+pub(crate) mod surface;
 mod waiting;
 use crate::closing::DownloadDecision;
 

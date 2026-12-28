@@ -329,9 +329,9 @@ impl App {
                         let child = settings_page::present(
                             &mut self.settings_tabs,
                             frame.hwnd,
-                            w.id,
-                            t.id,
+                            (w.id, t.id),
                             &self.state.settings,
+                            &self.profile,
                             r,
                             shown,
                         )?;
@@ -1425,6 +1425,8 @@ impl App {
                 return self.finish_unload(*check, risk, scroll)
             }
             Msg::Checked(token, id, risk, scroll) => return self.checked(token, id, risk, scroll),
+            Msg::NavigationHistory(wid, back) => self.request_navigation_history(wid, back),
+            Msg::NavigationHistoryReady(reply) => self.show_navigation_history(reply),
             Msg::Act(wid, a) => return self.action(wid, a, None, None),
             Msg::ExtensionSettings(wid) => {
                 if self.profile.private {

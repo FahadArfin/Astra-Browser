@@ -21,7 +21,8 @@ from performance_settings import START_FRESH, WM_COMMAND, SettingsBrowser
 from quick_sleep import TaskRows
 from smoke import PW_RENDERFULLCONTENT, SmokeFailure, VK_CONTROL, VK_SHIFT, WM_CLOSE, WM_SETTEXT
 from tab_memory import cells
-from wizard import BM_CLICK, IDOK, WM_CHAR, WM_CONTEXTMENU, disposable_workspace
+from msaa_live import click_main_menu
+from wizard import BM_CLICK, IDOK, WM_CHAR, disposable_workspace
 
 
 PICKER_RESULTS = 102
@@ -61,7 +62,7 @@ class MediaBrowser(SettingsBrowser):
         ]
 
     def open_media_controls(self, frame):
-        self.post(frame, WM_CONTEXTMENU, frame, -1)
+        click_main_menu(self, frame)
         main = self.wait(
             "the owned browser menu", lambda: next(iter(self.menus()), None)
         )

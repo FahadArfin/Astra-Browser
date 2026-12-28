@@ -25,7 +25,8 @@ from settings_tab import (
     close_settings_tab, commit_settings, get_settings_control, select_settings_category, wait_for_settings_tab,
 )
 from smoke import Browser, SmokeFailure, VK_CONTROL, WM_GETTEXT
-from wizard import BM_CLICK, BM_GETCHECK, WM_CHAR, WM_CONTEXTMENU
+from msaa_live import click_main_menu
+from wizard import BM_CLICK, BM_GETCHECK, WM_CHAR
 
 
 HOST = "secure-navigation.test"
@@ -165,7 +166,7 @@ class SecureNavigation(FeatureRun):
         return dialog
 
     def enable_https_only(self):
-        self.browser.post(self.frame, WM_CONTEXTMENU, self.frame, -1)
+        click_main_menu(self.browser, self.frame)
         menu = self.wait("Astra's browser menu", lambda: next(
             (hwnd for hwnd in self.windows() if self.class_name(hwnd) == "#32768"), None))
         self.browser.post(menu, WM_CHAR, ord("s"), 1)

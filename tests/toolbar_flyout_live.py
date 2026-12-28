@@ -1,7 +1,7 @@
 """Verify toolbar flyouts with owned Win32 messages on a disposable desktop.
 
-Run with --exe and a fresh --out directory. The Windows input desktop, system
-cursor and personal profiles are never used.
+Run with --exe and a fresh --out directory. Only the hosted workflow may opt in
+to its input desktop. Every run uses a disposable profile and owned messages.
 """
 
 import argparse
@@ -16,6 +16,7 @@ import sys
 import time
 from types import SimpleNamespace
 
+from caption_paint_live import fixture_environment, require_hosted_interface, wait_for_fixture
 from frame_effects_live import physical_pixels
 from isolated_desktop import run_on_desktop
 from keyboard_nav import GuiThreadInfo, VK_ESCAPE
@@ -283,11 +284,11 @@ class ToolbarProbe(Review):
         info = GuiThreadInfo(size=ctypes.sizeof(GuiThreadInfo))
         focus_within = bool(self.gui(self.thread, ctypes.byref(info)) and info.focus
                             and (info.focus == hwnd or self.is_child(hwnd, info.focus)))
-        # The isolated desktop may have no active focus. The popup HWND is a
-        # valid keyboard target for the same dialog message path in that case.
+        # The popup HWND also reaches the dialog's keyboard message path when
+        # the dialog has no focused control.
         target = info.focus if focus_within else hwnd
         self.browser.stroke(target, VK_ESCAPE, True)
-        return "focused_popup_control" if focus_within else "popup_on_non_input_desktop"
+        return "focused_popup_control" if focus_within else "popup_window"
 
     def sample_dismissal(self, hwnd, result, *, can_fade, interrupt=None):
         started = time.perf_counter()
@@ -438,7 +439,7 @@ class ToolbarProbe(Review):
 
 def run_browser(argv, env, out, desktop, report, tools):
     with physical_pixels(), loopback_fixture() as server, runner.Job(
-        runner.Windows(), argv, env, desktop=desktop
+        runner.Windows(), argv, fixture_environment(env, server), desktop=desktop
     ) as job:
         frame = wait_for("the owned browser frame", lambda: job.main_window("Astra"))
         probe = ToolbarProbe(job, frame, out)
@@ -448,10 +449,8 @@ def run_browser(argv, env, out, desktop, report, tools):
             (other for other in job.browser_windows("Astra", job.pids()) if other != frame), None
         ))
         wait_for("the companion New Tab page", lambda: probe.browser.state(sentinel) == BLANK)
-        url = server.url("one")
-        probe.browser.navigate(sentinel, url)
-        wait_for("the companion fixture to load", lambda: server.beacons("one") and
-                 probe.browser.state(sentinel) == ("Astra Fixture One — Astra", url))
+        job.astra_navigate(sentinel, server.url("one"))
+        wait_for_fixture(probe.browser, sentinel, server, "the companion fixture to load", require_ready=True)
         with server.lock:
             requests = server.documents.copy()
         report["dpi"] = probe.title.dpi
@@ -483,9 +482,6 @@ def run(exe, out, desktop, report):
     profile = runner.disposable_profile()
     try:
         argv, env = runner.browser_command(candidate, profile, (), "fresh")
-        env["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = (
-            "--disable-background-networking --proxy-server=http://127.0.0.1:9 --proxy-bypass-list=127.0.0.1"
-        )
         run_browser(argv, env, out, desktop, report, TOOLS)
         enable_extensions(profile)
         report["extensions_enabled"] = {"positions": {}, "captures": {}}
@@ -498,6 +494,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--hosted-display", action="store_true",
+                        help="Use the input desktop of the verified GitHub Actions candidate VM")
     args = parser.parse_args()
     exe = args.exe.resolve()
     if sys.platform != "win32" or exe.name.lower() != "astra.exe" or not exe.is_file():
@@ -509,7 +507,12 @@ def main():
                   "desktop": "isolated_non_input", "clicks": "owned WM_LBUTTONDOWN/UP at native control coordinates",
                   "taskbar": "Win32 owner and extended styles", "positions": {}, "captures": {}}
     try:
-        run_on_desktop(lambda desktop: run(exe, out, desktop, report))
+        if args.hosted_display:
+            require_hosted_interface(exe, report["sha256"])
+            report["desktop"] = "hosted_input"
+            run(exe, out, None, report)
+        else:
+            run_on_desktop(lambda desktop: run(exe, out, desktop, report))
         if report.get("profile_removed"):
             report["status"] = "passed"
     except (OSError, RuntimeError, sqlite3.Error) as error:

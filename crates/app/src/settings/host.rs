@@ -34,6 +34,7 @@ impl Panel {
         wid: u64,
         tab: u64,
         settings: &Settings,
+        profile: &crate::profiles::Profile,
         start: StartAt,
     ) -> Result<Self, String> {
         let mut template = layout::layout();
@@ -73,6 +74,14 @@ impl Panel {
         };
         if !panel.0.live(hwnd) {
             return Err("Windows could not open the Settings tab.".into());
+        }
+        let identity = if profile.private {
+            "Private window\nTemporary browsing session".to_owned()
+        } else {
+            format!("{}\nLocal profile on this device", profile.name)
+        };
+        unsafe {
+            set_text(hwnd, PROFILE_IDENTITY, &identity);
         }
         panel.select(start);
         Ok(panel)
@@ -164,7 +173,7 @@ impl Panel {
         }
         let (page, focus) = match start {
             StartAt::Appearance => (Page::Appearance, navigation::SEARCH_EDIT),
-            StartAt::Extensions => (Page::Privacy, EXTENSIONS),
+            StartAt::Extensions => (Page::Extensions, EXTENSIONS),
         };
         unsafe { self.0.show_page(hwnd, page, Some(focus)) };
     }
@@ -210,6 +219,7 @@ impl Panel {
                         let controls = self.0.editor.borrow().controls.clone();
                         layout::resize_controls(hwnd, &controls);
                         theme_tiles::refresh(hwnd);
+                        visual::refresh_accent(hwnd);
                     }
                 }
             }
@@ -319,6 +329,28 @@ impl State {
         if read_text(hwnd, SAVE_STATUS) != caption {
             set_text(hwnd, SAVE_STATUS, caption);
         }
+        // Keep the action bar out of the way when there are no edits to commit.
+        // Appearance-only changes commit immediately, without flashing the bar.
+        let show_actions = {
+            let editor = self.editor.borrow();
+            editor
+                .dirty
+                .iter()
+                .chain(editor.pending.iter().flatten())
+                .any(|field| !LIVE_APPEARANCE.contains(field))
+        };
+        let save = GetDlgItem(hwnd, SAVE_CHANGES.into());
+        let was_visible = (GetWindowLongW(save, GWL_STYLE) as u32 & WS_VISIBLE) != 0;
+        if show_actions != was_visible {
+            for id in [SAVE_CHANGES, RESET_EDITS] {
+                ShowWindow(
+                    GetDlgItem(hwnd, id.into()),
+                    if show_actions { SW_SHOWNA } else { SW_HIDE },
+                );
+            }
+            let controls = self.editor.borrow().controls.clone();
+            layout::resize_controls(hwnd, &controls);
+        }
     }
 
     unsafe fn changed(&self, hwnd: HWND, field: u16) {
@@ -398,6 +430,9 @@ impl State {
         let controls = self.editor.borrow().controls.clone();
         let changed_page = self.page.replace(page) != page;
         navigation::select(hwnd, page);
+        if let Some(index) = Page::TABS.iter().position(|(value, _)| *value == page) {
+            send(hwnd, CATEGORY_COMBO, CB_SETCURSEL, index, 0);
+        }
         if changed_page {
             self.focus.set(navigation::SEARCH_EDIT);
             layout::reset_scroll(hwnd);
@@ -471,6 +506,38 @@ impl State {
             return true;
         }
         match (id, u32::from(code)) {
+            (CATEGORY_COMBO, CBN_SELCHANGE) => {
+                let index = send(hwnd, CATEGORY_COMBO, CB_GETCURSEL, 0, 0) as usize;
+                if let Some(&(page, _)) = Page::TABS.get(index) {
+                    navigation::clear_search(hwnd);
+                    self.show_page(hwnd, page, None);
+                }
+            }
+            (JUMP_ZOOM | ACCESS_ZOOM, BN_CLICKED) => self.show_page(hwnd, Page::Appearance, Some(DEFAULT_ZOOM)),
+            (JUMP_TABS, BN_CLICKED) => self.show_page(hwnd, Page::Appearance, Some(VERTICAL)),
+            (JUMP_HOME, BN_CLICKED) => self.show_page(hwnd, Page::Startup, Some(HOME)),
+            (JUMP_WALLPAPER, BN_CLICKED) => self.show_page(hwnd, Page::Appearance, Some(BACKGROUND)),
+            (ACCESS_SHORTCUTS, BN_CLICKED) => self.show_page(hwnd, Page::Shortcuts, Some(COMMANDS)),
+            (PROFILE_MANAGE, BN_CLICKED) => queue(Msg::Act(self.wid.get(), Action::Profiles)),
+            (PROFILE_IMPORT, BN_CLICKED) => queue(Msg::Act(self.wid.get(), Action::Import)),
+            (PASSWORD_MANAGE, BN_CLICKED) => queue(Msg::Act(self.wid.get(), Action::PasswordManagers)),
+            (DOWNLOAD_MANAGE, BN_CLICKED) => queue(Msg::Act(self.wid.get(), Action::Downloads)),
+            (DOWNLOAD_FOLDER, BN_CLICKED) => {
+                if !crate::actions::downloads::surface::open_windows_downloads() {
+                    dialog::info(hwnd, "Downloads", "Windows could not open the Downloads folder.");
+                }
+            }
+            (ABOUT_HELP, BN_CLICKED) => queue(Msg::Act(self.wid.get(), Action::Help)),
+            (ABOUT_UPDATES, BN_CLICKED) => queue(Msg::Act(self.wid.get(), Action::About)),
+            (DEFAULT_ACCENT, BN_CLICKED) => {
+                let default = Settings::default().accent;
+                let changed = self.editor.borrow().settings.accent != default;
+                self.editor.borrow_mut().settings.accent = default;
+                display_accent(hwnd, default);
+                if changed {
+                    self.changed(hwnd, ACCENT);
+                }
+            }
             (SAVE_CHANGES, BN_CLICKED) => self.submit(hwnd, None, false),
             (RESET_EDITS, BN_CLICKED) => self.reset(hwnd),
             (PREVIEW_BACKGROUND, BN_CLICKED) => queue(Msg::Act(self.wid.get(), Action::NewTab)),
@@ -546,7 +613,17 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
             return 0;
         }
         state.hwnd.set(hwnd);
+        Theme::register_settings(hwnd);
         initialize_controls(hwnd);
+        for (_, name) in Page::TABS {
+            send(
+                hwnd,
+                CATEGORY_COMBO,
+                CB_ADDSTRING,
+                0,
+                wide(name).as_ptr() as LPARAM,
+            );
+        }
         let (settings, initial_extensions) = {
             let editor = state.editor.borrow();
             (editor.settings.clone(), editor.initial_extensions)
@@ -556,6 +633,7 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
         ui::controls::use_switches(hwnd);
         navigation::install(hwnd);
         theme_tiles::install(hwnd);
+        action_rows::install(hwnd);
         state.refresh_display(hwnd);
         state.theme.set(Some(Theme::for_window(hwnd)));
         state.status(hwnd);
@@ -569,6 +647,7 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
         return 0;
     }
     if message == WM_NCDESTROY {
+        Theme::forget_settings(hwnd);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         let state = Rc::from_raw(owner);
         state.hwnd.set(null_mut());
@@ -617,6 +696,7 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
         WM_DRAWITEM => {
             if let Some(item) = (lp as *const DRAWITEMSTRUCT).as_ref() {
                 return (navigation::draw(hwnd, item)
+                    || action_rows::draw(item, Theme::for_window(hwnd), GetDpiForWindow(hwnd))
                     || visual::draw_item(hwnd, &state.editor, item))
                     as isize;
             }

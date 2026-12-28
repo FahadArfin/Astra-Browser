@@ -14,6 +14,7 @@ import time
 from urllib.parse import urlsplit
 
 from features import FeatureRun
+from msaa_live import click_main_menu
 from smoke import (
     SmokeFailure,
     VK_CONTROL,
@@ -52,8 +53,11 @@ class MuteRun(FeatureRun):
                 hwnd for hwnd in self.windows() if self.class_name(hwnd) == "#32768"
             ]
 
-        self.browser.post(self.frame, WM_CONTEXTMENU, self.frame, anchor)
-        main = self.wait("owned context menu", lambda: next(iter(menus()), None))
+        if anchor is None:
+            click_main_menu(self.browser, self.frame)
+        else:
+            self.browser.post(self.frame, WM_CONTEXTMENU, self.frame, anchor)
+        main = self.wait("owned Astra menu", lambda: next(iter(menus()), None))
         if submenu is None:
             return main
         self.browser.post(main, WM_CHAR, ord(submenu), 1)
@@ -90,7 +94,7 @@ class MuteRun(FeatureRun):
             raise win_error("ClientToScreen")
         return mouse_coordinates((point.x, point.y))
 
-    def mute(self, anchor, submenu=None):
+    def mute(self, anchor=None, submenu=None):
         menu = self.popup(anchor, submenu)
         self.browser.post(menu, WM_CHAR, ord("m"), 1)
         self.wait("mute menu to close", lambda: menu not in self.windows())
@@ -165,7 +169,7 @@ class MuteRun(FeatureRun):
             )
             self.active_fixture(self.fixture, "two")
             self.observe_mute("same_origin_without_tab_mute", False)
-            self.mute(-1, submenu="p")
+            self.mute(submenu="p")
             self.observe_mute("site_mute", True)
             self.active_fixture(self.fixture, "three")
             self.observe_mute("same_origin_after_navigation", True)

@@ -1,15 +1,24 @@
-//! A frame and all its owned Win32 surfaces share one resolved theme.
+//! A frame and its Win32 surfaces share a resolved theme, with neutral settings colors.
 //! All exported colors here are COLORREFs, including user-defined accents.
 use crate::paint::Palette;
 use model::Settings;
 use std::{cell::RefCell, collections::HashMap};
-use windows_sys::Win32::{
-    Foundation::{COLORREF, HWND},
-    UI::WindowsAndMessaging::{GetAncestor, GA_ROOTOWNER},
+use windows_sys::{
+    core::{w, PCWSTR},
+    Win32::{
+        Foundation::{COLORREF, HWND},
+        UI::WindowsAndMessaging::{
+            GetAncestor, GetPropW, IsChild, RemovePropW, SetPropW, GA_ROOTOWNER,
+        },
+    },
 };
+
+const SETTINGS_PALETTE: PCWSTR = w!("Astra.SettingsPalette");
 
 thread_local! {
     static FRAMES: RefCell<HashMap<HWND, Theme>> = RefCell::new(HashMap::new());
+    static SETTINGS_WINDOWS: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
+    static DEFAULT_SETTINGS: Settings = Settings::default();
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,7 +108,42 @@ impl Theme {
         }
     }
 
-    /// Read the owning browser's palette, including for nested popups or child edits.
+    fn settings_palette(self) -> Self {
+        if self.high {
+            return self;
+        }
+
+        let mut theme = if self.dark {
+            Self {
+                tray: color(0x323232),
+                surface: color(0x3d3d3d),
+                field: color(0x242424),
+                text: color(0xf5f5f5),
+                muted: color(0xd0d0d0),
+                edge: color(0x565656),
+                hover: color(0x494949),
+                selected: color(0x555555),
+                ..self
+            }
+        } else {
+            Self {
+                tray: color(0xf3f3f3),
+                surface: color(0xffffff),
+                field: color(0xf9f9f9),
+                text: color(0x1a1a1a),
+                muted: color(0x565656),
+                edge: color(0xd1d1d1),
+                hover: color(0xebebeb),
+                selected: color(0xe2e2e2),
+                ..self
+            }
+        };
+        theme.hover_text = theme.text;
+        theme.selected_text = theme.text;
+        theme
+    }
+
+    /// Read the owning browser's current palette, applying settings colors to the panel and its children.
     #[expect(
         clippy::not_unsafe_ptr_arg_deref,
         reason = "HWND is an opaque lookup key and never a Rust object pointer"
@@ -112,12 +156,60 @@ impl Theme {
         } else {
             unsafe { GetAncestor(hwnd, GA_ROOTOWNER) }
         };
-        FRAMES
+        let theme = FRAMES
             .with(|frames| {
                 let map = frames.borrow();
                 map.get(&hwnd).or_else(|| map.get(&owner)).copied()
             })
-            .unwrap_or_else(|| Self::from_settings(&Settings::default(), false))
+            .unwrap_or_else(|| {
+                DEFAULT_SETTINGS.with(|settings| Self::from_settings(settings, false))
+            });
+        if !theme.high
+            && !hwnd.is_null()
+            && SETTINGS_WINDOWS.with(|windows| {
+                windows.borrow().iter().copied().any(|panel| {
+                    // SAFETY: These read-only lookups use opaque handles and do not send messages.
+                    // The property belongs to the window instance even if the numeric handle is reused.
+                    unsafe {
+                        (hwnd == panel || IsChild(panel, hwnd) != 0)
+                            && GetPropW(panel, SETTINGS_PALETTE) == panel
+                    }
+                })
+            })
+        {
+            theme.settings_palette()
+        } else {
+            theme
+        }
+    }
+
+    /// Call on the panel's UI thread before installing its themed controls.
+    #[expect(
+        clippy::not_unsafe_ptr_arg_deref,
+        reason = "HWND is an opaque window handle and an identity marker"
+    )]
+    pub fn register_settings(hwnd: HWND) {
+        // SAFETY: SetPropW looks up the opaque handle and stores it as an opaque value.
+        if !hwnd.is_null() && unsafe { SetPropW(hwnd, SETTINGS_PALETTE, hwnd) } != 0 {
+            SETTINGS_WINDOWS.with_borrow_mut(|windows| {
+                if !windows.contains(&hwnd) {
+                    windows.push(hwnd);
+                }
+            });
+        }
+    }
+
+    /// Call during `WM_NCDESTROY` on the same UI thread that registered the panel.
+    #[expect(
+        clippy::not_unsafe_ptr_arg_deref,
+        reason = "HWND is an opaque window handle and never dereferenced"
+    )]
+    pub fn forget_settings(hwnd: HWND) {
+        if !hwnd.is_null() {
+            // SAFETY: RemovePropW looks up the opaque handle and returns the discarded marker.
+            unsafe { RemovePropW(hwnd, SETTINGS_PALETTE) };
+            SETTINGS_WINDOWS.with_borrow_mut(|windows| windows.retain(|&panel| panel != hwnd));
+        }
     }
 
     pub fn register(self, frame: HWND) {
@@ -162,5 +254,46 @@ mod tests {
         let t = Theme::from_palette(p);
         assert_eq!((t.primary, t.primary_text), (t.hover, t.hover_text));
         assert_eq!((t.selected, t.selected_text), (t.hover, t.hover_text));
+        assert_eq!(t.settings_palette(), t);
+    }
+
+    #[test]
+    fn settings_palette_changes_neutrals_and_inherits_frame_accent() {
+        for (mode, tray, surface, field, edge, hover, selected, muted) in [
+            (
+                "dark", 0x323232, 0x3d3d3d, 0x242424, 0x565656, 0x494949, 0x555555, 0xd0d0d0,
+            ),
+            (
+                "light", 0xf3f3f3, 0xffffff, 0xf9f9f9, 0xd1d1d1, 0xebebeb, 0xe2e2e2, 0x565656,
+            ),
+        ] {
+            let settings = Settings {
+                theme: mode.into(),
+                accent: 0x1560df,
+                ..Default::default()
+            };
+            let frame = Theme::from_palette(Palette::new(&settings, false, false));
+            let panel = frame.settings_palette();
+            assert_eq!(panel.dark, frame.dark);
+            assert_eq!(panel.accent, frame.accent);
+            assert_eq!(
+                (panel.primary, panel.primary_text),
+                (frame.primary, frame.primary_text)
+            );
+            assert_eq!(
+                [
+                    panel.tray,
+                    panel.surface,
+                    panel.field,
+                    panel.edge,
+                    panel.hover,
+                    panel.selected,
+                    panel.muted
+                ],
+                [tray, surface, field, edge, hover, selected, muted]
+            );
+            assert_eq!(panel.hover_text, panel.text);
+            assert_eq!(panel.selected_text, panel.text);
+        }
     }
 }

@@ -12,7 +12,8 @@ import time
 
 from isolated_checks import check_desktop
 from smoke import Browser, SmokeFailure, WM_CLOSE, win_error
-from tabflows import WM_CHAR, WM_CONTEXTMENU, fixture_title, loopback_tabs
+from msaa_live import click_main_menu
+from tabflows import WM_CHAR, fixture_title, loopback_tabs
 from wheel_live import IsolatedWheel, close, wait
 
 
@@ -59,7 +60,7 @@ class DeveloperTools:
         return matches[0] if len(matches) == 1 else None
 
     def open_menu_command(self):
-        self.browser.post(self.frame, WM_CONTEXTMENU, self.frame, -1)
+        click_main_menu(self.browser, self.frame)
         menu = self.wait("the owned Astra menu", self.popup)
         self.isolated.window_thread(self.browser, menu)
         self.browser.post(menu, WM_CHAR, ord("o"), 1)  # T&ools

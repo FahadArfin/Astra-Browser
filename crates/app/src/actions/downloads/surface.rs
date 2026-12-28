@@ -156,7 +156,7 @@ impl Drop for HeadingFont {
     }
 }
 
-fn open_windows_downloads() -> bool {
+pub(crate) fn open_windows_downloads() -> bool {
     let mut folder = null_mut();
     // SAFETY: the shell supplies a COM-allocated item ID list for the current
     // user's known folder. Zero selected items opens the folder itself.

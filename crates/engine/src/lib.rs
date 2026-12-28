@@ -10,6 +10,7 @@ mod icons;
 pub mod image_zoom;
 mod launch_policy;
 pub mod media;
+pub mod navigation_history;
 pub mod notification;
 pub mod player;
 pub mod player_frame;

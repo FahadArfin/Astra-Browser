@@ -1,6 +1,8 @@
+mod action_rows;
 mod host;
 mod layout;
 mod navigation;
+mod theme_preview;
 mod theme_tiles;
 mod visual;
 
@@ -41,12 +43,38 @@ const SAVE_STATUS: u16 = 602;
 const THEME: u16 = 110;
 const ACCENT: u16 = 111;
 const PREVIEW_BACKGROUND: u16 = 169;
-const ACCENTS: [(u16, &str, u32); 5] = [
+const PROFILE_MANAGE: u16 = 800;
+const PROFILE_IMPORT: u16 = 801;
+const PASSWORD_MANAGE: u16 = 802;
+const DOWNLOAD_MANAGE: u16 = 803;
+const DOWNLOAD_FOLDER: u16 = 804;
+const ACCESS_ZOOM: u16 = 805;
+const ACCESS_SHORTCUTS: u16 = 806;
+const ABOUT_UPDATES: u16 = 807;
+const ABOUT_HELP: u16 = 808;
+const JUMP_ZOOM: u16 = 810;
+const JUMP_TABS: u16 = 811;
+const JUMP_HOME: u16 = 812;
+const JUMP_WALLPAPER: u16 = 813;
+const DEFAULT_ACCENT: u16 = 814;
+const THEME_PREVIEW: u16 = 832;
+const PROFILE_IDENTITY: u16 = 833;
+const CATEGORY_COMBO: u16 = 716;
+const ACCENTS: [(u16, &str, u32); 14] = [
     (170, "Astra blue", 0x395BD9),
-    (171, "Violet", 0x9055D6),
-    (172, "Rose", 0xD64480),
-    (173, "Amber", 0xE58A32),
+    (180, "Graphite", 0x626C7C),
+    (181, "Ocean", 0x1975BC),
+    (182, "Glacier", 0x4C91B8),
+    (183, "Lagoon", 0x16808A),
     (174, "Jade", 0x0C9379),
+    (184, "Evergreen", 0x338145),
+    (185, "Olive", 0x82862B),
+    (173, "Amber", 0xE58A32),
+    (186, "Coral", 0xD55E41),
+    (187, "Ruby", 0xC3394B),
+    (172, "Rose", 0xD64480),
+    (188, "Plum", 0xAF479B),
+    (171, "Violet", 0x9055D6),
 ];
 const MICA: u16 = 112;
 const VERTICAL: u16 = 113;
@@ -121,34 +149,46 @@ const TRACKING_LEVELS: &[(&str, &str)] = &[
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u16)]
 enum Page {
-    Appearance,
-    Startup,
-    Performance,
-    Privacy,
-    Shortcuts,
-    Filters,
+    Appearance = 700,
+    Startup = 701,
+    Performance = 702,
+    Privacy = 703,
+    Shortcuts = 704,
+    Filters = 705,
+    Profiles = 710,
+    Passwords = 711,
+    Downloads = 712,
+    Accessibility = 713,
+    Extensions = 714,
+    About = 715,
 }
 
 impl Page {
-    const TABS: [(Self, &'static str); 6] = [
+    // Keep control identities independent of reading order, including for UI automation.
+    const TABS: [(Self, &'static str); 12] = [
+        (Self::Profiles, "Profiles"),
+        (Self::Passwords, "Passwords and sign-in"),
+        (Self::Privacy, "Privacy and security"),
         (Self::Appearance, "Appearance"),
-        (Self::Startup, "Startup"),
-        (Self::Performance, "Performance"),
-        (Self::Privacy, "Privacy"),
-        (Self::Shortcuts, "Shortcuts"),
-        (Self::Filters, "Filters"),
+        (Self::Startup, "Start, home and search"),
+        (Self::Downloads, "Downloads"),
+        (Self::Accessibility, "Accessibility"),
+        (Self::Performance, "System and performance"),
+        (Self::Shortcuts, "Keyboard shortcuts"),
+        (Self::Filters, "Content filters"),
+        (Self::Extensions, "Extensions"),
+        (Self::About, "About Astra"),
     ];
-
+    const fn id(self) -> u16 {
+        self as u16
+    }
     fn title(self) -> &'static str {
-        match self {
-            Self::Appearance => "Appearance",
-            Self::Startup => "Startup and search",
-            Self::Performance => "Performance",
-            Self::Privacy => "Privacy and security",
-            Self::Shortcuts => "Keyboard shortcuts",
-            Self::Filters => "Content filters",
-        }
+        Self::TABS
+            .iter()
+            .find(|(page, _)| *page == self)
+            .map_or("Settings", |(_, name)| name)
     }
 }
 

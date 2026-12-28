@@ -481,29 +481,20 @@ impl Navigation {
     }
 
     pub(super) unsafe fn context_menu(&self, hwnd: HWND, layout: &ui::Layout, view: &Snapshot) {
-        let wid = view.window.id;
-        if let Some(Target {
-            action: Action::ToggleGroup(id),
-            ..
-        }) = self.focused.get()
-        {
-            queue(Msg::Act(wid, Action::EditGroup(id)));
+        let Some(target) = self.focused_target(hwnd) else {
             return;
-        }
-        if let Some(Target {
-            action: Action::Select(id) | Action::Close(id),
-            region: Region::Tabs,
-        }) = self.focused.get()
-        {
-            if let Some(r) = self.focus_rect(hwnd, layout, view.settings.vertical) {
-                queue(Msg::At(wid, Action::TabMenu(id), r.left, r.bottom));
-                return;
+        };
+        let wid = view.window.id;
+        match target.action {
+            Action::Back => queue(Msg::NavigationHistory(wid, true)),
+            Action::Forward => queue(Msg::NavigationHistory(wid, false)),
+            Action::ToggleGroup(id) => queue(Msg::Act(wid, Action::EditGroup(id))),
+            Action::Select(id) | Action::Close(id) if target.region == Region::Tabs => {
+                if let Some(r) = self.focus_rect(hwnd, layout, view.settings.vertical) {
+                    queue(Msg::At(wid, Action::TabMenu(id), r.left, r.bottom));
+                }
             }
-        }
-        if let Some((r, _)) = layout.hits.iter().find(|(_, a)| *a == Action::Menu) {
-            queue(Msg::At(wid, Action::Menu, r.right, r.bottom));
-        } else {
-            queue(Msg::Act(wid, Action::Menu));
+            _ => {}
         }
     }
 

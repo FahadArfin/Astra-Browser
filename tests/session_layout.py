@@ -12,6 +12,7 @@ import sqlite3
 from threading import Lock, Thread
 import time
 
+from msaa_live import click_main_menu
 from quick_sleep import TaskRows
 from reclaim_guards import runner, task_rows
 from tab_memory import cells
@@ -154,6 +155,10 @@ class SessionWindow:
             raise RuntimeError(
                 f"Could not post message {message:#x} to an owned window"
             )
+
+    def require_owned(self, window):
+        if self.api.pid(window) != self.job.process.pid or self.job.process.pid not in self.job.pids():
+            raise RuntimeError("The window does not belong to disposable Astra")
 
     def send(self, window, message, wparam=0, lparam=0):
         value = ctypes.c_size_t()
@@ -300,7 +305,7 @@ class SessionWindow:
         self.expect("the tab context menu to close", lambda: not self.window("#32768"))
 
     def tabs_menu(self):
-        self.post(self.frame, WM_CONTEXTMENU, self.frame, -1)
+        click_main_menu(self, self.frame)
         main = self.expect("the main menu", lambda: self.window("#32768"))
         self.post(main, WM_CHAR, ord("t"), 1)  # &Tabs and workspaces
         return self.expect(

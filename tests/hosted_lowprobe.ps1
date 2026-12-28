@@ -204,7 +204,8 @@ try {
             'thread desktop (fixture-name|other-name|error [0-9]{1,10})'
             'thread cpu (kernel-ms [0-9]{1,20} user-ms [0-9]{1,20}|error [0-9]{1,10})'
             'thread windows (frame [01] dialog [01]|error [0-9]{1,10})'
-            'startup dialog title [a-z-]{1,32} message [a-z-]{1,32}'
+            'startup dialog title [a-z-]{1,32} message [a-z-]{1,32} status (none|[a-f0-9]{8})'
+            'startup dialog identity (changed|unreadable) error [0-9]{1,10}'
         ) -join '|') + ')$'
         foreach ($line in $lines) {
             if ($line -cin $diagnostics -or $line -cmatch $diagnosticPattern) {
