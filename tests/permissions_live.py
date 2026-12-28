@@ -108,6 +108,13 @@ addEventListener('load', async () => {
         mark('unsupported');
         return;
     }
+    // A load event can precede the first painted, clickable frame on a cold
+    // desktop. Keep the user-activation assertion and wait for actual layout.
+    if (probe) {
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        const box = probe.getBoundingClientRect();
+        if (!box.width || !box.height) return;
+    }
     mark('ready');
 });
 probe?.addEventListener('click', async event => {
@@ -377,17 +384,24 @@ class PermissionRun(FeatureRun):
     def event(self, case, key):
         return self.fixture.beacons((case, key))
 
-    def load(self, case, *, navigate=True):
+    def load(self, case):
         self.url = self.fixture.origin + self.fixture.prefix + "/" + case
-        if navigate:
-            self.browser.navigate(self.frame, self.url)
+        self.browser.navigate(self.frame, self.url)
 
         def fixture_loaded():
             require(not self.event(case, "insecure"), "The loopback page did not have a secure context")
             return ((self.event(case, "ready") or self.event(case, "unsupported"))
                     and self.browser.state(self.frame) == (f"{TITLE} — Astra", self.url))
 
-        self.wait(f"the loopback {case} document", fixture_loaded)
+        try:
+            self.wait(f"the loopback {case} document", fixture_loaded)
+        except SmokeFailure:
+            if self.args.hosted_foreground:
+                title, url = self.browser.state(self.frame)
+                print(f"Owned {case} fixture GET={self.event(case, 'document_get')} "
+                      f"ready={self.event(case, 'ready')} title={title == TITLE + ' — Astra'} "
+                      f"address={url == self.url}", flush=True)
+            raise
         return bool(self.event(case, "ready"))
 
     def click(self, case):
@@ -574,7 +588,7 @@ class PermissionRun(FeatureRun):
 
     def notification_permission(self, evidence):
         case = "notification"
-        require(self.load(case, navigate=not self.args.hosted_foreground),
+        require(self.load(case),
                 "Notifications did not start in their default permission state")
         evidence["initial_web_permission"] = "default"
         foreground = bind(self.input.user, "GetForegroundWindow", wintypes.HWND)
@@ -754,12 +768,9 @@ ConvertTo-Json -InputObject $result -Compress
             f"--disable-background-networking --proxy-server=http://127.0.0.1:{self.fixture.server_port}"
             " --proxy-bypass-list=127.0.0.1"
         )
-        launch_args = ()
-        if self.args.hosted_foreground and not self.args.hosted_protocol:
-            launch_args = (f"{self.fixture.origin}{self.fixture.prefix}/notification",)
         with patch.dict(os.environ, env, clear=True):
             self.browser = Browser(self.native, self.args.exe, self.profile, self.args.out,
-                                   restore=False, launch_args=launch_args)
+                                   restore=False)
         try:
             self.frame = self.wait("disposable Astra frame", self.first_frame)
             self.input.window_thread(self.browser, self.frame)

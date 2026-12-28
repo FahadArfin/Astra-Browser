@@ -740,7 +740,7 @@ class AddressRun(FeatureRun):
         env = {key: value for key, value in os.environ.items() if not key.upper().startswith("WEBVIEW2_")}
         env["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = (
             "--disable-background-networking "
-            f"--proxy-server=http://127.0.0.1:{self.fixture.server_port}"
+            f"--proxy-server=http://127.0.0.1:{self.fixture.server_port} --proxy-bypass-list=127.0.0.1"
         )
         if self.args.clipboard_ops:
             self.browser = StationBrowser(
@@ -760,7 +760,15 @@ class AddressRun(FeatureRun):
             if self.args.clipboard_ops:
                 self.authorize_clipboard()
             self.browser.navigate(self.frame, self.fixture.url("one"))
-            self.wait("the initial loopback page", lambda: self.fixture.beacons("one"))
+            try:
+                self.wait("the initial loopback page", lambda: self.fixture.beacons("one"))
+            except SmokeFailure:
+                if self.args.hosted_clipboard:
+                    with self.fixture.lock:
+                        gets = self.fixture.documents["one"]
+                    print(f"Address start GET={gets} "
+                          f"address={self.browser.state(self.frame)[1] == self.fixture.url('one')}", flush=True)
+                raise
             self.press(ord("L"), VK_CONTROL)
             thread = self.isolated.window_thread(self.browser, self.frame)
             self.wait("address edit focus", lambda: self.isolated.active_edit(thread, self.frame, self.edit))

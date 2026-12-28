@@ -92,6 +92,8 @@ class VideoFixture(FixtureHandler):
                     self.server.ready["/unvisited"] += 1
             return self.send_error(404)
         title, href = PAGES[path]
+        with self.server.lock:
+            self.server.ready[path + "/document"] += 1
         page = f"""<!doctype html><meta charset="utf-8"><title>{title}</title>
 <style>a {{ position: fixed; inset: 12%; display: grid; place-items: center; }}</style>
 <link rel="icon" href="data:,">
@@ -228,9 +230,17 @@ class LinkCheck:
         title, _ = PAGES[path]
         state = (f"{title} — Astra", f"http://127.0.0.1:{self.fixture.server_port}{path}")
         self.browser.navigate(frame, state[1])
-        self.wait("the loopback link page", lambda: (
-            self.fixture.beacons(path + "/ready") and self.browser.state(frame) == state
-        ))
+        try:
+            self.wait("the loopback link page", lambda: (
+                self.fixture.beacons(path + "/ready") and self.browser.state(frame) == state
+            ))
+        except SmokeFailure:
+            if getattr(self.browser, "hosted_clipboard", False):
+                title_now, address_now = self.browser.state(frame)
+                print(f"Link fixture GET={self.fixture.beacons(path + '/document')} "
+                      f"ready={self.fixture.beacons(path + '/ready')} "
+                      f"title={title_now == state[0]} address={address_now == state[1]}", flush=True)
+            raise
         return state
 
     def choose(self, frame, path, *, invoke=None):
@@ -573,7 +583,7 @@ def main(check_class=LinkCheck):
             env = {key: value for key, value in os.environ.items() if not key.upper().startswith("WEBVIEW2_")}
             env["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = (
                 "--disable-background-networking "
-                f"--proxy-server=http://127.0.0.1:{fixture.server_port}"
+                f"--proxy-server=http://127.0.0.1:{fixture.server_port} --proxy-bypass-list=127.0.0.1"
             )
             if args.clipboard_worker:
                 from address_ops_live import StationBrowser

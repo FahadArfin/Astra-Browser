@@ -195,7 +195,8 @@ class SecureNavigation(FeatureRun):
             with client_for(self, self.frame) as client:
                 for child in client.children():
                     if (client.integer(13, "accRole", child) == ROLE_PUSH_BUTTON
-                            and client.name(child).splitlines() == expected_cue):
+                            and client.name(child) == "Site information"
+                            and client.string(12, "accDescription", child).splitlines() == expected_cue):
                         client.invoke(child)
                         return True
             return False

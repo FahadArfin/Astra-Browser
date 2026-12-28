@@ -174,6 +174,18 @@ def matches_case(case, report, digest):
             and set(captures) == CONTRAST_CAPTURES
             and all(capture["contrast_selected_tab"]["passed"] is True for capture in captures.values())
         )
+    if case == "web_motion_reduced":
+        from web_motion_live import verify_observation
+
+        expected = {"animation_effects": False, "high_contrast": False}
+        rows = report["page_observations"]
+        if report["mode"] != "reduced" or report["require_reduced"] is not True or len(rows) != 1:
+            return False
+        verify_observation(rows[0], reduced=True)
+        return all(report[key] == expected for key in (
+            "preference_before", "preference_before_navigation",
+            "preference_after_observation", "preference_after_exit",
+        ))
     if case != "reduced_motion_live":
         return False
     expected = {"animation_effects": False, "high_contrast": False}
@@ -219,7 +231,9 @@ def main():
     evidence = {"sha256": digest, "commit": os.environ["GITHUB_SHA"], "cases": results}
     try:
         settings = Preferences()
-        for case, contrast_on in (("appearance_contrast", True), ("reduced_motion_live", False)):
+        for case, contrast_on in (
+            ("appearance_contrast", True), ("reduced_motion_live", False), ("web_motion_reduced", False),
+        ):
             record = results[case] = {"status": "failed"}
 
             def probe():
@@ -240,7 +254,7 @@ def main():
     finally:
         (out / "results.json").write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
         print(json.dumps(evidence), flush=True)
-    return int(len(results) != 2 or any(record["status"] != "passed" for record in results.values()))
+    return int(len(results) != 3 or any(record["status"] != "passed" for record in results.values()))
 
 
 if __name__ == "__main__":

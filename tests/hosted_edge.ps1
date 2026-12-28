@@ -146,7 +146,7 @@ try {
         }
     }
 
-    $stage = 'Edge remote network isolation'
+    $stage = 'Windows Firewall profile enforcement for the hosted Edge fixture'
     $profiles = @(Get-NetFirewallProfile -PolicyStore ActiveStore)
     if ($profiles.Count -ne 3 -or ($profiles | Where-Object {
             $_.Enabled -ne 'True' -or $_.AllowLocalFirewallRules -eq 'False'
@@ -157,10 +157,12 @@ try {
     $remote = '0.0.0.0-127.0.0.0', '127.0.0.2-255.255.255.255', '::/0'
     foreach ($program in $edgePrograms) {
         $ruleName = "AstraHostedEdge-$nonce-$($rules.Count)"
+        $stage = 'creating an outbound block for a hosted Edge executable'
         New-NetFirewallRule -Name $ruleName -DisplayName 'Astra hosted Edge fixture' `
             -PolicyStore PersistentStore -Direction Outbound -Action Block -Enabled True -Profile Any `
             -Program $program.FullName -RemoteAddress $remote | Out-Null
         $rules.Add($ruleName)
+        $stage = 'reading back the effective outbound Edge block'
         $rule = Get-NetFirewallRule -Name $ruleName -PolicyStore ActiveStore
         $application = $rule | Get-NetFirewallApplicationFilter
         $address = $rule | Get-NetFirewallAddressFilter
