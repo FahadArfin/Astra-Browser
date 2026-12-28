@@ -15,6 +15,7 @@ import time
 import winreg
 
 from features import GW_OWNER
+from keyboard_nav import GuiThreadInfo
 from msaa_live import require
 from permissions_live import (
     BANNER_TITLE_ID,
@@ -28,7 +29,8 @@ from permissions_live import (
     fixture,
     protocol_unregistered,
 )
-from smoke import SmokeFailure, bind
+from smoke import SmokeFailure, bind, win_error
+from wheel_live import GA_ROOT, Input, MouseInput, WheelInput
 from wizard import disposable_workspace
 
 
@@ -37,6 +39,43 @@ WORKFLOW = f"{REPOSITORY}/.github/workflows/windows-desktop.yml@refs/heads/main"
 EXTERNAL_NOTICE = "Blocked external app launch"
 OBSERVATION_SECONDS = 2
 REGISTRY_VIEWS = (winreg.KEY_WOW64_32KEY, winreg.KEY_WOW64_64KEY)
+MOUSEEVENTF_LEFTDOWN = 0x0002
+MOUSEEVENTF_LEFTUP = 0x0004
+VK_LBUTTON = 0x01
+INPUT_BEACONS = ("pointer-trusted", "pointer-untrusted", "click-inactive", "click-untrusted", "trusted")
+PROTOCOL_BEACONS = {"ready", "stayed", *INPUT_BEACONS}
+PROTOCOL_CHILD = """<!doctype html><meta charset="utf-8"><title>External protocol fixture</title>
+<style>#probe { position:fixed; inset:0; display:grid; place-items:center; }</style>
+<a id="probe" href="__SCHEME__:fixture">Check inert protocol</a>
+<script>
+const mark = name => fetch(location.pathname + '/' + name, {
+  method:'POST', mode:'same-origin', credentials:'omit', cache:'no-store', keepalive:true,
+}).catch(() => {});
+const probe = document.querySelector('#probe');
+addEventListener('load', () => requestAnimationFrame(() => requestAnimationFrame(() => {
+  if (isSecureContext && parent !== window && document.elementFromPoint(innerWidth / 2, innerHeight / 2) === probe)
+    mark('ready');
+})));
+let primaryPress = false;
+let activated = false;
+probe.addEventListener('pointerdown', event => {
+  primaryPress = event.isTrusted && event.isPrimary && event.pointerType === 'mouse' && event.button === 0;
+  mark(primaryPress ? 'pointer-trusted' : 'pointer-untrusted');
+});
+probe.addEventListener('auxclick', event => event.preventDefault());
+probe.addEventListener('click', event => {
+  const primaryClick = primaryPress && event.button === 0 && event.detail === 1;
+  primaryPress = false;
+  if (!event.isTrusted || !primaryClick || activated || !navigator.userActivation?.isActive) {
+    event.preventDefault();
+    mark(event.isTrusted ? 'click-inactive' : 'click-untrusted');
+    return;
+  }
+  activated = true;
+  mark('trusted');
+  setTimeout(() => mark('stayed'), 450);
+});
+</script>"""
 
 
 def hosted(environment):
@@ -71,30 +110,39 @@ class RegisteredProtocolHandler(Handler):
         path = self.fixture_path()
         child = self.server.prefix + "/protocol"
         if path == child:
-            return super().do_GET()
-        if path != self.server.prefix + "/protocol-parent":
-            return self.send_error(404)
-
-        # The child issues the registered navigation. The main document only
-        # embeds that same-origin fixture and never attempts an external URI.
-        body = f"""<!doctype html><meta charset="utf-8"><title>{TITLE}</title>
+            case = "protocol"
+            body = PROTOCOL_CHILD.replace("__SCHEME__", self.server.scheme).encode()
+            policy = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'"
+        elif path == self.server.prefix + "/protocol-parent":
+            case = "protocol-parent"
+            # The child navigates its own frame. Permit only its loopback
+            # document and the dedicated inert scheme in the fixture CSP.
+            body = f"""<!doctype html><meta charset="utf-8"><title>{TITLE}</title>
 <style>iframe {{ position:fixed; inset:0; width:100%; height:100%; border:0; }}</style>
 <iframe src="{child}" title="External protocol fixture"></iframe>""".encode()
+            policy = f"default-src 'none'; style-src 'unsafe-inline'; frame-src 'self' {self.server.scheme}:"
+        else:
+            return self.send_error(404)
         with self.server.lock:
-            self.server.ready[("protocol-parent", "document_get")] += 1
+            self.server.ready[(case, "document_get")] += 1
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-src 'self'")
+        self.send_header("Content-Security-Policy", policy)
+        self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=(), display-capture=()")
         self.end_headers()
         self.wfile.write(body)
 
     def do_POST(self):
-        path, _, _ = self.fixture_path().rpartition("/")
-        if path != self.server.prefix + "/protocol":
+        path, _, event = self.fixture_path().rpartition("/")
+        if (path != self.server.prefix + "/protocol" or event not in PROTOCOL_BEACONS
+                or self.headers.get("Origin") != self.server.origin):
             return self.send_error(404)
-        return super().do_POST()
+        with self.server.lock:
+            self.server.ready[("protocol", event)] += 1
+        self.send_response(204)
+        self.end_headers()
 
 
 @contextmanager
@@ -124,18 +172,28 @@ def registered_marker(root, scheme):
                 created.append(path)
                 for name, value in values:
                     winreg.SetValueEx(key, name, 0, winreg.REG_SZ, value)
-        for view in REGISTRY_VIEWS:
-            with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, scheme, 0, winreg.KEY_READ | view) as key:
-                require(winreg.QueryValueEx(key, "URL Protocol") == ("", winreg.REG_SZ),
-                        "Windows did not expose the fixture as a URL protocol")
-            with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, scheme + r"\shell\open\command", 0,
-                                winreg.KEY_READ | view) as key:
-                require(winreg.QueryValueEx(key, "") == (command, winreg.REG_SZ),
-                        "Windows did not resolve the fixture to the owned marker command")
-        yield marker
+        verify_marker_association(scheme, command)
+        yield marker, command
     finally:
         for path in reversed(created):
             winreg.DeleteKeyEx(winreg.HKEY_CURRENT_USER, path, winreg.KEY_WOW64_64KEY, 0)
+
+
+def verify_marker_association(scheme, command):
+    user_choice = rf"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\{scheme}"
+    for view in REGISTRY_VIEWS:
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, user_choice, 0, winreg.KEY_READ | view):
+                raise SmokeFailure("The marker fixture acquired a separate user association")
+        except FileNotFoundError:
+            pass
+        with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, scheme, 0, winreg.KEY_READ | view) as key:
+            require(winreg.QueryValueEx(key, "URL Protocol") == ("", winreg.REG_SZ),
+                    "Windows did not expose the fixture as a URL protocol")
+        with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, scheme + r"\shell\open\command", 0,
+                            winreg.KEY_READ | view) as key:
+            require(winreg.QueryValueEx(key, "") == (command, winreg.REG_SZ),
+                    "Windows did not resolve the fixture to the owned marker command")
 
 
 def verify_marker_control(scheme, marker):
@@ -164,10 +222,64 @@ def verify_marker_control(scheme, marker):
 
 
 class RegisteredProtocolRun(PermissionRun):
-    def __init__(self, args, server, profile, marker, evidence):
+    def __init__(self, args, server, profile, marker, command, evidence):
         super().__init__(args, server, profile)
         self.marker = marker
+        self.command = command
         self.evidence = evidence
+
+    def click(self, case):
+        target, point = self.wait("owned WebView2 render HWND", lambda: self.input.target(self.browser, self.frame))
+        pids = {self.browser.process.pid, self.native.pid(target)} - {None}
+        before = set(self.windows()) | self.related_windows(pids)
+        pointer = WheelInput()
+        position = (point.x, point.y)
+        previous = pointer.cursor()
+        is_child = bind(self.input.user, "IsChild", wintypes.BOOL, wintypes.HWND, wintypes.HWND)
+        key_state = bind(self.input.user, "GetAsyncKeyState", wintypes.SHORT, ctypes.c_int)
+        verify_marker_association(self.fixture.scheme, self.command)
+        self.browser.require_owned(self.frame)
+        require(pointer.foreground() == self.frame, "The disposable Astra frame lost foreground before input")
+        try:
+            if not pointer.move(*position):
+                raise win_error("SetCursorPos for the hosted protocol fixture")
+            hit = pointer.hit(point)
+            info = GuiThreadInfo(size=ctypes.sizeof(GuiThreadInfo))
+            require(hit and hit != self.frame and pointer.root(hit, GA_ROOT) == self.frame
+                    and (hit == target or is_child(target, hit) or is_child(hit, target))
+                    and pointer.foreground() == self.frame and pointer.cursor() == position
+                    and pointer.gui(0, ctypes.byref(info)) and info.active == self.frame
+                    and not (info.capture or info.menu_owner or info.move_size or key_state(VK_LBUTTON) & 0x8000),
+                    "The pointer is outside the owned WebView2 pane or another window controls input")
+            require(not self.marker.exists()
+                    and not any(self.event(case, beacon) for beacon in (*INPUT_BEACONS, "stayed")),
+                    "The marker or an activation appeared before native input")
+            clicks = (Input * 2)(Input(mouse=MouseInput(flags=MOUSEEVENTF_LEFTDOWN)),
+                                 Input(mouse=MouseInput(flags=MOUSEEVENTF_LEFTUP)))
+            sent = pointer.send(len(clicks), clicks, ctypes.sizeof(Input))
+            if sent != len(clicks):
+                failure = win_error("SendInput for the hosted protocol fixture")
+                if sent == 1:
+                    # Release the injected press if only the first packet was accepted.
+                    release = clicks[1]
+                    if pointer.send(1, ctypes.byref(release), ctypes.sizeof(Input)) != 1:
+                        raise win_error("SendInput release after a partial fixture click") from failure
+                raise failure
+            self.evidence["input_method"] = "Win32 SendInput"
+
+            def trusted_click():
+                require(not self.marker.exists(), "Astra allowed the external marker application to start")
+                require(not any(self.event(case, beacon) for beacon in
+                                ("pointer-untrusted", "click-inactive", "click-untrusted")),
+                        "The protocol fixture rejected the attempted input")
+                return self.event(case, "pointer-trusted") == self.event(case, "trusted") == 1
+
+            self.wait("a trusted pointer click in the protocol subframe", trusted_click)
+        finally:
+            self.evidence["fixture_input"] = {beacon: self.event(case, beacon) for beacon in INPUT_BEACONS}
+            if pointer.cursor() == position and not pointer.move(*previous):
+                raise win_error("Restore the cursor after the hosted protocol fixture")
+        return target, pids, before
 
     def protocol(self):
         case = "protocol"
@@ -180,7 +292,7 @@ class RegisteredProtocolRun(PermissionRun):
         if self.input.foreground() != self.frame:
             self.input.activate(self.frame)
         self.wait("the disposable Astra frame to become foreground", lambda: self.input.foreground() == self.frame)
-        require(not self.marker.exists() and not self.event(case, "trusted") and not self.event(case, "stayed"),
+        require(not self.marker.exists() and not any(self.event(case, beacon) for beacon in (*INPUT_BEACONS, "stayed")),
                 "The marker or an activation appeared before the fixture click")
         target, pids, before = self.click(case)
         self.evidence["trusted_activation"] = True
@@ -269,15 +381,17 @@ def main():
             server.RequestHandlerClass = RegisteredProtocolHandler
             check["origin"] = server.origin
             try:
-                with registered_marker(root, server.scheme) as marker:
+                with registered_marker(root, server.scheme) as (marker, command):
                     check["protocol_was_registered"] = True
                     verify_marker_control(server.scheme, marker)
                     check["marker_control_passed"] = True
                     try:
-                        RegisteredProtocolRun(args, server, root / "profile", marker, check).run(checks)
+                        RegisteredProtocolRun(args, server, root / "profile", marker, command, check).run(checks)
                     finally:
                         check["external_handler_launched"] = marker.exists()
                     require(not check["external_handler_launched"], "The browser attempt created the launch marker")
+                    verify_marker_association(server.scheme, command)
+                    check["marker_association_retained"] = True
                     require(check.get("external_scheme_hook_observed") is True,
                             "The dedicated WebView2 external application veto was not observed")
             finally:

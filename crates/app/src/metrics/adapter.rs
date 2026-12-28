@@ -1,6 +1,7 @@
 //! A single DXGI snapshot on request. Overlay queries use a temporary D3D11 device.
 mod overlays;
 
+use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller;
 use windows::{
     core::Interface,
     Win32::{
@@ -12,9 +13,12 @@ use windows::{
     },
 };
 use windows_sys::Win32::{
-    Foundation::HWND,
-    Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFOEXW, MONITOR_DEFAULTTONULL},
-    UI::WindowsAndMessaging::{IsIconic, IsWindow, IsWindowVisible},
+    Foundation::{HWND, POINT, RECT},
+    Graphics::Gdi::{
+        ClientToScreen, GetMonitorInfoW, MonitorFromRect, MonitorFromWindow,
+        HMONITOR as MonitorHandle, MONITORINFOEXW, MONITOR_DEFAULTTONULL,
+    },
+    UI::WindowsAndMessaging::{GetAncestor, GetClientRect, IsIconic, IsWindowVisible, GA_ROOT},
 };
 
 mod d3d12;
@@ -32,7 +36,10 @@ impl WindowOutput {
     pub(super) fn capture(hwnd: HWND) -> Option<Self> {
         // Select the monitor intersecting most of the invoking browser window.
         // Keep only its identity across the worker boundary.
-        let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) };
+        Self::from_monitor(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) })
+    }
+
+    fn from_monitor(monitor: MonitorHandle) -> Option<Self> {
         if monitor.is_null() {
             return None;
         }
@@ -94,21 +101,62 @@ impl WindowOutput {
     }
 }
 
-/// Sample Windows color mode for the currently visible WebView2 host window.
-/// Read DisplayConfig and DXGI output metadata without opening a graphics device.
-pub(crate) fn window_hdr(hwnd: HWND) -> String {
-    fn capture(hwnd: HWND) -> Option<WindowOutput> {
-        // MonitorFromWindow would use the restored bounds of an iconic window.
-        if unsafe { IsWindow(hwnd) == 0 || IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 } {
-            return None;
-        }
-        WindowOutput::capture(hwnd)
+fn playback_output(controller: &ICoreWebView2Controller) -> Option<WindowOutput> {
+    let mut visible = windows::core::BOOL::default();
+    unsafe { controller.IsVisible(&mut visible) }.ok()?;
+    if !visible.as_bool() {
+        return None;
     }
 
-    let Some(window) = capture(hwnd) else {
-        return "Tab host display at probe • visible monitor unavailable".into();
+    let mut parent = windows::Win32::Foundation::HWND::default();
+    let mut bounds = windows::Win32::Foundation::RECT::default();
+    unsafe {
+        controller.ParentWindow(&mut parent).ok()?;
+        controller.Bounds(&mut bounds).ok()?;
+    }
+    let hwnd = parent.0;
+    let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+    let mut client = RECT::default();
+    if root.is_null()
+        || unsafe { IsIconic(root) } != 0
+        || unsafe { IsWindowVisible(hwnd) } == 0
+        || unsafe { GetClientRect(hwnd, &mut client) } == 0
+    {
+        return None;
+    }
+
+    // WebView2 bounds are relative to the parent client area. Use the visible
+    // pane for monitor selection, including when the browser spans displays.
+    let mut top_left = POINT {
+        x: bounds.left.max(client.left),
+        y: bounds.top.max(client.top),
     };
-    let mut line = "Tab host display at probe • ".to_owned();
+    let mut bottom_right = POINT {
+        x: bounds.right.min(client.right),
+        y: bounds.bottom.min(client.bottom),
+    };
+    if top_left.x >= bottom_right.x
+        || top_left.y >= bottom_right.y
+        || unsafe { ClientToScreen(hwnd, &mut top_left) } == 0
+        || unsafe { ClientToScreen(hwnd, &mut bottom_right) } == 0
+    {
+        return None;
+    }
+    let screen = RECT {
+        left: top_left.x,
+        top: top_left.y,
+        right: bottom_right.x,
+        bottom: bottom_right.y,
+    };
+    WindowOutput::from_monitor(unsafe { MonitorFromRect(&screen, MONITOR_DEFAULTTONULL) })
+}
+
+/// Read Windows color mode for the monitor covering most of the visible WebView.
+pub(crate) fn playback_hdr(controller: &ICoreWebView2Controller) -> String {
+    let Some(window) = playback_output(controller) else {
+        return "WebView display at probe • visible monitor unavailable".into();
+    };
+    let mut line = "WebView display at probe • ".to_owned();
     let (adapter, signal) = if let Some((adapter, desc)) = window.desktop_color() {
         let signal = desktop_signal(desc.ColorSpace);
         line.push_str(&desktop_headline(&desc, 0, signal));
@@ -119,8 +167,8 @@ pub(crate) fn window_hdr(hwnd: HWND) -> String {
         (None, None)
     };
     hdr::Displays::snapshot().append(adapter, &window.device_name, signal, true, &mut line);
-    if capture(hwnd).as_ref() != Some(&window) {
-        return "Tab host display at probe • monitor changed during capture".into();
+    if playback_output(controller).as_ref() != Some(&window) {
+        return "WebView display at probe • monitor changed during capture".into();
     }
     line
 }

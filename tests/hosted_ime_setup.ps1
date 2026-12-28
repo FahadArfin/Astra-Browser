@@ -32,7 +32,9 @@ if (-not $japanese) {
 if ($tip -notin $japanese.InputMethodTips) { $japanese.InputMethodTips.Add($tip) }
 if ($register) { Set-WinUserLanguageList -LanguageList $languages -Force -WarningAction SilentlyContinue }
 
-$confirmed = Get-WinUserLanguageList | Where-Object LanguageTag -eq 'ja-JP' | Select-Object -First 1
+# The cmdlet emits its language list as one object. The variable pipeline enumerates it.
+$confirmedLanguages = Get-WinUserLanguageList
+$confirmed = $confirmedLanguages | Where-Object LanguageTag -eq 'ja-JP' | Select-Object -First 1
 if (-not $confirmed -or $tip -notin $confirmed.InputMethodTips) {
     throw 'Windows did not register the Microsoft Japanese IME for the hosted runner.'
 }

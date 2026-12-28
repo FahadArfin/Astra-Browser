@@ -722,6 +722,7 @@ pub struct Frame {
     pub hwnd: HWND,
     pub edit: HWND,
     pub fullscreen: bool,
+    page_fullscreen: Option<u64>,
     pub(super) dislike_cache: crate::dislikes::Cache,
     before: WINDOWPLACEMENT,
     host: Rc<Host>,
@@ -915,6 +916,7 @@ impl Frame {
                 hwnd,
                 edit,
                 fullscreen: false,
+                page_fullscreen: None,
                 dislike_cache: crate::dislikes::Cache::default(),
                 host,
                 tooltip,
@@ -1071,6 +1073,21 @@ impl Frame {
         }
     }
 
+    pub(super) fn refresh_system_appearance(&self) {
+        if !self.host.refresh_theme.replace(false) {
+            return;
+        }
+        let view = self.host.view.borrow().clone();
+        let Some(view) = view else {
+            return;
+        };
+        unsafe {
+            self.apply_theme(&view.settings);
+            self.apply_backdrop(&view.settings, view.layout.controls[0].0.bottom);
+            InvalidateRect(self.hwnd, null(), 0);
+        }
+    }
+
     unsafe fn apply_theme(&self, settings: &Settings) {
         let dark = i32::from(ui::dark(settings));
         DwmSetWindowAttribute(
@@ -1082,6 +1099,10 @@ impl Frame {
         self.apply_window_corners();
         self.host.colors.set(ui::address_colors(settings));
         InvalidateRect(self.edit, null(), 1);
+        let notice = self.host.notice.get();
+        if !notice.is_null() {
+            InvalidateRect(notice, null(), 0);
+        }
     }
 
     unsafe fn apply_backdrop(&self, settings: &Settings, caption_height: i32) {
@@ -1223,7 +1244,27 @@ impl Frame {
         }
     }
 
+    pub(super) fn page_fullscreen_changed(&mut self, id: u64, on: bool) {
+        if on {
+            if !self.fullscreen {
+                self.toggle_fullscreen();
+                if self.fullscreen {
+                    self.page_fullscreen = Some(id);
+                }
+            }
+        } else if self.page_fullscreen == Some(id) {
+            self.toggle_fullscreen();
+        }
+    }
+
+    pub(super) fn retain_page_fullscreen(&mut self, visible_tab: Option<u64>) {
+        if self.page_fullscreen.is_some() && self.page_fullscreen != visible_tab {
+            self.toggle_fullscreen();
+        }
+    }
+
     pub fn toggle_fullscreen(&mut self) {
+        self.page_fullscreen = None;
         unsafe {
             let flags = NO_REORDER | SWP_FRAMECHANGED;
             if self.fullscreen {
@@ -2317,8 +2358,14 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 state.resize.request(wid, true);
             }
             state.transitions.invalidate_preferences(hwnd, layout);
-            state.refresh_theme.set(true);
-            resize();
+            // Theme and system color changes should keep the open suggestions and
+            // their keyboard selection. A DWM change still needs a resize sync.
+            if !state.refresh_theme.replace(true) {
+                queue(Msg::RefreshAppearance(wid));
+            }
+            if msg == WM_DWMCOMPOSITIONCHANGED {
+                resize();
+            }
             return DefWindowProcW(hwnd, msg, wp, lp);
         }
         WM_MOUSEMOVE if state.caption_pressed.get() != 0 => {

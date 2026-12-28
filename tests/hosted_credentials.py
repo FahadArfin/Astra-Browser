@@ -31,7 +31,7 @@ USERNAME = "astra-fixture@example.invalid"
 PASSWORD = "Astra-Public-Test-Only-42"
 TITLE = "Astra synthetic credential form"
 SEED_WINDOW = "Astra credential seed fixture"
-EVENTS = {"ready", "trusted-submit", "untrusted", "insecure", "matched", "empty", "unexpected"}
+EVENTS = {"ready", "trusted-submit", "complete-shown", "untrusted", "insecure", "matched", "empty", "unexpected"}
 PAGE = f"""<!doctype html><meta charset="utf-8"><title>{TITLE}</title>
 <h1>Synthetic sign-in fixture</h1>
 <form action="/complete" method="post" autocomplete="on">
@@ -68,7 +68,8 @@ document.querySelector('#probe').addEventListener('click', async event => {{
 }}, {{once: true}});
 </script>""".encode("utf-8")
 SUBMISSION = urlencode({"username": USERNAME, "password": PASSWORD}).encode("ascii")
-COMPLETE = b"<!doctype html><meta charset=utf-8><title>Synthetic sign-in complete</title><p>Fixture accepted.</p>"
+COMPLETE = b"""<!doctype html><meta charset=utf-8><title>Synthetic sign-in complete</title>
+<p>Fixture accepted.</p><script>navigator.sendBeacon('/events/complete-shown')</script>"""
 
 
 class Fixture(ThreadingHTTPServer):
@@ -215,48 +216,70 @@ do {
     } catch [Windows.Automation.ElementNotAvailableException] {}
     Start-Sleep -Milliseconds 100
 } while ($timer.ElapsedMilliseconds -lt 4000)
-throw 'The fixture control was unavailable or ambiguous'
+[Console]::Out.WriteLine('Astra UIA diagnostic: The fixture control was unavailable or ambiguous.')
+exit 1
 """
-    return powershell(script.replace("__HWND__", str(hwnd)).replace("__NAME__", name)
-                      .replace("__KIND__", kind)).strip()
+    return run_uia(f"Focus {name}", script.replace("__HWND__", str(hwnd))
+                   .replace("__NAME__", name).replace("__KIND__", kind))
 
 
-def save_prompt(hwnd, browser_pid):
-    # Check only the seed host and fresh, visible windows from its verified WebView2 broker.
+def save_prompt(hwnd, host_pid, browser_pid):
+    # UIA may expose the prompt beneath the host or as a top-level window
+    # owned by the fresh seed process or its WebView2 browser process.
     script = r"""
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 $hostWindow = [Windows.Automation.AutomationElement]::FromHandle([IntPtr]__HWND__)
 $desktop = [Windows.Automation.AutomationElement]::RootElement
-$process = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ProcessIdProperty, [int]__PID__)
+$processProperty = [Windows.Automation.AutomationElement]::ProcessIdProperty
+$knownPids = @([int]__HOST_PID__, [int]__BROWSER_PID__)
 $button = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::Button)
 $descendants = [Windows.Automation.TreeScope]::Descendants
-$walker = [Windows.Automation.TreeWalker]::ControlViewWalker
+$walker = [Windows.Automation.TreeWalker]::RawViewWalker
+$heading = '(?i)^(save (?:this )?password\??|would you like to save (?:this|your) password\??|microsoft edge will save and fill your password\b.*)$'
+$save = @('Save', 'Save password')
+$rootsSeen = 0
+$saveSeen = $false
+$headingSeen = $false
+$invokeExposed = $false
 $timer = [Diagnostics.Stopwatch]::StartNew()
 do {
     $roots = @($hostWindow)
-    foreach ($popup in $desktop.FindAll([Windows.Automation.TreeScope]::Children, $process)) {
-        try {
-            if ($popup.Current.NativeWindowHandle -and -not $popup.Current.IsOffscreen) { $roots += $popup }
-        } catch [Windows.Automation.ElementNotAvailableException] {}
+    foreach ($pidToCheck in $knownPids) {
+        $process = [Windows.Automation.PropertyCondition]::new($processProperty, $pidToCheck)
+        foreach ($popup in $desktop.FindAll([Windows.Automation.TreeScope]::Children, $process)) {
+            try {
+                if ($popup.Current.NativeWindowHandle -and $popup.Current.NativeWindowHandle -ne __HWND__ -and
+                        -not $popup.Current.IsOffscreen) { $roots += $popup }
+            } catch [Windows.Automation.ElementNotAvailableException] {}
+        }
     }
+    $rootsSeen = [Math]::Max($rootsSeen, $roots.Count)
     foreach ($root in $roots) {
         try {
             foreach ($action in $root.FindAll($descendants, $button)) {
                 $control = $action.Current
-                if ($control.IsOffscreen -or -not $control.IsEnabled -or $control.Name -ne 'Save') { continue }
+                if ($control.IsOffscreen -or -not $control.IsEnabled -or $save -notcontains $control.Name) { continue }
+                $saveSeen = $true
                 $group = $walker.GetParent($action)
-                for ($depth = 0; $group -and $depth -lt 6; $depth++) {
+                for ($depth = 0; $group -and $depth -lt 10; $depth++) {
                     $labels = @($group.Current.Name)
                     $child = $walker.GetFirstChild($group)
-                    for ($index = 0; $child -and $index -lt 24; $index++) {
-                        if (-not $child.Current.IsOffscreen) { $labels += $child.Current.Name }
+                    for ($index = 0; $child -and $index -lt 40; $index++) {
+                        if (-not $child.Equals($action) -and -not $child.Current.IsOffscreen) {
+                            $labels += $child.Current.Name
+                        }
                         $child = $walker.GetNextSibling($child)
                     }
-                    if ($labels -contains 'Save password?' -or $labels -contains 'Save password') {
-                        $action.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
-                        Write-Output 'save invoked'
-                        exit
+                    if ($labels -match $heading) {
+                        $headingSeen = $true
+                        $invoke = $null
+                        if ($action.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern, [ref]$invoke)) {
+                            $invokeExposed = $true
+                            $invoke.Invoke()
+                            Write-Output 'save invoked'
+                            exit
+                        }
                     }
                     if ($group.Equals($root)) { break }
                     $group = $walker.GetParent($group)
@@ -266,9 +289,34 @@ do {
     }
     Start-Sleep -Milliseconds 120
 } while ($timer.ElapsedMilliseconds -lt 6500)
-throw 'WebView2 did not expose an accessible Save password prompt for the seeded login'
+[Console]::Out.WriteLine("Astra UIA diagnostic: WebView2 save prompt not invoked. Roots: $rootsSeen. Visible save action: $saveSeen. Nearby prompt heading: $headingSeen. Invoke available: $invokeExposed.")
+exit 1
 """
-    return powershell(script.replace("__HWND__", str(hwnd)).replace("__PID__", str(browser_pid))).strip()
+    return run_uia("Find and invoke the WebView2 save prompt",
+                   script.replace("__HWND__", str(hwnd)).replace("__HOST_PID__", str(host_pid))
+                   .replace("__BROWSER_PID__", str(browser_pid)))
+
+
+def run_uia(operation, script):
+    # Encoded commands can marshal stderr as CLIXML. Emit only fixture-controlled
+    # diagnostics to stdout, without exception messages or UI Automation values.
+    marker = "Astra UIA diagnostic: "
+    wrapper = "try {\n" + script + """
+} catch {
+    [Console]::Out.WriteLine("Astra UIA diagnostic: $($_.Exception.GetType().Name) at script line $($_.InvocationInfo.ScriptLineNumber).")
+    exit 1
+}
+"""
+    try:
+        return powershell(wrapper).strip()
+    except subprocess.TimeoutExpired as error:
+        raise SmokeFailure(f"{operation} timed out.") from error
+    except subprocess.CalledProcessError as error:
+        detail = next(
+            (line.removeprefix(marker) for line in (error.stdout or "").splitlines() if line.startswith(marker)),
+            "UI Automation returned no scoped diagnostic.",
+        )
+        raise SmokeFailure(f"{operation} failed ({error.returncode}). {detail[:220]}") from error
 
 
 def owned_seed_window(native, child):
@@ -313,14 +361,21 @@ def seed(helper, data, out, fixture, keyboard):
             deadline = time.monotonic() + 24
             ready = None
             while time.monotonic() < deadline:
-                require(child.poll() is None, "The credential seeding host exited before readiness")
+                status = child.poll()
+                contents = log.read_text(encoding="utf-8")
+                stages = re.findall(r"(?m)^seed-stage ([a-z-]+)\s*$", contents)
+                stage = stages[-1] if stages else "host startup"
+                require(status is None, f"The credential seeding host exited with code {status} during {stage}.")
                 hwnd = owned_seed_window(native, child)
-                ready = re.search(r"(?m)^ready ([1-9][0-9]*)\s*$", log.read_text(encoding="utf-8"))
+                ready = re.search(r"(?m)^ready ([1-9][0-9]*)\s*$", contents)
                 if hwnd and ready and fixture.snapshot()["ready"] == 1:
                     break
                 time.sleep(0.1)
             else:
-                raise SmokeFailure("The seed window and secure loopback sign-in form did not both become ready")
+                events = fixture.snapshot()
+                raise SmokeFailure(f"The seed form did not become ready at {stage}. Window visible: {bool(hwnd)}. "
+                                   f"Broker announced: {bool(ready)}. Ready events: {events['ready']}. "
+                                   f"Insecure events: {events['insecure']}.")
             keyboard.control(hwnd, "Fixture username", "Edit")
             keyboard.keys(hwnd, text=USERNAME)
             keyboard.control(hwnd, "Fixture password", "Edit")
@@ -331,14 +386,15 @@ def seed(helper, data, out, fixture, keyboard):
             while time.monotonic() < deadline:
                 events = fixture.snapshot()
                 require(not (events["rejected"] or events["untrusted"]), "The fixture rejected the sign-in event")
-                if events["trusted-submit"] == events["submitted"] == 1:
+                if events["trusted-submit"] == events["submitted"] == events["complete-shown"] == 1:
                     break
                 time.sleep(0.1)
             else:
-                raise SmokeFailure("The loopback server did not receive the trusted synthetic sign-in")
+                raise SmokeFailure("The trusted synthetic sign-in or its success document was not observed")
             broker_pid = int(ready[1])
             with broker_lifetime(broker_pid) as broker_closed:
-                require(save_prompt(hwnd, broker_pid) == "save invoked", "WebView2 did not accept the save action")
+                require(save_prompt(hwnd, child.pid, broker_pid) == "save invoked",
+                        "WebView2 did not accept the save action")
                 # Keep the controller alive after Invoke and close its owned host normally.
                 time.sleep(0.8)
                 require(native.pid(hwnd) == child.pid and native.post_message(hwnd, WM_CLOSE, 0, 0),
@@ -403,27 +459,33 @@ def main():
                 "commit": env["GITHUB_SHA"], "checks": {}}
     checks = evidence["checks"]
     try:
+        evidence["stage"] = "hosted input desktop"
         Preferences()  # The hosted foreground session must exist. No settings are changed.
         keyboard = DesktopInput()
         with disposable_workspace() as scratch, loopback() as fixture:
             data = scratch / "credential-profile"
             run = HostedRun(SimpleNamespace(exe=exe, out=out, timeout=10), fixture, data)
+            evidence["stage"] = "fresh Astra profile"
             with run.start(label="initialize"):
                 pass
+            evidence["stage"] = "WebView2 synthetic save"
             seed(helper, data, out, fixture, keyboard)
             checks["seed"] = "WebView2 Save invoked after one trusted loopback submission, then the seeding broker exited."
+            evidence["stage"] = "autofill after restart"
             with run.start(label="before-removal"):
                 run.read_password_tools(PASSWORD_OFF)
                 run.autofill(keyboard, "matched")
                 checks["before_removal"] = "Both synthetic fields matched by autofill after a fresh Astra process start."
+                evidence["stage"] = "Astra password-only removal"
                 run.remove_passwords(accept=True)
                 checks["remove"] = "Astra reported WebView2 completion for the password-only clear."
+            evidence["stage"] = "autofill after removal and restart"
             with run.start(label="after-removal"):
                 run.read_password_tools(PASSWORD_OFF)
                 run.autofill(keyboard, "empty")
                 checks["after_removal"] = "Both fields remained empty after restart and the same trusted autofill probe."
             require(fixture.snapshot()["submitted"] == 1, "The probe unexpectedly submitted a login")
-        evidence["status"] = "passed"
+        evidence.update(status="passed", stage="complete")
     except (OSError, RuntimeError, SmokeFailure, ValueError, subprocess.SubprocessError) as error:
         evidence["reason"] = str(error)
     finally:

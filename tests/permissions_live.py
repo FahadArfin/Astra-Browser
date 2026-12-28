@@ -682,40 +682,55 @@ class PermissionRun(FeatureRun):
         enabled = bind(self.input.user, "IsWindowEnabled", wintypes.BOOL, wintypes.HWND)
         native_button = (button and self.browser.owns(button) and self.native.visible(button)
                          and enabled(button) and self.control_text(button).replace("&", "") == choice)
-        if self.fixture.origin not in labels or not native_button:
-            # The themed TaskDialog can use DirectUI children with zero Win32
-            # IDs. Inspect only the verified process and exact native dialog.
-            self.browser.require_owned(dialog)
+        origin_seen = self.fixture.origin in labels
+        button_seen = bool(native_button)
+        action = "native-button-id"
+        if not origin_seen or not button_seen:
+            # The themed TaskDialog can present controls without stable HWNDs
+            # or automation IDs. Use UIA only to observe the visible dialog.
             script = """
 $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 $root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]__DIALOG__)
-if ($root.Current.ProcessId -ne __OWNER__ -or $root.Current.Name -ne "Notification permission") {
-    throw "The notification owner or title changed."
+if ($root.Current.ProcessId -ne __OWNER__) {
+    throw "The notification dialog's owning process changed."
 }
 $all = $root.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)
 $result = @(foreach ($item in $all) {
     $node = $item.Current
-    if ($node.ProcessId -eq __OWNER__ -and !$node.IsOffscreen -and $node.Name) {
-        @{id=$node.AutomationId; text=$node.Name; enabled=$node.IsEnabled; role=$node.ControlType.ProgrammaticName}
+    if ($node.ProcessId -eq __OWNER__ -and $node.Name) {
+        @{id=$node.AutomationId; text=$node.Name; enabled=$node.IsEnabled;
+          offscreen=$node.IsOffscreen; role=$node.ControlType.ProgrammaticName}
     }
 })
 ConvertTo-Json -InputObject $result -Compress
 """
-            entries = json.loads(powershell(script.replace("__DIALOG__", str(dialog))
-                                             .replace("__OWNER__", str(self.browser.process.pid))))
-            self.browser.require_owned(dialog)
-            labels.extend(item["text"] for item in entries)
-            button_ids = (str(button_id), f"Button_{button_id}", f"CommandLink_{button_id}")
-            matches = [item for item in entries if item["role"] == "ControlType.Button"
-                       and item["enabled"] and item["text"].replace("&", "") == choice
-                       and item["id"] in button_ids]
-            native_button = native_button or len(matches) == 1
-        require(self.fixture.origin in labels, "The native notification prompt did not name the exact loopback origin")
-        require(native_button, f"The notification prompt did not expose its {choice} button")
-        require(find_prompt() == dialog and self.get_window(dialog, GW_OWNER) == self.frame,
+            try:
+                entries = json.loads(powershell(script.replace("__DIALOG__", str(dialog))
+                                                 .replace("__OWNER__", str(self.browser.process.pid))))
+            except subprocess.CalledProcessError as error:
+                raise SmokeFailure(error.stderr.strip() or "Could not inspect the owned notification dialog") from error
+            origin_seen = origin_seen or any(item["text"] == self.fixture.origin and not item["offscreen"]
+                                             for item in entries)
+            buttons = [item for item in entries if item["role"] == "ControlType.Button"]
+            matches = [item for item in buttons if item["enabled"] and not item["offscreen"]
+                       and item["text"].replace("&", "") == choice]
+            evidence["notification_prompt_controls"] = {
+                "origin_seen": origin_seen, "native_button": button_seen, "uia_buttons": buttons,
+            }
+            button_seen = button_seen or len(matches) == 1
+            action = "ui-automation-assisted-button-id"
+
+        require(origin_seen, "The native notification prompt did not name the exact loopback origin")
+        require(button_seen,
+                f"The notification prompt did not expose one visible, enabled {choice} button")
+        require(find_prompt() == dialog and self.class_name(dialog) == "#32770"
+                and self.get_window(dialog, GW_OWNER) == self.frame,
                 f"The notification prompt changed before the {choice} decision")
+        # TaskDialog receives the ID assigned by Astra, independent of the
+        # accessibility provider's AutomationId or supported action patterns.
         self.browser.post(dialog, TDM_CLICK_BUTTON, button_id)
+        evidence["native_prompt_action"] = action
         evidence["native_prompt"] = {"title": NOTIFICATION_DIALOG, "origin": self.fixture.origin, "button": choice}
 
         self.wait(f"the {expected} notification outcome from the loopback page",

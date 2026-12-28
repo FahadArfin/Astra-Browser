@@ -254,7 +254,7 @@ fn playback_statistics(hwnd: HWND, view: &engine::View, document: engine::Docume
             }
             if has_video {
                 summary.push_str("\n\n");
-                summary.push_str(&playback_display(&controller));
+                summary.push_str(&metrics::adapter::playback_hdr(&controller));
             }
             let fallback = summary.clone();
             let inspected = document.clone();
@@ -277,21 +277,6 @@ fn playback_statistics(hwnd: HWND, view: &engine::View, document: engine::Docume
             }
         })));
     });
-}
-
-fn playback_display(controller: &ICoreWebView2Controller) -> String {
-    let mut visible = windows::core::BOOL::default();
-    if unsafe { controller.IsVisible(&mut visible) }.is_err() {
-        return "Tab host display at probe • WebView2 visibility unavailable".into();
-    }
-    if !visible.as_bool() {
-        return "Tab host display at probe • WebView2 controller hidden".into();
-    }
-    let mut parent = windows::Win32::Foundation::HWND::default();
-    if unsafe { controller.ParentWindow(&mut parent) }.is_err() {
-        return "Tab host display at probe • WebView2 parent unavailable".into();
-    }
-    metrics::adapter::window_hdr(parent.0)
 }
 
 fn check(r: windows::core::Result<()>) -> Result<(), String> {

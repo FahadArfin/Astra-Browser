@@ -57,7 +57,7 @@ pub fn dark(s: &Settings) -> bool {
 fn resolve_dark(s: &Settings, high: bool) -> bool {
     if high {
         let color = unsafe { GetSysColor(COLOR_WINDOW) };
-        return ((color & 255) * 114 + ((color >> 8) & 255) * 587 + ((color >> 16) & 255) * 299)
+        return ((color & 255) * 299 + ((color >> 8) & 255) * 587 + ((color >> 16) & 255) * 114)
             < 128000;
     }
     if s.theme.eq_ignore_ascii_case("dark") {
@@ -306,12 +306,17 @@ impl ChromeState<'_> {
         let focus = self.focus_level;
         let focused_width = px(2, dpi).max(1);
         let width = if focus == 0 { 1 } else { focused_width };
+        let accent = if p.high && p.accent == p.field {
+            p.ink
+        } else {
+            p.accent
+        };
         // Fade the extra stroke pixels through the field color. Both renderers
         // retain the native shape and widths at the transition endpoints.
         [
-            Some((r, 18, blend(edge, p.accent, focus))),
+            Some((r, 18, blend(edge, accent, focus))),
             (focused_width > 1 && (1..100).contains(&focus))
-                .then(|| (inset(r, 1, 1), 17, blend(p.field, p.accent, focus))),
+                .then(|| (inset(r, 1, 1), 17, blend(p.field, accent, focus))),
             Some((inset(r, width, width), 17, p.field)),
         ]
         .into_iter()
@@ -1868,8 +1873,14 @@ pub unsafe fn paint(
             if let Some(mut r) = control_focus.filter(|r| overlaps(*r, dirty)) {
                 let margin = canvas.d(1);
                 InflateRect(&mut r, -margin, -margin);
+                let width = canvas.d(2);
                 SetDCBrushColor(dc, rgb(if p.high { p.ink } else { p.accent }));
-                for _ in 0..canvas.d(2) {
+                for stroke in 0..width {
+                    // Two system colors keep the ring distinct on selected,
+                    // hovered and resting control surfaces.
+                    if p.high && stroke == width / 2 {
+                        SetDCBrushColor(dc, rgb(p.field));
+                    }
                     FrameRect(dc, &r, GetStockObject(DC_BRUSH));
                     InflateRect(&mut r, -1, -1);
                 }
@@ -2081,7 +2092,11 @@ fn contrast_chrome_paints_windows_system_colors() {
             "address outline",
             address_x,
             address.top + 1,
-            COLOR_HIGHLIGHT,
+            if colors.accent == colors.field {
+                COLOR_WINDOWTEXT
+            } else {
+                COLOR_HIGHLIGHT
+            },
         ),
         ("address fill", address_x, address.top + 8, COLOR_WINDOW),
         (

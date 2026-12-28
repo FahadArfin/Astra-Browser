@@ -1,6 +1,7 @@
 """Verify timed native chrome paint on an isolated desktop or the hosted foreground."""
 
 import argparse
+from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes as w
 import hashlib
@@ -50,6 +51,54 @@ def hosted_candidate(exe):
     )
 
 
+@contextmanager
+def enabled_hosted_animation(exe, observation):
+    """Set the preference around the child lifetime in the disposable runner."""
+    from hosted_display import Preferences, Unavailable, restore_if_changed
+
+    if (sys.platform != "win32" or not hosted_candidate(exe)
+            or os.environ.get("ASTRA_HOSTED_ENABLE_ANIMATION") != "true"):
+        raise Unavailable("Enabling Animation effects requires the opt-in hosted foreground probe")
+    version = sys.getwindowsversion()
+    if version.platform_version[2] != 20348 or version.product_type != 3:
+        raise Unavailable("Enabling Animation effects requires the Windows Server 2022 runner")
+    with exe.open("rb") as executable:
+        digest = hashlib.file_digest(executable, "sha256").hexdigest()
+    if digest != os.environ.get("ASTRA_BUILD_SHA256"):
+        raise Unavailable("The selected binary changed after download")
+    settings = Preferences()
+
+    def preference():
+        return {"animation_effects": settings.animation(), "high_contrast": settings.contrast().enabled}
+
+    previous = preference()
+    observation["before"] = previous
+    observation["restored"] = False
+    if previous["high_contrast"]:
+        # This probe changes only the animation setting. Contrast is an
+        # independent opt-in case with its own verified restoration path.
+        observation.update(after_restore=previous, restored=True)
+        raise Unavailable("Animation verification requires high contrast off")
+
+    expected = {"animation_effects": True, "high_contrast": False}
+    try:
+        if not previous["animation_effects"]:
+            settings.set_animation(True)
+        observation["active"] = preference()
+        if observation["active"] != expected:
+            raise Unavailable("Windows readback did not confirm Animation effects were enabled")
+        yield
+        observation["after_probe"] = preference()
+        if observation["after_probe"] != expected:
+            raise Unavailable("The Windows appearance preference changed during the foreground probe")
+    finally:
+        restore_if_changed(settings.animation, settings.set_animation, previous["animation_effects"])
+        observation["after_restore"] = preference()
+        observation["restored"] = observation["after_restore"] == previous
+        if not observation["restored"]:
+            raise RuntimeError("Windows did not restore the original appearance preferences")
+
+
 class HostedMotionInput(WheelInput):
     def __init__(self):
         super().__init__()
@@ -85,19 +134,19 @@ class HostedMotionInput(WheelInput):
             raise SmokeFailure("Astra lost foreground pointer ownership")
         return point
 
-    def sample_colors(self, probe, strips):
+    @contextmanager
+    def color_sampler(self, probe, strips):
         # Capture only the small patch spanned by the selected strips. The
         # foreground check and hit tests keep samples inside owned chrome.
-        origin_x, origin_y, _, _ = probe.title.bounds(probe.frame)
+        frame_bounds = probe.title.bounds(probe.frame)
+        origin_x, origin_y, _, _ = frame_bounds
         points = [point for strip in strips for point in strip]
         left, top = min(x for x, _ in points), min(y for _, y in points)
         right, bottom = max(x for x, _ in points), max(y for _, y in points)
         width, height = right - left + 1, bottom - top + 1
-        if self.foreground() != probe.frame or not all(
-            self.hit(w.POINT(origin_x + x, origin_y + y)) == probe.frame
-            for x in (left, right) for y in (top, bottom)
-        ):
-            raise SmokeFailure("The chrome paint patch is no longer within the exposed owned frame")
+        corners = [w.POINT(origin_x + x, origin_y + y) for x in (left, right) for y in (top, bottom)]
+        offsets = [[4 * ((y - top) * width + x - left) for x, y in strip] for strip in strips]
+        byte_count = width * height * 4
         native = probe.browser.native
         screen = self.get_dc(None)
         if not screen:
@@ -116,11 +165,28 @@ class HostedMotionInput(WheelInput):
             if not previous or previous == ctypes.c_void_p(-1).value:
                 previous = None
                 raise win_error("SelectObject for hosted screen sample")
-            srccopy = 0x00CC0020
-            if not self.bitblt(dc, 0, 0, width, height, screen, origin_x + left, origin_y + top, srccopy):
-                raise win_error("BitBlt for hosted chrome patch")
-            native.flush()
-            buffer = ctypes.string_at(pixels, width * height * 4)
+
+            def sample():
+                if (probe.title.bounds(probe.frame) != frame_bounds
+                        or self.foreground() != probe.frame
+                        or not all(self.hit(corner) == probe.frame for corner in corners)):
+                    raise SmokeFailure("The chrome paint patch is no longer within the exposed owned frame")
+                srccopy = 0x00CC0020
+                if not self.bitblt(dc, 0, 0, width, height, screen, origin_x + left, origin_y + top, srccopy):
+                    raise win_error("BitBlt for hosted chrome patch")
+                if not native.flush():
+                    raise win_error("GdiFlush for hosted chrome patch")
+                if self.foreground() != probe.frame:
+                    raise SmokeFailure("Astra lost foreground ownership during the screen capture")
+                buffer = ctypes.string_at(pixels, byte_count)
+
+                def rgb(offset):
+                    blue, green, red = buffer[offset:offset + 3]
+                    return red, green, blue
+
+                return [solid_color([rgb(offset) for offset in strip]) for strip in offsets]
+
+            yield sample
         finally:
             if previous:
                 native.select_object(dc, previous)
@@ -129,13 +195,6 @@ class HostedMotionInput(WheelInput):
             if dc:
                 native.delete_dc(dc)
             self.release_dc(None, screen)
-
-        def rgb(x, y):
-            offset = 4 * ((y - top) * width + x - left)
-            blue, green, red = buffer[offset:offset + 3]
-            return red, green, blue
-
-        return [solid_color([rgb(x, y) for x, y in strip]) for strip in strips]
 
     def measure(self, probe, report):
         if self.foreground() != probe.frame:

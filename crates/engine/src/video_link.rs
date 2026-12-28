@@ -14,13 +14,30 @@ pub enum Command {
     EstimatedDislikes(youtube::VideoId),
 }
 
+#[derive(Clone)]
+pub struct MenuStamp {
+    pub document: DocumentStamp,
+    placement: u64,
+}
+
+impl MenuStamp {
+    pub fn is_current(&self) -> bool {
+        self.document.is_current()
+            && self
+                .document
+                .navigation
+                .upgrade()
+                .is_some_and(|navigation| navigation.link_menu_placement.get() == self.placement)
+    }
+}
+
 /// Register once per ordinary view. The callback must enqueue the request and
 /// return so the shell can handle it after the WebView2 callback completes.
 pub fn register(
     view: &View,
     allow_video: bool,
     classic_reddit: fn(&str) -> Option<String>,
-    callback: impl Fn(Command, DocumentStamp) + 'static,
+    callback: impl Fn(Command, MenuStamp) + 'static,
 ) {
     let Ok(core) = view.core.cast::<ICoreWebView2_11>() else {
         return;
@@ -43,9 +60,12 @@ pub fn register(
         let (Some(core), Some(args), Some(current)) = (core, args, navigation.upgrade()) else {
             return Ok(());
         };
-        let stamp = DocumentStamp {
-            navigation: navigation.clone(),
-            revision: current.revision.get(),
+        let stamp = MenuStamp {
+            document: DocumentStamp {
+                navigation: navigation.clone(),
+                revision: current.revision.get(),
+            },
+            placement: current.link_menu_placement.get(),
         };
         if stamp.is_current() {
             let _ =
@@ -61,10 +81,10 @@ pub fn register(
 fn append_link_commands(
     core: &ICoreWebView2,
     args: &ICoreWebView2ContextMenuRequestedEventArgs,
-    stamp: DocumentStamp,
+    stamp: MenuStamp,
     allow_video: bool,
     classic_reddit: fn(&str) -> Option<String>,
-    callback: &Rc<impl Fn(Command, DocumentStamp) + 'static>,
+    callback: &Rc<impl Fn(Command, MenuStamp) + 'static>,
 ) -> Result<()> {
     // WebView2 supplies all menu targets and owns the menu display on this STA.
     unsafe {
@@ -189,8 +209,8 @@ fn insert_command(
     index: u32,
     label: PCWSTR,
     action: Command,
-    stamp: DocumentStamp,
-    callback: &Rc<impl Fn(Command, DocumentStamp) + 'static>,
+    stamp: MenuStamp,
+    callback: &Rc<impl Fn(Command, MenuStamp) + 'static>,
 ) -> Result<()> {
     unsafe {
         let command =
@@ -211,5 +231,27 @@ fn insert_command(
         let mut token = 0;
         command.add_CustomItemSelected(&selected, &mut token)?;
         menu.InsertValueAtIndex(index, &command)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn moving_the_view_invalidates_the_menu_without_invalidating_its_document() {
+        let navigation = Rc::new(crate::Navigation::default());
+        let stamp = MenuStamp {
+            document: DocumentStamp {
+                navigation: Rc::downgrade(&navigation),
+                revision: navigation.revision.get(),
+            },
+            placement: navigation.link_menu_placement.get(),
+        };
+        assert!(stamp.is_current());
+
+        navigation.link_menu_placement.set(2);
+        assert!(stamp.document.is_current());
+        assert!(!stamp.is_current());
     }
 }

@@ -54,6 +54,7 @@ INPUT_KEYBOARD = 1
 KEYEVENTF_EXTENDEDKEY = 1
 KEYEVENTF_KEYUP = 2
 VK_INSERT = 0x2D
+WM_QUIT = 0x0012
 
 
 def candidate():
@@ -150,7 +151,7 @@ def read_log(path):
 
 
 @contextmanager
-def nvda(directory, user):
+def nvda(directory, runtime, user):
     import winreg
 
     find_window = bind(user, "FindWindowW", w.HWND, w.LPCWSTR, w.LPCWSTR)
@@ -164,18 +165,18 @@ def nvda(directory, user):
             raise SmokeFailure("The hosted desktop already has NVDA registered with Windows")
     except FileNotFoundError:
         pass
-    launcher = directory / "nvda-launcher.exe"
+    launcher = runtime / "nvda-launcher.exe"
     with urlopen(NVDA_URL, timeout=30) as response, launcher.open("wb") as download:
         shutil.copyfileobj(response, download)
     with launcher.open("rb") as binary:
         if hashlib.file_digest(binary, "sha256").hexdigest() != NVDA_DIGEST:
             raise SmokeFailure("The NV Access launcher checksum did not match")
 
-    portable = directory / "nvda"
+    portable = runtime / "nvda"
     config = directory / "nvda-config"
     config.mkdir()
     (config / "nvda.ini").write_text(NVDA_CONFIG, encoding="utf-8")
-    env = {**os.environ, "TEMP": str(directory), "TMP": str(directory)}
+    env = {**os.environ, "TEMP": str(runtime), "TMP": str(runtime)}
     shared = ["--minimal", "--no-sr-flag", "--disable-addons", "--lang=en", "-c", str(config)]
     setup = [str(launcher), *shared, "--create-portable-silent", "--portable-path", str(portable),
              "-f", str(directory / "nvda-setup.log")]
@@ -186,10 +187,16 @@ def nvda(directory, user):
     log = directory / "nvda.log"
     command = [str(portable / "nvda.exe"), *shared, "-l", "12", "-f", str(log)]
     with launch_desktop_job(command, env, None) as process:
-        yield process, log
+        try:
+            yield process, log
+        finally:
+            window = find_window("wxWindowClassNR", "NVDA")
+            if window and process.post_owned(window, WM_QUIT):
+                job_exit_code(process, 4000)
 
 
-def exercise(smoke, process, log, user, evidence):
+def exercise(smoke, process, log, user, report):
+    evidence = report["speech"]
     smoke.start(restore=False)
     frame, = smoke.wait("one Astra window", lambda: smoke.window_count(1))
     smoke.blank_tab(frame)
@@ -247,12 +254,17 @@ def exercise(smoke, process, log, user, evidence):
     if keyboard.focus() != frame:
         raise SmokeFailure("Selecting a focused tab moved keyboard focus out of the tab strip")
     # Extended Insert+Tab asks NVDA itself to report its current focus object.
-    announce("focus_after_tab_activation", VK_TAB, VK_INSERT, words=("Astra Fixture One", "tab"))
+    announce("focus_after_tab_activation", VK_TAB, VK_INSERT,
+             words=("Astra Fixture One", "tab", "focused", "selected"))
+    report["retained_tab_focus"] = True
+
+    def document_has_focus():
+        focused = keyboard.focus()
+        return focused and focused != address and keyboard.is_child(frame, focused)
 
     mark = len(read_log(log))
     keyboard.key(VK_F6)
-    smoke.wait("keyboard focus to enter the selected WebView",
-               lambda: (focused := keyboard.focus()) != address and keyboard.is_child(frame, focused))
+    smoke.wait("keyboard focus to enter the selected WebView", document_has_focus)
     # Some WebView2 versions report the first focusable target at entry.
     link = ("Open fixture two", "link")
     deadline = time.monotonic() + 0.75
@@ -261,9 +273,14 @@ def exercise(smoke, process, log, user, evidence):
     if not matching_speech(mark, link):
         keyboard.key(VK_TAB)
     speech_since(mark, "webview_link", *link)
+    if not document_has_focus() or not smoke.has_page(frame, "one"):
+        raise SmokeFailure("Enter requires Fixture One to be selected with focus inside its WebView")
     before = smoke.server.beacons("two")
     keyboard.key(VK_RETURN)
     smoke.page(frame, "two", before)
+    if job_exit_code(process, 0) is not None:
+        raise SmokeFailure("NVDA exited before Enter navigation completed")
+    report["link_navigation"] = True
 
 
 def main():
@@ -276,20 +293,36 @@ def main():
         "nvda_version": NVDA_VERSION, "nvda_launcher_sha256": NVDA_DIGEST,
         "status": "failed", "speech": {},
     }
+    runtime_path = None
+    functional_failure = None
     try:
-        with tempfile.TemporaryDirectory(prefix="astra-nvda-") as directory, loopback_fixture() as server:
+        # Windows can keep NVDA's accessibility proxy DLL mapped after the reader
+        # exits. Confine those binaries to the disposable VM's temporary storage.
+        with (
+            tempfile.TemporaryDirectory(prefix="astra-nvda-") as directory,
+            tempfile.TemporaryDirectory(prefix="astra-nvda-runtime-", ignore_cleanup_errors=True) as runtime,
+            loopback_fixture() as server,
+        ):
             temp = Path(directory).resolve()
+            runtime_path = Path(runtime).resolve()
             smoke = Smoke(SimpleNamespace(exe=exe, out=temp, timeout=12), temp / "astra-profile", server)
-            with nvda(temp, user) as (process, log):
+            with nvda(temp, runtime_path, user) as (process, log):
                 try:
-                    exercise(smoke, process, log, user, report["speech"])
+                    exercise(smoke, process, log, user, report)
+                except (OSError, RuntimeError, ValueError) as error:
+                    functional_failure = error
+                    raise
                 finally:
                     if smoke.browser:
                         smoke.browser.cleanup()
-        report.update(status="passed", link_navigation=True, retained_tab_focus=True)
+        report["status"] = "passed"
     except (OSError, RuntimeError, ValueError) as error:
-        report["failure"] = str(error)
+        report["failure"] = str(functional_failure if functional_failure is not None else error)
+        if functional_failure is not None and error is not functional_failure:
+            report["cleanup_failure"] = str(error)
     finally:
+        if runtime_path is not None:
+            report["nvda_runtime_removed"] = not runtime_path.exists()
         (output / "results.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
         print(json.dumps(report), flush=True)
     return int(report["status"] != "passed")

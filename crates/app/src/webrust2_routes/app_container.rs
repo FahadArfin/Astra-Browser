@@ -46,7 +46,7 @@ const SID_WORDS: usize = (SECURITY_MAX_SID_SIZE as usize).div_ceil(size_of::<usi
 pub(super) struct Session {
     stage: Stage,
     profile: Profile,
-    data: PathBuf,
+    local_app_data: PathBuf,
     capability: Box<[usize; SID_WORDS]>,
 }
 
@@ -90,11 +90,16 @@ impl Session {
         let sid = sid_string(profile.sid)?;
         let data = profile.data_path(&sid)?;
         fs::create_dir_all(data.join("Temp"))?;
-        let stage = Stage::create(&name, &sid)?;
+        let stage_parent = runtime::local_temp()
+            .ok_or_else(|| io::Error::other("Missing local temporary folder for Servo"))?;
+        let local_app_data = stage_parent
+            .parent()
+            .ok_or_else(|| io::Error::other("Missing local application data folder for Servo"))?;
+        let stage = Stage::create(&stage_parent, &name, &sid)?;
         Ok(Self {
             stage,
             profile,
-            data,
+            local_app_data: local_app_data.to_owned(),
             capability,
         })
     }
@@ -104,9 +109,11 @@ impl Session {
     }
 
     pub(super) fn configure(&self, command: &mut Command) {
-        let temp = self.data.join("Temp");
+        // CreateProcess redirects these values under this AppContainer's AC
+        // directory. Supply trusted, ordinary paths so Windows scopes them once.
+        let temp = self.local_app_data.join("Temp");
         command
-            .env("LOCALAPPDATA", &self.data)
+            .env("LOCALAPPDATA", &self.local_app_data)
             .env("TMP", &temp)
             .env("TEMP", &temp);
     }
@@ -260,10 +267,8 @@ impl Drop for Profile {
 struct Stage(PathBuf);
 
 impl Stage {
-    fn create(name: &str, package_sid: &str) -> io::Result<Self> {
-        let parent = runtime::local_temp()
-            .ok_or_else(|| io::Error::other("Missing local temporary folder for Servo"))?;
-        let parents = runtime::lock_installation(&parent)?;
+    fn create(parent: &Path, name: &str, package_sid: &str) -> io::Result<Self> {
+        let parents = runtime::lock_installation(parent)?;
         let directory = parents
             .last()
             .ok_or_else(|| io::Error::other("Missing Servo staging parent"))?;

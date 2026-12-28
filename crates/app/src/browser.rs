@@ -278,6 +278,12 @@ impl App {
             // Resume before publishing the native tab strip. A controller call
             // can service WM_PRINTCLIENT or WM_PAINT while this sync is running.
             if !minimized {
+                let visible_tab = self
+                    .live
+                    .contains_key(&w.active)
+                    .then_some(w.active)
+                    .filter(|id| presentation.is_none_or(|(floating, _, _)| floating != *id));
+                frame.retain_page_fullscreen(visible_tab);
                 for t in w.tabs.iter_mut().filter(|t| {
                     t.sleeping
                         && (t.id == w.active
@@ -929,9 +935,8 @@ impl App {
                 let result = view
                     .update_preferences(&self.state.settings)
                     .map_err(|_| "Could not activate this tab’s content filters.")
-                    .and_then(|_| unsafe {
-                        view.controller
-                            .SetParentWindow(Parent(hwnd))
+                    .and_then(|_| {
+                        view.set_parent_window(Parent(hwnd))
                             .map_err(|_| "Unable to attach this page to its window.")
                     })
                     .and_then(|_| unsafe {
@@ -1069,11 +1074,19 @@ impl App {
                 }
             }
             Fullscreen(id, on) => {
-                if let Some(wid) = session.window_for_tab(id) {
-                    let f = self.frames.get_mut(&wid).unwrap();
-                    if session.window(wid).unwrap().active == id && f.fullscreen != on {
-                        f.toggle_fullscreen();
-                    }
+                let Some(wid) = session.window_for_tab(id) else {
+                    return Ok(());
+                };
+                let Some(frame) = self.frames.get_mut(&wid) else {
+                    return Ok(());
+                };
+                let active_in_frame = session.window(wid).is_some_and(|w| w.active == id)
+                    && self
+                        .live
+                        .get(&id)
+                        .is_some_and(|live| live.shown && live.parent == frame.hwnd);
+                if !on || active_in_frame {
+                    frame.page_fullscreen_changed(id, on);
                 }
             }
             DownloadWarning(id, warning) => {
@@ -1196,7 +1209,7 @@ impl App {
                                 id,
                                 video,
                                 &frame.dislike_cache,
-                                &stamp,
+                                &stamp.document,
                             );
                         }
                     }
@@ -1230,6 +1243,13 @@ impl App {
                 self.dirty = true;
                 self.sync()?;
                 self.focus_view(wid);
+                return Ok(());
+            }
+            Msg::RefreshAppearance(wid) => {
+                if let Some(frame) = self.frames.get(&wid) {
+                    frame.refresh_system_appearance();
+                    self.popup.set_theme(&self.state.settings);
+                }
                 return Ok(());
             }
             Msg::Resize(wid) => {

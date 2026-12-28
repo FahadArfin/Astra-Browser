@@ -92,21 +92,26 @@ fn document(uri: &str) -> Option<&'static str> {
     .then_some(PAGE)
 }
 
+pub(in super::super) fn prepare(view: &View) -> Result<(), String> {
+    install_https_fixture(view, FILTER, document)
+        .map_err(|error| format!("Serve the local RES fixture: {error}"))?;
+    // Set a viewport for selection and drawing while the parent window
+    // remains hidden. All calls belong to the disposable worker's STA.
+    unsafe {
+        view.controller.SetBounds(RECT {
+            left: 0,
+            top: 0,
+            right: 600,
+            bottom: 400,
+        })
+    }
+    .map_err(|error| format!("Size the local RES fixture: {error}"))?;
+    Ok(())
+}
+
 pub(super) fn check(view: &View, visit: Visit, deadline: Instant) -> Result<(), String> {
     if matches!(visit, Visit::Baseline) {
-        install_https_fixture(view, FILTER, document)
-            .map_err(|error| format!("Serve the local RES fixture: {error}"))?;
-        // Set a viewport for selection and drawing while the parent window
-        // remains hidden. All calls belong to the disposable worker's STA.
-        unsafe {
-            view.controller.SetBounds(RECT {
-                left: 0,
-                top: 0,
-                right: 600,
-                bottom: 400,
-            })
-        }
-        .map_err(|error| format!("Size the local RES fixture: {error}"))?;
+        prepare(view)?;
     }
     if visit.active() {
         load_fixture(view, visit.route(), NAVBAR, deadline)?;
@@ -229,11 +234,8 @@ pub(in super::super) fn check_options(
     reopen: impl FnOnce(Instant) -> Result<Panel, String>,
     deadline: Instant,
 ) -> Result<(), String> {
-    let url = pages
-        .extension_url(id, PageKind::Options)
-        .ok_or("RES has no reviewed options page.")?;
-    let url = serde_json::to_string(&url).map_err(|error| error.to_string())?;
-    change_keyboard_setting(&panel, &url, true, deadline)?;
+    let url = options_url(id, pages)?;
+    change_module_setting(&panel, &url, "keyboardNav", true, deadline)?;
     drop(panel);
 
     load_fixture(view, KEYBOARD_OFF, NAVBAR, deadline)?;
@@ -241,7 +243,7 @@ pub(in super::super) fn check_options(
     println!("Verified RES options disabled the J shortcut on a fresh document.");
 
     let panel = reopen(deadline.min(Instant::now() + CHECK_TIMEOUT))?;
-    change_keyboard_setting(&panel, &url, false, deadline)?;
+    change_module_setting(&panel, &url, "keyboardNav", false, deadline)?;
     drop(panel);
     load_fixture(view, KEYBOARD_RESTORED, NAVBAR, deadline)?;
     verify_selection(view, KEYBOARD_RESTORED, true, deadline)?;
@@ -251,30 +253,100 @@ pub(in super::super) fn check_options(
     Ok(())
 }
 
-fn change_keyboard_setting(
+fn options_url(id: &str, pages: &Pages) -> Result<String, String> {
+    let url = pages
+        .extension_url(id, PageKind::Options)
+        .ok_or("RES has no reviewed options page.")?;
+    serde_json::to_string(&url).map_err(|error| error.to_string())
+}
+
+pub(in super::super) fn disable_keyboard_for_restart(
+    view: &View,
+    panel: Panel,
+    id: &str,
+    pages: &Pages,
+    deadline: Instant,
+) -> Result<(), String> {
+    let url = options_url(id, pages)?;
+    change_module_setting(&panel, &url, "keyboardNav", true, deadline)?;
+    drop(panel);
+    check_keyboard_fixture(view, KEYBOARD_OFF, id, false, deadline)?;
+    println!("Verified RES saved keyboard navigation off and left J unhandled before shutdown.");
+    Ok(())
+}
+
+pub(in super::super) fn verify_keyboard_after_restart(
+    view: &View,
+    panel: Panel,
+    id: &str,
+    pages: &Pages,
+    deadline: Instant,
+) -> Result<(), String> {
+    let url = options_url(id, pages)?;
+    select_module_setting(&panel, &url, "keyboardNav", deadline)?;
+    read_module_setting(&panel, &url, "keyboardNav", false, deadline)?;
+    check_keyboard_fixture(view, KEYBOARD_OFF, id, false, deadline)?;
+    println!("Verified RES reopened with keyboard navigation off and left J unhandled.");
+
+    change_module_setting(&panel, &url, "keyboardNav", false, deadline)?;
+    drop(panel);
+    check_keyboard_fixture(view, KEYBOARD_RESTORED, id, true, deadline)?;
+    println!("Verified RES restored keyboard navigation through its options after restart.");
+    Ok(())
+}
+
+fn check_keyboard_fixture(
+    view: &View,
+    phase: &str,
+    id: &str,
+    enabled: bool,
+    deadline: Instant,
+) -> Result<(), String> {
+    let id = serde_json::to_string(id).map_err(|error| error.to_string())?;
+    let check = format!(
+        r#"return document.getElementById("RESConsoleVersion")?.dataset.id === {id} &&
+            (() => {{ {NAVBAR} }})();"#,
+    );
+    load_fixture(view, phase, &check, deadline)?;
+    verify_selection(view, phase, enabled, deadline)
+}
+
+fn select_module_setting(
     panel: &Panel,
     url: &str,
-    previously_enabled: bool,
+    module: &str,
     deadline: Instant,
 ) -> Result<(), String> {
     let select = format!(
         r##"(() => {{
             if (location.href.split("#")[0] !== {url}) return false;
-            const link = document.querySelector('.moduleButton[data-module="keyboardNav"]');
+            const link = document.querySelector('.moduleButton[data-module="{module}"]');
             if (!link) return false;
             if (!link.classList.contains("active")) link.click();
-            return location.hash === "#res:settings/keyboardNav" &&
+            return location.hash === "#res:settings/{module}" &&
                 link.classList.contains("active") && !!document.querySelector(".moduleToggle");
         }})()"##,
     );
-    let execute = |script: &HSTRING, handler: &ICoreWebView2ExecuteScriptCompletedHandler| {
-        panel.execute_diagnostic_script(script, handler)
-    };
-    poll(&select, "open RES keyboard settings", deadline, execute)?;
+    poll(
+        &select,
+        "open the RES module settings",
+        deadline,
+        |script, handler| panel.execute_diagnostic_script(script, handler),
+    )
+}
+
+pub(in super::super) fn change_module_setting(
+    panel: &Panel,
+    url: &str,
+    module: &str,
+    previously_enabled: bool,
+    deadline: Instant,
+) -> Result<(), String> {
+    select_module_setting(panel, url, module, deadline)?;
     let change = format!(
         r##"(() => {{
             if (location.href.split("#")[0] !== {url} ||
-                location.hash !== "#res:settings/keyboardNav") return false;
+                location.hash !== "#res:settings/{module}") return false;
             const toggle = document.querySelector(".moduleToggle");
             if (!toggle || toggle.classList.contains("enabled") !== {previously_enabled}) return false;
             toggle.click();
@@ -283,34 +355,44 @@ fn change_keyboard_setting(
     );
     poll(
         &change,
-        "change the RES keyboard setting",
+        "change the RES module setting",
         deadline,
-        execute,
+        |script, handler| panel.execute_diagnostic_script(script, handler),
     )?;
-    let changed = format!(
+    read_module_setting(panel, url, module, !previously_enabled, deadline)
+}
+
+fn read_module_setting(
+    panel: &Panel,
+    url: &str,
+    module: &str,
+    enabled: bool,
+    deadline: Instant,
+) -> Result<(), String> {
+    let check = format!(
         r##"(() => {{
             if (location.href.split("#")[0] !== {url} ||
-                location.hash !== "#res:settings/keyboardNav" ||
+                location.hash !== "#res:settings/{module}" ||
                 document.querySelector(".moduleToggle")?.classList.contains("enabled") !== {enabled} ||
                 !globalThis.chrome?.storage?.local) return false;
-            const state = window.__astraResKeyboardCheck ??= {{ pending: false, persisted: false }};
+            const checks = window.__astraResModuleChecks ??= Object.create(null);
+            const state = checks["{module}:{enabled}"] ??= {{ pending: false, persisted: false }};
             if (!state.pending && !state.persisted) {{
                 state.pending = true;
                 chrome.storage.local.get("RES.modulePrefs", record => {{
                     state.persisted = !chrome.runtime.lastError &&
-                        record?.["RES.modulePrefs"]?.keyboardNav === {enabled};
+                        record?.["RES.modulePrefs"]?.["{module}"] === {enabled};
                     state.pending = false;
                 }});
             }}
             return state.persisted;
         }})()"##,
-        enabled = !previously_enabled,
     );
     poll(
-        &changed,
-        "read the persisted RES keyboard setting",
+        &check,
+        "read the persisted RES module setting",
         deadline,
-        execute,
+        |script, handler| panel.execute_diagnostic_script(script, handler),
     )
 }
 
@@ -335,7 +417,7 @@ fn poll_page(
     })
 }
 
-fn poll(
+pub(in super::super) fn poll(
     script: &str,
     detail: &str,
     deadline: Instant,

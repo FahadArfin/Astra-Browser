@@ -214,11 +214,11 @@ class SmartScreenRun(OriginRun):
         finally:
             self.browser.cleanup()
         require(self.browser.process.returncode == 0, "Astra did not close the demo cleanly")
-        return {"url": url, "observation": observation}
+        return {"url": url, **observation}
 
     def wait_for_demo(self, name, url, reason):
         deadline = time.monotonic() + 12
-        observation = "warning_not_observed"
+        observation = {"observation": "warning_not_observed"}
         while time.monotonic() < deadline:
             self.browser.ensure_running()
             state = self.browser.state(self.frame)
@@ -226,9 +226,9 @@ class SmartScreenRun(OriginRun):
                 view = accessibility(self.frame, self.browser.process.pid, timeout=2)
                 if self.browser.state(self.frame) == state:
                     result = classify_demo(name, reason, state[0], view)
-                    if result == "warning_observed":
+                    if result and result["observation"] == "warning_observed":
                         return result
-                    if result == "demo_content_observed":
+                    if result:
                         observation = result
             time.sleep(0.2)
         return observation
@@ -237,21 +237,24 @@ class SmartScreenRun(OriginRun):
 def classify_demo(name, reason, caption, view):
     titles = view.get("titles", [])
     if len(titles) != 1:
-        return "warning_not_observed"
+        return None
     title = titles[0].casefold()
     nodes = view["nodes"]
     names = {node["name"].casefold() for node in nodes}
     if title == f"demonstration {name} website" and f"this is a demonstration {name} website" in names:
-        return "demo_content_observed"
+        return {"observation": "demo_content_observed", "document_title": titles[0]}
 
     captions_match = (caption.casefold().startswith("reported unsafe site")
                       and title.startswith("reported unsafe site"))
     heading = bool(names & {"this site has been reported as unsafe", "this website has been reported as unsafe"})
-    safe_action = any(node["type"] == "ControlType.Button"
-                      and node["name"].casefold() in {"go back", "back to safety"} for node in nodes)
-    if captions_match and heading and safe_action and any(reason in text for text in names):
-        return "warning_observed"
-    return "warning_not_observed"
+    safe_labels = {"close page", "go back", "back to safety"}
+    safe_action = next((node["name"] for node in nodes
+                        if node["type"] == "ControlType.Button" and node["name"].casefold() in safe_labels), None)
+    branding = "microsoft defender smartscreen" in names
+    if captions_match and heading and safe_action and branding and any(reason in text for text in names):
+        return {"observation": "warning_observed", "document_title": titles[0],
+                "safe_action": safe_action, "warning_reason": reason}
+    return None
 
 
 def main():

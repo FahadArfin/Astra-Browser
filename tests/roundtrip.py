@@ -120,6 +120,7 @@ def source_workspace_state(extension_context, window_ids):
                 chrome.tabGroups.query({windowId}),
             ]);
             return {
+                type: browserWindow.type,
                 bounds: [browserWindow.left, browserWindow.top, browserWindow.width, browserWindow.height],
                 state: browserWindow.state,
                 tabs: browserWindow.tabs.map(({id, index, url, active, pinned, groupId, mutedInfo}) => ({
@@ -215,9 +216,10 @@ def export_from_running_source(profile, destination, fixture_urls, home_url, por
                     if source.LABEL not in brands:
                         raise SmokeFailure(f"Expected {source.LABEL} browser identity, found {brands!r}")
                 window_id = load_companion_fixture(worker, fixture_urls)
-                native_address = None
+                native_tab = None
                 if browser == "edge":
-                    native_address = source.open_native_tab(worker, window_id, len(fixture_urls), timeout_ms)
+                    [selected_before_probe] = source_workspace_state(worker, [window_id])
+                    native_tab = source.open_native_tab(worker, window_id, len(fixture_urls), timeout_ms)
                 unselected_id = None
                 if secondary_url:
                     with context.expect_page() as opened:
@@ -226,8 +228,26 @@ def export_from_running_source(profile, destination, fixture_urls, home_url, por
                             secondary_url,
                         )
                     opened.value.wait_for_url(secondary_url, wait_until="load")
+                    if not isinstance(unselected_id, int) or unselected_id == window_id:
+                        raise SmokeFailure("The unselected fixture did not open in a distinct browser window")
                 fixture_window_ids = [window_id] if unselected_id is None else [window_id, unselected_id]
                 original_workspace = source_workspace_state(worker, fixture_window_ids)
+                if unselected_id is not None:
+                    selected, unselected = original_workspace
+                    if (selected["type"] != "normal" or unselected["type"] != "normal"
+                            or [tab["url"] for tab in unselected["tabs"]] != [secondary_url]):
+                        raise SmokeFailure("The two fixture windows did not have their expected identities")
+                if native_tab is not None:
+                    selected = original_workspace[0]
+                    probe_id = native_tab.get("tab_id")
+                    retained = [tab for tab in selected["tabs"] if tab["id"] == probe_id]
+                    if native_tab["status"] == "observed" and (
+                        len(retained) != 1 or retained[0]["url"] != native_tab["address"]
+                    ):
+                        raise SmokeFailure("The observed native Edge tab changed before export")
+                    original_tabs = [tab for tab in selected["tabs"] if tab["id"] != probe_id]
+                    if {**selected, "tabs": original_tabs} != selected_before_probe:
+                        raise SmokeFailure("Preparing the native Edge new tab changed the fixture workspace")
                 origin = worker.url.removesuffix("/background.js")
                 export_url = f"{origin}/export.html#{window_id}"
 
@@ -287,7 +307,10 @@ def export_from_running_source(profile, destination, fixture_urls, home_url, por
                     "suggested_filename": download.suggested_filename,
                     "offered_source_windows": offered_window_count,
                     "source_workspace_unchanged_after_export": True,
-                    **({"native_edge_source_address": native_address} if native_address else {}),
+                    **({
+                        "native_edge_tab_status": native_tab["status"],
+                        "native_edge_source_address": native_tab.get("address"),
+                    } if native_tab else {}),
                 }
                 yield metadata, page, verify_source_workspace
     except PlaywrightError as error:
@@ -313,7 +336,7 @@ def verify_zoom(value, description):
         raise SmokeFailure(f"{description} mismatch. Expected {TEST_DEFAULT_ZOOM}, found {value!r}")
 
 
-def verify_export(path, urls, home_url, browser, include_zoom):
+def verify_export(path, urls, home_url, browser, include_zoom, native_blank=False):
     data = json.loads(path.read_bytes())
     assert_equal((data["version"], data["source"]), (1, "edge" if browser == "edge" else "chrome"),
                  "Companion JSON format")
@@ -333,7 +356,6 @@ def verify_export(path, urls, home_url, browser, include_zoom):
         raise SmokeFailure("The export did not contain valid source window bounds")
 
     tabs = window["tabs"]
-    native_blank = browser == "edge"
     trailing_flags = [False] if native_blank else []
     assert_equal([tab["url"] for tab in tabs], urls + (["about:blank"] if native_blank else []),
                  "Exported address order")
@@ -402,7 +424,8 @@ def run(exe, out, timeout, observe, browser="chromium"):
             browser, secondary_url, installed, set_zoom,
         ))
         original_export_sha256 = sha256(export)
-        window = verify_export(export, urls, home_url, browser, include_zoom)
+        native_edge_tab = bool(source.get("native_edge_source_address"))
+        window = verify_export(export, urls, home_url, browser, include_zoom, native_edge_tab)
         source_visits = Counter(server.counts())
         expected_paths = {urlsplit(url).path for url in urls}
         if secondary_url:
@@ -502,7 +525,7 @@ def run(exe, out, timeout, observe, browser="chromium"):
             "source_workspace_unchanged_after_import": True,
             "source_export_bytes_unchanged_after_import": True,
             "tabs": tab_count,
-            **({"native_edge_tab_transferred": True} if browser == "edge" else {}),
+            **({"native_edge_tab_transferred": native_edge_tab} if browser == "edge" else {}),
             "source_profile_label": "Astra test profile",
             "selected_source_windows": 1,
             "source_window_bounds": window["bounds"],

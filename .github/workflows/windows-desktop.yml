@@ -83,6 +83,7 @@ jobs:
         timeout-minutes: 5
         env:
           ASTRA_DESKTOP_SCOPE: ${{ matrix.scope }}
+          ASTRA_HOSTED_ENABLE_ANIMATION: ${{ matrix.scope == 'foreground' && inputs.verify_display && 'true' || 'false' }}
           PYTHONUTF8: '1'
         run: python -B tests/hosted_desktop.py
       - name: Verify contrast and reduced-motion rendering

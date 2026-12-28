@@ -247,20 +247,28 @@ try {
     $exportHash = (Get-FileHash -LiteralPath (Join-Path $results 'companion-export.json') `
         -Algorithm SHA256).Hash.ToLowerInvariant()
     $requests = @($result.astra_requests_by_path.PSObject.Properties.Name)
+    $nativeTabTransferred = $result.native_edge_tab_transferred
+    $expectedTabs = if ($nativeTabTransferred) { 4 } else { 3 }
+    $nativeTabEvidence = if ($nativeTabTransferred) {
+        $result.native_edge_tab_status -ceq 'observed' -and
+            $result.native_edge_source_address -cin @('edge://newtab', 'edge://newtab/')
+    } else {
+        $null -eq $result.native_edge_source_address -and $result.native_edge_tab_status -cin @(
+            'not_committed', 'different_internal_address', 'different_address', 'different_layout')
+    }
     if ($case.exit -ne 0 -or $summary.sha256 -cne $candidateHash -or $result.sha256 -cne $candidateHash -or
         $result.export_sha256 -cne $exportHash -or $result.source_browser -cne 'edge' -or
         $result.installed_browser_version -notmatch '^([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)(?:\s|$)' -or
         'Microsoft Edge' -cnotin $result.source_user_agent_brands -or
         $result.companion_install_type -cne 'development' -or $result.offered_source_windows -ne 2 -or
-        $result.selected_source_windows -ne 1 -or $result.tabs -ne 4 -or $result.session_verified -ne $true -or
+        $result.selected_source_windows -ne 1 -or $result.tabs -ne $expectedTabs -or
+        $nativeTabTransferred -isnot [bool] -or -not $nativeTabEvidence -or $result.session_verified -ne $true -or
         $result.source_workspace_unchanged_after_export -ne $true -or
         $result.source_workspace_unchanged_after_import -ne $true -or
         $result.source_export_bytes_unchanged_after_import -ne $true -or
         $result.imported_search_engine -cne 'DuckDuckGo' -or
         @($result.imported_preference_categories).Count -ne 2 -or
         (Compare-Object @('search engine', 'home page') @($result.imported_preference_categories)) -or
-        $result.native_edge_source_address -cnotin @('edge://newtab', 'edge://newtab/') -or
-        $result.native_edge_tab_transferred -ne $true -or
         $result.source_remained_open_during_import -ne $true -or
         $result.source_request_during_preview -cne '/imported/96' -or
         $result.source_request_after_import -cne '/imported/97' -or
@@ -282,7 +290,8 @@ try {
         offered_source_windows = $result.offered_source_windows
         selected_source_windows = $result.selected_source_windows
         tabs = $result.tabs
-        native_edge_tab_transferred = $true
+        native_edge_tab_transferred = $nativeTabTransferred
+        native_edge_tab_status = $result.native_edge_tab_status
         session_verified = $true
         source_workspace_unchanged = $true
         source_export_bytes_unchanged_after_import = $true

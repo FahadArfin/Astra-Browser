@@ -7,6 +7,8 @@ mod content;
 mod permission_review_619;
 #[path = "publisher_extension/reddit_public_l570.rs"]
 mod reddit_public;
+#[path = "publisher_extension/reddit_restart_l570.rs"]
+mod reddit_restart;
 #[path = "publisher_extension/sponsorblock_options_l564.rs"]
 mod sponsorblock_options;
 
@@ -45,14 +47,15 @@ use windows_sys::Win32::{
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
     },
     System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation,
+        JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     },
 };
 
 const USAGE: &str =
-    "Usage: publisher_extension <absolute folder> <manifest SHA-256> [--install-reviewed [--verify-content | --verify-sponsorblock-options | --verify-res-public | --verify-ryd-public-estimate]]\n\
+    "Usage: publisher_extension <absolute folder> <manifest SHA-256> [--install-reviewed [--verify-content | --verify-res-keyboard-restart | --verify-sponsorblock-options | --verify-res-public | --verify-res-public-redirect | --verify-ryd-public-estimate]]\n\
      The public estimate check sends one documented YouTube video ID and your network IP to Return YouTube Dislike.";
 const PROFILE_PREFIX: &str = "astra-publisher-extension-";
 const PROXY_ENV: &str = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS";
@@ -69,6 +72,8 @@ type Completion<T> = Box<dyn FnOnce(Result<T, String>)>;
 enum Verification {
     Content(Probe),
     RedditPublic,
+    RedditPublicRedirect,
+    RedditKeyboardRestart,
     SponsorBlockOptions,
     ReturnYouTubeDislikePublic,
 }
@@ -78,6 +83,8 @@ impl Verification {
         match self {
             Self::Content(_) => "--verify-content",
             Self::RedditPublic => "--verify-res-public",
+            Self::RedditPublicRedirect => "--verify-res-public-redirect",
+            Self::RedditKeyboardRestart => "--verify-res-keyboard-restart",
             Self::SponsorBlockOptions => "--verify-sponsorblock-options",
             Self::ReturnYouTubeDislikePublic => "--verify-ryd-public-estimate",
         }
@@ -86,7 +93,9 @@ impl Verification {
     fn content_probe(self) -> Option<Probe> {
         match self {
             Self::Content(probe) => Some(probe),
-            Self::RedditPublic => Some(Probe::RedditEnhancementSuite),
+            Self::RedditPublic | Self::RedditPublicRedirect | Self::RedditKeyboardRestart => {
+                Some(Probe::RedditEnhancementSuite)
+            }
             Self::SponsorBlockOptions => None,
             Self::ReturnYouTubeDislikePublic => Some(Probe::ReturnYouTubeDislike),
         }
@@ -95,7 +104,8 @@ impl Verification {
     fn deadline(mode: Option<Self>, start: Instant, budget: Duration) -> Instant {
         let extra = match mode {
             Some(Self::Content(Probe::RedditEnhancementSuite)) => 6,
-            Some(Self::RedditPublic) => 29,
+            Some(Self::RedditPublic | Self::RedditPublicRedirect) => 29,
+            Some(Self::RedditKeyboardRestart) => 35,
             Some(Self::ReturnYouTubeDislikePublic) => 14,
             _ => 0,
         };
@@ -304,7 +314,14 @@ fn run() -> Result<(), String> {
                 && install == "--install-reviewed" =>
         {
             let (folder, expected) = arguments(folder, expected)?;
+            let (options, resumed) = match options.split_last() {
+                Some((last, options)) if last == "--resume-disposable-res" => (options, true),
+                _ => (options, false),
+            };
             let verification = verification_option(options, expected)?;
+            if resumed && !matches!(verification, Some(Verification::RedditKeyboardRestart)) {
+                return Err(USAGE.into());
+            }
             let port = port
                 .to_str()
                 .and_then(|port| port.parse::<u16>().ok())
@@ -316,6 +333,7 @@ fn run() -> Result<(), String> {
                 expected,
                 port,
                 verification,
+                resumed,
                 Verification::deadline(verification, start, WORKER_TIMEOUT),
             )
         }
@@ -346,14 +364,30 @@ fn verification_option(options: &[OsString], digest: &str) -> Result<Option<Veri
         [flag] if flag == "--verify-content" => {
             Probe::from_manifest_digest(digest).map(|probe| Some(Verification::Content(probe)))
         }
-        [flag] if flag == "--verify-res-public" => {
+        [flag] if flag == "--verify-res-keyboard-restart" => {
+            if !matches!(
+                Probe::from_manifest_digest(digest),
+                Ok(Probe::RedditEnhancementSuite)
+            ) {
+                return Err(
+                    "The RES keyboard restart check requires the reviewed RES manifest.".into(),
+                );
+            }
+            Ok(Some(Verification::RedditKeyboardRestart))
+        }
+        [flag] if flag == "--verify-res-public" || flag == "--verify-res-public-redirect" => {
             if !matches!(
                 Probe::from_manifest_digest(digest),
                 Ok(Probe::RedditEnhancementSuite)
             ) {
                 return Err("The public Reddit check requires the reviewed RES manifest.".into());
             }
-            Ok(Some(Verification::RedditPublic))
+            let mode = if flag == "--verify-res-public" {
+                Verification::RedditPublic
+            } else {
+                Verification::RedditPublicRedirect
+            };
+            Ok(Some(mode))
         }
         [flag] if flag == "--verify-sponsorblock-options" => {
             sponsorblock_options::validate_manifest(digest)?;
@@ -417,56 +451,83 @@ fn launch_worker(
 
     let result = (|| {
         checked_root(&root)?;
-        let job = worker_job()?;
-        let mut command = Command::new(exe);
-        command
-            .args(["--data-dir"])
-            .arg(&root)
-            .arg("--publisher-extension-worker")
-            .arg(folder)
-            .args([expected, "--install-reviewed", &port.to_string()])
-            .stdin(Stdio::piped())
-            .env_clear()
-            .env(PROXY_ENV, proxy_arguments(port));
-        if let Some(verification) = verification {
-            command.arg(verification.flag());
-        }
-        // Keep Windows runtime discovery and the same temporary-directory
-        // location without passing unrelated environment values to the worker.
-        for name in [
-            "SystemRoot",
-            "SystemDrive",
-            "WINDIR",
-            "TEMP",
-            "TMP",
-            "USERPROFILE",
-            "LOCALAPPDATA",
-            "ProgramFiles",
-            "ProgramFiles(x86)",
-            "ProgramW6432",
-            "ProgramData",
-            "ALLUSERSPROFILE",
-        ] {
-            if let Some(value) = env::var_os(name) {
-                command.env(name, value);
+        let restart = matches!(verification, Some(Verification::RedditKeyboardRestart));
+        let run_pass = |resumed: bool| -> Result<(), String> {
+            let job = worker_job()?;
+            let mut command = Command::new(&exe);
+            command
+                .args(["--data-dir"])
+                .arg(&root)
+                .arg("--publisher-extension-worker")
+                .arg(folder)
+                .args([expected, "--install-reviewed", &port.to_string()])
+                .stdin(Stdio::piped())
+                .env_clear()
+                .env(PROXY_ENV, proxy_arguments(port));
+            if let Some(verification) = verification {
+                command.arg(verification.flag());
             }
-        }
-        let mut worker = command
-            .spawn()
-            .map_err(|error| format!("Start extension worker: {error}"))?;
-        let probe = verification.and_then(Verification::content_probe);
-        let public_reddit = matches!(verification, Some(Verification::RedditPublic));
-        let result = start_job_worker(&job, &mut worker)
-            .and_then(|()| wait_for_worker(&mut worker, &proxy, probe, public_reddit, deadline));
-        // Only the parent owns a handle to this job. Closing it after the
-        // worker has returned its status also stops any lingering descendants.
-        drop(job);
-        if result.is_err() {
-            let _ = worker.kill();
-            let _ = worker.wait();
-        }
-        if !result?.success() {
-            return Err("The disposable publisher extension check failed.".into());
+            if resumed {
+                command.arg("--resume-disposable-res");
+            }
+            // Keep Windows runtime discovery and the same temporary-directory
+            // location without passing unrelated environment values to the worker.
+            for name in [
+                "SystemRoot",
+                "SystemDrive",
+                "WINDIR",
+                "TEMP",
+                "TMP",
+                "USERPROFILE",
+                "LOCALAPPDATA",
+                "ProgramFiles",
+                "ProgramFiles(x86)",
+                "ProgramW6432",
+                "ProgramData",
+                "ALLUSERSPROFILE",
+            ] {
+                if let Some(value) = env::var_os(name) {
+                    command.env(name, value);
+                }
+            }
+            let mut worker = command
+                .spawn()
+                .map_err(|error| format!("Start extension worker: {error}"))?;
+            let probe = verification.and_then(Verification::content_probe);
+            let public_reddit = match verification {
+                Some(Verification::RedditPublic) => Some(reddit_public::Site::Old),
+                Some(Verification::RedditPublicRedirect) => Some(reddit_public::Site::Modern),
+                _ => None,
+            };
+            let shutdown_job = (restart && !resumed).then_some(&job);
+            let result = start_job_worker(&job, &mut worker).and_then(|()| {
+                wait_for_worker(
+                    &mut worker,
+                    &proxy,
+                    probe,
+                    public_reddit,
+                    shutdown_job,
+                    deadline,
+                )
+            });
+            // Only the parent owns a handle to this job. Closing it after the
+            // worker has returned its status also stops any lingering descendants.
+            drop(job);
+            if result.is_err() {
+                let _ = worker.kill();
+                let _ = worker.wait();
+            }
+            if !result?.success() {
+                return Err("The disposable publisher extension check failed.".into());
+            }
+            Ok(())
+        };
+        run_pass(false)?;
+        if restart {
+            println!(
+                "The initial RES worker and browser job exited. Restarting the disposable profile."
+            );
+            run_pass(true)?;
         }
         Ok(())
     })();
@@ -529,17 +590,48 @@ fn start_job_worker(job: &OwnedHandle, worker: &mut Child) -> Result<(), String>
         .map_err(|error| format!("Release the publisher extension worker: {error}"))
 }
 
+fn job_is_empty(job: &OwnedHandle) -> Result<bool, String> {
+    let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+    // SAFETY: The private job is live and the buffer matches the requested information class.
+    let queried = unsafe {
+        QueryInformationJobObject(
+            job.as_raw_handle(),
+            JobObjectBasicAccountingInformation,
+            std::ptr::from_mut(&mut info).cast(),
+            std::mem::size_of_val(&info) as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    if queried == 0 {
+        return Err(format!(
+            "Check the browser job: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    Ok(info.ActiveProcesses == 0)
+}
+
 fn wait_for_worker(
     worker: &mut Child,
     proxy: &TcpListener,
     probe: Option<Probe>,
-    public_reddit: bool,
+    public_reddit: Option<reddit_public::Site>,
+    shutdown_job: Option<&OwnedHandle>,
     deadline: Instant,
 ) -> Result<ExitStatus, String> {
     let mut tunnels = reddit_public::PublicTunnels::default();
     loop {
         if let Some(status) = worker.try_wait().map_err(|error| error.to_string())? {
-            return Ok(status);
+            let exited = match shutdown_job {
+                Some(job) if status.success() => job_is_empty(job)?,
+                _ => true,
+            };
+            if exited {
+                return Ok(status);
+            }
+            if Instant::now() >= deadline {
+                return Err("The initial RES browser job did not exit before restart.".into());
+            }
         }
         if Instant::now() >= deadline {
             return Err("The extension worker exceeded its time limit.".into());
@@ -559,15 +651,17 @@ fn wait_for_worker(
                     .set_write_timeout(timeout)
                     .map_err(|error| error.to_string())?;
                 let mut request = [0; 2048];
-                let received = if public_reddit {
+                let received = if public_reddit.is_some() {
                     reddit_public::PublicTunnels::read_request(&mut stream, &mut request)
                 } else {
                     stream.read(&mut request)
                 };
                 if let Ok(n) = received {
                     let request = &request[..n];
-                    if public_reddit && reddit_public::PublicTunnels::permits(request) {
-                        tunnels.open(stream);
+                    if let Some(site) = public_reddit
+                        .filter(|&site| reddit_public::PublicTunnels::permits(site, request))
+                    {
+                        tunnels.open(site, stream);
                         continue;
                     }
                     if let Some(probe) = probe {
@@ -630,6 +724,7 @@ fn run_worker(
     expected: &str,
     port: u16,
     verification: Option<Verification>,
+    resumed: bool,
     deadline: Instant,
 ) -> Result<(), String> {
     checked_root(root)?;
@@ -649,22 +744,39 @@ fn run_worker(
     let _package_pins = probe.map(|probe| probe.pin_package(folder)).transpose()?;
     let profiles = root.join("profiles");
     let profile = profiles.join("Default");
-    fs::create_dir(&profiles)
-        .map_err(|error| format!("Create the disposable profiles folder: {error}"))?;
-    fs::create_dir(&profile)
-        .map_err(|error| format!("Create the disposable Default profile: {error}"))?;
+    let browser_data = profile.join("WebView2");
+    if resumed {
+        if !browser_data.is_dir() {
+            return Err("The initial RES browser data folder is missing.".into());
+        }
+    } else {
+        fs::create_dir(&profiles)
+            .map_err(|error| format!("Create the disposable profiles folder: {error}"))?;
+        fs::create_dir(&profile)
+            .map_err(|error| format!("Create the disposable Default profile: {error}"))?;
+    }
     let host = HiddenHost::new()?;
-    let view = start_view(&profile.join("WebView2"), host.0, deadline)?;
+    let view = start_view(&browser_data, host.0, deadline)?;
     if let Some(version) = extensions::runtime_version(&view.core) {
         println!("WebView2 runtime {version}");
     }
-    if matches!(verification, Some(Verification::RedditPublic)) {
-        println!("Using a fresh Default profile with HTTPS access to Old Reddit.");
-    } else {
-        println!("Using a fresh Default profile and loopback deny proxy.");
+    match verification {
+        Some(Verification::RedditPublic) => {
+            println!("Using a fresh Default profile with HTTPS access to Old Reddit.");
+        }
+        Some(Verification::RedditPublicRedirect) => {
+            println!("Using a fresh Default profile with HTTPS access to www.reddit.com.");
+        }
+        Some(Verification::RedditKeyboardRestart) if resumed => {
+            println!("Reopened the disposable Default profile with the loopback deny proxy.");
+        }
+        _ => println!("Using a fresh Default profile and loopback deny proxy."),
     }
     if matches!(probe, Some(Probe::UBlockOriginLite)) {
         permission_review_619::check(root, &view, &approved, deadline)?;
+    }
+    if matches!(verification, Some(Verification::RedditKeyboardRestart)) {
+        return reddit_restart::check(root, &view, folder, &approved, resumed, deadline);
     }
     lifecycle(&view, folder, &approved, verification, deadline)
 }
@@ -775,10 +887,17 @@ fn lifecycle(
     if initial.iter().any(|item| !item.is_runtime_component()) {
         return Err("The fresh profile unexpectedly contains a user extension.".into());
     }
+    let redirect_probe = if matches!(verification, Some(Verification::RedditPublicRedirect)) {
+        let check = reddit_public::RedirectProbe::prepare(view)?;
+        check.check_unredirected(view, "before installation", deadline)?;
+        Some(check)
+    } else {
+        None
+    };
     if matches!(verification, Some(Verification::RedditPublic)) {
         reddit_public::prepare(view)?;
         reddit_public::check(view, Visit::Baseline, None, deadline)?;
-    } else if let Some(probe) = probe {
+    } else if let Some(probe) = probe.filter(|_| redirect_probe.is_none()) {
         // Establish a successful fixture load through the proxy before any
         // publisher code runs in the disposable profile.
         probe.check(view, Visit::Baseline, deadline)?;
@@ -836,6 +955,14 @@ fn lifecycle(
                         Some(Verification::Content(Probe::RedditEnhancementSuite)) => {
                             content::check_reddit_options(view, panel, &id, &pages, open, deadline)
                         }
+                        Some(Verification::RedditPublicRedirect) => redirect_probe
+                            .as_ref()
+                            .ok_or_else(|| {
+                                "The public Reddit redirect probe was not prepared.".to_owned()
+                            })
+                            .and_then(|probe| {
+                                probe.check_options(view, panel, &id, &pages, open, deadline)
+                            }),
                         _ => Ok(()),
                     };
                 }

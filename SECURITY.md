@@ -74,6 +74,7 @@ These boundaries follow [Microsoft's WebView2 security guidance](https://learn.m
 
 ## Local storage and private browsing
 
+- **Windows Sandbox browsing** places the Astra browser and its WebView2 process group inside a disposable Windows guest. The prepared configuration requests Protected Client mode and maps one read-only folder containing the staged executable. It disables host clipboard, microphone, camera, printers and vGPU redirection. Guest startup verifies the staged executable against the hash in the configuration and opens a guest-local private profile. Windows Sandbox policies and the installed client determine effective isolation. The guest can reach networks available to Windows Sandbox, including local network resources. Close the guest to discard its profile and downloads. [Windows Sandbox configuration](https://learn.microsoft.com/windows/security/application-security/application-isolation/windows-sandbox/windows-sandbox-configure-using-wsb-file)
 - **Regular profiles** default to `%LOCALAPPDATA%\Astra\profiles\<name>`. The portable launcher uses a `profile` data root beside the executable. Each named profile has its own WebView2 folder for cookies, cache and site storage. Astra checks the requested and effective engine folder, rejects redirected profile paths and uses a session writer lock. Profiles isolate browser state within the same Windows account. Other software running as that user may be able to read these files.
 - **Session recovery** uses `session.sqlite3` for settings, window and tab state, recently closed items, bookmarks, history, extension inventory and the latest import rollback point. `session-backups.sqlite3` retains up to five snapshots. A damaged database can be retained as `session-unreadable.sqlite3`. An unclean exit can trigger a recovery prompt. Skip restoration if a page repeatedly crashes.
 - **URL redaction** runs on the copies sent to SQLite for normal saves and import checkpoints. It removes recognized credential fields from saved tab, history, bookmark and home addresses. Affected tab and link titles are cleared. Restored links may therefore differ from the originals. Secrets can still occur in paths, unfamiliar parameter names, titles, exported files, screenshots or the engine's own records. The application database and recovery copies are ordinary SQLite files without application-level encryption. Keep profiles on a protected local drive, outside shared or synced folders. Avoid passing sensitive links on the command line.
@@ -122,6 +123,18 @@ Run the same check without opening a browser or profile. In PowerShell, pipe the
 ```powershell
 .\astra.exe --check-for-updates | Out-Host
 ```
+
+For a publisher-signed release, use a trusted copy of the source preparation script in PowerShell 7.3 or later on Windows. Supply the version you are running, the latest stable version you reviewed, an existing local NTFS download directory and an independently obtained publisher certificate fingerprint.
+
+```powershell
+.\packaging\prepare-update.ps1 -CurrentVersion $installedVersion `
+    -Version $reviewedVersion -Package Portable -Destination $downloadDirectory `
+    -PublisherCertificateSha256 $trustedPublisherFingerprint
+```
+
+Choose `Setup` for the installer or `Portable` for the ZIP. Confirm the operation after reviewing the version and destination. The script verifies the publisher signature and compares the signed package digest with GitHub's release metadata before it downloads the package. It checks the downloaded bytes, records the Windows Internet security zone and places the result and rollback instructions in a new directory. It prepares files for manual installation. Unsigned evaluation releases use the existing GitHub release page and file-integrity procedure.
+
+Before installing, keep the previous verified package and back up the profile with all Astra windows closed. A regular profile defaults to `%LOCALAPPDATA%\Astra`. A portable profile lives beside the application, and `--data-dir` selects a custom location. For a portable update, extract into a fresh folder. To roll back, close the newer Astra, keep its data separately, and open the previous verified version with a copy of the pre-update profile. A newer build may change how it stores data. Treat the profile backup as private.
 
 The local packaging script generates `SHA256SUMS`. Maintainers with a publisher certificate and its signing key available through a Windows certificate provider can pass the certificate as `-ManifestSigner` to `packaging/package.ps1`. The script produces `SHA256SUMS.p7s` alongside the checksums and verifies the signed file set before and after copying it to the distribution directory. Distribute both metadata files with the reviewed assets. Publish the publisher certificate's SHA-256 fingerprint through a separately trusted channel. Coordinate fingerprint changes when rotating the certificate.
 

@@ -32,12 +32,13 @@ from features import FeatureRun, VK_ESCAPE
 from hosted_clipboard import HOSTED_CLIPBOARD, require_hosted_candidate
 from isolated_checks import check_desktop
 from isolated_desktop import run_on_desktop
+from keyboard_nav import GuiThreadInfo
 from performance_settings import CB_ERR, CB_GETCURSEL, CB_GETLBTEXT, CB_SELECTSTRING, SETTINGS_TITLE
 from performance_settings import TAB_CONTROL, TCM_GETCURSEL
 from smoke import Browser, FixtureHandler, SmokeFailure, VK_CONTROL, VK_RETURN, VK_SHIFT, WM_GETTEXT, WM_SETTEXT
-from smoke import bind, loopback_fixture, win_error
-from wheel_live import IsolatedWheel
-from wizard import BM_CLICK, IDOK, WM_CHAR, WM_CONTEXTMENU, assert_equal
+from smoke import Native, bind, loopback_fixture, win_error
+from wheel_live import IsolatedWheel, UOI_IO
+from wizard import BM_CLICK, IDOK, WM_CHAR, WM_CONTEXTMENU, assert_equal, disposable_workspace
 
 
 ADDRESS_CONTROL = 100
@@ -139,6 +140,46 @@ def station_details(info, station):
     if not info(station, 1, ctypes.byref(flags), ctypes.sizeof(flags), None):
         raise win_error("GetUserObjectInformationW(window station flags)")
     return name.value, bool(flags.flags & WSF_VISIBLE)
+
+
+class HostedInput:
+    active_edit = IsolatedWheel.active_edit
+
+    def __init__(self):
+        self.user = user = ctypes.WinDLL("user32", use_last_error=True)
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        current_thread = bind(kernel, "GetCurrentThreadId", w.DWORD)
+        self.desktop = bind(user, "GetThreadDesktop", w.HANDLE, w.DWORD)
+        self.info = bind(user, "GetUserObjectInformationW", w.BOOL, w.HANDLE, ctypes.c_int,
+                         w.LPVOID, w.DWORD, ctypes.POINTER(w.DWORD))
+        self.gui = bind(user, "GetGUIThreadInfo", w.BOOL, w.DWORD, ctypes.POINTER(GuiThreadInfo))
+        self.foreground = bind(user, "GetForegroundWindow", w.HWND)
+        self.activate = bind(user, "SetForegroundWindow", w.BOOL, w.HWND)
+        self.clipboard_owner = bind(user, "GetClipboardOwner", w.HWND)
+        station, visible = station_details(self.info, current_station(user))
+        if station.casefold() != "winsta0" or not visible:
+            raise SmokeFailure("Expected the disposable hosted VM's input window station")
+        self.require_input_desktop(current_thread())
+
+    def native(self):
+        return Native()
+
+    def require_input_desktop(self, thread):
+        desktop = self.desktop(thread)
+        receiving_input = w.BOOL()
+        if not desktop or not self.info(desktop, UOI_IO, ctypes.byref(receiving_input),
+                                        ctypes.sizeof(receiving_input), None):
+            raise win_error("GetUserObjectInformationW(UOI_IO)")
+        if not receiving_input.value:
+            raise SmokeFailure("The fixture or Astra window is outside the hosted input desktop")
+
+    def window_thread(self, browser, window):
+        browser.require_owned(window)
+        thread = browser.native.window_pid(window, None)
+        if not thread:
+            raise win_error("GetWindowThreadProcessId")
+        self.require_input_desktop(thread)
+        return thread
 
 
 def noninteractive_station_name(info, station):
@@ -487,7 +528,7 @@ class AddressRun(FeatureRun):
                 raise SmokeFailure(f"The native address menu command {label!r} was unavailable")
             accelerator = label[label.index("&") + 1].lower()
             if label == "&Paste":
-                self.browser.require_clipboard_owner()
+                self.authorize_clipboard(reading=True)
             self.browser.post(popup, WM_CHAR, ord(accelerator), 1)
             self.wait("native address clipboard menu to close", lambda: not self.popup_window())
 
@@ -705,16 +746,23 @@ class AddressRun(FeatureRun):
 
     def check_copy_clean_draft(self, draft):
         clean = self.fixture.url("one") + "?keep=x%2Fy#draft"
-        self.press(ord("L"), VK_CONTROL)
         thread = self.isolated.window_thread(self.browser, self.frame)
-        self.wait(
-            "address edit focus for Copy clean link",
-            lambda: self.isolated.active_edit(thread, self.frame, self.edit),
-        )
+
+        def edit_focused():
+            return self.isolated.active_edit(thread, self.frame, self.edit)
+
+        if not edit_focused():
+            self.press(ord("L"), VK_CONTROL)
+            self.wait("address edit focus for Copy clean link", edit_focused)
         self.edit_text(draft)
-        self.scalar(self.edit, EM_SETSEL, 1, 5)
-        selection = self.scalar(self.edit, EM_GETSEL)
-        assert_equal(selection, (5 << 16) | 1, "Selected substring before copying the full address")
+        # FocusAddress selects all when its queued shortcut is dispatched.
+        # Queue the fixture selection behind the focus work before asserting it.
+        self.browser.post(self.edit, EM_SETSEL, 1, 5)
+        selection = (5 << 16) | 1
+        self.wait(
+            "the selected substring before copying the full address",
+            lambda: self.scalar(self.edit, EM_GETSEL) == selection,
+        )
         previous_clipboard = self.clipboard_sequence()
         self.menu("l", owner=self.edit, item="Copy clean &link")
         self.wait(
@@ -778,52 +826,68 @@ class AddressRun(FeatureRun):
         with self.fixture.lock:
             return self.fixture.connects[authority]
 
-    def run(self):
+    def browser_environment(self):
         env = {key: value for key, value in os.environ.items() if not key.upper().startswith("WEBVIEW2_")}
         env["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = (
             "--disable-background-networking "
             f"--proxy-server=http://127.0.0.1:{self.fixture.server_port} --proxy-bypass-list=127.0.0.1"
         )
+        return env
+
+    def start_browser(self):
+        env = self.browser_environment()
         if self.args.clipboard_ops:
             launch_args = ()
             if self.args.copy_clean_only:
                 launch_args = (self.tracked_addresses()[0],)
             elif self.args.hosted_clipboard:
                 launch_args = (self.fixture.url("one"),)
-            self.browser = StationBrowser(
+            return StationBrowser(
                 self.native, self.args.exe, self.profile, env, self.isolated, hosted=self.args.hosted_clipboard,
                 launch_args=launch_args,
             )
         else:
             launch_args = ("--no-address-menu-clipboard",) if self.args.spellcheck_only else ()
             with patch.dict(os.environ, env, clear=True):
-                self.browser = Browser(
+                return Browser(
                     self.native, self.args.exe, self.profile, self.args.out,
                     restore=False, launch_args=launch_args,
                 )
+
+    def open_address(self):
+        self.frame = self.wait("an owned Astra frame and edit", self.first_frame)
+        self.edit = self.control(self.frame, ADDRESS_CONTROL)
+        assert_equal(self.class_name(self.edit), "Edit", "Native address control class")
+
+    def wait_for_initial_page(self):
+        initial = self.fixture.url("one")
+        if not self.args.hosted_clipboard:
+            self.browser.navigate(self.frame, initial)
         try:
-            self.frame = self.wait("an owned Astra frame and edit", self.first_frame)
-            self.edit = self.control(self.frame, ADDRESS_CONTROL)
-            assert_equal(self.class_name(self.edit), "Edit", "Native address control class")
+            self.wait("the initial loopback page", lambda: self.fixture.beacons("one"))
+        except SmokeFailure:
+            if self.args.hosted_clipboard:
+                with self.fixture.lock:
+                    gets = self.fixture.documents["one"]
+                print(f"Address start GET={gets} address={self.address_text() == initial}", flush=True)
+            raise
+
+    def focus_edit(self):
+        self.press(ord("L"), VK_CONTROL)
+        thread = self.isolated.window_thread(self.browser, self.frame)
+        self.wait("address edit focus", lambda: self.isolated.active_edit(thread, self.frame, self.edit))
+
+    def run(self):
+        self.browser = self.start_browser()
+        try:
+            self.open_address()
             if self.args.clipboard_ops:
                 self.authorize_clipboard()
             if self.args.copy_clean_only:
                 self.check_clean_copy_only()
                 return
-            if not self.args.hosted_clipboard:
-                self.browser.navigate(self.frame, self.fixture.url("one"))
-            try:
-                self.wait("the initial loopback page", lambda: self.fixture.beacons("one"))
-            except SmokeFailure:
-                if self.args.hosted_clipboard:
-                    with self.fixture.lock:
-                        gets = self.fixture.documents["one"]
-                    print(f"Address start GET={gets} "
-                          f"address={self.browser.state(self.frame)[1] == self.fixture.url('one')}", flush=True)
-                raise
-            self.press(ord("L"), VK_CONTROL)
-            thread = self.isolated.window_thread(self.browser, self.frame)
-            self.wait("address edit focus", lambda: self.isolated.active_edit(thread, self.frame, self.edit))
+            self.wait_for_initial_page()
+            self.focus_edit()
             if self.args.web_clipboard_only:
                 from web_clipboard_live import check_web_clipboard
 
@@ -855,6 +919,62 @@ class AddressRun(FeatureRun):
                 self.browser.cleanup()
 
 
+class HostedAddressRun(AddressRun):
+    def start_hosted_browser(self, start):
+        with patch.dict(os.environ, self.browser_environment(), clear=True):
+            return Browser(self.native, self.args.exe, self.profile, self.args.out,
+                           restore=False, launch_args=(start,))
+
+    def start_browser(self):
+        return self.start_hosted_browser(self.fixture.url("one"))
+
+    def open_address(self):
+        super().open_address()
+        self.activate_frame()
+
+    def activate_frame(self):
+        self.isolated.window_thread(self.browser, self.frame)
+        if self.isolated.foreground() != self.frame:
+            self.isolated.activate(self.frame)
+        self.wait("the disposable Astra frame to become foreground", lambda: self.isolated.foreground() == self.frame)
+
+    def wait_for_initial_page(self):
+        initial = self.fixture.url("one")
+        title = "Astra Fixture One \u2014 Astra"
+        startup = self.report["startup_fixture"] = {}
+
+        def document_ready():
+            with self.fixture.lock:
+                startup["document_requests"] = self.fixture.gets[urlsplit(initial).path]
+                startup["ready_beacons"] = self.fixture.ready["one"]
+            startup["address"] = initial
+            startup["frame_matches"] = self.browser.state(self.frame) == (title, initial)
+            return startup["document_requests"] > 0 and startup["ready_beacons"] > 0 and startup["frame_matches"]
+
+        self.wait("the hosted startup loopback document", document_ready)
+
+    def authorize_clipboard(self, *, reading=False):
+        for window in (self.frame, self.edit):
+            self.isolated.window_thread(self.browser, window)
+        foreground = self.isolated.foreground()
+        if foreground != self.frame and (not foreground or foreground != self.popup_window()):
+            raise SmokeFailure("The disposable Astra frame lost the foreground")
+        if reading:
+            owner = self.isolated.clipboard_owner()
+            self.isolated.window_thread(self.browser, owner)
+
+    def focus_edit(self):
+        self.activate_frame()
+        thread = self.isolated.window_thread(self.browser, self.frame)
+
+        def edit_focused():
+            return self.isolated.active_edit(thread, self.frame, self.edit)
+
+        if not edit_focused():
+            self.press(ord("L"), VK_CONTROL)
+            self.wait("the Astra address edit to receive focus", edit_focused)
+
+
 def worker(args, report, disposable_profile=None):
     check_desktop()
     isolated = IsolatedWheel()
@@ -868,6 +988,10 @@ def worker(args, report, disposable_profile=None):
     else:
         isolated.require_desktop(isolated.current_thread())
         profile = Path(disposable_profile).resolve()
+    run_fixture(args, report, profile, isolated)
+
+
+def run_fixture(args, report, profile, isolated, run_type=AddressRun):
     if not profile.is_dir() or any(profile.iterdir()):
         raise SmokeFailure("The address operations worker requires an empty disposable profile")
     with loopback_fixture() as fixture:
@@ -878,9 +1002,28 @@ def worker(args, report, disposable_profile=None):
             from web_clipboard_live import web_clipboard_handler
 
             fixture.RequestHandlerClass = web_clipboard_handler(AddressFixture)
-        test = AddressRun(args, fixture, profile, isolated)
+        test = run_type(args, fixture, profile, isolated)
         report["checks"] = test.report
         test.run()
+
+
+def hosted_address_worker(args, report):
+    if any(key in os.environ for key in ("ASTRA_DIAGNOSTIC_DESKTOP", STATION_ENV, PROFILE_ENV)):
+        raise SmokeFailure("The foreground address probe requires a fresh hosted worker")
+    require_hosted_candidate(args.exe)
+    isolated = HostedInput()
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "benchmarks"))
+    from runner import Browser as BenchmarkBrowser, Unsupported, verify_profile_policy
+
+    try:
+        verify_profile_policy(BenchmarkBrowser("Astra", args.exe, ""))
+    except Unsupported as error:
+        raise SmokeFailure(str(error)) from error
+    report.update(isolated_clipboard=False, clipboard_scope=HOSTED_CLIPBOARD, desktop="hosted-input")
+    with disposable_workspace() as root:
+        profile = root / "profile"
+        profile.mkdir()
+        run_fixture(args, report, profile, isolated, HostedAddressRun)
 
 
 def launch_worker(args, startup_desktop, desktop, **extra_env):
@@ -941,14 +1084,17 @@ def main():
     if args.hosted_clipboard and (not args.clipboard_ops or args.paste_go_only):
         parser.error("Hosted clipboard requires the full address, clean copy, or web clipboard fixture")
     args.exe, args.out = args.exe.resolve(), args.out.resolve()
-    args.timeout = 6
+    hosted_input = args.hosted_clipboard and not (args.copy_clean_only or args.web_clipboard_only)
+    if hosted_input and args.worker:
+        parser.error("The foreground address probe cannot run inside an isolated worker")
+    args.timeout = 8 if hosted_input else 6
     if sys.platform != "win32" or not args.exe.is_file() or args.exe.name.lower() != "astra.exe":
         parser.error("Provide an existing Windows Astra executable")
     result_path = args.out / "results.json"
     if not args.worker:
         args.out.mkdir(parents=True, exist_ok=False)
     needs_desktop = args.spellcheck_only and not os.environ.get("ASTRA_DIAGNOSTIC_DESKTOP")
-    if not args.worker and (args.clipboard_ops or needs_desktop):
+    if not args.worker and not hosted_input and (args.clipboard_ops or needs_desktop):
         try:
             status = launch(args)
             if result_path.is_file():
@@ -969,7 +1115,9 @@ def main():
     if args.spellcheck_only:
         report["scope"] = "Windows dictionary and native address menu correction/undo on a non-input desktop"
     try:
-        if args.clipboard_ops:
+        if hosted_input:
+            hosted_address_worker(args, report)
+        elif args.clipboard_ops:
             worker(args, report)
         else:
             with tempfile.TemporaryDirectory(prefix="astra-address-proof-", ignore_cleanup_errors=True) as profile:

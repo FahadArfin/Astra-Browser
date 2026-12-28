@@ -20,6 +20,8 @@
       }
     });
   }
-  fetch('/smoke/ready/two', {cache: 'no-store'});
+  requestAnimationFrame(() => requestAnimationFrame(() => {
+    fetch('/smoke/ready/two', {cache: 'no-store'});
+  }));
 </script>
 </html>

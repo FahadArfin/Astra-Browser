@@ -713,7 +713,8 @@ impl App {
 
 pub(super) fn reparent_player(live: &mut Live, parent: HWND) -> Result<(), String> {
     if live.parent != parent {
-        unsafe { live.view.controller.SetParentWindow(Parent(parent)) }
+        live.view
+            .set_parent_window(Parent(parent))
             .map_err(|error| format!("Could not move the live player. {error}"))?;
         live.parent = parent;
         live.bounds = None;

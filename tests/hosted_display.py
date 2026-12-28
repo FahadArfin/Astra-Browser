@@ -27,6 +27,7 @@ HCF_HIGHCONTRASTON = 0x0001
 HCF_AVAILABLE = 0x0002
 HCF_HOTKEYAVAILABLE = 0x0040
 HCF_OPTION_NOTHEMECHANGE = 0x1000
+SPIF_UPDATEINIFILE = 0x0001
 SPIF_SENDCHANGE = 0x0002
 CONTRAST_CAPTURES = {
     "system_before", "light_regular", "dark_regular", "light_compact", "dark_compact", "system_compact",
@@ -34,11 +35,16 @@ CONTRAST_CAPTURES = {
 THEMES_KEY = r"Software\Microsoft\Windows\CurrentVersion\Themes"
 CONTRAST_KEY = r"Control Panel\Accessibility\HighContrast"
 CONTRAST_SCHEME_VALUES = (
-    "High Contrast Scheme", "Previous High Contrast Scheme MUI Value", "Previous High Contrast Scheme MUI Ptr",
+    "Flags", "High Contrast Scheme", "Previous High Contrast Scheme MUI Value", "Previous High Contrast Scheme MUI Ptr",
 )
 PALETTE = {
     "window_rgb": (5, "Window"), "window_text_rgb": (8, "WindowText"),
     "highlight_rgb": (13, "Hilight"), "highlight_text_rgb": (14, "HilightText"),
+}
+# The eight system color roles documented for current Windows contrast themes.
+ACCESSIBILITY_PALETTE = {
+    **PALETTE, "button_rgb": (15, "ButtonFace"), "button_text_rgb": (18, "ButtonText"),
+    "disabled_text_rgb": (17, "GrayText"), "link_rgb": (26, "HotTrackingColor"),
 }
 
 
@@ -103,6 +109,8 @@ class Preferences:
             raise Unavailable("The desktop job cannot read its interactive desktop")
         self.query = bind(user, "SystemParametersInfoW", w.BOOL, w.UINT, w.UINT, w.LPVOID, w.UINT)
         self.get_color = bind(user, "GetSysColor", w.DWORD, ctypes.c_int)
+        self.set_colors = bind(user, "SetSysColors", w.BOOL, ctypes.c_int,
+                               ctypes.POINTER(ctypes.c_int), ctypes.POINTER(w.DWORD))
 
     def spi(self, name, action, size, value, flags=0):
         ctypes.set_last_error(0)
@@ -113,28 +121,37 @@ class Preferences:
         info = HighContrast(size=ctypes.sizeof(HighContrast))
         self.spi("SPI_GETHIGHCONTRAST", SPI_GETHIGHCONTRAST, info.size, ctypes.byref(info))
         # Copy the system-owned scheme as in the Microsoft WinForms Win32 interop.
-        return Contrast(info.flags, ctypes.wstring_at(info.scheme) if info.scheme else None)
+        scheme = ctypes.wstring_at(info.scheme) if info.scheme else ""
+        return Contrast(info.flags, scheme or None)
 
     def animation(self):
         value = w.BOOL()
         self.spi("SPI_GETCLIENTAREAANIMATION", SPI_GETCLIENTAREAANIMATION, 0, ctypes.byref(value))
         return bool(value.value)
 
-    def palette(self):
+    def palette(self, roles=PALETTE):
         palette = {}
-        for role, (index, _) in PALETTE.items():
+        for role, (index, _) in roles.items():
             color = self.get_color(index)
             palette[role] = [(color >> shift) & 255 for shift in (0, 8, 16)]
         return palette
 
-    def set_contrast(self, state):
-        if not state.scheme:
-            raise Unavailable("Windows supplied no named high-contrast scheme")
-        scheme = ctypes.create_unicode_buffer(state.scheme)
+    def set_palette(self, palette):
+        size = len(palette)
+        indices = (ctypes.c_int * size)(*(ACCESSIBILITY_PALETTE[role][0] for role in palette))
+        colors = (w.DWORD * size)(*(red | green << 8 | blue << 16 for red, green, blue in palette.values()))
+        ctypes.set_last_error(0)
+        if not self.set_colors(size, indices, colors):
+            raise Unavailable(f"SetSysColors failed with Windows error {ctypes.get_last_error()}")
+
+    def set_contrast(self, state, *, persist=False):
+        # An empty buffer is the original default when the fresh account has no scheme.
+        scheme = ctypes.create_unicode_buffer(state.scheme or "")
         info = HighContrast(size=ctypes.sizeof(HighContrast),
                             flags=state.flags & ~(HCF_HOTKEYAVAILABLE | HCF_OPTION_NOTHEMECHANGE),
                             scheme=ctypes.cast(scheme, ctypes.c_void_p))
-        self.spi("SPI_SETHIGHCONTRAST", SPI_SETHIGHCONTRAST, info.size, ctypes.byref(info), SPIF_SENDCHANGE)
+        flags = SPIF_SENDCHANGE | (SPIF_UPDATEINIFILE if persist else 0)
+        self.spi("SPI_SETHIGHCONTRAST", SPI_SETHIGHCONTRAST, info.size, ctypes.byref(info), flags)
 
     def set_animation(self, enabled):
         # The getter takes a BOOL pointer. The setter takes the BOOL value in pvParam.
@@ -150,7 +167,7 @@ def registered_theme():
     return Path(os.path.expandvars(value))
 
 
-def contrast_theme_palette(theme):
+def contrast_theme_settings(theme):
     config = ConfigParser(interpolation=None)
     try:
         contents = theme.read_bytes()
@@ -159,12 +176,25 @@ def contrast_theme_palette(theme):
         if config.getint("VisualStyles", "HighContrast") <= 0:
             raise ValueError("the visual style does not enable contrast")
         colors = config[r"Control Panel\Colors"]
-        palette = {role: [int(channel) for channel in colors[name].split()] for role, (_, name) in PALETTE.items()}
+        palette = {role: [int(channel) for channel in colors[name].split()]
+                   for role, (_, name) in ACCESSIBILITY_PALETTE.items()}
         if any(len(rgb) != 3 or any(not 0 <= channel <= 255 for channel in rgb) for rgb in palette.values()):
             raise ValueError("the theme contains an invalid RGB color")
+        name = config["Theme"]["DisplayName"].strip()
+        if name.startswith("@"):
+            from smoke import bind
+
+            shell = ctypes.WinDLL("shlwapi", use_last_error=True)
+            load = bind(shell, "SHLoadIndirectString", w.LONG, w.LPCWSTR, w.LPWSTR, w.UINT, w.LPVOID)
+            resolved = ctypes.create_unicode_buffer(256)
+            if load(os.path.expandvars(name), resolved, len(resolved), None) != 0:
+                raise ValueError("Windows could not resolve the installed theme's display name")
+            name = resolved.value.strip()
+        if not name:
+            raise ValueError("the installed theme has no display name")
     except (OSError, ConfigError, KeyError, ValueError) as error:
         raise Unavailable(f"Cannot load the installed Windows contrast palette: {error}") from error
-    return palette
+    return name, palette
 
 
 def saved_contrast_schemes(key):
@@ -211,9 +241,8 @@ def wait_for_appearance(read, expected, description):
 
 
 def verify_contrast_theme(settings, probe, result):
-    # The opt-in Windows Server 2022 image can start with an empty SPI scheme.
-    # Apply its built-in theme through Windows and keep the active theme as the
-    # restoration target. All preflight reads happen before the first mutation.
+    # The server image may start with no named scheme and ignore a theme launch.
+    # Use the accessibility API with the Windows-installed contrast scheme.
     windows = Path(os.environ["SystemRoot"]).resolve(strict=True)
     resources = windows / "Resources"
     app_themes = (Path(os.environ["LOCALAPPDATA"]) / "Microsoft/Windows/Themes").resolve()
@@ -224,8 +253,8 @@ def verify_contrast_theme(settings, probe, result):
     contrast_theme = resources / "Ease of Access Themes/hcblack.theme"
     if contrast_theme.resolve(strict=True) != contrast_theme:
         raise Unavailable("The installed Windows contrast theme does not resolve inside Windows")
-    palette = contrast_theme_palette(contrast_theme)
-    before = settings.contrast(), settings.palette()
+    scheme, palette = contrast_theme_settings(contrast_theme)
+    before = settings.contrast(), settings.palette(ACCESSIBILITY_PALETTE)
     before_animation = settings.animation()
     result["native_original"] = {"high_contrast": before[0].enabled, "palette": before[1],
                                  "animation_effects": before_animation}
@@ -235,34 +264,51 @@ def verify_contrast_theme(settings, probe, result):
         raise Unavailable("The installed contrast theme must differ from the runner's original palette")
 
     def read_appearance():
-        return settings.contrast().enabled, settings.palette()
+        return settings.contrast().enabled, settings.palette(ACCESSIBILITY_PALETTE)
 
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, CONTRAST_KEY, 0, winreg.KEY_READ | winreg.KEY_SET_VALUE) as key:
         schemes = saved_contrast_schemes(key)
+        result["activation"] = {"scheme": scheme, "palette_source": contrast_theme.name,
+                                "method": "SPI_SETHIGHCONTRAST"}
         try:
-            apply_theme(windows, contrast_theme)
+            settings.set_contrast(Contrast(before[0].flags | HCF_HIGHCONTRASTON, scheme), persist=True)
+            wait_for_appearance(lambda: settings.contrast().enabled, True, "the native high contrast flag")
+            if settings.palette(ACCESSIBILITY_PALETTE) != palette:
+                # The desktop shell can leave colors at the baseline. Apply
+                # the installed palette through the session's real Win32 colors.
+                settings.set_palette(palette)
+                result["activation"]["method"] += " and SetSysColors"
             wait_for_appearance(read_appearance, (True, palette), "the installed high contrast palette")
-            active = settings.contrast(), settings.animation(), settings.palette()
+            active = settings.contrast(), settings.animation(), settings.palette(ACCESSIBILITY_PALETTE)
             if not active[0].enabled or active[2] != palette:
                 raise Unavailable("Windows changed the high contrast palette before launching the probe")
-            result["native_before_probe"] = {"high_contrast": True, "palette": active[2],
-                                             "animation_effects": active[1], "theme": contrast_theme.name}
+            result["native_before_probe"] = {"high_contrast": True,
+                                             "palette": {role: active[2][role] for role in PALETTE},
+                                             "animation_effects": active[1]}
             probe()
-            if (settings.contrast(), settings.animation(), settings.palette()) != active:
+            if (settings.contrast(), settings.animation(), settings.palette(ACCESSIBILITY_PALETTE)) != active:
                 raise RuntimeError("The Windows high contrast theme changed during the probe")
         finally:
             result["restored"] = False
             try:
                 try:
-                    apply_theme(windows, original)
+                    restore_if_changed(settings.contrast, lambda state: settings.set_contrast(state, persist=True),
+                                       before[0])
+                    if registered_theme().resolve(strict=True) != original:
+                        apply_theme(windows, original)
+                    wait_for_appearance(lambda: settings.contrast().enabled, False, "the original contrast flag")
+                    if settings.palette(ACCESSIBILITY_PALETTE) != before[1]:
+                        settings.set_palette(before[1])
                     wait_for_appearance(read_appearance, (False, before[1]), "the original Windows palette")
                 finally:
                     try:
                         restore_contrast_schemes(key, schemes)
                     finally:
                         restore_if_changed(settings.animation, settings.set_animation, before_animation)
-                if (settings.contrast(), settings.palette()) != before or settings.animation() != before_animation:
+                if (settings.contrast(), settings.palette(ACCESSIBILITY_PALETTE)) != before:
                     raise RuntimeError("Windows did not restore the original accessibility preferences")
+                if settings.animation() != before_animation:
+                    raise RuntimeError("Windows did not restore the original animation preference")
                 if registered_theme().resolve(strict=True) != original or saved_contrast_schemes(key) != schemes:
                     raise RuntimeError("Windows did not restore the original theme and remembered contrast scheme")
             except (OSError, RuntimeError, subprocess.SubprocessError) as error:

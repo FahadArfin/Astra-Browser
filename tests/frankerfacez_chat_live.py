@@ -158,11 +158,24 @@ def close_manage(browser, frame, dialog):
     browser.close_dialog(browser.owned_dialog(frame, MANAGER))
 
 
+def evaluate_after_navigation(page, expression):
+    try:
+        return page.evaluate(expression)
+    except DiagnosticError as error:
+        # The target can publish its new URL just before Chromium makes the new
+        # document's default script context available. Retry that scoped read.
+        if str(error) != "The page rejected a diagnostic request":
+            raise
+        return None
+
+
 def see_chat(job, port, url, extension_id, *, enabled, seconds, checks):
     route = urlsplit(url)
     args = json.dumps([f"{route.scheme}://{route.netloc}", route.path, extension_id])
     source = f"{CHAT_SCAN}(...{args})"
     with owned_page(job, port, url) as page:
+        committed = f"location.href === {json.dumps(url)} && document.readyState === 'complete'"
+        expect("the committed public chat document", lambda: evaluate_after_navigation(page, committed), min(seconds, 8))
         if enabled:
             expect("Twitch's public chat list", lambda: page.evaluate(
                 "!!document.querySelector('.chat-scrollable-area__message-container')"), min(seconds, 8))
@@ -199,7 +212,8 @@ def see_chat(job, port, url, extension_id, *, enabled, seconds, checks):
                 !document.getElementById('ffz-script') && !document.body?.dataset.ffzExtension &&
                 !document.querySelector('img.ffz-emote[data-provider="ffz"]');
         })()"""
-        expect("public chat messages with FrankerFaceZ disabled", lambda: page.evaluate(no_publisher), seconds)
+        expect("public chat messages with FrankerFaceZ disabled",
+               lambda: evaluate_after_navigation(page, no_publisher), seconds)
         if page.evaluate(source) is not None:
             raise DiagnosticError("The disabled publisher still matched the emote scan")
         return set()
@@ -240,17 +254,22 @@ def exercise(job, desktop, port, folder, landing, chat_url, seconds, checks):
         if not rows or len(rows) > 48 or not observed.intersection(rows) or any(CODE.fullmatch(row) is None for row in rows):
             raise DiagnosticError("The native picker did not list an independently observed emote")
         browser.close_dialog(picker)
+        browser.wait("the browser frame to resume after canceling the picker", lambda: browser.is_enabled(frame))
         checks["native_picker_observed_and_canceled"] = True
 
     installed, _ = manage(browser, frame, "Enabled")
+    checks["native_enabled_entry_reopened"] = True
     browser.choose(installed, "Disable")
+    checks["native_disable_requested"] = True
     disabled, disabled_id = manage(browser, frame, "Disabled", browser.owned_dialog(frame, MANAGER))
     if disabled_id != extension_id or CHOICE in browser.rows(disabled)[1]:
         raise DiagnosticError("The disabled extension was still eligible for the chat action")
     close_manage(browser, frame, disabled)
+    checks["native_disabled_action_absent"] = True
     job.astra_navigate(frame, landing)
     browser.wait("loaded loopback control before the fresh public chat",
                  lambda: browser.state(frame) == ("Astra Fixture One — Astra", landing))
+    checks["loopback_control_between_chat_visits"] = True
     job.astra_navigate(frame, chat_url)
     see_chat(job, port, chat_url, extension_id, enabled=False, seconds=seconds, checks=checks)
     checks["disabled_fresh_chat_control"] = True

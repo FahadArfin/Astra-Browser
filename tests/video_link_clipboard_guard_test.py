@@ -57,6 +57,43 @@ class ClipboardGuardTest(unittest.TestCase):
         self.assertEqual([call.args for call in check.require_clipboard_station.call_args_list], [(10,)] * 3)
         inspect.assert_not_called()
 
+    def test_hosted_foreground_requires_the_exact_fixture_family(self):
+        check = object.__new__(link.HostedLinkCheck)
+        check.browser = SimpleNamespace(process=SimpleNamespace(pid=100), require_owned=Mock())
+        check.isolated = SimpleNamespace(
+            foreground=Mock(side_effect=[30, 31, 32, 10]),
+            root_owner=Mock(side_effect=lambda window, _flags: {30: 10, 31: 40, 32: 41}[window]),
+            window_thread=Mock(),
+        )
+        check.native = SimpleNamespace(pid=lambda window: {10: 100, 30: 200, 31: 200, 32: 100}[window])
+        check.renderer_pid = 200
+        check.require_clipboard_station(10)
+        with self.assertRaisesRegex(link.SmokeFailure, "lost the foreground"):
+            check.require_clipboard_station(10)
+        with self.assertRaisesRegex(link.SmokeFailure, "lost the foreground"):
+            check.require_clipboard_station(10)
+        check.require_clipboard_station(10)
+
+    def test_hosted_menu_filters_other_windows_in_the_renderer_process(self):
+        check = object.__new__(link.HostedLinkCheck)
+        check.browser = SimpleNamespace(process=SimpleNamespace(pid=100))
+        check.native = SimpleNamespace(pid=lambda window: {10: 100, 20: 200, 30: 200, 40: 200}[window])
+        check.isolated = SimpleNamespace(root_owner=lambda window, _flags: 10 if window != 40 else 50)
+        check.renderer_pid = 200
+        with patch.object(link, "inspect_link_menu") as inspect:
+            check.inspect_menu(10, 20, [40, 30, 20, 10], link.CLEAN_COPY)
+        self.assertEqual(list(inspect.call_args.args[0]), [30, 20, 10])
+        self.assertEqual(inspect.call_args.kwargs["hosted_scope"], (10, {30: 200, 20: 200, 10: 100}))
+
+    def test_hosted_uia_checks_the_window_again_after_fetching_the_pattern(self):
+        with patch.object(link, "powershell", return_value='{"invoked": true}') as inspect:
+            link.inspect_link_menu([10], link.CLEAN_COPY, Mock(), hosted_scope=(10, {10: 100}))
+        script = inspect.call_args.args[0]
+        pattern = script.index("$pattern = $matches[0].GetCurrentPattern(")
+        action = script.index("$pattern.Invoke()", pattern)
+        self.assertIn("$matches[0].Current.ProcessId -notin $windowPids.Values", script[pattern:action])
+        self.assertIn("Assert-LinkScope ([IntPtr]$hwnd)", script[pattern:action])
+
 
 if __name__ == "__main__":
     unittest.main()

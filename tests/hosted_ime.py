@@ -242,19 +242,20 @@ class HostedIme(FeatureRun):
     def select_candidate(self, focus, evidence):
         self.inputs.key(self.frame, focus, VK_SPACE)
         self.inputs.key(self.frame, focus, VK_SPACE)
-        before = self.wait("the Windows conversion candidate list and selected row", lambda: self.candidate(focus))
-        evidence["initial_candidate"] = before
-        self.inputs.key(self.frame, focus, VK_DOWN)
+        current = self.wait("the Windows conversion candidate list and selected row", lambda: self.candidate(focus))
+        evidence["initial_candidate"] = current
+        for _ in range(5):
+            self.inputs.key(self.frame, focus, VK_DOWN)
 
-        def changed_selection():
-            after = self.candidate(focus)
-            return after if after and after["selected"] != before["selected"] else None
+            def changed_selection():
+                after = self.candidate(focus)
+                return after if after and after["selected"] != current["selected"] else None
 
-        after = self.wait("Windows to move the candidate selection by one row", changed_selection)
-        if not KANJI.search(after["selected"]):
-            raise SmokeFailure("The selected Windows candidate did not contain a Kanji character")
-        evidence["selected_candidate"] = after
-        return after["selected"]
+            current = self.wait("Windows to move the candidate selection by one row", changed_selection)
+            evidence["selected_candidate"] = current
+            if KANJI.search(current["selected"]):
+                return current["selected"]
+        raise SmokeFailure("Windows did not select a Kanji candidate after five Down presses")
 
     def begin_composition(self, focus, classify, reset):
         for attempt in range(2):
@@ -335,9 +336,13 @@ class HostedIme(FeatureRun):
         self.wait("trusted pointer input on the WebView2 textarea", lambda: any(
             event["type"] == "pointerdown" for event in self.events()
         ))
-        focus = self.wait("owned WebView2 keyboard focus", lambda: self.inputs.focus(self.frame))
-        if focus in {self.frame, self.browser.address(self.frame)}:
-            raise SmokeFailure("The address edit or frame kept focus after clicking the textarea")
+        chrome = {self.frame, self.browser.address(self.frame)}
+
+        def page_focus():
+            focused = self.inputs.focus(self.frame)
+            return focused if focused and focused not in chrome else None
+
+        focus = self.wait("owned WebView2 keyboard focus", page_focus)
         self.focus_japanese(focus)
         evidence["locale"] = "0411"
 

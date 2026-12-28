@@ -18,7 +18,6 @@ from unittest.mock import patch
 from features import GW_OWNER, powershell
 from hosted_clipboard import HOSTED_CLIPBOARD, require_hosted_candidate
 from isolated_checks import check_desktop
-from isolated_desktop import run_on_desktop
 from msaa_live import ROLE_PAGE_TAB, client_for
 from smoke import (
     Browser, FixtureHandler, SmokeFailure, VK_CONTROL, VK_SHIFT, WM_GETTEXT, WM_KEYDOWN, WM_SETTEXT,
@@ -173,17 +172,57 @@ addEventListener('load', () => navigator.sendBeacon(location.pathname + '/ready'
 </script>""".encode("utf-8")
 
 
-def inspect_link_menu(windows, invoke, require_clipboard_access):
+def hosted_menu_guard(frame, pids):
+    allowed = "\n".join(f"    '{window}' = {pid}" for window, pid in pids.items())
+    return rf"""
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public class LinkMenuWindows {{
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+}}
+'@
+$frame = [IntPtr]{frame}
+$windowPids = @{{
+{allowed}
+}}
+function Test-LinkWindow([IntPtr]$window) {{
+    [uint32]$pidAtWindow = 0
+    $expected = $windowPids[$window.ToInt64().ToString()]
+    if (-not $expected -or -not [LinkMenuWindows]::GetWindowThreadProcessId($window, [ref]$pidAtWindow)) {{
+        return $false
+    }}
+    return $pidAtWindow -eq $expected -and
+        ($window -eq $frame -or [LinkMenuWindows]::GetAncestor($window, 3) -eq $frame)
+}}
+function Assert-LinkScope([IntPtr]$window) {{
+    if (-not (Test-LinkWindow $frame) -or -not (Test-LinkWindow $window) -or
+        -not (Test-LinkWindow ([LinkMenuWindows]::GetForegroundWindow()))) {{
+        throw 'The hosted link fixture lost its window or foreground before menu access'
+    }}
+}}
+"""
+
+
+def inspect_link_menu(windows, invoke, require_clipboard_access, *, hosted_scope=None):
     handles = ",".join(str(hwnd) for hwnd in windows)
     if invoke not in (None, MENU_ITEM, CLEAN_COPY, REDDIT_MENU, DISLIKES_MENU):
         raise ValueError("Only Astra fixture commands may be invoked")
     if invoke == CLEAN_COPY:
         require_clipboard_access()
     command = invoke or ""
+    guard = hosted_menu_guard(*hosted_scope) if hosted_scope else ""
+    check_scope = "Assert-LinkScope ([IntPtr]$hwnd)" if hosted_scope else ""
+    skip_stale = "if (-not (Test-LinkWindow ([IntPtr]$hwnd))) { continue }" if hosted_scope else ""
+    check_item = ("if ($matches[0].Current.ProcessId -notin $windowPids.Values) "
+                  "{ throw 'The hosted link command belongs to another process' }") if hosted_scope else ""
     try:
         return json.loads(powershell(rf"""
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+{guard}
 $scope = [Windows.Automation.TreeScope]::Subtree
 $kind = [Windows.Automation.AutomationElement]::ControlTypeProperty
 $itemType = [Windows.Automation.ControlType]::MenuItem
@@ -193,6 +232,8 @@ $deadline = [Diagnostics.Stopwatch]::StartNew()
 do {{
     foreach ($hwnd in @({handles})) {{
         try {{
+            {skip_stale}
+            {check_scope}
             $root = [Windows.Automation.AutomationElement]::FromHandle([IntPtr]$hwnd)
             $items = @($root.FindAll($scope, $condition))
             $names = @($items | ForEach-Object {{ $_.Current.Name }})
@@ -205,7 +246,10 @@ do {{
             $matches = @($items | Where-Object {{ $_.Current.Name -ceq '{command}' }})
             $invoked = $false
             if ('{command}' -and $matches.Count -eq 1) {{
-                $matches[0].GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+                $pattern = $matches[0].GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern)
+                {check_item}
+                {check_scope}
+                $pattern.Invoke()
                 $invoked = $true
             }}
             ConvertTo-Json -Compress -InputObject @{{
@@ -254,7 +298,7 @@ class LinkCheck:
         self.native.window_title(window, text, len(text))
         return text.value
 
-    def right_click(self, target, point):
+    def right_click(self, _frame, target, point):
         self.isolated.window_thread(self.browser, target)
         if not self.isolated.to_client(target, ctypes.byref(point)):
             raise win_error("ScreenToClient(WebView2 render widget)")
@@ -278,6 +322,16 @@ class LinkCheck:
     def context_count(self, path):
         return self.fixture.beacons(path + "/context")
 
+    def inspect_menu(self, frame, _target, windows, invoke):
+        return inspect_link_menu(windows, invoke, lambda: self.require_clipboard_station(frame))
+
+    def dismiss_menu(self, frame, _target, window, pids):
+        self.isolated.window_thread(self.browser, window)
+        if self.native.pid(window) not in pids:
+            raise SmokeFailure("The right-click menu window changed before dismissal")
+        if not self.native.post_message(window, WM_KEYDOWN, VK_ESCAPE, 1):
+            raise win_error("PostMessageW(Escape to link menu)")
+
     def choose(self, frame, path, *, invoke=None):
         if invoke == CLEAN_COPY:
             self.require_clipboard_station(frame)
@@ -287,7 +341,7 @@ class LinkCheck:
         pids = {self.browser.process.pid, self.native.pid(target)} - {None}
         existing = self.windows(pids)
         before = self.context_count(path)
-        self.right_click(target, point)
+        self.right_click(frame, target, point)
         self.wait("trusted right-click on the fixture link", lambda: self.context_count(path) > before)
 
         def menu_windows():
@@ -307,7 +361,7 @@ class LinkCheck:
             self.require_clipboard_station(frame)
             if sequence() != clipboard_before:
                 raise SmokeFailure("The link context menu changed the private clipboard before invocation")
-        menu = inspect_link_menu(windows, invoke, lambda: self.require_clipboard_station(frame))
+        menu = self.inspect_menu(frame, target, windows, invoke)
         names = menu["names"]
         sensitive = {"/signed", "/reddit-signed", "/reddit-profile-signed", "/sensitive"}
         if (names.count(MENU_ITEM) != int(path == "/video") or menu["invoked"] != bool(invoke)
@@ -323,11 +377,7 @@ class LinkCheck:
                 raise SmokeFailure(f"Custom link action was disabled or missing Invoke: {menu!r}")
         menu_window = menu.pop("hwnd")
         if not invoke:
-            self.isolated.window_thread(self.browser, menu_window)
-            if self.native.pid(menu_window) not in pids:
-                raise SmokeFailure("The right-click menu window changed before dismissal")
-            if not self.native.post_message(menu_window, WM_KEYDOWN, VK_ESCAPE, 1):
-                raise win_error("PostMessageW(Escape to link menu)")
+            self.dismiss_menu(frame, target, menu_window, pids)
         return menu
 
     def tab_count(self, frame):
@@ -409,6 +459,7 @@ class LinkCheck:
 
         self.wait("the isolated clipboard to be released after copy", try_open)
         try:
+            self.require_clipboard_station(frame)
             if owner() != frame:
                 raise SmokeFailure(f"Astra did not own the isolated clipboard after copying {path}")
             memory = get_data(CF_UNICODETEXT)
@@ -433,7 +484,12 @@ class LinkCheck:
         sequence = bind(self.isolated.user, "GetClipboardSequenceNumber", w.DWORD)
         before = sequence()
         menu = self.choose(frame, path, invoke=CLEAN_COPY)
-        self.wait("new clipboard contents on the fixture station", lambda: sequence() not in (0, before))
+
+        def copied_to_clipboard():
+            self.require_clipboard_station(frame)
+            return sequence() not in (0, before)
+
+        self.wait("new clipboard contents on the fixture station", copied_to_clipboard)
         copied = self.require_exact_clipboard(frame, expected, path)
         if self.browser.frames() != [frame] or self.browser.state(frame) != source:
             raise SmokeFailure(f"Copying the link from {path} changed the source view")
@@ -554,11 +610,90 @@ class LinkCheck:
             raise SmokeFailure("The WebView2 test attempted to connect to the video site")
 
 
+class HostedLinkInput:
+    child_at_screen_point = IsolatedWheel.child_at_screen_point
+    target = IsolatedWheel.target
+
+    def __init__(self):
+        from paste_go_live import HostedInput
+
+        desktop = HostedInput()
+        self.user = desktop.user
+        self.foreground = desktop.foreground
+        self.root_owner = bind(self.user, "GetAncestor", w.HWND, w.HWND, w.UINT)
+        self.activate = desktop.activate
+        self.require_input_desktop = desktop.require_input_desktop
+        self.native = desktop.native
+        self.client_rect = bind(self.user, "GetClientRect", w.BOOL, w.HWND, ctypes.POINTER(w.RECT))
+        self.to_screen = bind(self.user, "ClientToScreen", w.BOOL, w.HWND, ctypes.POINTER(w.POINT))
+        self.to_client = bind(self.user, "ScreenToClient", w.BOOL, w.HWND, ctypes.POINTER(w.POINT))
+        self.child_at = bind(self.user, "ChildWindowFromPointEx", w.HWND, w.HWND, w.POINT, w.UINT)
+
+    def window_thread(self, browser, window):
+        # The hit-tested WebView widget and its menu may run in WebView2's process.
+        thread = browser.native.window_pid(window, None)
+        if not thread:
+            raise win_error("GetWindowThreadProcessId")
+        self.require_input_desktop(thread)
+        return thread
+
+
 class HostedLinkCheck(LinkCheck):
     def __init__(self, browser, isolated, fixture):
         super().__init__(browser, isolated, fixture)
         self.origin = f"http://127.0.0.1:{fixture.server_port}"
         self.source = (f"{HOSTED_LINK_TITLE} — Astra", self.origin + HOSTED_LINK_PATH)
+        self.renderer_pid = None
+        self.menu_windows = {}
+
+    def related_window(self, frame, window, pid):
+        return bool(window and pid and self.native.pid(window) == pid
+                    and (window == frame or self.isolated.root_owner(window, 3) == frame))
+
+    def require_clipboard_station(self, frame, *windows):
+        for window in (frame, *windows):
+            self.browser.require_owned(window)
+            self.isolated.window_thread(self.browser, window)
+        foreground = self.isolated.foreground()
+        pid = self.native.pid(foreground) if foreground else None
+        if pid not in (self.browser.process.pid, self.renderer_pid) or not self.related_window(frame, foreground, pid):
+            raise SmokeFailure("The hosted link fixture lost the foreground before clipboard access")
+        self.isolated.window_thread(self.browser, foreground)
+
+    def right_click(self, frame, target, point):
+        if not self.related_window(frame, target, self.renderer_pid) or self.isolated.foreground() != frame:
+            raise SmokeFailure("The hosted link fixture lost its WebView or foreground before the right-click")
+        super().right_click(frame, target, point)
+
+    def inspect_menu(self, frame, target, windows, invoke):
+        frame_pid = self.browser.process.pid
+        self.menu_windows = {}
+        for window in windows:
+            pid = self.native.pid(window)
+            if pid in (frame_pid, self.renderer_pid) and self.related_window(frame, window, pid):
+                self.menu_windows[window] = pid
+        if frame not in self.menu_windows or target not in self.menu_windows:
+            raise SmokeFailure("The hosted link fixture lost its Astra frame or WebView window")
+        return inspect_link_menu(self.menu_windows, invoke, lambda: self.require_clipboard_station(frame),
+                                 hosted_scope=(frame, self.menu_windows))
+
+    def dismiss_menu(self, frame, target, window, pids):
+        if not self.related_window(frame, window, self.menu_windows.get(window)):
+            raise SmokeFailure("The hosted link menu no longer belongs to the fixture frame")
+        super().dismiss_menu(frame, target, window, pids)
+        if window not in (frame, target):
+            self.wait("the hosted link popup to close", lambda: not self.native.visible(window))
+
+    def focus_frame(self, frame):
+        self.browser.require_owned(frame)
+        self.isolated.window_thread(self.browser, frame)
+        if self.isolated.foreground() != frame:
+            self.isolated.activate(frame)
+        self.wait("the hosted link fixture frame to become foreground", lambda: self.isolated.foreground() == frame)
+
+    def choose(self, frame, path, *, invoke=None):
+        self.focus_frame(frame)
+        return super().choose(frame, path, invoke=invoke)
 
     def load(self, frame, _path):
         self.wait("the startup link fixture document", lambda: (
@@ -574,6 +709,9 @@ class HostedLinkCheck(LinkCheck):
         if not current:
             return None
         target, _ = current
+        self.renderer_pid = self.native.pid(target)
+        if not self.related_window(frame, target, self.renderer_pid):
+            raise SmokeFailure("The hosted link target left the fixture frame")
         bounds = w.RECT()
         if not self.isolated.client_rect(target, ctypes.byref(bounds)):
             raise win_error("GetClientRect(WebView2 render widget)")
@@ -587,11 +725,11 @@ class HostedLinkCheck(LinkCheck):
         return target, point
 
     def run(self, report, clipboard):
-        if not clipboard or not self.browser.hosted_clipboard:
+        if not clipboard or not isinstance(self.isolated, HostedLinkInput):
             raise SmokeFailure("The startup link fixture requires the admitted hosted clipboard worker")
-        frame = self.wait("the isolated Astra frame", lambda: next(iter(self.browser.frames()), None))
-        self.isolated.window_thread(self.browser, frame)
         try:
+            frame = self.wait("the hosted Astra frame", lambda: next(iter(self.browser.frames()), None))
+            self.focus_frame(frame)
             source = self.load(frame, HOSTED_LINK_PATH)
             report["video_copy_menu"], report["copied_video_url"] = self.copy_link_exact(frame, source, "/video", CLEAN)
             self.check_suppressed_link(frame, report, "/signed", clipboard)
@@ -628,14 +766,10 @@ class HostedLinkCheck(LinkCheck):
 def launch_clipboard_worker(args):
     from address_ops_live import STATION_ENV, job_exit_code, launch_desktop_job, private_station
 
-    def launch(station, desktop):
+    with private_station() as (station, desktop):
         command = [sys.executable, "-B", str(Path(__file__).resolve()), "--clipboard-worker",
                    "--exe", str(args.exe), "--out", str(args.out)]
-        env = {**os.environ, "ASTRA_DIAGNOSTIC_DESKTOP": desktop, "PYTHONUTF8": "1"}
-        if args.hosted_clipboard:
-            command.append("--hosted-clipboard")
-        else:
-            env[STATION_ENV] = station
+        env = {**os.environ, "ASTRA_DIAGNOSTIC_DESKTOP": desktop, STATION_ENV: station, "PYTHONUTF8": "1"}
         with launch_desktop_job(command, env, f"{station}\\{desktop}") as job:
             status = job_exit_code(job, 35000)
             if status is None:
@@ -643,12 +777,6 @@ def launch_clipboard_worker(args):
             if not (args.out / "results.json").is_file():
                 raise SmokeFailure(f"The isolated clipboard worker exited without results ({status})")
             return status
-
-    if args.hosted_clipboard:
-        require_hosted_candidate(args.exe)
-        return run_on_desktop(lambda desktop: launch("WinSta0", desktop))
-    with private_station() as (station, desktop):
-        return launch(station, desktop)
 
 
 def main(check_class=LinkCheck):
@@ -661,12 +789,12 @@ def main(check_class=LinkCheck):
     mode.add_argument("--clipboard-worker", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--hosted-clipboard", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
-    if args.hosted_clipboard and not (args.clipboard or args.clipboard_worker):
+    if args.hosted_clipboard and not args.clipboard:
         parser.error("Hosted clipboard requires an explicit clipboard fixture")
     args.exe, args.out = args.exe.resolve(), args.out.resolve()
     if sys.platform != "win32" or not args.exe.is_file():
         parser.error("Provide an existing Windows Astra executable")
-    if args.clipboard:
+    if args.clipboard and not args.hosted_clipboard:
         try:
             args.out.mkdir(parents=True)
             return launch_clipboard_worker(args)
@@ -677,10 +805,17 @@ def main(check_class=LinkCheck):
     with args.exe.open("rb") as executable:
         report = {"sha256": hashlib.file_digest(executable, "sha256").hexdigest(), "status": "failed"}
     try:
-        check_desktop()
-        isolated = IsolatedWheel()
         if args.hosted_clipboard:
+            from address_ops_live import PROFILE_ENV, STATION_ENV
+
+            if any(key in os.environ for key in ("ASTRA_DIAGNOSTIC_DESKTOP", STATION_ENV, PROFILE_ENV)):
+                raise SmokeFailure("The foreground link probe requires a fresh hosted worker")
             require_hosted_candidate(args.exe)
+            isolated = HostedLinkInput()
+            report["desktop"] = "hosted-input"
+        else:
+            check_desktop()
+            isolated = IsolatedWheel()
         with (tempfile.TemporaryDirectory(prefix="astra-video-link-", ignore_cleanup_errors=True) as temp,
               loopback_fixture() as fixture):
             # An unexpected launch cannot find a WebRust2 bundle beside this exact executable copy.
@@ -699,24 +834,21 @@ def main(check_class=LinkCheck):
             if args.clipboard_worker:
                 from address_ops_live import StationBrowser
 
+                browser = StationBrowser(isolated.native(), executable, root / "profile", env, isolated)
+            else:
                 launch_args = ()
                 if args.hosted_clipboard:
-                    # Let Astra initialize WebView2 with a pending document on the non-input desktop.
                     launch_args = (f"http://127.0.0.1:{fixture.server_port}{HOSTED_LINK_PATH}",)
-                browser = StationBrowser(
-                    isolated.native(), executable, root / "profile", env, isolated,
-                    hosted=args.hosted_clipboard, launch_args=launch_args,
-                )
-            else:
                 with patch.dict(os.environ, env, clear=True):
-                    browser = Browser(isolated.native(), executable, root / "profile", args.out, restore=False)
+                    browser = Browser(isolated.native(), executable, root / "profile", args.out,
+                                      restore=False, launch_args=launch_args)
             try:
                 selected_check = HostedLinkCheck if args.hosted_clipboard else check_class
                 check = selected_check(browser, isolated, fixture)
                 if args.reddit:
                     check.run_reddit(report)
                 else:
-                    check.run(report, args.clipboard_worker)
+                    check.run(report, args.clipboard_worker or args.hosted_clipboard)
             finally:
                 if args.clipboard_worker:
                     browser.cleanup()

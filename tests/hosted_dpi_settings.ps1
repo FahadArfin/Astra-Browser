@@ -1,7 +1,11 @@
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('elevated', 'restore')]
-    [string]$Mode
+    [ValidateSet('elevated', 'restore', 'resolution')]
+    [string]$Mode,
+    [ValidateSet('125', '150')]
+    [int]$PreferredScale = 150,
+    [int]$Width,
+    [int]$Height
 )
 
 $ErrorActionPreference = 'Stop'
@@ -16,6 +20,14 @@ if ($env:ASTRA_DESKTOP_SCOPE -cne 'display' -or $env:RUNNER_ENVIRONMENT -cne 'gi
     (Get-ItemPropertyValue 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' CurrentBuildNumber) -cne '20348' -or
     (Get-Process -Id $PID).SessionId -eq 0) {
     throw 'Display scaling requires the opt-in GitHub-hosted Windows Server 2022 desktop.'
+}
+
+if ($Mode -eq 'resolution') {
+    if ($Width -lt 640 -or $Width -gt 7680 -or $Height -lt 480 -or $Height -gt 4320) {
+        throw 'The requested hosted test resolution is outside the supported bounds.'
+    }
+    Set-DisplayResolution -Width $Width -Height $Height -Force
+    exit 0
 }
 
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
@@ -38,22 +50,18 @@ function Find-ScaleControl {
     if ($settings.Count -ne 1) { return }
 
     $processMatch = [Windows.Automation.PropertyCondition]::new($processProperty, $settings[0].Id)
+    $scaleMatch = [Windows.Automation.AndCondition]::new([Windows.Automation.Condition[]]@($processMatch, $combos))
     $frames = $root.FindAll($children, [Windows.Automation.Condition]::TrueCondition)
     $frameHostIds = @(Get-Process -Name 'ApplicationFrameHost' -ErrorAction SilentlyContinue |
         Where-Object SessionId -eq $session | Select-Object -ExpandProperty Id)
     foreach ($frame in $frames) {
-        if ($frame.Current.ProcessId -eq $settings[0].Id) {
-            $content = $frame
-        } elseif ($frame.Current.ProcessId -in $frameHostIds) {
-            $content = $frame.FindFirst($descendants, $processMatch)
-        } else {
+        if ($frame.Current.ProcessId -ne $settings[0].Id -and $frame.Current.ProcessId -notin $frameHostIds) {
             continue
         }
-        if ($null -eq $content) { continue }
-        foreach ($combo in $content.FindAll($descendants, $combos)) {
-            if ($combo.Current.ProcessId -eq $settings[0].Id -and $combo.Current.IsEnabled -and
+        foreach ($combo in $frame.FindAll($descendants, $scaleMatch)) {
+            if ($combo.Current.IsEnabled -and
                 ($combo.Current.AutomationId -match '^SystemSettings_Display_.*(?:Dpi|Scale)' -or
-                 $combo.Current.Name -match '^(?:Scale|Change the size of text, apps, and other items)(?:$|[, :])')) {
+                 $combo.Current.Name -match '^(?:Scale|Change the size of text, apps,? and other items)(?:$|[, :])')) {
                 $combo
             }
         }
@@ -63,7 +71,12 @@ function Find-ScaleControl {
 Start-Process 'ms-settings:display'
 $deadline = [Diagnostics.Stopwatch]::StartNew()
 do {
-    $controls = @(Find-ScaleControl)
+    try {
+        $controls = @(Find-ScaleControl)
+    } catch [Windows.Automation.ElementNotAvailableException] {
+        # Settings may replace its visual tree while the Display page loads.
+        $controls = @()
+    }
     if ($controls.Count -gt 1) { throw 'Windows exposed more than one Display scale control.' }
     if ($controls.Count -eq 1) { break }
     Start-Sleep -Milliseconds 250
@@ -73,7 +86,7 @@ if ($controls.Count -ne 1) { throw 'Windows Settings exposes no enabled Display 
 $scale = $controls[0]
 $expand = $scale.GetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern)
 $expand.Expand()
-$candidates = if ($Mode -eq 'restore') { @(100) } else { @(150, 125) }
+$candidates = if ($Mode -eq 'restore') { @(100) } elseif ($PreferredScale -eq 125) { @(125, 150) } else { @(150, 125) }
 $deadline.Restart()
 do {
     $options = @($scale.FindAll($descendants, $listItems) |

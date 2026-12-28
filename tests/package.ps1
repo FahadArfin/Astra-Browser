@@ -77,6 +77,41 @@ function Assert-FileHash([string]$Path, [string]$Expected) {
     return $actual
 }
 
+function Test-SandboxBundle([string]$Folder, [string]$Scratch, [string]$ExecutableHash, [string]$PreparerHash) {
+    $preparer = Join-Path $Folder 'Prepare Astra Sandbox.ps1'
+    $null = Assert-FileHash $preparer $PreparerHash
+    $configPath = & $preparer -StagingParent $Scratch
+    [xml]$document = Get-Content -LiteralPath $configPath -Raw
+    $config = $document.Configuration
+    $mapping = @($config.MappedFolders.MappedFolder)
+    $payload = Join-Path (Split-Path -Parent $configPath) 'payload'
+    if ($mapping.Count -ne 1 -or $mapping[0].HostFolder -cne $payload -or
+        $mapping[0].SandboxFolder -cne 'C:\AstraPayload' -or $mapping[0].ReadOnly -cne 'true') {
+        throw 'Windows Sandbox must map only its staged payload folder, read-only.'
+    }
+    $files = @(Get-ChildItem -LiteralPath $payload -Force)
+    if ($files.Count -ne 1 -or $files[0].Name -cne 'astra.exe' -or $files[0].PSIsContainer) {
+        throw 'The Windows Sandbox payload must contain only the reviewed executable.'
+    }
+    foreach ($setting in @('ClipboardRedirection', 'AudioInput', 'VideoInput', 'PrinterRedirection', 'vGPU')) {
+        if ($config.$setting -cne 'Disable') {
+            throw "Windows Sandbox must disable $setting."
+        }
+    }
+    if ($config.ProtectedClient -cne 'Enable' -or $config.Networking -cne 'Enable') {
+        throw 'Windows Sandbox must request Protected Client and network access.'
+    }
+    $command = $config.LogonCommand.Command
+    if ($command -cnotmatch '^C:\\Windows\\System32\\WindowsPowerShell\\v1\.0\\powershell\.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand ([A-Za-z0-9+/=]+)$') {
+        throw 'Windows Sandbox must run its guest preparation command.'
+    }
+    $guest = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($Matches[1]))
+    if (-not $guest.Contains("-ne '$($ExecutableHash.ToUpperInvariant())'")) {
+        throw 'The guest must verify the reviewed executable hash.'
+    }
+    return (Assert-FileHash $files[0].FullName $ExecutableHash)
+}
+
 function Invoke-UiSmoke([string]$Exe, [string]$Label) {
     $smokeOut = Join-Path $evidence $Label
     [IO.Directory]::CreateDirectory($smokeOut) | Out-Null
@@ -200,6 +235,7 @@ try {
         $report.inputs[$name] = Assert-FileHash (Join-Path $dist $name) $manifest[$name]
     }
     $repository = Join-Path $PSScriptRoot '..'
+    $preparerHash = (Get-FileHash -LiteralPath (Join-Path $repository 'packaging\Prepare Astra Sandbox.ps1') -Algorithm SHA256).Hash
     $documentNames = @('GPU_VIDEO.md', 'KNOWN_LIMITATIONS.md')
     foreach ($name in $documentNames) {
         $hash = Get-FileHash -LiteralPath (Join-Path $repository $name) -Algorithm SHA256
@@ -224,6 +260,7 @@ try {
         $markerCreated = $true
 
         $report.setup.executable_sha256 = Assert-FileHash $installedExe $exeHash
+        $report.setup.sandbox_payload_sha256 = Test-SandboxBundle $install $work $exeHash $preparerHash
         $report.setup.notices_sha256 = Assert-FileHash (Join-Path $install 'THIRD_PARTY_NOTICES.txt') $manifest['THIRD_PARTY_NOTICES.txt']
         foreach ($name in $documentNames) {
             $report.documentation.installed[$name] = Assert-FileHash (Join-Path $install $name) $report.documentation.repository[$name]
@@ -297,6 +334,7 @@ try {
         Expand-Archive -LiteralPath (Join-Path $dist $zipName) -DestinationPath $portable
         $portableExe = Join-Path $portable 'astra.exe'
         $report.portable.executable_sha256 = Assert-FileHash $portableExe $exeHash
+        $report.portable.sandbox_payload_sha256 = Test-SandboxBundle $portable $work $exeHash $preparerHash
         $report.portable.notices_sha256 = Assert-FileHash (Join-Path $portable 'THIRD_PARTY_NOTICES.txt') $manifest['THIRD_PARTY_NOTICES.txt']
         foreach ($name in $documentNames) {
             $report.documentation.portable[$name] = Assert-FileHash (Join-Path $portable $name) $report.documentation.repository[$name]

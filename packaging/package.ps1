@@ -167,6 +167,7 @@ try {
     $packageFiles = @{
         'astra.exe' = $sourceExe
         'astra.ico' = Join-Path $repoRoot 'assets\astra.ico'
+        'Prepare Astra Sandbox.ps1' = Join-Path $PSScriptRoot 'Prepare Astra Sandbox.ps1'
         'QUICKSTART.txt' = Join-Path $PSScriptRoot 'QUICKSTART.txt'
         'README.md' = Join-Path $repoRoot 'README.md'
         'SECURITY.md' = Join-Path $repoRoot 'SECURITY.md'

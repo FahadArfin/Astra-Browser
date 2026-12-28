@@ -9,14 +9,15 @@ mod frankerfacez;
 #[path = "content/payload.rs"]
 mod payload;
 #[path = "content_reddit_enhancement_suite.rs"]
-mod reddit_enhancement_suite;
+pub(super) mod reddit_enhancement_suite;
 #[path = "content/return_youtube_dislike.rs"]
 pub(super) mod return_youtube_dislike;
 #[path = "seventv.rs"]
 mod seventv;
 
 pub(super) use reddit_enhancement_suite::{
-    check_options as check_reddit_options, send_key as send_reddit_key,
+    change_module_setting as change_reddit_module_setting, check_options as check_reddit_options,
+    poll as poll_reddit, send_key as send_reddit_key,
 };
 
 use engine::View;

@@ -2,7 +2,6 @@
 
 import argparse
 from collections import Counter
-import ctypes
 from ctypes import wintypes as w
 import json
 import os
@@ -10,17 +9,14 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-from unittest.mock import patch
 from urllib.parse import urlsplit
 
 from address_ops_live import (
     ADDRESS_CONTROL, MF_BYPOSITION, MF_UNAVAILABLE, PROFILE_ENV, STATION_ENV, WM_PASTE,
-    AddressFixture, AddressRun, current_station, station_details,
+    AddressFixture, HostedAddressRun, HostedInput,
 )
 from hosted_clipboard import HOSTED_CLIPBOARD, require_hosted_candidate
-from keyboard_nav import GuiThreadInfo
-from smoke import Browser, Native, SmokeFailure, VK_CONTROL, VK_SHIFT, bind, loopback_fixture, win_error
-from wheel_live import IsolatedWheel, UOI_IO
+from smoke import SmokeFailure, VK_CONTROL, VK_SHIFT, bind, loopback_fixture
 from wizard import WM_CHAR, assert_equal, disposable_workspace
 
 
@@ -31,57 +27,7 @@ DRAFT = "/smoke/four?paste_go=draft"
 MENU_LABEL = "Paste and &go"
 
 
-class HostedInput:
-    active_edit = IsolatedWheel.active_edit
-
-    def __init__(self):
-        self.user = user = ctypes.WinDLL("user32", use_last_error=True)
-        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-        current_thread = bind(kernel, "GetCurrentThreadId", w.DWORD)
-        self.desktop = bind(user, "GetThreadDesktop", w.HANDLE, w.DWORD)
-        self.info = bind(user, "GetUserObjectInformationW", w.BOOL, w.HANDLE, ctypes.c_int,
-                         w.LPVOID, w.DWORD, ctypes.POINTER(w.DWORD))
-        self.gui = bind(user, "GetGUIThreadInfo", w.BOOL, w.DWORD, ctypes.POINTER(GuiThreadInfo))
-        self.foreground = bind(user, "GetForegroundWindow", w.HWND)
-        self.activate = bind(user, "SetForegroundWindow", w.BOOL, w.HWND)
-        self.clipboard_owner = bind(user, "GetClipboardOwner", w.HWND)
-        station, visible = station_details(self.info, current_station(user))
-        if station.casefold() != "winsta0" or not visible:
-            raise SmokeFailure("Expected the disposable hosted VM's input window station")
-        self.require_input_desktop(current_thread())
-
-    def native(self):
-        return Native()
-
-    def require_input_desktop(self, thread):
-        desktop = self.desktop(thread)
-        receiving_input = w.BOOL()
-        if not desktop or not self.info(desktop, UOI_IO, ctypes.byref(receiving_input),
-                                        ctypes.sizeof(receiving_input), None):
-            raise win_error("GetUserObjectInformationW(UOI_IO)")
-        if not receiving_input.value:
-            raise SmokeFailure("The fixture or Astra window is outside the hosted input desktop")
-
-    def window_thread(self, browser, window):
-        browser.require_owned(window)
-        thread = browser.native.window_pid(window, None)
-        if not thread:
-            raise win_error("GetWindowThreadProcessId")
-        self.require_input_desktop(thread)
-        return thread
-
-
-class PasteGoRun(AddressRun):
-    def authorize_clipboard(self, *, reading=False):
-        for window in (self.frame, self.edit):
-            self.isolated.window_thread(self.browser, window)
-        foreground = self.isolated.foreground()
-        if foreground != self.frame and (not foreground or foreground != self.popup_window()):
-            raise SmokeFailure("The disposable Astra frame lost the foreground")
-        if reading:
-            owner = self.isolated.clipboard_owner()
-            self.isolated.window_thread(self.browser, owner)
-
+class PasteGoRun(HostedAddressRun):
     def document_ready(self, address, evidence):
         parts = urlsplit(address)
         request = parts.path + "?" + parts.query
@@ -95,16 +41,6 @@ class PasteGoRun(AddressRun):
                         title_matches=actual_title == title)
         return (evidence["document_get"] > 0 and evidence["renderer_ready"] > 0
                 and evidence["draft_get"] == 0 and evidence["address_matches"] and evidence["title_matches"])
-
-    def focus_edit(self):
-        self.browser.require_owned(self.frame)
-        if self.isolated.foreground() != self.frame:
-            self.isolated.activate(self.frame)
-        self.wait("the disposable Astra frame to become foreground", lambda: self.isolated.foreground() == self.frame)
-        self.press(ord("L"), VK_CONTROL)
-        thread = self.isolated.window_thread(self.browser, self.frame)
-        self.wait("the Astra address edit to receive focus",
-                  lambda: self.isolated.active_edit(thread, self.frame, self.edit))
 
     def invoke_paste_go_menu(self, draft):
         with self.address_popup(draft, "draft") as popup:
@@ -146,15 +82,8 @@ class PasteGoRun(AddressRun):
         self.report["origin"] = self.origin
         start = self.origin + START
         draft = self.origin + DRAFT
-        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("WEBVIEW2_")}
-        env["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = (
-            "--disable-background-networking "
-            f"--proxy-server={self.origin} --proxy-bypass-list=127.0.0.1"
-        )
-        with patch.dict(os.environ, env, clear=True):
-            # Seed a real renderer through the startup path before driving address input.
-            self.browser = Browser(self.native, self.args.exe, self.profile, self.args.out,
-                                   restore=False, launch_args=(start,))
+        # Seed a real renderer through the startup path before driving address input.
+        self.browser = self.start_hosted_browser(start)
         try:
             self.frame = self.wait("an owned Astra frame and address edit", self.first_frame)
             self.isolated.window_thread(self.browser, self.frame)

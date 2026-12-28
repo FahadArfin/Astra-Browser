@@ -38,6 +38,7 @@ fn main() {
         .filter(|&port| port != 0)
         .expect("missing loopback fixture port");
     assert!(args.next().is_none());
+    eprintln!("seed-stage verify-empty-profile");
     let dir = checked_profile(&root, port);
     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok() }.expect("initialize COM");
     seed(&dir, port);
@@ -126,6 +127,7 @@ fn checked_profile(root: &Path, port: u16) -> PathBuf {
 }
 
 fn seed(dir: &Path, port: u16) {
+    eprintln!("seed-stage create-host-window");
     let hwnd = unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
@@ -147,11 +149,13 @@ fn seed(dir: &Path, port: u16) {
     let send: SendEvent = Rc::new(move |event| {
         let _ = tx.send(event);
     });
+    eprintln!("seed-stage initialize-webview-environment");
     engine::initialize(dir, false, false, false, send.clone())
         .expect("initialize fixture WebView2");
     let Event::Ready(environment) = receive(&rx) else {
         panic!("fixture environment unavailable")
     };
+    eprintln!("seed-stage create-webview-controller");
     environment
         .create(hwnd.0 as isize, 1, false, &model::Settings::default(), send)
         .expect("create fixture WebView2 controller");
@@ -163,6 +167,7 @@ fn seed(dir: &Path, port: u16) {
         }
     };
     let mut pid = 0;
+    eprintln!("seed-stage configure-password-saving");
     unsafe {
         let settings = view
             .core
@@ -183,6 +188,7 @@ fn seed(dir: &Path, port: u16) {
         view.controller.SetBounds(bounds).unwrap();
         let _ = ShowWindow(hwnd, SW_SHOW);
         view.controller.SetIsVisible(true).unwrap();
+        eprintln!("seed-stage navigate-loopback-form");
         view.core
             .Navigate(&HSTRING::from(format!("http://127.0.0.1:{port}/login")))
             .unwrap();

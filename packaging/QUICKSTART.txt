@@ -18,6 +18,19 @@ Portable.cmd to put browsing data in the profile folder beside astra.exe.
 Close all portable Astra windows before moving the folder. Treat the profile
 as private, since it can contain history and signed-in sessions.
 
+Windows Sandbox browsing
+
+With Windows Sandbox installed, run these commands from this folder in PowerShell 7.
+
+  $configuration = & '.\Prepare Astra Sandbox.ps1'
+  Invoke-Item -LiteralPath $configuration
+
+Astra and WebView2 run in the Windows guest. The guest needs WebView2 Evergreen.
+The only folder shared from the host contains a read-only copy of astra.exe.
+The guest can reach the network. Close Windows Sandbox to discard the session.
+Reuse the configuration with this Astra build or delete its parent folder once
+the guest is closed. See README.md for the required Windows feature and limitations.
+
 Optional native streaming
 
 WebRust2 MSE is an experimental player for public test videos. It runs

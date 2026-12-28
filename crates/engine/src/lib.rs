@@ -371,6 +371,15 @@ fn set_page_theme(profile: &ICoreWebView2Profile, settings: &Settings) -> Result
 }
 
 impl View {
+    pub fn set_parent_window(&self, parent: HWND) -> Result<()> {
+        // Invalidate menus on both sides of the COM call, which can reenter the STA.
+        let placement = &self.navigation.link_menu_placement;
+        placement.set(placement.get().wrapping_add(1));
+        let result = unsafe { self.controller.SetParentWindow(parent) };
+        placement.set(placement.get().wrapping_add(1));
+        result
+    }
+
     /// Track the document through native dialogs, which can pump COM callbacks
     /// before the shell processes its queued navigation events.
     pub fn document_stamp(&self) -> Option<DocumentStamp> {
@@ -382,6 +391,15 @@ impl View {
                 navigation: Rc::downgrade(&self.navigation),
                 revision: self.navigation.revision.get(),
             })
+    }
+
+    /// Bind a fresh stamp to a source already reflected in the shell.
+    pub fn document_stamp_for_source(&self, expected: &str) -> Option<DocumentStamp> {
+        let document = self.document_stamp()?;
+        let source =
+            unsafe { read_page_text(|out| self.core.Source(out), String::from_utf16_lossy) }
+                .ok()?;
+        (source == expected && document.is_current()).then_some(document)
     }
 
     /// True only if this controller registered the native screen capture handler.
@@ -803,6 +821,7 @@ fn key_binding(
 /// completion of the old one, which must not stop the newer loading indicator.
 #[derive(Default)]
 struct Navigation {
+    link_menu_placement: Cell<u64>,
     pending: Cell<Option<u64>>,
     revision: Cell<u64>,
     closed: Cell<bool>,

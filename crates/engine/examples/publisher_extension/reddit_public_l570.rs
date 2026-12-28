@@ -1,6 +1,10 @@
 //! Opt-in RES verification on one signed-out public Old Reddit listing.
 
-use super::{content::send_reddit_key, wait, Visit};
+use super::{
+    content::{change_reddit_module_setting, poll_reddit, send_reddit_key},
+    wait, Visit,
+};
+use engine::extensions::{PageKind, Pages, Panel};
 use engine::View;
 use serde::Deserialize;
 use std::{
@@ -24,7 +28,7 @@ use windows::{
 };
 
 const URL: &str = "https://old.reddit.com/r/rust/";
-const DESTINATION: (&str, u16) = ("old.reddit.com", 443);
+const MODERN_URL: &str = "https://www.reddit.com/r/rust/";
 const MAX_TUNNELS: usize = 16;
 const LOAD_TIMEOUT: Duration = Duration::from_secs(5);
 const OBSERVE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -35,6 +39,21 @@ const SNAPSHOT: &str = include_str!("reddit_public_l570.js");
 #[derive(Default)]
 pub(super) struct PublicTunnels {
     active: Vec<JoinHandle<()>>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Site {
+    Old,
+    Modern,
+}
+
+impl Site {
+    fn authority(self) -> &'static str {
+        match self {
+            Self::Old => "old.reddit.com",
+            Self::Modern => "www.reddit.com",
+        }
+    }
 }
 
 impl PublicTunnels {
@@ -54,27 +73,30 @@ impl PublicTunnels {
         Ok(size)
     }
 
-    pub(super) fn permits(request: &[u8]) -> bool {
-        request.starts_with(b"CONNECT old.reddit.com:443 HTTP/1.1\r\n")
-            && request.ends_with(b"\r\n\r\n")
+    pub(super) fn permits(site: Site, request: &[u8]) -> bool {
+        let prefix = match site {
+            Site::Old => b"CONNECT old.reddit.com:443 HTTP/1.1\r\n",
+            Site::Modern => b"CONNECT www.reddit.com:443 HTTP/1.1\r\n",
+        };
+        request.starts_with(prefix) && request.ends_with(b"\r\n\r\n")
     }
 
-    pub(super) fn open(&mut self, client: TcpStream) {
+    pub(super) fn open(&mut self, site: Site, client: TcpStream) {
         self.active.retain(|handle| !handle.is_finished());
         if self.active.len() < MAX_TUNNELS {
             self.active.push(thread::spawn(move || {
-                let _ = tunnel(client);
+                let _ = tunnel(site, client);
             }));
         }
     }
 }
 
-fn tunnel(mut client: TcpStream) -> io::Result<()> {
-    let upstream = DESTINATION
+fn tunnel(site: Site, mut client: TcpStream) -> io::Result<()> {
+    let upstream = (site.authority(), 443)
         .to_socket_addrs()?
         .take(4)
         .find_map(|address| TcpStream::connect_timeout(&address, Duration::from_secs(1)).ok())
-        .ok_or_else(|| io::Error::other("Could not reach Old Reddit"))?;
+        .ok_or_else(|| io::Error::other("Could not reach the fixed Reddit origin"))?;
     let timeout = Some(LOAD_TIMEOUT);
     for stream in [&client, &upstream] {
         stream.set_read_timeout(timeout)?;
@@ -95,12 +117,111 @@ fn relay(mut from: &TcpStream, mut to: &TcpStream) {
 }
 
 pub(super) fn prepare(view: &View) -> Result<(), String> {
-    prepare_controller(view)
+    prepare_controller(view, None)
         .map_err(|error| format!("Prepare the signed-out Old Reddit controller: {error}"))
 }
 
-fn prepare_controller(view: &View) -> windows::core::Result<()> {
+pub(super) struct RedirectProbe {
+    attempts: mpsc::Receiver<()>,
+}
+
+impl RedirectProbe {
+    pub(super) fn prepare(view: &View) -> Result<Self, String> {
+        let (attempt, attempts) = mpsc::channel();
+        prepare_controller(view, Some(attempt))
+            .map_err(|error| format!("Prepare the public Reddit redirect probe: {error}"))?;
+        Ok(Self { attempts })
+    }
+
+    pub(super) fn check_unredirected(
+        &self,
+        view: &View,
+        label: &str,
+        deadline: Instant,
+    ) -> Result<(), String> {
+        navigate(
+            view,
+            MODERN_URL,
+            deadline.min(Instant::now() + LOAD_TIMEOUT),
+        )?;
+        let script = format!(
+            r#"(() => {{
+                const timing = performance.getEntriesByType("navigation")[0];
+                return location.href === "{MODERN_URL}" && document.readyState === "complete" &&
+                    timing?.domComplete > 0 && performance.now() - timing.domComplete >= 500 &&
+                    !!document.querySelector("shreddit-app shreddit-post") &&
+                    !!document.querySelector('#login-button, header a[href^="/login"]');
+            }})()"#
+        );
+        poll_reddit(
+            &script,
+            "verify the signed-out modern Reddit listing",
+            deadline,
+            |source, handler| {
+                // SAFETY: The controller belongs to this diagnostic STA and the
+                // observer reads only anonymous listing markers at the exact URL.
+                unsafe { view.core.ExecuteScript(source, handler) }
+            },
+        )?;
+        if self.attempts.try_recv().is_ok() {
+            return Err(
+                "Old Reddit navigation was attempted with the redirect setting off.".into(),
+            );
+        }
+        println!("Verified the signed-out modern Reddit listing {label}.");
+        Ok(())
+    }
+
+    pub(super) fn check_options(
+        &self,
+        view: &View,
+        panel: Panel,
+        id: &str,
+        pages: &Pages,
+        reopen: impl FnOnce(Instant) -> Result<Panel, String>,
+        deadline: Instant,
+    ) -> Result<(), String> {
+        const MODULE: &str = "oldRedditRedirect";
+        let url = pages
+            .extension_url(id, PageKind::Options)
+            .ok_or("RES has no reviewed options page.")?;
+        let url = serde_json::to_string(&url).map_err(|error| error.to_string())?;
+        change_reddit_module_setting(&panel, &url, MODULE, false, deadline)?;
+        drop(panel);
+
+        // SAFETY: The normal public source is fixed. The starting guard
+        // cancels the candidate target before any Old Reddit request.
+        unsafe { view.core.Navigate(&HSTRING::from(MODERN_URL)) }.map_err(|error| {
+            format!("Load the public source with the RES redirect enabled: {error}")
+        })?;
+        wait(
+            &self.attempts,
+            deadline.min(Instant::now() + LOAD_TIMEOUT),
+            "RES Old Reddit navigation attempt",
+        )?;
+        println!(
+            "Verified the RES 5.26.3 Old Reddit navigation attempt on the public modern listing."
+        );
+
+        let panel = reopen(deadline.min(Instant::now() + OBSERVE_TIMEOUT))?;
+        change_reddit_module_setting(&panel, &url, MODULE, true, deadline)?;
+        drop(panel);
+        self.check_unredirected(view, "after restoring the RES redirect setting", deadline)
+    }
+}
+
+fn prepare_controller(
+    view: &View,
+    redirect_attempt: Option<mpsc::Sender<()>>,
+) -> windows::core::Result<()> {
     let core = &view.core;
+    let modern = redirect_attempt.is_some();
+    let expected = if modern { MODERN_URL } else { URL };
+    let filter = if modern {
+        w!("https://www.reddit.com/*")
+    } else {
+        w!("https://old.reddit.com/*")
+    };
     // SAFETY: All event registration and handling occurs on this view's STA.
     unsafe {
         view.controller.SetBounds(RECT {
@@ -111,15 +232,21 @@ fn prepare_controller(view: &View) -> windows::core::Result<()> {
         })?;
         let mut token = 0;
         core.add_NavigationStarting(
-            &NavigationStartingEventHandler::create(Box::new(|_, args| {
+            &NavigationStartingEventHandler::create(Box::new(move |_, args| {
                 let args = args.ok_or(E_POINTER)?;
                 let mut uri = PWSTR::null();
                 args.Uri(&mut uri)?;
                 let uri = take_pwstr(uri);
-                if uri != URL {
+                if uri != expected {
                     args.SetCancel(true)?;
                     let mut redirected = BOOL::default();
                     args.IsRedirected(&mut redirected)?;
+                    if let Some(attempt) = &redirect_attempt {
+                        if !redirected.as_bool() && uri == URL {
+                            let _ = attempt.send(());
+                        }
+                        return Ok(());
+                    }
                     if redirected.as_bool() {
                         let target = uri.split(['?', '#']).next();
                         match target {
@@ -143,7 +270,7 @@ fn prepare_controller(view: &View) -> windows::core::Result<()> {
         let environment = core.cast::<ICoreWebView2_2>()?.Environment()?;
         core.cast::<ICoreWebView2_22>()?
             .AddWebResourceRequestedFilterWithRequestSourceKinds(
-                w!("https://old.reddit.com/*"),
+                filter,
                 COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
                 COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
             )?;
@@ -175,7 +302,7 @@ pub(super) fn check(
     deadline: Instant,
 ) -> Result<(), String> {
     let label = visit.label();
-    navigate(view, deadline.min(Instant::now() + LOAD_TIMEOUT))
+    navigate(view, URL, deadline.min(Instant::now() + LOAD_TIMEOUT))
         .map_err(|error| format!("Public Old Reddit {label}: {error}"))?;
     let args = serde_json::json!([URL, extension_id]);
     let script = HSTRING::from(format!("({SNAPSHOT})(...{args})"));
@@ -213,7 +340,7 @@ pub(super) fn check(
     Ok(())
 }
 
-fn navigate(view: &View, deadline: Instant) -> Result<(), String> {
+fn navigate(view: &View, url: &str, deadline: Instant) -> Result<(), String> {
     let (tx, rx) = mpsc::channel();
     let handler = NavigationCompletedEventHandler::create(Box::new(move |_, args| {
         let status = (|| {
@@ -237,7 +364,7 @@ fn navigate(view: &View, deadline: Instant) -> Result<(), String> {
         Ok(())
     }));
     let mut token = 0;
-    let target = HSTRING::from(URL);
+    let target = HSTRING::from(url);
     // SAFETY: The handler is attached to this owned view just for the fixed
     // public navigation and removed before returning to the lifecycle.
     unsafe { view.core.add_NavigationCompleted(&handler, &mut token) }

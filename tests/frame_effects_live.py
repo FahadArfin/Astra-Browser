@@ -1,7 +1,7 @@
 """Probe frame effects on an owned Astra window on the isolated test desktop."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import ctypes
 from ctypes import wintypes as w
 import hashlib
@@ -510,13 +510,20 @@ class FrameProbe:
         unfocus_point = packed_point(gap_x - offset_x, gap_y - offset_y)
 
         def click(point):
-            self.command(WM_LBUTTONDOWN, 1, point)
-            self.command(WM_LBUTTONUP, 0, point)
+            if pointer:
+                # Start sampling without waiting for the UI thread to handle the click.
+                self.browser.post(self.frame, WM_LBUTTONDOWN, 1, point)
+                self.browser.post(self.frame, WM_LBUTTONUP, 0, point)
+            else:
+                self.command(WM_LBUTTONDOWN, 1, point)
+                self.command(WM_LBUTTONUP, 0, point)
 
         def focus_target():
             info = GuiThreadInfo(size=ctypes.sizeof(GuiThreadInfo))
             if not self.isolated.gui(self.thread, ctypes.byref(info)):
                 raise win_error("GetGUIThreadInfo for owned Astra frame")
+            if pointer and info.active != self.frame:
+                return None
             return None if info.capture or info.menu_owner or info.move_size else info.focus
 
         def focused():
@@ -528,7 +535,14 @@ class FrameProbe:
         # Use the menu's accessible bounds to locate its painted background
         # and the toolbar's top edge at the current DPI.
         border_y = address_y - px(34) // 2 - px(1)
-        live_sample = (lambda points: pointer.sample_colors(self, points)) if pointer else None
+
+        def measure(name, strips, enter, leave, active):
+            points = [[(x + offset_x, y + offset_y) for x, y in strip] for strip in strips]
+            capture = pointer.color_sampler(self, points) if pointer else nullcontext()
+            with capture as live_sample:
+                self.measure_motion(result, name, points, enter, leave, reduced,
+                                    active=active, live_sample=live_sample)
+
         try:
             with client_for(self.smoke, self.frame) as client:
                 menu = client.find(client.children(), "Astra menu", ROLE_MENU_BUTTON, prefix=True)
@@ -565,9 +579,7 @@ class FrameProbe:
                 return point == hover_screen
 
             try:
-                self.measure_motion(result, "menu_hover", menu_strips, enter_menu, leave_menu,
-                                    (offset_x, offset_y), reduced,
-                                    active=over_menu if pointer else None, live_sample=live_sample)
+                measure("menu_hover", menu_strips, enter_menu, leave_menu, over_menu if pointer else None)
             finally:
                 leave_menu()
         except (OSError, SmokeFailure) as error:
@@ -583,9 +595,7 @@ class FrameProbe:
         ]
         click(edit_point)
         self.smoke.wait("native address focus before timing", lambda: focus_target() == self.edit)
-        self.measure_motion(result, "address_focus", address_strips,
-                            lambda: click(edit_point), lambda: click(unfocus_point),
-                            (offset_x, offset_y), reduced, active=focused, live_sample=live_sample)
+        measure("address_focus", address_strips, lambda: click(edit_point), lambda: click(unfocus_point), focused)
         after = w.BOOL()
         stable = (
             query(SPI_GETCLIENTAREAANIMATION, 0, ctypes.byref(after), 0)
@@ -597,8 +607,7 @@ class FrameProbe:
         elif all(result[name]["status"] == "verified" for name in ("menu_hover", "address_focus")):
             result["status"] = "verified"
 
-    def measure_motion(self, result, name, strips, enter, leave, offset, reduced, *, active=None, live_sample=None):
-        points = [[(x + offset[0], y + offset[1]) for x, y in strip] for strip in strips]
+    def measure_motion(self, result, name, points, enter, leave, reduced, *, active=None, live_sample=None):
         capture_height = 1 + max(y for strip in points for _, y in strip)
         entry = result[name] = {
             "status": "unverified",
@@ -613,7 +622,7 @@ class FrameProbe:
 
             def sample():
                 if live_sample:
-                    return live_sample(points)
+                    return live_sample()
                 image = self.browser.capture(self.frame, flags, top_height=capture_height)
                 if not all(0 <= x < image.width and 0 <= y < image.height
                            for strip in points for x, y in strip):
@@ -625,22 +634,37 @@ class FrameProbe:
                 baselines = [sample(), sample()]
                 began = time.perf_counter()
                 action()
+                dispatch_ms = (time.perf_counter() - began) * 1000
                 samples = []
+                capture_times = []
                 # Astra's chrome fade lasts 100 ms. Poll through the endpoint
                 # with enough slack to tolerate one delayed capture.
                 while len(samples) < 30:
+                    capturing = time.perf_counter()
                     colors = sample()
-                    elapsed = 1000 * (time.perf_counter() - began)
+                    captured = time.perf_counter()
+                    elapsed = 1000 * (captured - began)
+                    capture_times.append(1000 * (captured - capturing))
                     samples.append([round(elapsed, 2), colors])
                     if elapsed >= 150:
                         break
-                    time.sleep(0.006)
-                endpoints = [sample(), sample()]
+                    if live_sample:
+                        time.sleep(max(0, 0.008 - (time.perf_counter() - capturing)))
+                    else:
+                        time.sleep(0.006)
+                endpoints = [sample()]
+                if live_sample:
+                    time.sleep(0.02)
+                endpoints.append(sample())
                 ended_active = bool(active()) if active is not None else None
                 if active is not None and (started_active == expected_active or ended_active != expected_active):
                     raise SmokeFailure(f"{name} did not change to the requested native input state")
+                sample_gaps = [after[0] - before[0] for before, after in zip(samples, samples[1:])]
                 return {"baselines": baselines, "samples": samples, "endpoints": endpoints,
-                        "active_before": started_active, "active_after": ended_active}
+                        "active_before": started_active, "active_after": ended_active,
+                        "dispatch_ms": round(dispatch_ms, 2),
+                        "max_capture_ms": round(max(capture_times), 2),
+                        "max_inter_sample_gap_ms": round(max(sample_gaps), 2) if sample_gaps else None}
 
             try:
                 leave()

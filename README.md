@@ -10,6 +10,19 @@ Astra is a local Windows x64 browser built in Rust. Its frame, address field, ta
 
 [How Astra uses RAM and VRAM, including YouTube and Twitch measurements](docs/RAM-AND-VIDEO.md)
 
+## Browse in Windows Sandbox
+
+With Windows Sandbox already installed, run these commands in PowerShell 7 from the verified Astra installation or portable folder. This experimental route requires a compatible Windows Sandbox client and guest runtime.
+
+~~~powershell
+$configuration = & '.\Prepare Astra Sandbox.ps1'
+Invoke-Item -LiteralPath $configuration
+~~~
+
+Astra and WebView2 run in a disposable Windows guest with a fresh private profile. The guest needs its own WebView2 Evergreen Runtime. Only a read-only copy of `astra.exe` is shared with the guest. The launcher requests Protected Client mode and disables host clipboard, camera, microphone, printer and GPU sharing. The guest has network access, which can include the local network, and uses software rendering.
+
+Reuse the same configuration to start a fresh session with the same Astra build. Close Windows Sandbox to discard the profile and downloads. After the guest is closed, you can delete the configuration's parent folder to remove the staged binary. Prepare a new configuration after updating Astra. [Windows Sandbox requirements and setup](https://learn.microsoft.com/windows/security/application-security/application-isolation/windows-sandbox/windows-sandbox-install/)
+
 ## Play a public stream without WebView2
 
 **Experimental, for public test videos only.** WebRust2 MSE runs official YouTube and Twitch embeds in a separate player built with Servo and GStreamer. The standard launch uses the current Windows user token with process and image controls. Avoid private URLs, sign-ins and credentials. Your URL appears in process arguments.

@@ -150,6 +150,8 @@ def run(exe, url, desktop, report, firefox_diagnostics=False, lightweight=False)
             child_environment["WEBRUST2_D3D11_CONVERT"] = "1"
         if (angle_direct or angle_copy) and not probe.gecko:
             child_environment["WEBRUST2_ANGLE_DIRECT"] = "1" if angle_direct else "0"
+        if report.get("angle_converter") is not None and not probe.gecko:
+            child_environment["WEBRUST2_ANGLE_CONVERTER_SHARE"] = "1" if report["angle_converter"] else "0"
         if optimize_heap and not probe.gecko:
             child_environment["WEBRUST2_OPTIMIZE_HEAP"] = "1"
         with WindowsMetrics() as counters, runner.Job(
@@ -231,6 +233,18 @@ def assess(report, require_d3d11_decode=False):
                 and native.get(route, {}).get("status") == SUSTAINED_BUFFER_OUTPUT
                 and native["gpu_path"]["status"] == SUSTAINED_BUFFER_OUTPUT
             )
+    if report.get("angle_converter") is not None:
+        playback = report["playback"]
+        converter = playback["native_d3d11"].get("angle_converter_texture", {})
+        if report["angle_converter"]:
+            checks["angle_converter"] = converter.get("status") == SUSTAINED_BUFFER_OUTPUT
+        else:
+            frames = [s.get("native_buffers", {}) for s in playback["samples"]]
+            checks["angle_owned"] = (
+                len(frames) >= 2 and all(f.get("angleConverterTextureUnlocks") == 0 for f in frames)
+                and all(b.get("producerCopies", 0) > a.get("producerCopies", 0)
+                        for a, b in zip(frames, frames[1:]))
+            )
     if report.get("optimize_heap_requested"):
         checks["heap_optimization"] = (
             report.get("startup_gc") is True
@@ -247,7 +261,7 @@ def session(exe, url, firefox_diagnostics=False, lightweight=False,
             d3d11_convert=False, require_d3d11_decode=False, memory=False, interop=False,
             compact_js=None, all_plugins=False, cpu_handoff=False, stream_uncached=None, startup_gc=None,
             compact_cache=None, angle_direct=False, optimize_heap=False, angle_copy=False,
-            compact_media_cache=None):
+            compact_media_cache=None, angle_converter=None):
     executable = exe.name.lower()
     report = {
         "started_utc": runner.timestamp(), "executable": executable,
@@ -265,6 +279,7 @@ def session(exe, url, firefox_diagnostics=False, lightweight=False,
     }
     if angle_direct and executable == SERVO:
         report["angle_direct_requested"] = True
+        report["angle_converter"] = angle_converter
     if angle_copy and executable == SERVO:
         report["angle_copy_requested"] = True
     if optimize_heap and executable == SERVO:
@@ -318,6 +333,8 @@ def main():
     js.add_argument("--full-jit", action="store_false", dest="compact_js", help="enable optimizing JS and WebAssembly compilers")
     parser.add_argument("--compact-cache", action=argparse.BooleanOptionalAction, default=None,
                         help="require bounded HTTP cache admission or its full-cache control")
+    parser.add_argument("--angle-converter", action=argparse.BooleanOptionalAction, default=None,
+                        help="require direct converter textures or the owned D3D11 bridge on --angle-direct")
     parser.add_argument("--compact-media-cache", action=argparse.BooleanOptionalAction, default=None,
                         help="compare skipping encoded media replays in the focused Servo player")
     parser.add_argument("--startup-gc", action=argparse.BooleanOptionalAction, default=None,
@@ -353,6 +370,8 @@ def main():
         "--memory", action="store_true", help="take an extra Windows memory map and Servo heap report",
     )
     args = parser.parse_args()
+    if args.angle_converter is not None and not args.angle_direct:
+        parser.error("--[no-]angle-converter requires --angle-direct")
     if args.cpu_handoff and args.d3d11_interop:
         parser.error("choose either --cpu-handoff or --d3d11-interop")
     if args.cpu_handoff and (args.angle_direct or args.angle_copy):
@@ -391,7 +410,7 @@ def main():
             compact_js=args.compact_js, all_plugins=args.all_plugins, cpu_handoff=args.cpu_handoff,
             memory=args.memory, interop=args.d3d11_interop, stream_uncached=args.stream_uncached,
             startup_gc=args.startup_gc, compact_cache=args.compact_cache,
-            compact_media_cache=args.compact_media_cache,
+            compact_media_cache=args.compact_media_cache, angle_converter=args.angle_converter,
             angle_direct=args.angle_direct, angle_copy=args.angle_copy, optimize_heap=args.optimize_heap,
             d3d11_convert=args.d3d11_convert or args.d3d11_interop,
             require_d3d11_decode=args.require_d3d11_decode or args.d3d11_interop,

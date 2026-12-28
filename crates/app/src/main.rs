@@ -174,6 +174,7 @@ impl Args {
 enum Msg {
     Engine(u64, Event),
     Resize(u64),
+    RefreshAppearance(u64),
     Close(u64),
     Act(u64, Action),
     TabWheel(u64, i32),
@@ -191,7 +192,12 @@ enum Msg {
     Go(u64, String),
     CopyCleanAddress(u64, String),
     DroppedLink(u64, String),
-    LinkMenu(u64, u64, engine::DocumentStamp, engine::video_link::Command),
+    LinkMenu(
+        u64,
+        u64,
+        engine::video_link::MenuStamp,
+        engine::video_link::Command,
+    ),
     AutoFloat(auto_float::Check, bool),
     UnloadChecked(Box<unload::Check>, bool, Option<i32>),
     NoticeDismiss(u64),

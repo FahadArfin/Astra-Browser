@@ -20,6 +20,22 @@ struct Target {
 }
 
 impl Target {
+    fn capture(tab: &model::Tab, live: &Live, document: DocumentStamp) -> Self {
+        Self {
+            id: tab.id,
+            epoch: live.epoch,
+            document,
+            // Browser audio-change events already maintain the native audio indicator.
+            audio: tab.audio && !tab.muted && !live.muted,
+            lightweight: model::player::local(&tab.url).is_some(),
+            player: Player::Unknown,
+        }
+    }
+
+    fn eligible(tab: &model::Tab, live: &Live) -> bool {
+        !tab.sleeping && !tab.discarded && !tab.failed && live.suspended_at.is_none()
+    }
+
     fn core<'a>(&self, app: &'a App) -> Option<&'a ICoreWebView2> {
         self.current(app).map(|(_, live)| &live.view.core)
     }
@@ -31,12 +47,7 @@ impl Target {
     }
 
     fn is_current(&self, tab: &model::Tab, live: &Live) -> bool {
-        live.epoch == self.epoch
-            && self.document.is_current()
-            && !tab.sleeping
-            && !tab.discarded
-            && !tab.failed
-            && live.suspended_at.is_none()
+        live.epoch == self.epoch && self.document.is_current() && Self::eligible(tab, live)
     }
 
     fn detected_playback(&self, tab: &model::Tab) -> bool {
@@ -60,6 +71,8 @@ pub(crate) struct MediaControlsReady {
     selected: u64,
     sequence: u64,
     require_foreground: bool,
+    selected_generation: Option<u64>,
+    waited_for_document: bool,
     targets: Vec<Target>,
 }
 
@@ -76,6 +89,22 @@ thread_local! {
 }
 
 impl Discovery {
+    fn start(result: MediaControlsReady, pending: usize) -> Result<Rc<Self>, MediaControlsReady> {
+        let started = Instant::now();
+        let timer = unsafe { SetTimer(null_mut(), 0, 100, Some(discovery_expired)) };
+        if timer == 0 {
+            return Err(result);
+        }
+        let check = Rc::new(Self {
+            timer,
+            started,
+            pending: Cell::new(pending),
+            result: RefCell::new(Some(result)),
+        });
+        DISCOVERY.with(|active| active.replace(Some(check.clone())));
+        Ok(check)
+    }
+
     fn observe(&self, index: usize, player: Player) {
         if let Some(result) = self.result.borrow_mut().as_mut() {
             result.targets[index].player = player;
@@ -234,7 +263,9 @@ impl App {
             hwnd,
             selected: id,
             sequence,
-            require_foreground: false,
+            require_foreground: unsafe { GetForegroundWindow() } == hwnd,
+            selected_generation: None,
+            waited_for_document: false,
             targets: Vec::with_capacity(self.live.len()),
         };
         let mut probes = BinaryHeap::with_capacity(DISCOVERY_LIMIT);
@@ -248,19 +279,21 @@ impl App {
             let Some(live) = self.live.get(&tab.id) else {
                 continue;
             };
-            if tab.sleeping || tab.discarded || tab.failed || live.suspended_at.is_some() {
+            if !Target::eligible(tab, live) {
                 continue;
+            }
+            if tab.id == id {
+                result.selected_generation = Some(live.generation);
             }
             let Some(document) = live.view.document_stamp() else {
                 continue;
             };
-            // Browser audio-change events already maintain the native audio indicator.
-            let audio = tab.audio && !tab.muted && !live.muted;
-            let lightweight = model::player::local(&tab.url).is_some();
+            let target = Target::capture(tab, live, document);
+            let lightweight = target.lightweight;
             let visible = active_pane && live.shown;
             // A background lightweight route is already selectable. Sample its
             // provider frame only when it is selected or visible.
-            if !audio && (!lightweight || visible || tab.id == id) {
+            if !target.audio && (!lightweight || visible || tab.id == id) {
                 let priority = if tab.id == id {
                     Some(0)
                 } else if lightweight || tab.muted || live.muted || tab.audio {
@@ -292,31 +325,15 @@ impl App {
                     }
                 }
             }
-            result.targets.push(Target {
-                id: tab.id,
-                epoch: live.epoch,
-                document,
-                audio,
-                lightweight,
-                player: Player::Unknown,
-            });
+            result.targets.push(target);
         }
         if probes.is_empty() {
             return self.finish_media_controls(result);
         }
-        let started = Instant::now();
-        let timer = unsafe { SetTimer(null_mut(), 0, 100, Some(discovery_expired)) };
-        if timer == 0 {
-            return self.finish_media_controls(result);
-        }
-        result.require_foreground = unsafe { GetForegroundWindow() } == hwnd;
-        let check = Rc::new(Discovery {
-            timer,
-            started,
-            pending: Cell::new(probes.len()),
-            result: RefCell::new(Some(result)),
-        });
-        DISCOVERY.with(|active| active.replace(Some(check.clone())));
+        let check = match Discovery::start(result, probes.len()) {
+            Ok(check) => check,
+            Err(result) => return self.finish_media_controls(result),
+        };
         for (_, index) in probes.into_sorted_vec() {
             let core = check
                 .result
@@ -340,19 +357,14 @@ impl App {
 
     pub(crate) fn finish_media_controls(
         &mut self,
-        result: MediaControlsReady,
+        mut result: MediaControlsReady,
     ) -> Result<(), String> {
-        let MediaControlsReady {
-            window: wid,
-            hwnd,
-            selected: id,
-            sequence,
-            require_foreground,
-            mut targets,
-        } = result;
-        if sequence != SEQUENCE.with(Cell::get)
+        let wid = result.window;
+        let hwnd = result.hwnd;
+        let id = result.selected;
+        if result.sequence != SEQUENCE.with(Cell::get)
             || self.frames.get(&wid).is_none_or(|frame| frame.hwnd != hwnd)
-            || (require_foreground && unsafe { GetForegroundWindow() } != hwnd)
+            || (result.require_foreground && unsafe { GetForegroundWindow() } != hwnd)
         {
             return Ok(());
         }
@@ -366,13 +378,37 @@ impl App {
                 Some((id, (window, tab, live)))
             })
             .collect();
-        targets.retain_mut(|target| {
+        result.targets.retain_mut(|target| {
             let Some(&(_, tab, live)) = loaded.get(&target.id) else {
                 return false;
             };
             target.audio = tab.audio && !tab.muted && !live.muted;
             target.is_current(tab, live)
         });
+        if result.targets.is_empty() {
+            // A source change may invalidate the only target while its
+            // asynchronous player probe runs. Rebind the selected controller
+            // to the current document without carrying over the old result.
+            let selected = loaded.get(&id).filter(|(_, tab, live)| {
+                result.selected_generation == Some(live.generation)
+                    && Target::eligible(tab, live)
+                    && self.state.session.window_for_tab(id) == Some(wid)
+            });
+            if let Some(&(_, tab, live)) = selected {
+                if let Some(document) = live.view.document_stamp_for_source(&tab.url) {
+                    result.targets.push(Target::capture(tab, live, document));
+                } else if !result.waited_for_document {
+                    // Give a crossing navigation or queued source event one
+                    // bounded interval to settle before opening the picker.
+                    result.waited_for_document = true;
+                    let Err(retry) = Discovery::start(result, 0) else {
+                        return Ok(());
+                    };
+                    result = retry;
+                }
+            }
+        }
+        let mut targets = result.targets;
         targets.sort_unstable_by_key(|target| {
             (
                 !target.audio,

@@ -90,20 +90,46 @@ def verify_hosted_profile(profile):
 
 
 def open_native_tab(worker, window_id, index, timeout_ms):
-    """Open the stock browser's default new tab as an inactive workspace tab."""
+    """Try the stock new-tab page and restore the selected fixture tab."""
     return worker.evaluate(
         """async ({windowId, index, timeout}) => {
-            const {id} = await chrome.tabs.create({windowId, index, active: false});
-            const deadline = performance.now() + timeout;
-            do {
+            const [selected] = await chrome.tabs.query({windowId, active: true});
+            if (!selected) throw new Error('The native Edge new-tab fixture has no selected tab');
+            // Give Edge a foreground tab while its internal navigation commits.
+            const {id} = await chrome.tabs.create({windowId, index, active: true});
+            const classify = (tab, active) => {
+                if (tab.windowId !== windowId || tab.index !== index || tab.active !== active ||
+                    tab.pinned || tab.groupId !== -1) return 'different_layout';
+                if (tab.url === 'edge://newtab' || tab.url === 'edge://newtab/') return 'observed';
+                if (!tab.url || tab.url === 'about:blank') return 'not_committed';
+                return /^(edge|chrome):/.test(tab.url) ? 'different_internal_address' : 'different_address';
+            };
+            let keepTab = false;
+            try {
+                const deadline = performance.now() + timeout;
+                let status;
+                do {
+                    status = classify(await chrome.tabs.get(id), true);
+                    if (status === 'observed') break;
+                    await new Promise(resolve => setTimeout(resolve, 50));
+                } while (performance.now() < deadline);
+                if (status !== 'observed') return {status};
+
+                await chrome.tabs.update(selected.id, {active: true});
                 const tab = await chrome.tabs.get(id);
-                if (tab.windowId !== windowId || tab.index !== index || tab.active) {
-                    throw new Error('The native Edge new tab was outside the selected tab layout');
+                status = classify(tab, false);
+                if (status !== 'observed') return {status};
+                keepTab = true;
+                return {status, address: tab.url, tab_id: id};
+            } finally {
+                if (!keepTab) {
+                    try {
+                        await chrome.tabs.remove(id);
+                    } finally {
+                        await chrome.tabs.update(selected.id, {active: true});
+                    }
                 }
-                if (tab.url === 'edge://newtab' || tab.url === 'edge://newtab/') return tab.url;
-                await new Promise(resolve => setTimeout(resolve, 50));
-            } while (performance.now() < deadline);
-            throw new Error('Stock Edge did not report a native new-tab address');
+            }
         }""",
-        {"windowId": window_id, "index": index, "timeout": timeout_ms},
+        {"windowId": window_id, "index": index, "timeout": min(timeout_ms, 4_000)},
     )

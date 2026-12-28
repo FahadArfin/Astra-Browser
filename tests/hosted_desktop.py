@@ -1,5 +1,6 @@
 """Short opt-in checks on a disposable GitHub-hosted Windows machine."""
 
+from contextlib import nullcontext
 import hashlib
 import json
 import os
@@ -153,10 +154,19 @@ def matches_scope(name, report):
                 and report["off"]["windows"] == report["opt-out"]["windows"] == 1)
     if name == "address":
         checks = report["checks"]
+        startup = checks["startup_fixture"]
+        clean_copy = checks["L218"]
+        current_address = clean_copy["page_menu"]["current_address"]
         shortcut_search = checks["L217"]["shortcut_selected_provider_search"]
         shortcut_connects = shortcut_search["new_loopback_proxy_connects"]
         return (report["clipboard_scope"] == HOSTED_CLIPBOARD
                 and report["isolated_clipboard"] is False
+                and report["desktop"] == "hosted-input"
+                and matches_copy_clean(clean_copy)
+                and startup["address"] == current_address.partition("/smoke/")[0] + "/smoke/one"
+                and startup["frame_matches"] is True
+                and all(type(startup[field]) is int and startup[field] > 0
+                        for field in ("document_requests", "ready_beacons"))
                 and checks["L212"]["selected_provider"] == "Bing"
                 and checks["L217"]["address_menu_search"]["new_loopback_proxy_connects"] > 0
                 and checks["L217"]["new_ready_beacons"] > 0
@@ -164,7 +174,6 @@ def matches_scope(name, report):
                     "https://www.bing.com/search?q=astra+caf%C3%A9+%26+%F0%9F%9A%80"
                 )
                 and type(shortcut_connects) is int and shortcut_connects > 0
-                and matches_copy_clean(checks["L218"])
                 and all(checks["L232"][operation]["station_clipboard_changed"] is True
                         for operation in ("copy_paste", "cut_paste")))
     if name == "link":
@@ -172,6 +181,7 @@ def matches_scope(name, report):
         document = report["fixture_document"]
         return (type(port) is int and 1 <= port <= 65535
                 and report["clipboard_scope"] == HOSTED_CLIPBOARD
+                and report["desktop"] == "hosted-input"
                 and report["isolated_exact_clipboard"] is False
                 and report["exact_clipboard"] is True
                 and document["get"] == document["ready"] == 1
@@ -210,22 +220,38 @@ def main():
     output.mkdir(parents=True, exist_ok=False)
     results = {}
     for name, script, flags, timeout in PROBES[scope]:
+        if name == "frame_motion" and os.environ.get("ASTRA_HOSTED_ENABLE_ANIMATION") != "true":
+            print("Animation requires the opt-in display check.", flush=True)
+            continue
         folder = output / name
         command = [sys.executable, "-B", f"tests/{script}.py", "--exe", str(exe), "--out", str(folder), *flags]
         start = time.monotonic()
         print(f"::group::{name}", flush=True)
+        preferences = {}
         try:
-            run = subprocess.run(command, timeout=timeout, check=False)
-            report = json.loads((folder / "results.json").read_text(encoding="utf-8"))
+            animation = nullcontext()
+            if name == "frame_motion":
+                from frame_motion_live import enabled_hosted_animation
+
+                animation = enabled_hosted_animation(exe, preferences)
+            with animation:
+                run = subprocess.run(command, timeout=timeout, check=False)
+                report = json.loads((folder / "results.json").read_text(encoding="utf-8"))
+            if preferences:
+                report["hosted_animation_preference"] = preferences
             ok = (run.returncode == 0 and report["status"] == "passed" and report["sha256"] == digest
                   and matches_scope(name, report))
             print(json.dumps(report, ensure_ascii=True), flush=True)
-        except (OSError, KeyError, TypeError, ValueError, IndexError, subprocess.TimeoutExpired) as error:
+        except (OSError, RuntimeError, KeyError, TypeError, ValueError, IndexError, subprocess.TimeoutExpired) as error:
+            if preferences:
+                print(json.dumps({"frame_motion_hosted_animation_preference": preferences}), flush=True)
             print(f"{name} failed to produce complete evidence. {error}", flush=True)
             ok = False
         results[name] = bool(ok)
         print(f"{name} passed={ok} elapsed={time.monotonic() - start:.2f}s", flush=True)
         print("::endgroup::", flush=True)
+        if preferences and preferences.get("restored") is not True:
+            break
     print(json.dumps({"scope": scope, "sha256": digest, "passed": results}), flush=True)
     return 0 if all(results.values()) else 1
 
