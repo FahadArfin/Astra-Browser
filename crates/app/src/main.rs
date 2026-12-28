@@ -1,0 +1,575 @@
+#![windows_subsystem = "windows"]
+//! Single STA owner. Window procedures and WebView callbacks only enqueue work.
+//! No pointer received from an OS message is interpreted as an application event.
+mod actions;
+mod auto_float;
+mod browser;
+mod closing;
+mod dislikes;
+mod emotes;
+mod filter_import;
+mod multi_import;
+mod page_theme;
+mod recovery;
+mod reddit;
+mod segments;
+mod spelling;
+use closing::Operation;
+mod extension_ui;
+mod frame;
+mod import_adapter;
+mod library;
+mod media_keys;
+mod metrics;
+mod notices;
+mod notify;
+mod platform;
+mod profile_tools;
+mod profiles;
+mod resources;
+mod settings;
+mod signin;
+mod site_ui;
+mod sleep;
+mod streaming;
+mod suggestions;
+mod tab_commands;
+mod task_ui;
+mod translation;
+mod wizard;
+use engine::{media, Environment, Event, View};
+use frame::Frame;
+use model::{navigation, Action, State};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet, VecDeque},
+    path::PathBuf,
+    ptr::null_mut,
+    rc::Rc,
+    time::Instant,
+};
+use storage::Store;
+use ui::dialog;
+use webview2_com::Microsoft::Web::WebView2::Win32::*;
+use windows_sys::Win32::{
+    Foundation::{HWND, RECT},
+    System::{
+        Ole::{OleInitialize, OleUninitialize},
+        Threading::GetCurrentThreadId,
+    },
+    UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+};
+
+#[derive(Default)]
+struct Args {
+    root: Option<PathBuf>,
+    profile: String,
+    private: bool,
+    no_first: bool,
+    no_restore: bool,
+    lazy: bool,
+    lean: bool,
+    size: Option<(i32, i32)>,
+    urls: Vec<String>,
+}
+impl Args {
+    fn parse() -> Result<Self, String> {
+        let mut args = std::env::args_os().skip(1);
+        let mut a = Args {
+            profile: "Default".into(),
+            ..Default::default()
+        };
+        while let Some(arg) = args.next() {
+            let s = arg.to_string_lossy();
+            match s.as_ref() {
+                "--data-dir" => {
+                    a.root = Some(PathBuf::from(
+                        args.next().ok_or("Expected an Astra data folder")?,
+                    ))
+                }
+                "--profile" => {
+                    a.profile = args
+                        .next()
+                        .ok_or("Expected a profile name")?
+                        .to_string_lossy()
+                        .into_owned()
+                }
+                "--private" => a.private = true,
+                "--no-first-run" => a.no_first = true,
+                "--no-restore" => a.no_restore = true,
+                "--lazy" => a.lazy = true,
+                "--lean-streaming" => a.lean = true,
+                "--size" => {
+                    let size = args.next().ok_or("Expected width x height")?;
+                    let (x, y) = size
+                        .to_str()
+                        .and_then(|s| s.split_once('x'))
+                        .ok_or("Use --size 1280x800")?;
+                    a.size = Some((
+                        x.parse::<i32>()
+                            .map_err(|_| "Invalid width")?
+                            .clamp(480, 7680),
+                        y.parse::<i32>()
+                            .map_err(|_| "Invalid height")?
+                            .clamp(350, 4320),
+                    ));
+                }
+                _ if navigation::allowed(&s) => a.urls.push(s.to_string()),
+                _ => return Err("Expected an HTTP(S) address or launch option.".into()),
+            }
+        }
+        Ok(a)
+    }
+}
+
+enum Msg {
+    Engine(u64, Event),
+    Resize(u64),
+    Close(u64),
+    Act(u64, Action),
+    MediaKey(u64, media::Command),
+    MediaKeyReady(media_keys::Request),
+    MediaControlsReady(actions::MediaControlsReady),
+    At(u64, Action, i32, i32),
+    Drag(u64, u64, u64, usize),
+    Edit(u64),
+    Blur(u64),
+    Go(u64, String),
+    DroppedLink(u64, String),
+    AutoFloat(auto_float::Check, bool),
+    NoticeDismiss(u64),
+    NoticeDone(u64, bool),
+    Probe(u64, u64, Option<media::Snapshot>, bool),
+    Slept(u64, u64, bool),
+    Exec(Box<dyn FnOnce()>),
+    ScreenShare(String, bool),
+    Cleared(u64, bool),
+    Welcome(u64),
+    ResetKeys,
+    Checked(u64, u64, bool, Option<i32>),
+    Thumbnail(u64, u64, u64, Option<Vec<u8>>),
+}
+thread_local! {static QUEUE:RefCell<VecDeque<Msg>>=const {RefCell::new(VecDeque::new())};}
+fn queue(msg: Msg) {
+    let wake = QUEUE.with(|q| {
+        let mut q = q.borrow_mut();
+        let wake = q.is_empty();
+        // A native dialog can temporarily own the pump. Coalesce replaceable
+        // UI events for the same controller, preserving navigation order.
+        if let Msg::Engine(token,e)=&msg {
+            if matches!(e,Event::Title(..)|Event::Audio(..)|Event::Icon(..)|Event::Status(..)|Event::DownloadWarning(..)){
+                let kind=std::mem::discriminant(e);
+                if let Some(index)=q.iter().rposition(|m|matches!(m,Msg::Engine(k,event) if k==token && std::mem::discriminant(event)==kind)){
+                    q.remove(index);
+                }
+            }
+        }
+        q.push_back(msg);
+        wake
+    });
+    if wake {
+        unsafe {
+            PostThreadMessageW(GetCurrentThreadId(), WM_APP + 31, 0, 0);
+        }
+    }
+}
+type Post = Rc<dyn Fn(Box<dyn FnOnce()>)>;
+fn post() -> Post {
+    Rc::new(|f| queue(Msg::Exec(f)))
+}
+fn send(token: u64) -> engine::SendEvent {
+    Rc::new(move |e| queue(Msg::Engine(token, e)))
+}
+struct Capture {
+    key: u64,
+    id: u64,
+    timer: usize,
+    started: Instant,
+    lease: Rc<()>,
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        if self.timer != 0 {
+            unsafe {
+                KillTimer(null_mut(), self.timer);
+            }
+        }
+    }
+}
+
+struct Live {
+    view: View,
+    parent: HWND,
+    hidden: Option<Instant>,
+    suspended_at: Option<Instant>,
+    page_appearance: Option<page_theme::Override>,
+    navigation_count: u8,
+    inspecting: bool,
+    generation: u64,
+    epoch: u64,
+    shown: bool,
+    bounds: Option<[i32; 4]>,
+    origin: String,
+    low: bool,
+    manual_low: bool,
+    probe: Option<sleep::Pending>,
+    restore_scroll: bool,
+    zoom: f64,
+    muted: bool,
+}
+struct App {
+    live: HashMap<u64, Live>,
+    creating: browser::Creations,
+    eager: VecDeque<u64>,
+    serial: u64,
+    env: Option<Environment>,
+    profile_tool: Option<profile_tools::Request>,
+    initializing: bool,
+    engine_failed: bool,
+    extensions: bool,
+    popup: suggestions::Suggestions,
+    frames: HashMap<u64, Frame>,
+    state: State,
+    store: Option<Store>,
+    profile: profiles::Profile,
+    size: Option<(i32, i32)>,
+    running: bool,
+    closing: Option<closing::Closing>,
+    storage_warned: bool,
+    capture_pending: Option<Capture>,
+    reclaim: sleep::Reclaim,
+    gpu_report: Option<resources::GpuReport>,
+    dirty: bool,
+    modifiers: [bool; 3],
+    last_sweep: Instant,
+    pressure: model::lifecycle::Pressure,
+    trend: metrics::trend::Trend,
+    auto_float: auto_float::AutoFloat,
+    media_key_target: Option<media_keys::Target>,
+    banner: Option<notices::Banner>,
+    last_notice: Option<Instant>,
+}
+impl App {
+    fn new(a: Args) -> Result<Self, String> {
+        let profile = profiles::open(a.root, &a.profile, a.private)?;
+        let (store, mut state, unclean) = if a.private {
+            (None, State::default(), false)
+        } else {
+            let (s, d, c) = Store::open(&profile.dir)?;
+            (Some(s), d, c)
+        };
+        navigation::sanitize(&mut state);
+        let first = state.settings.first_run && !a.private && !a.no_first;
+        if a.no_restore || !state.settings.restore {
+            state.session = Default::default();
+        }
+        if unclean && !a.no_first && !state.session.windows.is_empty() {
+            recovery::choose(&mut state.session)?;
+        }
+        if a.lean {
+            state.settings.lean_streaming = true;
+        }
+        let lazy = a.lazy || state.settings.lean_streaming;
+        let mut eager = VecDeque::new();
+        if !a.urls.is_empty() || state.session.windows.is_empty() {
+            let mut urls = a.urls.into_iter();
+            let wid = state.session.new_window(urls.next().unwrap_or_default());
+            if !lazy {
+                if let Some(tab) = state
+                    .session
+                    .window(wid)
+                    .and_then(|w| w.active_tab())
+                    .filter(|t| !t.url.is_empty())
+                {
+                    eager.push_back(tab.id);
+                }
+            }
+            for url in urls {
+                let id = state.session.new_tab(wid, url, false);
+                if !lazy {
+                    eager.push_back(id);
+                }
+            }
+        }
+        let wid = state.session.windows[0].id;
+        let extensions = state.settings.extensions && !a.private;
+        let mut app = Self {
+            live: HashMap::new(),
+            creating: Default::default(),
+            eager,
+            serial: 0,
+            env: None,
+            profile_tool: None,
+            initializing: false,
+            engine_failed: false,
+            extensions,
+            popup: Default::default(),
+            frames: HashMap::new(),
+            state,
+            store,
+            profile,
+            size: a.size,
+            running: true,
+            closing: None,
+            storage_warned: false,
+            capture_pending: None,
+            reclaim: Default::default(),
+            gpu_report: None,
+            dirty: true,
+            modifiers: [false; 3],
+            last_sweep: Instant::now(),
+            pressure: Default::default(),
+            trend: Default::default(),
+            auto_float: Default::default(),
+            media_key_target: None,
+            banner: None,
+            last_notice: None,
+        };
+        // Honor Windows pressure even before the first periodic sweep.
+        let (_, load) = metrics::memory(None);
+        app.pressure = model::lifecycle::Pressure::from_usage(&app.state.settings, 0, load);
+        app.cache_policy();
+        app.sync()?;
+        if first {
+            queue(Msg::Welcome(wid))
+        } else if app
+            .state
+            .session
+            .window(wid)
+            .is_some_and(|w| w.active_tab().is_some_and(|t| t.url.is_empty()))
+        {
+            app.frames[&wid].focus_address();
+        }
+        app.save()?;
+        Ok(app)
+    }
+    fn save(&mut self) -> Result<(), String> {
+        if self.dirty {
+            if let Some(store) = &self.store {
+                for w in &mut self.state.session.windows {
+                    if let Some(f) = self.frames.get(&w.id) {
+                        if !f.fullscreen {
+                            w.bounds = f.bounds().or(w.bounds);
+                        }
+                    }
+                }
+                store.save_ref(&self.state)?;
+            }
+            self.dirty = false;
+        }
+        Ok(())
+    }
+    fn keyboard(&mut self, msg: &MSG) -> bool {
+        if msg.message == WM_KILLFOCUS {
+            self.modifiers = [false; 3];
+        }
+        if !matches!(
+            msg.message,
+            WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP
+        ) {
+            return false;
+        }
+        let Some((&wid, f)) = self
+            .frames
+            .iter()
+            .find(|(_, f)| msg.hwnd == f.hwnd || msg.hwnd == f.edit)
+        else {
+            return false;
+        };
+        let down = msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN;
+        let vk = msg.wParam as u32;
+        let keys = [VK_CONTROL, VK_SHIFT, VK_MENU];
+        if let Some(i) = keys.iter().position(|k| *k as u32 == vk) {
+            self.modifiers[i] = down;
+            return false;
+        }
+        if !down {
+            return false;
+        }
+        let [ctrl, shift, alt] = std::array::from_fn(|i| {
+            self.modifiers[i] || unsafe { GetKeyState(keys[i] as i32) } < 0
+        });
+        if msg.hwnd == f.edit && frame::keyboard::address_owns_key(msg, ctrl, alt) {
+            return false;
+        }
+        if !ctrl
+            && !alt
+            && vk != u32::from(VK_F6)
+            && (msg.hwnd == f.hwnd || (vk == u32::from(VK_TAB) && !self.popup.is_visible()))
+        {
+            match f.keyboard(vk as u16, shift, msg.lParam & (1 << 30) != 0) {
+                frame::keyboard::Result::Unhandled => {}
+                frame::keyboard::Result::Handled => return true,
+                frame::keyboard::Result::Content => {
+                    self.focus_view(wid);
+                    return true;
+                }
+            }
+        }
+        if msg.hwnd == f.edit {
+            if ctrl && !alt && !shift && vk == 0x41 {
+                f.focus_address();
+                return true;
+            }
+            match vk as u16 {
+                VK_RETURN if msg.lParam & (1 << 30) != 0 => return true,
+                VK_RETURN => {
+                    let input = self.popup.value().unwrap_or_else(|| f.text());
+                    self.popup.hide();
+                    queue(Msg::Go(wid, input));
+                    return true;
+                }
+                VK_DOWN | VK_UP if self.popup.is_visible() => {
+                    self.popup.step(vk == VK_DOWN as u32);
+                    return true;
+                }
+                VK_ESCAPE if self.popup.is_visible() => {
+                    self.popup.hide();
+                    return true;
+                }
+                VK_TAB if !ctrl => {
+                    self.focus_view(wid);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if let Some(action) = model::shortcuts::lookup(vk, ctrl, shift, alt, &self.state.settings) {
+            if (msg.lParam & (1 << 30)) == 0
+                || matches!(
+                    action,
+                    Action::ZoomIn | Action::ZoomOut | Action::NextTab | Action::PrevTab
+                )
+            {
+                if vk == u32::from(VK_MEDIA_PLAY_PAUSE) && action == Action::PlayPause {
+                    queue(Msg::MediaKey(wid, media::Command::PlayPause));
+                } else {
+                    queue(Msg::Act(wid, action));
+                }
+            }
+            return true;
+        }
+        false
+    }
+    fn run(&mut self) -> Result<(), String> {
+        let mut m = MSG::default();
+        let timer = unsafe { SetTimer(null_mut(), 0, 750, None) };
+        while self.running {
+            let r = unsafe { GetMessageW(&mut m, null_mut(), 0, 0) };
+            if r < 0 {
+                return Err("Windows message loop failed.".into());
+            }
+            if r == 0 {
+                break;
+            }
+            if m.message == WM_TIMER
+                && m.hwnd.is_null()
+                && self
+                    .gpu_report
+                    .as_ref()
+                    .is_some_and(|r| r.timer != 0 && m.wParam == r.timer)
+            {
+                self.poll_gpu_report();
+            } else if m.message == WM_TIMER
+                && m.hwnd.is_null()
+                && self
+                    .capture_pending
+                    .as_ref()
+                    .is_some_and(|c| c.timer != 0 && c.timer == m.wParam)
+            {
+                if self
+                    .capture_pending
+                    .as_ref()
+                    .is_some_and(|c| c.started.elapsed().as_millis() >= 180)
+                {
+                    self.hide_capture();
+                }
+            } else if m.message == WM_TIMER && m.hwnd.is_null() && m.wParam == timer {
+                self.expire_auto_float()?;
+                self.poll_dislike_lookup();
+                self.poll_gpu_report();
+                if self.capture_pending.as_ref().is_some_and(|c| {
+                    c.started.elapsed().as_millis() >= if c.timer == 0 { 2200 } else { 250 }
+                }) {
+                    self.stop_capture();
+                }
+                for frame in self.frames.values() {
+                    frame.refresh_preview();
+                }
+                self.pump_reclaim();
+                if let Err(e) = self.check_timeout() {
+                    dialog::info(null_mut(), "Close pages", &e);
+                }
+                let error = self
+                    .save()
+                    .err()
+                    .or_else(|| self.store.as_ref().and_then(Store::take_error));
+                if let Some(error) = error {
+                    self.dirty = true;
+                    if !self.storage_warned {
+                        self.storage_warned = true;
+                        dialog::info(null_mut(),"Could not save session",&format!("{error}\n\nAstra will retry. Check disk space and profile permissions before closing."));
+                    }
+                }
+                if self.last_sweep.elapsed().as_secs() >= 15 {
+                    self.last_sweep = Instant::now();
+                    self.sweep();
+                }
+            } else if !segments::dialog_message(&m) && !self.keyboard(&m) {
+                unsafe {
+                    TranslateMessage(&m);
+                    DispatchMessageW(&m);
+                }
+            }
+            for _ in 0..128 {
+                if !self.running {
+                    break;
+                }
+                let Some(msg) = QUEUE.with(|q| q.borrow_mut().pop_front()) else {
+                    break;
+                };
+                if let Err(e) = self.handle(msg) {
+                    dialog::info(null_mut(), "Astra", &e)
+                }
+            }
+            if QUEUE.with(|q| !q.borrow().is_empty()) {
+                unsafe {
+                    PostThreadMessageW(GetCurrentThreadId(), WM_APP + 31, 0, 0);
+                }
+            }
+        }
+        unsafe {
+            KillTimer(null_mut(), timer);
+        }
+        self.save()?;
+        if let Some(s) = &self.store {
+            s.close()?;
+        }
+        self.popup.hide();
+        self.banner.take();
+        self.live.clear();
+        self.frames.clear();
+        Ok(())
+    }
+}
+fn main() {
+    unsafe {
+        // OLE supplies the STA for WebView2 and the native drop targets.
+        if OleInitialize(null_mut()) < 0 {
+            return;
+        }
+        let result = (|| {
+            frame::register()?;
+            let mut app = App::new(Args::parse()?)?;
+            app.run()
+        })();
+        if let Err(e) = result {
+            dialog::info(null_mut(), "Astra Browser", &e);
+        }
+        QUEUE.with(|q| {
+            let _ = std::mem::take(&mut *q.borrow_mut());
+        });
+        OleUninitialize();
+    }
+}

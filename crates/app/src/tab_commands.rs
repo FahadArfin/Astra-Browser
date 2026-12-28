@@ -1,0 +1,269 @@
+use model::{navigation, Action, Session, State};
+use ui::dialog;
+use windows_sys::Win32::Foundation::HWND;
+
+pub fn run(hwnd: HWND, state: &mut State, wid: u64, id: u64, action: Action) -> bool {
+    let session = &mut state.session;
+    match action {
+        Action::NextTab | Action::PrevTab => {
+            session.cycle(wid, action == Action::NextTab);
+        }
+        Action::SelectIndex(index) => {
+            let tab = session.window(wid).and_then(|window| {
+                let visible = window.visible();
+                let tab = if index == 8 {
+                    visible.last()
+                } else {
+                    visible.get(index)
+                };
+                tab.map(|tab| tab.id)
+            });
+            if let Some(tab) = tab {
+                session.select(tab);
+            }
+        }
+        Action::Select(tab) => session.select(tab),
+        Action::Pin => {
+            session.toggle_pin(id);
+        }
+        Action::Duplicate => {
+            session.duplicate(id);
+        }
+        Action::CloseRight => session.close_right(id),
+        Action::CloseOthers => session.close_others(id),
+        Action::KeepAwake => {
+            if let Some(tab) = session.tab_mut(id) {
+                tab.keep_awake = !tab.keep_awake;
+            }
+        }
+        Action::Detach => {
+            if session.detach(id).is_none() && session.tab(id).is_some() {
+                dialog::info(
+                    hwnd,
+                    "Move tab",
+                    "Open another tab before moving this tab to a new window.",
+                );
+            }
+        }
+        Action::Group => group(hwnd, session, wid, id),
+        Action::Ungroup => session.set_group(id, None),
+        Action::ToggleGroup(group) => session.toggle_group(wid, group),
+        Action::Workspace => workspace(hwnd, session, wid, id),
+        Action::Organize => {
+            if session.organize(wid) == 0 {
+                dialog::info(
+                    hwnd,
+                    "Organize tabs",
+                    "No ungrouped tabs from the same site were found in this workspace.",
+                );
+            }
+        }
+        Action::MoveLeft | Action::MoveRight => {
+            move_tab(session, wid, id, action == Action::MoveRight);
+        }
+        Action::Split => split(hwnd, session, wid, id),
+        Action::Mute => {
+            if let Some(tab) = session.tab_mut(id) {
+                tab.muted = !tab.muted;
+            }
+        }
+        Action::MuteSite => {
+            if let Some(tab) = session.tab(id) {
+                let origin = navigation::origin(&tab.url);
+                let muted_sites = &mut state.settings.muted_sites;
+                if !origin.is_empty() && !muted_sites.remove(&origin) {
+                    muted_sites.insert(origin);
+                }
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn group(hwnd: HWND, session: &mut Session, wid: u64, id: u64) {
+    const COLORS: [&str; 6] = [
+        "#395BD9", "#168577", "#8B54C1", "#BC6A25", "#C04F76", "#477B35",
+    ];
+
+    let Some(window) = session
+        .window(wid)
+        .filter(|w| w.tabs.iter().any(|tab| tab.id == id))
+    else {
+        return;
+    };
+    let mut choices = vec!["Create a group…".to_owned()];
+    choices.extend(window.groups.iter().map(|group| group.name.clone()));
+    match dialog::pick(hwnd, "Tab group", &choices) {
+        Some(0) => {
+            if let Some(name) = ask_name(hwnd, "New tab group", "Group name") {
+                let color = COLORS[window.groups.len() % COLORS.len()].to_owned();
+                session.create_group(id, name, color);
+            }
+        }
+        Some(index) => {
+            if let Some(group) = window.groups.get(index - 1) {
+                session.set_group(id, Some(group.id));
+            }
+        }
+        None => {}
+    }
+}
+
+fn workspace(hwnd: HWND, session: &mut Session, wid: u64, id: u64) {
+    let Some(window) = session.window(wid) else {
+        return;
+    };
+    let Some(tab) = window.tabs.iter().find(|tab| tab.id == id) else {
+        open_workspace(hwnd, session, wid);
+        return;
+    };
+    let choices = [
+        "Switch or create a workspace".to_owned(),
+        "Move this tab to a workspace".to_owned(),
+    ];
+    match dialog::pick(hwnd, "Workspaces", &choices) {
+        Some(0) => open_workspace(hwnd, session, wid),
+        Some(1) => {
+            if let Some(name) = choose_workspace(
+                hwnd,
+                "Move tab to workspace",
+                session,
+                wid,
+                Some(&tab.workspace),
+            ) {
+                session.move_to_workspace(id, name);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn open_workspace(hwnd: HWND, session: &mut Session, wid: u64) {
+    let Some(name) = choose_workspace(hwnd, "Open workspace", session, wid, None) else {
+        return;
+    };
+    session.set_workspace(wid, name);
+    if session
+        .window(wid)
+        .is_some_and(|window| !window.workspace.is_empty() && window.active == 0)
+    {
+        // Workspace names live on their tabs, so seed a new workspace with the start page.
+        session.new_tab(wid, String::new(), true);
+    }
+}
+
+fn choose_workspace(
+    hwnd: HWND,
+    title: &str,
+    session: &Session,
+    wid: u64,
+    excluded: Option<&str>,
+) -> Option<String> {
+    let window = session.window(wid)?;
+    let workspaces: Vec<_> = window
+        .workspaces()
+        .into_iter()
+        .filter(|name| Some(*name) != excluded)
+        .collect();
+    let mut choices = vec!["Create a workspace…".to_owned()];
+    choices.extend(workspaces.iter().map(|name| {
+        if name.is_empty() {
+            "Default".to_owned()
+        } else {
+            (*name).to_owned()
+        }
+    }));
+    match dialog::pick(hwnd, title, &choices)? {
+        0 => ask_name(hwnd, "New workspace", "Workspace name").map(|name| {
+            if name.eq_ignore_ascii_case("Default") {
+                String::new()
+            } else {
+                name
+            }
+        }),
+        index => workspaces.get(index - 1).map(|name| (*name).to_owned()),
+    }
+}
+
+fn ask_name(hwnd: HWND, title: &str, prompt: &str) -> Option<String> {
+    let input = dialog::ask(hwnd, title, prompt, "")?;
+    let name: String = input
+        .chars()
+        .filter(|ch| !ch.is_control() && !matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        .take(512)
+        .collect();
+    let name = name.trim();
+    if name.is_empty() {
+        dialog::info(hwnd, title, "Enter a name to continue.");
+        return None;
+    }
+    Some(name.to_owned())
+}
+
+fn move_tab(session: &mut Session, wid: u64, id: u64, right: bool) {
+    let Some(window) = session.window(wid) else {
+        return;
+    };
+    let Some(index) = window.tabs.iter().position(|tab| tab.id == id) else {
+        return;
+    };
+    let tab = &window.tabs[index];
+    let matches = |candidate: &model::Tab| {
+        candidate.workspace == tab.workspace && candidate.pinned == tab.pinned
+    };
+    let destination = if right {
+        window.tabs[index + 1..]
+            .iter()
+            .position(matches)
+            .map(|offset| index + 1 + offset)
+    } else {
+        window.tabs[..index].iter().rposition(matches)
+    };
+    if let Some(destination) = destination {
+        session.move_tab(id, wid, destination);
+    }
+}
+
+fn split(hwnd: HWND, session: &mut Session, wid: u64, id: u64) {
+    let Some(window) = session.window(wid) else {
+        return;
+    };
+    if window.split.is_some() && (window.active == id || window.split == Some(id)) {
+        session.toggle_split(wid, id);
+        return;
+    }
+
+    let mut web_tabs = window
+        .tabs
+        .iter()
+        .filter(|tab| tab.workspace == window.workspace && navigation::allowed(&tab.url));
+    let active = web_tabs.clone().find(|tab| tab.id == window.active);
+    let target = web_tabs.clone().find(|tab| tab.id == id);
+    let pair = match (active, target) {
+        (Some(active), Some(target)) if active.id != target.id => Some((active, target)),
+        (_, Some(target)) => web_tabs
+            .find(|tab| tab.id != target.id)
+            .map(|tab| (target, tab)),
+        (_, None) if window.active == id => web_tabs.next().zip(web_tabs.next()),
+        _ => None,
+    }
+    .map(|(primary, secondary)| (primary.id, secondary.id));
+    if let Some((primary, secondary)) = pair {
+        if window.active != primary {
+            session.select(primary);
+        }
+        if session
+            .window(wid)
+            .is_some_and(|window| window.split != Some(secondary))
+        {
+            session.toggle_split(wid, secondary);
+        }
+    } else {
+        dialog::info(
+            hwnd,
+            "Split view",
+            "Split view requires two open web tabs in the current workspace.",
+        );
+    }
+}

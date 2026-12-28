@@ -1,0 +1,1128 @@
+//! WebView2 lifecycle operations run on the UI apartment. Completions only
+//! enqueue messages. Selection, navigation and profile settings can all change
+//! while a request is in flight.
+
+use super::{metrics, queue, App, Live, Msg};
+use engine::{downloads, media, privacy};
+use model::{
+    lifecycle::{self, Pressure, Risk, State},
+    navigation, Settings, Tab,
+};
+use std::{
+    collections::{HashMap, VecDeque},
+    rc::Rc,
+    time::{Duration, Instant},
+};
+use ui::dialog;
+
+const MAX_PROBE_AGE: Duration = Duration::from_secs(5);
+const RECHECK_DELAY: Duration = Duration::from_secs(120);
+const PUMP_SLICE: Duration = Duration::from_millis(3);
+
+#[derive(Default)]
+pub(super) struct Reclaim {
+    queue: VecDeque<Candidate>,
+    automatic: VecDeque<Candidate>,
+    sleepers: VecDeque<Candidate>,
+    recent_checks: HashMap<u64, RecentCheck>,
+    discard_pressure: Pressure,
+    automatic_released: usize,
+    checked: usize,
+    softened: usize,
+    released: usize,
+    pressure_since: Option<Instant>,
+    running: bool,
+}
+
+struct Candidate {
+    id: u64,
+    epoch: u64,
+    hidden: Instant,
+}
+
+// Remember only when to retry, never a page's contents or clearance to sleep.
+struct RecentCheck {
+    epoch: u64,
+    hidden: Instant,
+    checked: Instant,
+    // A budget deferral can be probed again when a slot opens. It confers
+    // no permission to suspend or discard, even on the same document.
+    budget_deferred: bool,
+}
+
+impl RecentCheck {
+    fn applies(&self, epoch: u64, hidden: Instant, now: Instant) -> bool {
+        self.epoch == epoch
+            && self.hidden == hidden
+            && now.duration_since(self.checked) < RECHECK_DELAY
+    }
+}
+
+fn needs_observation(
+    epoch: u64,
+    hidden: Instant,
+    now: Instant,
+    sleep_after: Duration,
+    veto: Option<&RecentCheck>,
+) -> bool {
+    let can_suspend = now.duration_since(hidden) >= sleep_after;
+    // Give a newly due suspension its own fresh check, even if the previous
+    // attempt at a low target was vetoed just before the deadline.
+    !veto.is_some_and(|v| {
+        v.applies(epoch, hidden, now)
+            && (!can_suspend || v.checked.duration_since(hidden) >= sleep_after)
+    })
+}
+
+impl Reclaim {
+    fn can_discard(&self, sleeper: bool) -> bool {
+        self.automatic_released < self.discard_pressure.discard_limit()
+            && (sleeper || self.discard_pressure == Pressure::Critical)
+    }
+
+    // A new sample may end or narrow this sweep, never extend it. Renew
+    // permission to unload only during a full policy sweep.
+    fn confirm_pressure(&mut self, measured: Pressure, sleeper: bool) -> bool {
+        self.discard_pressure = self.discard_pressure.min(measured);
+        if self.discard_pressure == Pressure::Normal {
+            self.pressure_since = None;
+        }
+        self.can_discard(sleeper)
+    }
+
+    pub(super) fn summary(&self) -> String {
+        if self.running {
+            format!(
+                "Free memory in progress    {} unloaded · {} queued",
+                self.released,
+                self.queue.len()
+            )
+        } else if self.checked != 0 {
+            format!(
+                "Last memory cleanup    {} unloaded · {} low memory · {} considered",
+                self.released, self.softened, self.checked
+            )
+        } else {
+            "Free memory now (Ctrl+Shift+F8) unloads eligible background pages.".into()
+        }
+    }
+}
+
+fn background(session: &model::Session, id: u64) -> bool {
+    session
+        .windows
+        .iter()
+        .all(|w| w.active != id && w.split != Some(id))
+}
+
+fn sustained(settings: &Settings, since: Option<Instant>) -> bool {
+    settings.release_sleepers
+        && settings.sleep_minutes != 0
+        && since.is_some_and(|start| start.elapsed() >= Duration::from_secs(30))
+}
+
+fn ready_for_release(
+    settings: &Settings,
+    since: Option<Instant>,
+    suspended: Option<Instant>,
+) -> bool {
+    sustained(settings, since)
+        && suspended.is_some_and(|start| start.elapsed() >= Duration::from_secs(60))
+}
+
+// Only the initial shell-issued Navigate is known to be a GET. In particular,
+// a POST response or a replaced history entry may look like a static page.
+// Preserve controllers with any additional navigation or history.
+fn reloadable(live: &Live, tab: &Tab, expect_suspended: bool) -> bool {
+    use webview2_com::{take_pwstr, Microsoft::Web::WebView2::Win32::ICoreWebView2_3};
+    use windows::core::{Interface, BOOL, PWSTR};
+    if live.navigation_count != 1 {
+        return false;
+    }
+    let core = &live.view.core;
+    let (mut back, mut forward, mut suspended) =
+        (BOOL::default(), BOOL::default(), BOOL::default());
+    let mut source = PWSTR::null();
+    unsafe {
+        if core.CanGoBack(&mut back).is_err()
+            || back.as_bool()
+            || core.CanGoForward(&mut forward).is_err()
+            || forward.as_bool()
+            || core
+                .cast::<ICoreWebView2_3>()
+                .and_then(|core| core.IsSuspended(&mut suspended))
+                .is_err()
+            || suspended.as_bool() != expect_suspended
+        {
+            return false;
+        }
+        let result = core.Source(&mut source);
+        let source = take_pwstr(source);
+        result.is_ok() && source == tab.url
+    }
+}
+
+pub(super) struct Pending {
+    token: u64,
+    url: Rc<str>,
+    started: Instant,
+    hidden: Instant,
+    manual: bool,
+    release: bool,
+    suspending: bool,
+    discard: bool,
+}
+
+impl Pending {
+    fn bulk(&self) -> bool {
+        self.manual && self.release
+    }
+    fn interactive(&self) -> bool {
+        self.manual && !self.release
+    }
+    fn current(&self, hidden: Option<Instant>, shown: bool, tab: &Tab) -> bool {
+        !shown
+            && hidden == Some(self.hidden)
+            && self.url.as_ref() == tab.url
+            && self.started.elapsed() <= MAX_PROBE_AGE
+    }
+
+    // Only called after the fresh snapshot and local protections both pass.
+    // A sleeper was resumed for reassessment. Its previous release decision
+    // must not override a changed timer, pressure or release preference.
+    fn target(&self, tab: &Tab, settings: &Settings, pressure: Pressure) -> State {
+        if self.bulk() {
+            return State::Discarded;
+        }
+        if self.interactive() {
+            return State::Suspended;
+        }
+        let target = lifecycle::decide(
+            tab,
+            settings,
+            Some(self.hidden.elapsed()),
+            Some(Risk::Clear),
+            pressure,
+        );
+        if self.release && matches!(target, State::Suspended | State::Discarded) {
+            if settings.release_sleepers && pressure != Pressure::Normal {
+                State::Discarded
+            } else {
+                State::Suspended
+            }
+        } else {
+            target
+        }
+    }
+
+    // A stale failure has no effect. A stale success must be resumed, which
+    // also undoes any newer suspension already waiting in the message queue.
+    // In that case invalidate both, but leave a new observation alone.
+    fn finish(slot: &mut Option<Self>, token: u64, ok: bool) -> Option<Self> {
+        slot.take_if(|p| p.suspending && (p.token == token || ok))
+    }
+}
+
+impl Live {
+    /// Invalidate the request before entering WebView2. A reload can precede
+    /// NavigationStarting, even with a successful TrySuspend already queued.
+    pub(super) fn cancel_sleep(&mut self, tab: &mut Tab) {
+        self.suspended_at = None;
+        let suspending = self.probe.take().is_some_and(|p| p.suspending);
+        self.hidden = self.hidden.map(|_| Instant::now());
+        if tab.sleeping || suspending {
+            tab.sleeping = false;
+            tab.discarded = false;
+            media::resume(&self.view.core);
+            self.low = false;
+            self.manual_low = false;
+        } else {
+            set_low(self, false);
+        }
+    }
+}
+
+fn eligible(tab: &Tab, settings: &Settings, manual: bool, interactive: bool) -> bool {
+    !tab.sleeping && unprotected(tab, settings, manual, interactive)
+}
+
+// Bulk memory cleanup can bypass the timer, but it is never an explicit
+// request to disconnect a chat. Recheck that distinction on async completion.
+fn unprotected(tab: &Tab, settings: &Settings, manual: bool, interactive: bool) -> bool {
+    (manual || settings.sleep_minutes != 0)
+        && !tab.keep_awake
+        && !tab.pinned
+        && !tab.failed
+        && !tab.loading
+        && !tab.audio
+        && !downloads::active(tab.id)
+        && !lifecycle::excluded_for_sleep(&tab.url, &settings.exclusions, interactive)
+}
+
+fn capture_clear(decisions: Option<Vec<(String, String)>>) -> bool {
+    decisions.is_some_and(|items| {
+        items.iter().all(|(kind, state)| {
+            !matches!(kind.as_str(), "Camera" | "Microphone") || state == "Deny"
+        })
+    })
+}
+
+fn hint_due(earliest: Option<Duration>, age: Duration, manual_low: bool) -> bool {
+    manual_low || earliest.is_some_and(|delay| age >= delay)
+}
+
+// The page probe completes before the UI queue processes its result. Recheck
+// the actual controller, including temporary visibility for preview capture,
+// and native media state at the point where a lower target would be applied.
+fn native_hint_clear(live: &Live) -> bool {
+    use windows::core::BOOL;
+    let mut visible = BOOL::from(true);
+    let mut fullscreen = BOOL::from(true);
+    let core = &live.view.core;
+    unsafe {
+        live.view.controller.IsVisible(&mut visible).is_ok()
+            && !visible.as_bool()
+            && core.ContainsFullScreenElement(&mut fullscreen).is_ok()
+            && !fullscreen.as_bool()
+            && media::playing_audio(core) == Some(false)
+    }
+}
+
+fn set_low(live: &mut Live, low: bool) {
+    let low = low && native_hint_clear(live);
+    if !low {
+        live.manual_low = false;
+    }
+    if live.low != low {
+        if media::low_memory(&live.view.core, low) {
+            live.low = low;
+        } else if low {
+            // A failed readback can follow a successful write. Undo uncertain
+            // hints and never present them as confirmed by the engine.
+            let _ = media::low_memory(&live.view.core, false);
+        }
+    }
+}
+
+fn report(live: &Live, manual: bool, message: &str) {
+    if manual {
+        dialog::info(live.parent, "Suspend tab", message);
+    }
+}
+
+impl App {
+    pub(super) fn free_memory(&mut self) {
+        if self.closing.is_some() || self.reclaim.running {
+            return;
+        }
+        self.stop_capture();
+        ui::previews::clear_all();
+        ui::icons::clear_all();
+        let mut queue = Vec::with_capacity(self.live.len());
+        for (&id, l) in &self.live {
+            if let Some(hidden) = l
+                .hidden
+                .filter(|_| !l.shown && l.probe.is_none() && background(&self.state.session, id))
+            {
+                queue.push(Candidate {
+                    id,
+                    epoch: l.epoch,
+                    hidden,
+                });
+            }
+        }
+        queue.sort_unstable_by_key(|c| c.hidden);
+        self.reclaim.queue = queue.into();
+        self.reclaim.automatic.clear();
+        self.reclaim.sleepers.clear();
+        self.reclaim.softened = 0;
+        self.reclaim.checked = 0;
+        self.reclaim.released = 0;
+        self.reclaim.running = true;
+        self.pump_reclaim();
+    }
+
+    // Bound simultaneous observations and resumes even for very large sessions.
+    // Never start a queued check on a different page or after a visit to that tab.
+    pub(super) fn pump_reclaim(&mut self) {
+        if !self.reclaim.running
+            && self.reclaim.automatic.is_empty()
+            && self.reclaim.sleepers.is_empty()
+        {
+            return;
+        }
+        if self.closing.is_some() {
+            self.reclaim.queue.clear();
+            self.reclaim.automatic.clear();
+            self.reclaim.sleepers.clear();
+            self.reclaim.running = false;
+            return;
+        }
+        let manual = self.reclaim.running;
+        let mut active = 0;
+        let mut bulk = 0;
+        for p in self.live.values().filter_map(|l| l.probe.as_ref()) {
+            if p.started.elapsed() <= MAX_PROBE_AGE {
+                active += 1;
+                if p.bulk() {
+                    bulk += 1;
+                }
+            }
+        }
+        // Synchronous vetoes do not consume a slot. Limit a run of rejected
+        // items to keep other window messages responsive.
+        let started = Instant::now();
+        for _ in 0..48 {
+            if active >= 4 || started.elapsed() >= PUMP_SLICE {
+                break;
+            }
+            let sleeper = !manual && !self.reclaim.sleepers.is_empty();
+            let Some(c) = (if manual {
+                self.reclaim.queue.pop_front()
+            } else if sleeper {
+                self.reclaim.sleepers.pop_front()
+            } else {
+                self.reclaim.automatic.pop_front()
+            }) else {
+                break;
+            };
+            if manual {
+                self.reclaim.checked += 1;
+            } else if !sleeper
+                && !self.reclaim.can_discard(false)
+                && self
+                    .reclaim
+                    .recent_checks
+                    .get(&c.id)
+                    .is_some_and(|r| r.budget_deferred)
+            {
+                continue;
+            }
+            if self.live.get(&c.id).is_some_and(|l| {
+                l.epoch == c.epoch && l.hidden == Some(c.hidden) && l.probe.is_none()
+            }) {
+                self.begin_probe(c.id, manual, manual || sleeper);
+                if self.live.get(&c.id).is_some_and(|l| l.probe.is_some()) {
+                    if let Some(recent) = self.reclaim.recent_checks.get_mut(&c.id) {
+                        recent.budget_deferred = false;
+                    }
+                    active += 1;
+                    if manual {
+                        bulk += 1;
+                    } else if sleeper {
+                        // Only one sleeper may wake for reassessment per sweep.
+                        self.reclaim.sleepers.clear();
+                    }
+                }
+            }
+        }
+        if manual && self.reclaim.queue.is_empty() && bulk == 0 {
+            self.reclaim.running = false;
+        }
+    }
+
+    pub(super) fn sweep(&mut self) {
+        let (mb, load) = metrics::memory(self.env.as_ref().map(|env| &env.raw));
+        let pressure = Pressure::from_usage(&self.state.settings, mb, load);
+        if pressure != self.pressure {
+            self.pressure = pressure;
+            self.cache_policy();
+        }
+        let settings = &self.state.settings;
+        if pressure == Pressure::Normal || !settings.release_sleepers || settings.sleep_minutes == 0
+        {
+            self.reclaim.pressure_since = None;
+        } else {
+            self.reclaim.pressure_since.get_or_insert_with(Instant::now);
+        }
+        self.reclaim.discard_pressure = pressure;
+        self.reclaim.automatic_released = 0;
+        let mut sleepers = Vec::new();
+        let count = self
+            .state
+            .session
+            .windows
+            .iter()
+            .map(|w| w.tabs.len())
+            .sum();
+        self.trend.record(mb, count);
+        let earliest = lifecycle::low_memory_after(settings, self.pressure);
+        let sleep_after = Duration::from_secs(u64::from(settings.sleep_minutes) * 60);
+        let now = Instant::now();
+        self.reclaim.recent_checks.retain(|id, veto| {
+            self.live.get(id).is_some_and(|live| {
+                (earliest.is_some() || live.manual_low)
+                    && live
+                        .hidden
+                        .is_some_and(|hidden| veto.applies(live.epoch, hidden, now))
+            })
+        });
+        let mut candidates = Vec::new();
+        // Walk the session once instead of scanning its tabs for each view.
+        for tab in self.state.session.windows.iter().flat_map(|w| &w.tabs) {
+            let id = tab.id;
+            let Some(live) = self.live.get_mut(&id) else {
+                continue;
+            };
+            if let Some(request) = &live.probe {
+                if request.started.elapsed() <= MAX_PROBE_AGE {
+                    continue;
+                }
+                let (manual, suspending) = (request.interactive(), request.suspending);
+                live.probe = None;
+                if suspending {
+                    media::resume(&live.view.core);
+                    live.low = false;
+                } else {
+                    set_low(live, false);
+                }
+                report(live, manual, "The page did not respond in time.");
+            }
+            let Some(hidden) = live.hidden else { continue };
+            if live.shown || live.inspecting || !background(&self.state.session, id) {
+                set_low(live, false);
+                continue;
+            }
+            if tab.sleeping {
+                if !self.reclaim.running
+                    && now.duration_since(hidden) >= sleep_after
+                    && ready_for_release(settings, self.reclaim.pressure_since, live.suspended_at)
+                    && unprotected(tab, settings, false, false)
+                    && live.navigation_count == 1
+                {
+                    // Defer history, source and suspension COM calls to the
+                    // bounded pump. Skip failed preflights without waking.
+                    sleepers.push(Candidate {
+                        hidden,
+                        id,
+                        epoch: live.epoch,
+                    });
+                }
+                continue;
+            }
+            if !hint_due(earliest, now.duration_since(hidden), live.manual_low)
+                || !eligible(tab, settings, live.manual_low, false)
+            {
+                set_low(live, false);
+                continue;
+            }
+            let recent = self.reclaim.recent_checks.get(&id);
+            let retry = pressure == Pressure::Critical
+                && now.duration_since(hidden) >= sleep_after
+                && live.low
+                && recent.is_some_and(|r| r.budget_deferred);
+            if !self.reclaim.running
+                && (retry || needs_observation(live.epoch, hidden, now, sleep_after, recent))
+            {
+                // Prefer potential first-navigation unloads over history-rich
+                // controllers under critical pressure. Oldest first per class.
+                let priority = if pressure != Pressure::Critical {
+                    0
+                } else if now.duration_since(hidden) < sleep_after {
+                    2
+                } else {
+                    u8::from(live.navigation_count != 1)
+                };
+                candidates.push((priority, hidden, id));
+            }
+        }
+        if !self.reclaim.running {
+            sleepers.sort_unstable_by_key(|c| (c.hidden, c.id));
+            self.reclaim.sleepers = sleepers.into();
+            candidates.sort_unstable();
+            self.reclaim.automatic = candidates
+                .into_iter()
+                .map(|(_, hidden, id)| Candidate {
+                    hidden,
+                    id,
+                    epoch: self.live[&id].epoch,
+                })
+                .collect();
+            self.pump_reclaim();
+        }
+    }
+
+    pub(super) fn probe(&mut self, id: u64, manual: bool) {
+        self.begin_probe(id, manual, false);
+    }
+    fn begin_probe(&mut self, id: u64, manual: bool, release: bool) {
+        if self.capture_pending.as_ref().is_some_and(|c| c.id == id) {
+            self.stop_capture();
+        }
+        let interactive = manual && !release;
+        let background = background(&self.state.session, id);
+        let Some(live) = self.live.get_mut(&id) else {
+            return;
+        };
+        let Some(tab) = self.state.session.tab_mut(id) else {
+            return;
+        };
+        let Some(hidden) = live.hidden.filter(|_| !live.shown && background) else {
+            report(
+                live,
+                interactive,
+                "Switch to another tab before suspending this one.",
+            );
+            return;
+        };
+        if live.probe.is_some() {
+            report(live, interactive, "A sleep check is already in progress.");
+            return;
+        }
+        // A queued tab may have waited through a settings change.
+        if release
+            && !manual
+            && (!tab.sleeping
+                || !self.reclaim.can_discard(true)
+                || hidden.elapsed()
+                    < Duration::from_secs(u64::from(self.state.settings.sleep_minutes) * 60)
+                || !ready_for_release(
+                    &self.state.settings,
+                    self.reclaim.pressure_since,
+                    live.suspended_at,
+                ))
+        {
+            return;
+        }
+        if !manual
+            && !release
+            && !hint_due(
+                lifecycle::low_memory_after(&self.state.settings, self.pressure),
+                hidden.elapsed(),
+                live.manual_low,
+            )
+        {
+            set_low(live, false);
+            return;
+        }
+        if self.closing.is_some()
+            || live.inspecting
+            || !unprotected(
+                tab,
+                &self.state.settings,
+                manual || live.manual_low,
+                interactive,
+            )
+            || (!release && tab.sleeping)
+            || (release && (!manual || tab.sleeping) && !reloadable(live, tab, tab.sleeping))
+        {
+            report(
+                live,
+                interactive,
+                "This tab is busy, protected or already asleep.",
+            );
+            return;
+        }
+        if tab.sleeping {
+            // Refresh permissions and media state before escalation. Never
+            // discard on the basis of a pre-suspension observation alone.
+            live.cancel_sleep(tab);
+            live.hidden = Some(hidden);
+        }
+        // Multiple attempts can belong to a single document epoch. Give
+        // each a unique token without invalidating unrelated page callbacks.
+        self.serial += 1;
+        let token = self.serial;
+        let url: Rc<str> = Rc::from(tab.url.as_str());
+        let target = Rc::downgrade(&url);
+        let started = Instant::now();
+        live.probe = Some(Pending {
+            token,
+            url,
+            started,
+            hidden,
+            manual,
+            release,
+            suspending: false,
+            discard: false,
+        });
+
+        // Check stored capture permissions before the page observation so the
+        // media and editing checks are as close to the decision as possible.
+        let origin = navigation::origin(&tab.url);
+        let core = live.view.core.clone();
+        privacy::permissions(&live.view.core, &origin, move |decisions| {
+            if !capture_clear(decisions) {
+                queue(Msg::Probe(id, token, None, manual));
+                return;
+            }
+            queue(Msg::Exec(Box::new(move || {
+                // The pending request owns the only strong URL reference.
+                // Avoid executing a page script after cancellation or close.
+                if target.upgrade().is_none() {
+                    return;
+                }
+                if started.elapsed() > MAX_PROBE_AGE {
+                    queue(Msg::Probe(id, token, None, manual));
+                    return;
+                }
+                media::probe_sleep(&core, move |snapshot| {
+                    queue(Msg::Probe(id, token, snapshot, manual))
+                });
+            })));
+        });
+    }
+
+    pub(super) fn probed(
+        &mut self,
+        id: u64,
+        token: u64,
+        snap: Option<media::Snapshot>,
+        manual: bool,
+    ) {
+        let Some(live) = self.live.get_mut(&id) else {
+            return;
+        };
+        let Some(pending) = live
+            .probe
+            .take_if(|p| p.token == token && !p.suspending && p.manual == manual)
+        else {
+            return;
+        };
+        let background = background(&self.state.session, id);
+        let Some(tab) = self.state.session.tab_mut(id) else {
+            return;
+        };
+        let settings = &self.state.settings;
+        // A low target needs a fresh activity check too. A muted video
+        // can start playing without an audible-state notification.
+        if !pending.interactive() && pending.current(live.hidden, live.shown, tab) {
+            self.reclaim.recent_checks.insert(
+                id,
+                RecentCheck {
+                    epoch: live.epoch,
+                    hidden: pending.hidden,
+                    checked: pending.started,
+                    budget_deferred: false,
+                },
+            );
+        }
+        let Some(snapshot) = snap.filter(|s| {
+            !s.playing
+                && !live.inspecting
+                && self.closing.is_none()
+                && background
+                && pending.current(live.hidden, live.shown, tab)
+                && eligible(
+                    tab,
+                    settings,
+                    manual || live.manual_low,
+                    pending.interactive(),
+                )
+        }) else {
+            set_low(live, false);
+            report(live, pending.interactive(), "Astra could not rule out active media, a transfer or unsaved work. The tab stayed awake.");
+            return;
+        };
+        // Quiet scripted pages can accept a lower memory target while keeping
+        // their JS and connections live. They must never reach TrySuspend.
+        // A controller with history, SPA navigation or a non-GET response
+        // must stay alive. A verified low target still preserves its state.
+        let auto_due = lifecycle::low_memory_after(settings, self.pressure)
+            .is_some_and(|delay| pending.hidden.elapsed() >= delay);
+        if !snapshot.safe_to_sleep
+            || (pending.bulk() && !reloadable(live, tab, false))
+            || (!manual && live.manual_low && !auto_due)
+        {
+            let low = pending.bulk() || (!manual && (auto_due || live.manual_low));
+            set_low(live, low);
+            if pending.bulk() && live.low {
+                // Keep the explicit request for this hidden interval only.
+                // Activity, navigation and wake all clear it with the hint.
+                live.manual_low = true;
+                self.reclaim.softened += 1;
+            }
+            report(
+                live,
+                pending.interactive(),
+                "This page may have active scripts or unsaved work. The tab stayed awake.",
+            );
+            return;
+        }
+        let target = pending.target(tab, settings, self.pressure);
+        match target {
+            State::Discarded
+                if !manual
+                    && !pending.release
+                    && !self.reclaim.can_discard(false)
+                    && !settings.release_sleepers =>
+            {
+                // Keep the controller eligible for a later critical sweep.
+                // Already sleeping pages require separate opt-in to release.
+                set_low(live, true);
+                if live.low && live.navigation_count == 1 {
+                    if let Some(recent) = self.reclaim.recent_checks.get_mut(&id) {
+                        recent.budget_deferred = true;
+                    }
+                }
+            }
+            State::Suspended | State::Discarded => {
+                // Do not mix a low-memory hint with the suspension API.
+                // A failed reset leaves the page alive until re-evaluation.
+                set_low(live, false);
+                if live.low {
+                    report(live, pending.interactive(), "The engine could not restore the normal memory target. This tab stayed awake.");
+                    return;
+                }
+                if tab.scroll != snapshot.scroll {
+                    tab.scroll = snapshot.scroll;
+                    self.dirty = true;
+                }
+                // Give the engine a chance to veto even critical pressure.
+                live.probe = Some(Pending {
+                    suspending: true,
+                    discard: target == State::Discarded
+                        && (manual || self.reclaim.can_discard(pending.release)),
+                    ..pending
+                });
+                media::suspend(&live.view.core, move |ok| queue(Msg::Slept(id, token, ok)));
+            }
+            _ => set_low(live, target == State::LowMemory),
+        }
+    }
+
+    pub(super) fn slept(&mut self, id: u64, token: u64, ok: bool) {
+        let background = background(&self.state.session, id);
+        let Some(live) = self.live.get_mut(&id) else {
+            return;
+        };
+        let Some(tab) = self.state.session.tab_mut(id) else {
+            return;
+        };
+        if token < live.generation {
+            return; // A previous controller was closed and replaced.
+        }
+        if tab.sleeping {
+            return;
+        }
+        let pending = Pending::finish(&mut live.probe, token, ok);
+        // TrySuspend can finish after a wake, navigation or change in policy.
+        // Undo a late success on this controller, even if the request was cancelled.
+        if ok
+            && !live.inspecting
+            && background
+            && self.closing.is_none()
+            && pending.as_ref().is_some_and(|p| {
+                p.token == token
+                    && p.current(live.hidden, live.shown, tab)
+                    && eligible(tab, &self.state.settings, p.manual, p.interactive())
+                    && (p.manual
+                        || p.hidden.elapsed()
+                            >= Duration::from_secs(
+                                u64::from(self.state.settings.sleep_minutes) * 60,
+                            ))
+            })
+        {
+            let p = pending.as_ref().unwrap();
+            let discard = p.discard
+                && (p.bulk()
+                    || (self.reclaim.can_discard(p.release)
+                        && (!p.release
+                            || sustained(&self.state.settings, self.reclaim.pressure_since))))
+                && reloadable(live, tab, true)
+                && (p.bulk() || {
+                    // Queued probes can outlive pressure or a target change.
+                    // Sample only after all other release gates pass. The
+                    // shared cap also covers concurrently completed probes.
+                    let (mb, load) = metrics::memory(self.env.as_ref().map(|env| &env.raw));
+                    let measured = Pressure::from_usage(&self.state.settings, mb, load);
+                    self.reclaim.confirm_pressure(measured, p.release)
+                })
+                && p.current(live.hidden, live.shown, tab);
+            tab.sleeping = true;
+            tab.discarded = discard;
+            live.suspended_at = Some(Instant::now());
+            if discard {
+                self.live.remove(&id);
+                self.reclaim.recent_checks.remove(&id);
+                ui::previews::clear(id);
+                if p.bulk() {
+                    self.reclaim.released += 1;
+                } else {
+                    self.reclaim.automatic_released += 1;
+                }
+            }
+            return;
+        }
+        if ok {
+            media::resume(&live.view.core);
+            live.low = false;
+        } else if pending.is_some() {
+            set_low(live, false);
+        }
+        if let Some(pending) = pending {
+            report(
+                live,
+                pending.interactive(),
+                "The tab could not be suspended and stayed awake.",
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pressure_recovery_closes_the_budget_until_a_new_sweep() {
+        let mut reclaim = Reclaim {
+            discard_pressure: Pressure::Critical,
+            pressure_since: Some(Instant::now()),
+            ..Default::default()
+        };
+        assert!(reclaim.confirm_pressure(Pressure::Critical, false));
+        assert!(!reclaim.confirm_pressure(Pressure::Elevated, false));
+        assert!(reclaim.can_discard(true));
+        assert!(!reclaim.confirm_pressure(Pressure::Critical, false));
+        assert!(!reclaim.confirm_pressure(Pressure::Normal, true));
+        assert!(reclaim.pressure_since.is_none());
+        assert!(!reclaim.confirm_pressure(Pressure::Critical, true));
+    }
+
+    #[test]
+    fn automatic_completions_share_one_bounded_release_budget() {
+        let mut reclaim = Reclaim {
+            discard_pressure: Pressure::Critical,
+            ..Default::default()
+        };
+        for _ in 0..3 {
+            assert!(reclaim.confirm_pressure(Pressure::Critical, false));
+            reclaim.automatic_released += 1;
+        }
+        assert!(!reclaim.can_discard(false));
+        assert!(!reclaim.can_discard(true));
+        reclaim.automatic_released = 1;
+        assert!(!reclaim.confirm_pressure(Pressure::Elevated, true));
+    }
+
+    #[test]
+    fn explicit_hint_survives_sweeps_before_the_timer_without_enabling_automatic_sleep() {
+        let age = Duration::from_secs(15);
+        for earliest in [None, Some(Duration::from_secs(450))] {
+            assert!(hint_due(earliest, age, true));
+            assert!(!hint_due(earliest, age, false));
+        }
+        let hidden = Instant::now();
+        let recent = RecentCheck {
+            epoch: 1,
+            hidden,
+            checked: hidden,
+            budget_deferred: false,
+        };
+        for seconds in (15..120).step_by(15) {
+            assert!(!needs_observation(
+                1,
+                hidden,
+                hidden + Duration::from_secs(seconds),
+                Duration::ZERO,
+                Some(&recent)
+            ));
+        }
+        assert!(needs_observation(
+            1,
+            hidden,
+            hidden + RECHECK_DELAY,
+            Duration::ZERO,
+            Some(&recent)
+        ));
+    }
+
+    #[test]
+    fn veto_retries_are_bounded_by_document_visibility_and_deadline() {
+        let hidden = Instant::now();
+        let timer = Duration::from_secs(60);
+        let checked = hidden + Duration::from_secs(45);
+        let mut veto = RecentCheck {
+            epoch: 7,
+            hidden,
+            checked,
+            budget_deferred: false,
+        };
+        let due = |veto: &RecentCheck, now| needs_observation(7, hidden, now, timer, Some(veto));
+        assert!(!due(&veto, checked));
+        let deadline = hidden + timer;
+        assert!(due(&veto, deadline));
+        veto.checked = deadline;
+        let next = deadline + Duration::from_secs(15);
+        assert!(!due(&veto, next));
+
+        assert!(due(&veto, deadline + RECHECK_DELAY));
+        assert!(needs_observation(8, hidden, next, timer, Some(&veto)));
+        assert!(needs_observation(7, deadline, next, timer, Some(&veto)));
+    }
+
+    #[test]
+    fn sustained_pressure_needs_consent_timer_and_a_full_minute_asleep() {
+        let now = Instant::now();
+        let pressure = Some(now - Duration::from_secs(30));
+        let sleeping = Some(now - Duration::from_secs(60));
+        let mut s = Settings::default();
+        assert!(!ready_for_release(&s, pressure, sleeping));
+        s.release_sleepers = true;
+        assert!(!ready_for_release(&s, Some(now), sleeping));
+        assert!(!ready_for_release(&s, pressure, Some(now)));
+        assert!(ready_for_release(&s, pressure, sleeping));
+        s.sleep_minutes = 0;
+        assert!(!ready_for_release(&s, pressure, sleeping));
+    }
+
+    #[test]
+    fn selected_and_split_tabs_are_protected_across_all_windows() {
+        let mut session = model::Session::default();
+        session.windows.push(model::Window {
+            active: 2,
+            split: Some(3),
+            ..Default::default()
+        });
+        session.windows.push(model::Window {
+            active: 4,
+            ..Default::default()
+        });
+        assert!(background(&session, 1));
+        for id in [2, 3, 4] {
+            assert!(!background(&session, id));
+        }
+    }
+
+    fn attempt() -> Pending {
+        let now = Instant::now();
+        Pending {
+            token: 2,
+            url: Rc::from("https://host.test/page"),
+            started: now,
+            hidden: now,
+            manual: false,
+            release: false,
+            suspending: false,
+            discard: false,
+        }
+    }
+
+    #[test]
+    fn automatic_release_rechecks_policy_and_manual_cleanup_bypasses_the_timer() {
+        let mut request = Pending {
+            hidden: Instant::now() - Duration::from_secs(90),
+            release: true,
+            ..attempt()
+        };
+        let tab = Tab {
+            url: request.url.to_string(),
+            ..Tab::default()
+        };
+        let mut settings = Settings {
+            sleep_minutes: 1,
+            release_sleepers: true,
+            ..Settings::default()
+        };
+        assert_eq!(
+            request.target(&tab, &settings, Pressure::Elevated),
+            State::Discarded
+        );
+        assert_eq!(
+            request.target(&tab, &settings, Pressure::Normal),
+            State::Suspended
+        );
+        settings.release_sleepers = false;
+        assert_eq!(
+            request.target(&tab, &settings, Pressure::Critical),
+            State::Suspended
+        );
+        settings.sleep_minutes = 10;
+        assert_eq!(
+            request.target(&tab, &settings, Pressure::Critical),
+            State::LowMemory
+        );
+        settings.sleep_minutes = 0;
+        assert_eq!(
+            request.target(&tab, &settings, Pressure::Critical),
+            State::Background
+        );
+        request.manual = true;
+        assert_eq!(
+            request.target(&tab, &settings, Pressure::Normal),
+            State::Discarded
+        );
+        request.release = false;
+        assert_eq!(
+            request.target(&tab, &settings, Pressure::Normal),
+            State::Suspended
+        );
+    }
+
+    #[test]
+    fn delayed_results_require_the_same_hidden_interval_and_url() {
+        let request = attempt();
+        let now = request.hidden;
+        let mut tab = Tab {
+            url: request.url.to_string(),
+            ..Tab::default()
+        };
+        assert!(request.current(Some(now), false, &tab));
+        assert!(!request.current(None, false, &tab));
+        assert!(!request.current(Some(now), true, &tab));
+        assert!(!request.current(Some(now + Duration::from_millis(1)), false, &tab));
+        tab.url.push_str("#editor");
+        assert!(!request.current(Some(now), false, &tab));
+        tab.url = request.url.to_string();
+        let expired = Pending {
+            started: now - MAX_PROBE_AGE - Duration::from_millis(1),
+            ..request
+        };
+        assert!(!expired.current(Some(now), false, &tab));
+    }
+
+    #[test]
+    fn late_success_invalidates_a_new_suspension_but_not_an_observation() {
+        let mut slot = Some(attempt());
+        assert!(Pending::finish(&mut slot, 1, true).is_none());
+        slot.as_mut().unwrap().suspending = true;
+        assert!(Pending::finish(&mut slot, 1, false).is_none());
+        let interrupted = Pending::finish(&mut slot, 1, true).unwrap();
+        assert_ne!(interrupted.token, 1);
+        assert!(Pending::finish(&mut slot, 2, true).is_none());
+    }
+
+    #[test]
+    fn cancelling_an_observation_retires_its_queued_script() {
+        let mut slot = Some(attempt());
+        let target = Rc::downgrade(&slot.as_ref().unwrap().url);
+        drop(slot.replace(attempt()));
+        assert!(target.upgrade().is_none());
+    }
+
+    #[test]
+    fn camera_microphone_and_unknown_profile_state_veto_sleep() {
+        assert!(!capture_clear(None));
+        assert!(capture_clear(Some(Vec::new())));
+        for kind in ["Camera", "Microphone"] {
+            for state in ["Allow", "Unknown"] {
+                assert!(!capture_clear(Some(vec![(kind.into(), state.into())])));
+            }
+            assert!(capture_clear(Some(vec![(kind.into(), "Deny".into())])));
+        }
+    }
+
+    #[test]
+    fn manual_requests_bypass_only_the_automatic_timer() {
+        let mut settings = Settings {
+            sleep_minutes: 0,
+            ..Settings::default()
+        };
+        let mut tab = Tab {
+            url: "https://host.test/page".into(),
+            ..Tab::default()
+        };
+        assert!(!eligible(&tab, &settings, false, false));
+        assert!(eligible(&tab, &settings, true, true));
+        tab.keep_awake = true;
+        assert!(!eligible(&tab, &settings, true, true));
+        tab.keep_awake = false;
+        tab.audio = true;
+        tab.muted = true;
+        assert!(!eligible(&tab, &settings, true, true));
+        tab.audio = false;
+        settings.exclusions.push("host.test".into());
+        assert!(!eligible(&tab, &settings, true, true));
+    }
+}

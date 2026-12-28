@@ -1,0 +1,11 @@
+[package]
+name = "storage"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+url.workspace = true
+model.workspace = true
+rusqlite = {version="0.41.1",features=["bundled"]}

@@ -1,0 +1,397 @@
+//! Opt-in floating video on explicit tab switches. Media checks only queue a
+//! result. The app validates that the same document and switch are still current.
+
+use super::{media, navigation, queue, App, Frame, Live, Msg};
+use std::time::{Duration, Instant};
+use webview2_com::ExecuteScriptCompletedHandler;
+use windows::Win32::Foundation::HWND as Parent;
+use windows_sys::Win32::{Foundation::HWND, UI::WindowsAndMessaging::*};
+
+const CHECK_TIMEOUT: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Check {
+    window: u64,
+    video: u64,
+    epoch: u64,
+    token: u64,
+    issued: Instant,
+}
+
+impl Check {
+    fn is_fresh(self, now: Instant) -> bool {
+        now.duration_since(self.issued) < CHECK_TIMEOUT
+    }
+}
+
+struct Floating {
+    window: u64,
+    source: u64,
+    video: u64,
+    index: usize,
+    original_group: Option<u64>,
+    floating_group: Option<u64>,
+}
+
+#[derive(Clone, Copy)]
+struct Flight {
+    check: Check,
+    started: Instant,
+}
+
+#[derive(Default)]
+pub(super) struct AutoFloat {
+    // One candidate may keep its outgoing surface visible offscreen. An
+    // obsolete script still occupies the observation slot until it settles.
+    pending: Option<Check>,
+    in_flight: Option<Flight>,
+    floating: Option<Floating>,
+}
+
+impl AutoFloat {
+    pub(super) fn inspecting(&self, id: u64, epoch: u64) -> bool {
+        self.pending
+            .is_some_and(|p| p.video == id && p.epoch == epoch && p.is_fresh(Instant::now()))
+    }
+}
+
+impl App {
+    pub(super) fn expire_auto_float(&mut self) -> Result<(), String> {
+        let had_candidate = self.auto_float.pending.is_some();
+        self.start_auto_float_check();
+        if had_candidate && self.auto_float.pending.is_none() {
+            self.sync()?;
+        }
+        Ok(())
+    }
+
+    /// Begin the check after selecting the next tab and before hiding the video.
+    pub(super) fn maybe_auto_float(&mut self, wid: u64, previously_active: u64) {
+        if self
+            .state
+            .session
+            .window(wid)
+            .is_none_or(|window| window.active == previously_active)
+        {
+            return;
+        }
+        let issued = Instant::now();
+        // Keep inspecting the original outgoing player across fast A → B → C
+        // switches. Returning to A or changing its document invalidates it.
+        if self.auto_float.pending.is_some_and(|check| {
+            check.window == wid && self.current_auto_float_check(check, issued).is_some()
+        }) {
+            self.start_auto_float_check();
+            return;
+        }
+        self.auto_float.pending = None;
+        let Some(live) = self.auto_float_source(wid, previously_active) else {
+            return;
+        };
+        let epoch = live.epoch;
+        self.serial += 1;
+        self.auto_float.pending = Some(Check {
+            window: wid,
+            video: previously_active,
+            epoch,
+            token: self.serial,
+            issued,
+        });
+        self.start_auto_float_check();
+    }
+
+    fn current_auto_float_check(&self, check: Check, now: Instant) -> Option<&Live> {
+        if !check.is_fresh(now) {
+            return None;
+        }
+        self.auto_float_source(check.window, check.video)
+            .filter(|live| live.epoch == check.epoch)
+    }
+
+    fn start_auto_float_check(&mut self) {
+        let now = Instant::now();
+        self.auto_float.in_flight = self
+            .auto_float
+            .in_flight
+            .filter(|flight| now.duration_since(flight.started) < CHECK_TIMEOUT);
+        let Some(check) = self.auto_float.pending else {
+            return;
+        };
+        let Some(live) = self.current_auto_float_check(check, now) else {
+            self.auto_float.pending = None;
+            return;
+        };
+        if self.auto_float.in_flight.is_some() {
+            return;
+        }
+        let core = live.view.core.clone();
+        let handler = ExecuteScriptCompletedHandler::create(Box::new(move |status, result| {
+            queue(Msg::AutoFloat(check, status.is_ok() && result == "true"));
+            Ok(())
+        }));
+        if unsafe { core.ExecuteScript(&media::auto_float_script(), &handler) }.is_ok() {
+            self.auto_float.in_flight = Some(Flight {
+                check,
+                started: now,
+            });
+        } else {
+            self.auto_float.pending = None;
+        }
+    }
+
+    pub(super) fn finish_auto_float(&mut self, check: Check, playing: bool) -> Result<(), String> {
+        if self
+            .auto_float
+            .in_flight
+            .is_none_or(|flight| flight.check != check)
+        {
+            return Ok(());
+        }
+        self.auto_float.in_flight = None;
+        if self.auto_float.pending != Some(check) {
+            return self.expire_auto_float();
+        }
+        self.auto_float.pending = None;
+        if playing
+            && self
+                .current_auto_float_check(check, Instant::now())
+                .is_some()
+        {
+            return self.float_tab(check.window, check.video, true);
+        }
+        // Hide the offscreen controller as soon as a negative check returns.
+        self.sync()
+    }
+
+    fn auto_float_source(&self, wid: u64, id: u64) -> Option<&Live> {
+        if !self.state.settings.auto_float_video
+            || self.closing.is_some()
+            || self
+                .auto_float
+                .floating
+                .as_ref()
+                .is_some_and(|floating| self.state.session.window(floating.window).is_some())
+        {
+            return None;
+        }
+        let window = self.state.session.window(wid)?;
+        let frame = self.frames.get(&wid)?;
+        if window.active == id
+            || window.active_tab().is_none()
+            || window.split.is_some()
+            || frame.fullscreen
+        {
+            return None;
+        }
+        if unsafe {
+            GetForegroundWindow() != frame.hwnd
+                || IsIconic(frame.hwnd) != 0
+                || (GetWindowLongW(frame.hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST) != 0
+        } {
+            return None;
+        }
+        let tab = window.tabs.iter().find(|tab| tab.id == id)?;
+        if tab.loading || tab.failed || tab.sleeping || !navigation::allowed(&tab.url) {
+            return None;
+        }
+        let live = self.live.get(&id)?;
+        (live.shown && live.parent == frame.hwnd).then_some(live)
+    }
+
+    pub(super) fn float_tab(&mut self, wid: u64, id: u64, automatic: bool) -> Result<(), String> {
+        let Some(source) = self.frames.get(&wid) else {
+            return Ok(());
+        };
+        let Some(window) = self.state.session.window(wid).filter(|window| {
+            window
+                .tabs
+                .iter()
+                .any(|tab| tab.id == id && navigation::allowed(&tab.url))
+        }) else {
+            return Ok(());
+        };
+
+        if window.tabs.len() == 1 {
+            if automatic {
+                return self.sync();
+            }
+            source.float_existing();
+            self.dirty = true;
+            return self.sync();
+        }
+
+        let bounds = source.floating_bounds();
+        // Save only the fields changed by detach so a large source window's
+        // tab records and history are never copied into a rollback snapshot.
+        let index = window.tabs.iter().position(|tab| tab.id == id).unwrap();
+        let original_group = window.tabs[index].group;
+        let original_selection = (window.active, window.split, window.workspace.clone());
+        let next_id = self.state.session.next_id;
+        let Some(destination) = self.state.session.detach(id) else {
+            return self.sync();
+        };
+        let window = self.state.session.window_mut(destination).unwrap();
+        window.bounds = bounds;
+        let floating_group = window.tabs[0].group;
+        let frame = Frame::new_floating(
+            window,
+            &self.state.settings,
+            self.profile.private,
+            automatic,
+        )
+        .and_then(|frame| {
+            if automatic {
+                let live = self.live.get_mut(&id).ok_or("The player is unavailable.")?;
+                reparent_player(live, frame.hwnd)?;
+            }
+            Ok(frame)
+        });
+        let frame = match frame {
+            Ok(frame) => frame,
+            Err(error) => {
+                // detach appended this window and moved exactly one tab.
+                let mut detached = self.state.session.windows.pop().unwrap();
+                let mut tab = detached.tabs.pop().unwrap();
+                tab.group = original_group;
+                let source = self.state.session.window_mut(wid).unwrap();
+                source.tabs.insert(index, tab);
+                (source.active, source.split, source.workspace) = original_selection;
+                self.state.session.next_id = next_id;
+                self.sync()?;
+                if automatic {
+                    return Ok(());
+                }
+                return Err(error);
+            }
+        };
+        self.frames.insert(destination, frame);
+        self.dirty = true;
+        if automatic {
+            self.auto_float.floating = Some(Floating {
+                window: destination,
+                source: wid,
+                video: id,
+                index,
+                original_group,
+                floating_group,
+            });
+        }
+        self.sync()
+    }
+
+    /// Closing a standalone automatic float sends its tab back to the browser.
+    pub(super) fn return_auto_float(&mut self, wid: u64) -> Result<bool, String> {
+        let Some(floating) = self
+            .auto_float
+            .floating
+            .as_ref()
+            .filter(|float| float.window == wid)
+        else {
+            return Ok(false);
+        };
+        let session = &mut self.state.session;
+        let Some(index) = session.windows.iter().position(|window| {
+            window.id == wid && window.tabs.len() == 1 && window.tabs[0].id == floating.video
+        }) else {
+            return Ok(false);
+        };
+        let source = floating.source;
+        let Some(floating_hwnd) = self.frames.get(&wid).map(|frame| frame.hwnd) else {
+            return Ok(false);
+        };
+        let Some(parent) = self.frames.get(&source).map(|frame| frame.hwnd) else {
+            return Ok(false);
+        };
+        if session.window(source).is_none() || self.closing.is_some() {
+            return Ok(false);
+        }
+
+        let id = floating.video;
+        // Reparent before removing the floating frame. On failure it still owns
+        // the controller and the window can remain open for another attempt.
+        if let Some(live) = self.live.get_mut(&id) {
+            reparent_player(live, parent)?;
+        }
+
+        let floating = self.auto_float.floating.take().unwrap();
+        let mut detached = session.windows.remove(index);
+        let mut tab = detached.tabs.pop().unwrap();
+        let window = session.window_mut(source).unwrap();
+        let original_group_exists = window
+            .groups
+            .iter()
+            .any(|group| Some(group.id) == floating.original_group);
+        if tab.group == floating.floating_group && original_group_exists {
+            tab.group = floating.original_group;
+        } else {
+            let group = detached
+                .groups
+                .into_iter()
+                .find(|group| Some(group.id) == tab.group);
+            tab.group = group.as_ref().map(|group| group.id);
+            window.groups.extend(group);
+        }
+        let pinned = window.tabs.iter().take_while(|tab| tab.pinned).count();
+        let index = if tab.pinned {
+            floating.index.min(pinned)
+        } else {
+            floating.index.clamp(pinned, window.tabs.len())
+        };
+        window.tabs.insert(index, tab);
+
+        // Only hand focus back when the floating window itself held it.
+        let was_foreground = unsafe { GetForegroundWindow() == floating_hwnd };
+        if was_foreground {
+            session.select(id);
+            unsafe {
+                if IsIconic(parent) != 0 {
+                    ShowWindow(parent, SW_RESTORE);
+                }
+                SetForegroundWindow(parent);
+            }
+        }
+        self.dirty = true;
+        self.sync()?;
+        if was_foreground && unsafe { GetForegroundWindow() == parent } {
+            self.focus_view(source);
+        }
+        Ok(true)
+    }
+}
+
+fn reparent_player(live: &mut Live, parent: HWND) -> Result<(), String> {
+    if live.parent != parent {
+        unsafe { live.view.controller.SetParentWindow(Parent(parent)) }
+            .map_err(|error| format!("Could not move the live player. {error}"))?;
+        live.parent = parent;
+        live.bounds = None;
+        let _ = unsafe { live.view.controller.NotifyParentWindowPositionChanged() };
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn playback_checks_are_bounded_to_the_outgoing_view_epoch() {
+        let issued = Instant::now();
+        let check = Check {
+            window: 1,
+            video: 3,
+            epoch: 4,
+            token: 1,
+            issued,
+        };
+        let state = AutoFloat {
+            pending: Some(check),
+            ..AutoFloat::default()
+        };
+        assert!(check.is_fresh(issued + Duration::from_millis(999)));
+        assert!(!check.is_fresh(issued + CHECK_TIMEOUT));
+        assert!(state.inspecting(3, 4));
+        assert!(!state.inspecting(2, 4));
+        assert!(!state.inspecting(3, 5));
+    }
+}

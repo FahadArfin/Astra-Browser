@@ -1,0 +1,909 @@
+//! Read-only IP Helper sampling, only when Task Manager refreshes.
+//! Retains per-family endpoint counts and bounded, session-local TCP samples.
+use super::{Process, Row, Sample};
+use std::{
+    collections::{hash_map::RandomState, HashMap, HashSet},
+    ffi::c_void,
+    fmt::Write,
+    hash::{BuildHasher, Hash},
+    mem::{offset_of, size_of},
+    ptr::null_mut,
+    time::{Duration, Instant},
+};
+use windows_sys::Win32::{
+    Foundation::{ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER},
+    NetworkManagement::IpHelper::*,
+    Networking::WinSock::{AF_INET, AF_INET6, IN6_ADDR, IN6_ADDR_0},
+};
+
+const MAX_READS_PER_FAMILY: usize = 32;
+const MAX_READS_PER_PID_AND_FAMILY: usize = 8;
+const MAX_IDENTITIES_PER_PID_AND_FAMILY: usize = 64;
+const RATE_SMOOTHING_SECONDS: f64 = 4.0;
+const ESTABLISHED: u32 = MIB_TCP_STATE_ESTAB as u32;
+const UNKNOWN_PROCESS: &str =
+    "\r\nNetwork activity unavailable · Process identity could not be verified";
+
+thread_local! {
+    static CONNECTION_KEYS: RandomState = RandomState::new();
+}
+
+#[derive(Default, Eq, Hash, PartialEq)]
+struct Connection<A> {
+    created: i64,
+    local: A,
+    remote: A,
+}
+
+struct Counters {
+    received: u64,
+    sent: u64,
+    at: Instant,
+}
+
+fn sample_interval(now: Instant, previous: Instant) -> Option<Duration> {
+    let elapsed = now.checked_duration_since(previous)?;
+    (Duration::from_millis(250)..=Duration::from_secs(5))
+        .contains(&elapsed)
+        .then_some(elapsed)
+}
+
+impl Counters {
+    fn rates(&self, old: &Self) -> Option<(f64, f64)> {
+        let elapsed = sample_interval(self.at, old.at)?;
+        let received = self.received.checked_sub(old.received)?;
+        let sent = self.sent.checked_sub(old.sent)?;
+        let seconds = elapsed.as_secs_f64();
+        Some((received as f64 / seconds, sent as f64 / seconds))
+    }
+}
+
+struct Observation {
+    counters: Counters,
+    smoothed: Option<(f64, f64)>,
+}
+
+impl Observation {
+    fn update(&mut self, old: &Self) -> Option<(f64, f64)> {
+        let (received, sent) = self.counters.rates(&old.counters)?;
+        let smoothed = old.smoothed.map_or((received, sent), |(old_rx, old_tx)| {
+            let seconds = self
+                .counters
+                .at
+                .duration_since(old.counters.at)
+                .as_secs_f64();
+            let weight = 1.0 - (-seconds / RATE_SMOOTHING_SECONDS).exp();
+            (
+                old_rx + weight * (received - old_rx),
+                old_tx + weight * (sent - old_tx),
+            )
+        });
+        self.smoothed = Some(smoothed);
+        Some(smoothed)
+    }
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct Rates {
+    connections: usize,
+    received: f64,
+    sent: f64,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum TcpTable {
+    #[default]
+    Unavailable,
+    Counts,
+    Connections,
+}
+
+#[derive(Debug)]
+enum CounterError {
+    Disabled,
+    AccessDenied,
+    ReadFailed,
+}
+
+#[derive(Default)]
+struct TcpFamily {
+    table: TcpTable,
+    count: u32,
+    missing_identity: u32,
+    tracking: Option<Box<TcpTracking>>,
+}
+
+#[derive(Default)]
+struct TcpTracking {
+    reads: usize,
+    disabled: usize,
+    denied: usize,
+    failed: usize,
+    identities: HashSet<u64>,
+    counters: HashMap<u64, Observation>,
+}
+
+impl TcpFamily {
+    fn count(&self) -> Option<u32> {
+        (self.table != TcpTable::Unavailable).then_some(self.count)
+    }
+
+    fn observe<A: Hash>(
+        &mut self,
+        connection: Connection<A>,
+        remaining: &mut usize,
+        read: impl FnOnce() -> Result<Counters, CounterError>,
+    ) {
+        self.count += 1;
+        if connection.created <= 0 {
+            self.missing_identity += 1;
+            return;
+        }
+        let tracking = self.tracking.get_or_insert_default();
+        let track_identity = tracking.identities.len() < MAX_IDENTITIES_PER_PID_AND_FAMILY;
+        let read_counters = *remaining > 0 && tracking.reads < MAX_READS_PER_PID_AND_FAMILY;
+        if !track_identity && !read_counters {
+            return;
+        }
+        // Endpoint addresses exist only while parsing the OS table. Keep opaque
+        // identities in memory to compare snapshots without retaining addresses.
+        let identity = CONNECTION_KEYS.with(|keys| keys.hash_one(connection));
+        if track_identity {
+            tracking.identities.insert(identity);
+        }
+        if !read_counters {
+            return;
+        }
+        *remaining -= 1;
+        tracking.reads += 1;
+        match read() {
+            Ok(counters) => {
+                tracking.counters.insert(
+                    identity,
+                    Observation {
+                        counters,
+                        smoothed: None,
+                    },
+                );
+            }
+            Err(CounterError::Disabled) => tracking.disabled += 1,
+            Err(CounterError::AccessDenied) => tracking.denied += 1,
+            Err(CounterError::ReadFailed) => tracking.failed += 1,
+        }
+    }
+
+    fn churn(&self, previous: &Self) -> Option<(usize, usize)> {
+        let now_count = self.count()? as usize;
+        let old_count = previous.count()? as usize;
+        let now = self.tracking.as_ref().map(|tracking| &tracking.identities);
+        let old = previous
+            .tracking
+            .as_ref()
+            .map(|tracking| &tracking.identities);
+        if now_count != now.map_or(0, HashSet::len) || old_count != old.map_or(0, HashSet::len) {
+            return None;
+        }
+        Some(match (now, old) {
+            (Some(now), Some(old)) => (now.difference(old).count(), old.difference(now).count()),
+            _ => (now_count, old_count),
+        })
+    }
+
+    fn accumulate(&mut self, old: &Self, rates: &mut Rates) {
+        let (Some(now), Some(old)) = (&mut self.tracking, &old.tracking) else {
+            return;
+        };
+        for (identity, observation) in &mut now.counters {
+            let rates_for_connection = old
+                .counters
+                .get(identity)
+                .and_then(|old| observation.update(old));
+            if let Some((received, sent)) = rates_for_connection {
+                rates.connections += 1;
+                rates.received += received;
+                rates.sent += sent;
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Snapshot {
+    ipv4: TcpFamily,
+    ipv6: TcpFamily,
+    udp: Counts,
+}
+
+impl Snapshot {
+    fn rates(&mut self, old: &Self) -> Option<Rates> {
+        let mut rates = Rates::default();
+        self.ipv4.accumulate(&old.ipv4, &mut rates);
+        self.ipv6.accumulate(&old.ipv6, &mut rates);
+        (rates.connections > 0).then_some(rates)
+    }
+
+    fn append_churn(&self, detail: &mut String, previous: &Self) {
+        let ipv4 = self.ipv4.churn(&previous.ipv4);
+        let ipv6 = self.ipv6.churn(&previous.ipv6);
+        let (appeared, disappeared, coverage) = match (ipv4, ipv6) {
+            (Some((a4, d4)), Some((a6, d6))) => (a4 + a6, d4 + d6, "IPv4 and IPv6"),
+            (Some((a4, d4)), None) => (a4, d4, "IPv4 only"),
+            (None, Some((a6, d6))) => (a6, d6, "IPv6 only"),
+            (None, None) => {
+                detail.push_str(
+                    "\r\nTCP changes unavailable · Connection identity coverage incomplete",
+                );
+                return;
+            }
+        };
+        let _ = write!(
+            detail,
+            "\r\nTCP snapshot changes · {appeared} appeared, {disappeared} disappeared ({coverage})"
+        );
+    }
+
+    fn append_counter_coverage(&self, detail: &mut String, covered: usize, has_previous: bool) {
+        let families = [&self.ipv4, &self.ipv6];
+        let (mut usable, mut disabled, mut denied, mut failed) = (0, 0, 0, 0);
+        for tracking in families
+            .iter()
+            .filter_map(|family| family.tracking.as_deref())
+        {
+            usable += tracking.counters.len();
+            disabled += tracking.disabled;
+            denied += tracking.denied;
+            failed += tracking.failed;
+        }
+        let missing_identity = families
+            .iter()
+            .map(|family| family.missing_identity)
+            .sum::<u32>();
+        let count_only = families
+            .iter()
+            .filter(|family| family.table == TcpTable::Counts)
+            .map(|family| family.count)
+            .sum::<u32>();
+        let limited = families
+            .iter()
+            .filter(|family| family.table == TcpTable::Connections)
+            .map(|family| {
+                let reads = family
+                    .tracking
+                    .as_ref()
+                    .map_or(0, |tracking| tracking.reads);
+                (family.count - family.missing_identity) as usize - reads
+            })
+            .sum::<usize>();
+        let unmatched = if has_previous {
+            "No comparable counter sample"
+        } else {
+            "Waiting for a second counter sample"
+        };
+        for (count, reason) in [
+            (disabled, "Windows counters disabled"),
+            (denied, "Windows denied counter access"),
+            (failed, "Windows counter reads failed"),
+            (
+                missing_identity as usize + count_only as usize,
+                "Connection identity unavailable",
+            ),
+            (limited, "Counter sampling limit reached"),
+            (usable.saturating_sub(covered), unmatched),
+        ] {
+            if count > 0 {
+                let _ = write!(detail, "\r\n{reason} · {count}");
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Counts {
+    ipv4: Option<u32>,
+    ipv6: Option<u32>,
+}
+
+impl Counts {
+    fn total(self) -> Option<u32> {
+        self.ipv4?.checked_add(self.ipv6?)
+    }
+
+    fn is_nonzero(self) -> bool {
+        self.ipv4.unwrap_or(0) > 0 || self.ipv6.unwrap_or(0) > 0
+    }
+
+    fn append_to(self, detail: &mut String, label: &str, previous: Option<Self>) {
+        let _ = write!(detail, "\r\n{label} · ");
+        let previous = previous.unwrap_or_default();
+        for (prefix, count, old_count) in [
+            ("IPv4 ", self.ipv4, previous.ipv4),
+            (", IPv6 ", self.ipv6, previous.ipv6),
+        ] {
+            detail.push_str(prefix);
+            if let Some(count) = count {
+                let _ = write!(detail, "{count}");
+                if let Some(old_count) = old_count.filter(|old| *old != count) {
+                    let change = i64::from(count) - i64::from(old_count);
+                    let _ = write!(detail, " ({change:+})");
+                }
+            } else {
+                detail.push_str("unavailable");
+            }
+        }
+    }
+}
+
+pub(super) fn collect(
+    current: &mut HashMap<u32, Sample>,
+    old: &HashMap<u32, Sample>,
+    rows: &mut [Row],
+) {
+    if current.is_empty() {
+        for row in rows {
+            row.detail.push_str(UNKNOWN_PROCESS);
+        }
+        return;
+    }
+    let (tcp_ipv4, tcp_ipv6, udp_ipv4, udp_ipv6) = {
+        let mut table = Table::new();
+        (
+            scan_tcp_ipv4(current, &mut table).unwrap_or_default(),
+            scan_tcp_ipv6(current, &mut table).unwrap_or_default(),
+            scan_udp_ipv4(current, &mut table).is_some(),
+            scan_udp_ipv6(current, &mut table).is_some(),
+        )
+    };
+    for row in rows {
+        let Some(now) = current.get_mut(&row.pid) else {
+            row.detail.push_str(UNKNOWN_PROCESS);
+            continue;
+        };
+        now.tcp.ipv4.table = tcp_ipv4;
+        now.tcp.ipv6.table = tcp_ipv6;
+        let tcp = Counts {
+            ipv4: now.tcp.ipv4.count(),
+            ipv6: now.tcp.ipv6.count(),
+        };
+        let udp = Counts {
+            ipv4: udp_ipv4.then_some(now.tcp.udp.ipv4.unwrap_or_default()),
+            ipv6: udp_ipv6.then_some(now.tcp.udp.ipv6.unwrap_or_default()),
+        };
+        now.tcp.udp = udp;
+        let previous = old
+            .get(&row.pid)
+            .filter(|previous| previous.start == now.start);
+        let had_tcp =
+            previous.is_some_and(|sample| sample.tcp.ipv4.count > 0 || sample.tcp.ipv6.count > 0);
+        let had_udp = previous.is_some_and(|sample| sample.tcp.udp.is_nonzero());
+        // Share a single creation-time check across all four tables for active PIDs.
+        if (tcp.is_nonzero() || udp.is_nonzero() || had_tcp || had_udp)
+            && !Process::open(row.pid)
+                .and_then(|process| process.times())
+                .is_some_and(|verified| verified.start == now.start)
+        {
+            now.tcp = Snapshot::default();
+            row.detail.push_str(UNKNOWN_PROCESS);
+            continue;
+        }
+        row.tcp_connections = tcp.total();
+        let comparable = previous.filter(|previous| sample_interval(now.at, previous.at).is_some());
+        tcp.append_to(&mut row.detail, "TCP established", None);
+        udp.append_to(
+            &mut row.detail,
+            "UDP endpoints",
+            comparable.map(|sample| sample.tcp.udp),
+        );
+        if udp.is_nonzero() {
+            row.detail
+                .push_str("\r\nUDP and QUIC transfer rates unavailable");
+        }
+        if let Some(previous) = comparable.filter(|_| tcp.is_nonzero() || had_tcp) {
+            now.tcp.append_churn(&mut row.detail, &previous.tcp);
+        }
+        if !tcp.is_nonzero() {
+            continue;
+        }
+        let rates = previous.and_then(|previous| now.tcp.rates(&previous.tcp));
+        if let Some(rates) = &rates {
+            let Rates {
+                connections,
+                received,
+                sent,
+            } = rates;
+            let coverage = tcp.total().map_or_else(
+                || format!("{connections} continuing connections"),
+                |total| format!("{connections} of {total} established connections"),
+            );
+            let _ = write!(
+                row.detail,
+                "\r\nSmoothed TCP transfer · {received:.0} B/s received, {sent:.0} B/s sent across {coverage}"
+            );
+        } else {
+            row.detail.push_str("\r\nTCP transfer rate unavailable");
+        }
+        now.tcp.append_counter_coverage(
+            &mut row.detail,
+            rates.map_or(0, |rates| rates.connections),
+            previous.is_some(),
+        );
+    }
+}
+
+fn tcp_sample(current: &mut HashMap<u32, Sample>, pid: u32, state: u32) -> Option<&mut Snapshot> {
+    if state != ESTABLISHED {
+        return None;
+    }
+    Some(&mut current.get_mut(&pid)?.tcp)
+}
+
+fn scan_tcp_ipv4(current: &mut HashMap<u32, Sample>, table: &mut Table) -> Option<TcpTable> {
+    if scan_tcp_ipv4_counters(current, table).is_some() {
+        return Some(TcpTable::Connections);
+    }
+    // The smaller owner-PID table still provides counts if module data is unavailable.
+    table.tcp(AF_INET, TCP_TABLE_OWNER_PID_CONNECTIONS)?;
+    let rows = unsafe {
+        records::<MIB_TCPROW_OWNER_PID>(table, offset_of!(MIB_TCPTABLE_OWNER_PID, table))?
+    };
+    for row in rows {
+        if let Some(sample) = tcp_sample(current, row.dwOwningPid, row.dwState) {
+            sample.ipv4.count += 1;
+        }
+    }
+    Some(TcpTable::Counts)
+}
+
+fn scan_tcp_ipv4_counters(current: &mut HashMap<u32, Sample>, table: &mut Table) -> Option<()> {
+    table.tcp(AF_INET, TCP_TABLE_OWNER_MODULE_CONNECTIONS)?;
+    let rows = unsafe {
+        records::<MIB_TCPROW_OWNER_MODULE>(table, offset_of!(MIB_TCPTABLE_OWNER_MODULE, table))?
+    };
+    let mut remaining = MAX_READS_PER_FAMILY;
+    for r in rows {
+        let Some(sample) = tcp_sample(current, r.dwOwningPid, r.dwState) else {
+            continue;
+        };
+        let local_port = r.dwLocalPort & u32::from(u16::MAX);
+        let remote_port = r.dwRemotePort & u32::from(u16::MAX);
+        let connection = Connection {
+            created: r.liCreateTimestamp,
+            local: (r.dwLocalAddr, local_port),
+            remote: (r.dwRemoteAddr, remote_port),
+        };
+        sample.ipv4.observe(connection, &mut remaining, || {
+            let row = MIB_TCPROW_LH {
+                Anonymous: MIB_TCPROW_LH_0 { dwState: r.dwState },
+                dwLocalAddr: r.dwLocalAddr,
+                dwLocalPort: local_port,
+                dwRemoteAddr: r.dwRemoteAddr,
+                dwRemotePort: remote_port,
+            };
+            stats(|rw, rod, size| unsafe {
+                GetPerTcpConnectionEStats(
+                    &row,
+                    TcpConnectionEstatsData,
+                    rw,
+                    0,
+                    1,
+                    null_mut(),
+                    0,
+                    0,
+                    rod,
+                    0,
+                    size,
+                )
+            })
+        });
+    }
+    Some(())
+}
+
+fn scan_tcp_ipv6(current: &mut HashMap<u32, Sample>, table: &mut Table) -> Option<TcpTable> {
+    if scan_tcp_ipv6_counters(current, table).is_some() {
+        return Some(TcpTable::Connections);
+    }
+    table.tcp(AF_INET6, TCP_TABLE_OWNER_PID_CONNECTIONS)?;
+    let rows = unsafe {
+        records::<MIB_TCP6ROW_OWNER_PID>(table, offset_of!(MIB_TCP6TABLE_OWNER_PID, table))?
+    };
+    for row in rows {
+        if let Some(sample) = tcp_sample(current, row.dwOwningPid, row.dwState) {
+            sample.ipv6.count += 1;
+        }
+    }
+    Some(TcpTable::Counts)
+}
+
+fn scan_tcp_ipv6_counters(current: &mut HashMap<u32, Sample>, table: &mut Table) -> Option<()> {
+    table.tcp(AF_INET6, TCP_TABLE_OWNER_MODULE_CONNECTIONS)?;
+    let rows = unsafe {
+        records::<MIB_TCP6ROW_OWNER_MODULE>(table, offset_of!(MIB_TCP6TABLE_OWNER_MODULE, table))?
+    };
+    let mut remaining = MAX_READS_PER_FAMILY;
+    for r in rows {
+        let Some(sample) = tcp_sample(current, r.dwOwningPid, r.dwState) else {
+            continue;
+        };
+        let local_port = r.dwLocalPort & u32::from(u16::MAX);
+        let remote_port = r.dwRemotePort & u32::from(u16::MAX);
+        let connection = Connection {
+            created: r.liCreateTimestamp,
+            local: (r.ucLocalAddr, r.dwLocalScopeId, local_port),
+            remote: (r.ucRemoteAddr, r.dwRemoteScopeId, remote_port),
+        };
+        sample.ipv6.observe(connection, &mut remaining, || {
+            let row = MIB_TCP6ROW {
+                State: MIB_TCP_STATE_ESTAB,
+                LocalAddr: IN6_ADDR {
+                    u: IN6_ADDR_0 {
+                        Byte: r.ucLocalAddr,
+                    },
+                },
+                dwLocalPort: local_port,
+                dwLocalScopeId: r.dwLocalScopeId,
+                RemoteAddr: IN6_ADDR {
+                    u: IN6_ADDR_0 {
+                        Byte: r.ucRemoteAddr,
+                    },
+                },
+                dwRemotePort: remote_port,
+                dwRemoteScopeId: r.dwRemoteScopeId,
+            };
+            stats(|rw, rod, size| unsafe {
+                GetPerTcp6ConnectionEStats(
+                    &row,
+                    TcpConnectionEstatsData,
+                    rw,
+                    0,
+                    1,
+                    null_mut(),
+                    0,
+                    0,
+                    rod,
+                    0,
+                    size,
+                )
+            })
+        });
+    }
+    Some(())
+}
+
+fn scan_udp_ipv4(current: &mut HashMap<u32, Sample>, table: &mut Table) -> Option<()> {
+    table.udp(AF_INET)?;
+    let rows = unsafe {
+        records::<MIB_UDPROW_OWNER_PID>(table, offset_of!(MIB_UDPTABLE_OWNER_PID, table))?
+    };
+    for row in rows {
+        if let Some(sample) = current.get_mut(&row.dwOwningPid) {
+            *sample.tcp.udp.ipv4.get_or_insert(0) += 1;
+        }
+    }
+    Some(())
+}
+
+fn scan_udp_ipv6(current: &mut HashMap<u32, Sample>, table: &mut Table) -> Option<()> {
+    table.udp(AF_INET6)?;
+    let rows = unsafe {
+        records::<MIB_UDP6ROW_OWNER_PID>(table, offset_of!(MIB_UDP6TABLE_OWNER_PID, table))?
+    };
+    for row in rows {
+        if let Some(sample) = current.get_mut(&row.dwOwningPid) {
+            *sample.tcp.udp.ipv6.get_or_insert(0) += 1;
+        }
+    }
+    Some(())
+}
+
+// Never enable EStats. Even a successful call may return undefined data
+// when Windows has not enabled collection for this connection.
+fn stats(read: impl FnOnce(*mut u8, *mut u8, u32) -> u32) -> Result<Counters, CounterError> {
+    let mut enabled = 0u8;
+    let mut data = TCP_ESTATS_DATA_ROD_v0::default();
+    let status = read(
+        &mut enabled,
+        std::ptr::addr_of_mut!(data).cast(),
+        size_of::<TCP_ESTATS_DATA_ROD_v0>() as u32,
+    );
+    match status {
+        0 if enabled == 1 => {}
+        0 => return Err(CounterError::Disabled),
+        ERROR_ACCESS_DENIED => return Err(CounterError::AccessDenied),
+        _ => return Err(CounterError::ReadFailed),
+    }
+    Ok(Counters {
+        received: data.DataBytesIn,
+        sent: data.DataBytesOut,
+        at: Instant::now(),
+    })
+}
+
+struct Table {
+    // u64 supplies the alignment required by the creation timestamp.
+    storage: Vec<u64>,
+    bytes: usize,
+}
+
+impl Table {
+    fn new() -> Self {
+        Self {
+            // Reuse one buffer for all families during this refresh.
+            storage: vec![0; 4096 / size_of::<u64>()],
+            bytes: 0,
+        }
+    }
+
+    fn tcp(&mut self, family: u16, class: TCP_TABLE_CLASS) -> Option<()> {
+        self.read(|buffer, bytes| unsafe {
+            GetExtendedTcpTable(buffer, bytes, 0, family.into(), class, 0)
+        })
+    }
+
+    fn udp(&mut self, family: u16) -> Option<()> {
+        self.read(|buffer, bytes| unsafe {
+            GetExtendedUdpTable(buffer, bytes, 0, family.into(), UDP_TABLE_OWNER_PID, 0)
+        })
+    }
+
+    fn read(&mut self, read: impl Fn(*mut c_void, &mut u32) -> u32) -> Option<()> {
+        const MAX_BYTES: u32 = 8 * 1024 * 1024;
+        const WORD_BYTES: usize = size_of::<u64>();
+        self.bytes = 0;
+        for _ in 0..3 {
+            let capacity = (self.storage.len() * WORD_BYTES) as u32;
+            let mut bytes = capacity;
+            match read(self.storage.as_mut_ptr().cast(), &mut bytes) {
+                0 if bytes <= capacity => {
+                    self.bytes = bytes as usize;
+                    return Some(());
+                }
+                ERROR_INSUFFICIENT_BUFFER if bytes > capacity && bytes <= MAX_BYTES => {
+                    self.storage
+                        .resize((bytes as usize).div_ceil(WORD_BYTES), 0);
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+}
+
+// Caller selects R and the row offset matching the table class and address family.
+unsafe fn records<R>(table: &Table, offset: usize) -> Option<&[R]> {
+    if table.bytes < size_of::<u32>()
+        || table.bytes > std::mem::size_of_val(table.storage.as_slice())
+    {
+        return None;
+    }
+    let base = table.storage.as_ptr().cast::<u8>();
+    let count = unsafe { base.cast::<u32>().read() } as usize;
+    if count == 0 {
+        return Some(&[]);
+    }
+    if count > table.bytes.checked_sub(offset)? / size_of::<R>() {
+        return None;
+    }
+    Some(unsafe { std::slice::from_raw_parts(base.add(offset).cast(), count) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rates_match_the_tuple_and_creation_time_across_connection_churn() {
+        let at = Instant::now();
+        let interval = Duration::from_secs(2);
+        let mut old = Snapshot::default();
+        let mut now = Snapshot::default();
+        let mut remaining = MAX_READS_PER_FAMILY;
+        let v4 = |created, port| Connection {
+            created,
+            local: (1, port),
+            remote: (2, 443),
+        };
+        let v6 = |scope| Connection {
+            created: 5,
+            local: ([1; 16], scope, 123),
+            remote: ([2; 16], 0, 443),
+        };
+        let old_counters = || {
+            Ok(Counters {
+                received: 100,
+                sent: 200,
+                at,
+            })
+        };
+        let new_counters = || {
+            Ok(Counters {
+                received: 140,
+                sent: 300,
+                at: at + interval,
+            })
+        };
+        old.ipv4.observe(v4(5, 123), &mut remaining, old_counters);
+        old.ipv4.observe(v4(5, 124), &mut remaining, old_counters);
+        old.ipv4.observe(v4(5, 125), &mut remaining, old_counters);
+        old.ipv6.observe(v6(2), &mut remaining, old_counters);
+        old.ipv6.observe(v6(3), &mut remaining, old_counters);
+        now.ipv4.observe(v4(5, 123), &mut remaining, new_counters);
+        now.ipv4.observe(v4(6, 124), &mut remaining, new_counters);
+        now.ipv4.observe(v4(5, 126), &mut remaining, new_counters);
+        now.ipv6.observe(v6(2), &mut remaining, new_counters);
+        now.ipv6.observe(v6(4), &mut remaining, new_counters);
+        old.ipv4.table = TcpTable::Connections;
+        now.ipv4.table = TcpTable::Connections;
+        old.ipv6.table = TcpTable::Connections;
+        now.ipv6.table = TcpTable::Connections;
+        assert_eq!(now.ipv4.churn(&old.ipv4), Some((2, 2)));
+        assert_eq!(now.ipv6.churn(&old.ipv6), Some((1, 1)));
+        assert_eq!(
+            now.rates(&old),
+            Some(Rates {
+                connections: 2,
+                received: 40.0,
+                sent: 100.0
+            })
+        );
+    }
+
+    #[test]
+    fn connection_churn_is_unavailable_when_either_identity_set_is_incomplete() {
+        let mut old = TcpFamily::default();
+        let mut now = TcpFamily::default();
+        old.table = TcpTable::Connections;
+        now.table = TcpTable::Connections;
+        let mut remaining = 0;
+        for port in 0..=MAX_IDENTITIES_PER_PID_AND_FAMILY {
+            now.observe(
+                Connection {
+                    created: 1,
+                    local: port,
+                    remote: 443,
+                },
+                &mut remaining,
+                || panic!("counter budget exhausted"),
+            );
+        }
+        assert_eq!(
+            now.tracking.as_ref().unwrap().identities.len(),
+            MAX_IDENTITIES_PER_PID_AND_FAMILY
+        );
+        assert_eq!(now.churn(&old), None);
+        assert_eq!(old.churn(&now), None);
+    }
+
+    #[test]
+    fn smoothing_uses_only_the_same_connections_consecutive_intervals() {
+        let at = Instant::now();
+        let observation = |received, at| Observation {
+            counters: Counters {
+                received,
+                sent: 0,
+                at,
+            },
+            smoothed: None,
+        };
+        let elapsed = Duration::from_secs(2);
+        let first = observation(0, at);
+        let mut second = observation(200, at + elapsed);
+        let mut third = observation(200, at + elapsed * 2);
+        assert_eq!(second.update(&first), Some((100.0, 0.0)));
+        let (received, sent) = third.update(&second).unwrap();
+        assert!(received > 0.0 && received < 100.0);
+        assert_eq!(sent, 0.0);
+    }
+
+    #[test]
+    fn counter_rates_reject_resets_and_stale_intervals() {
+        let at = Instant::now();
+        let old = Counters {
+            received: 100,
+            sent: 200,
+            at,
+        };
+        let interval = Duration::from_secs(2);
+        let now = Counters {
+            received: 100,
+            sent: 200,
+            at: at + interval,
+        };
+        assert_eq!(now.rates(&old), Some((0.0, 0.0)));
+        assert_eq!(
+            Counters {
+                received: 99,
+                ..now
+            }
+            .rates(&old),
+            None
+        );
+        assert_eq!(Counters { sent: 199, ..now }.rates(&old), None);
+        assert_eq!(
+            Counters {
+                at: at + Duration::from_secs(15),
+                ..now
+            }
+            .rates(&old),
+            None
+        );
+        assert_eq!(Counters { at, ..now }.rates(&old), None);
+    }
+
+    #[test]
+    fn disabled_stats_and_read_limits_do_not_prevent_counting() {
+        let mut sample = TcpFamily::default();
+        let mut remaining = MAX_READS_PER_FAMILY;
+        for port in 0..MAX_READS_PER_PID_AND_FAMILY + 1 {
+            let connection = Connection {
+                created: 1,
+                local: port as u32,
+                remote: 443,
+            };
+            sample.observe(connection, &mut remaining, || {
+                assert!(port < MAX_READS_PER_PID_AND_FAMILY);
+                stats(|_, _, _| 0)
+            });
+        }
+        assert_eq!(
+            remaining,
+            MAX_READS_PER_FAMILY - MAX_READS_PER_PID_AND_FAMILY
+        );
+        assert_eq!(sample.count as usize, MAX_READS_PER_PID_AND_FAMILY + 1);
+        assert!(sample.tracking.as_ref().unwrap().counters.is_empty());
+
+        let mut another_pid = TcpFamily::default();
+        another_pid.observe(Connection::<u32>::default(), &mut remaining, || {
+            panic!("missing timestamp")
+        });
+        remaining = 0;
+        let connection = Connection {
+            created: 1,
+            local: 42,
+            remote: 443,
+        };
+        another_pid.observe(connection, &mut remaining, || {
+            panic!("read budget exhausted")
+        });
+        assert_eq!(another_pid.count, 2);
+    }
+
+    #[test]
+    fn missing_families_preserve_partial_counts_without_reporting_a_total() {
+        let partial = Counts {
+            ipv4: Some(2),
+            ipv6: None,
+        };
+        assert!(partial.is_nonzero());
+        assert_eq!(partial.total(), None);
+        let complete = Counts {
+            ipv4: Some(2),
+            ipv6: Some(0),
+        };
+        assert_eq!(complete.total(), Some(2));
+    }
+
+    #[test]
+    fn table_parser_uses_returned_bytes_and_accepts_an_empty_aligned_table() {
+        let offset = offset_of!(MIB_TCPTABLE_OWNER_MODULE, table);
+        let table_with_count = |count, bytes| Table {
+            storage: vec![count; 64],
+            bytes,
+        };
+        let empty = table_with_count(0, size_of::<u32>());
+        assert_eq!(
+            unsafe { records::<MIB_TCPROW_OWNER_MODULE>(&empty, offset) }
+                .unwrap()
+                .len(),
+            0
+        );
+        let truncated = table_with_count(1, offset + size_of::<MIB_TCPROW_OWNER_MODULE>() - 1);
+        assert!(unsafe { records::<MIB_TCPROW_OWNER_MODULE>(&truncated, offset) }.is_none());
+        let full = table_with_count(1, offset + size_of::<MIB_TCPROW_OWNER_MODULE>());
+        assert_eq!(
+            unsafe { records::<MIB_TCPROW_OWNER_MODULE>(&full, offset) }
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+}

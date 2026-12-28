@@ -1,0 +1,125 @@
+# Local Windows validation
+
+Use an interactive Windows 11 x64 desktop. These checks open and close windows. Run one benchmark at a time and avoid other GPU-heavy jobs. Each automation uses temporary data and the supplied executable. The lifecycle and visual checks seed settings in a closed test profile. A failure can leave test files in the Windows temporary directory. Do not point an existing browser at any of the generated data.
+
+From the repository root in PowerShell 7, build and run the unit tests with `scripts/build.ps1`. That script runs locked workspace checks with Clippy warnings denied, rustfmt, the companion tests and the release build. Use Python 3.11 or newer. The primary controlled desktop tests use Win32, local HTTP fixtures and the WebView2 runtime. Web application automation uses Python Playwright for the isolated source Chromium instance. The media diagnostics need FFmpeg with libx264 and WebSockets 15 or 16.
+
+```powershell
+python -m venv .local/automation
+$py = '.\.local\automation\Scripts\python.exe'
+& $py -m pip install playwright 'websockets>=15,<17'
+& $py -m playwright install chromium
+& $py -B -m unittest discover -s benchmarks -p "test_*.py"
+& $py -B -m unittest discover -s tests -p "test_*.py"
+& $py -B scripts/tracker.py --check
+& $py -B scripts/notices.py --check --fetch-vendor
+```
+
+The round-trip test can use an existing Chrome for Testing binary specified by an absolute `ASTRA_TEST_CHROMIUM` path. It loads the unpacked companion in a disposable source profile. Use Playwright Chromium or a developer-controlled Chrome for Testing binary.
+
+## Short feature checks
+
+The native tools check stays on loopback unless you pass `--live-translation`. That flag sends the fixed English greeting “Hello” to MyMemory and checks for a Spanish translation. It never submits fixture selection text. The screen sharing check changes the policy in the disposable profile and returns it to Ask without initiating capture.
+
+Keep the checks you need in the list below and use their default time limits. Each writes `results.json` in its output directory. They use loopback fixtures and disposable profiles. Use a Windows test machine where managed WebView2 policy permits profile isolation. The benchmark harness refuses to launch when it detects managed profile or argument overrides or cannot verify those policies.
+
+```powershell
+$exe = (Resolve-Path 'dist/astra.exe').Path
+$run = Join-Path 'out' ('short-' + [guid]::NewGuid())
+foreach ($case in 'reload_stop','scroll_restore','session_layout','feed_render','modern_memory','webrtc_local','audio_formats','local_suggestions','streaming_workspace','paired_volume','find_page') {
+    & $py -B "tests/$case.py" --exe $exe --out "$run/$case"
+    if ($LASTEXITCODE) { throw "$case failed or could not run. See $run/$case" }
+}
+```
+
+| Check | Scope |
+| --- | --- |
+| `reload_stop` | Uses the toolbar to cancel a held response, then reloads the same URL and verifies a fresh document load. |
+| `local_suggestions` | Checks open-tab ranking, history and recalled local searches through the owned dropdown and a loopback proxy. |
+| `streaming_workspace` | Pairs a player with an earlier companion, restarts and verifies the selected panes, request counts and restored IDs. |
+| `paired_volume` | Changes the background tab’s media volume and reads both muted media elements back. |
+| `find_page` | Reads the native Find field and invokes Next and Previous using Windows UI Automation, checking the document viewport each time. This requires the English control names. |
+| `scroll_restore` | Checks saved top-level scroll position after restart with the Astra session retained and a fresh WebView2 data folder. |
+| `session_layout` | Restarts one window and verifies saved tab order, pins, a tab group, workspaces and loading inactive tabs on selection. |
+| `feed_render` | Verifies smooth-scroll progress, appended image cards and both GIF colors in captured window pixels. The check depends on Windows capturing WebView2's composed pixels. |
+| `modern_memory` | Checks that hidden fixture heartbeats and muted playback progress across **Ctrl+Shift+F8** and reads Task Manager activity. Use `ram_delta.py` below to measure memory changes. |
+| `webrtc_local` | Checks synthetic peer video and data-channel replies while hidden across **Ctrl+Shift+F8**, with a quiet tab as the reclaim control. Peers use no external ICE servers or capture devices. |
+| `audio_formats` | Verifies decoded AAC and Opus audio, progressing iframe video and Media Session state in muted synthetic clips. Requires FFmpeg with `libx264`, `aac`, `libvpx` and `libopus`, plus ffprobe. |
+
+Use `--sweep` on `modern_memory.py` to recheck activity after one 15-second maintenance interval. The shorter default checks immediately after cleanup.
+
+## Optional public media sampling
+
+`site_efficiency.py` takes a direct public YouTube or Twitch HTTPS link without extra parameters. Use a silent test video or stream you control. The script samples the whole Astra job for five seconds per interval by default. `--play` opts into a native playback request after tab mute is verified. Sign-in and consent prompts remain untouched. Use --lean for the opt-in streaming policy and --extra-tabs 7 for an eight-tab startup with seven loopback feeds. Compare the loaded count separately from memory. Deferred tabs do no page work until activated.
+
+```powershell
+$url = Read-Host 'Enter the direct public URL for your silent test media'
+& $py -B tests/site_efficiency.py --exe $exe --url $url --out "$run/site" --play
+```
+
+Add `--split` to measure playback beside a loopback document with both panes visible. Use `--scroll-split` for an animated article feed in the second pane with scrolling verified through viewport reports. Add `--background` to sample after switching tabs and requesting **Free memory now**, then return to the player. Add `--inspect-gpu` to capture the native GPU dialog outside the sample intervals. Use the same URL and options and a new output directory for each build. Check `report.json` for valid sample counts and playback status. Playback can be inconclusive even when collection succeeds. Progress between endpoints may include an ad, a preview or an interruption. GPU counters depend on Windows and the driver.
+
+## Release checks
+
+The package test confirms there is no conflicting Astra install or running Astra process first. It uses per-user installation and uninstallation with a disposable destination and temporary Start menu and uninstall registration. It preserves a test marker during removal, verifies checksums and exercises the installed and extracted copies with the smoke harness.
+
+```powershell
+$exe = (Resolve-Path 'dist/astra.exe').Path
+$run = Join-Path 'out' ('check-' + [guid]::NewGuid())
+foreach ($test in 'blank_privacy','native_tools','keyboard_nav','quick_sleep','zoom_live','notifications','auto_float','site_cookies','media_controls','content_filter','image_zoom','performance_settings','features') {
+    & $py -B "tests/$test.py" --exe $exe --out "$run/$test"
+    if ($LASTEXITCODE) { throw "Failed $test" }
+}
+.\tests\package.ps1 -DistDir dist -OutputRoot $run
+& $py -B tests/portable_launcher.py --zip dist/Astra-Browser-0.1.6-win-x64-portable.zip --out "$run/launcher"
+foreach ($name in 'smoke','features','tabflows','titlebar','visual','wizard','roundtrip','private','closing','lifecycle','performance_settings','capabilities','transfers') {
+    & $py -B "tests/$name.py" --exe $exe --out "$run/$name"
+    if ($LASTEXITCODE) { throw "Failed $name" }
+}
+& $py -B tests/decoder.py --exe $exe --out "$run/decoder" --runs 3
+& $py -B tests/multitask.py --exe $exe --out "$run/multitask" --runs 3
+& $py -B tests/video_switch.py --exe $exe --out "$run/transitions"
+& $py -B tests/video_switch.py --exe $exe --out "$run/hold" --hold-fullscreen
+```
+
+- **Smoke** tests forced interruption and restoration of two windows. **Features** opens native controls and checks rendered zoom. Print preview submits no job. **Tabflows** uses ten named pages, a cacheable asset, native pointer input and menu selection.
+- **Roundtrip** labels a source profile, selects one Chromium window, exports through the companion and imports the byte-identical JSON into Astra. **Wizard** separately imports a synthetic 100-tab fixture, checks recovery and rolls back. **Private** checks two ordinary and two private sessions. **Closing** cancels an edited form close before accepting it.
+- **Visual** records dark, light, narrow, vertical and split layouts. Inspect screenshots manually. Fixed hit points assume the tested 100% scaling. **Lifecycle** observes an 80-second quiet period and records the tab strip before and after wake.
+- **Capabilities** checks rendered WebGL pixels, a WebGPU compute operation, a local WebRTC data channel and other browser platform features. **Transfers** serves an inline PDF and accepts only a test upload to loopback.
+- **Video switch** checks window bounds on F11, playback progression at 1080p60 and 1440p60, a local file change and a seek. The control leaves the window fullscreen after the seek. The optional `--codec av1` variant requires AMD AMF and ffprobe. Adding `--unoccluded` requests and verifies centered topmost placement. Check the transition and interval frame counts, since continued playback alone allows drops.
+- **Decoder** observes the engine's media events using a temporary debugging endpoint confined to a benchmark job. **Multitask** synchronizes two visible web panes. [Playback](../docs/playback-check.md) also records known hidden-playback failures.
+- [Public website checks](../docs/website-tests.md) are separate. These visit external pages and can encounter access challenges or consent steps. Never automate a sign-in or interfere with a personal browser for these checks.
+- See the [benchmark manual](../benchmarks/README.md) for process-tree accounting, event verification, comparison requirements and long runs. Publishing raw diagnostics requires review for local path or private session data.
+
+## Decoder comparison
+
+Use the same isolated Windows environment with FFmpeg and ffprobe on PATH. The fixture generator needs the AMD AMF encoders for AV1, H.264 and HEVC and libvpx-vp9 for VP9. The shipping browser has no AMD-specific dependency. The comparison creates silent temporary clips and checks the encoded streams before playback.
+
+```powershell
+& $py -B tests/codec_comparison.py --exe $exe --out "$run/paired" --runs 4 --height 2160 --codecs av1 vp9 h264 --paired
+& $py -B tests/codec_comparison.py --exe $exe --out "$run/four-codecs" --runs 3 --height 2160
+```
+
+The paired option alternates order and asks only the control job to disable hardware video decode. Verify the reported decoder, platform flag, counters and playback statistics. A missing GPU counter cannot prove software decoding. The second command includes HEVC. On the test PC the HEVC platform path failed the strict D3D11 name check, so that invocation returned 1 and retained its observations. See [GPU playback](../GPU_VIDEO.md) for details.
+
+## Short memory and GPU checks
+
+The following commands launch one disposable profile at a time. The comparison loads nine static articles in each build, waits in the baseline, and sends **Ctrl+Shift+F8** in the candidate. It checks every restored article with a new server title. The peak is the largest sampled value in each three-reading window. This does not measure the peak between samples.
+
+~~~powershell
+python -B tests/ram_delta.py --baseline dist/astra-0.1.4.exe --exe dist/astra.exe --out out/ram-delta
+python -B tests/ram_report.py out/ram-delta
+foreach ($case in 'navigation_buttons','tab_cleanup','mute_actions','restore_state','lazy_memory','reclaim_guards','reclaim_history','reclaim_split','task_actions','gpu_memory','tab_memory','performance_settings','quick_sleep') {
+    python -B "tests/$case.py" --exe dist/astra.exe --out "out/$case"
+    if ($LASTEXITCODE) { throw "$case failed" }
+}
+cargo test --locked -p engine live_thumbnail -- --ignored --nocapture
+~~~
+
+Run `python -B tests/preview_hover.py --exe dist/astra.exe --out out/preview-menu --menu` for the native **Show preview** command. It waits for an image on the same card, checks colors and dimensions, then disables previews and verifies suppression. The separate hover test uses the actual pointer position. Run `python -B tests/preview_hover.py --exe dist/astra.exe --out out/preview-hover` on an interactive desktop with a stationary pointer over clear space. The test places its own frame under the pointer. It checks the real popup pixels and the disabled setting. The live AV1 media test requires FFmpeg with an available AMF encoder and readable Windows GPU memory counters on the test hardware.
+
+## Additional recovery and transfer checks
+
+Run `python -B tests/renderer_recovery.py --exe dist/astra.exe --out out/renderer-check` to stop the single verified renderer of the disposable fixture. The test checks the job and profile, the surviving browser window, its error state, and a fresh page after F5. It reports unsupported when ownership cannot be established.
+
+The transfers test defaults to upload and inline PDF only. Add `--test-local-download` to try an inert, random-name text attachment in the normal local Downloads folder. This check excludes redirected and cloud-managed folders and removes only the file with the expected identity and content. A skipped check is distinct from a pass.

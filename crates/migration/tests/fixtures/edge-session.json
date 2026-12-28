@@ -1,0 +1,42 @@
+{
+  "version": 1,
+  "source": "edge",
+  "windows": [
+    {
+      "id": 4,
+      "focused": true,
+      "tabs": [
+        {
+          "id": 20,
+          "url": "https://example.org/articles",
+          "title": "Articles",
+          "active": true,
+          "pinned": true,
+          "muted": false,
+          "groupId": -1,
+          "index": 0
+        },
+        {
+          "id": 21,
+          "url": "https://example.net/project",
+          "title": "Project",
+          "active": false,
+          "pinned": false,
+          "muted": true,
+          "groupId": 5,
+          "index": 1
+        }
+      ],
+      "groups": [{ "id": 5, "title": "Project", "color": "purple", "collapsed": true }]
+    }
+  ],
+  "bookmarks": [
+    {
+      "title": "Favorites bar",
+      "children": [{ "title": "Articles", "url": "https://example.org/articles" }]
+    },
+    { "title": "Reading list", "children": [] }
+  ],
+  "history": [{ "url": "https://example.net/project", "title": "Project", "lastVisitTime": 1798331000000 }],
+  "extensions": []
+}

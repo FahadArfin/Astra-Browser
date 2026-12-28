@@ -1,0 +1,674 @@
+//! Policy for untrusted web content. Install once, before the first navigation.
+
+use crate::{Event, SendEvent};
+use model::{navigation, navigation::allowed, Settings};
+use serde_json::Value;
+use std::{cell::Cell, rc::Rc};
+use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_WEB_ERROR_STATUS;
+use webview2_com::{
+    take_pwstr, ExecuteScriptCompletedHandler, LaunchingExternalUriSchemeEventHandler,
+    Microsoft::Web::WebView2::Win32::{ICoreWebView2, ICoreWebView2Settings8, ICoreWebView2_18},
+    NavigationStartingEventHandler, NewWindowRequestedEventHandler,
+};
+use windows::{
+    core::{Interface, Result, BOOL, HSTRING, PWSTR},
+    Win32::Foundation::E_POINTER,
+};
+
+fn popup_allowed(url: &str, block_popups: bool, user_initiated: bool) -> bool {
+    (!block_popups || user_initiated) && allowed(url)
+}
+
+// A site's exception belongs only to its own top-level document. Never infer
+// the requester from the destination or from the embedding tab alone.
+fn popup_requester(
+    sender: Option<&ICoreWebView2>,
+    args: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2NewWindowRequestedEventArgs,
+) -> Option<String> {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2FrameInfo2, ICoreWebView2NewWindowRequestedEventArgs3,
+        COREWEBVIEW2_FRAME_KIND, COREWEBVIEW2_FRAME_KIND_MAIN_FRAME,
+    };
+    // SAFETY: The handler runs synchronously on the WebView's UI thread.
+    unsafe {
+        let frame = args
+            .cast::<ICoreWebView2NewWindowRequestedEventArgs3>()
+            .ok()?
+            .OriginalSourceFrameInfo()
+            .ok()?
+            .cast::<ICoreWebView2FrameInfo2>()
+            .ok()?;
+        let mut kind = COREWEBVIEW2_FRAME_KIND::default();
+        frame.FrameKind(&mut kind).ok()?;
+        if kind != COREWEBVIEW2_FRAME_KIND_MAIN_FRAME {
+            return None;
+        }
+        let mut raw = PWSTR::null();
+        let read = frame.Source(&mut raw);
+        let source = take_pwstr(raw);
+        read.ok()?;
+        let origin = navigation::origin(&source);
+        if origin.is_empty() {
+            return None;
+        }
+        let mut raw = PWSTR::null();
+        let read = sender?.Source(&mut raw);
+        let current = take_pwstr(raw);
+        read.ok()?;
+        (origin == navigation::origin(&current)).then_some(origin)
+    }
+}
+
+fn popup_permitted(
+    url: &str,
+    gesture: bool,
+    requester: Option<&str>,
+    settings: &Settings,
+    https_only: bool,
+) -> bool {
+    let exempt = requester
+        .is_some_and(|origin| !origin.is_empty() && settings.popup_exceptions.contains(origin));
+    popup_allowed(url, settings.block_popups && !exempt, gesture)
+        && (!https_only || navigation::allowed_in_https_only(url))
+}
+
+thread_local! {
+    // STA only. Keep one redacted message per affected view, never a URL
+    // history or certificate data. The event handler owns the cleanup guard.
+    static CERTIFICATE_ERRORS: std::cell::RefCell<std::collections::HashMap<usize, String>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+struct CertificateDiagnostics(usize);
+
+impl CertificateDiagnostics {
+    fn record(&self, report: String) -> bool {
+        CERTIFICATE_ERRORS.with(|errors| errors.borrow_mut().insert(self.0, report).is_none())
+    }
+}
+
+impl Drop for CertificateDiagnostics {
+    fn drop(&mut self) {
+        let _ = CERTIFICATE_ERRORS.try_with(|errors| errors.borrow_mut().remove(&self.0));
+    }
+}
+
+/// A blocked request can be a subresource or a failed navigation. It does
+/// not establish the connection status of the document still on screen.
+pub fn last_certificate_error(core: &ICoreWebView2) -> Option<String> {
+    CERTIFICATE_ERRORS.with(|errors| errors.borrow().get(&(core.as_raw() as usize)).cloned())
+}
+
+fn certificate_report(uri: &str, status: COREWEBVIEW2_WEB_ERROR_STATUS) -> String {
+    use webview2_com::Microsoft::Web::WebView2::Win32::*;
+    let explanation = match status {
+        COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_COMMON_NAME_IS_INCORRECT =>
+            "The certificate does not match the requested host. Check the address for typos.",
+        COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_EXPIRED =>
+            "The certificate date is invalid. Check your device's date, time and time zone. If they are correct, contact the site owner.",
+        COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_REVOKED =>
+            "The certificate was revoked. Do not use this connection. Contact the site owner through a trusted channel.",
+        _ => "WebView2 could not validate the certificate. Check the address and contact the site owner or your network administrator.",
+    };
+    let origin = navigation::origin(uri);
+    let origin = if origin.starts_with("https://") && origin.len() <= 280 {
+        origin.as_str()
+    } else {
+        "Origin unavailable"
+    };
+    format!(
+        "Most recent blocked certificate request in this tab\n{origin}\n\n{explanation}\n\n\
+         The request may have been for an embedded resource or a page that never opened."
+    )
+}
+
+/// Only accept the native visibleSecurityStateChanged event for this document.
+/// An origin identifies a site for display. Neither it nor a page's secure
+/// context flag can attest to the connection or the site's trustworthiness.
+pub(crate) fn connection_status(source: &str, event: Option<&Value>) -> String {
+    let origin = navigation::origin(source);
+    if origin.is_empty() {
+        return "Unknown origin. Connection information is unavailable.".into();
+    }
+    let status = if origin.starts_with("http://") {
+        "Unencrypted HTTP. Avoid entering sensitive information."
+    } else {
+        https_status(event.and_then(|value| value.get("visibleSecurityState")))
+    };
+    format!("{origin}\n\n{status}")
+}
+
+fn https_status(state: Option<&Value>) -> &'static str {
+    const UNKNOWN: &str = "HTTPS address. Connection security is unknown.";
+    let Some(state) = state else {
+        return UNKNOWN;
+    };
+    let level = state.get("securityState").and_then(Value::as_str);
+    let issues = state.get("securityStateIssueIds").and_then(Value::as_array);
+    let has_issue = |ids: &[&str]| {
+        issues.is_some_and(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|id| ids.contains(&id))
+        })
+    };
+    let cert = &state["certificateSecurityState"];
+    let present = |field: &Value| field.as_str().is_some_and(|s| !s.trim().is_empty());
+    if present(&cert["certificateNetworkError"])
+        || has_issue(&[
+            "ran-content-with-cert-errors",
+            "displayed-content-with-cert-errors",
+        ])
+    {
+        return "Certificate error reported by WebView2. Avoid entering sensitive information.";
+    }
+    if has_issue(&[
+        "ran-mixed-content",
+        "displayed-mixed-content",
+        "mixed-content",
+    ]) {
+        return "Mixed content. Parts of this HTTPS page may be unencrypted.";
+    }
+    if has_issue(&["contained-mixed-form"]) {
+        return "Insecure form. Information you submit may be unencrypted.";
+    }
+    match level {
+        Some("insecure-broken") => return "Certificate or connection error reported by WebView2.",
+        Some("insecure") => return "WebView2 reports an insecure page.",
+        _ => {}
+    }
+    if state.get("safetyTipInfo").is_some() || issues.is_some_and(|ids| !ids.is_empty()) {
+        return "WebView2 reported a security concern. Check the site before continuing.";
+    }
+    let warning_flags = [
+        "certificateHasWeakSignature",
+        "certificateHasSha1Signature",
+        "obsoleteSslProtocol",
+        "obsoleteSslKeyExchange",
+        "obsoleteSslCipher",
+        "obsoleteSslSignature",
+    ];
+    let modern = cert["modernSSL"].as_bool();
+    if modern == Some(false)
+        || warning_flags
+            .iter()
+            .any(|&flag| cert[flag].as_bool() == Some(true))
+    {
+        return "WebView2 reports a weak certificate or outdated connection settings.";
+    }
+    // Older runtimes can omit details. Require a complete set of relevant
+    // signals before attributing a positive transport assessment to WebView2.
+    if level == Some("secure")
+        && issues.is_some()
+        && cert.get("certificateNetworkError").is_none()
+        && modern == Some(true)
+        && warning_flags
+            .iter()
+            .all(|&flag| cert[flag].as_bool() == Some(false))
+        && present(&cert["protocol"])
+        && present(&cert["cipher"])
+        && present(&cert["certificate"][0])
+    {
+        "WebView2 reports an encrypted connection. Check the address before sharing sensitive information."
+    } else {
+        UNKNOWN
+    }
+}
+
+// Return only edit risk and the top-level scroll offset. Never pass field contents,
+// names or markup to native code.
+const CLOSE_CHECK: &str = r#"
+(() => {
+    if (!document.documentElement || document.readyState === 'loading') return [true, null];
+    const risk = (() => {
+        const active = document.activeElement;
+        if (active?.isContentEditable && active.textContent.trim() !== '') return true;
+        for (const field of document.querySelectorAll('input, textarea, select')) {
+            if (field instanceof HTMLSelectElement) {
+                const options = Array.from(field.options);
+                if (field.multiple) {
+                    if (options.some(o => o.selected !== o.defaultSelected)) return true;
+                } else {
+                    // A dropdown implicitly selects its first enabled option.
+                    let initial = options.findLastIndex(o => o.defaultSelected);
+                    if (initial < 0 && field.size <= 1)
+                        initial = options.findIndex(o => !o.matches(':disabled'));
+                    if (field.selectedIndex !== initial) return true;
+                }
+            } else if (field.type === 'checkbox' || field.type === 'radio') {
+                if (field.checked !== field.defaultChecked) return true;
+            } else if (field.type === 'file') {
+                if (field.files.length) return true;
+            } else if (field.type === 'color') {
+                if (field.value !== (field.defaultValue || '#000000').toLowerCase()) return true;
+            } else if (field.type === 'range') {
+                // An unspecified initial value defaults to the nearest step to the midpoint.
+                const min = Number(field.min || 0), max = Number(field.max || 100);
+                const step = field.step === 'any' ? 0 : Number(field.step || 1);
+                const midpoint = (min + max) / 2;
+                const initial = field.defaultValue ? Number(field.defaultValue)
+                    : step ? min + Math.round((midpoint - min) / step) * step : midpoint;
+                if (field.valueAsNumber !== Number(initial.toPrecision(15))) return true;
+            } else if (field.value !== field.defaultValue || field.validity.badInput) {
+                return true;
+            }
+        }
+        return false;
+    })();
+    let scroll = null;
+    try {
+        const root = document.scrollingElement;
+        // Keep the saved target while a feed is only partway through restoration.
+        if (root && !document[Symbol.for('astra.scrollRestore')]) {
+            const y = window.scrollY;
+            const available = Math.max(0, root.scrollHeight - root.clientHeight);
+            if (Number.isFinite(y) && y >= 0 && y <= 2147483647 && y <= available + 1) {
+                scroll = Math.round(Math.min(y, available));
+            }
+        }
+    } catch {
+        // A page can interfere with the scroll read. Preserve the edit check.
+    }
+    return [risk, scroll];
+})()
+"#;
+
+fn close_check_result(json: &str) -> (bool, Option<i32>) {
+    let Ok((risk, scroll)) = serde_json::from_str::<(bool, Value)>(json) else {
+        return (true, None);
+    };
+    let scroll = scroll
+        .as_i64()
+        .and_then(|offset| i32::try_from(offset).ok())
+        .filter(|&offset| offset >= 0);
+    (risk, scroll)
+}
+
+/// Asynchronous, advisory close check for the current top-level document.
+/// DOM defaults may change after editing or differ after a successful save.
+/// Unfocused rich editors, frames, shadow DOM and application-only state can
+/// be missed. The caller must recheck tab/navigation identity before using
+/// the scroll sample. Queue UI work in `cb`, which can run immediately if
+/// dispatch fails.
+pub fn edits(core: &ICoreWebView2, cb: impl FnOnce(bool, Option<i32>) + 'static) {
+    let pending = Rc::new(Cell::new(Some(cb)));
+    let completion = pending.clone();
+    let handler = ExecuteScriptCompletedHandler::create(Box::new(move |status, json| {
+        if let Some(cb) = completion.take() {
+            let (risk, scroll) = if status.is_ok() {
+                close_check_result(&json)
+            } else {
+                (true, None)
+            };
+            cb(risk, scroll);
+        }
+        Ok(())
+    }));
+    // SAFETY: Dispatch on the controller's UI apartment. No nested message pump.
+    if unsafe { core.ExecuteScript(&HSTRING::from(CLOSE_CHECK), &handler) }.is_err() {
+        if let Some(cb) = pending.take() {
+            cb(true, None);
+        }
+    }
+}
+
+/// A missing security interface is an initialization failure. The caller must
+/// discard that controller. WebView2 retains the handlers until it closes.
+pub(super) fn install(
+    core: &ICoreWebView2,
+    id: u64,
+    profile: Rc<crate::ProfilePreferences>,
+    send: SendEvent,
+) -> Result<()> {
+    use webview2_com::{
+        Microsoft::Web::WebView2::Win32::COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_CANCEL,
+        ServerCertificateErrorDetectedEventHandler,
+    };
+    let certificate_key = core.as_raw() as usize;
+    let diagnostics = CertificateDiagnostics(certificate_key);
+    let certificate_events = send.clone();
+    let navigation = send.clone();
+    let external = send.clone();
+
+    // SAFETY: All calls and callbacks run on the controller's UI apartment.
+    // The callbacks retain no controller and only enqueue native UI events.
+    unsafe {
+        let core = core.cast::<ICoreWebView2_18>()?;
+        let options = core.Settings()?.cast::<ICoreWebView2Settings8>()?;
+        options.SetAreHostObjectsAllowed(false)?;
+        options.SetIsWebMessageEnabled(false)?;
+        options.SetIsReputationCheckingRequired(true)?;
+        options.SetIsBuiltInErrorPageEnabled(true)?;
+        // Both preferences apply to the whole WebView2 profile.
+        options.SetIsPasswordAutosaveEnabled(false)?;
+        options.SetIsGeneralAutofillEnabled(false)?;
+        // Fail closed before navigation, including in private controllers,
+        // if a runtime or managed profile ignores either preference.
+        let mut autosave = BOOL::from(true);
+        let mut autofill = BOOL::from(true);
+        options.IsPasswordAutosaveEnabled(&mut autosave)?;
+        options.IsGeneralAutofillEnabled(&mut autofill)?;
+        if autosave.as_bool() || autofill.as_bool() {
+            return Err(windows::Win32::Foundation::E_ACCESSDENIED.into());
+        }
+        let mut token = 0;
+        // WebView2 performs validation. Reject every reported failure before
+        // reading optional metadata, without a deferral or a trust exception.
+        core.add_ServerCertificateErrorDetected(
+            &ServerCertificateErrorDetectedEventHandler::create(Box::new(move |sender, args| {
+                let canceled = args
+                    .ok_or_else(|| windows::core::Error::from(E_POINTER))
+                    .and_then(|args| {
+                        args.SetAction(COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_CANCEL)?;
+                        Ok(args)
+                    });
+                let args = canceled.inspect_err(|_| {
+                    if let Some(view) = sender {
+                        let _ = view.Stop();
+                    }
+                    // Retire the controller if the policy could not be applied.
+                    certificate_events(Event::Failed(id));
+                })?;
+                let mut status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
+                if args.ErrorStatus(&mut status).is_err() {
+                    status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
+                }
+                let mut uri = PWSTR::null();
+                let read = args.RequestUri(&mut uri);
+                let uri = take_pwstr(uri);
+                let report = certificate_report(if read.is_ok() { &uri } else { "" }, status);
+                // Avoid flooding the native UI queue when many resources fail.
+                if diagnostics.record(report) {
+                    certificate_events(Event::Status(
+                        id,
+                        "Certificate error. Open Site information for details.".into(),
+                    ));
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
+        core.add_NavigationStarting(
+            &NavigationStartingEventHandler::create(Box::new(move |_, args| {
+                let args = args.ok_or(E_POINTER)?;
+                let mut uri = PWSTR::null();
+                let read = args.Uri(&mut uri);
+                let url = take_pwstr(uri);
+                if read.is_err() || !allowed(&url) {
+                    args.SetCancel(true)?;
+                    navigation(Event::Status(id, "Blocked unsafe navigation".into()));
+                } else {
+                    CERTIFICATE_ERRORS.with(|errors| errors.borrow_mut().remove(&certificate_key));
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
+        // OS protocol launches can also originate in subframes.
+        core.add_LaunchingExternalUriScheme(
+            &LaunchingExternalUriSchemeEventHandler::create(Box::new(move |_, args| {
+                args.ok_or(E_POINTER)?.SetCancel(true)?;
+                external(Event::Status(id, "Blocked external app launch".into()));
+                Ok(())
+            })),
+            &mut token,
+        )?;
+        // A script opening many blocked windows must not flood the UI queue.
+        let last_block = Cell::new(None::<std::time::Instant>);
+        core.add_NewWindowRequested(
+            &NewWindowRequestedEventHandler::create(Box::new(move |sender, args| {
+                let args = args.ok_or(E_POINTER)?;
+                // Suppress the unmanaged window even if reading the request fails.
+                args.SetHandled(true)?;
+                let mut gesture = BOOL::default();
+                args.IsUserInitiated(&mut gesture)?;
+                let mut uri = PWSTR::null();
+                let read = args.Uri(&mut uri);
+                let url = take_pwstr(uri);
+                read?;
+                let gesture = gesture.as_bool();
+                let check_origin = !gesture
+                    && profile.current.try_borrow().is_ok_and(|settings| {
+                        settings.block_popups && !settings.popup_exceptions.is_empty()
+                    });
+                let requester = if check_origin {
+                    popup_requester(sender.as_ref(), &args)
+                } else {
+                    None
+                };
+                // A settings save or revocation also applies to open tabs.
+                // Neither COM calls nor dispatch hold a profile borrow.
+                let permitted = profile.current.try_borrow().is_ok_and(|settings| {
+                    popup_permitted(
+                        &url,
+                        gesture,
+                        requester.as_deref(),
+                        &settings,
+                        profile.https_only.get(),
+                    )
+                });
+                if permitted {
+                    send(Event::Popup(id, url));
+                } else if last_block
+                    .get()
+                    .is_none_or(|at| at.elapsed().as_secs() >= 1)
+                {
+                    last_block.set(Some(std::time::Instant::now()));
+                    send(Event::Status(id, "Blocked pop-up".into()));
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn close_check_keeps_edit_risk_and_a_valid_scroll_offset() {
+        assert_eq!(close_check_result("[false,0]"), (false, Some(0)));
+        assert_eq!(close_check_result("[true,620]"), (true, Some(620)));
+        assert_eq!(close_check_result("[true,null]"), (true, None));
+    }
+
+    #[test]
+    fn missing_or_invalid_scroll_does_not_set_edit_risk() {
+        for json in [
+            "[false,null]",
+            "[false,-1]",
+            "[false,2.5]",
+            "[false,2147483648]",
+            "[false,\"0\"]",
+        ] {
+            assert_eq!(close_check_result(json), (false, None));
+        }
+        for json in ["null", "false", "[null,620]", "[false]", "[false,620,0]"] {
+            assert_eq!(close_check_result(json), (true, None));
+        }
+    }
+
+    #[test]
+    fn blocked_request_retains_only_a_canonical_origin_and_static_advice() {
+        use webview2_com::Microsoft::Web::WebView2::Win32::*;
+        let report = certificate_report(
+            "https://Bücher.example:8443/private?secret#id",
+            COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_EXPIRED,
+        );
+        assert!(report.contains("https://xn--bcher-kva.example:8443\n"));
+        assert!(report.contains("time zone"));
+        assert!(!report.contains("private"));
+        assert!(!report.contains("secret"));
+        let invalid = certificate_report(
+            "https://secret@site.example/",
+            COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_REVOKED,
+        );
+        assert!(invalid.contains("Origin unavailable"));
+        assert!(invalid.contains("revoked"));
+        assert!(!invalid.contains("secret"));
+        assert!(
+            certificate_report("", COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN)
+                .contains("could not validate")
+        );
+    }
+
+    fn encrypted_event() -> Value {
+        json!({"visibleSecurityState": {
+            "securityState": "secure",
+            "securityStateIssueIds": [],
+            "certificateSecurityState": {
+                "protocol": "TLS 1.3", "cipher": "AES_128_GCM", "certificate": ["fixture"],
+                "modernSSL": true, "certificateHasWeakSignature": false,
+                "certificateHasSha1Signature": false, "obsoleteSslProtocol": false,
+                "obsoleteSslKeyExchange": false, "obsoleteSslCipher": false,
+                "obsoleteSslSignature": false
+            }
+        }})
+    }
+
+    #[test]
+    fn connection_identity_is_only_the_canonical_origin() {
+        let event = encrypted_event();
+        let status = connection_status("https://Bücher.example:8443/path?q=secret#x", Some(&event));
+        assert!(status.starts_with("https://xn--bcher-kva.example:8443\n\n"));
+        assert!(status.contains("WebView2 reports an encrypted connection"));
+        assert!(!status.contains("secret"));
+        let http = connection_status("http://localhost:8000/", Some(&event));
+        assert!(http.contains("Unencrypted HTTP"));
+        for invalid in [
+            "https://site.example@other.example/",
+            "data:text/plain,value",
+            "",
+        ] {
+            assert!(connection_status(invalid, Some(&event)).starts_with("Unknown origin"));
+        }
+    }
+
+    #[test]
+    fn https_alone_and_incomplete_reports_are_unknown() {
+        let source = "https://example.org";
+        assert!(connection_status(source, None).contains("unknown"));
+        for event in [
+            json!({}),
+            json!({"visibleSecurityState": "secure"}),
+            json!({"visibleSecurityState": {"securityState": "secure"}}),
+        ] {
+            assert!(connection_status(source, Some(&event)).contains("unknown"));
+        }
+        for (key, value) in [
+            ("securityState", json!("neutral")),
+            ("securityState", json!("unrecognized")),
+            ("securityStateIssueIds", Value::Null),
+            ("certificateSecurityState", json!({})),
+            ("certificateSecurityState", json!(false)),
+        ] {
+            let mut event = encrypted_event();
+            event["visibleSecurityState"][key] = value;
+            assert!(connection_status(source, Some(&event)).contains("unknown"));
+        }
+    }
+
+    #[test]
+    fn runtime_warnings_override_a_secure_label() {
+        let source = "https://example.org";
+        for (issue, warning) in [
+            ("displayed-mixed-content", "Mixed content"),
+            ("ran-mixed-content", "Mixed content"),
+            ("contained-mixed-form", "Insecure form"),
+            ("ran-content-with-cert-errors", "Certificate error"),
+            ("future-issue", "security concern"),
+        ] {
+            let mut event = encrypted_event();
+            event["visibleSecurityState"]["securityStateIssueIds"] = json!([issue]);
+            assert!(connection_status(source, Some(&event)).contains(warning));
+        }
+        let mut event = encrypted_event();
+        let cert = &mut event["visibleSecurityState"]["certificateSecurityState"];
+        cert["obsoleteSslProtocol"] = json!(true);
+        assert!(connection_status(source, Some(&event)).contains("outdated"));
+        event["visibleSecurityState"]["certificateSecurityState"]["certificateNetworkError"] =
+            json!("net::ERR_CERT_DATE_INVALID");
+        assert!(connection_status(source, Some(&event)).contains("Certificate error"));
+        let broken = json!({"visibleSecurityState": {"securityState": "insecure-broken"}});
+        assert!(
+            connection_status(source, Some(&broken)).contains("Certificate or connection error")
+        );
+    }
+
+    #[test]
+    fn popup_blocking_requires_a_gesture_by_default() {
+        let block = Settings::default().block_popups;
+        assert!(!popup_allowed("https://example.org/", block, false));
+        assert!(popup_allowed("https://example.org/", block, true));
+        assert!(popup_allowed("http://localhost:8000/", false, false));
+    }
+
+    #[test]
+    fn popup_exception_follows_exact_opener_and_cannot_override_destination_policy() {
+        let mut settings = Settings::default();
+        let opener = "https://example.org:8443";
+        let target = "https://target.example/";
+        settings.popup_exceptions.insert(opener.into());
+        assert!(popup_permitted(
+            target,
+            false,
+            Some(opener),
+            &settings,
+            true
+        ));
+        for requester in [
+            None,
+            Some("https://example.org"),
+            Some("http://example.org:8443"),
+            Some("https://sub.example.org:8443"),
+        ] {
+            assert!(!popup_permitted(target, false, requester, &settings, false));
+        }
+        for unsafe_url in ["javascript:void(0)", "https://user@target.example/"] {
+            assert!(!popup_permitted(
+                unsafe_url,
+                false,
+                Some(opener),
+                &settings,
+                false
+            ));
+        }
+        assert!(!popup_permitted(
+            "http://target.example/",
+            false,
+            Some(opener),
+            &settings,
+            true
+        ));
+        settings.popup_exceptions.clear();
+        assert!(!popup_permitted(
+            target,
+            false,
+            Some(opener),
+            &settings,
+            false
+        ));
+    }
+
+    #[test]
+    fn a_gesture_or_popup_preference_never_overrides_url_policy() {
+        for url in [
+            "",
+            "about:blank",
+            "javascript:void(0)",
+            "file:///C:/example.txt",
+            "data:text/plain,hello",
+            "mailto:test@example.org",
+            "https://user@example.org/",
+        ] {
+            assert!(!popup_allowed(url, true, true));
+            assert!(!popup_allowed(url, false, true));
+            assert!(!popup_allowed(url, false, false));
+        }
+    }
+}

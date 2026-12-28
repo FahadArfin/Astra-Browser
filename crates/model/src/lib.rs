@@ -1,0 +1,311 @@
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Tab {
+    pub id: u64,
+    pub url: String,
+    pub title: String,
+    pub pinned: bool,
+    pub muted: bool,
+    pub keep_awake: bool,
+    pub group: Option<u64>,
+    pub workspace: String,
+    pub scroll: i32,
+    #[serde(skip)]
+    pub loading: bool,
+    #[serde(skip)]
+    pub audio: bool,
+    #[serde(skip)]
+    pub sleeping: bool,
+    #[serde(skip)]
+    pub discarded: bool,
+    #[serde(skip)]
+    pub failed: bool,
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Group {
+    pub id: u64,
+    pub name: String,
+    pub color: String,
+    pub collapsed: bool,
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Window {
+    pub id: u64,
+    pub tabs: Vec<Tab>,
+    pub active: u64,
+    pub groups: Vec<Group>,
+    pub workspace: String,
+    pub split: Option<u64>,
+    pub streaming_pair: Option<[u64; 2]>,
+    pub bounds: Option<[i32; 4]>,
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Session {
+    pub windows: Vec<Window>,
+    pub closed: Vec<Tab>,
+    pub closed_windows: Vec<Window>,
+    pub next_id: u64,
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Link {
+    pub url: String,
+    pub title: String,
+    pub folder: String,
+    pub timestamp: i64,
+}
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PageTheme {
+    #[default]
+    MatchBrowser,
+    System,
+    Light,
+    Dark,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Settings {
+    pub theme: String,
+    pub page_theme: PageTheme,
+    pub accent: u32,
+    pub vertical: bool,
+    pub collapsed: bool,
+    pub compact: bool,
+    pub mica: bool,
+    pub search: String,
+    pub https_only: bool,
+    pub home: String,
+    pub mode: String,
+    pub sleep_minutes: u32,
+    pub memory_mb: u32,
+    pub exclusions: Vec<String>,
+    pub shortcuts: BTreeMap<String, String>,
+    pub default_zoom: f64,
+    pub zoom: BTreeMap<String, f64>,
+    pub muted_sites: BTreeSet<String>,
+    pub tracking: String,
+    pub block_known_trackers: bool,
+    pub tracker_exceptions: Vec<String>,
+    pub tracker_site_exceptions: BTreeMap<String, BTreeSet<String>>,
+    pub lean_streaming: bool,
+    pub auto_float_video: bool,
+    pub tab_previews: bool,
+    pub release_sleepers: bool,
+    pub blocked_screen_share: BTreeSet<String>,
+    pub blocked_hosts: Vec<String>,
+    pub block_popups: bool,
+    pub popup_exceptions: BTreeSet<String>,
+    pub extensions: bool,
+    pub first_run: bool,
+    pub restore: bool,
+}
+impl Settings {
+    pub fn page_zoom(&self, origin: &str) -> f64 {
+        self.zoom
+            .get(origin)
+            .copied()
+            .unwrap_or(self.default_zoom)
+            .clamp(0.25, 5.0)
+    }
+    pub fn adjust_zoom(&mut self, origin: String, action: Action) {
+        if origin.is_empty() {
+            return;
+        }
+        let current = self.page_zoom(&origin);
+        match action {
+            Action::ZoomReset => {
+                self.zoom.remove(&origin);
+            }
+            Action::ZoomIn => {
+                self.zoom.insert(origin, (current * 1.1).min(5.));
+            }
+            Action::ZoomOut => {
+                self.zoom.insert(origin, (current / 1.1).max(0.25));
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            theme: "system".into(),
+            page_theme: PageTheme::MatchBrowser,
+            accent: 0x395BD9,
+            vertical: false,
+            collapsed: false,
+            compact: false,
+            mica: true,
+            search: "Google".into(),
+            https_only: false,
+            home: String::new(),
+            mode: "Balanced".into(),
+            sleep_minutes: 15,
+            memory_mb: 2048,
+            exclusions: vec![],
+            shortcuts: BTreeMap::new(),
+            default_zoom: 1.0,
+            zoom: BTreeMap::new(),
+            muted_sites: BTreeSet::new(),
+            tracking: "Balanced".into(),
+            block_known_trackers: false,
+            tracker_exceptions: Vec::new(),
+            tracker_site_exceptions: BTreeMap::new(),
+            lean_streaming: false,
+            auto_float_video: false,
+            tab_previews: true,
+            release_sleepers: false,
+            blocked_screen_share: BTreeSet::new(),
+            blocked_hosts: Vec::new(),
+            block_popups: true,
+            popup_exceptions: BTreeSet::new(),
+            extensions: false,
+            first_run: true,
+            restore: true,
+        }
+    }
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct State {
+    pub session: Session,
+    pub settings: Settings,
+    pub bookmarks: Vec<Link>,
+    pub history: Vec<Link>,
+    pub inventory: Vec<String>,
+    pub bookmark_folders: Vec<String>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Action {
+    NewTab,
+    CloseTab,
+    Reopen,
+    NextTab,
+    PrevTab,
+    FocusAddress,
+    FocusControls,
+    FocusControlsBack,
+    Translate,
+    NewWindow,
+    PrivateWindow,
+    Find,
+    FindNext,
+    FindPrevious,
+    History,
+    Downloads,
+    Bookmark,
+    Bookmarks,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    ImageZoomIn,
+    ImageZoomOut,
+    ImageZoomReset,
+    PageAppearance,
+    PlaybackStats,
+    PlayPause,
+    Play,
+    Pause,
+    SeekForward,
+    SeekBack,
+    Reload,
+    HardReload,
+    Stop,
+    Fullscreen,
+    DevTools,
+    TaskManager,
+    LeanStreaming,
+    FreeMemory,
+    GpuMemory,
+    Back,
+    Forward,
+    Home,
+    Print,
+    PrintSystemDialog,
+    PrintToPdf,
+    Streaming,
+    SignIn,
+    Float,
+    SavePage,
+    CopyClean,
+    PasteGo,
+    Reddit(RedditCommand),
+    SiteInfo,
+    Settings,
+    Menu,
+    SearchTabs,
+    Vertical,
+    CollapseSidebar,
+    Compact,
+    Import,
+    Extensions,
+    ClearData,
+    Split,
+    Pin,
+    Mute,
+    MuteSite,
+    Duplicate,
+    CloseRight,
+    CloseOthers,
+    KeepAwake,
+    Sleep,
+    Wake,
+    Detach,
+    Group,
+    Ungroup,
+    BookmarkGroup,
+    Workspace,
+    ReopenWindow,
+    Organize,
+    Duplicates,
+    Media,
+    Pip,
+    Reader,
+    Screenshot,
+    Exit,
+    Escape,
+    SelectIndex(usize),
+    Select(u64),
+    Close(u64),
+    TabMenu(u64),
+    PreviewTab,
+    ToggleGroup(u64),
+    Navigate,
+    Profiles,
+    External,
+    Quick(usize),
+    Topmost,
+    ToggleTheme,
+    MoveLeft,
+    MoveRight,
+    Help,
+    About,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum RedditCommand {
+    Classic,
+    Modern,
+    Community,
+    NewComments,
+    TopComments,
+    NewPosts,
+    TopPosts,
+    TopPostsThisWeek,
+    BestComments,
+    AllComments,
+}
+
+mod chat;
+pub mod lifecycle;
+pub mod navigation;
+pub mod shortcuts;
+pub mod tabs;

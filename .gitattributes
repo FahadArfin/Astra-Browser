@@ -1,0 +1,13 @@
+* text=auto eol=lf
+*.ico binary
+*.png binary
+docs/master.md -text whitespace=cr-at-eol
+# Preserve verbatim vendor license formatting and seven-character heading underlines.
+THIRD_PARTY_NOTICES.txt -text -whitespace conflict-marker-size=16
+docs/results/** -text whitespace=cr-at-eol
+packaging/QUICKSTART.txt -text whitespace=cr-at-eol
+GPU_VIDEO.md -text whitespace=cr-at-eol
+README.md -text whitespace=cr-at-eol
+KNOWN_LIMITATIONS.md -text whitespace=cr-at-eol
+SECURITY.md -text whitespace=cr-at-eol
+extensions/companion/** -text whitespace=cr-at-eol

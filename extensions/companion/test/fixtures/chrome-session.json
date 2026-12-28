@@ -1,0 +1,32 @@
+{
+  "version": 1,
+  "source": "chrome",
+  "windows": [
+    {
+      "id": 3,
+      "focused": true,
+      "bounds": [-20, 50, 1200, 800],
+      "tabs": [
+        {"id": 10, "url": "https://example.test/", "title": "Start", "active": true, "pinned": true, "muted": false, "groupId": -1, "index": 0},
+        {"id": 11, "url": "https://example.test/docs?topic=api#intro", "title": "Documentation", "active": false, "pinned": false, "muted": true, "groupId": 40, "index": 1}
+      ],
+      "groups": [{"id": 40, "title": "Work", "color": "blue", "collapsed": true}]
+    },
+    {
+      "id": 4,
+      "focused": false,
+      "tabs": [
+        {"id": 20, "url": "https://example.test/reading", "title": "", "active": true, "pinned": false, "muted": false, "groupId": -1, "index": 0}
+      ],
+      "groups": []
+    }
+  ],
+  "bookmarks": [
+    {"title": "Bookmarks bar", "children": [
+      {"title": "Projects", "children": [{"title": "Public docs", "url": "https://example.test/docs"}]},
+      {"title": "Empty folder", "children": []}
+    ]}
+  ],
+  "history": [{"url": "https://example.test/previous", "title": "Previously visited", "lastVisitTime": 1720000000123}],
+  "extensions": [{"name": "Example extension", "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "version": "2.1.0", "enabled": false}]
+}

@@ -1,0 +1,846 @@
+//! Route shell commands on the owning UI thread, after COM callbacks have returned.
+mod downloads;
+mod media_controls;
+pub(crate) use media_controls::MediaControlsReady;
+
+use super::*;
+use engine::{privacy, tools};
+use model::Action::*;
+use model::PageTheme;
+
+fn about_astra(hwnd: HWND, environment: Option<&Environment>) {
+    use std::{mem::size_of, ptr::null_mut};
+    use windows_sys::w;
+    use windows_sys::Win32::UI::{
+        Controls::{
+            TaskDialogIndirect, TASKDIALOGCONFIG, TASKDIALOG_BUTTON, TDCBF_CLOSE_BUTTON,
+            TDF_ALLOW_DIALOG_CANCELLATION, TDF_POSITION_RELATIVE_TO_WINDOW, TDF_USE_COMMAND_LINKS,
+        },
+        WindowsAndMessaging::IDCLOSE,
+    };
+
+    const TITLE: &str = "About Astra and updates";
+    const WEBVIEW2_UPDATES: &str = "https://developer.microsoft.com/microsoft-edge/webview2/";
+    const ASTRA_RELEASES: &str = "https://github.com/FahadArfin/Astra-Browser/releases";
+    const OPEN_WEBVIEW2_UPDATES: i32 = 100;
+    const OPEN_ASTRA_RELEASES: i32 = 101;
+
+    let report = engine::runtime_updates::report(environment);
+    let guidance = if report.restart {
+        "WebView2 has a new version available. Save your work and finish downloads. Close all Astra windows, including private windows and other profiles, then reopen Astra. Private tabs will be lost."
+    } else if environment.is_none() {
+        "WebView2 is inactive. Open a webpage to start the runtime and enable update notifications."
+    } else if !report.listening {
+        "Live runtime update notices are unavailable. Reopen About to check local versions again."
+    } else if report.running.is_none() || report.installed.is_none() {
+        "Astra could not read both versions. WebView2 update notifications are active."
+    } else {
+        "Astra is listening for WebView2 update notifications. No restart has been requested."
+    };
+    let running = report
+        .running
+        .as_deref()
+        .unwrap_or(if environment.is_some() {
+            "Unknown"
+        } else {
+            "Inactive"
+        });
+    let installed = report.installed.as_deref().unwrap_or("Unknown");
+    let heading = concat!("Astra Browser ", env!("CARGO_PKG_VERSION"));
+    let details = format!(
+        "{guidance}\n\nRunning WebView2    {running}\nInstalled WebView2    {installed}\n\n\
+         Microsoft services the Evergreen WebView2 Runtime. This check reads local versions only."
+    );
+    let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<_>>();
+    let title = wide(TITLE);
+    let heading_wide = wide(heading);
+    let content = wide(&format!(
+        "{details}\n\nUpdate pages open in your default browser."
+    ));
+    let buttons = [
+        TASKDIALOG_BUTTON {
+            nButtonID: OPEN_WEBVIEW2_UPDATES,
+            pszButtonText: w!("Open Microsoft WebView2 updates"),
+        },
+        TASKDIALOG_BUTTON {
+            nButtonID: OPEN_ASTRA_RELEASES,
+            pszButtonText: w!("Open Astra releases on GitHub"),
+        },
+    ];
+    let config = TASKDIALOGCONFIG {
+        cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
+        hwndParent: hwnd,
+        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION
+            | TDF_POSITION_RELATIVE_TO_WINDOW
+            | TDF_USE_COMMAND_LINKS,
+        dwCommonButtons: TDCBF_CLOSE_BUTTON,
+        pszWindowTitle: title.as_ptr(),
+        pszMainInstruction: heading_wide.as_ptr(),
+        pszContent: content.as_ptr(),
+        cButtons: buttons.len() as u32,
+        pButtons: buttons.as_ptr(),
+        nDefaultButton: IDCLOSE,
+        ..TASKDIALOGCONFIG::default()
+    };
+    let mut selected = IDCLOSE;
+    let result = unsafe { TaskDialogIndirect(&config, &mut selected, null_mut(), null_mut()) };
+    if result < 0 {
+        dialog::report(
+            hwnd,
+            TITLE,
+            &format!("{heading}\n\n{details}\n\nMicrosoft WebView2\n{WEBVIEW2_UPDATES}\n\nAstra releases\n{ASTRA_RELEASES}"),
+        );
+        return;
+    }
+    let destination = match selected {
+        OPEN_WEBVIEW2_UPDATES => WEBVIEW2_UPDATES,
+        OPEN_ASTRA_RELEASES => ASTRA_RELEASES,
+        _ => return,
+    };
+    if !platform::open_external(hwnd, destination) {
+        dialog::info(
+            hwnd,
+            TITLE,
+            &format!("Windows could not open the default browser.\n\n{destination}"),
+        );
+    }
+}
+
+fn note(hwnd: HWND, title: &'static str, msg: String) {
+    queue(Msg::Exec(Box::new(move || {
+        if unsafe { IsWindow(hwnd) } != 0 {
+            dialog::info(hwnd, title, &msg)
+        }
+    })));
+}
+
+pub(super) fn toggle_page_pip(hwnd: HWND, core: &ICoreWebView2) {
+    use media::PipOutcome;
+
+    media::toggle_pip(core, move |outcome| {
+        let guidance = match outcome {
+            PipOutcome::Opened | PipOutcome::Closed => return,
+            PipOutcome::NoVideo => {
+                "Astra found no video in the main page. For an embedded player, use its own picture-in-picture control if available."
+            }
+            PipOutcome::VideoNotReady => "Start the video and wait for its first frame, then try again.",
+            PipOutcome::PlayerDisabled => "This player has disabled picture-in-picture.",
+            PipOutcome::PolicyDisabled => {
+                "The page or WebView2 policy has disabled picture-in-picture."
+            }
+            PipOutcome::ActivationRequired => {
+                "Click the video and try again, or use the player's own picture-in-picture control if available."
+            }
+            PipOutcome::Unavailable => "WebView2 could not complete the picture-in-picture request.",
+        };
+        note(
+            hwnd,
+            "Picture-in-picture",
+            format!("{guidance}\n\nTo keep the entire tab above other windows, choose Float this tab above other windows from the Tools menu."),
+        );
+    });
+}
+
+fn document_note(hwnd: HWND, title: &'static str, msg: String, document: engine::DocumentStamp) {
+    queue(Msg::Exec(Box::new(move || {
+        if document.is_current() && unsafe { IsWindow(hwnd) } != 0 {
+            dialog::info(hwnd, title, &msg);
+        }
+    })));
+}
+
+fn playback_statistics(hwnd: HWND, core: &ICoreWebView2, document: engine::DocumentStamp) {
+    let active = core.clone();
+    media::probe(core, move |snap| {
+        let summary = snap.map_or_else(|| "Page statistics unavailable".into(), |s| s.summary);
+        // Avoid a nested WebView2 call while its script completion is on the stack.
+        queue(Msg::Exec(Box::new(move || {
+            if !document.is_current() || unsafe { IsWindow(hwnd) } == 0 {
+                return;
+            }
+            let fallback = summary.clone();
+            let inspected = document.clone();
+            if engine::video_info::inspect(&active, move |details| {
+                document_note(
+                    hwnd,
+                    "Playback statistics",
+                    format!("{summary}\n\n{details}"),
+                    inspected,
+                );
+            })
+            .is_err()
+            {
+                document_note(
+                    hwnd,
+                    "Playback statistics",
+                    format!("{fallback}\n\nDecoder information unavailable."),
+                    document,
+                );
+            }
+        })));
+    });
+}
+fn check(r: windows::core::Result<()>) -> Result<(), String> {
+    r.map_err(|e| {
+        format!(
+            "This operation is unavailable on the current page or WebView2 version. ({})",
+            e.code()
+        )
+    })
+}
+impl App {
+    pub(super) fn action(
+        &mut self,
+        wid: u64,
+        a: Action,
+        target: Option<u64>,
+        point: Option<(i32, i32)>,
+    ) -> Result<(), String> {
+        self.modifiers = [false; 3];
+        let Some(f) = self.frames.get(&wid) else {
+            return Ok(());
+        };
+        let Some(w) = self.state.session.window(wid) else {
+            return Ok(());
+        };
+        let hwnd = f.hwnd;
+        let previously_active = w.active;
+        let previously_split = w.split.is_some();
+        let id = target.unwrap_or(w.active);
+        let url = self
+            .state
+            .session
+            .tab(id)
+            .map(|t| t.url.clone())
+            .unwrap_or_default();
+        let private = self.profile.private;
+        let (x, y) = point.unwrap_or_else(|| {
+            let mut r = RECT::default();
+            unsafe {
+                GetClientRect(hwnd, &mut r);
+            }
+            (r.right - 8, 80)
+        });
+        self.popup.hide();
+        self.dirty = true;
+        if private
+            && matches!(
+                a,
+                Import
+                    | Bookmark
+                    | BookmarkGroup
+                    | Bookmarks
+                    | History
+                    | Extensions
+                    | Profiles
+                    | Translate
+                    | SignIn
+            )
+        {
+            dialog::info(
+                hwnd,
+                "Private browsing",
+                "This feature is available in a regular Astra window.",
+            );
+            return Ok(());
+        }
+        if matches!(a, CloseRight | CloseOthers) {
+            return self.request_close(wid, Operation::Neighbors(id, a == CloseRight));
+        }
+        if a == Menu {
+            let reddit_commands = reddit::commands(&url);
+            if let Some(action) = ui::menu::main_menu(
+                hwnd,
+                (x, y),
+                w,
+                &self.state.settings,
+                private,
+                &reddit_commands,
+                self.env
+                    .as_ref()
+                    .is_some_and(Environment::runtime_update_pending),
+            ) {
+                return self.action(wid, action, None, None);
+            }
+            return Ok(());
+        }
+        if let TabMenu(tab) = a {
+            if let Some(t) = self.state.session.tab(tab) {
+                let preview = !private
+                    && self.state.settings.tab_previews
+                    && !t.url.is_empty()
+                    && w.active != tab
+                    && w.split != Some(tab);
+                if let Some(action) =
+                    ui::menu::tab_menu(hwnd, x, y, t, w.split == Some(tab), preview)
+                {
+                    if action == PreviewTab {
+                        if preview {
+                            f.show_preview(tab);
+                        }
+                        return Ok(());
+                    }
+                    return self.action(wid, action, Some(tab), None);
+                }
+            }
+            return Ok(());
+        }
+        if matches!(
+            a,
+            NextTab
+                | PrevTab
+                | SelectIndex(_)
+                | Select(_)
+                | Pin
+                | Duplicate
+                | CloseRight
+                | CloseOthers
+                | KeepAwake
+                | Detach
+                | Group
+                | Ungroup
+                | ToggleGroup(_)
+                | Workspace
+                | Organize
+                | MoveLeft
+                | MoveRight
+                | Split
+                | Mute
+                | MuteSite
+        ) {
+            tab_commands::run(hwnd, &mut self.state, wid, id, a);
+            if matches!(a, KeepAwake | Pin) {
+                if let (Some(live), Some(tab)) =
+                    (self.live.get_mut(&id), self.state.session.tab_mut(id))
+                {
+                    if tab.keep_awake || tab.pinned {
+                        live.cancel_sleep(tab);
+                    }
+                }
+            }
+            if !previously_split && matches!(a, NextTab | PrevTab | SelectIndex(_) | Select(_)) {
+                self.maybe_auto_float(wid, previously_active);
+            }
+            self.sync()?;
+            if matches!(a, NextTab | PrevTab | SelectIndex(_) | Select(_)) {
+                self.focus_view(wid);
+            }
+            return Ok(());
+        }
+        match a {
+            Reddit(command) => {
+                if id != previously_active {
+                    return Ok(());
+                }
+                if let Some(destination) = reddit::destination(&url, command) {
+                    return self.go(wid, destination.as_str());
+                }
+                return Ok(());
+            }
+            SignIn => {
+                if let Some(tab) = signin::show(hwnd, &mut self.state, wid) {
+                    self.state.session.select(tab);
+                    if let Some(dest) = self
+                        .state
+                        .session
+                        .window_for_tab(tab)
+                        .and_then(|w| self.frames.get(&w))
+                    {
+                        unsafe {
+                            SetForegroundWindow(dest.hwnd);
+                        }
+                    }
+                }
+            }
+            Streaming => streaming::open(hwnd, &mut self.state.session, wid),
+            Float => self.float_tab(wid, id, false)?,
+            Pip => {
+                if let Some(live) = self.live.get(&id) {
+                    toggle_page_pip(hwnd, &live.view.core);
+                } else {
+                    dialog::info(
+                        hwnd,
+                        "Picture-in-picture",
+                        "Open or wake the tab and start a video to use picture-in-picture.",
+                    );
+                }
+            }
+            NewTab => {
+                self.state.session.new_tab(wid, String::new(), true);
+                if !previously_split {
+                    self.maybe_auto_float(wid, previously_active);
+                }
+                self.sync()?;
+                self.frames[&wid].focus_address();
+                return Ok(());
+            }
+            NewWindow => {
+                let new = self.state.session.new_window(String::new());
+                self.sync()?;
+                self.frames[&new].focus_address();
+                return Ok(());
+            }
+            PrivateWindow => self.profile.spawn(&self.profile.name, true)?,
+            Reopen => {
+                self.state.session.reopen(wid);
+            }
+            ReopenWindow => {
+                self.state.session.reopen_window();
+            }
+            CloseTab | Close(_) => {
+                let tab = if let Close(t) = a { t } else { id };
+                return self.request_close(wid, Operation::Tab(tab));
+            }
+            FocusControls | FocusControlsBack => {
+                if f.fullscreen {
+                    self.frames.get_mut(&wid).unwrap().toggle_fullscreen();
+                    self.sync()?;
+                }
+                match self.frames[&wid].keyboard(VK_F6, a == FocusControlsBack, false) {
+                    frame::keyboard::Result::Content => self.focus_view(wid),
+                    frame::keyboard::Result::Unhandled => self.frames[&wid].focus_address(),
+                    frame::keyboard::Result::Handled => {}
+                }
+                return Ok(());
+            }
+            FocusAddress => {
+                if f.fullscreen {
+                    self.frames.get_mut(&wid).unwrap().toggle_fullscreen();
+                    self.sync()?;
+                }
+                self.frames[&wid].focus_address();
+                return Ok(());
+            }
+            Navigate => return self.go(wid, &f.text()),
+            PasteGo => {
+                if let Some(input) = platform::paste(hwnd) {
+                    return self.go(wid, &input);
+                }
+            }
+            CopyClean => {
+                if !url.is_empty() && !platform::copy(hwnd, &navigation::clean(&url)) {
+                    return Err("The clipboard is unavailable.".into());
+                }
+            }
+            External => {
+                if !url.is_empty()
+                    && (!private
+                        || dialog::confirm(
+                            hwnd,
+                            "Leave private browsing?",
+                            "The default browser may record this address in its normal history.",
+                        ))
+                    && !platform::open_external(hwnd, &url)
+                {
+                    return Err("The system could not open this page.".into());
+                }
+            }
+            Quick(i) => {
+                if let Some((_, url)) = ui::home::LINKS.get(i) {
+                    return self.go(wid, url);
+                }
+            }
+            Home => {
+                if !self.state.settings.home.is_empty() {
+                    return self.go(wid, &self.state.settings.home.clone());
+                }
+                return self.request_close(wid, Operation::Home(id));
+            }
+            Bookmark | Bookmarks | BookmarkGroup | History | SearchTabs | Duplicates => {
+                if let Some(tab) = library::show(hwnd, &mut self.state, wid, a) {
+                    self.state.session.select(tab);
+                    if let Some(dest) = self
+                        .state
+                        .session
+                        .window_for_tab(tab)
+                        .and_then(|d| self.frames.get(&d))
+                    {
+                        unsafe {
+                            SetForegroundWindow(dest.hwnd);
+                        }
+                    }
+                }
+            }
+            Profiles => {
+                let mut names = self.profile.list();
+                names.retain(|n| !n.eq_ignore_ascii_case(&self.profile.name));
+                names.insert(0, "Create a new profile…".into());
+                if let Some(i) =
+                    dialog::pick(hwnd, &format!("Profiles · {}", self.profile.name), &names)
+                {
+                    if i == 0 {
+                        if let Some(n) =
+                            dialog::ask(hwnd, "New profile", "Choose a local profile name.", "")
+                        {
+                            self.profile.create(&n)?;
+                            self.profile.spawn(&n, false)?;
+                        }
+                    } else {
+                        self.profile.spawn(&names[i], false)?
+                    }
+                }
+            }
+            Import => self.import(wid, hwnd)?,
+            Settings => {
+                let old_theme = self.state.settings.theme.clone();
+                let old_page_theme = self.state.settings.page_theme;
+                let follow = settings::edit(hwnd, &mut self.state.settings);
+                self.cache_policy();
+                let s = &self.state.settings;
+                // A controller can still be in flight when no view is live.
+                if let Some(environment) = &self.env {
+                    environment.refresh_preferences(self.profile.private, s);
+                }
+                let mut filter_failed = false;
+                for l in self.live.values() {
+                    filter_failed |= l.view.update_preferences(s).is_err();
+                    let _ = privacy::set_tracking(&l.view.core, &s.tracking);
+                }
+                if s.page_theme != old_page_theme
+                    || (s.page_theme == PageTheme::MatchBrowser && s.theme != old_theme)
+                {
+                    self.update_page_theme(hwnd);
+                }
+                if filter_failed {
+                    dialog::info(hwnd, "Content filters", "Some tabs could not apply the updated rules. Their previous rules are still active. Close and reopen those tabs to retry.");
+                }
+                if let Some(next) = follow {
+                    queue(Msg::Act(wid, next));
+                }
+            }
+            Vertical => self.state.settings.vertical = !self.state.settings.vertical,
+            CollapseSidebar => self.state.settings.collapsed = !self.state.settings.collapsed,
+            Compact => self.state.settings.compact = !self.state.settings.compact,
+            ToggleTheme => {
+                self.state.settings.theme = if ui::dark(&self.state.settings) {
+                    "light"
+                } else {
+                    "dark"
+                }
+                .into();
+                if self.state.settings.page_theme == PageTheme::MatchBrowser {
+                    self.update_page_theme(hwnd);
+                }
+            }
+            Fullscreen => self.frames.get_mut(&wid).unwrap().toggle_fullscreen(),
+            Topmost => self.frames.get_mut(&wid).unwrap().toggle_topmost(),
+            Escape => {
+                if f.fullscreen {
+                    self.frames.get_mut(&wid).unwrap().toggle_fullscreen();
+                } else if unsafe { GetFocus() } == f.edit {
+                    f.set_text(&url);
+                    self.focus_view(wid);
+                } else if let Some(l) = self.live.get(&id) {
+                    let _ = tools::stop_find(&l.view.core);
+                    if self.state.session.tab(id).is_some_and(|t| t.loading) {
+                        unsafe {
+                            let _ = l.view.core.Stop();
+                        }
+                    }
+                }
+            }
+            About => about_astra(hwnd, self.env.as_ref()),
+            Help => dialog::info(
+                hwnd,
+                "Astra keyboard shortcuts",
+                &model::shortcuts::help_for(&self.state.settings),
+            ),
+            LeanStreaming => {
+                let s = &mut self.state.settings;
+                if !s.lean_streaming && !dialog::confirm(hwnd,"Lean streaming",
+                    "Skip YouTube recommendation images and Twitch preview artwork on player pages? Some images will be blank. This also defers loading extra startup tabs and asks quiet background pages to use less RAM sooner.\n\nStream quality is unchanged. Reload an open page to see the full effect.") {
+                    return Ok(());
+                }
+                s.lean_streaming = !s.lean_streaming;
+                self.dirty = true;
+                if let Some(environment) = &self.env {
+                    environment.refresh_preferences(self.profile.private, s);
+                }
+                let mut failed = false;
+                for live in self.live.values() {
+                    failed |= live.view.update_preferences(s).is_err();
+                }
+                if failed {
+                    dialog::info(hwnd,"Lean streaming","Some tabs kept their previous settings. Close and reopen those tabs to retry.");
+                }
+                self.cache_policy();
+            }
+            FreeMemory => self.free_memory(),
+            GpuMemory => self.gpu_memory(hwnd, id),
+            TaskManager => {
+                use task_ui::{TabActivity, TabStatus};
+                let details = self
+                    .state
+                    .session
+                    .windows
+                    .iter()
+                    .flat_map(|w| w.tabs.iter())
+                    .map(|t| {
+                        let live = self.live.get(&t.id);
+                        let activity = match live {
+                            None if self.creating.contains_key(&t.id) => TabActivity::Restoring,
+                            None if t.url.is_empty() => TabActivity::StartPage,
+                            None => TabActivity::Unloaded,
+                            Some(l) if l.hidden.is_none() => TabActivity::Foreground,
+                            Some(_) if t.sleeping => TabActivity::Suspended,
+                            Some(l) if l.low => TabActivity::LowMemory,
+                            Some(l)
+                                if t.audio
+                                    || l.inspecting
+                                    || t.keep_awake
+                                    || engine::downloads::active(t.id) =>
+                            {
+                                TabActivity::ActiveBackground
+                            }
+                            Some(l)
+                                if l.hidden.is_some_and(|at| {
+                                    model::lifecycle::low_memory_after(
+                                        &self.state.settings,
+                                        self.pressure,
+                                    )
+                                    .is_some_and(|age| at.elapsed() >= age / 2)
+                                }) =>
+                            {
+                                TabActivity::Idle
+                            }
+                            Some(_) => TabActivity::Background,
+                        };
+                        (
+                            t.id,
+                            TabStatus {
+                                activity,
+                                hidden_since: live.and_then(|l| l.hidden),
+                                view: live.map(|l| &l.view.core),
+                            },
+                        )
+                    })
+                    .collect();
+                if let Some((tab, action)) = task_ui::show(
+                    hwnd,
+                    previously_active,
+                    self.env.as_ref().map(|v| &v.raw),
+                    &self.state,
+                    &details,
+                    self.trend.description(),
+                ) {
+                    if let Some(w) = self.state.session.window_for_tab(tab) {
+                        return self.action(w, action, Some(tab), None);
+                    }
+                }
+            }
+            Sleep => self.probe(id, true),
+            Wake => {
+                self.state.session.select(id);
+            }
+            Exit => return self.request_close(wid, Operation::Exit),
+            ZoomIn | ZoomOut | ZoomReset => {
+                let origin = navigation::origin(&url);
+                self.state.settings.adjust_zoom(origin, a);
+            }
+            PageAppearance => self.choose_page_appearance(id, hwnd, &url),
+            Reload | HardReload if !self.live.contains_key(&id) => {
+                if let Some(t) = self.state.session.tab_mut(id) {
+                    t.failed = false;
+                    self.engine_failed = false;
+                    if !t.url.is_empty() && !self.eager.contains(&id) {
+                        self.eager.push_back(id);
+                    }
+                }
+            }
+            Translate => translation::open(hwnd, self.live.get(&id).map(|l| &l.view.core)),
+            ClearData | Extensions => return self.request_profile_tool(wid, a),
+            Downloads => self.open_downloads(w, hwnd, id)?,
+            Media => return self.media_controls(wid, hwnd, id),
+            _ => {
+                if matches!(a, Reload | HardReload | DevTools) {
+                    if let (Some(live), Some(tab)) =
+                        (self.live.get_mut(&id), self.state.session.tab_mut(id))
+                    {
+                        live.cancel_sleep(tab);
+                    }
+                }
+                let Some(l) = self.live.get(&id) else {
+                    match a {
+                        Find | FindNext | FindPrevious => dialog::info(
+                            hwnd,
+                            "Find in page",
+                            "Open a web page to search its contents.",
+                        ),
+                        Print | PrintSystemDialog => {
+                            dialog::info(hwnd, "Print", "Open a web page to print it.")
+                        }
+                        PrintToPdf => {
+                            dialog::info(hwnd, "Print to PDF", "Open a web page to print it.")
+                        }
+                        _ => {}
+                    }
+                    return Ok(());
+                };
+                let c = &l.view.core;
+                match a {
+                    Back => unsafe {
+                        let _ = c.GoBack();
+                    },
+                    Forward => unsafe {
+                        let _ = c.GoForward();
+                    },
+                    Stop => unsafe {
+                        let _ = c.Stop();
+                    },
+                    Reload => unsafe { check(c.Reload())? },
+                    DevTools => {
+                        unsafe { check(c.OpenDevToolsWindow())? };
+                        // WebView2 supplies no reliable DevTools-closed signal.
+                        if let Some(live) = self.live.get_mut(&id) {
+                            live.inspecting = true;
+                        }
+                    }
+                    Find | FindNext | FindPrevious => {
+                        let complete = move |result: windows::core::Result<()>| {
+                            if let Err(error) = result {
+                                note(
+                                    hwnd,
+                                    "Find in page",
+                                    format!(
+                                        "WebView2 could not search this page. ({})",
+                                        error.code()
+                                    ),
+                                );
+                            }
+                        };
+                        let started = if a == Find {
+                            tools::find_with_completion(c, "", complete)
+                        } else {
+                            tools::find_match(c, a == FindPrevious, complete)
+                        };
+                        complete(started);
+                    }
+                    HardReload => check(tools::hard_reload(c))?,
+                    Print | PrintSystemDialog => {
+                        let (title, result) = if a == Print {
+                            ("Print preview", tools::print(c))
+                        } else {
+                            ("Print using system dialog", tools::print_system_dialog(c))
+                        };
+                        if let Err(error) = result {
+                            note(
+                                hwnd,
+                                title,
+                                format!(
+                                    "WebView2 could not open the print dialog for this page. ({})",
+                                    error.code()
+                                ),
+                            );
+                        }
+                    }
+                    PrintToPdf => {
+                        let complete = move |result: Result<(), String>| {
+                            if let Err(reason) = result {
+                                note(hwnd, "Print to PDF", reason);
+                            }
+                        };
+                        complete(tools::print_to_pdf(c, || dialog::save_pdf(hwnd), complete));
+                    }
+                    SavePage => tools::save(c, move |result| {
+                        if let Err(reason) = result {
+                            note(hwnd, "Save page", reason)
+                        }
+                    }),
+                    PlayPause => media::command(c, media::Command::PlayPause),
+                    Play => media::command(c, media::Command::Play),
+                    Pause => media::command(c, media::Command::Pause),
+                    SeekForward => media::command(c, media::Command::SeekForward),
+                    SeekBack => media::command(c, media::Command::SeekBack),
+                    PlaybackStats => {
+                        if let Some(document) = l.view.document_stamp() {
+                            playback_statistics(hwnd, c, document);
+                        }
+                    }
+                    ImageZoomIn | ImageZoomOut | ImageZoomReset => {
+                        use engine::image_zoom::{zoom, ZoomAction};
+                        let mode = match a {
+                            ImageZoomIn => ZoomAction::In,
+                            ImageZoomOut => ZoomAction::Out,
+                            _ => ZoomAction::Reset,
+                        };
+                        zoom(c, mode, move |message| {
+                            if !message.starts_with("Image zoom ")
+                                || message.contains("unavailable")
+                            {
+                                note(hwnd, "Image zoom", message);
+                            }
+                        });
+                    }
+                    Reader => check(tools::reader(c, move |text| note(hwnd, "Reader", text)))?,
+                    Screenshot => {
+                        if let Some(path) = dialog::save_png(hwnd) {
+                            check(tools::screenshot(c, &path, move |ok| {
+                                if !ok {
+                                    note(
+                                        hwnd,
+                                        "Screenshot",
+                                        "Could not save this page as PNG.".into(),
+                                    )
+                                }
+                            }))?
+                        }
+                    }
+                    SiteInfo => {
+                        let origin = navigation::origin(&url);
+                        let blocked = l
+                            .view
+                            .screen_share_control_available()
+                            .then(|| self.state.settings.blocked_screen_share.contains(&origin));
+                        site_ui::show(
+                            hwnd,
+                            c,
+                            &url,
+                            post(),
+                            blocked,
+                            Rc::new(move |block| queue(Msg::ScreenShare(origin.clone(), block))),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.sync()
+    }
+    fn import(&mut self, wid: u64, hwnd: HWND) -> Result<(), String> {
+        let Some(store) = &self.store else {
+            return Ok(());
+        };
+        let Some(decision) = wizard::run(hwnd, &self.state, &self.profile) else {
+            return Ok(());
+        };
+        match decision {
+            wizard::Decision::Merge(request) => {
+                import_adapter::check_window_capacity(
+                    self.state.session.windows.len(),
+                    request.plan.windows.len(),
+                )?;
+                let mut next = self.state.clone();
+                let report = import_adapter::apply(&mut next, request);
+                if next != self.state {
+                    store.commit_import(&self.state, &next)?;
+                    self.state = next;
+                }
+                wizard::report(hwnd, &report);
+            }
+            wizard::Decision::Rollback => return self.request_close(wid, Operation::Rollback),
+            wizard::Decision::New(name, request) => {
+                let report = import_adapter::apply_to_new_profile(&self.profile, &name, request)?;
+                let launch = self.profile.spawn(&name, false);
+                wizard::report(hwnd, &report);
+                if let Err(error) = launch {
+                    dialog::info(
+                        hwnd,
+                        "Imported profile saved",
+                        &format!("Open {name} from the Profiles menu.\n\n{error}"),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+}

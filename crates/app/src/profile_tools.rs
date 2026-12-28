@@ -1,0 +1,114 @@
+//! Profile actions that need WebView2 even when the only tab is the native start page.
+//! Consent and disabled-extension inventory do not require a controller.
+use super::*;
+
+#[derive(Clone, Copy)]
+pub(super) struct Request {
+    window: u64,
+    action: Action,
+    pub(super) generation: Option<u64>,
+}
+
+impl App {
+    pub(super) fn request_profile_tool(
+        &mut self,
+        window: u64,
+        action: Action,
+    ) -> Result<(), String> {
+        let hwnd = self.frames[&window].hwnd;
+        if action == Action::Extensions && !self.extensions {
+            extension_ui::disabled(hwnd, &self.state.inventory, post());
+            return Ok(());
+        }
+        if self.profile_tool.is_some() {
+            return Err("Astra is opening a profile tool. Try again in a moment.".into());
+        }
+        if action == Action::ClearData
+            && !dialog::confirm(
+                hwnd,
+                "Clear browsing data",
+                concat!(
+                    "Clear this profile's history, cookies, website storage, cache, download history, ",
+                    "recently closed tabs and recovery backups?\n\n",
+                    "This signs you out of websites. Bookmarks and open tabs remain."
+                ),
+            )
+        {
+            return Ok(());
+        }
+        let request = Request {
+            window,
+            action,
+            generation: None,
+        };
+        if let Some(live) = self.live.values().next() {
+            self.run_profile_tool(request, &live.view.core, None);
+            return Ok(());
+        }
+        self.engine_failed = false;
+        self.profile_tool = Some(request);
+        self.sync()
+    }
+
+    pub(super) fn start_profile_tool(&mut self) -> Result<(), String> {
+        let Some(request) = self
+            .profile_tool
+            .as_mut()
+            .filter(|r| r.generation.is_none())
+        else {
+            return Ok(());
+        };
+        let Some(frame) = self.frames.get(&request.window) else {
+            self.profile_tool = None;
+            return Ok(());
+        };
+        let Some(env) = &self.env else {
+            return Ok(());
+        };
+        self.serial += 1;
+        request.generation = Some(self.serial);
+        // This controller is never navigated or inserted into the session.
+        if env
+            .create(
+                frame.hwnd as isize,
+                0,
+                self.profile.private,
+                &self.state.settings,
+                send(self.serial),
+            )
+            .is_err()
+        {
+            self.profile_tool = None;
+            return Err("WebView2 could not open the profile tool.".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish_profile_tool(&self, request: Request, view: View) {
+        let core = view.core.clone();
+        self.run_profile_tool(request, &core, Some(view));
+    }
+
+    fn run_profile_tool(&self, request: Request, core: &ICoreWebView2, temporary: Option<View>) {
+        let wid = request.window;
+        let Some(frame) = self.frames.get(&wid) else {
+            return;
+        };
+        if request.action == Action::ClearData {
+            engine::privacy::clear(core, move |ok| {
+                // Close the temporary controller after the COM callback returns.
+                if let Some(view) = temporary {
+                    queue(Msg::Exec(Box::new(move || drop(view))));
+                }
+                queue(Msg::Cleared(wid, ok));
+            });
+        } else {
+            // The manager retains its dispatch function across asynchronous operations.
+            let dispatch: Post = Rc::new(move |task| {
+                let _keep_alive = &temporary;
+                queue(Msg::Exec(task));
+            });
+            extension_ui::show(frame.hwnd, core, &self.state.inventory, dispatch);
+        }
+    }
+}

@@ -1,0 +1,1426 @@
+use super::{home, icons, px, rect, Layout};
+use model::{Action, Settings, Tab, Window};
+use std::{
+    cell::{OnceCell, RefCell},
+    mem::size_of,
+    ptr::null_mut,
+};
+use windows_sys::{
+    core::w,
+    Win32::{
+        Foundation::{HWND, POINT, RECT},
+        Graphics::Gdi::*,
+        System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD},
+        UI::{
+            Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
+            WindowsAndMessaging::{
+                IsZoomed, SystemParametersInfoW, HTCLOSE, HTMAXBUTTON, HTMINBUTTON,
+                SPI_GETHIGHCONTRAST,
+            },
+        },
+    },
+};
+
+// Colors in the model and palette are 0xRRGGBB. Win32 uses 0xBBGGRR.
+fn rgb(c: u32) -> u32 {
+    (c & 0xff00) | ((c & 0xff) << 16) | ((c >> 16) & 0xff)
+}
+
+fn blend(a: u32, b: u32, percent: u32) -> u32 {
+    let channel = |shift: u32| {
+        ((((a >> shift) & 255) * (100 - percent) + ((b >> shift) & 255) * percent) / 100) << shift
+    };
+    channel(16) | channel(8) | channel(0)
+}
+
+fn contrast() -> bool {
+    let mut info = HIGHCONTRASTW {
+        cbSize: size_of::<HIGHCONTRASTW>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            info.cbSize,
+            (&mut info as *mut HIGHCONTRASTW).cast(),
+            0,
+        ) != 0
+            && info.dwFlags & HCF_HIGHCONTRASTON != 0
+    }
+}
+
+pub fn dark(s: &Settings) -> bool {
+    resolve_dark(s, contrast())
+}
+
+fn resolve_dark(s: &Settings, high: bool) -> bool {
+    if high {
+        let color = unsafe { GetSysColor(COLOR_WINDOW) };
+        return ((color & 255) * 114 + ((color >> 8) & 255) * 587 + ((color >> 16) & 255) * 299)
+            < 128000;
+    }
+    if s.theme.eq_ignore_ascii_case("dark") {
+        return true;
+    }
+    if s.theme.eq_ignore_ascii_case("light") {
+        return false;
+    }
+    let mut enabled = 1u32;
+    let mut n = 4;
+    unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            null_mut(),
+            (&mut enabled as *mut u32).cast(),
+            &mut n,
+        ) == 0
+            && enabled == 0
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Palette {
+    dark: bool,
+    high: bool,
+    tray: u32,
+    surface: u32,
+    field: u32,
+    ink: u32,
+    sub: u32,
+    edge: u32,
+    accent: u32,
+    hover: u32,
+    hover_text: u32,
+}
+
+impl Palette {
+    fn new(s: &Settings, private: bool) -> Self {
+        let high = contrast();
+        let dark = resolve_dark(s, high);
+        if high {
+            let system = |index| rgb(unsafe { GetSysColor(index) });
+            let bg = system(COLOR_WINDOW);
+            let fg = system(COLOR_WINDOWTEXT);
+            return Self {
+                dark,
+                high: true,
+                tray: bg,
+                surface: bg,
+                field: bg,
+                ink: fg,
+                sub: fg,
+                edge: fg,
+                accent: system(COLOR_HIGHLIGHT),
+                hover: system(COLOR_HIGHLIGHT),
+                hover_text: system(COLOR_HIGHLIGHTTEXT),
+            };
+        }
+        let accent = if private { 0x8150C9 } else { s.accent };
+        if dark {
+            Self {
+                dark,
+                high: false,
+                tray: if private { 0x251C35 } else { 0x161922 },
+                surface: 0x222631,
+                field: 0x151922,
+                ink: 0xF2F4FB,
+                sub: 0xAFB9CE,
+                edge: 0x383E4E,
+                accent: blend(accent, 0xFFFFFF, 41),
+                hover: 0x363D4C,
+                hover_text: 0xFFFFFF,
+            }
+        } else {
+            Self {
+                dark,
+                high: false,
+                tray: if private { 0xEEE7F9 } else { 0xE8ECF4 },
+                surface: 0xF8F9FC,
+                field: 0xFFFFFF,
+                ink: 0x1B2436,
+                sub: 0x536079,
+                edge: 0xD5DBE7,
+                accent,
+                hover: 0xDCE3F0,
+                hover_text: 0x111A2A,
+            }
+        }
+    }
+}
+
+/// Foreground and background COLORREFs for WM_CTLCOLOREDIT.
+pub fn address_colors(s: &Settings) -> (u32, u32) {
+    let p = Palette::new(s, false);
+    (rgb(p.ink), rgb(p.field))
+}
+
+// These cues describe the active tab's address. The site dialog obtains
+// connection and certificate details from WebView2 on demand.
+#[derive(Debug, PartialEq, Eq)]
+enum SiteCue {
+    NewTab,
+    Unknown,
+    Failed,
+    Http,
+    CheckHost,
+    Https,
+}
+
+fn site_cue(tab: Option<&Tab>) -> (SiteCue, Option<url::Url>) {
+    let Some(tab) = tab.filter(|tab| !tab.url.is_empty()) else {
+        return (SiteCue::NewTab, None);
+    };
+    let Some(url) = model::navigation::web_url(&tab.url) else {
+        return (SiteCue::Unknown, None);
+    };
+    let host = url.host_str().unwrap_or_default();
+    // Never display only a prefix of an overlong, potentially misleading host.
+    if host.len() > 254 {
+        return (SiteCue::Unknown, None);
+    }
+    let cue = if tab.failed {
+        SiteCue::Failed
+    } else if url.scheme() == "http" {
+        SiteCue::Http
+    } else if host.split('.').any(|label| label.starts_with("xn--"))
+        || tab.url.split_once("://").is_some_and(|(_, rest)| {
+            let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+            !authority.is_ascii() || authority.contains('%')
+        })
+    {
+        SiteCue::CheckHost
+    } else {
+        SiteCue::Https
+    };
+    (cue, Some(url))
+}
+
+pub fn site_tooltip(tab: Option<&Tab>) -> String {
+    let (cue, url) = site_cue(tab);
+    let details = match cue {
+        SiteCue::NewTab => return "New tab · No site connection".into(),
+        SiteCue::Unknown => {
+            return "Cannot identify this site. Avoid entering sensitive information.".into();
+        }
+        SiteCue::Failed => "Page failed to load. Connection details may be unavailable.",
+        SiteCue::Http => "HTTP is unencrypted. Avoid entering passwords or payment details.",
+        SiteCue::CheckHost => {
+            "Check the spelling of this encoded domain before sharing information."
+        }
+        SiteCue::Https => "HTTPS address. Open site information to check the connection.",
+    };
+    // Never include the page title, credentials, path, query or fragment.
+    let origin = url.as_ref().map_or("", |u| &u[..url::Position::BeforePath]);
+    format!("{details}\r\n{origin}")
+}
+
+fn inset(r: RECT, x: i32, y: i32) -> RECT {
+    rect(r.left + x, r.top + y, r.right - x, r.bottom - y)
+}
+fn overlaps(a: RECT, b: RECT) -> bool {
+    a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabDormancy {
+    Sleeping,
+    Unloaded,
+}
+
+impl TabDormancy {
+    pub fn of(tab: &Tab) -> Option<Self> {
+        if tab.failed || tab.loading {
+            None
+        } else if tab.discarded {
+            Some(Self::Unloaded)
+        } else if tab.sleeping {
+            Some(Self::Sleeping)
+        } else {
+            None
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Sleeping => "Sleeping",
+            Self::Unloaded => "Unloaded",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Sleeping => "Sleeping · resumes when selected",
+            Self::Unloaded => "Unloaded · reloads when selected",
+        }
+    }
+}
+
+fn dormancy_label_left(title_left: i32, right: i32, dpi: u32) -> Option<i32> {
+    let left = right - px(56, dpi);
+    // Leave space for the title and a gap before the label.
+    (left - title_left >= px(56, dpi)).then_some(left)
+}
+
+struct ChromeState<'a> {
+    window: &'a Window,
+    hover: Option<Action>,
+    hover_level: &'a dyn Fn(Action) -> u32,
+    private: bool,
+    focused: bool,
+    focus_level: u32,
+}
+
+enum Face {
+    Body,
+    Strong,
+    Small,
+    Icon,
+    Mini,
+}
+
+// Share lazily-created fonts across the regions of this WM_PAINT only.
+// Every Canvas restores its DC before the handles are released.
+struct PaintResources {
+    fonts: [OnceCell<HFONT>; 5],
+    text: RefCell<[u16; 512]>,
+    buffer_dc: OnceCell<HDC>,
+}
+
+impl PaintResources {
+    fn font(&self, face: Face, dpi: u32) -> HFONT {
+        let (size, weight, family) = match face {
+            Face::Body => (13, 400, w!("Segoe UI")),
+            Face::Strong => (13, 600, w!("Segoe UI Semibold")),
+            Face::Small => (11, 600, w!("Segoe UI Semibold")),
+            Face::Icon => (16, 400, w!("Segoe Fluent Icons")),
+            Face::Mini => (12, 400, w!("Segoe Fluent Icons")),
+        };
+        *self.fonts[face as usize].get_or_init(|| unsafe {
+            CreateFontW(
+                -px(size, dpi),
+                0,
+                0,
+                0,
+                weight,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET.into(),
+                0,
+                0,
+                CLEARTYPE_QUALITY.into(),
+                DEFAULT_PITCH.into(),
+                family,
+            )
+        })
+    }
+}
+
+impl Drop for PaintResources {
+    fn drop(&mut self) {
+        if let Some(&dc) = self.buffer_dc.get().filter(|dc| !dc.is_null()) {
+            unsafe { DeleteDC(dc) };
+        }
+        for &font in self.fonts.iter().filter_map(OnceCell::get) {
+            if !font.is_null() {
+                unsafe { DeleteObject(font) };
+            }
+        }
+    }
+}
+
+struct Canvas<'a> {
+    dc: HDC,
+    dpi: u32,
+    colors: Palette,
+    saved: i32,
+    resources: &'a PaintResources,
+    dirty: RECT,
+}
+
+impl Drop for Canvas<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            RestoreDC(self.dc, self.saved);
+        }
+    }
+}
+
+impl<'a> Canvas<'a> {
+    unsafe fn new(
+        dc: HDC,
+        dpi: u32,
+        colors: Palette,
+        resources: &'a PaintResources,
+        dirty: RECT,
+    ) -> Option<Self> {
+        let saved = SaveDC(dc);
+        if saved == 0 {
+            return None;
+        }
+        SetBkMode(dc, TRANSPARENT as i32);
+        SelectObject(dc, GetStockObject(DC_BRUSH));
+        SelectObject(dc, GetStockObject(NULL_PEN));
+        Some(Self {
+            dc,
+            dpi,
+            colors,
+            saved,
+            resources,
+            dirty,
+        })
+    }
+    fn d(&self, dip: i32) -> i32 {
+        px(dip, self.dpi)
+    }
+    fn fill(&self, r: RECT, color: u32) {
+        if !overlaps(r, self.dirty) {
+            return;
+        }
+        unsafe {
+            SetDCBrushColor(self.dc, rgb(color));
+            FillRect(self.dc, &r, GetStockObject(DC_BRUSH));
+        }
+    }
+    fn rounded(&self, r: RECT, radius: i32, color: u32) {
+        if r.right <= r.left || r.bottom <= r.top || !overlaps(r, self.dirty) {
+            return;
+        }
+        let diameter = self.d(radius * 2);
+        unsafe {
+            SetDCBrushColor(self.dc, rgb(color));
+            RoundRect(
+                self.dc, r.left, r.top, r.right, r.bottom, diameter, diameter,
+            );
+        }
+    }
+    fn label(&self, mut r: RECT, text: &str, face: Face, color: u32, center: bool) {
+        if r.right <= r.left || text.is_empty() || !overlaps(r, self.dirty) {
+            return;
+        }
+        // Bound work on page-provided titles and URLs.
+        let mut units = self.resources.text.borrow_mut();
+        let mut len = 0;
+        for (slot, unit) in units.iter_mut().zip(text.encode_utf16()) {
+            *slot = unit;
+            len += 1;
+        }
+        if len == units.len() && (0xd800..=0xdbff).contains(&units[len - 1]) {
+            len -= 1;
+        }
+        let flags = DT_NOPREFIX
+            | DT_VCENTER
+            | DT_SINGLELINE
+            | if center {
+                DT_CENTER
+            } else {
+                DT_LEFT | DT_END_ELLIPSIS
+            };
+        unsafe {
+            SelectObject(self.dc, self.resources.font(face, self.dpi));
+            SetTextColor(self.dc, rgb(color));
+            DrawTextW(self.dc, units.as_ptr(), len as i32, &mut r, flags);
+        }
+    }
+    fn glyph(&self, r: RECT, symbol: &str, color: u32, small: bool) {
+        self.label(
+            r,
+            symbol,
+            if small { Face::Mini } else { Face::Icon },
+            color,
+            true,
+        );
+    }
+
+    fn dormancy_mark(&self, r: RECT, state: TabDormancy, fg: u32, bg: u32) {
+        if !overlaps(r, self.dirty) {
+            return;
+        }
+        let size = self.d(22).min(r.right - r.left).min(r.bottom - r.top);
+        if size < 8 {
+            return;
+        }
+        let left = r.left + (r.right - r.left - size) / 2;
+        let top = r.top + (r.bottom - r.top - size) / 2;
+        let x = left + size / 2;
+        let y = top + size / 2;
+        // Scale the mark with its badge to keep a margin in icon-only tabs.
+        let d = |n: i32| (n * size + 11) / 22;
+        let badge = if self.colors.high {
+            bg
+        } else {
+            blend(bg, fg, 12)
+        };
+        self.rounded(rect(left, top, left + size, top + size), 6, badge);
+        match state {
+            TabDormancy::Sleeping => {
+                // Cut an offset oval out of the filled oval to make a crescent.
+                unsafe {
+                    SetDCBrushColor(self.dc, rgb(fg));
+                    Ellipse(self.dc, x - d(7), y - d(6), x + d(6), y + d(7));
+                    SetDCBrushColor(self.dc, rgb(badge));
+                    Ellipse(self.dc, x - d(2), y - d(8), x + d(8), y + d(4));
+                }
+            }
+            TabDormancy::Unloaded => {
+                let stem = d(2).max(1);
+                let point = |dx, dy| POINT {
+                    x: x + dx,
+                    y: y + dy,
+                };
+                let arrow = [
+                    point(-stem, -d(6)),
+                    point(stem, -d(6)),
+                    point(stem, -d(1)),
+                    point(d(5), -d(1)),
+                    point(0, d(3)),
+                    point(-d(5), -d(1)),
+                    point(-stem, -d(1)),
+                ];
+                unsafe {
+                    SetDCBrushColor(self.dc, rgb(fg));
+                    Polygon(self.dc, arrow.as_ptr(), arrow.len() as i32);
+                }
+                self.fill(rect(x - d(7), y + d(5), x + d(7), y + d(7)), fg);
+            }
+        }
+    }
+
+    fn caption_controls(&self, l: &Layout, hot: u32, pressed: u32, maximized: bool) {
+        let p = self.colors;
+        for (r, code) in l.controls {
+            let symbol = match code {
+                HTMINBUTTON => "\u{e921}",
+                HTMAXBUTTON if maximized => "\u{e923}",
+                HTMAXBUTTON => "\u{e922}",
+                HTCLOSE => "\u{e8bb}",
+                _ => continue,
+            };
+            let mut ink = p.ink;
+            if hot == code && (pressed == 0 || pressed == code) {
+                let close = code == HTCLOSE && !p.high;
+                let bg = if close { 0xC42B1C } else { p.hover };
+                ink = if close { 0xffffff } else { p.hover_text };
+                self.fill(
+                    r,
+                    if pressed == code && !p.high {
+                        blend(bg, ink, 12)
+                    } else {
+                        bg
+                    },
+                );
+            }
+            self.glyph(r, symbol, ink, true);
+        }
+    }
+
+    fn tab_background(&self, id: u64, w: &Window, horizontal: bool, hot: u32) -> u32 {
+        let p = self.colors;
+        if id == w.active {
+            if p.high {
+                p.hover
+            } else if horizontal {
+                p.surface
+            } else if p.dark {
+                blend(p.surface, p.accent, 12 + 7 * hot / 100)
+            } else {
+                p.field
+            }
+        } else {
+            let base = if Some(id) == w.split {
+                blend(p.tray, p.accent, 5)
+            } else {
+                p.tray
+            };
+            blend(base, p.hover, hot)
+        }
+    }
+
+    fn tab(
+        &self,
+        r: RECT,
+        tab: &Tab,
+        state: &ChromeState<'_>,
+        chip: Option<RECT>,
+        horizontal: bool,
+    ) {
+        let p = self.colors;
+        let d = |n| self.d(n);
+        let (w, hover, hover_level) = (state.window, state.hover, state.hover_level);
+        let active = tab.id == w.active;
+        let split = Some(tab.id) == w.split;
+        let hot = hover == Some(Action::Select(tab.id)) || hover == Some(Action::Close(tab.id));
+        let highlighted = (hot && !active) || (p.high && active);
+        let hot_level =
+            (hover_level(Action::Select(tab.id)) + hover_level(Action::Close(tab.id))).min(100);
+        let bg = self.tab_background(tab.id, w, horizontal, hot_level);
+        let fg = if highlighted {
+            p.hover_text
+        } else if active || split {
+            p.ink
+        } else {
+            p.sub
+        };
+        if active && horizontal {
+            // A single continuous surface joins the selected tab and the toolbar.
+            self.rounded(r, 10, bg);
+            self.fill(rect(r.left, r.bottom - d(11), r.right, r.bottom), bg);
+        } else if hot_level != 0 || active || split {
+            self.rounded(inset(r, 0, i32::from(horizontal) * d(2)), 8, bg);
+        }
+        let compact = r.right - r.left < d(88);
+        if let Some(group) = tab
+            .group
+            .and_then(|id| w.groups.iter().find(|g| g.id == id))
+        {
+            let color = if p.high {
+                fg
+            } else {
+                u32::from_str_radix(group.color.trim_start_matches('#'), 16).unwrap_or(p.accent)
+            };
+            self.rounded(
+                rect(r.left + d(7), r.bottom - d(2), r.right - d(7), r.bottom),
+                1,
+                color,
+            );
+            if let Some(c) = chip {
+                let fill = if p.high {
+                    bg
+                } else {
+                    blend(
+                        bg,
+                        color,
+                        19 + 16 * hover_level(Action::ToggleGroup(group.id)) / 100,
+                    )
+                };
+                self.rounded(c, 5, fill);
+                let arrow = if group.collapsed {
+                    "\u{e76c}"
+                } else {
+                    "\u{e70d}"
+                };
+                let mid = c.left + d(11);
+                self.glyph(rect(c.left, c.top, mid + d(11), c.bottom), arrow, fg, true);
+                self.label(
+                    rect(mid + d(9), c.top, c.right - d(4), c.bottom),
+                    &group.name,
+                    Face::Small,
+                    fg,
+                    false,
+                );
+            }
+        } else if !active && hot_level == 0 && !compact && r.top > 0 && r.left > d(48) {
+            self.fill(
+                rect(r.right - 1, r.top + d(8), r.right, r.bottom - d(8)),
+                p.edge,
+            );
+        }
+        let mut left = chip.map_or(r.left + d(5), |c| c.right + d(2));
+        let mut right = r.right - d(6);
+        let show_close = !tab.pinned && !compact;
+        if show_close {
+            right -= d(24);
+        }
+        let dormancy = TabDormancy::of(tab);
+        let dormancy_ink = if highlighted { fg } else { p.ink };
+        let lifecycle_status = tab.loading || tab.discarded || tab.sleeping;
+        let status = if tab.failed {
+            "\u{e7ba}"
+        } else if tab.loading {
+            "\u{e895}"
+        } else if tab.pinned {
+            "\u{e718}"
+        } else if tab.url.is_empty() {
+            "\u{e80f}"
+        } else {
+            "\u{e774}"
+        };
+        let audio = if tab.muted {
+            Some("\u{e74f}")
+        } else if tab.audio {
+            Some("\u{e767}")
+        } else {
+            None
+        };
+        let status_color = if p.high || highlighted {
+            fg
+        } else if tab.failed {
+            if p.dark {
+                0xFF997E
+            } else {
+                0xB93620
+            }
+        } else if active || tab.loading {
+            p.accent
+        } else {
+            fg
+        };
+        let show_site_icon = !tab.failed && !lifecycle_status;
+        let icon = |bounds| {
+            show_site_icon
+                && overlaps(bounds, self.dirty)
+                && !tab.url.is_empty()
+                && unsafe { icons::draw(self.dc, tab.id, bounds, d(16), bg) }
+        };
+        if compact {
+            let show_pin = if let Some(state) = dormancy {
+                self.dormancy_mark(r, state, dormancy_ink, bg);
+                r.right - r.left >= d(36)
+            } else if lifecycle_status {
+                self.glyph(r, status, status_color, false);
+                false
+            } else if let Some(audio) = audio {
+                self.glyph(r, audio, status_color, false);
+                false
+            } else if icon(r) || (show_site_icon && self.site_initial(r, tab, fg)) {
+                true
+            } else {
+                self.glyph(r, status, status_color, false);
+                false
+            };
+            if tab.pinned && show_pin {
+                self.rounded(
+                    rect(r.right - d(8), r.top + d(3), r.right - d(3), r.top + d(8)),
+                    3,
+                    status_color,
+                );
+            }
+            return;
+        }
+        if let Some(audio) = audio {
+            self.glyph(
+                rect(right - d(20), r.top, right, r.bottom),
+                audio,
+                status_color,
+                true,
+            );
+            right -= d(20);
+        }
+        if dormancy.is_some()
+            || right - left >= d(54)
+            || (lifecycle_status && right - left >= d(28))
+        {
+            let bounds = rect(left, r.top, (left + d(24)).min(right), r.bottom);
+            if let Some(state) = dormancy {
+                self.dormancy_mark(bounds, state, dormancy_ink, bg);
+                if tab.pinned {
+                    self.rounded(
+                        rect(
+                            bounds.right - d(4),
+                            r.top + d(3),
+                            bounds.right,
+                            r.top + d(7),
+                        ),
+                        2,
+                        dormancy_ink,
+                    );
+                }
+            } else if !icon(bounds) {
+                self.glyph(bounds, status, status_color, false);
+            } else if tab.pinned {
+                self.rounded(
+                    rect(
+                        bounds.right - d(5),
+                        r.top + d(3),
+                        bounds.right,
+                        r.top + d(8),
+                    ),
+                    3,
+                    status_color,
+                );
+            }
+            left += d(28);
+        }
+        if let Some(state) = dormancy {
+            if let Some(label_left) = dormancy_label_left(left, right, self.dpi) {
+                self.label(
+                    rect(label_left, r.top, right, r.bottom),
+                    state.label(),
+                    Face::Small,
+                    dormancy_ink,
+                    false,
+                );
+                right = label_left - d(6);
+            }
+        }
+        let title = if !tab.title.trim().is_empty() {
+            &tab.title
+        } else if tab.url.is_empty() {
+            "New tab"
+        } else {
+            &tab.url
+        };
+        self.label(
+            rect(left, r.top, right, r.bottom),
+            title,
+            if active { Face::Strong } else { Face::Body },
+            fg,
+            false,
+        );
+    }
+
+    // Use local site initials in icon-only layouts. There is no background
+    // favicon fetch, including for sleeping or restored tabs.
+    fn site_initial(&self, r: RECT, tab: &Tab, fg: u32) -> bool {
+        let Ok(url) = url::Url::parse(&tab.url) else {
+            return false;
+        };
+        let Some(host) = url.host_str() else {
+            return false;
+        };
+        let host = host.strip_prefix("www.").unwrap_or(host);
+        let Some(first) = host.chars().next() else {
+            return false;
+        };
+        let x = (r.left + r.right) / 2;
+        let y = (r.top + r.bottom) / 2;
+        let half = self.d(10);
+        let bounds = rect(x - half, y - half, x + half, y + half);
+        let ink = if self.colors.high {
+            fg
+        } else {
+            let tones = [0x395BD9, 0x006A7C, 0x7447A3, 0x9B4357, 0x216849, 0x665138];
+            let index = host.bytes().map(usize::from).sum::<usize>() % tones.len();
+            self.rounded(bounds, 6, tones[index]);
+            0xffffff
+        };
+        self.label(
+            bounds,
+            first.to_ascii_uppercase().encode_utf8(&mut [0; 4]),
+            Face::Strong,
+            ink,
+            true,
+        );
+        true
+    }
+
+    fn button(&self, r: RECT, action: Action, base: u32, state: &ChromeState<'_>, hidden: usize) {
+        let w = state.window;
+        let private = state.private;
+        let hot = state.hover == Some(action);
+        let hot_level = (state.hover_level)(action);
+        let p = self.colors;
+        let d = |n| self.d(n);
+        let wide = r.right - r.left >= d(86);
+        let mut label = "";
+        let mut mini = false;
+        let highlighted = hot || (action == Action::Split && w.split.is_some());
+        let mut color = if highlighted { p.hover_text } else { p.ink };
+        let icon = match action {
+            Action::Back => "\u{e72b}",
+            Action::Forward => "\u{e72a}",
+            Action::Home => "\u{e80f}",
+            Action::Reload => "\u{e72c}",
+            Action::Stop => "\u{e711}",
+            Action::Downloads => "\u{e896}",
+            Action::Menu => "\u{e712}",
+            Action::Split => "",
+            Action::Bookmark => "\u{e734}",
+            Action::Bookmarks => "\u{e728}",
+            Action::Extensions => "\u{ea86}",
+            Action::SearchTabs => "\u{e721}",
+            Action::Vertical => {
+                if wide {
+                    label = "Horizontal tabs";
+                }
+                "\u{e89f}"
+            }
+            Action::CollapseSidebar => "\u{e700}",
+            Action::Workspace => {
+                if wide {
+                    label = if private {
+                        "Private"
+                    } else if w.workspace.is_empty() {
+                        "Default"
+                    } else {
+                        &w.workspace
+                    };
+                }
+                if private {
+                    "\u{e72e}"
+                } else {
+                    "\u{e81e}"
+                }
+            }
+            Action::NewTab => {
+                if wide {
+                    label = "New tab";
+                }
+                "\u{e710}"
+            }
+            Action::Close(id) => {
+                mini = true;
+                if !hot {
+                    color = if p.high && id == w.active {
+                        p.hover_text
+                    } else {
+                        p.sub
+                    };
+                }
+                "\u{e711}"
+            }
+            Action::SiteInfo => {
+                let (cue, _) = site_cue(w.active_tab());
+                color = match cue {
+                    _ if p.high => color,
+                    SiteCue::Failed | SiteCue::Unknown => {
+                        if p.dark {
+                            0xFFA09B
+                        } else {
+                            0xAD211C
+                        }
+                    }
+                    SiteCue::Http | SiteCue::CheckHost => {
+                        if p.dark {
+                            0xFFCA72
+                        } else {
+                            0x884500
+                        }
+                    }
+                    _ if !hot => p.sub,
+                    _ => color,
+                };
+                match cue {
+                    SiteCue::NewTab => "\u{e721}",
+                    SiteCue::Https => "\u{e946}",
+                    _ => "\u{e7ba}",
+                }
+            }
+            _ => return,
+        };
+        let private_workspace = action == Action::Workspace && private && !p.high;
+        let base = if private_workspace {
+            blend(p.tray, p.accent, 18)
+        } else {
+            base
+        };
+        let amount = if action == Action::Split && w.split.is_some() {
+            100
+        } else {
+            hot_level
+        };
+        let background = blend(base, p.hover, amount);
+        if amount != 0 || private_workspace {
+            self.rounded(r, if mini { 5 } else { 7 }, background);
+        }
+        if action == Action::Split {
+            let x = (r.left + r.right) / 2;
+            let y = (r.top + r.bottom) / 2;
+            let outline = rect(x - d(8), y - d(7), x + d(8), y + d(7));
+            self.rounded(outline, 3, color);
+            let stroke = d(1).max(1);
+            self.rounded(inset(outline, stroke, stroke), 2, background);
+            self.fill(rect(x, outline.top, x + stroke, outline.bottom), color);
+        } else if label.is_empty() {
+            self.glyph(r, icon, color, mini);
+        } else {
+            self.glyph(
+                rect(r.left + d(4), r.top, r.left + d(28), r.bottom),
+                icon,
+                color,
+                mini,
+            );
+            self.label(
+                rect(r.left + d(32), r.top, r.right - d(5), r.bottom),
+                label,
+                Face::Body,
+                color,
+                false,
+            );
+        }
+        if action == Action::SearchTabs && hidden > 0 {
+            self.rounded(
+                rect(r.right - d(9), r.top + d(3), r.right - d(3), r.top + d(9)),
+                3,
+                if p.high { color } else { p.accent },
+            );
+        }
+    }
+
+    fn pane_header(&self, r: RECT, tab: &Tab, active: bool, hot: bool, hot_level: u32) {
+        let p = self.colors;
+        let d = |n| self.d(n);
+        let highlighted = hot || (p.high && active);
+        let bg = if p.high && active {
+            p.hover
+        } else if active {
+            blend(blend(p.surface, p.accent, 9), p.hover, hot_level)
+        } else {
+            blend(p.surface, p.hover, hot_level)
+        };
+        let fg = if highlighted {
+            p.hover_text
+        } else if active {
+            p.ink
+        } else {
+            p.sub
+        };
+        self.fill(r, bg);
+        let mut end = r.right - d(8);
+        if active {
+            let accent = if p.high { fg } else { p.accent };
+            self.fill(rect(r.left, r.bottom - d(2), r.right, r.bottom), accent);
+            if end - r.left > d(170) {
+                let badge = rect(end - d(54), r.top, end, r.bottom - d(2));
+                self.label(badge, "Active", Face::Small, fg, true);
+                let y = (badge.top + badge.bottom) / 2;
+                self.rounded(
+                    rect(badge.left - d(5), y - d(3), badge.left + d(1), y + d(3)),
+                    3,
+                    accent,
+                );
+                end = badge.left - d(12);
+            }
+        } else {
+            self.fill(rect(r.left, r.bottom - 1, r.right, r.bottom), p.edge);
+        }
+        let mark = rect(r.left + d(6), r.top, r.left + d(26), r.bottom - d(1));
+        if overlaps(mark, self.dirty) && !unsafe { icons::draw(self.dc, tab.id, mark, d(14), bg) } {
+            self.glyph(
+                mark,
+                if tab.url.is_empty() {
+                    "\u{e80f}"
+                } else {
+                    "\u{e774}"
+                },
+                fg,
+                true,
+            );
+        }
+        let title = rect(mark.right + d(4), r.top, end, r.bottom - d(1));
+        if overlaps(title, self.dirty) {
+            self.label(
+                title,
+                &pane_location(&tab.url),
+                if active { Face::Strong } else { Face::Body },
+                fg,
+                false,
+            );
+        }
+    }
+
+    fn chrome(&self, l: &Layout, state: &ChromeState<'_>, dirty: RECT) {
+        let (w, hover, hover_level) = (state.window, state.hover, state.hover_level);
+        let (focused, focus_level) = (state.focused, state.focus_level);
+        if l.chrome_count == 0 {
+            return;
+        }
+        let p = self.colors;
+        let bar = l.toolbar;
+        self.fill(bar, p.surface);
+        self.fill(
+            rect(bar.left, bar.bottom - 1, bar.right, bar.bottom),
+            p.edge,
+        );
+        if bar.left > 0 {
+            self.fill(
+                rect(bar.left - 1, bar.top, bar.left, l.content.bottom),
+                p.edge,
+            );
+        }
+        let edge = blend(p.edge, p.sub, hover_level(Action::FocusAddress));
+        let focus = blend(edge, p.accent, focus_level);
+        let outline = if focused { self.d(2) } else { 1 };
+        self.rounded(l.omnibox, 18, focus);
+        self.rounded(inset(l.omnibox, outline, outline), 17, p.field);
+        if let (Some(headers), Some(second)) = (l.headers, w.split) {
+            for (bounds, id) in headers.into_iter().zip([w.active, second]) {
+                if overlaps(bounds, dirty) {
+                    if let Some(tab) = w.tabs.iter().find(|t| t.id == id) {
+                        self.pane_header(
+                            bounds,
+                            tab,
+                            id == w.active,
+                            hover == Some(Action::Select(id)),
+                            hover_level(Action::Select(id)),
+                        );
+                    }
+                }
+            }
+        }
+        // Hit precedence is the reverse of draw order.
+        let hits = &l.hits[..l.chrome_count];
+        for (i, &(r, a)) in hits.iter().enumerate().rev() {
+            if !overlaps(r, dirty) {
+                continue;
+            }
+            match a {
+                Action::Select(id) => {
+                    if let Some(t) = w.tabs.iter().find(|t| t.id == id) {
+                        let chip = i.checked_sub(1).and_then(|j| match hits[j] {
+                            (bounds, Action::ToggleGroup(_)) => Some(bounds),
+                            _ => None,
+                        });
+                        self.tab(r, t, state, chip, bar.left == 0);
+                    }
+                }
+                Action::ToggleGroup(_) | Action::FocusAddress => {}
+                _ => {
+                    let base = match a {
+                        Action::Close(id) => {
+                            let hot = (hover_level(Action::Select(id)) + hover_level(a)).min(100);
+                            self.tab_background(id, w, bar.left == 0, hot)
+                        }
+                        Action::SiteInfo | Action::Bookmark if overlaps(r, l.omnibox) => p.field,
+                        _ if overlaps(r, bar) => p.surface,
+                        _ => p.tray,
+                    };
+                    self.button(r, a, base, state, l.hidden);
+                }
+            }
+        }
+    }
+}
+
+// Omit credentials, query parameters, fragments and untrusted page titles.
+// Paths distinguish panes showing different pages of the same origin.
+fn pane_location(raw: &str) -> String {
+    if raw.is_empty() {
+        return "New tab".into();
+    }
+    let Ok(url) = url::Url::parse(raw) else {
+        return "Page".into();
+    };
+    match url.scheme() {
+        "file" => "Local file".into(),
+        "https" | "http" => {
+            let mut label = url.origin().ascii_serialization();
+            if url.path() != "/" {
+                label.extend(url.path().chars().take(256));
+            }
+            label
+        }
+        _ => "Page".into(),
+    }
+}
+
+#[test]
+fn panes_show_origin_and_path_only() {
+    assert_eq!(
+        pane_location("https://user:password@example.org:8443/docs?token=secret#fragment"),
+        "https://example.org:8443/docs"
+    );
+    assert_eq!(pane_location("https://example.org/"), "https://example.org");
+    assert_eq!(pane_location("file:///C:/private.txt"), "Local file");
+    assert_eq!(pane_location(""), "New tab");
+}
+
+#[test]
+fn tab_dormancy_distinguishes_unloaded_from_suspended() {
+    let mut tab = Tab::default();
+    assert_eq!(TabDormancy::of(&tab), None);
+    tab.sleeping = true;
+    assert_eq!(TabDormancy::of(&tab), Some(TabDormancy::Sleeping));
+    tab.discarded = true;
+    tab.pinned = true;
+    assert_eq!(TabDormancy::of(&tab), Some(TabDormancy::Unloaded));
+    tab.loading = true;
+    assert_eq!(TabDormancy::of(&tab), None);
+    tab.loading = false;
+    tab.failed = true;
+    assert_eq!(TabDormancy::of(&tab), None);
+}
+
+#[test]
+fn tab_dormancy_label_reserves_title_space_at_each_scale() {
+    for dpi in [96, 120, 144, 192, 240] {
+        let title_left = px(33, dpi);
+        let threshold = title_left + px(56, dpi) * 2;
+        assert_eq!(dormancy_label_left(title_left, threshold - 1, dpi), None);
+        assert_eq!(
+            dormancy_label_left(title_left, threshold, dpi),
+            Some(title_left + px(56, dpi))
+        );
+    }
+}
+
+// At 32 bpp this limits the transient compatible bitmap to 1 MiB. Large
+// exposed panes can paint straight into the window DC redirected by DWM.
+// Keep ordinary toolbar and hover paints double-buffered.
+const MAX_BUFFER_PIXELS: i64 = 512 * 512;
+
+fn pixels(r: RECT) -> i64 {
+    i64::from(r.right - r.left) * i64::from(r.bottom - r.top)
+}
+
+fn paint_regions(dirty: RECT, layout: &Layout) -> [RECT; 5] {
+    let RECT {
+        left,
+        top,
+        right,
+        bottom,
+    } = dirty;
+    // A sidebar, split divider and toolbar can produce a window-sized
+    // bounding box even when both web panes are completely clipped out.
+    // Partition even small windows before considering a scratch bitmap.
+    let body = layout.content.top.clamp(top, bottom);
+    let start = layout.content.left.clamp(left, right);
+    let end = layout.content.right.clamp(start, right);
+    let second = layout.second.map_or(right, |r| r.left.clamp(end, right));
+    [
+        rect(left, top, right, body),
+        rect(left, body, start, bottom),
+        rect(start, body, end, bottom),
+        rect(end, body, second, bottom),
+        rect(second, body, right, bottom),
+    ]
+}
+
+#[derive(Clone, Copy)]
+enum Layer {
+    Chrome,
+    Home(RECT),
+    Solid(u32),
+}
+
+// Each visible region lies wholly within one of these layers. Resolve only
+// after RectVisible so a covered pane never incurs a tab lookup.
+fn layer(region: RECT, l: &Layout, w: &Window, p: Palette) -> Layer {
+    if region.top < l.content.top || region.left < l.content.left {
+        return Layer::Chrome;
+    }
+    let (bounds, tab) = if overlaps(l.content, region) {
+        (l.content, w.active_tab())
+    } else if let Some(second) = l.second.filter(|r| overlaps(*r, region)) {
+        (
+            second,
+            w.split.and_then(|id| w.tabs.iter().find(|t| t.id == id)),
+        )
+    } else {
+        return Layer::Solid(p.tray);
+    };
+    if tab.is_none_or(|t| t.url.is_empty()) {
+        Layer::Home(bounds)
+    } else {
+        Layer::Solid(p.surface)
+    }
+}
+
+#[test]
+fn paint_regions_cover_only_dirty_pixels_without_overlap() {
+    let mut layout = Layout::default();
+    layout.content = rect(220, 128, 2027, 2160);
+    layout.second = Some(rect(2033, 128, 3840, 2160));
+    for dirty in [
+        rect(0, 0, 3840, 2160),
+        rect(140, 82, 2500, 1460),
+        rect(2080, 160, 3720, 2100),
+        rect(20, 10, 84, 44),
+    ] {
+        let regions = paint_regions(dirty, &layout);
+        assert_eq!(regions.into_iter().map(pixels).sum::<i64>(), pixels(dirty));
+        for (i, &region) in regions.iter().enumerate() {
+            if pixels(region) > 0 {
+                assert!(region.left >= dirty.left && region.right <= dirty.right);
+                assert!(region.top >= dirty.top && region.bottom <= dirty.bottom);
+                for &other in &regions[..i] {
+                    assert!(pixels(other) == 0 || !overlaps(region, other));
+                }
+            }
+        }
+    }
+}
+
+unsafe fn present_region(
+    target: HDC,
+    dirty: RECT,
+    resources: &PaintResources,
+    draw: &impl Fn(HDC, RECT) -> bool,
+) {
+    if pixels(dirty) <= MAX_BUFFER_PIXELS {
+        let width = dirty.right - dirty.left;
+        let height = dirty.bottom - dirty.top;
+        // Share the memory DC within WM_PAINT. Each bitmap is deselected
+        // and freed before another region can allocate its own.
+        let buffer = *resources
+            .buffer_dc
+            .get_or_init(|| CreateCompatibleDC(target));
+        if !buffer.is_null() {
+            let bitmap = CreateCompatibleBitmap(target, width, height);
+            let mut presented = false;
+            if !bitmap.is_null() {
+                let old = SelectObject(buffer, bitmap);
+                if !old.is_null() {
+                    presented = SetViewportOrgEx(buffer, -dirty.left, -dirty.top, null_mut()) != 0
+                        && draw(buffer, dirty)
+                        && BitBlt(
+                            target, dirty.left, dirty.top, width, height, buffer, dirty.left,
+                            dirty.top, SRCCOPY,
+                        ) != 0;
+                    SelectObject(buffer, old);
+                }
+                DeleteObject(bitmap);
+            }
+            if presented {
+                return;
+            }
+        }
+    }
+    // Also recover from GDI allocation, setup or transfer failures without
+    // copying an uninitialized bitmap to the window.
+    draw(target, dirty);
+}
+
+/// Draw only the invalidated portion. The edit control and WebView2 child
+/// windows are clipped by the host's WS_CLIPCHILDREN window style.
+///
+/// # Safety
+/// `hwnd` must be the live window receiving WM_PAINT on its owning UI thread.
+/// The layout must belong to the same client, DPI and window state.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn paint(
+    hwnd: HWND,
+    l: &Layout,
+    dpi: u32,
+    w: &Window,
+    s: &Settings,
+    hover: Option<Action>,
+    hover_level: impl Fn(Action) -> u32,
+    private: bool,
+    focused: bool,
+    focus_level: u32,
+    caption_hover: u32,
+    caption_pressed: u32,
+    control_focus: Option<RECT>,
+    tab_drop_marker: Option<RECT>,
+) {
+    let mut ps = PAINTSTRUCT::default();
+    let target = BeginPaint(hwnd, &mut ps);
+    let dirty = ps.rcPaint;
+    if !target.is_null() && dirty.left < dirty.right && dirty.top < dirty.bottom {
+        // WS_CLIPCHILDREN applies to the target, not to a memory DC. Skip
+        // entirely occluded panes before resolving fonts, theme or tab state.
+        let mut regions = paint_regions(dirty, l)
+            .into_iter()
+            .filter(|r| r.left < r.right && r.top < r.bottom && RectVisible(target, r) != 0)
+            .peekable();
+        if regions.peek().is_none() {
+            EndPaint(hwnd, &ps);
+            return;
+        }
+        let p = Palette::new(s, private);
+        let hover_level = |action| {
+            if p.high {
+                if hover == Some(action) {
+                    100
+                } else {
+                    0
+                }
+            } else {
+                hover_level(action).min(100)
+            }
+        };
+        let focus_level = if p.high {
+            if focused {
+                100
+            } else {
+                0
+            }
+        } else {
+            focus_level.min(100)
+        };
+        let resources = PaintResources {
+            fonts: Default::default(),
+            text: RefCell::new([0; 512]),
+            buffer_dc: OnceCell::new(),
+        };
+        let draw = |dc: HDC, dirty: RECT, layer: Layer| {
+            let Some(canvas) = Canvas::new(dc, dpi, p, &resources, dirty) else {
+                return false;
+            };
+            // Canvas restores the original paint clip before the next region.
+            if dc == target
+                && IntersectClipRect(dc, dirty.left, dirty.top, dirty.right, dirty.bottom) == ERROR
+            {
+                return false;
+            }
+            if let Layer::Chrome = layer {
+                canvas.fill(dirty, p.tray);
+                canvas.chrome(
+                    l,
+                    &ChromeState {
+                        window: w,
+                        hover,
+                        hover_level: &hover_level,
+                        private,
+                        focused,
+                        focus_level,
+                    },
+                    dirty,
+                );
+                if l.chrome_count != 0 && l.controls.iter().any(|&(r, _)| overlaps(r, dirty)) {
+                    canvas.caption_controls(l, caption_hover, caption_pressed, IsZoomed(hwnd) != 0);
+                }
+            } else if let Layer::Solid(color) = layer {
+                canvas.fill(dirty, color);
+            } else if let Layer::Home(r) = layer {
+                canvas.fill(r, p.surface);
+                // The region already clips to this pane on both DCs.
+                if let Some(button) = l.activate_second.filter(|b| overlaps(*b, r)) {
+                    let select = w.split.map(Action::Select);
+                    let hot = hover == select;
+                    let amount = select.map_or(0, hover_level);
+                    canvas.rounded(button, 8, blend(p.edge, p.hover, amount));
+                    canvas.label(
+                        button,
+                        "Activate new tab",
+                        Face::Strong,
+                        if hot {
+                            p.hover_text
+                        } else if p.high {
+                            p.surface
+                        } else {
+                            p.ink
+                        },
+                        true,
+                    );
+                } else {
+                    home::paint(
+                        dc,
+                        &home::layout(r, dpi),
+                        p.dark,
+                        hover.as_ref(),
+                        private,
+                        s.accent,
+                    );
+                }
+            }
+            if let Some(r) = tab_drop_marker.filter(|r| overlaps(*r, dirty)) {
+                canvas.fill(r, if p.high { p.ink } else { p.accent });
+            }
+            if let Some(mut r) = control_focus.filter(|r| overlaps(*r, dirty)) {
+                let margin = canvas.d(1);
+                InflateRect(&mut r, -margin, -margin);
+                SetDCBrushColor(dc, rgb(if p.high { p.ink } else { p.accent }));
+                for _ in 0..canvas.d(2) {
+                    FrameRect(dc, &r, GetStockObject(DC_BRUSH));
+                    InflateRect(&mut r, -1, -1);
+                }
+            }
+            true
+        };
+        for region in regions {
+            let part = layer(region, l, w, p);
+            // A divider or an exposed strip awaiting WebView resize needs
+            // just one clipped fill. Keep the home page and overlays on the
+            // normal path, even if the browser controller has not attached.
+            if let Layer::Solid(color) = part {
+                if !control_focus.is_some_and(|r| overlaps(r, region))
+                    && !tab_drop_marker.is_some_and(|r| overlaps(r, region))
+                {
+                    let old = SetDCBrushColor(target, rgb(color));
+                    let filled = FillRect(target, &region, GetStockObject(DC_BRUSH));
+                    SetDCBrushColor(target, old);
+                    if filled != 0 {
+                        continue;
+                    }
+                }
+            }
+            present_region(target, region, &resources, &|dc, r| draw(dc, r, part));
+        }
+    }
+    EndPaint(hwnd, &ps);
+}

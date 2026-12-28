@@ -1,0 +1,483 @@
+//! Associate active WebView2 frames with renderer working sets. These are
+//! process measurements, including renderer overhead. Never divide shared RAM.
+use super::Row;
+use std::{
+    cell::Cell,
+    collections::{BTreeMap, BTreeSet, HashMap},
+    rc::Rc,
+    time::{Duration, Instant},
+};
+use webview2_com::{
+    CoTaskMemPWSTR, GetProcessExtendedInfosCompletedHandler, Microsoft::Web::WebView2::Win32::*,
+};
+use windows::core::{Interface, BOOL, PWSTR};
+
+pub fn frame_id(view: &ICoreWebView2) -> Option<u32> {
+    let mut id = 0;
+    unsafe {
+        view.cast::<ICoreWebView2_20>()
+            .ok()?
+            .FrameId(&mut id)
+            .ok()?
+    };
+    (id != 0).then_some(id)
+}
+
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub struct Usage {
+    pub pids: Vec<u32>,
+    pub shared: bool,
+    pub working_set_bytes: Option<u64>,
+    pub placement: Placement,
+}
+
+/// Each embedded frame contributes once, relative to its immediate parent.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct Placement {
+    pub separate: usize,
+    pub together: usize,
+    pub unknown: usize,
+}
+
+#[derive(Default)]
+pub struct Sampler {
+    pending: Option<Request>,
+    by_frame: HashMap<u32, Usage>,
+}
+
+struct Request {
+    at: Instant,
+    counters: Counters,
+    result: Rc<Cell<Option<Frames>>>,
+}
+
+#[derive(Clone, Copy)]
+struct Counter {
+    start: u64,
+    bytes: Option<u64>,
+}
+
+type Counters = HashMap<u32, Counter>;
+
+impl Sampler {
+    /// Call after ProcessSampler::rows on the UI apartment. Consume one snapshot
+    /// per refresh and start the next without pumping a nested message loop.
+    pub fn refresh(&mut self, env: Option<&ICoreWebView2Environment>, rows: &[Row]) {
+        self.by_frame.clear();
+        let Some(runtime) = env.and_then(|env| env.cast::<ICoreWebView2Environment13>().ok())
+        else {
+            self.pending = None;
+            return;
+        };
+        let counters = rows
+            .iter()
+            .filter(|row| row.role == "Renderer")
+            .filter_map(|row| {
+                let start = row.started_at?;
+                let bytes = row.memory_available.then_some(row.working_set_bytes);
+                Some((row.pid, Counter { start, bytes }))
+            })
+            .collect::<Counters>();
+        if let Some(request) = self.pending.take() {
+            // The dialog polls every two seconds. Drop delayed callbacks
+            // instead of joining old frame data to a later navigation.
+            if request.at.elapsed() <= Duration::from_secs(4) {
+                let Some(frames) = request.result.take() else {
+                    self.pending = Some(request);
+                    return;
+                };
+                self.by_frame =
+                    attribute(&frames, &request.counters, &counters).unwrap_or_default();
+            }
+        }
+        if counters.is_empty() {
+            return;
+        }
+        let result = Rc::new(Cell::new(None));
+        let weak = Rc::downgrade(&result);
+        let handler =
+            GetProcessExtendedInfosCompletedHandler::create(Box::new(move |status, infos| {
+                if let Some(result) = weak.upgrade() {
+                    let frames = status.ok().and(infos).and_then(collect);
+                    result.set(Some(frames.unwrap_or_default()));
+                }
+                Ok(())
+            }));
+        let at = Instant::now();
+        if unsafe { runtime.GetProcessExtendedInfos(&handler) }.is_ok() {
+            self.pending = Some(Request {
+                at,
+                counters,
+                result,
+            });
+        }
+    }
+
+    pub fn usage(&self, frame: Option<u32>) -> Usage {
+        frame
+            .and_then(|id| self.by_frame.get(&id))
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Frame {
+    pid: u32,
+    parent: Option<u32>,
+    cross_site: Option<bool>,
+}
+
+type Frames = HashMap<u32, Frame>;
+
+// These keys exist only inside the COM callback. Neither host names nor source
+// URLs travel with the sample or appear in diagnostics.
+#[derive(PartialEq, Eq)]
+struct Site {
+    https: bool,
+    host: String,
+    ip: bool,
+}
+
+impl Site {
+    fn parse(source: &str) -> Option<Self> {
+        let url = url::Url::parse(source).ok()?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return None;
+        }
+        let host = url.host_str()?;
+        let host = host.strip_suffix('.').unwrap_or(host);
+        if host.len() > 253 || host.split('.').any(str::is_empty) {
+            return None;
+        }
+        Some(Self {
+            https: url.scheme() == "https",
+            host: host.to_owned(),
+            ip: url.domain().is_none(),
+        })
+    }
+
+    fn from_frame(info: &ICoreWebView2FrameInfo2) -> Option<Self> {
+        let mut raw = PWSTR::null();
+        unsafe { info.Source(&mut raw).ok()? };
+        let _owner = CoTaskMemPWSTR::from(raw);
+        if raw.is_null() {
+            return None;
+        }
+        // Read only the serialized HTTP(S) authority. A long path or signed
+        // media query should neither exhaust the budget nor enter the parser.
+        // Source returns a NUL-terminated buffer owned above. Read sequentially
+        // and stop at the first NUL, including while examining the prefix.
+        let starts_with = |prefix: &[u8]| {
+            prefix.iter().enumerate().all(|(index, expected)| {
+                let unit = unsafe { *raw.0.add(index) };
+                unit != 0 && u8::try_from(unit).is_ok_and(|ch| ch.eq_ignore_ascii_case(expected))
+            })
+        };
+        let start = if starts_with(b"https://") {
+            8
+        } else if starts_with(b"http://") {
+            7
+        } else {
+            return None;
+        };
+        for index in start..=8192 {
+            let unit = unsafe { *raw.0.add(index) };
+            if unit == 0 || (*b"/?#").map(u16::from).contains(&unit) {
+                let authority = unsafe { std::slice::from_raw_parts(raw.0, index) };
+                return Self::parse(&String::from_utf16(authority).ok()?);
+            }
+        }
+        None
+    }
+
+    fn crosses(&self, parent: &Self) -> Option<bool> {
+        if self.https != parent.https {
+            return Some(true);
+        }
+        if self.host == parent.host {
+            return Some(false);
+        }
+        if self.ip || parent.ip {
+            return Some(true);
+        }
+        // Distinct final label pairs cannot share a registrable domain.
+        // Matching pairs may be public or private suffixes (e.g. co.uk).
+        // Single-label names can still be distinguished from unrelated TLDs.
+        // Leave shared suffixes and a bare label vs its subdomain unresolved.
+        self.host
+            .rsplit('.')
+            .zip(parent.host.rsplit('.'))
+            .take(2)
+            .any(|(left, right)| left != right)
+            .then_some(true)
+    }
+}
+
+fn info_id(info: &ICoreWebView2FrameInfo2) -> Option<u32> {
+    let mut id = 0;
+    unsafe { info.FrameId(&mut id).ok()? };
+    (id != 0).then_some(id)
+}
+
+fn collect(infos: ICoreWebView2ProcessExtendedInfoCollection) -> Option<Frames> {
+    let mut frames = Frames::new();
+    let mut sites = HashMap::new();
+    // Pages control frame counts. Reject partial snapshots on any error or
+    // limit, since even one omitted child could conceal a shared renderer.
+    let mut remaining = 16_384usize;
+    unsafe {
+        let mut count = 0;
+        infos.Count(&mut count).ok()?;
+        for index in 0..count {
+            let extended = infos.GetValueAtIndex(index).ok()?;
+            let process = extended.ProcessInfo().ok()?;
+            let mut kind = COREWEBVIEW2_PROCESS_KIND(-1);
+            process.Kind(&mut kind).ok()?;
+            if kind != COREWEBVIEW2_PROCESS_KIND_RENDERER {
+                continue;
+            }
+            let mut pid = 0;
+            process.ProcessId(&mut pid).ok()?;
+            if pid <= 0 {
+                return None;
+            }
+            let iter = extended.AssociatedFrameInfos().ok()?.GetIterator().ok()?;
+            let mut more = BOOL::default();
+            iter.HasCurrent(&mut more).ok()?;
+            while more.as_bool() {
+                remaining = remaining.checked_sub(1)?;
+                let info = iter
+                    .GetCurrent()
+                    .ok()?
+                    .cast::<ICoreWebView2FrameInfo2>()
+                    .ok()?;
+                let id = info_id(&info)?;
+                let mut kind = COREWEBVIEW2_FRAME_KIND_UNKNOWN;
+                info.FrameKind(&mut kind).ok()?;
+                let (parent, cross_site) = match kind {
+                    COREWEBVIEW2_FRAME_KIND_MAIN_FRAME => (None, None),
+                    COREWEBVIEW2_FRAME_KIND_IFRAME
+                    | COREWEBVIEW2_FRAME_KIND_EMBED
+                    | COREWEBVIEW2_FRAME_KIND_OBJECT => {
+                        let parent = info.ParentFrameInfo().ok()?.cast().ok()?;
+                        let parent_id = info_id(&parent)?;
+                        // Spend the source budget only on actual pairs. Use
+                        // the parent from this snapshot even when its renderer
+                        // appears later. Standalone tabs need no URL reads.
+                        for (key, source) in [(parent_id, &parent), (id, &info)] {
+                            if sites.len() < 1024 {
+                                sites.entry(key).or_insert_with(|| Site::from_frame(source));
+                            }
+                        }
+                        let crosses = sites
+                            .get(&id)
+                            .and_then(Option::as_ref)
+                            .and_then(|child| child.crosses(sites.get(&parent_id)?.as_ref()?));
+                        (Some(parent_id), crosses)
+                    }
+                    _ => return None,
+                };
+                let frame = Frame {
+                    pid: pid as u32,
+                    parent,
+                    cross_site,
+                };
+                if frames.insert(id, frame).is_some_and(|old| old != frame) {
+                    return None;
+                }
+                iter.MoveNext(&mut more).ok()?;
+            }
+        }
+    }
+    Some(frames)
+}
+
+fn attribute(frames: &Frames, before: &Counters, after: &Counters) -> Option<HashMap<u32, Usage>> {
+    // Resolve cross-process children by ID. Count every root, including
+    // WebViews absent from the dialog, when determining whether a PID is shared.
+    let mut owners = BTreeMap::<u32, BTreeSet<u32>>::new();
+    let mut result = HashMap::<u32, Usage>::new();
+    for (&id, frame) in frames {
+        let mut root = id;
+        let mut depth = 128usize;
+        while let Some(parent) = frames.get(&root)?.parent {
+            depth = depth.checked_sub(1)?;
+            root = parent;
+        }
+        owners.entry(frame.pid).or_default().insert(root);
+        let usage = result.entry(root).or_insert_with(|| Usage {
+            working_set_bytes: Some(0),
+            ..Usage::default()
+        });
+        if let Some(parent) = frame.parent {
+            match frame.cross_site {
+                Some(true) if frames.get(&parent)?.pid != frame.pid => {
+                    usage.placement.separate += 1;
+                }
+                Some(true) => usage.placement.together += 1,
+                Some(false) => {}
+                None => usage.placement.unknown += 1,
+            }
+        }
+    }
+
+    let mut invalid = BTreeSet::new();
+    for (pid, roots) in owners {
+        let shared = roots.len() > 1;
+        // The prior sample establishes identity only. Use the same working
+        // set as the process table, even when it changed during the request.
+        let stable = after.get(&pid).filter(|current| {
+            before
+                .get(&pid)
+                .is_some_and(|prior| prior.start == current.start)
+        });
+        for root in roots {
+            let Some(sample) = stable else {
+                // A missing or recycled child PID invalidates the entire tab.
+                invalid.insert(root);
+                continue;
+            };
+            let usage = result.get_mut(&root)?;
+            usage.pids.push(pid);
+            usage.shared |= shared;
+            usage.working_set_bytes = match (usage.shared, usage.working_set_bytes, sample.bytes) {
+                (false, Some(total), Some(bytes)) => total.checked_add(bytes),
+                _ => None,
+            };
+        }
+    }
+    result.retain(|id, _| !invalid.contains(id));
+    Some(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(pid: u32, parent: Option<u32>) -> Frame {
+        Frame {
+            pid,
+            parent,
+            cross_site: None,
+        }
+    }
+
+    fn counters() -> Counters {
+        [10, 20, 30]
+            .into_iter()
+            .map(|pid| {
+                (
+                    pid,
+                    Counter {
+                        start: 1,
+                        bytes: Some(pid as u64),
+                    },
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn addresses_use_the_scheme_and_leave_ambiguous_suffixes_unclassified() {
+        let crosses =
+            |child: &str, parent: &str| Site::parse(child)?.crosses(&Site::parse(parent)?);
+        let page = "https://example.com";
+        assert_eq!(crosses("https://EXAMPLE.com:9443/path", page), Some(false));
+        assert_eq!(crosses("http://example.com", page), Some(true));
+        assert_eq!(crosses("https://assets.example.net", page), Some(true));
+        assert_eq!(crosses("https://static.example.com", page), None);
+        assert_eq!(crosses("https://one.co.uk", "https://two.co.uk"), None);
+        assert_eq!(
+            crosses("https://127.0.0.1", "https://127.0.0.2"),
+            Some(true)
+        );
+        assert_eq!(crosses("about:blank", page), None);
+        assert_eq!(crosses("data:text/plain,example", page), None);
+    }
+
+    #[test]
+    fn cross_site_placement_compares_immediate_parents_in_stable_trees() {
+        let mut frames = Frames::from([
+            (1, frame(10, None)),
+            (2, frame(20, Some(1))),
+            (3, frame(20, Some(2))),
+            (4, frame(10, Some(3))),
+        ]);
+        for id in [2, 3] {
+            frames.get_mut(&id).unwrap().cross_site = Some(true);
+        }
+        let usage = attribute(&frames, &counters(), &counters()).unwrap();
+        assert_eq!(
+            usage[&1].placement,
+            Placement {
+                separate: 1,
+                together: 1,
+                unknown: 1,
+            }
+        );
+        let mut recycled = counters();
+        recycled.get_mut(&20).unwrap().start = 2;
+        assert!(attribute(&frames, &counters(), &recycled)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn nested_frames_count_a_process_once_and_use_the_current_working_set() {
+        let frames = Frames::from([
+            (1, frame(20, None)),
+            (2, frame(10, Some(1))),
+            (3, frame(10, Some(2))),
+        ]);
+        let mut current = counters();
+        current.get_mut(&10).unwrap().bytes = Some(99);
+        let usage = attribute(&frames, &counters(), &current).unwrap();
+        assert_eq!(usage.len(), 1);
+        assert_eq!(usage[&1].pids, [10, 20]);
+        assert_eq!(usage[&1].working_set_bytes, Some(119));
+        assert!(!usage[&1].shared);
+    }
+
+    #[test]
+    fn sharing_a_subframe_process_suppresses_both_totals() {
+        let frames = Frames::from([
+            (1, frame(20, None)),
+            (2, frame(10, Some(1))),
+            (3, frame(10, None)),
+        ]);
+        let usage = attribute(&frames, &counters(), &counters()).unwrap();
+        assert_eq!(usage[&1].pids, [10, 20]);
+        assert_eq!(usage[&3].pids, [10]);
+        for root in [1, 3] {
+            assert!(usage[&root].shared);
+            assert_eq!(usage[&root].working_set_bytes, None);
+        }
+    }
+
+    #[test]
+    fn unreadable_counters_and_recycled_child_pids_never_show_partial_ram() {
+        let frames = Frames::from([
+            (1, frame(10, None)),
+            (2, frame(20, Some(1))),
+            (3, frame(30, None)),
+        ]);
+        let mut current = counters();
+        current.get_mut(&20).unwrap().bytes = None;
+        let usage = attribute(&frames, &counters(), &current).unwrap();
+        assert_eq!(usage[&1].working_set_bytes, None);
+        assert!(!usage[&1].shared);
+        current.get_mut(&20).unwrap().start = 2;
+        let usage = attribute(&frames, &counters(), &current).unwrap();
+        assert!(!usage.contains_key(&1));
+        assert_eq!(usage[&3].working_set_bytes, Some(30));
+    }
+
+    #[test]
+    fn missing_or_cyclic_parent_cannot_establish_exclusive_ownership() {
+        for parent in [1, 2] {
+            let frames = Frames::from([(1, frame(10, Some(parent)))]);
+            assert!(attribute(&frames, &counters(), &counters()).is_none());
+        }
+    }
+}

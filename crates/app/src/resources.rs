@@ -1,0 +1,203 @@
+//! Resource policies for shell-owned memory. WebView2 owns GPU scheduling,
+//! decoding surfaces and compositor memory in separate processes.
+use super::{metrics, queue, App, Msg, HWND};
+use model::lifecycle::Pressure;
+use std::{
+    cell::Cell,
+    ptr::null_mut,
+    rc::Rc,
+    sync::mpsc::{Receiver, TryRecvError},
+    time::{Duration, Instant},
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{IsWindow, KillTimer, SetTimer};
+
+pub(super) struct GpuReport {
+    pub timer: usize,
+    start: Instant,
+    hwnd: HWND,
+    summary: String,
+    tab: u64,
+    document: Option<engine::DocumentStamp>,
+    sampled: Option<(String, String)>,
+    gpu: Option<Receiver<(String, String)>>,
+    codecs: Rc<Cell<Option<String>>>,
+}
+
+impl Drop for GpuReport {
+    fn drop(&mut self) {
+        if self.timer != 0 {
+            unsafe {
+                KillTimer(null_mut(), self.timer);
+            }
+        }
+    }
+}
+
+use ui::{icons, previews};
+
+const KIB: usize = 1024;
+
+fn budgets(pressure: Pressure, savings: bool, previews_enabled: bool) -> (usize, usize) {
+    let (images, icons) = match pressure {
+        Pressure::Critical => (0, 128 * KIB),
+        Pressure::Elevated => (512 * KIB, 512 * KIB),
+        Pressure::Normal if savings => (1024 * KIB, 512 * KIB),
+        Pressure::Normal => (previews::DEFAULT_BUDGET, 1024 * KIB),
+    };
+    (if previews_enabled { images } else { 0 }, icons)
+}
+
+fn cache(label: &str, (entries, bytes): (usize, usize)) -> String {
+    let unit = if entries == 1 { "entry" } else { "entries" };
+    format!("{label}    {entries} {unit} · {bytes} bytes")
+}
+
+impl App {
+    pub(super) fn cache_policy(&mut self) {
+        let s = &self.state.settings;
+        let (preview, icon) = budgets(
+            self.pressure,
+            s.lean_streaming || s.mode.trim().to_ascii_lowercase().starts_with("maximum"),
+            s.tab_previews && !self.profile.private,
+        );
+        if preview == 0 {
+            self.stop_capture();
+        }
+        previews::set_budget(preview);
+        icons::set_budget(icon);
+    }
+
+    pub(super) fn gpu_memory(&mut self, hwnd: HWND, id: u64) {
+        if self.gpu_report.is_some() {
+            return;
+        }
+        let metrics::gpu_snapshot::Snapshot {
+            gpu,
+            commit_mib: mb,
+            system_load: load,
+            resident,
+        } = metrics::gpu_snapshot::sample(self.env.as_ref().map(|e| &e.raw));
+        let status = Pressure::from_usage(&self.state.settings, mb, load);
+        let suspended = self
+            .live
+            .values()
+            .filter(|v| v.suspended_at.is_some())
+            .count();
+        let unloaded = self
+            .state
+            .session
+            .windows
+            .iter()
+            .flat_map(|w| w.tabs.iter())
+            .filter(|t| t.discarded)
+            .count();
+        let skipped = self
+            .live
+            .values()
+            .map(|l| l.view.skipped_artwork())
+            .sum::<u64>();
+        let lean = if self.state.settings.lean_streaming {
+            "On"
+        } else {
+            "Off"
+        };
+        let summary=format!(
+            "{resident}\nLean streaming    {lean} · {skipped} artwork requests skipped across loaded tabs\nBrowser private commit    {mb} MiB · system RAM in use {load}%\nPressure    {status:?} · {suspended} suspended · {unloaded} unloaded\n{}\n{}\n{}",
+            cache("Previews",previews::stats()),cache("Icons",icons::stats()),self.reclaim.summary()
+        );
+        let codecs = Rc::new(Cell::new(None));
+        let document = self
+            .live
+            .get(&id)
+            .filter(|l| l.shown)
+            .and_then(|l| l.view.document_stamp());
+        self.gpu_report = Some(GpuReport {
+            hwnd,
+            tab: id,
+            document,
+            sampled: None,
+            start: Instant::now(),
+            timer: unsafe { SetTimer(null_mut(), 0, 40, None) },
+            gpu,
+            summary,
+            codecs,
+        });
+        self.poll_gpu_report();
+    }
+
+    // Keep native window input and the WebView2 apartment responsive while
+    // waiting for the independent codec checks and Windows counter snapshot.
+    pub(super) fn poll_gpu_report(&mut self) {
+        let Some(r) = self.gpu_report.as_mut() else {
+            return;
+        };
+        if unsafe { IsWindow(r.hwnd) } == 0 || !self.frames.values().any(|f| f.hwnd == r.hwnd) {
+            self.gpu_report = None;
+            return;
+        }
+        // Sample normal page activity before the on-demand WebGL draw. Both
+        // stages have independent deadlines and run without blocking input.
+        if r.sampled.is_none() {
+            let sample = match r.gpu.as_ref().map(|rx| rx.try_recv()) {
+                Some(Ok(pair)) => pair,
+                Some(Err(TryRecvError::Empty)) if r.start.elapsed() < Duration::from_secs(3) => {
+                    return
+                }
+                _ => (
+                    "WebView2 GPU process counters unavailable.".into(),
+                    "Adapter snapshot unavailable.".into(),
+                ),
+            };
+            r.sampled = Some(sample);
+            r.start = Instant::now();
+            if let Some(live) = self.live.get(&r.tab).filter(|l| {
+                l.shown && l.parent == r.hwnd && r.document.as_ref().is_some_and(|d| d.is_current())
+            }) {
+                let slot = r.codecs.clone();
+                engine::gpu_capabilities::inspect(&live.view.core, move |report| {
+                    slot.set(Some(report))
+                });
+            } else {
+                r.codecs.set(Some(
+                    "Open a web page to check WebView2 file decoding estimates.".into(),
+                ));
+            }
+        }
+        let caps = match r.codecs.take() {
+            _ if r.document.as_ref().is_some_and(|d| !d.is_current()) => {
+                "The page changed. Reopen GPU and memory to check the current page.".into()
+            }
+            Some(caps) => caps,
+            None if r.start.elapsed() < Duration::from_secs(6) => return,
+            None => "WebView2 decoding estimates unavailable.".into(),
+        };
+        let Some((gpu, adapters)) = &r.sampled else {
+            return;
+        };
+        let hwnd = r.hwnd;
+        let text=format!("{gpu}\n{}\n\n{caps}\n\nUse Playback statistics (Ctrl+Shift+U) to check the current decoder. Task Manager (Shift+Esc) shows GPU memory by process.\n\nGraphics adapter (DXGI)\n{}",r.summary,adapters);
+        queue(Msg::Exec(Box::new(move || {
+            if unsafe { IsWindow(hwnd) } != 0 {
+                ui::dialog::report(hwnd, "GPU and memory", &text);
+            }
+        })));
+        self.gpu_report = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn image_budgets_follow_pressure_and_disable_policy() {
+        for savings in [false, true] {
+            let (normal, icons) = budgets(Pressure::Normal, savings, true);
+            let (elevated, limited) = budgets(Pressure::Elevated, savings, true);
+            assert!(normal > elevated && icons >= limited);
+            assert_eq!(budgets(Pressure::Critical, savings, true), (0, 128 * KIB));
+            for pressure in [Pressure::Normal, Pressure::Elevated, Pressure::Critical] {
+                assert_eq!(budgets(pressure, savings, false).0, 0);
+            }
+        }
+    }
+}

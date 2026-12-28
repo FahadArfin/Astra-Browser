@@ -1,0 +1,27 @@
+//! Native browser chrome. All layout geometry, including hit targets and WebView
+//! bounds, is in physical client pixels for the current monitor.
+pub mod dialog;
+pub mod home;
+pub mod icons;
+mod layout;
+pub mod menu;
+mod paint;
+pub mod previews;
+
+pub use layout::{layout, Layout};
+pub use paint::{address_colors, dark, paint, site_tooltip, TabDormancy};
+
+use windows_sys::Win32::Foundation::RECT;
+
+fn px(dip: i32, dpi: u32) -> i32 {
+    ((dip as i64 * dpi.max(1) as i64 + 48) / 96) as i32
+}
+
+fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+    RECT {
+        left,
+        top,
+        right: right.max(left),
+        bottom: bottom.max(top),
+    }
+}

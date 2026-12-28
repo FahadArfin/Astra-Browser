@@ -1,0 +1,368 @@
+//! Tab previews use a scaled compositor capture. Only explicit screenshots
+//! use CapturePreview and its full-size PNG stream.
+use super::{current_source, PNG_SIGNATURE};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::{
+    rc::Weak,
+    time::{Duration, Instant},
+};
+use webview2_com::{
+    CallDevToolsProtocolMethodCompletedHandler, ExecuteScriptCompletedHandler,
+    Microsoft::Web::WebView2::Win32::{ICoreWebView2, ICoreWebView2_13},
+};
+use windows::core::{w, Interface, Result, BOOL, HSTRING};
+
+const WIDTH: u32 = 320;
+const HEIGHT: u32 = 192;
+// Room for uncompressed RGBA scanlines and PNG overhead.
+const MAX_BYTES: usize = 256 * 1024;
+// Never start a new GPU readback once the shell's offscreen grace period
+// has elapsed, even if the message pump has delayed its hide timer.
+const DISPATCH_LIMIT: Duration = Duration::from_millis(180);
+
+// A rejected dispatch, invalid reply or released COM handler must also free
+// the shell's single pending-capture slot.
+struct Pending<F: FnOnce(Option<Vec<u8>>)>(Option<F>);
+
+impl<F: FnOnce(Option<Vec<u8>>)> Pending<F> {
+    fn finish(&mut self, bytes: Option<Vec<u8>>) {
+        if let Some(cb) = self.0.take() {
+            cb(bytes);
+        }
+    }
+}
+
+impl<F: FnOnce(Option<Vec<u8>>)> Drop for Pending<F> {
+    fn drop(&mut self) {
+        self.finish(None);
+    }
+}
+
+fn private(core: &ICoreWebView2) -> Result<bool> {
+    let mut enabled = BOOL::default();
+    unsafe {
+        core.cast::<ICoreWebView2_13>()?
+            .Profile()?
+            .IsInPrivateModeEnabled(&mut enabled)?
+    };
+    Ok(enabled.as_bool())
+}
+
+// Source() can pump a reentrant COM call that revokes the lease.
+fn still_current(core: &ICoreWebView2, source: &str, valid: &Weak<()>) -> bool {
+    if valid.strong_count() == 0 {
+        return false;
+    }
+    current_source(core).ok().as_deref() == Some(source) && valid.strong_count() != 0
+}
+
+// Player routes may be between videos, still attaching a MediaSource, or
+// drawing into a canvas. Avoid even waking the renderer for a DOM check.
+fn player_route(source: &str) -> bool {
+    let Ok(url) = url::Url::parse(source) else {
+        return false;
+    };
+    let Some(host) = url.domain() else {
+        return false;
+    };
+    let host = host.trim_end_matches('.');
+    match host {
+        // Twitch also autoplays on the front page and serves channels at
+        // arbitrary top-level paths. Use text cards throughout the main site.
+        "twitch.tv" | "www.twitch.tv" | "m.twitch.tv" | "player.twitch.tv" | "clips.twitch.tv"
+        | "youtu.be" => true,
+        "youtube.com"
+        | "www.youtube.com"
+        | "m.youtube.com"
+        | "music.youtube.com"
+        | "youtube-nocookie.com"
+        | "www.youtube-nocookie.com" => matches!(
+            url.path().split('/').nth(1),
+            Some("watch" | "live" | "shorts" | "embed" | "clip" | "v")
+        ),
+        _ => false,
+    }
+}
+
+/// Request a volatile PNG of the current visual viewport. Dropping the shell's
+/// lease on switch-back or timeout cancels subsequent work. Never hold a
+/// strong reference here, even across a reentrant WebView2 call.
+pub fn thumbnail(
+    core: &ICoreWebView2,
+    valid: Weak<()>,
+    cb: impl FnOnce(Option<Vec<u8>>) + 'static,
+) {
+    let pending = Pending(Some(cb));
+    let started = Instant::now();
+    if valid.strong_count() == 0 || private(core).unwrap_or(true) {
+        return;
+    }
+    let Ok(source) = current_source(core) else {
+        return;
+    };
+    // Bound the source retained across all three asynchronous callbacks and
+    // recheck the lease after the synchronous WebView2 calls above.
+    if valid.strong_count() == 0
+        || source.len() > 16 * 1024
+        || player_route(&source)
+        || started.elapsed() >= DISPATCH_LIMIT
+    {
+        return;
+    }
+    // A silently playing stream can have no audio indication. Never read a
+    // live video frame back from the GPU just to show a short-lived card.
+    // No listeners, player modifications or layout queries are needed.
+    let view = core.clone();
+    let observed = ExecuteScriptCompletedHandler::create(Box::new(move |status, value| {
+        if status.is_ok()
+            && value == "true"
+            && started.elapsed() < DISPATCH_LIMIT
+            && still_current(&view, &source, &valid)
+        {
+            capture(&view, valid, source, pending, started);
+        }
+        Ok(())
+    }));
+    let _ = unsafe {
+        core.ExecuteScript(
+            w!(r#"(() => {
+            const videos = document.getElementsByTagName('video');
+            if (videos.length > 32 || document.pictureInPictureElement) return false;
+            for (const video of videos) {
+                // A muted player may pause as its controller moves offscreen.
+                // A decoded frame is still costly to copy back in this state.
+                if (!video.paused || video.seeking || video.srcObject || video.mediaKeys ||
+                    (video.readyState >= 2 && video.videoWidth && !video.ended)) return false;
+            }
+            // Cross-origin players aren't visible in the top-level video list.
+            // Inspect only the frame URL, without reading its document.
+            const frames = document.getElementsByTagName('iframe');
+            if (frames.length > 32) return false;
+            for (const frame of frames) {
+                if (/^https?:\/\/(?:[\w-]+\.)*(?:youtube(?:-nocookie)?\.com\/embed\/|(?:player|clips)\.twitch\.tv\/)/i.test(frame.src)) return false;
+            }
+            return true;
+        })()"#),
+            &observed,
+        )
+    };
+}
+
+fn capture<F: FnOnce(Option<Vec<u8>>) + 'static>(
+    core: &ICoreWebView2,
+    valid: Weak<()>,
+    source: String,
+    mut pending: Pending<F>,
+    started: Instant,
+) {
+    let view = core.clone();
+    let on_metrics = valid.clone();
+    let metrics =
+        CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |status, data| {
+            if on_metrics.strong_count() == 0 || started.elapsed() >= DISPATCH_LIMIT {
+                return Ok(());
+            }
+            let Some(params) = status.ok().and_then(|()| capture_params(&data)) else {
+                return Ok(());
+            };
+            if !still_current(&view, &source, &on_metrics) || started.elapsed() >= DISPATCH_LIMIT {
+                return Ok(());
+            }
+            let captured = view.clone();
+            let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
+                move |status, data| {
+                    if status.is_ok()
+                        && started.elapsed() < Duration::from_millis(2200)
+                        && still_current(&captured, &source, &on_metrics)
+                    {
+                        pending.finish(read_thumbnail(&data));
+                    }
+                    Ok(())
+                },
+            ));
+            let _ = unsafe {
+                view.CallDevToolsProtocolMethod(
+                    w!("Page.captureScreenshot"),
+                    &HSTRING::from(params.to_string()),
+                    &done,
+                )
+            };
+            Ok(())
+        }));
+    if valid.strong_count() != 0 && started.elapsed() < DISPATCH_LIMIT {
+        let _ = unsafe {
+            core.CallDevToolsProtocolMethod(w!("Page.getLayoutMetrics"), w!("{}"), &metrics)
+        };
+    }
+}
+
+fn capture_params(data: &str) -> Option<Value> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Size {
+        client_width: f64,
+        client_height: f64,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Viewport {
+        page_x: f64,
+        page_y: f64,
+        zoom: f64,
+        client_width: f64,
+        client_height: f64,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Metrics {
+        css_visual_viewport: Viewport,
+        visual_viewport: Size,
+    }
+    if data.len() > 16 * 1024 {
+        return None;
+    }
+    let metrics: Metrics = serde_json::from_str(data).ok()?;
+    let css = metrics.css_visual_viewport;
+    let physical = metrics.visual_viewport;
+    // CDP takes the page-relative clip in DIPs. Browser zoom converts CSS
+    // pixels to DIPs. Chromium's physical viewport dimensions already account
+    // for display density and the portion visible under pinch zoom.
+    let zoom = css.zoom;
+    let x = css.page_x * zoom;
+    let y = css.page_y * zoom;
+    let width = css.client_width * zoom;
+    let height = css.client_height * zoom;
+    let pixels_w = physical.client_width;
+    let pixels_h = physical.client_height;
+    if ![x, y]
+        .iter()
+        .all(|v| (0.0..=f64::from(i32::MAX)).contains(v))
+        || ![width, height, pixels_w, pixels_h]
+            .iter()
+            .all(|v| (1.0..=65536.0).contains(v))
+        || zoom <= 0.0
+    {
+        return None;
+    }
+    // Skip inconsistent metrics instead of issuing a large capture on the
+    // strength of a small reported physical size.
+    let density = pixels_w / width;
+    if !(0.5..=8.0).contains(&density) || (height * density - pixels_h).abs() > 1.0 {
+        return None;
+    }
+    let scale = (f64::from(WIDTH) / pixels_w)
+        .min(f64::from(HEIGHT) / pixels_h)
+        .min(1.0);
+    Some(json!({
+        "format": "png",
+        "fromSurface": true,
+        "captureBeyondViewport": false,
+        "clip": { "x": x, "y": y, "width": width, "height": height, "scale": scale }
+    }))
+}
+
+fn read_thumbnail(data: &str) -> Option<Vec<u8>> {
+    #[derive(Deserialize)]
+    struct Reply<'a> {
+        data: &'a str,
+    }
+    const MAX_ENCODED: usize = MAX_BYTES.div_ceil(3) * 4;
+    if data.len() > MAX_ENCODED + 64 {
+        return None;
+    }
+    let reply: Reply<'_> = serde_json::from_str(data).ok()?;
+    if reply.data.len() > MAX_ENCODED {
+        return None;
+    }
+    // Check IHDR on the stack before allocating the decoded payload. Even
+    // a highly compressible full-page reply must not enter the worker queue.
+    let mut header = [0u8; 24];
+    let prefix = reply.data.get(..32)?;
+    if STANDARD.decode_slice(prefix, &mut header).ok()? != header.len()
+        || !header.starts_with(PNG_SIGNATURE)
+        || &header[8..16] != b"\0\0\0\rIHDR"
+    {
+        return None;
+    }
+    let w = u32::from_be_bytes(header[16..20].try_into().ok()?);
+    let h = u32::from_be_bytes(header[20..24].try_into().ok()?);
+    if !(1..=WIDTH).contains(&w) || !(1..=HEIGHT).contains(&h) {
+        return None;
+    }
+    let png = STANDARD.decode(reply.data).ok()?;
+    ((33..=MAX_BYTES).contains(&png.len()) && png[28] == 0).then_some(png)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clip_uses_scrolled_viewport_and_accounts_for_zoom_and_display_density() {
+        let mut metrics = json!({
+            "cssVisualViewport": {
+                "pageX": 16, "pageY": 800, "clientWidth": 1024, "clientHeight": 576, "zoom": 1.25
+            },
+            "visualViewport": {"clientWidth": 1920, "clientHeight": 1080},
+            "cssContentSize": {"width": 9000, "height": 90000}
+        });
+        let params = capture_params(&metrics.to_string()).unwrap();
+        assert_eq!(params["fromSurface"], true);
+        assert_eq!(params["captureBeyondViewport"], false);
+        assert_eq!(
+            params["clip"],
+            json!({
+                "x": 20.0, "y": 1000.0, "width": 1280.0, "height": 720.0, "scale": 1.0/6.0
+            })
+        );
+        for invalid_width in [0, 45000] {
+            metrics["cssVisualViewport"]["clientWidth"] = json!(invalid_width);
+            assert!(capture_params(&metrics.to_string()).is_none());
+        }
+        assert!(capture_params(r#"{"cssContentSize":{"width":100,"height":100}}"#).is_none());
+    }
+
+    #[test]
+    fn portrait_is_height_limited_and_small_views_are_never_upscaled() {
+        for (height, scale) in [(960, 0.2), (180, 1.0)] {
+            let metrics = json!({
+                "cssVisualViewport": {
+                    "pageX": 0, "pageY": 0, "clientWidth": 120, "clientHeight": height, "zoom": 1
+                },
+                "visualViewport": {"clientWidth": 120, "clientHeight": height}
+            });
+            let params = capture_params(&metrics.to_string()).unwrap();
+            assert_eq!(params["clip"]["scale"], scale);
+        }
+    }
+
+    #[test]
+    fn reject_invalid_or_oversized_replies_before_queueing() {
+        let png = STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=").unwrap();
+        let reply = |bytes: &[u8]| json!({"data": STANDARD.encode(bytes)}).to_string();
+        assert_eq!(read_thumbnail(&reply(&png)).as_ref(), Some(&png));
+        for (offset, size) in [(16, WIDTH + 1), (20, HEIGHT + 1), (16, 0)] {
+            let mut invalid = png.clone();
+            invalid[offset..offset + 4].copy_from_slice(&size.to_be_bytes());
+            assert!(read_thumbnail(&reply(&invalid)).is_none());
+        }
+        assert!(read_thumbnail(&reply(&png[..24])).is_none());
+        assert!(read_thumbnail(r#"{"data":"!"}"#).is_none());
+        assert!(read_thumbnail(&reply(&vec![0; MAX_BYTES + 3])).is_none());
+    }
+
+    #[test]
+    fn dropped_or_completed_handlers_release_the_capture_slot_once() {
+        let mut calls = Vec::new();
+        {
+            let _pending = Pending(Some(|bytes| calls.push(bytes)));
+        }
+        {
+            let mut pending = Pending(Some(|bytes| calls.push(bytes)));
+            pending.finish(Some(vec![1]));
+        }
+        assert_eq!(calls, vec![None, Some(vec![1])]);
+    }
+}

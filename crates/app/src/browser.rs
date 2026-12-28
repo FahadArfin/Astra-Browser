@@ -1,0 +1,1166 @@
+use super::*;
+use windows::core::{Interface, HSTRING};
+use windows::Win32::Foundation::{HWND as Parent, RECT as Bounds};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Demand {
+    Visible,
+    Explicit,
+    // Switching back can still adopt this tab's own unfinished controller.
+    Hidden,
+    // Closing, going home or rolling back invalidates the generation forever.
+    Retired,
+}
+
+struct Creation {
+    id: u64,
+    token: u64,
+    demand: Demand,
+}
+
+impl Creation {
+    fn wanted(&self) -> bool {
+        matches!(self.demand, Demand::Visible | Demand::Explicit)
+    }
+}
+
+// WebView2 does not return a cancellation handle. Count even abandoned calls
+// until their completion arrives. A bounded list also lets us reserve an ID
+// across close/reopen without ever handing the old view to the reopened tab.
+#[derive(Default)]
+pub(super) struct Creations(Vec<Creation>);
+
+impl Creations {
+    pub(super) fn contains_key(&self, id: &u64) -> bool {
+        self.0.iter().any(|c| c.id == *id && c.wanted())
+    }
+
+    pub(super) fn clear(&mut self) {
+        for c in &mut self.0 {
+            c.demand = Demand::Retired;
+        }
+    }
+
+    fn reserved(&self, id: u64) -> bool {
+        self.0.iter().any(|c| c.id == id)
+    }
+
+    fn reconcile(&mut self, id: u64, visible: bool, explicit: bool) -> Option<bool> {
+        let c = self.0.iter_mut().find(|c| c.id == id)?;
+        if c.demand != Demand::Retired {
+            c.demand = if explicit || c.demand == Demand::Explicit {
+                Demand::Explicit
+            } else if visible {
+                Demand::Visible
+            } else {
+                Demand::Hidden
+            };
+        }
+        Some(c.wanted())
+    }
+
+    fn finish(&mut self, id: u64, token: u64) -> bool {
+        let Some(i) = self.0.iter().position(|c| c.id == id && c.token == token) else {
+            return false;
+        };
+        self.0.swap_remove(i).wanted()
+    }
+
+    fn capacity(&self, pressure: model::lifecycle::Pressure) -> usize {
+        use model::lifecycle::Pressure::*;
+        match pressure {
+            Critical => 1,
+            Elevated => 2,
+            // Coalesce rapid switches behind at most two in-flight calls
+            // while obsolete requests drain. Rediscover the latest selection
+            // on completion instead of queuing every intermediate tab.
+            Normal if self.0.iter().any(|c| !c.wanted()) => 2,
+            Normal => 4,
+        }
+    }
+}
+
+pub(super) fn set_bounds(
+    controller: &ICoreWebView2Controller,
+    [left, top, right, bottom]: [i32; 4],
+) -> bool {
+    unsafe {
+        controller
+            .SetBounds(Bounds {
+                left,
+                top,
+                right,
+                bottom,
+            })
+            .is_ok()
+    }
+}
+
+// Let the compositor finish a scaled capture before WebView2 stops
+// producing frames. Keep the outgoing controller entirely offscreen.
+fn move_outside(l: &mut Live) -> bool {
+    let Some([left, top, right, bottom]) = l.bounds else {
+        return false;
+    };
+    let x = -(right - left).max(1) - 1;
+    let y = -(bottom - top).max(1) - 1;
+    let bounds = [x, y, -1, -1];
+    if l.bounds != Some(bounds) && !set_bounds(&l.view.controller, bounds) {
+        return false;
+    }
+    l.bounds = Some(bounds);
+    true
+}
+
+impl App {
+    // Once Chromium has requested pixels, a delayed readback can complete
+    // after the renderer is hidden. Stop presenting the controller promptly,
+    // then allow a short tail for its already bounded result.
+    pub(super) fn hide_capture(&mut self) {
+        let Some(pending) = self.capture_pending.as_mut() else {
+            return;
+        };
+        if pending.timer != 0 {
+            unsafe {
+                KillTimer(null_mut(), pending.timer);
+            }
+            pending.timer = 0;
+        }
+        if let Some(l) = self.live.get_mut(&pending.id) {
+            if l.hidden.is_some()
+                && l.shown
+                && unsafe { l.view.controller.SetIsVisible(false) }.is_ok()
+            {
+                l.shown = false;
+            }
+        }
+    }
+
+    pub(super) fn stop_capture(&mut self) {
+        self.hide_capture();
+        self.capture_pending = None;
+    }
+
+    pub(super) fn sync(&mut self) -> Result<(), String> {
+        let s = &mut self.state.session;
+        if s.windows.is_empty() {
+            self.capture_pending = None;
+            ui::previews::clear_all();
+            self.running = false;
+            return Ok(());
+        }
+        // Lazy tabs are model records only. Keep the transient controller
+        // index proportional to live views, pending creations and explicit
+        // reloads, even during a busy video session with thousands of tabs.
+        let eager: HashSet<_> = self.eager.iter().copied().collect();
+        let mut visible = Vec::new();
+        let mut rects = HashMap::new();
+        let mut locations = HashMap::with_capacity(self.live.len() + self.creating.0.len());
+        let mut redraw = HashSet::new();
+        for (wi, w) in s.windows.iter_mut().enumerate() {
+            if !self.frames.contains_key(&w.id) {
+                let f = Frame::new(w, &self.state.settings, self.profile.private, self.size)?;
+                self.frames.insert(w.id, f);
+            }
+            let frame = self.frames.get_mut(&w.id).unwrap();
+            // The native sizing loop can move both visible panes while the
+            // application queue is paused. Only accept bounds from this exact
+            // controller, including when the drag returned to its start size.
+            frame.collect_panes(|id, controller, bounds| {
+                if let Some(l) = self.live.get_mut(&id) {
+                    if l.view.controller.as_raw() == controller.as_raw() {
+                        l.bounds = Some(bounds);
+                    }
+                }
+            });
+            let minimized = unsafe { IsIconic(frame.hwnd) } != 0;
+            // Resume before publishing the native tab strip. A controller call
+            // can service WM_PRINTCLIENT or WM_PAINT while this sync is running.
+            if !minimized {
+                for t in w.tabs.iter_mut().filter(|t| {
+                    t.sleeping
+                        && (t.id == w.active
+                            || (!frame.fullscreen
+                                && Some(t.id) == w.split
+                                && t.workspace == w.workspace))
+                }) {
+                    if let Some(l) = self.live.get_mut(&t.id) {
+                        l.cancel_sleep(t);
+                    }
+                    t.sleeping = false;
+                    t.discarded = false;
+                }
+            }
+            let (r, second) = frame.sync(w, &self.state.settings);
+            for (ti, t) in w.tabs.iter_mut().enumerate() {
+                if t.url.is_empty() {
+                    continue;
+                }
+                let which = if w.active == t.id {
+                    Some(r)
+                } else if w.split == Some(t.id) {
+                    second
+                } else {
+                    None
+                };
+                let shown = which.filter(|_| !minimized);
+                let explicit = eager.contains(&t.id);
+                let attached = self.live.contains_key(&t.id);
+                let reservation = self.creating.reconcile(t.id, shown.is_some(), explicit);
+                let pending = reservation == Some(true);
+                if attached || shown.is_some() || explicit || reservation.is_some() {
+                    locations.insert(t.id, (wi, ti, frame.hwnd));
+                }
+                if pending && (!t.loading || t.sleeping) {
+                    t.loading = true;
+                    t.sleeping = false;
+                    t.discarded = false;
+                    redraw.insert(w.id);
+                }
+                if let Some(rect) = shown {
+                    rects.insert(t.id, rect);
+                    if !t.failed && !attached && reservation.is_none() {
+                        visible.push(t.id);
+                    }
+                } else if !attached && !pending && (!t.sleeping || t.loading) {
+                    redraw.insert(w.id);
+                    t.loading = false;
+                    t.sleeping = true;
+                    t.discarded = true;
+                }
+            }
+        }
+        for c in &mut self.creating.0 {
+            if !locations.contains_key(&c.id) {
+                c.demand = Demand::Retired;
+            }
+        }
+        // Revoke the weak capture lease before controller teardown can pump
+        // completion callbacks. A removed tab must not block the next switch.
+        if self
+            .capture_pending
+            .as_ref()
+            .is_some_and(|c| !locations.contains_key(&c.id) || !self.live.contains_key(&c.id))
+        {
+            self.capture_pending = None;
+        }
+        self.live.retain(|k, _| {
+            if locations.contains_key(k) {
+                true
+            } else {
+                ui::icons::clear(*k);
+                ui::previews::clear(*k);
+                false
+            }
+        });
+        let mut detached = Vec::new();
+        for (&id, l) in &mut self.live {
+            let (wi, ti, parent) = locations[&id];
+            let w = &mut s.windows[wi];
+            let t = &mut w.tabs[ti];
+            let origin = &l.origin;
+            let muted = t.muted || self.state.settings.muted_sites.contains(origin);
+            let zoom = self.state.settings.page_zoom(origin);
+            unsafe {
+                if parent != l.parent {
+                    if l.view.controller.SetParentWindow(Parent(parent)).is_err() {
+                        detached.push(id);
+                        continue;
+                    }
+                    l.parent = parent;
+                    l.bounds = None;
+                }
+                if muted != l.muted {
+                    if let Ok(core) = l.view.core.cast::<ICoreWebView2_8>() {
+                        if core.SetIsMuted(muted).is_ok() {
+                            l.muted = muted;
+                        }
+                    }
+                }
+                if zoom != l.zoom && l.view.controller.SetZoomFactor(zoom).is_ok() {
+                    l.zoom = zoom;
+                }
+                if let Some(r) = rects.get(&id) {
+                    if self.capture_pending.as_ref().is_some_and(|c| c.id == id) {
+                        self.capture_pending = None;
+                    }
+                    if l.hidden.take().is_some() {
+                        self.serial += 1;
+                        l.epoch = self.serial;
+                        l.cancel_sleep(t);
+                    }
+                    let coords = [r.left, r.top, r.right, r.bottom];
+                    if l.bounds != Some(coords) && !set_bounds(&l.view.controller, coords) {
+                        detached.push(id);
+                        continue;
+                    }
+                    l.bounds = Some(coords);
+                    if !l.shown {
+                        l.shown = l.view.controller.SetIsVisible(true).is_ok();
+                        if !l.shown {
+                            detached.push(id);
+                        }
+                    }
+                    if l.shown {
+                        self.frames[&w.id].track_pane(
+                            id != w.active,
+                            id,
+                            &l.view.controller,
+                            coords,
+                        );
+                    }
+                } else {
+                    // Hiding a WebView can pause the video before the pending
+                    // observation runs. Move it outside the client area while
+                    // preserving its dimensions. The timer also covers a hung page.
+                    if l.shown && self.auto_float.inspecting(id, l.epoch) && move_outside(l) {
+                        continue;
+                    }
+                    if l.shown
+                        && self
+                            .capture_pending
+                            .as_ref()
+                            .is_some_and(|c| c.id == id && c.timer != 0)
+                    {
+                        continue;
+                    }
+                    if l.shown {
+                        // Only take a preview on a real switch from a loaded visible
+                        // page. Never wake a tab or retain pixels for private windows.
+                        if !self.profile.private
+                            && self.state.settings.tab_previews
+                            && ui::previews::can_capture()
+                            && !ui::previews::recent(id)
+                            && self.capture_pending.as_ref().is_none_or(|p| p.timer == 0)
+                            && l.hidden.is_none()
+                            && !t.loading
+                            && !t.failed
+                            && w.active != id
+                            && !t.audio
+                            && !t.keep_awake
+                            && move_outside(l)
+                        {
+                            let timer = SetTimer(null_mut(), 0, 200, None);
+                            if timer == 0 {
+                                if l.view.controller.SetIsVisible(false).is_err() {
+                                    detached.push(id);
+                                }
+                                l.shown = false;
+                                l.hidden = Some(Instant::now());
+                                continue;
+                            }
+                            self.serial += 1;
+                            let capture = self.serial;
+                            let pending = Capture {
+                                key: capture,
+                                id,
+                                timer,
+                                started: Instant::now(),
+                                lease: Rc::new(()),
+                            };
+                            let lease = Rc::downgrade(&pending.lease);
+                            self.capture_pending = Some(pending);
+                            let epoch = l.epoch;
+                            engine::tools::thumbnail(&l.view.core, lease, move |b| {
+                                queue(Msg::Thumbnail(id, epoch, capture, b))
+                            });
+                            l.hidden = Some(Instant::now());
+                            continue;
+                        }
+                        if l.view.controller.SetIsVisible(false).is_err() {
+                            detached.push(id);
+                        }
+                        l.shown = false;
+                    }
+                    l.hidden.get_or_insert_with(Instant::now);
+                }
+            }
+        }
+        for id in detached {
+            if self.capture_pending.as_ref().is_some_and(|c| c.id == id) {
+                self.capture_pending = None;
+            }
+            ui::previews::clear(id);
+            self.live.remove(&id);
+            if let Some(t) = s.tab_mut(id) {
+                t.failed = true;
+                t.loading = false;
+                t.title = "View unavailable. Reload to retry.".into();
+                redraw.insert(s.windows[locations[&id].0].id);
+            }
+        }
+        self.frames.retain(|id, _| s.window(*id).is_some());
+        self.eager.retain(|id| {
+            locations.contains_key(id)
+                && !self.live.contains_key(id)
+                && !self.creating.contains_key(id)
+        });
+        if self.env.is_none()
+            && (!visible.is_empty() || !self.eager.is_empty() || self.profile_tool.is_some())
+            && !self.initializing
+            && !self.engine_failed
+        {
+            self.initializing = true;
+            if let Err(e) =
+                engine::initialize(&self.profile.dir.join("WebView2"), self.extensions, send(0))
+            {
+                self.initializing = false;
+                self.engine_failed = true;
+                self.profile_tool = None;
+                return Err(format!("WebView2 could not start. Install or repair Microsoft Edge WebView2 Evergreen. {e}"));
+            }
+        }
+        if let Some(env) = &self.env {
+            // Visible candidates are rediscovered on every sync. Only explicitly
+            // requested loads survive across creation slots.
+            let capacity = self.creating.capacity(self.pressure);
+            if visible.len() > 1 {
+                let foreground = unsafe { GetForegroundWindow() };
+                visible.sort_by_key(|id| {
+                    let (wi, _, parent) = locations[id];
+                    (parent != foreground, s.windows[wi].active != *id)
+                });
+            }
+            for id in visible.into_iter().chain(self.eager.iter().copied()) {
+                // Keep one slot available for a foreground switch when possible.
+                let limit = if rects.contains_key(&id) {
+                    capacity
+                } else {
+                    (capacity - 1).max(1)
+                };
+                if self.creating.0.len() >= limit {
+                    break;
+                }
+                let Some(&(wi, ti, parent)) = locations.get(&id) else {
+                    continue;
+                };
+                if self.live.contains_key(&id)
+                    || self.creating.reserved(id)
+                    || s.windows[wi].tabs[ti].failed
+                {
+                    continue;
+                }
+                let tab = &mut s.windows[wi].tabs[ti];
+                tab.loading = true;
+                tab.sleeping = false;
+                tab.discarded = false;
+                redraw.insert(s.windows[locations[&id].0].id);
+                self.serial += 1;
+                let token = self.serial;
+                self.creating.0.push(Creation {
+                    id,
+                    token,
+                    demand: if eager.contains(&id) {
+                        Demand::Explicit
+                    } else {
+                        Demand::Visible
+                    },
+                });
+                if let Err(e) = env.create(
+                    parent as isize,
+                    id,
+                    self.profile.private,
+                    &self.state.settings,
+                    send(token),
+                ) {
+                    queue(Msg::Engine(
+                        token,
+                        Event::Error(Some(id), format!("Unable to create this tab. {e}")),
+                    ));
+                }
+            }
+            self.eager.retain(|id| {
+                !self.creating.contains_key(id)
+                    && locations
+                        .get(id)
+                        .is_some_and(|&(wi, ti, _)| !s.windows[wi].tabs[ti].failed)
+            });
+        }
+        for id in redraw {
+            if let (Some(w), Some(f)) = (s.window(id), self.frames.get_mut(&id)) {
+                f.sync(w, &self.state.settings);
+            }
+        }
+        self.retire_notices();
+        self.start_profile_tool()
+    }
+    pub(super) fn focus_view(&self, wid: u64) {
+        if let Some(w) = self.state.session.window(wid) {
+            if let Some(l) = self.live.get(&w.active) {
+                unsafe {
+                    let _ = l
+                        .view
+                        .controller
+                        .MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+                }
+            } else if let Some(f) = self.frames.get(&wid) {
+                unsafe {
+                    SetFocus(f.hwnd);
+                }
+            }
+        }
+    }
+    pub(super) fn go(&mut self, wid: u64, input: &str) -> Result<(), String> {
+        let Some(w) = self.state.session.window(wid) else {
+            return Ok(());
+        };
+        let id = w.active;
+        let url = navigation::resolve_for_settings(input, &self.state.settings)?;
+        if !navigation::allowed(&url) {
+            return Err("Only HTTP and HTTPS pages can be opened here.".into());
+        }
+        self.popup.hide();
+        if self.state.session.tab(id).is_none() {
+            self.state.session.new_tab(wid, url, true);
+        } else if let Some(l) = self.live.get(&id) {
+            unsafe {
+                l.view
+                    .core
+                    .Navigate(&HSTRING::from(&url))
+                    .map_err(|_| "Navigation was declined.")?;
+            }
+            if let Some(t) = self.state.session.tab_mut(id) {
+                t.loading = true;
+            }
+            self.frames[&wid].set_text(&url);
+        } else {
+            if let Some(t) = self.state.session.tab_mut(id) {
+                t.url = url;
+                t.title.clear();
+                t.failed = false;
+                t.loading = true;
+                t.scroll = 0;
+                // A submitted address is explicit even if the user switches
+                // away before the runtime or a creation slot becomes available.
+                if !self.eager.contains(&id) {
+                    self.eager.push_back(id);
+                }
+            }
+            self.engine_failed = false;
+        }
+        self.focus_view(wid);
+        self.dirty = true;
+        self.sync()
+    }
+    // Feed items can update history, the title and playback while the user
+    // scrolls. Keep native chrome current without reconciling the visibility,
+    // zoom and lifecycle of every controller on each such notification.
+    fn sync_page_chrome(&mut self, id: u64) -> Result<(), String> {
+        let Some((window, tab)) = self
+            .state
+            .session
+            .windows
+            .iter()
+            .find_map(|w| w.tabs.iter().find(|t| t.id == id).map(|t| (w, t)))
+        else {
+            return Ok(());
+        };
+        let Some(frame) = self.frames.get_mut(&window.id) else {
+            return self.sync();
+        };
+        // Switching workspaces or leaving fullscreen rebuilds the snapshot
+        // from the model. Keep both panes current even without a tab strip.
+        if window.active == id
+            || window.split == Some(id)
+            || (!frame.fullscreen && tab.workspace == window.workspace)
+        {
+            frame.sync(window, &self.state.settings);
+        }
+        self.retire_notices();
+        Ok(())
+    }
+
+    fn page_metadata(&mut self, token: u64, id: u64, first: Event) -> Result<(), String> {
+        let Some((wi, ti)) = self
+            .state
+            .session
+            .windows
+            .iter()
+            .enumerate()
+            .find_map(|(wi, w)| w.tabs.iter().position(|t| t.id == id).map(|ti| (wi, ti)))
+        else {
+            return Ok(());
+        };
+        // Consume only adjacent updates from this controller. Never hold the
+        // queue borrow across a WebView call, or cross a document boundary.
+        let adjacent = std::iter::from_fn(|| {
+            QUEUE.with(|queue| {
+                let mut queue = queue.borrow_mut();
+                match queue.front()? {
+                    Msg::Engine(
+                        k,
+                        Event::Title(tab, _)
+                        | Event::Source {
+                            id: tab,
+                            new_document: false,
+                            ..
+                        },
+                    ) if *k == token && *tab == id => {}
+                    _ => return None,
+                }
+                let Msg::Engine(_, event) = queue.pop_front()? else {
+                    unreachable!()
+                };
+                Some(event)
+            })
+        });
+        let mut changed = false;
+        let mut invalidated = false;
+        // Bound work per dispatch so an active feed still yields to input.
+        for event in std::iter::once(first).chain(adjacent).take(8) {
+            match event {
+                Event::Title(_, title) => {
+                    let t = &mut self.state.session.windows[wi].tabs[ti];
+                    if t.title != title {
+                        t.title = title;
+                        changed = true;
+                    }
+                }
+                Event::Source {
+                    url, new_document, ..
+                } => {
+                    if !invalidated {
+                        if self.capture_pending.as_ref().is_some_and(|c| c.id == id) {
+                            self.stop_capture();
+                        }
+                        ui::previews::clear(id);
+                        invalidated = true;
+                    }
+                    let t = &mut self.state.session.windows[wi].tabs[ti];
+                    if !new_document && t.url == url {
+                        continue;
+                    }
+                    let Some(parsed) = navigation::web_url(&url) else {
+                        continue;
+                    };
+                    // Validated HTTP(S) without userinfo. Borrow the canonical
+                    // origin instead of allocating it for every history edit.
+                    let origin = &parsed[..url::Position::BeforePath];
+                    let live = self.live.get_mut(&id).unwrap();
+                    let same_origin = live.origin == origin;
+                    if t.url != url {
+                        if !t.loading {
+                            live.navigation_count = live.navigation_count.max(2);
+                        }
+                        live.cancel_sleep(t);
+                        self.serial += 1;
+                        live.epoch = self.serial;
+                        t.scroll = 0;
+                        t.url = url;
+                    }
+                    if !same_origin {
+                        ui::icons::clear(id);
+                        origin.clone_into(&mut live.origin);
+                    }
+                    if new_document || !same_origin || t.loading {
+                        self.dirty = true;
+                        return self.sync();
+                    }
+                    changed = true;
+                }
+                _ => unreachable!(),
+            }
+        }
+        if changed {
+            self.dirty = true;
+            return self.sync_page_chrome(id);
+        }
+        Ok(())
+    }
+
+    fn engine(&mut self, token: u64, event: Event) -> Result<(), String> {
+        use Event::*;
+        if self
+            .profile_tool
+            .is_some_and(|r| r.generation == Some(token))
+        {
+            match event {
+                Created(_, view) => {
+                    if let Some(request) = self.profile_tool.take() {
+                        self.finish_profile_tool(request, view);
+                    }
+                    return Ok(());
+                }
+                Error(_, text) => {
+                    self.profile_tool = None;
+                    return Err(text);
+                }
+                _ => return Ok(()),
+            }
+        }
+        let id = match &event {
+            Ready(_) | Error(..) | Created(..) => None,
+            Icon(id, _)
+            | Title(id, _)
+            | Source { id, .. }
+            | Audio(id, _)
+            | Loading(id, _)
+            | Complete(id, _)
+            | Popup(id, _)
+            | Notice(id, _)
+            | Action(id, _)
+            | MediaKey(id)
+            | Fullscreen(id, _)
+            | Status(id, _)
+            | DownloadWarning(id, _)
+            | Failed(id) => Some(*id),
+        };
+        if let Some(id) = id {
+            if self.live.get(&id).is_none_or(|l| l.generation != token) {
+                return Ok(());
+            }
+            // Invalidate both the compositor lease and any queued decoder job
+            // before processing navigation, including same-URL reloads.
+            if matches!(&event, Loading(_, true) | Failed(_) | Audio(_, true)) {
+                if self.capture_pending.as_ref().is_some_and(|c| c.id == id) {
+                    self.stop_capture();
+                }
+                ui::previews::clear(id);
+            }
+        }
+        let session = &mut self.state.session;
+        match event {
+            Ready(e) => {
+                self.env = Some(e);
+                self.initializing = false;
+            }
+            Error(Some(id), text) => {
+                if self.creating.finish(id, token) {
+                    if let Some(t) = session.tab_mut(id) {
+                        t.failed = true;
+                        t.loading = false;
+                        t.title = "Tab unavailable — press F5 to retry".into();
+                    }
+                    self.sync()?;
+                    return Err(text);
+                }
+            }
+            Error(None, text) => {
+                self.profile_tool = None;
+                self.initializing = false;
+                self.engine_failed = true;
+                return Err(text);
+            }
+            Created(id, view) => {
+                if !self.creating.finish(id, token) || self.live.contains_key(&id) {
+                    // View::drop closes the unused hidden controller. Do this
+                    // before refilling the slot, without starting navigation.
+                    drop(view);
+                    return self.sync();
+                }
+                let Some(wid) = session.window_for_tab(id) else {
+                    drop(view);
+                    return self.sync();
+                };
+                let Some(t) = session.tab_mut(id) else {
+                    drop(view);
+                    return self.sync();
+                };
+                let hwnd = self.frames[&wid].hwnd;
+                if t.url.is_empty() || !navigation::allowed(&t.url) {
+                    t.failed = !t.url.is_empty();
+                    t.loading = false;
+                    drop(view);
+                    return self.sync();
+                }
+                t.sleeping = false;
+                t.discarded = false;
+                let result = view
+                    .update_preferences(&self.state.settings)
+                    .map_err(|_| "Could not activate this tab’s content filters.")
+                    .and_then(|_| unsafe {
+                        view.controller
+                            .SetParentWindow(Parent(hwnd))
+                            .map_err(|_| "Unable to attach this page to its window.")
+                    })
+                    .and_then(|_| unsafe {
+                        view.core
+                            .Navigate(&HSTRING::from(&t.url))
+                            .map_err(|_| "Could not open this address.")
+                    });
+                if let Err(message) = result {
+                    t.failed = true;
+                    t.loading = false;
+                    drop(view);
+                    self.sync()?;
+                    return Err(message.into());
+                }
+                self.live.insert(
+                    id,
+                    Live {
+                        view,
+                        parent: hwnd,
+                        hidden: None,
+                        suspended_at: None,
+                        page_appearance: None,
+                        navigation_count: 0,
+                        inspecting: false,
+                        generation: token,
+                        epoch: token,
+                        shown: false,
+                        bounds: None,
+                        origin: navigation::origin(&t.url),
+                        low: false,
+                        manual_low: false,
+                        probe: None,
+                        restore_scroll: t.scroll > 0,
+                        zoom: 1.,
+                        muted: false,
+                    },
+                );
+            }
+            Source { id, .. } | Title(id, _) => return self.page_metadata(token, id, event),
+            Icon(id, bytes) => {
+                ui::icons::set(id, bytes);
+                if let Some(frame) = session.window_for_tab(id).and_then(|w| self.frames.get(&w)) {
+                    frame.redraw_tab(id);
+                }
+                return Ok(());
+            }
+            Audio(id, a) => {
+                let t = session.tab_mut(id).unwrap();
+                t.audio = a;
+                let l = self.live.get_mut(&id).unwrap();
+                if a || !t.sleeping {
+                    l.cancel_sleep(t);
+                }
+                return self.sync_page_chrome(id);
+            }
+            Loading(id, on) => {
+                let t = session.tab_mut(id).unwrap();
+                t.loading = on;
+                if on {
+                    t.failed = false;
+                    let l = self.live.get_mut(&id).unwrap();
+                    self.serial += 1;
+                    l.epoch = self.serial;
+                    l.navigation_count = l.navigation_count.saturating_add(1);
+                    l.cancel_sleep(t);
+                    l.zoom = 0.;
+                }
+            }
+            Complete(id, ok) => {
+                let t = session.tab_mut(id).unwrap();
+                t.loading = false;
+                t.failed = !ok;
+                let l = self.live.get_mut(&id).unwrap();
+                let restore = std::mem::take(&mut l.restore_scroll) && l.navigation_count == 1;
+                if ok {
+                    if restore {
+                        engine::media::restore_scroll(&l.view.core, &t.url, t.scroll);
+                    }
+                    if !self.profile.private {
+                        library::visit(&mut self.state, id);
+                    }
+                }
+                self.dirty = true;
+            }
+            Notice(id, notice) => {
+                self.site_notice(id, notice);
+                return Ok(());
+            }
+            Popup(id, url) => {
+                if navigation::allowed(&url) {
+                    if let Some(wid) = session.window_for_tab(id) {
+                        session.new_tab(wid, url, true);
+                        self.dirty = true;
+                    }
+                }
+            }
+            MediaKey(id) => {
+                if let Some(wid) = session.window_for_tab(id) {
+                    self.media_key_from_pane(wid, id);
+                }
+                return Ok(());
+            }
+            Action(id, a) => {
+                if let Some(wid) = session.window_for_tab(id) {
+                    let w = session.window(wid).unwrap();
+                    if w.active != id && w.split != Some(id) {
+                        return Ok(());
+                    }
+                    if w.active != id {
+                        session.select(id);
+                        self.sync()?;
+                    }
+                    return self.action(wid, a, Some(id), None);
+                }
+                return Ok(());
+            }
+            Failed(id) => {
+                self.live.remove(&id);
+                if let Some(t) = session.tab_mut(id) {
+                    t.failed = true;
+                    t.loading = false;
+                    t.title = "This tab stopped responding. Press F5 to restore.".into();
+                }
+            }
+            Fullscreen(id, on) => {
+                if let Some(wid) = session.window_for_tab(id) {
+                    let f = self.frames.get_mut(&wid).unwrap();
+                    if session.window(wid).unwrap().active == id && f.fullscreen != on {
+                        f.toggle_fullscreen();
+                    }
+                }
+            }
+            DownloadWarning(id, text) => {
+                self.download_warning(id, text);
+                return Ok(());
+            }
+            Status(id, text) => {
+                if let Some(t) = session.tab_mut(id) {
+                    if t.title.is_empty() {
+                        t.title = text;
+                    }
+                }
+            }
+        }
+        self.sync()
+    }
+    pub(super) fn handle(&mut self, msg: Msg) -> Result<(), String> {
+        match msg {
+            Msg::Thumbnail(id, epoch, capture, bytes) => {
+                if !self
+                    .capture_pending
+                    .as_ref()
+                    .is_some_and(|c| c.key == capture && c.id == id)
+                {
+                    return Ok(());
+                }
+                self.stop_capture();
+                if let Some(bytes) = bytes.filter(|_| {
+                    !self.profile.private
+                        && self.state.settings.tab_previews
+                        && ui::previews::can_capture()
+                        && self
+                            .live
+                            .get(&id)
+                            .is_some_and(|l| l.epoch == epoch && !l.shown)
+                }) {
+                    ui::previews::set(id, bytes);
+                }
+                return Ok(());
+            }
+            Msg::AutoFloat(check, playing) => return self.finish_auto_float(check, playing),
+            Msg::NoticeDismiss(serial) => {
+                self.dismiss_notice(serial);
+                return Ok(());
+            }
+            Msg::NoticeDone(serial, clicked) => return self.finish_notice(serial, clicked),
+            Msg::ResetKeys => {
+                self.modifiers = [false; 3];
+                self.popup.hide();
+                return Ok(());
+            }
+            Msg::Exec(f) => {
+                f();
+                return Ok(());
+            }
+            Msg::Welcome(wid) => {
+                if let Some(f) = self.frames.get(&wid) {
+                    let import = wizard::welcome(f.hwnd);
+                    self.state.settings.first_run = false;
+                    self.dirty = true;
+                    if import {
+                        queue(Msg::Act(wid, Action::Import));
+                    } else {
+                        f.focus_address();
+                    }
+                }
+            }
+            Msg::Engine(token, e) => return self.engine(token, e),
+            Msg::Go(wid, url) => return self.go(wid, &url),
+            Msg::DroppedLink(wid, url) => {
+                if self.state.session.window(wid).is_none()
+                    || !navigation::web_url(&url).is_some_and(|u| {
+                        u.scheme() == "https" && u.username().is_empty() && u.password().is_none()
+                    })
+                {
+                    return Ok(());
+                }
+                self.popup.hide();
+                self.state.session.new_tab(wid, url, true);
+                self.engine_failed = false;
+                self.dirty = true;
+                self.sync()?;
+                self.focus_view(wid);
+                return Ok(());
+            }
+            Msg::Resize(wid) => {
+                let Some(frame) = self.frames.get(&wid) else {
+                    return Ok(());
+                };
+                let (moved, relayout) = frame.take_resize();
+                self.popup.hide();
+                self.dirty = true;
+                if let Some(w) = self.state.session.window(wid).filter(|_| moved) {
+                    for id in [Some(w.active), w.split].into_iter().flatten() {
+                        if let Some(v) = self
+                            .live
+                            .get(&id)
+                            .filter(|v| v.shown && v.parent == frame.hwnd)
+                        {
+                            unsafe {
+                                let _ = v.view.controller.NotifyParentWindowPositionChanged();
+                            }
+                        }
+                    }
+                }
+                if !relayout {
+                    return Ok(());
+                }
+            }
+            Msg::Close(wid) => {
+                if self.return_auto_float(wid)? {
+                    return Ok(());
+                }
+                return self.request_close(wid, Operation::Window);
+            }
+            Msg::Checked(token, id, risk, scroll) => return self.checked(token, id, risk, scroll),
+            Msg::Act(wid, a) => return self.action(wid, a, None, None),
+            Msg::MediaControlsReady(result) => return self.finish_media_controls(result),
+            Msg::MediaKeyReady(request) => {
+                self.media_key_ready(request);
+                return Ok(());
+            }
+            Msg::MediaKey(wid, command) => {
+                self.media_key(wid, command);
+                return Ok(());
+            }
+            Msg::At(wid, a, x, y) => return self.action(wid, a, None, Some((x, y))),
+            Msg::Drag(wid, id, to, index) => {
+                if self.state.session.window_for_tab(id) != Some(wid) {
+                    return Ok(());
+                }
+                if to == 0 {
+                    self.state.session.detach(id);
+                } else {
+                    self.state.session.move_tab(id, to, index);
+                    self.state.session.select(id);
+                }
+                self.dirty = true;
+            }
+            Msg::Edit(wid) => {
+                if let Some(f) = self.frames.get(&wid) {
+                    if unsafe { GetFocus() } == f.edit {
+                        if f.address_is_composing() {
+                            self.popup.hide();
+                            return Ok(());
+                        }
+                        let value = f.text();
+                        self.popup.set_theme(&self.state.settings);
+                        if value.trim().is_empty() {
+                            self.popup.hide()
+                        } else {
+                            self.popup.show(
+                                f.hwnd,
+                                f.edit,
+                                wid,
+                                navigation::suggestions(&value, &self.state),
+                            );
+                        }
+                    }
+                }
+                return Ok(());
+            }
+            Msg::Blur(wid) => {
+                self.popup.hide();
+                self.modifiers = [false; 3];
+                if !self.frames.contains_key(&wid) {
+                    return Ok(());
+                }
+            }
+            Msg::Probe(id, token, snap, manual) => {
+                self.probed(id, token, snap, manual);
+                self.pump_reclaim();
+                return Ok(());
+            }
+            Msg::Slept(id, token, ok) => {
+                self.slept(id, token, ok);
+                self.pump_reclaim();
+            }
+            Msg::ScreenShare(origin, blocked) => {
+                if origin.is_empty() || navigation::origin(&origin) != origin {
+                    return Ok(());
+                }
+                let s = &mut self.state.settings;
+                if blocked {
+                    s.blocked_screen_share.insert(origin);
+                } else {
+                    s.blocked_screen_share.remove(&origin);
+                }
+                self.dirty = true;
+                let mut missed = false;
+                for l in self.live.values() {
+                    missed |= l.view.update_preferences(s).is_err()
+                        || !l.view.screen_share_control_available();
+                }
+                if missed {
+                    return Err("Some tabs could not apply the screen sharing policy. Close them and reopen them before continuing.".into());
+                }
+            }
+            Msg::Cleared(wid, ok) => {
+                if !ok {
+                    return Err("WebView2 could not clear all selected data.".into());
+                }
+                self.state.history.clear();
+                self.state.session.closed.clear();
+                self.state.session.closed_windows.clear();
+                self.dirty = true;
+                self.save()?;
+                if let Some(s) = &self.store {
+                    s.clear_backups()?;
+                }
+                if let Some(f) = self.frames.get(&wid) {
+                    dialog::info(f.hwnd,"Privacy","History, cached files, site data and session backups were cleared. Open tabs and bookmarks remain.");
+                }
+            }
+        }
+        self.sync()
+    }
+}
+
+#[cfg(test)]
+mod creation_tests {
+    use super::{Creation, Creations, Demand};
+    use model::lifecycle::Pressure;
+
+    fn pending() -> Creations {
+        Creations(vec![Creation {
+            id: 7,
+            token: 11,
+            demand: Demand::Visible,
+        }])
+    }
+
+    #[test]
+    fn quick_return_adopts_the_same_request_but_hidden_completion_is_discarded() {
+        let mut q = pending();
+        assert_eq!(q.reconcile(7, false, false), Some(false));
+        assert!(!q.contains_key(&7));
+        assert!(q.reserved(7));
+        assert_eq!(q.capacity(Pressure::Normal), 2);
+        assert_eq!(q.reconcile(7, true, false), Some(true));
+        assert!(!q.finish(7, 10));
+        assert!(q.finish(7, 11));
+        assert!(!q.reserved(7));
+
+        let mut q = pending();
+        assert_eq!(q.reconcile(7, false, false), Some(false));
+        assert!(!q.finish(7, 11));
+        assert!(!q.reserved(7));
+    }
+
+    #[test]
+    fn explicit_reload_survives_hiding_but_cannot_adopt_a_retired_request() {
+        let mut q = pending();
+        assert_eq!(q.reconcile(7, true, true), Some(true));
+        assert_eq!(q.reconcile(7, false, false), Some(true));
+        assert_eq!(q.capacity(Pressure::Critical), 1);
+        q.clear();
+        assert_eq!(q.reconcile(7, true, true), Some(false));
+        assert!(q.reserved(7));
+        assert!(!q.finish(7, 11));
+        assert!(!q.reserved(7));
+    }
+}

@@ -1,0 +1,509 @@
+//! MSAA client container with lightweight children from the live hit layout.
+
+use super::super::{
+    host,
+    keyboard::{activate, layout_controls, Control, Target},
+    page_title, tooltip_text, Host, Snapshot,
+};
+use model::{shortcuts, Action};
+use std::{ptr::null_mut, rc::Rc};
+use windows::{
+    core::{implement, Interface, Result, BSTR, GUID, PCWSTR},
+    Win32::{
+        Foundation::{E_FAIL, E_INVALIDARG, E_NOTIMPL, HWND, S_FALSE},
+        System::{
+            Com::{IDispatch, IDispatch_Impl, ITypeInfo, DISPATCH_FLAGS, DISPPARAMS, EXCEPINFO},
+            Variant::VARIANT,
+        },
+        UI::Accessibility::{
+            CreateStdAccessibleObject, IAccessible, IAccessible_Impl, LresultFromObject,
+            NAVDIR_FIRSTCHILD, NAVDIR_LASTCHILD, NAVDIR_NEXT, NAVDIR_PREVIOUS, ROLE_SYSTEM_LINK,
+            ROLE_SYSTEM_PAGETAB, ROLE_SYSTEM_PUSHBUTTON, SELFLAG_TAKEFOCUS, SELFLAG_TAKESELECTION,
+        },
+    },
+};
+use windows_sys::Win32::{
+    Foundation::{HWND as RawHwnd, LRESULT, POINT, WPARAM},
+    Graphics::Gdi::{ClientToScreen, ScreenToClient},
+    UI::{
+        Accessibility::NotifyWinEvent,
+        Controls::{STATE_SYSTEM_FOCUSABLE, STATE_SYSTEM_UNAVAILABLE},
+        Input::KeyboardAndMouse::{GetFocus, IsWindowEnabled},
+        WindowsAndMessaging::{
+            EVENT_OBJECT_FOCUS, EVENT_OBJECT_REORDER, EVENT_OBJECT_SELECTION,
+            EVENT_OBJECT_SELECTIONWITHIN, EVENT_OBJECT_STATECHANGE, OBJID_CLIENT,
+            STATE_SYSTEM_COLLAPSED, STATE_SYSTEM_EXPANDED, STATE_SYSTEM_FOCUSED,
+            STATE_SYSTEM_SELECTABLE, STATE_SYSTEM_SELECTED,
+        },
+    },
+};
+
+fn controls(view: &Snapshot) -> impl Iterator<Item = Control> + '_ {
+    // The native EDIT provides its own accessible object.
+    layout_controls(&view.layout, view.settings.vertical).filter(|c| !c.target.address())
+}
+
+fn focused_index(view: &Snapshot, focused: Option<Target>) -> Option<usize> {
+    let target = focused?;
+    controls(view).position(|control| control.target == target)
+}
+
+fn tab_index(view: &Snapshot, tab: u64) -> Option<usize> {
+    controls(view).position(|control| control.target.tab() == Some(tab))
+}
+
+unsafe fn standard(hwnd: RawHwnd) -> Result<IAccessible> {
+    let mut raw = null_mut();
+    CreateStdAccessibleObject(HWND(hwnd), OBJID_CLIENT, &IAccessible::IID, &mut raw)?;
+    if raw.is_null() {
+        return Err(E_NOTIMPL.into());
+    }
+    Ok(IAccessible::from_raw(raw))
+}
+
+pub(in crate::frame) unsafe fn object(
+    hwnd: RawHwnd,
+    state: &Rc<Host>,
+    wp: WPARAM,
+) -> Option<LRESULT> {
+    let client: IAccessible = Client {
+        hwnd,
+        host: Rc::downgrade(state),
+        native: standard(hwnd).ok()?,
+    }
+    .into();
+    Some(
+        LresultFromObject(
+            &IAccessible::IID,
+            windows::Win32::Foundation::WPARAM(wp),
+            &client,
+        )
+        .0,
+    )
+}
+
+pub(in crate::frame) unsafe fn layout_changed(
+    hwnd: RawHwnd,
+    previous: &Snapshot,
+    current: &Snapshot,
+    old_focus: Option<Target>,
+    focus: Option<Target>,
+) {
+    let reordered = !controls(previous)
+        .map(|c| c.target)
+        .eq(controls(current).map(|c| c.target));
+    if reordered {
+        NotifyWinEvent(EVENT_OBJECT_REORDER, hwnd, OBJID_CLIENT, 0);
+    }
+    let old_index = focused_index(previous, old_focus);
+    let new_index = focused_index(current, focus);
+    if old_focus != focus || old_index != new_index {
+        focus_changed(hwnd, current, focus);
+    }
+    if previous.window.active == current.window.active && !reordered {
+        return;
+    }
+    let previous_selection = tab_index(previous, previous.window.active);
+    let selection = tab_index(current, current.window.active);
+    if previous.window.active == current.window.active
+        && previous_selection.is_some() == selection.is_some()
+    {
+        return;
+    }
+    let Ok(native) = standard(hwnd).and_then(|native| native.accChildCount()) else {
+        return;
+    };
+    if previous.window.active != current.window.active {
+        if let Some(index) = tab_index(current, previous.window.active) {
+            NotifyWinEvent(
+                EVENT_OBJECT_STATECHANGE,
+                hwnd,
+                OBJID_CLIENT,
+                native + index as i32 + 1,
+            );
+        }
+    }
+    if let Some(index) = selection {
+        NotifyWinEvent(
+            EVENT_OBJECT_SELECTION,
+            hwnd,
+            OBJID_CLIENT,
+            native + index as i32 + 1,
+        );
+    } else if previous_selection.is_some() {
+        NotifyWinEvent(EVENT_OBJECT_SELECTIONWITHIN, hwnd, OBJID_CLIENT, 0);
+    }
+}
+
+pub(in crate::frame) unsafe fn focus_changed(
+    hwnd: RawHwnd,
+    view: &Snapshot,
+    focused: Option<Target>,
+) {
+    if GetFocus() != hwnd {
+        return;
+    }
+    let child = match focused_index(view, focused) {
+        Some(index) => match standard(hwnd).and_then(|native| native.accChildCount()) {
+            Ok(count) => count + index as i32 + 1,
+            Err(_) => return,
+        },
+        None => 0,
+    };
+    NotifyWinEvent(EVENT_OBJECT_FOCUS, hwnd, OBJID_CLIENT, child);
+}
+
+#[implement(IAccessible, Agile = false)]
+struct Client {
+    hwnd: RawHwnd,
+    host: std::rc::Weak<Host>,
+    native: IAccessible,
+}
+
+type PaintedChild = (Rc<Host>, Rc<Snapshot>, Control);
+
+impl Client {
+    fn live(&self) -> Result<(Rc<Host>, Rc<Snapshot>)> {
+        let state = self.host.upgrade().ok_or(E_NOTIMPL)?;
+        let current = host(self.hwnd).filter(|current| Rc::ptr_eq(current, &state));
+        if current.is_none() {
+            return Err(E_NOTIMPL.into());
+        }
+        let view = state.view.borrow().clone().ok_or(E_NOTIMPL)?;
+        Ok((state, view))
+    }
+
+    fn painted(&self, child: &VARIANT) -> Result<Option<PaintedChild>> {
+        let (state, view) = self.live()?;
+        let child = i32::try_from(child)?;
+        let native = unsafe { self.native.accChildCount()? };
+        if (0..=native).contains(&child) {
+            return Ok(None);
+        }
+        if child <= native {
+            return Err(E_INVALIDARG.into());
+        }
+        let control = controls(&view)
+            .nth((child - native - 1) as usize)
+            .ok_or(E_INVALIDARG)?;
+        Ok(Some((state, view, control)))
+    }
+
+    fn id(&self, index: usize) -> Result<VARIANT> {
+        Ok((unsafe { self.native.accChildCount()? } + index as i32 + 1).into())
+    }
+}
+
+fn name(view: &Snapshot, target: Target) -> String {
+    match target.action {
+        Action::Select(id) | Action::Close(id) => {
+            let title = view
+                .window
+                .tabs
+                .iter()
+                .find(|t| t.id == id)
+                .map_or_else(|| "Tab".into(), page_title);
+            if matches!(target.action, Action::Close(_)) {
+                format!("Close {title}")
+            } else if target.tab().is_none() {
+                format!("Activate pane for {title}")
+            } else {
+                title
+            }
+        }
+        Action::Quick(index) => ui::home::LINKS
+            .get(index)
+            .map_or("Quick link", |(title, _)| title)
+            .into(),
+        Action::FocusAddress => "Search or enter URL".into(),
+        Action::Import => "Import browser data".into(),
+        action => tooltip_text(action, view).unwrap_or_else(|| format!("{action:?}")),
+    }
+}
+
+impl IDispatch_Impl for Client_Impl {
+    fn GetTypeInfoCount(&self) -> Result<u32> {
+        Ok(0)
+    }
+    fn GetTypeInfo(&self, _: u32, _: u32) -> Result<ITypeInfo> {
+        Err(E_NOTIMPL.into())
+    }
+    fn GetIDsOfNames(
+        &self,
+        _: *const GUID,
+        _: *const PCWSTR,
+        _: u32,
+        _: u32,
+        _: *mut i32,
+    ) -> Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+    fn Invoke(
+        &self,
+        _: i32,
+        _: *const GUID,
+        _: u32,
+        _: DISPATCH_FLAGS,
+        _: *const DISPPARAMS,
+        _: *mut VARIANT,
+        _: *mut EXCEPINFO,
+        _: *mut u32,
+    ) -> Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+}
+
+impl IAccessible_Impl for Client_Impl {
+    fn accParent(&self) -> Result<IDispatch> {
+        self.live()?;
+        unsafe { self.native.accParent() }
+    }
+
+    fn accChildCount(&self) -> Result<i32> {
+        let (_, view) = self.live()?;
+        Ok(unsafe { self.native.accChildCount()? } + controls(&view).count() as i32)
+    }
+
+    fn get_accChild(&self, child: &VARIANT) -> Result<IDispatch> {
+        if self.painted(child)?.is_some() {
+            return Err(S_FALSE.into());
+        }
+        unsafe { self.native.get_accChild(child) }
+    }
+
+    fn get_accName(&self, child: &VARIANT) -> Result<BSTR> {
+        if let Some((_, view, control)) = self.painted(child)? {
+            return Ok(name(&view, control.target).into());
+        }
+        unsafe { self.native.get_accName(child) }
+    }
+
+    fn get_accRole(&self, child: &VARIANT) -> Result<VARIANT> {
+        if let Some((_, _, control)) = self.painted(child)? {
+            let role = match control.target.action {
+                Action::Select(_) if control.target.tab().is_some() => ROLE_SYSTEM_PAGETAB,
+                Action::Quick(_) => ROLE_SYSTEM_LINK,
+                _ => ROLE_SYSTEM_PUSHBUTTON,
+            };
+            return Ok((role as i32).into());
+        }
+        unsafe { self.native.get_accRole(child) }
+    }
+
+    fn get_accState(&self, child: &VARIANT) -> Result<VARIANT> {
+        if let Some((host, view, control)) = self.painted(child)? {
+            let enabled = unsafe { IsWindowEnabled(self.hwnd) } != 0;
+            let mut state = if enabled {
+                STATE_SYSTEM_FOCUSABLE
+            } else {
+                STATE_SYSTEM_UNAVAILABLE
+            };
+            if unsafe { host.keyboard.focused_target(self.hwnd) } == Some(control.target) {
+                state |= STATE_SYSTEM_FOCUSED;
+            }
+            if let Some(id) = control.target.tab() {
+                if enabled {
+                    state |= STATE_SYSTEM_SELECTABLE;
+                }
+                if view.window.active == id {
+                    state |= STATE_SYSTEM_SELECTED;
+                }
+            } else if let Action::ToggleGroup(id) = control.target.action {
+                if let Some(group) = view.window.groups.iter().find(|group| group.id == id) {
+                    state |= if group.collapsed {
+                        STATE_SYSTEM_COLLAPSED
+                    } else {
+                        STATE_SYSTEM_EXPANDED
+                    };
+                }
+            }
+            return Ok((state as i32).into());
+        }
+        let state = unsafe { self.native.get_accState(child)? };
+        if i32::try_from(child)? == 0 {
+            let (host, view) = self.live()?;
+            let focused = unsafe { host.keyboard.focused_target(self.hwnd) };
+            if focused_index(&view, focused).is_some() {
+                return Ok((i32::try_from(&state)? & !(STATE_SYSTEM_FOCUSED as i32)).into());
+            }
+        }
+        Ok(state)
+    }
+
+    fn get_accValue(&self, child: &VARIANT) -> Result<BSTR> {
+        if self.painted(child)?.is_some() {
+            return Err(S_FALSE.into());
+        }
+        unsafe { self.native.get_accValue(child) }
+    }
+    fn get_accDescription(&self, child: &VARIANT) -> Result<BSTR> {
+        if self.painted(child)?.is_some() {
+            return Err(S_FALSE.into());
+        }
+        unsafe { self.native.get_accDescription(child) }
+    }
+    fn get_accHelp(&self, child: &VARIANT) -> Result<BSTR> {
+        if self.painted(child)?.is_some() {
+            return Err(S_FALSE.into());
+        }
+        unsafe { self.native.get_accHelp(child) }
+    }
+    fn get_accHelpTopic(&self, help: *mut BSTR, child: &VARIANT) -> Result<i32> {
+        if self.painted(child)?.is_some() || help.is_null() {
+            return Err(E_NOTIMPL.into());
+        }
+        unsafe { self.native.get_accHelpTopic(help, child) }
+    }
+    fn get_accKeyboardShortcut(&self, child: &VARIANT) -> Result<BSTR> {
+        if let Some((_, view, control)) = self.painted(child)? {
+            return shortcuts::display(control.target.action, &view.settings)
+                .map(BSTR::from)
+                .ok_or_else(|| S_FALSE.into());
+        }
+        unsafe { self.native.get_accKeyboardShortcut(child) }
+    }
+    fn get_accDefaultAction(&self, child: &VARIANT) -> Result<BSTR> {
+        if let Some((_, _, control)) = self.painted(child)? {
+            return Ok(match control.target.action {
+                Action::Select(_) => "Switch",
+                Action::Quick(_) => "Open",
+                _ => "Press",
+            }
+            .into());
+        }
+        unsafe { self.native.get_accDefaultAction(child) }
+    }
+
+    fn accFocus(&self) -> Result<VARIANT> {
+        let (host, view) = self.live()?;
+        let focused = unsafe { host.keyboard.focused_target(self.hwnd) };
+        if let Some(index) = focused_index(&view, focused) {
+            return self.id(index);
+        }
+        unsafe { self.native.accFocus() }
+    }
+
+    fn accSelection(&self) -> Result<VARIANT> {
+        let (_, view) = self.live()?;
+        if let Some(index) = tab_index(&view, view.window.active) {
+            return self.id(index);
+        }
+        unsafe { self.native.accSelection() }
+    }
+
+    fn accSelect(&self, flags: i32, child: &VARIANT) -> Result<()> {
+        if let Some((host, view, control)) = self.painted(child)? {
+            let flags = flags as u32;
+            let select = flags & SELFLAG_TAKESELECTION != 0;
+            if flags == 0
+                || flags & !(SELFLAG_TAKEFOCUS | SELFLAG_TAKESELECTION) != 0
+                || select && control.target.tab().is_none()
+            {
+                return Err(E_INVALIDARG.into());
+            }
+            if unsafe { IsWindowEnabled(self.hwnd) } == 0
+                || flags & SELFLAG_TAKEFOCUS != 0
+                    && !unsafe { host.keyboard.focus_control(self.hwnd, &view, control) }
+            {
+                return Err(E_FAIL.into());
+            }
+            if select && control.target.tab() != Some(view.window.active) {
+                activate(&view, control);
+            }
+            return Ok(());
+        }
+        unsafe { self.native.accSelect(flags, child) }
+    }
+
+    fn accDoDefaultAction(&self, child: &VARIANT) -> Result<()> {
+        if let Some((_, view, control)) = self.painted(child)? {
+            if unsafe { IsWindowEnabled(self.hwnd) } == 0 {
+                return Err(E_FAIL.into());
+            }
+            activate(&view, control);
+            return Ok(());
+        }
+        unsafe { self.native.accDoDefaultAction(child) }
+    }
+
+    fn accLocation(
+        &self,
+        x: *mut i32,
+        y: *mut i32,
+        w: *mut i32,
+        h: *mut i32,
+        child: &VARIANT,
+    ) -> Result<()> {
+        if [x, y, w, h].iter().any(|p| p.is_null()) {
+            return Err(E_INVALIDARG.into());
+        }
+        if let Some((_, _, control)) = self.painted(child)? {
+            let r = control.bounds;
+            let mut p = POINT {
+                x: r.left,
+                y: r.top,
+            };
+            if unsafe { ClientToScreen(self.hwnd, &mut p) } == 0 {
+                return Err(E_NOTIMPL.into());
+            }
+            unsafe {
+                x.write(p.x);
+                y.write(p.y);
+                w.write(r.right - r.left);
+                h.write(r.bottom - r.top);
+            }
+            return Ok(());
+        }
+        unsafe { self.native.accLocation(x, y, w, h, child) }
+    }
+
+    fn accHitTest(&self, x: i32, y: i32) -> Result<VARIANT> {
+        let (_, view) = self.live()?;
+        let mut p = POINT { x, y };
+        if unsafe { ScreenToClient(self.hwnd, &mut p) } != 0 {
+            if let Some(index) = controls(&view).position(|control| {
+                let r = control.bounds;
+                p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom
+            }) {
+                return self.id(index);
+            }
+        }
+        unsafe { self.native.accHitTest(x, y) }
+    }
+
+    fn accNavigate(&self, direction: i32, child: &VARIANT) -> Result<VARIANT> {
+        let id = i32::try_from(child)?;
+        let native = unsafe { self.native.accChildCount()? };
+        let count = self.accChildCount()?;
+        let next = match direction as u32 {
+            NAVDIR_FIRSTCHILD if id == 0 && native == 0 && count > 0 => Some(1),
+            NAVDIR_LASTCHILD if id == 0 && count > native => Some(count),
+            NAVDIR_NEXT if id > 0 && id >= native && id < count => Some(id + 1),
+            NAVDIR_PREVIOUS if id > native && id > 1 && id <= count => Some(id - 1),
+            _ => None,
+        };
+        if let Some(next) = next {
+            if next <= native {
+                return Ok(self.native_child(next)?.into());
+            }
+            return Ok(next.into());
+        }
+        if id > native {
+            return Ok(VARIANT::default());
+        }
+        unsafe { self.native.accNavigate(direction, child) }
+    }
+
+    fn put_accName(&self, _: &VARIANT, _: &BSTR) -> Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+    fn put_accValue(&self, _: &VARIANT, _: &BSTR) -> Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+}
+
+impl Client {
+    fn native_child(&self, id: i32) -> Result<IDispatch> {
+        unsafe { self.native.get_accChild(&id.into()) }
+    }
+}

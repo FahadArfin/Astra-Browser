@@ -1,0 +1,975 @@
+//! WebView2 lives on the shell's COM STA. Creation is asynchronous and all
+//! callbacks post to the same UI queue. Only visible tabs need a controller.
+
+pub mod downloads;
+pub mod eme;
+pub mod extensions;
+pub mod filter;
+pub mod gpu_capabilities;
+mod icons;
+pub mod image_zoom;
+mod launch_policy;
+pub mod media;
+pub mod notification;
+pub mod privacy;
+pub mod runtime_updates;
+pub mod security;
+mod sharing;
+mod sleep_guard;
+pub mod tools;
+pub mod video_info;
+
+use model::{shortcuts, Action, PageTheme, Settings};
+use std::{
+    cell::{Cell, RefCell},
+    ops::Deref,
+    path::Path,
+    rc::{Rc, Weak},
+    sync::LazyLock,
+};
+use webview2_com::{
+    take_pwstr, AcceleratorKeyPressedEventHandler, ContainsFullScreenElementChangedEventHandler,
+    CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
+    CreateCoreWebView2EnvironmentCompletedHandler, DocumentTitleChangedEventHandler,
+    IsDocumentPlayingAudioChangedEventHandler, Microsoft::Web::WebView2::Win32::*,
+    NavigationCompletedEventHandler, NavigationStartingEventHandler, ProcessFailedEventHandler,
+    SourceChangedEventHandler,
+};
+use windows::{
+    core::{w, Error, Interface, Result, BOOL, HSTRING, PCWSTR, PWSTR},
+    Win32::{
+        Foundation::{E_ACCESSDENIED, E_INVALIDARG, E_POINTER, HWND},
+        UI::Input::KeyboardAndMouse::{
+            GetKeyState, VK_CONTROL, VK_ESCAPE, VK_MEDIA_PLAY_PAUSE, VK_MENU, VK_SHIFT,
+        },
+    },
+};
+
+/// Must enqueue and return. Avoid re-entering the shell, especially during
+/// AcceleratorKeyPressed, while the browser is waiting for a synchronous reply.
+pub type SendEvent = Rc<dyn Fn(Event)>;
+
+pub enum Event {
+    Ready(Environment),
+    Created(u64, View),
+    Error(Option<u64>, String),
+    Source {
+        id: u64,
+        url: String,
+        /// False only for a confirmed in-document change (e.g. replaceState).
+        new_document: bool,
+    },
+    Title(u64, String),
+    /// A WebView2 PNG. Empty bytes remove the previous document's icon.
+    Icon(u64, Vec<u8>),
+    Loading(u64, bool),
+    Complete(u64, bool),
+    Audio(u64, bool),
+    Popup(u64, String),
+    Notice(u64, notification::Notice),
+    Action(u64, Action),
+    MediaKey(u64),
+    Failed(u64),
+    Fullscreen(u64, bool),
+    Status(u64, String),
+    DownloadWarning(u64, &'static str),
+}
+
+#[derive(Clone)]
+pub struct Environment {
+    pub raw: ICoreWebView2Environment,
+    updates: Rc<runtime_updates::Watch>,
+    // Default and AstraPrivate must never share policy, even within one environment.
+    preferences: [Rc<ProfilePreferences>; 2],
+}
+
+/// A single immutable snapshot per profile, plus live security rules which must
+/// take effect even on controllers that fail to update their resource filters.
+#[derive(Default)]
+struct ProfilePreferences {
+    https_only: Cell<bool>,
+    current: RefCell<Rc<PreferenceSnapshot>>,
+    sharing: Rc<RefCell<Settings>>,
+}
+
+#[derive(Default)]
+struct PreferenceSnapshot {
+    settings: Settings,
+    host_rules: Rc<filter::HostRules>,
+}
+
+impl Deref for PreferenceSnapshot {
+    type Target = Settings;
+
+    fn deref(&self) -> &Self::Target {
+        &self.settings
+    }
+}
+
+impl ProfilePreferences {
+    fn refresh(&self, settings: &Settings) {
+        self.https_only.set(settings.https_only);
+        let mut sharing = self.sharing.borrow_mut();
+        if sharing.blocked_screen_share != settings.blocked_screen_share {
+            sharing
+                .blocked_screen_share
+                .clone_from(&settings.blocked_screen_share);
+        }
+        let mut current = self.current.borrow_mut();
+        let hosts_changed = current.host_rules.rules != settings.blocked_hosts;
+        if hosts_changed
+            || current.lean_streaming != settings.lean_streaming
+            || current.block_known_trackers != settings.block_known_trackers
+            || current.tracker_exceptions != settings.tracker_exceptions
+            || current.tracker_site_exceptions != settings.tracker_site_exceptions
+            || current.shortcuts != settings.shortcuts
+            || current.block_popups != settings.block_popups
+            || current.popup_exceptions != settings.popup_exceptions
+            || current.theme != settings.theme
+            || current.page_theme != settings.page_theme
+            || current.tracking != settings.tracking
+        {
+            let host_rules = if hosts_changed {
+                Rc::new(filter::HostRules::new(settings.blocked_hosts.clone()))
+            } else {
+                current.host_rules.clone()
+            };
+            *current = Rc::new(PreferenceSnapshot {
+                settings: Settings {
+                    lean_streaming: settings.lean_streaming,
+                    block_known_trackers: settings.block_known_trackers,
+                    tracker_exceptions: settings.tracker_exceptions.clone(),
+                    tracker_site_exceptions: settings.tracker_site_exceptions.clone(),
+                    shortcuts: settings.shortcuts.clone(),
+                    block_popups: settings.block_popups,
+                    popup_exceptions: settings.popup_exceptions.clone(),
+                    theme: settings.theme.clone(),
+                    page_theme: settings.page_theme,
+                    tracking: settings.tracking.clone(),
+                    ..Settings::default()
+                },
+                host_rules,
+            });
+        }
+    }
+}
+
+// The filter and accelerator callbacks share the controller's last successful
+// snapshot. Only the pointer is local to a controller.
+type AppliedPreferences = Rc<RefCell<Rc<PreferenceSnapshot>>>;
+
+struct ControllerPreferences {
+    profile: Rc<ProfilePreferences>,
+    applied: AppliedPreferences,
+}
+
+impl ControllerPreferences {
+    fn new(profile: Rc<ProfilePreferences>) -> Self {
+        let applied = Rc::new(RefCell::new(profile.current.borrow().clone()));
+        Self { profile, applied }
+    }
+
+    fn update(&self, settings: &Settings, register: impl FnOnce(bool) -> Result<()>) -> Result<()> {
+        self.profile.refresh(settings);
+        let next = self.profile.current.borrow().clone();
+        // Do not borrow through a COM call. Always retry registration, even if
+        // another view already published this snapshot to the profile.
+        register(filter::enabled(&next))?;
+        self.applied.replace(next);
+        Ok(())
+    }
+}
+
+pub struct View {
+    pub core: ICoreWebView2,
+    pub controller: ICoreWebView2Controller,
+    navigation: Rc<Navigation>,
+    preferences: ControllerPreferences,
+    icons: Option<Rc<icons::Watcher>>,
+    filter: Option<Rc<filter::Filter>>,
+    screen_share_control: bool,
+}
+
+impl Drop for View {
+    fn drop(&mut self) {
+        self.navigation.closed.set(true);
+        self.icons = None;
+        // Close releases the registered handlers, including on partial setup
+        // failure or if the tab was closed before its controller arrived.
+        let closed = unsafe { self.controller.Close().is_ok() };
+        if let Some(filter) = self.filter.take() {
+            filter.controller_closed(closed);
+        }
+    }
+}
+
+/// Start the shared environment for this application's user data directory.
+/// The caller initializes COM and runs the ordinary UI message loop.
+pub fn initialize(dir: &Path, extensions: bool, send: SendEvent) -> Result<()> {
+    let folder = HSTRING::from(dir.as_os_str());
+    if !dir.is_absolute() || folder.contains(&0) {
+        return Err(E_INVALIDARG.into());
+    }
+    launch_policy::check_inherited_options(dir)?;
+    // A process environment override takes priority over the path passed to
+    // WebView2. Check before startup, then also verify the effective policy.
+    if let Some(path) = std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").filter(|p| !p.is_empty()) {
+        check_folder(dir, Path::new(&path))?;
+    }
+    let expected = dir.to_owned();
+    let completed =
+        CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |result, raw| {
+            let result = result.and_then(|()| {
+                let raw = raw.ok_or(E_POINTER)?;
+                let mut path = PWSTR::null();
+                unsafe {
+                    raw.cast::<ICoreWebView2Environment7>()?
+                        .UserDataFolder(&mut path)?
+                };
+                check_folder(&expected, Path::new(&take_pwstr(path)))?;
+                Ok(Environment {
+                    updates: Rc::new(runtime_updates::Watch::attach(&raw)),
+                    raw,
+                    preferences: Default::default(),
+                })
+            });
+            match result {
+                Ok(env) => send(Event::Ready(env)),
+                Err(err) => send(Event::Error(
+                    None,
+                    format!("WebView2 startup failed ({err})"),
+                )),
+            }
+            Ok(())
+        }));
+    // SAFETY: The options are configured before sharing the COM object. Input
+    // strings live through the call. WebView2 takes a reference to the callback.
+    unsafe {
+        let options = CoreWebView2EnvironmentOptions::default();
+        options.set_release_channels(COREWEBVIEW2_RELEASE_CHANNELS_STABLE);
+        options.set_exclusive_user_data_folder_access(true);
+        options.set_enable_tracking_prevention(true);
+        options.set_are_browser_extensions_enabled(extensions);
+        options.set_is_custom_crash_reporting_enabled(true);
+        let options: ICoreWebView2EnvironmentOptions = options.into();
+        CreateCoreWebView2EnvironmentWithOptions(PCWSTR::null(), &folder, &options, &completed)
+    }
+}
+
+fn check_folder(expected: &Path, actual: &Path) -> Result<()> {
+    if expected != actual {
+        return Err(Error::new(
+            E_ACCESSDENIED,
+            "WebView2 data folder was redirected",
+        ));
+    }
+    Ok(())
+}
+
+impl Environment {
+    /// Keep already pending controller creations current even without a live view.
+    pub fn refresh_preferences(&self, private: bool, settings: &Settings) {
+        self.preferences[usize::from(private)].refresh(settings);
+    }
+
+    /// Start a single hidden controller. The shell chooses its bounds and
+    /// visibility after reconciling Created with the current tab selection.
+    pub fn create(
+        &self,
+        hwnd: isize,
+        id: u64,
+        private: bool,
+        settings: &Settings,
+        send: SendEvent,
+    ) -> Result<()> {
+        let preferences = self.preferences[usize::from(private)].clone();
+        preferences.refresh(settings);
+        let completed = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
+            move |result, controller| {
+                let result = result.and_then(|()| {
+                    View::configure(
+                        controller.ok_or(E_POINTER)?,
+                        id,
+                        private,
+                        preferences,
+                        send.clone(),
+                    )
+                });
+                match result {
+                    Ok(view) => send(Event::Created(id, view)),
+                    Err(err) => send(Event::Error(
+                        Some(id),
+                        format!("WebView2 tab setup failed ({err})"),
+                    )),
+                }
+                Ok(())
+            },
+        ));
+        // No fallback to a regular controller when InPrivate is unavailable.
+        unsafe {
+            let env = self.raw.cast::<ICoreWebView2Environment10>()?;
+            let options = env.CreateCoreWebView2ControllerOptions()?;
+            options.SetProfileName(if private {
+                w!("AstraPrivate")
+            } else {
+                w!("Default")
+            })?;
+            options.SetIsInPrivateModeEnabled(private)?;
+            env.CreateCoreWebView2ControllerWithOptions(HWND(hwnd as *mut _), &options, &completed)
+        }
+    }
+}
+
+fn set_page_theme(profile: &ICoreWebView2Profile, settings: &Settings) -> Result<()> {
+    let theme = match settings.page_theme {
+        PageTheme::MatchBrowser if settings.theme.eq_ignore_ascii_case("dark") => PageTheme::Dark,
+        PageTheme::MatchBrowser if settings.theme.eq_ignore_ascii_case("light") => PageTheme::Light,
+        theme => theme,
+    };
+    let preferred = match theme {
+        PageTheme::Dark => COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK,
+        PageTheme::Light => COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT,
+        PageTheme::MatchBrowser | PageTheme::System => COREWEBVIEW2_PREFERRED_COLOR_SCHEME_AUTO,
+    };
+    unsafe {
+        let mut current = COREWEBVIEW2_PREFERRED_COLOR_SCHEME::default();
+        if profile.PreferredColorScheme(&mut current).is_ok() && current == preferred {
+            return Ok(());
+        }
+        profile.SetPreferredColorScheme(preferred)
+    }
+}
+
+/// Read this controller's SmartScreen requirement. Windows can override it,
+/// and the getter cannot attest to a check of a particular URL or download.
+pub fn reputation_checks_required(core: &ICoreWebView2) -> Result<bool> {
+    let mut required = BOOL::default();
+    // SAFETY: Called on the controller's UI apartment with a live out parameter.
+    unsafe {
+        core.Settings()?
+            .cast::<ICoreWebView2Settings8>()?
+            .IsReputationCheckingRequired(&mut required)?;
+    }
+    Ok(required.as_bool())
+}
+
+impl View {
+    /// Track the document through native dialogs, which can pump COM callbacks
+    /// before the shell processes its queued navigation events.
+    pub fn document_stamp(&self) -> Option<DocumentStamp> {
+        self.navigation
+            .pending
+            .get()
+            .is_none()
+            .then(|| DocumentStamp {
+                navigation: Rc::downgrade(&self.navigation),
+                revision: self.navigation.revision.get(),
+            })
+    }
+
+    /// True only if this controller registered the native screen capture handler.
+    pub fn screen_share_control_available(&self) -> bool {
+        self.screen_share_control
+    }
+
+    /// Update the system color preference for every view in this WebView2 profile.
+    pub fn update_page_theme(&self, settings: &Settings) -> Result<()> {
+        let profile = unsafe { self.core.cast::<ICoreWebView2_13>()?.Profile()? };
+        set_page_theme(&profile, settings)
+    }
+
+    /// Update this controller's registration independently of the other views.
+    pub fn skipped_artwork(&self) -> u64 {
+        self.filter
+            .as_ref()
+            .map_or(0, |filter| filter.skipped_artwork())
+    }
+
+    pub fn update_preferences(&self, settings: &Settings) -> Result<()> {
+        self.preferences.update(settings, |enabled| {
+            if let Some(filter) = &self.filter {
+                filter.update(enabled, settings.lean_streaming)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn configure(
+        controller: ICoreWebView2Controller,
+        id: u64,
+        private: bool,
+        preferences: Rc<ProfilePreferences>,
+        send: SendEvent,
+    ) -> Result<Self> {
+        let core = unsafe {
+            controller.CoreWebView2().inspect_err(|_| {
+                let _ = controller.Close();
+            })?
+        };
+        // Read the current policy at completion. Pending creates may finish in
+        // any order and must never restore an earlier snapshot.
+        let preferences = ControllerPreferences::new(preferences);
+        let settings = preferences.applied.borrow().clone();
+        sleep_guard::install(&core);
+        let mut view = Self {
+            core,
+            controller,
+            navigation: Rc::new(Navigation::default()),
+            preferences,
+            icons: None,
+            filter: None,
+            screen_share_control: false,
+        };
+        let profile = unsafe {
+            view.controller.SetIsVisible(false)?;
+            let profile = view.core.cast::<ICoreWebView2_13>()?.Profile()?;
+            let mut actual = BOOL::default();
+            profile.IsInPrivateModeEnabled(&mut actual)?;
+            if actual.as_bool() != private {
+                return Err(Error::new(
+                    E_ACCESSDENIED,
+                    "Unexpected WebView2 privacy mode",
+                ));
+            }
+            profile
+        };
+        // Appearance is optional. A runtime failure here must not stop navigation.
+        let _ = set_page_theme(&profile, &settings);
+        // Register policy first so our navigation listener sees cancellations.
+        security::install(
+            &view.core,
+            id,
+            view.preferences.profile.clone(),
+            send.clone(),
+        )?;
+        // install requests SmartScreen. Discard the hidden controller before
+        // first navigation if WebView2 cannot confirm the requested setting.
+        if !reputation_checks_required(&view.core)? {
+            return Err(Error::new(
+                E_ACCESSDENIED,
+                "WebView2 did not retain the SmartScreen reputation check requirement",
+            ));
+        }
+        privacy::set_tracking(&view.core, &settings.tracking)?;
+        downloads::install(&view.core, id, send.clone())?;
+        // Let older runtimes use their own permission-controlled UI.
+        let _ = notification::install(&view.core, id, send.clone());
+        // An unavailable icon must never prevent a page from opening.
+        view.icons = icons::watch(&view.core, id, send.clone()).ok();
+        view.navigation_events(id, send.clone())?;
+        view.content_events(id, send.clone())?;
+        view.screen_share_control = sharing::install(
+            &view.core,
+            view.preferences.profile.sharing.clone(),
+            view.navigation.clone(),
+        )
+        .is_ok();
+        view.filter = Some(filter::install(
+            &view.core,
+            &profile,
+            private,
+            view.preferences.applied.clone(),
+        )?);
+        view.accelerators(id, send)?;
+        Ok(view)
+    }
+
+    fn navigation_events(&self, id: u64, send: SendEvent) -> Result<()> {
+        let policy = self.preferences.profile.clone();
+        let pending = self.navigation.clone();
+        let started = pending.clone();
+        let source_navigation = pending.clone();
+        let loading = send.clone();
+        let source = send.clone();
+        let document_icon = self.icons.as_ref().map(Rc::downgrade).unwrap_or_default();
+        let completed_icon = document_icon.clone();
+        let mut token = 0;
+        // Event senders are borrowed for each invocation. Handlers never hold
+        // references back to their WebView, avoiding a COM reference cycle.
+        unsafe {
+            self.core.add_NavigationStarting(
+                &NavigationStartingEventHandler::create(Box::new(move |_, args| {
+                    let args = args.ok_or(E_POINTER)?;
+                    // Redirects share navigation IDs, so check each destination
+                    // before tracking progress. Never replay a blocked request.
+                    if policy.https_only.get() {
+                        let destination =
+                            read_page_text(|out| args.Uri(out), String::from_utf16_lossy);
+                        if !destination
+                            .is_ok_and(|url| model::navigation::allowed_in_https_only(&url))
+                        {
+                            args.SetCancel(true)?;
+                            let mut nav = 0;
+                            if args.NavigationId(&mut nav).is_ok() {
+                                started.finish(nav);
+                            }
+                            if started.pending.get().is_none() {
+                                loading(Event::Loading(id, false));
+                            }
+                            loading(Event::Status(
+                                id,
+                                "HTTPS-only mode blocked this navigation".into(),
+                            ));
+                            return Ok(());
+                        }
+                    }
+                    let mut nav = 0;
+                    let mut canceled = BOOL::default();
+                    args.NavigationId(&mut nav)?;
+                    args.Cancel(&mut canceled)?;
+                    if let Some(busy) = started.start(nav, canceled.as_bool()) {
+                        loading(Event::Loading(id, busy));
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+            self.core.add_SourceChanged(
+                &SourceChangedEventHandler::create(Box::new(move |sender, args| {
+                    source_navigation.advance_revision();
+                    let mut changed = BOOL::default();
+                    let new_document = args.is_none_or(|a| a.IsNewDocument(&mut changed).is_err())
+                        || changed.as_bool();
+                    if new_document {
+                        if let Some(icons) = document_icon.upgrade() {
+                            icons.clear();
+                        }
+                    }
+                    let url = read_page_text(
+                        |out| sender.ok_or(E_POINTER)?.Source(out),
+                        String::from_utf16_lossy,
+                    )?;
+                    source(Event::Source {
+                        id,
+                        url,
+                        new_document,
+                    });
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+            self.core.add_NavigationCompleted(
+                &NavigationCompletedEventHandler::create(Box::new(move |_, args| {
+                    let args = args.ok_or(E_POINTER)?;
+                    let mut nav = 0;
+                    args.NavigationId(&mut nav)?;
+                    if !pending.finish(nav) {
+                        return Ok(());
+                    }
+                    send(Event::Loading(id, false));
+                    let mut success = BOOL::default();
+                    args.IsSuccess(&mut success)?;
+                    if !success.as_bool() {
+                        let mut status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
+                        args.WebErrorStatus(&mut status)?;
+                        if status == COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED {
+                            return Ok(());
+                        }
+                    }
+                    send(Event::Complete(id, success.as_bool()));
+                    if success.as_bool() {
+                        if let Some(icons) = completed_icon.upgrade() {
+                            icons.refresh_if_missing();
+                        }
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn content_events(&self, id: u64, send: SendEvent) -> Result<()> {
+        let title = send.clone();
+        let audio = send.clone();
+        let fullscreen = send.clone();
+        let mut token = 0;
+        unsafe {
+            self.core.add_DocumentTitleChanged(
+                &DocumentTitleChangedEventHandler::create(Box::new(move |sender, _| {
+                    let text = read_page_text(
+                        |out| sender.ok_or(E_POINTER)?.DocumentTitle(out),
+                        tab_title,
+                    )?;
+                    title(Event::Title(id, text));
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+            self.core
+                .cast::<ICoreWebView2_8>()?
+                .add_IsDocumentPlayingAudioChanged(
+                    &IsDocumentPlayingAudioChangedEventHandler::create(Box::new(
+                        move |sender, _| {
+                            let mut playing = BOOL::default();
+                            sender
+                                .ok_or(E_POINTER)?
+                                .cast::<ICoreWebView2_8>()?
+                                .IsDocumentPlayingAudio(&mut playing)?;
+                            audio(Event::Audio(id, playing.as_bool()));
+                            Ok(())
+                        },
+                    )),
+                    &mut token,
+                )?;
+            self.core.add_ContainsFullScreenElementChanged(
+                &ContainsFullScreenElementChangedEventHandler::create(Box::new(
+                    move |sender, _| {
+                        let mut active = BOOL::default();
+                        sender
+                            .ok_or(E_POINTER)?
+                            .ContainsFullScreenElement(&mut active)?;
+                        fullscreen(Event::Fullscreen(id, active.as_bool()));
+                        Ok(())
+                    },
+                )),
+                &mut token,
+            )?;
+            self.core.add_ProcessFailed(
+                &ProcessFailedEventHandler::create(Box::new(move |_, args| {
+                    let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+                    args.ok_or(E_POINTER)?.ProcessFailedKind(&mut kind)?;
+                    match kind {
+                        COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED
+                        | COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED => {
+                            send(Event::Failed(id));
+                        }
+                        COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE => {
+                            send(Event::Status(id, "Page is not responding".into()));
+                        }
+                        // WebView2 can recover GPU, utility and subframe
+                        // failures without replacing the entire page.
+                        _ => {}
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn accelerators(&self, id: u64, send: SendEvent) -> Result<()> {
+        let keys = self.preferences.applied.clone();
+        let mut token = 0;
+        unsafe {
+            self.controller.add_AcceleratorKeyPressed(
+                &AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
+                    let args = args.ok_or(E_POINTER)?;
+                    let mut kind = COREWEBVIEW2_KEY_EVENT_KIND::default();
+                    args.KeyEventKind(&mut kind)?;
+                    if !matches!(
+                        kind,
+                        COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
+                            | COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN
+                    ) {
+                        return Ok(());
+                    }
+                    let mut vk = 0;
+                    args.VirtualKey(&mut vk)?;
+                    let ctrl = GetKeyState(VK_CONTROL.0.into()) < 0;
+                    let shift = GetKeyState(VK_SHIFT.0.into()) < 0;
+                    let alt = GetKeyState(VK_MENU.0.into()) < 0;
+                    let (handled, action) = {
+                        let Ok(keys) = keys.try_borrow() else {
+                            return Ok(());
+                        };
+                        key_binding(vk, ctrl, shift, alt, &keys)
+                    };
+                    if handled {
+                        args.SetHandled(true)?;
+                    }
+                    if let Some(action) = action {
+                        let mut key = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
+                        args.PhysicalKeyStatus(&mut key)?;
+                        if !key.WasKeyDown.as_bool()
+                            || matches!(
+                                action,
+                                Action::ZoomIn
+                                    | Action::ZoomOut
+                                    | Action::NextTab
+                                    | Action::PrevTab
+                            )
+                        {
+                            if vk == u32::from(VK_MEDIA_PLAY_PAUSE.0) && action == Action::PlayPause
+                            {
+                                send(Event::MediaKey(id));
+                            } else {
+                                send(Event::Action(id, action));
+                            }
+                        }
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )
+        }
+    }
+}
+
+fn key_binding(
+    vk: u32,
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+    keys: &Settings,
+) -> (bool, Option<Action>) {
+    static DEFAULTS: LazyLock<Settings> = LazyLock::new(Settings::default);
+    let action = shortcuts::lookup(vk, ctrl, shift, alt, keys);
+    // Let unmodified Escape reach HTML fullscreen, IMEs and page menus.
+    if vk == u32::from(VK_ESCAPE.0)
+        && !(ctrl || shift || alt)
+        && matches!(action, Some(Action::Escape) | None)
+    {
+        return (false, action);
+    }
+    // A disabled or rebound shortcut must not invoke WebView2's own
+    // implementation of the original browser command, e.g. F5 or Ctrl+F.
+    let handled = action.is_some()
+        || (!keys.shortcuts.is_empty()
+            && shortcuts::lookup(vk, ctrl, shift, alt, &DEFAULTS).is_some());
+    (handled, action)
+}
+
+/// Redirects reuse their navigation ID. A new navigation can start before
+/// completion of the old one, which must not stop the newer loading indicator.
+#[derive(Default)]
+struct Navigation {
+    pending: Cell<Option<u64>>,
+    revision: Cell<u64>,
+    closed: Cell<bool>,
+}
+
+#[derive(Clone)]
+pub struct DocumentStamp {
+    navigation: Weak<Navigation>,
+    revision: u64,
+}
+
+impl DocumentStamp {
+    pub fn is_current(&self) -> bool {
+        self.navigation.upgrade().is_some_and(|navigation| {
+            !navigation.closed.get()
+                && navigation.pending.get().is_none()
+                && navigation.revision.get() == self.revision
+        })
+    }
+}
+
+impl Navigation {
+    fn advance_revision(&self) {
+        self.revision.set(self.revision.get().wrapping_add(1));
+    }
+
+    fn start(&self, id: u64, canceled: bool) -> Option<bool> {
+        if canceled {
+            return self.finish(id).then_some(false);
+        }
+        let changed = self.pending.replace(Some(id)) != Some(id);
+        if changed {
+            self.advance_revision();
+        }
+        changed.then_some(true)
+    }
+
+    fn finish(&self, id: u64) -> bool {
+        if self.pending.get() != Some(id) {
+            return false;
+        }
+        self.pending.set(None);
+        true
+    }
+}
+
+// Consume the runtime's buffer directly. take_pwstr goes through Display,
+// allocating a second full string on each history and title update.
+// SAFETY: read must be a WebView2 string getter returning a null pointer
+// or a NUL-terminated CoTaskMem allocation, including on failure.
+unsafe fn read_page_text(
+    read: impl FnOnce(&mut PWSTR) -> Result<()>,
+    decode: impl FnOnce(&[u16]) -> String,
+) -> Result<String> {
+    let mut raw = PWSTR::null();
+    let result = read(&mut raw);
+    let owned = webview2_com::CoTaskMemPWSTR::from(raw);
+    result?;
+    let borrowed = owned.as_ref();
+    let text = borrowed.as_pcwstr();
+    if text.is_null() {
+        return Ok(String::new());
+    }
+    Ok(decode(unsafe { text.as_wide() }))
+}
+
+fn tab_title(text: &[u16]) -> String {
+    char::decode_utf16(text.iter().copied())
+        .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+        .filter(|c| !c.is_control() && !matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        .take(512)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn https_policy_is_live_even_if_filter_registration_fails() {
+        let profiles: [Rc<ProfilePreferences>; 2] = Default::default();
+        let first = ControllerPreferences::new(profiles[0].clone());
+        let second = ControllerPreferences::new(profiles[0].clone());
+        let settings = Settings {
+            https_only: true,
+            ..Settings::default()
+        };
+        assert!(first
+            .update(&settings, |_| Err(E_ACCESSDENIED.into()))
+            .is_err());
+        assert!(second.profile.https_only.get());
+        assert!(!profiles[1].https_only.get());
+        second.update(&Settings::default(), |_| Ok(())).unwrap();
+        assert!(!first.profile.https_only.get());
+    }
+
+    #[test]
+    fn pending_and_live_controllers_share_only_profile_policy() {
+        let profiles: [Rc<ProfilePreferences>; 2] = Default::default();
+        let mut settings = Settings::default();
+        settings.zoom.insert("https://zoom.example".into(), 2.0);
+        settings.muted_sites.insert("https://muted.example".into());
+        settings.blocked_hosts.push("blocked.example".into());
+        settings
+            .shortcuts
+            .insert("Reload".into(), "Disabled".into());
+        settings
+            .blocked_screen_share
+            .insert("https://meeting.example".into());
+        let pending = profiles[0].clone();
+        pending.refresh(&settings);
+        let first = ControllerPreferences::new(profiles[0].clone());
+        settings.zoom.clear();
+        profiles[0].refresh(&settings);
+        let second = ControllerPreferences::new(profiles[0].clone());
+        let initial = first.applied.borrow().clone();
+        assert!(Rc::ptr_eq(&initial, &second.applied.borrow()));
+        assert!(initial.zoom.is_empty() && initial.muted_sites.is_empty());
+        assert!(initial.blocked_screen_share.is_empty());
+        assert_eq!(initial.shortcuts, settings.shortcuts);
+        assert_eq!(initial.host_rules.rules, settings.blocked_hosts);
+        assert_eq!(
+            profiles[0].sharing.borrow().blocked_screen_share,
+            settings.blocked_screen_share
+        );
+        assert!(profiles[1].sharing.borrow().blocked_screen_share.is_empty());
+        assert!(profiles[1].current.borrow().host_rules.rules.is_empty());
+
+        settings.theme = "dark".into();
+        settings.tracking = "strict".into();
+        settings.block_popups = false;
+        first.update(&settings, |_| Ok(())).unwrap();
+        let late = ControllerPreferences::new(pending);
+        let current = late.applied.borrow();
+        assert!(Rc::ptr_eq(&current, &first.applied.borrow()));
+        assert_eq!(current.theme, "dark");
+        assert_eq!(current.tracking, "strict");
+        assert!(!current.block_popups);
+    }
+
+    #[test]
+    fn failed_filter_update_keeps_local_rules_and_applies_sharing_immediately() {
+        let profile = Rc::new(ProfilePreferences::default());
+        let mut settings = Settings::default();
+        settings.blocked_hosts.push("blocked.example".into());
+        profile.refresh(&settings);
+        let first = ControllerPreferences::new(profile.clone());
+        let second = ControllerPreferences::new(profile.clone());
+        settings.blocked_hosts.clear();
+        settings
+            .shortcuts
+            .insert("Reload".into(), "Disabled".into());
+        settings
+            .blocked_screen_share
+            .insert("https://meeting.example".into());
+        assert!(first
+            .update(&settings, |enabled| {
+                assert!(!enabled);
+                assert_eq!(
+                    profile.sharing.borrow().blocked_screen_share,
+                    settings.blocked_screen_share
+                );
+                Err(E_ACCESSDENIED.into())
+            })
+            .is_err());
+        second.update(&settings, |_| Ok(())).unwrap();
+        assert_eq!(first.applied.borrow().host_rules.rules, ["blocked.example"]);
+        assert!(second.applied.borrow().host_rules.rules.is_empty());
+        let reload = |view: &ControllerPreferences| {
+            key_binding(0x74, false, false, false, &view.applied.borrow())
+        };
+        assert_eq!(reload(&first), (true, Some(Action::Reload)));
+        assert_eq!(reload(&second), (true, None));
+        first.update(&settings, |_| Ok(())).unwrap();
+        assert!(Rc::ptr_eq(
+            &first.applied.borrow(),
+            &second.applied.borrow()
+        ));
+    }
+
+    #[test]
+    fn refuse_redirected_profile_storage() {
+        let dir = Path::new(r"C:\Astra\private\session-1\WebView2");
+        assert!(check_folder(dir, dir).is_ok());
+        assert!(check_folder(dir, Path::new(r"C:\Astra\profiles\Default\WebView2")).is_err());
+        assert!(check_folder(dir, Path::new("")).is_err());
+    }
+
+    #[test]
+    fn stale_and_duplicate_completions_are_ignored() {
+        let nav = Navigation::default();
+        assert_eq!(nav.start(5, false), Some(true));
+        assert_eq!(nav.start(6, false), Some(true));
+        assert!(!nav.finish(5));
+        assert!(nav.finish(6));
+        assert!(!nav.finish(6));
+    }
+
+    #[test]
+    fn redirects_and_policy_cancellations() {
+        let nav = Navigation::default();
+        assert_eq!(nav.start(1, true), None);
+        assert!(!nav.finish(1));
+        assert_eq!(nav.start(2, false), Some(true));
+        assert_eq!(nav.start(2, false), None);
+        assert_eq!(nav.start(2, true), Some(false));
+        assert!(!nav.finish(2));
+    }
+
+    #[test]
+    fn titles_are_bounded_and_single_line() {
+        let title = |s: &str| tab_title(&s.encode_utf16().collect::<Vec<_>>());
+        assert_eq!(title("\u{202e}A\n⚡\rB\u{2067}"), "A⚡B");
+        assert_eq!(title(&"文".repeat(700)).chars().count(), 512);
+        assert_eq!(title(&"😀".repeat(513)), "😀".repeat(512));
+        assert_eq!(tab_title(&[0xd800, 65]), "\u{fffd}A");
+    }
+
+    #[test]
+    fn disabled_browser_commands_do_not_fall_through_to_webview() {
+        let mut keys = Settings::default();
+        let reload = |keys: &Settings| key_binding(0x74, false, false, false, keys); // F5
+        assert_eq!(reload(&keys), (true, Some(Action::Reload)));
+        keys.shortcuts.insert("Reload".into(), "Disabled".into());
+        assert_eq!(reload(&keys), (true, None));
+        assert_eq!(
+            key_binding(0x1b, false, false, false, &keys),
+            (false, Some(Action::Escape))
+        );
+        assert_eq!(
+            key_binding(0x1b, false, true, false, &keys),
+            (true, Some(Action::TaskManager))
+        );
+        assert_eq!(key_binding(0x43, true, false, false, &keys), (false, None));
+        // Ctrl+C
+    }
+}

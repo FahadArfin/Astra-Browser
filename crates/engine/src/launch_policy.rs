@@ -1,0 +1,263 @@
+//! Screen inherited process options before starting the WebView2 broker.
+//! Never rewrite the environment or WebView2's managed policies.
+use super::{Error, Result, E_ACCESSDENIED};
+use std::{env, path::Path};
+
+const ARGUMENTS: &str = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS";
+
+pub(super) fn check_inherited_options(dir: &Path) -> Result<()> {
+    // The host requests stable Evergreen without a fixed executable path.
+    // Do not let a parent process substitute a different broker before the
+    // first environment exists. Leave administrator policy to the loader.
+    for name in [
+        "WEBVIEW2_BROWSER_EXECUTABLE_FOLDER",
+        "WEBVIEW2_RELEASE_CHANNELS",
+    ] {
+        if env::var_os(name).is_some_and(|value| !value.is_empty()) {
+            return Err(Error::new(
+                E_ACCESSDENIED,
+                format!("Astra requires stable WebView2 Evergreen. Clear {name} and restart."),
+            ));
+        }
+    }
+    for name in [
+        "WEBVIEW2_PIPE_FOR_SCRIPT_DEBUGGER",
+        "WEBVIEW2_WAIT_FOR_SCRIPT_DEBUGGER",
+    ] {
+        if env::var_os(name).is_some_and(|value| !value.is_empty()) {
+            return Err(Error::new(
+                E_ACCESSDENIED,
+                format!("Astra blocked an inherited WebView2 debugger setting. Clear {name} and restart."),
+            ));
+        }
+    }
+    let Some(raw) = env::var_os(ARGUMENTS).filter(|value| !value.is_empty()) else {
+        return Ok(());
+    };
+    // Invalid UTF-16 fails closed. Arguments may contain
+    // credentials or local paths, so never echo them into an error or log.
+    if raw
+        .to_str()
+        .is_some_and(|args| !restricted(args) || fixture_options(dir, args))
+    {
+        return Ok(());
+    }
+    Err(Error::new(
+        E_ACCESSDENIED,
+        "Astra blocked inherited browser switches. Clear WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS and restart.",
+    ))
+}
+
+fn restricted(args: &str) -> bool {
+    // Scan conservatively even inside quoted groups. Joining fragments split by
+    // double quotes covers quoted Windows switch names and inline values.
+    let mut normalized = args.replace('"', "");
+    normalized.make_ascii_lowercase();
+    // Include the entire list, even if quoted and space-separated. Scan once
+    // regardless of how many feature switches the parent process supplied.
+    let protected_feature = [
+        "sandbox",
+        "siteperprocess",
+        "isolation",
+        "isolateorigins",
+        "safebrowsing",
+        "smartscreen",
+        "websecurity",
+        "certverifier",
+        "crossorigin",
+        "renderercodeintegrity",
+        "appcontainer",
+        "win32klockdown",
+        "networkserviceinprocess",
+        "outofblinkcors",
+    ]
+    .into_iter()
+    .any(|feature| normalized.contains(feature));
+    normalized.split_whitespace().any(|word| {
+        let Some(option) = word
+            .strip_prefix("--")
+            .or_else(|| word.strip_prefix('-'))
+            .or_else(|| word.strip_prefix('/'))
+        else {
+            return false;
+        };
+        let name = option.split(['=', ':']).next().unwrap_or_default();
+        match name {
+            "no-sandbox"
+            | "single-process"
+            | "in-process-gpu"
+            | "type"
+            | "service-sandbox-type"
+            | "no-sandbox-and-elevated"
+            | "allow-no-sandbox-job"
+            | "disable-renderer-code-integrity"
+            | "no-zygote"
+            | "disable-web-security"
+            | "disable-site-isolation-trials"
+            | "disable-background-networking"
+            | "disable-client-side-phishing-detection"
+            | "disable-component-update"
+            | "safebrowsing-disable-download-protection"
+            | "disable-webview2-smart-screen"
+            | "allow-insecure-localhost"
+            | "allow-running-insecure-content"
+            | "allow-file-access-from-files"
+            | "unsafely-treat-insecure-origin-as-secure"
+            | "reduce-security-for-testing"
+            | "use-fake-ui-for-media-stream"
+            | "auto-accept-camera-and-microphone-capture"
+            | "auto-select-desktop-capture-source"
+            | "renderer-cmd-prefix"
+            | "browser-subprocess-path"
+            | "utility-cmd-prefix"
+            | "service-cmd-prefix"
+            | "gpu-launcher"
+            | "load-extension"
+            | "load-and-launch-app"
+            | "edge-webview-switches"
+            | "user-data-dir"
+            | "profile-directory"
+            | "remote-allow-origins" => true,
+            "disable-features"
+            | "enable-features"
+            | "force-fieldtrials"
+            | "disable-blink-features"
+            | "enable-blink-features"
+            | "force-fieldtrial-params" => protected_feature,
+            _ => {
+                name.starts_with("remote-debugging-")
+                    || name.starts_with("ignore-certificate-errors")
+                    || name.starts_with("disable-") && name.contains("sandbox")
+            }
+        }
+    })
+}
+
+fn fixture_options(dir: &Path, args: &str) -> bool {
+    // The smoke harness passes its own data root first. Match the actual
+    // environment path so an extra option cannot redirect the exception to
+    // another profile or a private session.
+    let mut cli = env::args_os().skip(1);
+    if !cli.next().is_some_and(|arg| arg == "--data-dir") {
+        return false;
+    }
+    let Some(root) = cli.next().and_then(|path| std::path::absolute(path).ok()) else {
+        return false;
+    };
+    if dir != root.join("profiles").join("Default").join("WebView2") {
+        return false;
+    }
+    if loopback_proxy(args) {
+        return true;
+    }
+    // A debugging endpoint can control an entire profile. Only the disposable
+    // benchmark and decoder directories directly under TEMP may request one.
+    if !local_diagnostics(args)
+        || !root
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|name| {
+                name.starts_with("astra-benchmark-") || name.starts_with("astra-decoder-")
+            })
+    {
+        return false;
+    }
+    let Ok(temp) = env::temp_dir().canonicalize() else {
+        return false;
+    };
+    let Ok(actual_root) = root.canonicalize() else {
+        return false;
+    };
+    if actual_root.parent() != Some(temp.as_path()) || actual_root.file_name() != root.file_name() {
+        return false;
+    }
+    // The session store already opened the profile. Check its resolved path
+    // too, so a junction below the disposable root cannot select a live
+    // profile. The WebView2 subdirectory may be absent on the first launch.
+    let expected = actual_root.join("profiles").join("Default");
+    if !dir
+        .parent()
+        .is_some_and(|profile| profile.canonicalize().is_ok_and(|path| path == expected))
+    {
+        return false;
+    }
+    match dir.symlink_metadata() {
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+        Ok(_) => dir
+            .canonicalize()
+            .is_ok_and(|path| path == expected.join("WebView2")),
+    }
+}
+
+// Exceptions require the complete known string. Reject extra switches and
+// ambiguous quoting even when the first argument looks like a local fixture.
+fn loopback_proxy(args: &str) -> bool {
+    let args = args
+        .strip_suffix(" --proxy-bypass-list=127.0.0.1")
+        .unwrap_or(args);
+    args.strip_prefix("--disable-background-networking --proxy-server=http://127.0.0.1:")
+        .is_some_and(port)
+}
+
+fn local_diagnostics(args: &str) -> bool {
+    let Some(tail) = args.strip_prefix("--remote-debugging-port=") else {
+        return false;
+    };
+    let (number, suffix) = tail.split_once(' ').unwrap_or((tail, ""));
+    port(number)
+        && matches!(
+            suffix,
+            "" | "--remote-debugging-address=127.0.0.1"
+                | "--remote-debugging-address=127.0.0.1 --disable-accelerated-video-decode"
+        )
+}
+
+fn port(value: &str) -> bool {
+    value.len() <= 5
+        && value.bytes().all(|byte| byte.is_ascii_digit())
+        && value.parse::<u16>().is_ok_and(|number| number != 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proxy_scope_is_exact() {
+        let proxy = "--disable-background-networking --proxy-server=http://127.0.0.1:49232";
+        assert!(loopback_proxy(proxy));
+        assert!(loopback_proxy(&format!(
+            "{proxy} --proxy-bypass-list=127.0.0.1"
+        )));
+        assert!(!loopback_proxy(&format!("{proxy} --extra")));
+        assert!(!loopback_proxy(&proxy.replace("127.0.0.1", "example.org")));
+    }
+
+    #[test]
+    fn diagnostics_require_a_port_and_known_suffix() {
+        let arg = "--remote-debugging-port=48125";
+        assert!(local_diagnostics(arg));
+        assert!(local_diagnostics(&format!(
+            "{arg} --remote-debugging-address=127.0.0.1 --disable-accelerated-video-decode"
+        )));
+        for value in ["0", "+1", "65536", "12\"34", "32\t--extra"] {
+            assert!(!local_diagnostics(&format!(
+                "--remote-debugging-port={value}"
+            )));
+        }
+    }
+
+    #[test]
+    fn harmless_overrides_preserved_and_protected_switches_rejected() {
+        assert!(!restricted("--lang=en-US --force-device-scale-factor=1.25"));
+        assert!(!restricted(
+            "--disable-features=ExampleUI --disable-accelerated-video-decode"
+        ));
+        assert!(restricted("--lang=en-US \"--NO-SANDBOX\""));
+        assert!(restricted("/disable-gpu-sandbox"));
+        assert!(restricted(
+            "-disable-features=\"ExampleUI, NetworkServiceSandbox\""
+        ));
+        assert!(restricted("--remote-debugging-port=12345"));
+    }
+}

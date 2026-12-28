@@ -1,0 +1,171 @@
+//! Read token properties and Windows mitigation flags for the selected renderer.
+//! Never ask for an identity, privileges, or access to modify the token.
+use super::Process;
+use std::{
+    mem::size_of,
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    ptr::{addr_of_mut, null_mut},
+};
+use windows_sys::Win32::{
+    Foundation::{CompareObjectHandles, HANDLE},
+    Security::{
+        GetTokenInformation, TokenIntegrityLevel, TokenIsAppContainer,
+        SECURITY_MANDATORY_LABEL_AUTHORITY, SID, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+    },
+    System::{
+        SystemServices::{
+            SECURITY_MANDATORY_HIGH_RID, SECURITY_MANDATORY_LOW_RID, SECURITY_MANDATORY_MEDIUM_RID,
+            SECURITY_MANDATORY_PROTECTED_PROCESS_RID, SECURITY_MANDATORY_SYSTEM_RID,
+            SECURITY_MANDATORY_UNTRUSTED_RID, SID_REVISION,
+        },
+        Threading::{
+            GetProcessId, GetProcessMitigationPolicy, OpenProcess, OpenProcessToken,
+            ProcessChildProcessPolicy, ProcessControlFlowGuardPolicy,
+            ProcessExtensionPointDisablePolicy, ProcessSystemCallDisablePolicy,
+            PROCESS_MITIGATION_POLICY, PROCESS_QUERY_INFORMATION,
+        },
+    },
+};
+
+pub(super) fn observation(process: &Process) -> Option<String> {
+    let token = renderer_token(process);
+    let query = mitigation_process(process);
+    if token.is_none() && query.is_none() {
+        return None;
+    }
+    let token = token.as_deref().unwrap_or("Renderer token unavailable");
+    let flags = |policy| mitigation_flags(query.as_ref()?, policy);
+    let win32k = restriction(flags(ProcessSystemCallDisablePolicy));
+    let children = match flags(ProcessChildProcessPolicy) {
+        Some(bits) if bits & 0b101 == 0b101 => "on (secure processes exempt)",
+        value => restriction(value),
+    };
+    let cfg = enabled(flags(ProcessControlFlowGuardPolicy));
+    let extensions = enabled(flags(ProcessExtensionPointDisablePolicy));
+    Some(format!(
+        "{token}\r\nWin32k lockdown {win32k} · Child process restriction {children}\r\n\
+         Control Flow Guard {cfg} · Legacy extension point blocking {extensions}\r\n\
+         These observations alone cannot confirm sandbox enforcement."
+    ))
+}
+
+// The normal sampler uses limited query access. Request full query access
+// only for this inspection and compare kernel objects before reading policy.
+fn mitigation_process(process: &Process) -> Option<Process> {
+    let pid = unsafe { GetProcessId(process.0) };
+    if pid == 0 {
+        return None;
+    }
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return None;
+    }
+    let query = Process(handle);
+    (unsafe { CompareObjectHandles(process.0, query.0) } != 0).then_some(query)
+}
+
+// Each of the four queried policy structures is a single DWORD Flags union.
+fn mitigation_flags(process: &Process, policy: PROCESS_MITIGATION_POLICY) -> Option<u32> {
+    let mut bits = 0u32;
+    let ok = unsafe {
+        GetProcessMitigationPolicy(
+            process.0,
+            policy,
+            addr_of_mut!(bits).cast(),
+            size_of::<u32>(),
+        )
+    };
+    (ok != 0).then_some(bits)
+}
+
+fn enabled(flags: Option<u32>) -> &'static str {
+    match flags {
+        Some(bits) if bits & 1 != 0 => "on",
+        Some(_) => "off",
+        None => "unavailable",
+    }
+}
+
+// Win32k and child process policies distinguish audit-only from enforcement.
+fn restriction(flags: Option<u32>) -> &'static str {
+    match flags {
+        Some(bits) if bits & 0b11 == 0b10 => "audit only",
+        value => enabled(value),
+    }
+}
+
+fn renderer_token(process: &Process) -> Option<String> {
+    let mut raw = null_mut();
+    if unsafe { OpenProcessToken(process.0, TOKEN_QUERY, &mut raw) } == 0 || raw.is_null() {
+        return None;
+    }
+    // OpenProcessToken returns a new handle owned by this call.
+    let token = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let level = integrity(token.as_raw_handle()).unwrap_or("unavailable");
+    let container = match app_container(token.as_raw_handle()) {
+        Some(true) => "yes",
+        Some(false) => "no",
+        None => "unavailable",
+    };
+    Some(format!(
+        "Renderer token · integrity {level} · AppContainer {container}"
+    ))
+}
+
+fn app_container(token: HANDLE) -> Option<bool> {
+    let mut flag = 0u32;
+    let mut bytes = 0;
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenIsAppContainer,
+            addr_of_mut!(flag).cast(),
+            size_of::<u32>() as u32,
+            &mut bytes,
+        )
+    };
+    (ok != 0 && bytes as usize == size_of::<u32>()).then_some(flag != 0)
+}
+
+// A mandatory label is a TOKEN_MANDATORY_LABEL followed by an S-1-16-RID
+// SID. The bindings' SID includes space for exactly one subauthority.
+#[repr(C)]
+#[derive(Default)]
+struct Label {
+    header: TOKEN_MANDATORY_LABEL,
+    sid: SID,
+}
+
+fn integrity(token: HANDLE) -> Option<&'static str> {
+    let mut label = Label::default();
+    let mut bytes = 0;
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenIntegrityLevel,
+            addr_of_mut!(label).cast(),
+            size_of::<Label>() as u32,
+            &mut bytes,
+        )
+    };
+    // Read only the inline SID. Never follow an unexpected pointer.
+    if ok == 0
+        || (bytes as usize) < size_of::<TOKEN_MANDATORY_LABEL>() + size_of::<SID>()
+        || label.header.Label.Sid != addr_of_mut!(label.sid).cast()
+        || u32::from(label.sid.Revision) != SID_REVISION
+        || label.sid.SubAuthorityCount != 1
+        || label.sid.IdentifierAuthority.Value != SECURITY_MANDATORY_LABEL_AUTHORITY.Value
+    {
+        return None;
+    }
+    let rid = i32::try_from(label.sid.SubAuthority[0]).ok()?;
+    Some(match rid {
+        SECURITY_MANDATORY_UNTRUSTED_RID..SECURITY_MANDATORY_LOW_RID => "untrusted",
+        SECURITY_MANDATORY_LOW_RID..SECURITY_MANDATORY_MEDIUM_RID => "low",
+        SECURITY_MANDATORY_MEDIUM_RID..SECURITY_MANDATORY_HIGH_RID => "medium",
+        SECURITY_MANDATORY_HIGH_RID..SECURITY_MANDATORY_SYSTEM_RID => "high",
+        SECURITY_MANDATORY_SYSTEM_RID..SECURITY_MANDATORY_PROTECTED_PROCESS_RID => "system",
+        SECURITY_MANDATORY_PROTECTED_PROCESS_RID => "protected process",
+        _ => "other",
+    })
+}

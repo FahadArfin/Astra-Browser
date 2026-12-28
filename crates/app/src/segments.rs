@@ -1,0 +1,819 @@
+//! On-demand SponsorBlock lookup and explicitly selected YouTube seeks.
+use super::{queue, Msg};
+use engine::DocumentStamp;
+use serde::{
+    de::{SeqAccess, Visitor},
+    Deserialize, Deserializer,
+};
+use std::{
+    cell::Cell,
+    ffi::c_void,
+    io::{self, BufReader, Read},
+    mem::size_of,
+    ptr::{null, null_mut, NonNull},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc::{self, Receiver, TryRecvError},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
+use ui::dialog;
+use url::Url;
+use webview2_com::{
+    take_pwstr, ExecuteScriptCompletedHandler, Microsoft::Web::WebView2::Win32::ICoreWebView2,
+};
+use windows::core::{HSTRING, PWSTR};
+use windows_sys::{
+    core::w,
+    Win32::{
+        Foundation::{HWND, LPARAM, WPARAM},
+        Networking::WinHttp::*,
+        Security::Cryptography::{BCryptHash, BCRYPT_SHA256_ALG_HANDLE},
+        System::LibraryLoader::GetModuleHandleW,
+        UI::{Input::KeyboardAndMouse::EnableWindow, WindowsAndMessaging::*},
+    },
+};
+
+const TITLE: &str = "SponsorBlock segments";
+const BROKEN_RESPONSE: &str = "SponsorBlock returned an invalid or oversized response.";
+const NETWORK_ERROR: &str = "Could not complete the secure connection to SponsorBlock.";
+const PAGE_CHANGED: &str = "The YouTube video changed. Open SponsorBlock segments again.";
+const PLAYER_UNAVAILABLE: &str = "Wait for the main video to load and finish any ads. This control requires a seekable recording.";
+const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_SEGMENTS: usize = 128;
+const DEADLINE: usize = 1;
+const LOOKUP_DONE: u32 = WM_APP + 1;
+const STATUS: i32 = 101;
+const SEGMENTS: i32 = 102;
+// DWLP_USER follows the dialog result and procedure pointers.
+const DIALOG_STATE: i32 = 2 * size_of::<isize>() as i32;
+static LOOKUP_ACTIVE: AtomicBool = AtomicBool::new(false);
+static NEXT_LOOKUP: AtomicUsize = AtomicUsize::new(1);
+
+thread_local! {
+    static PANEL: Cell<HWND> = const { Cell::new(null_mut()) };
+}
+
+#[derive(Deserialize)]
+struct BucketEntry {
+    #[serde(rename = "videoID")]
+    video_id: String,
+    segments: Vec<Segment>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Segment {
+    segment: [f64; 2],
+    category: Category,
+    action_type: SegmentAction,
+    video_duration: Option<f64>,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+enum Category {
+    Sponsor,
+    Selfpromo,
+    Interaction,
+    Intro,
+    Outro,
+    Preview,
+    Filler,
+    MusicOfftopic,
+    #[serde(other)]
+    Other,
+}
+
+impl Category {
+    fn label(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Sponsor => "Sponsor",
+            Self::Selfpromo => "Self-promotion",
+            Self::Interaction => "Interaction reminder",
+            Self::Intro => "Intermission or intro",
+            Self::Outro => "End credits",
+            Self::Preview => "Preview or recap",
+            Self::Filler => "Filler",
+            Self::MusicOfftopic => "Non-music section",
+            Self::Other => return None,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SegmentAction {
+    Skip,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Video {
+    id: String,
+    shorts: bool,
+}
+
+fn youtube_video(source: &str) -> Option<Video> {
+    let url = Url::parse(source).ok()?;
+    if url.scheme() != "https"
+        || !matches!(url.host_str(), Some("www.youtube.com" | "youtube.com"))
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
+    let (id, shorts) = if url.path() == "/watch" {
+        let mut ids = url.query_pairs().filter(|(key, _)| key == "v");
+        let (_, id) = ids.next()?;
+        if ids.next().is_some() {
+            return None;
+        }
+        (id, false)
+    } else if let Some(id) = url.path().strip_prefix("/shorts/") {
+        (id.into(), true)
+    } else {
+        (url.path().strip_prefix("/live/")?.into(), false)
+    };
+    (id.len() == 11
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
+    .then(|| Video {
+        id: id.into_owned(),
+        shorts,
+    })
+}
+
+fn current_video(core: &ICoreWebView2) -> Option<Video> {
+    let mut raw = PWSTR::null();
+    // SAFETY: Source writes the current top-level URL to a COM-owned string.
+    unsafe { core.Source(&mut raw) }.ok()?;
+    youtube_video(&take_pwstr(raw))
+}
+
+pub(super) fn available(core: &ICoreWebView2) -> bool {
+    current_video(core).is_some()
+}
+
+pub(super) fn open(hwnd: HWND, core: &ICoreWebView2, document: DocumentStamp) {
+    let existing = PANEL.get();
+    if !existing.is_null() {
+        unsafe { SetForegroundWindow(existing) };
+        return;
+    }
+    let Some(video) = current_video(core).filter(|_| document.is_current()) else {
+        dialog::info(
+            hwnd,
+            TITLE,
+            "Open a supported YouTube video to look up segments.",
+        );
+        return;
+    };
+    if !dialog::confirm(
+        hwnd,
+        "Look up SponsorBlock segments?",
+        "Astra will send a four-character hash prefix of this video’s ID to https://sponsor.ajay.app. SponsorBlock also receives your network IP address. You choose which segment to jump past.\n\nCommunity data from SponsorBlock is licensed under CC BY-NC-SA 4.0. Use this lookup for personal, noncommercial purposes.",
+    ) {
+        return;
+    }
+    if !document.is_current() || current_video(core).as_ref() != Some(&video) {
+        dialog::info(hwnd, TITLE, PAGE_CHANGED);
+        return;
+    }
+    if let Err(reason) = lookup(hwnd, core.clone(), document, video) {
+        dialog::info(hwnd, TITLE, reason);
+    }
+}
+
+fn timestamp(seconds: f64) -> String {
+    let centiseconds = (seconds * 100.0).round() as u64;
+    let elapsed = centiseconds / 100;
+    format!(
+        "{}:{:02}.{:02}",
+        elapsed / 60,
+        elapsed % 60,
+        centiseconds % 100
+    )
+}
+
+fn seek(
+    hwnd: HWND,
+    core: &ICoreWebView2,
+    document: &DocumentStamp,
+    video: &Video,
+    segment: &Segment,
+) {
+    if !document.is_current() || current_video(core).as_ref() != Some(video) {
+        dialog::info(hwnd, TITLE, PAGE_CHANGED);
+        return;
+    }
+    // The only dynamic inputs are a validated video ID and finite timestamps.
+    // Recheck the page and player in the same script that performs the seek.
+    let args = serde_json::json!([
+        video.id,
+        video.shorts,
+        segment.segment[1],
+        segment.video_duration
+    ]);
+    let script = HSTRING::from(format!("({SEEK_SCRIPT})(...{args})"));
+    let callback = ExecuteScriptCompletedHandler::create(Box::new(move |status, body| {
+        let message = match status.ok().and_then(|_| body.parse::<i32>().ok()) {
+            Some(1) => return Ok(()),
+            Some(2) => PAGE_CHANGED,
+            Some(3) => "The segment timing does not match this version of the video.",
+            _ => PLAYER_UNAVAILABLE,
+        };
+        queue(Msg::Exec(Box::new(move || {
+            if unsafe { IsWindow(hwnd) } != 0 {
+                dialog::info(hwnd, TITLE, message);
+            }
+        })));
+        Ok(())
+    }));
+    if unsafe { core.ExecuteScript(&script, &callback) }.is_err() {
+        dialog::info(hwnd, TITLE, PLAYER_UNAVAILABLE);
+    }
+}
+
+const SEEK_SCRIPT: &str = r#"(id, shorts, end, submittedDuration) => {
+    const allowed = ['https://youtube.com', 'https://www.youtube.com'];
+    const ids = new URL(location.href).searchParams.getAll('v');
+    const path = location.pathname;
+    if (!allowed.includes(location.origin) || (shorts ? path !== `/shorts/${id}` :
+        path !== `/live/${id}` && (path !== '/watch' || ids.length !== 1 || ids[0] !== id))) return 2;
+    const activeShorts = shorts ? document.querySelectorAll('ytd-reel-video-renderer[is-active]') : null;
+    if (shorts && activeShorts.length !== 1) return 0;
+    const player = shorts ? activeShorts[0].querySelector('#movie_player, #shorts-player.html5-video-player') :
+        document.querySelector('#movie_player');
+    const container = shorts ? activeShorts[0] : player?.closest('ytd-watch-flexy');
+    const video = player?.querySelector('video.html5-main-video');
+    if (!(video instanceof HTMLVideoElement) || video.readyState < 1 || video.error ||
+        video.mediaKeys || !Number.isFinite(video.duration) || video.duration <= 0 ||
+        player.matches('.ad-showing, .ad-interrupting, .ytp-live') ||
+        container?.hasAttribute('is-live')) return 0;
+    const playerId = player.getVideoData?.()?.video_id;
+    const containerId = container?.getAttribute('video-id');
+    if ((playerId && playerId !== id) || (containerId && containerId !== id)) return 2;
+    if (!playerId) return 0;
+    if (end > video.duration || (submittedDuration !== null && submittedDuration > 0 &&
+        Math.abs(submittedDuration - video.duration) > 2.5)) return 3;
+    const ranges = video.seekable;
+    for (let i = 0; i < ranges.length; ++i) {
+        if (ranges.start(i) <= end && end <= ranges.end(i)) {
+            video.currentTime = end;
+            return 1;
+        }
+    }
+    return 0;
+}"#;
+
+type Reply = Result<Vec<Segment>, &'static str>;
+
+struct Panel {
+    owner: HWND,
+    core: ICoreWebView2,
+    document: DocumentStamp,
+    video: Video,
+    token: usize,
+    cancelled: Arc<AtomicBool>,
+    receiver: Option<Receiver<Reply>>,
+    segments: Vec<Segment>,
+}
+
+impl Drop for Panel {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+}
+
+struct LookupSlot;
+
+impl Drop for LookupSlot {
+    fn drop(&mut self) {
+        LOOKUP_ACTIVE.store(false, Ordering::Release);
+    }
+}
+
+fn lookup(
+    owner: HWND,
+    core: ICoreWebView2,
+    document: DocumentStamp,
+    video: Video,
+) -> Result<(), &'static str> {
+    if LOOKUP_ACTIVE.swap(true, Ordering::AcqRel) {
+        return Err("A SponsorBlock lookup is already in progress.");
+    }
+    let slot = LookupSlot;
+    let (sender, receiver) = mpsc::sync_channel(1);
+    let token = NEXT_LOOKUP.fetch_add(1, Ordering::Relaxed);
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let id = video.id.clone();
+    let mut state = Some(Box::new(Panel {
+        owner,
+        core,
+        document,
+        video,
+        token,
+        cancelled: Arc::clone(&cancelled),
+        receiver: Some(receiver),
+        segments: Vec::new(),
+    }));
+    let template = panel_template();
+    // SAFETY: WM_INITDIALOG synchronously takes ownership of the state. The
+    // DWORD-aligned template only needs to survive the creation call.
+    let hwnd = unsafe {
+        CreateDialogIndirectParamW(
+            GetModuleHandleW(null()),
+            template.as_ptr().cast(),
+            owner,
+            Some(panel_proc),
+            &mut state as *mut Option<Box<Panel>> as LPARAM,
+        )
+    };
+    if hwnd.is_null() {
+        return Err("Could not open SponsorBlock segments.");
+    }
+    PANEL.set(hwnd);
+    // One deadline covers a lost wakeup or a blocked WinHTTP call. There is no
+    // periodic polling while the browser is playing the video or waiting.
+    if unsafe { SetTimer(hwnd, DEADLINE, 15_000, None) } == 0 {
+        unsafe { DestroyWindow(hwnd) };
+        return Err("Could not start the SponsorBlock lookup.");
+    }
+    let address = hwnd as usize;
+    if std::thread::Builder::new()
+        .name("sponsorblock".into())
+        .spawn(move || {
+            let reply = fetch(&id, &cancelled);
+            drop(slot);
+            if sender.send(reply).is_ok() && !cancelled.load(Ordering::Acquire) {
+                // The message carries only a token, and the owning UI validates
+                // it before reading the channel, including if HWNDs are reused.
+                unsafe { PostMessageW(address as HWND, LOOKUP_DONE, token, 0) };
+            }
+        })
+        .is_err()
+    {
+        unsafe { DestroyWindow(hwnd) };
+        return Err("Could not start the SponsorBlock lookup.");
+    }
+    unsafe { ShowWindow(hwnd, SW_SHOW) };
+    Ok(())
+}
+
+pub(super) fn dialog_message(message: &MSG) -> bool {
+    let hwnd = PANEL.get();
+    // Only process keyboard input originating in the modeless panel.
+    unsafe {
+        (WM_KEYFIRST..=WM_KEYLAST).contains(&message.message)
+            && !hwnd.is_null()
+            && (message.hwnd == hwnd || IsChild(hwnd, message.hwnd) != 0)
+            && IsDialogMessageW(hwnd, message) != 0
+    }
+}
+
+fn panel_template() -> Vec<u32> {
+    let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | (DS_CENTER | DS_SETFONT) as u32;
+    let mut words = vec![
+        style as u16,
+        (style >> 16) as u16,
+        WS_EX_TOOLWINDOW as u16,
+        0,
+    ];
+    // Standard DLGTEMPLATE followed by no menu, the standard dialog class,
+    // window title and font. All four child records begin on DWORD boundaries.
+    words.extend([4, 0, 0, 350, 175, 0, 0]);
+    words.extend(TITLE.encode_utf16().chain([0, 9]));
+    words.extend("Segoe UI".encode_utf16().chain([0]));
+    let mut item = |class: u16, id: i32, style: u32, bounds: [u16; 4], text: &str| {
+        if !words.len().is_multiple_of(2) {
+            words.push(0);
+        }
+        let style = WS_CHILD | WS_VISIBLE | style;
+        words.extend([style as u16, (style >> 16) as u16, 0, 0]);
+        words.extend(bounds);
+        words.extend([id as u16, 0xffff, class]);
+        words.extend(text.encode_utf16().chain([0, 0]));
+    };
+    item(
+        0x82,
+        STATUS,
+        0,
+        [12, 10, 326, 24],
+        "Looking up SponsorBlock segments…",
+    );
+    item(
+        0x83,
+        SEGMENTS,
+        WS_TABSTOP | WS_BORDER | WS_VSCROLL | WS_DISABLED | LBS_NOTIFY as u32,
+        [12, 36, 326, 104],
+        "",
+    );
+    item(
+        0x80,
+        IDOK,
+        WS_TABSTOP | WS_DISABLED,
+        [212, 150, 68, 16],
+        "Jump to end",
+    );
+    item(
+        0x80,
+        IDCANCEL,
+        WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
+        [286, 150, 52, 16],
+        "Cancel",
+    );
+    words.push(0);
+    words
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u32::from(pair[0]) | (u32::from(pair[1]) << 16))
+        .collect()
+}
+
+unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
+    if msg == WM_INITDIALOG {
+        let pending = &mut *(lp as *mut Option<Box<Panel>>);
+        if let Some(state) = pending.take() {
+            SetWindowLongPtrW(hwnd, DIALOG_STATE, Box::into_raw(state) as isize);
+        }
+        return 1;
+    }
+    let state = GetWindowLongPtrW(hwnd, DIALOG_STATE) as *mut Panel;
+    if state.is_null() {
+        return 0;
+    }
+    match msg {
+        LOOKUP_DONE if wp == (*state).token && !(*state).cancelled.load(Ordering::Acquire) => {
+            finish_lookup(hwnd, &mut *state);
+        }
+        WM_TIMER if wp == DEADLINE && !(*state).cancelled.load(Ordering::Acquire) => {
+            finish_lookup(hwnd, &mut *state);
+        }
+        WM_COMMAND if i32::from(wp as u16) == IDOK => {
+            let selected = SendDlgItemMessageW(hwnd, SEGMENTS, LB_GETCURSEL, 0, 0);
+            if let Ok(index) = usize::try_from(selected) {
+                let state = &*state;
+                if let Some(segment) = state.segments.get(index).copied() {
+                    let (owner, core, document, video) = (
+                        state.owner,
+                        state.core.clone(),
+                        state.document.clone(),
+                        state.video.clone(),
+                    );
+                    DestroyWindow(hwnd);
+                    queue(Msg::Exec(Box::new(move || {
+                        if unsafe { IsWindow(owner) } != 0 {
+                            seek(owner, &core, &document, &video, &segment);
+                        }
+                    })));
+                }
+            }
+        }
+        WM_COMMAND
+            if i32::from(wp as u16) == SEGMENTS && (wp >> 16) as u16 == LBN_SELCHANGE as u16 =>
+        {
+            let selected = SendDlgItemMessageW(hwnd, SEGMENTS, LB_GETCURSEL, 0, 0);
+            EnableWindow(GetDlgItem(hwnd, IDOK), i32::from(selected >= 0));
+        }
+        WM_COMMAND if i32::from(wp as u16) == IDCANCEL => {
+            DestroyWindow(hwnd);
+        }
+        WM_CLOSE => {
+            DestroyWindow(hwnd);
+        }
+        WM_NCDESTROY => {
+            KillTimer(hwnd, DEADLINE);
+            SetWindowLongPtrW(hwnd, DIALOG_STATE, 0);
+            if PANEL.get() == hwnd {
+                PANEL.set(null_mut());
+            }
+            drop(Box::from_raw(state));
+            return 0;
+        }
+        _ => return 0,
+    }
+    1
+}
+
+unsafe fn finish_lookup(hwnd: HWND, state: &mut Panel) {
+    let Some(receiver) = state.receiver.take() else {
+        return;
+    };
+    KillTimer(hwnd, DEADLINE);
+    state.cancelled.store(true, Ordering::Release);
+    SetDlgItemTextW(hwnd, IDCANCEL, w!("Close"));
+    let reply = match receiver.try_recv() {
+        Ok(reply) => reply,
+        Err(TryRecvError::Empty) => Err("The SponsorBlock lookup timed out."),
+        Err(TryRecvError::Disconnected) => Err("The SponsorBlock lookup stopped unexpectedly."),
+    };
+    let mut status = match reply {
+        _ if !state.document.is_current()
+            || current_video(&state.core).as_ref() != Some(&state.video) =>
+        {
+            PAGE_CHANGED
+        }
+        Ok(segments) if segments.is_empty() => {
+            "SponsorBlock has no matching segments for this video."
+        }
+        Ok(segments) => {
+            state.segments = segments;
+            "Select a segment, then choose Jump to end."
+        }
+        Err(reason) => reason,
+    };
+    for segment in &state.segments {
+        let [start, end] = segment.segment;
+        let category = segment.category.label().unwrap_or("Segment");
+        let label: Vec<u16> = format!("{category}  ·  {} to {}", timestamp(start), timestamp(end))
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        if SendDlgItemMessageW(hwnd, SEGMENTS, LB_ADDSTRING, 0, label.as_ptr() as LPARAM) < 0 {
+            SendDlgItemMessageW(hwnd, SEGMENTS, LB_RESETCONTENT, 0, 0);
+            state.segments.clear();
+            status = "Could not show the SponsorBlock segments.";
+            break;
+        }
+    }
+    let status: Vec<u16> = status.encode_utf16().chain([0]).collect();
+    SetDlgItemTextW(hwnd, STATUS, status.as_ptr());
+    EnableWindow(
+        GetDlgItem(hwnd, SEGMENTS),
+        i32::from(!state.segments.is_empty()),
+    );
+}
+
+struct HttpHandle(NonNull<c_void>);
+
+impl HttpHandle {
+    fn new(raw: *mut c_void) -> Result<Self, &'static str> {
+        NonNull::new(raw).map(Self).ok_or(NETWORK_ERROR)
+    }
+
+    fn get(&self) -> *mut c_void {
+        self.0.as_ptr()
+    }
+
+    fn option(&self, name: u32, value: u32) -> Result<(), &'static str> {
+        let option = (&value as *const u32).cast();
+        // SAFETY: The handle and the DWORD option value are live for this call.
+        http_ok(unsafe { WinHttpSetOption(self.get(), name, option, size_of::<u32>() as u32) })
+    }
+}
+
+impl Drop for HttpHandle {
+    fn drop(&mut self) {
+        // SAFETY: Each handle has exactly one owner.
+        unsafe { WinHttpCloseHandle(self.get()) };
+    }
+}
+
+fn http_ok(status: i32) -> Result<(), &'static str> {
+    (status != 0).then_some(()).ok_or(NETWORK_ERROR)
+}
+
+fn hash_prefix(id: &str) -> Result<String, &'static str> {
+    let mut hash = [0; 32];
+    // SAFETY: The algorithm pseudo-handle is supplied by Windows. The input
+    // and output buffers are disjoint and valid for their declared sizes.
+    let status = unsafe {
+        BCryptHash(
+            BCRYPT_SHA256_ALG_HANDLE,
+            null(),
+            0,
+            id.as_ptr(),
+            id.len() as u32,
+            hash.as_mut_ptr(),
+            hash.len() as u32,
+        )
+    };
+    if status < 0 {
+        return Err("Could not prepare a SponsorBlock lookup.");
+    }
+    Ok(format!("{:02x}{:02x}", hash[0], hash[1]))
+}
+
+fn fetch(id: &str, cancelled: &AtomicBool) -> Reply {
+    // Public prefix endpoint described in SponsorBlock's API docs. Only the
+    // four lowercase hexadecimal digits depend on the current page.
+    let mut query = url::form_urlencoded::Serializer::new(String::new());
+    query.append_pair(
+        "categories",
+        r#"["sponsor","selfpromo","interaction","intro","outro","preview","filler","music_offtopic"]"#,
+    );
+    let target: Vec<_> = format!("/api/skipSegments/{}?{}", hash_prefix(id)?, query.finish())
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    let started = Instant::now();
+    let check_budget = || {
+        if cancelled.load(Ordering::Acquire) {
+            Err("The SponsorBlock lookup was cancelled.")
+        } else if started.elapsed() >= Duration::from_secs(15) {
+            Err("The SponsorBlock lookup timed out.")
+        } else {
+            Ok(())
+        }
+    };
+    check_budget()?;
+    // SAFETY: All string pointers are null or point to live NUL-terminated
+    // strings. WinHTTP validates HTTPS certificates with system defaults.
+    let session = HttpHandle::new(unsafe {
+        WinHttpOpen(
+            w!("Astra"),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            null(),
+            null(),
+            0,
+        )
+    })?;
+    http_ok(unsafe { WinHttpSetTimeouts(session.get(), 3_000, 4_000, 4_000, 5_000) })?;
+    session.option(WINHTTP_OPTION_CONNECT_RETRIES, 1)?;
+    session.option(
+        WINHTTP_OPTION_DISABLE_PROXY_AUTH_SCHEMES,
+        WINHTTP_PROXY_DISABLE_SCHEME_BASIC
+            | WINHTTP_PROXY_DISABLE_SCHEME_DIGEST
+            | WINHTTP_PROXY_DISABLE_SCHEME_NTLM
+            | WINHTTP_PROXY_DISABLE_SCHEME_KERBEROS
+            | WINHTTP_PROXY_DISABLE_SCHEME_NEGOTIATE,
+    )?;
+    let connection = HttpHandle::new(unsafe {
+        WinHttpConnect(
+            session.get(),
+            w!("sponsor.ajay.app"),
+            INTERNET_DEFAULT_HTTPS_PORT,
+            0,
+        )
+    })?;
+    let accept = [w!("application/json"), null()];
+    let request = HttpHandle::new(unsafe {
+        WinHttpOpenRequest(
+            connection.get(),
+            w!("GET"),
+            target.as_ptr(),
+            null(),
+            null(),
+            accept.as_ptr(),
+            WINHTTP_FLAG_SECURE,
+        )
+    })?;
+    request.option(
+        WINHTTP_OPTION_DISABLE_FEATURE,
+        WINHTTP_DISABLE_AUTHENTICATION
+            | WINHTTP_DISABLE_COOKIES
+            | WINHTTP_DISABLE_REDIRECTS
+            | WINHTTP_DISABLE_KEEP_ALIVE,
+    )?;
+    request.option(
+        WINHTTP_OPTION_AUTOLOGON_POLICY,
+        WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH,
+    )?;
+    request.option(WINHTTP_OPTION_MAX_RESPONSE_HEADER_SIZE, 16 * 1024)?;
+    check_budget()?;
+    http_ok(unsafe { WinHttpSendRequest(request.get(), null(), 0, null(), 0, 0, 0) })?;
+    check_budget()?;
+    http_ok(unsafe { WinHttpReceiveResponse(request.get(), null_mut()) })?;
+    check_budget()?;
+
+    let mut status = 0u32;
+    let mut length = size_of::<u32>() as u32;
+    // SAFETY: The numeric output buffer is writable and its byte size is supplied.
+    http_ok(unsafe {
+        WinHttpQueryHeaders(
+            request.get(),
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            null(),
+            (&mut status as *mut u32).cast(),
+            &mut length,
+            null_mut(),
+        )
+    })?;
+    match status {
+        200 => {}
+        404 => return Ok(Vec::new()),
+        429 => return Err("SponsorBlock is rate limiting requests. Try again later."),
+        _ => return Err("SponsorBlock could not complete the lookup. Try again later."),
+    }
+
+    let mut body = ResponseBody {
+        request: &request,
+        check_budget,
+        bytes: 0,
+        failure: None,
+    };
+    let segments = parse_segments(id, BufReader::new(&mut body));
+    match body.failure {
+        Some(reason) => Err(reason),
+        None => segments,
+    }
+}
+
+struct ResponseBody<'a, F> {
+    request: &'a HttpHandle,
+    check_budget: F,
+    bytes: usize,
+    failure: Option<&'static str>,
+}
+
+impl<F: Fn() -> Result<(), &'static str>> Read for ResponseBody<'_, F> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        let result = self.read_body(buffer);
+        result.map_err(|reason| {
+            self.failure = Some(reason);
+            io::Error::other(reason)
+        })
+    }
+}
+
+impl<F: Fn() -> Result<(), &'static str>> ResponseBody<'_, F> {
+    fn read_body(&mut self, buffer: &mut [u8]) -> Result<usize, &'static str> {
+        (self.check_budget)()?;
+        let mut read = 0u32;
+        let capacity = buffer.len().min(MAX_RESPONSE_BYTES + 1 - self.bytes);
+        // SAFETY: WinHTTP writes at most capacity bytes into the live output slice.
+        http_ok(unsafe {
+            WinHttpReadData(
+                self.request.get(),
+                buffer.as_mut_ptr().cast(),
+                capacity as u32,
+                &mut read,
+            )
+        })?;
+        (self.check_budget)()?;
+        if self.bytes + read as usize > MAX_RESPONSE_BYTES {
+            return Err(BROKEN_RESPONSE);
+        }
+        self.bytes += read as usize;
+        Ok(read as usize)
+    }
+}
+
+// A prefix can match many unrelated videos. Release each unrelated entry
+// as it is decoded and reject ambiguous results for the requested video.
+struct MatchingVideo<'a>(&'a str);
+
+impl<'de> Visitor<'de> for MatchingVideo<'_> {
+    type Value = Vec<Segment>;
+
+    fn expecting(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("a list of SponsorBlock videos")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut entries: A) -> Result<Self::Value, A::Error> {
+        let mut found = None;
+        while let Some(entry) = entries.next_element::<BucketEntry>()? {
+            if entry.video_id == self.0 {
+                if found.is_some() {
+                    return Err(serde::de::Error::custom("duplicate video"));
+                }
+                found = Some(entry.segments);
+            }
+        }
+        Ok(found.unwrap_or_default())
+    }
+}
+
+fn parse_segments(id: &str, body: impl Read) -> Reply {
+    let mut decoder = serde_json::Deserializer::from_reader(body);
+    let mut segments = decoder
+        .deserialize_seq(MatchingVideo(id))
+        .map_err(|_| BROKEN_RESPONSE)?;
+    decoder.end().map_err(|_| BROKEN_RESPONSE)?;
+    segments.retain(|s| {
+        let [start, end] = s.segment;
+        s.category.label().is_some()
+            && matches!(s.action_type, SegmentAction::Skip)
+            && start.is_finite()
+            && end.is_finite()
+            && start >= 0.0
+            && end > start
+            && end <= 7.0 * 24.0 * 60.0 * 60.0
+    });
+    segments.sort_unstable_by(|a, b| {
+        a.segment[0]
+            .total_cmp(&b.segment[0])
+            .then_with(|| a.segment[1].total_cmp(&b.segment[1]))
+            .then_with(|| a.category.cmp(&b.category))
+            .then_with(|| {
+                a.video_duration
+                    .partial_cmp(&b.video_duration)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    });
+    segments.dedup_by(|a, b| {
+        a.segment == b.segment && a.category == b.category && a.video_duration == b.video_duration
+    });
+    segments.truncate(MAX_SEGMENTS);
+    segments.shrink_to_fit();
+    Ok(segments)
+}

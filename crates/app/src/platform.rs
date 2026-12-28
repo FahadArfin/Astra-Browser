@@ -1,0 +1,106 @@
+use std::mem::{size_of, size_of_val};
+use std::ptr::{copy_nonoverlapping, null};
+use std::slice;
+
+use windows_sys::Win32::Foundation::{GlobalFree, HWND};
+use windows_sys::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+};
+use windows_sys::Win32::System::Memory::{
+    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
+};
+use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
+use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+struct Clipboard;
+
+impl Clipboard {
+    fn open(hwnd: HWND) -> Option<Self> {
+        if unsafe { OpenClipboard(hwnd) } == 0 {
+            return None;
+        }
+        Some(Self)
+    }
+}
+
+impl Drop for Clipboard {
+    fn drop(&mut self) {
+        unsafe { CloseClipboard() };
+    }
+}
+
+pub fn copy(hwnd: HWND, value: &str) -> bool {
+    if hwnd.is_null() || value.contains('\0') {
+        return false;
+    }
+    let text: Vec<u16> = value.encode_utf16().chain([0]).collect();
+    // Prepare the block before replacing the existing clipboard contents.
+    unsafe {
+        let memory = GlobalAlloc(GMEM_MOVEABLE, size_of_val(text.as_slice()));
+        if memory.is_null() {
+            return false;
+        }
+        let buffer = GlobalLock(memory).cast::<u16>();
+        if buffer.is_null() {
+            GlobalFree(memory);
+            return false;
+        }
+        copy_nonoverlapping(text.as_ptr(), buffer, text.len());
+        GlobalUnlock(memory);
+
+        if let Some(_clipboard) = Clipboard::open(hwnd) {
+            if EmptyClipboard() != 0 && !SetClipboardData(CF_UNICODETEXT.into(), memory).is_null() {
+                // Windows owns the moveable block after SetClipboardData succeeds.
+                return true;
+            }
+        }
+        GlobalFree(memory);
+        false
+    }
+}
+
+pub fn paste(hwnd: HWND) -> Option<String> {
+    let _clipboard = Clipboard::open(hwnd)?;
+    // The clipboard owns this block and keeps it alive until CloseClipboard.
+    unsafe {
+        let memory = GetClipboardData(CF_UNICODETEXT.into());
+        if memory.is_null() {
+            return None;
+        }
+        let bytes = GlobalSize(memory);
+        if bytes < size_of::<u16>() || bytes > isize::MAX as usize {
+            return None;
+        }
+        let buffer = GlobalLock(memory).cast::<u16>();
+        if buffer.is_null() {
+            return None;
+        }
+        let end = (0..bytes / size_of::<u16>()).find(|&index| buffer.add(index).read() == 0);
+        let text = end.map(|end| String::from_utf16_lossy(slice::from_raw_parts(buffer, end)));
+        GlobalUnlock(memory);
+        text
+    }
+}
+
+/// Open a canonical web URL in the system browser after the user chooses to.
+pub fn open_external(hwnd: HWND, url: &str) -> bool {
+    if !model::navigation::allowed(url) {
+        return false;
+    }
+    let Ok(url) = url::Url::parse(url) else {
+        return false;
+    };
+    let target: Vec<u16> = url.as_str().encode_utf16().chain([0]).collect();
+    unsafe {
+        ShellExecuteW(
+            hwnd,
+            windows_sys::w!("open"),
+            target.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        ) as isize
+            > 32
+    }
+}

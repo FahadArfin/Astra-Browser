@@ -1,0 +1,613 @@
+use crate::{home, px, rect};
+use model::{Action, Settings, Tab, Window};
+use windows_sys::Win32::{
+    Foundation::RECT,
+    UI::WindowsAndMessaging::{HTCAPTION, HTCLIENT, HTCLOSE, HTMAXBUTTON, HTMINBUTTON},
+};
+
+#[derive(Default)]
+pub struct Layout {
+    pub address: RECT,
+    pub content: RECT,
+    pub second: Option<RECT>,
+    pub hits: Vec<(RECT, Action)>,
+    /// Windows non-client hit codes share their bounds with the painted buttons.
+    pub controls: [(RECT, u32); 3],
+    drag: RECT,
+    pub(crate) toolbar: RECT,
+    pub(crate) omnibox: RECT,
+    pub(crate) chrome_count: usize,
+    pub(crate) hidden: usize,
+    pub(crate) activate_second: Option<RECT>,
+    pub(crate) headers: Option<[RECT; 2]>,
+}
+
+impl Layout {
+    /// Nested buttons (close, group, site information) precede their parent.
+    pub fn hit(&self, x: i32, y: i32) -> Option<Action> {
+        self.hits.iter().find_map(|(r, a)| {
+            (x >= r.left && x < r.right && y >= r.top && y < r.bottom).then_some(*a)
+        })
+    }
+
+    pub fn frame_hit(&self, x: i32, y: i32) -> u32 {
+        let inside = |r: &RECT| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
+        if let Some((_, code)) = self.controls.iter().find(|(r, _)| inside(r)) {
+            return *code;
+        }
+        if inside(&self.drag) && self.hit(x, y).is_none() {
+            return HTCAPTION;
+        }
+        HTCLIENT
+    }
+
+    fn add(&mut self, r: RECT, action: Action) {
+        if r.right > r.left && r.bottom > r.top {
+            self.hits.push((r, action));
+        }
+    }
+
+    fn tab(&mut self, r: RECT, tab: &Tab, dpi: u32, vertical: bool, group_start: bool) {
+        let d = |n| px(n, dpi);
+        let width = r.right - r.left;
+        if width >= d(88) && !tab.pinned {
+            let mid = (r.top + r.bottom) / 2;
+            self.add(
+                rect(r.right - d(28), mid - d(11), r.right - d(6), mid + d(11)),
+                Action::Close(tab.id),
+            );
+        }
+        if group_start {
+            if let Some(g) = tab.group {
+                if width >= d(110) && (vertical || !tab.pinned) {
+                    let chip = if width >= d(196) { d(72) } else { d(22) };
+                    self.add(
+                        rect(
+                            r.left + d(5),
+                            r.top + d(4),
+                            r.left + d(5) + chip,
+                            r.bottom - d(4),
+                        ),
+                        Action::ToggleGroup(g),
+                    );
+                }
+            }
+        }
+        self.add(r, Action::Select(tab.id));
+    }
+
+    fn horizontal(&mut self, tabs: &[&Tab], w: &Window, s: &Settings, dpi: u32, width: i32) {
+        let d = |n| px(n, dpi);
+        let top = d(if s.compact { 4 } else { 6 });
+        let bottom = self.toolbar.top - d(2);
+        let button = bottom - top;
+        let mut x = d(6);
+        let mut end = width - d(6);
+        let slot = button + d(3);
+        self.add(rect(x, top, x + button, bottom), Action::Vertical);
+        x += slot;
+        if width >= d(500) {
+            let workspace = if !w.workspace.is_empty() && width >= d(740) {
+                d(110)
+            } else {
+                button
+            };
+            self.add(rect(x, top, x + workspace, bottom), Action::Workspace);
+            x += workspace + d(8);
+        }
+        end -= button;
+        self.add(rect(end, top, end + button, bottom), Action::SearchTabs);
+        // Even a full strip of tabs leaves a reliable place to grab the window.
+        let grip = d(if width >= d(460) { 58 } else { 32 });
+        let available = (end - x - slot - grip).max(0);
+        let gap = d(3);
+        let min = d(if s.compact { 100 } else { 120 });
+        let pin = d(42);
+        // Pick a page of tabs containing the active one, accounting for the
+        // narrower pinned tabs. Only this page needs hit targets or painting.
+        let active = tabs.iter().position(|t| t.id == w.active).unwrap_or(0);
+        let minimum = |t: &Tab| if t.pinned { pin } else { min };
+        let mut start = 0;
+        let mut used = 0;
+        for (index, tab) in tabs.iter().enumerate().take(active + 1) {
+            used += minimum(tab);
+            while used > available && start < index {
+                used -= minimum(tabs[start]);
+                start += 1;
+            }
+        }
+        let mut count = 0;
+        let mut pinned = 0;
+        used = 0;
+        for t in &tabs[start..] {
+            if count > 0 && used + minimum(t) > available {
+                break;
+            }
+            used += minimum(t);
+            count += 1;
+            pinned += i32::from(t.pinned);
+        }
+        let regular = ((available - pin * pinned) / (count - pinned).max(1)).min(d(if s.compact {
+            202
+        } else {
+            236
+        }));
+        self.hidden = tabs.len() - count as usize;
+        let mut last = None;
+        for tab in tabs.iter().skip(start).take(count as usize) {
+            let step = if tab.pinned {
+                pin.min(available)
+            } else {
+                regular
+            };
+            self.tab(
+                rect(x, top, x + step - gap, self.toolbar.top),
+                tab,
+                dpi,
+                false,
+                tab.group != last,
+            );
+            x += step;
+            last = tab.group;
+        }
+        self.add(rect(x, top, x + button, bottom), Action::NewTab);
+    }
+
+    fn vertical(&mut self, tabs: &[&Tab], w: &Window, s: &Settings, dpi: u32, height: i32) {
+        let d = |n| px(n, dpi);
+        let edge = d(6);
+        let end = self.toolbar.left - edge;
+        let button = d(if s.compact { 28 } else { 34 });
+        let slim = end - edge < d(100);
+        let mut y = (self.toolbar.bottom - button) / 2;
+        self.add(
+            rect(edge, y, edge + button, y + button),
+            Action::CollapseSidebar,
+        );
+        if !slim {
+            self.add(
+                rect(edge + button + d(2), y, end - button - d(2), y + button),
+                Action::Workspace,
+            );
+            self.add(rect(end - button, y, end, y + button), Action::SearchTabs);
+        }
+        y = self.toolbar.bottom + d(4);
+        let mut bottom = height - edge;
+        let stride = button + d(4);
+        self.add(rect(edge, bottom - button, end, bottom), Action::Vertical);
+        bottom -= stride;
+        if slim {
+            self.add(rect(edge, bottom - button, end, bottom), Action::SearchTabs);
+            bottom -= stride;
+        }
+        let room = ((bottom - y) / stride.max(1) - 1).max(0) as usize;
+        let active = tabs.iter().position(|t| t.id == w.active).unwrap_or(0);
+        let start = active
+            .saturating_add(1)
+            .saturating_sub(room)
+            .min(tabs.len());
+        self.hidden = tabs.len().saturating_sub(room);
+        let mut last = None;
+        for tab in tabs.iter().skip(start).take(room) {
+            self.tab(
+                rect(edge, y, end, y + button),
+                tab,
+                dpi,
+                true,
+                tab.group != last,
+            );
+            last = tab.group;
+            y += stride;
+        }
+        if y + button <= bottom {
+            self.add(rect(edge, y, end, y + button), Action::NewTab);
+        }
+    }
+
+    fn navigation(&mut self, tab: Option<&Tab>, s: &Settings, dpi: u32) {
+        let d = |n| px(n, dpi);
+        let mut r = self.toolbar;
+        if s.vertical {
+            r.right = self.drag.left;
+        }
+        let width = r.right - r.left;
+        let center = (r.top + r.bottom) / 2;
+        let side = d(if s.compact { 30 } else { 34 });
+        let step = side + d(2);
+        let top = center - side / 2;
+        let bottom = top + side;
+        let mut x = r.left + d(8);
+        let mut end = r.right - d(8);
+        let reload = if tab.is_some_and(|t| t.loading) {
+            Action::Stop
+        } else {
+            Action::Reload
+        };
+        for (action, show) in [
+            (Action::Back, 158),
+            (Action::Forward, 390),
+            (reload, 255),
+            (Action::Home, 610),
+        ] {
+            if width >= d(show) {
+                self.add(rect(x, top, x + side, bottom), action);
+                x += step;
+            }
+        }
+        for (action, show) in [
+            (Action::Menu, 120),
+            (Action::Downloads, 540),
+            (Action::Bookmarks, 695),
+            (Action::Split, 790),
+            (Action::Extensions, 940),
+        ] {
+            if width >= d(show) {
+                self.add(rect(end - side, top, end, bottom), action);
+                end -= step;
+            }
+        }
+        x += d(5);
+        end -= d(5);
+        let pad = d(if s.compact { 0 } else { 1 });
+        self.omnibox = rect(x, top - pad, end, bottom + pad);
+        if end - x >= d(110) {
+            self.add(
+                rect(x + d(4), top + d(3), x + side - d(2), bottom - d(3)),
+                Action::SiteInfo,
+            );
+            x += side;
+        }
+        if end - x >= d(130) {
+            self.add(
+                rect(end - side + d(2), top + d(3), end - d(4), bottom - d(3)),
+                Action::Bookmark,
+            );
+            end -= side;
+        }
+        self.add(self.omnibox, Action::FocusAddress);
+        let edit_height = d(22);
+        self.address = rect(
+            x + d(4),
+            center - edit_height / 2,
+            end - d(4),
+            center - edit_height / 2 + edit_height,
+        );
+    }
+}
+
+pub fn layout(
+    width: i32,
+    height: i32,
+    dpi: u32,
+    w: &Window,
+    s: &Settings,
+    fullscreen: bool,
+) -> Layout {
+    let d = |n| px(n, dpi);
+    let mut l = Layout::default();
+    let active = w.active_tab();
+    if !fullscreen {
+        let top = if s.vertical {
+            0
+        } else {
+            d(if s.compact { 34 } else { 40 })
+        };
+        let left = if !s.vertical {
+            0
+        } else if s.collapsed || width < d(670) {
+            d(if s.compact { 42 } else { 48 })
+        } else {
+            d(if s.compact { 200 } else { 228 })
+        };
+        l.toolbar = rect(left, top, width, top + d(if s.compact { 40 } else { 46 }));
+        let row = if s.vertical {
+            l.toolbar.bottom - 1
+        } else {
+            top
+        };
+        let unit = d(if width < d(425) {
+            36
+        } else if width < d(600) {
+            40
+        } else {
+            46
+        })
+        .min(width / 3);
+        let controls_left = width - 3 * unit;
+        for (index, code) in [HTMINBUTTON, HTMAXBUTTON, HTCLOSE].into_iter().enumerate() {
+            let x = controls_left + index as i32 * unit;
+            l.controls[index] = (rect(x, 0, x + unit, row), code);
+        }
+        let drag_from = if s.vertical {
+            controls_left - d(if width < d(600) { 24 } else { 42 })
+        } else {
+            0
+        };
+        l.drag = rect(drag_from, 0, controls_left, row);
+        let tabs = w.visible();
+        if s.vertical {
+            l.vertical(&tabs, w, s, dpi, height);
+        } else {
+            l.horizontal(&tabs, w, s, dpi, controls_left - d(4));
+        }
+        l.navigation(active, s, dpi);
+    }
+    l.chrome_count = l.hits.len();
+    l.content = rect(
+        l.toolbar.left.min(width),
+        l.toolbar.bottom.min(height),
+        width,
+        height,
+    );
+    let second = w.split.and_then(|id| {
+        w.tabs
+            .iter()
+            .find(|t| t.id == id && t.id != w.active && t.workspace == w.workspace)
+    });
+    if let Some(tab) = second.filter(|_| !fullscreen && width - l.content.left > d(16)) {
+        let gap = d(6);
+        let mid = (width + l.content.left - gap) / 2;
+        l.content.right = mid;
+        let top = l.content.top;
+        l.content.top = (top + d(if s.compact { 24 } else { 28 })).min(height);
+        let left = rect(l.content.left, top, mid, l.content.top);
+        let right = rect(mid + gap, top, width, l.content.top);
+        l.headers = Some([left, right]);
+        l.add(left, Action::Select(w.active));
+        l.add(right, Action::Select(tab.id));
+        let pane = rect(mid + gap, l.content.top, width, height);
+        l.second = Some(pane);
+        if tab.url.is_empty() {
+            let x = (pane.left + pane.right) / 2;
+            let y = (pane.top + pane.bottom) / 2;
+            let half = d(88).min((pane.right - pane.left) / 2);
+            let bounds = rect(
+                x - half,
+                (y - d(18)).max(pane.top),
+                x + half,
+                (y + d(18)).min(pane.bottom),
+            );
+            l.activate_second = Some(bounds);
+            l.add(bounds, Action::Select(tab.id));
+        }
+    }
+    if active.is_none_or(|t| t.url.is_empty()) {
+        l.hits.extend(home::layout(l.content, dpi).hits);
+    }
+    l
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use model::Group;
+
+    fn window(count: u64) -> Window {
+        Window {
+            tabs: (1..=count)
+                .map(|id| Tab {
+                    id,
+                    url: "https://example.com/".into(),
+                    ..Default::default()
+                })
+                .collect(),
+            active: count,
+            ..Default::default()
+        }
+    }
+    fn hit_center(l: &Layout, a: Action) {
+        let r = l
+            .hits
+            .iter()
+            .find(|(_, v)| *v == a)
+            .expect("missing action")
+            .0;
+        assert_eq!(
+            l.hit((r.left + r.right) / 2, (r.top + r.bottom) / 2),
+            Some(a)
+        );
+    }
+
+    #[test]
+    fn integrated_controls_leave_a_drag_target_and_never_cover_browser_controls() {
+        for dpi in [96, 120, 144, 192] {
+            for width in [344, 360, 424, 440, 600, 670, 920, 1280] {
+                for vertical in [false, true] {
+                    for compact in [false, true] {
+                        let s = Settings {
+                            vertical,
+                            compact,
+                            ..Default::default()
+                        };
+                        let w = window(100);
+                        let l = layout(px(width, dpi), px(580, dpi), dpi, &w, &s, false);
+                        let y = px(20, dpi);
+                        for (r, code) in l.controls {
+                            assert_eq!(l.frame_hit((r.left + r.right) / 2, y), code);
+                            assert!(l
+                                .hits
+                                .iter()
+                                .all(|(h, _)| h.top >= r.bottom || h.right <= r.left));
+                        }
+                        let mut longest = 0;
+                        let mut span = 0;
+                        for x in l.drag.left..l.drag.right {
+                            if l.frame_hit(x, y) == HTCAPTION {
+                                span += 1;
+                            } else {
+                                span = 0;
+                            }
+                            longest = longest.max(span);
+                        }
+                        assert!(longest >= px(22, dpi));
+                        assert!(l.address.right - l.address.left >= px(50, dpi));
+                        hit_center(&l, Action::NewTab);
+                        hit_center(&l, Action::Menu);
+                        hit_center(&l, Action::Select(100));
+                        assert_eq!(l.frame_hit(l.address.left, l.address.top), HTCLIENT);
+                    }
+                }
+            }
+        }
+        let full = layout(1080, 720, 96, &window(1), &Settings::default(), true);
+        assert_eq!(full.frame_hit(1070, 20), HTCLIENT);
+        assert_eq!(full.frame_hit(500, 20), HTCLIENT);
+    }
+
+    #[test]
+    fn large_sessions_keep_active_and_navigation_reachable() {
+        let mut w = window(500);
+        for t in w.tabs.iter_mut().take(80) {
+            t.pinned = true;
+        }
+        for dpi in [96, 120, 144, 168, 192] {
+            for (vertical, collapsed) in [(false, false), (true, false), (true, true)] {
+                for compact in [false, true] {
+                    let s = Settings {
+                        vertical,
+                        collapsed,
+                        compact,
+                        ..Default::default()
+                    };
+                    for width in [440, 680, 1280] {
+                        let l = layout(px(width, dpi), px(720, dpi), dpi, &w, &s, false);
+                        assert!(l.hidden > 0);
+                        assert!(
+                            l.content.top > l.address.bottom && l.address.right > l.address.left
+                        );
+                        assert!(
+                            l.address.left > l.content.left && l.address.right < l.content.right
+                        );
+                        for a in [
+                            Action::Select(500),
+                            Action::NewTab,
+                            Action::Menu,
+                            Action::SearchTabs,
+                            Action::Back,
+                        ] {
+                            hit_center(&l, a);
+                        }
+                        for (r, _) in &l.hits {
+                            assert!(
+                                r.left >= 0
+                                    && r.right <= px(width, dpi)
+                                    && r.top >= 0
+                                    && r.bottom <= px(720, dpi)
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn grouped_tab_targets_take_precedence_and_pin_has_no_close() {
+        let mut w = window(3);
+        w.tabs[0].pinned = true;
+        w.tabs[1].group = Some(9);
+        w.tabs[2].group = Some(9);
+        w.groups.push(Group {
+            id: 9,
+            collapsed: true,
+            ..Default::default()
+        });
+        let l = layout(1200, 800, 96, &w, &Settings::default(), false);
+        for a in [
+            Action::Select(1),
+            Action::Select(3),
+            Action::Close(3),
+            Action::ToggleGroup(9),
+            Action::SiteInfo,
+            Action::Bookmark,
+        ] {
+            hit_center(&l, a);
+        }
+        assert!(!l
+            .hits
+            .iter()
+            .any(|(_, a)| matches!(a, Action::Close(1) | Action::Select(2))));
+    }
+
+    #[test]
+    fn fullscreen_and_split_bounds_preserve_site_content() {
+        let mut w = window(2);
+        let s = Settings::default();
+        let full = layout(1365, 768, 120, &w, &s, true);
+        assert_eq!(
+            (
+                full.content.left,
+                full.content.top,
+                full.content.right,
+                full.content.bottom
+            ),
+            (0, 0, 1365, 768)
+        );
+        assert!(full.hits.is_empty());
+        assert_eq!(full.address.right, 0);
+        w.split = Some(1);
+        w.tabs[1].url.clear();
+        let l = layout(1365, 768, 120, &w, &s, false);
+        let second = l.second.unwrap();
+        assert_eq!(second.left - l.content.right, px(6, 120));
+        assert_eq!(second.top, l.content.top);
+        assert!((second.right - second.left - l.content.right).abs() <= 1);
+        hit_center(&l, Action::Quick(0));
+        assert!(l.hits[l.chrome_count + 2..]
+            .iter()
+            .all(|(r, _)| r.right <= l.content.right));
+        for (r, id) in l.headers.unwrap().into_iter().zip([2, 1]) {
+            assert_eq!(r.bottom, l.content.top);
+            assert_eq!(
+                l.hit((r.left + r.right) / 2, (r.top + r.bottom) / 2),
+                Some(Action::Select(id))
+            );
+        }
+        let fullscreen = layout(1365, 768, 120, &w, &s, true);
+        assert!(fullscreen.second.is_none() && fullscreen.headers.is_none());
+        assert_eq!(
+            (fullscreen.content.top, fullscreen.content.right),
+            (0, 1365)
+        );
+        w.tabs[0].url.clear();
+        let l = layout(1365, 768, 120, &w, &s, false);
+        let button = l
+            .activate_second
+            .expect("empty secondary pane must be reachable");
+        assert!(button.left >= l.second.unwrap().left);
+        assert_eq!(
+            l.hit(
+                (button.left + button.right) / 2,
+                (button.top + button.bottom) / 2
+            ),
+            Some(Action::Select(1))
+        );
+    }
+
+    #[test]
+    fn toolbar_tracks_load_state_and_native_edit() {
+        let mut w = window(1);
+        let s = Settings::default();
+        for loading in [false, true] {
+            w.tabs[0].loading = loading;
+            let l = layout(1024, 620, 144, &w, &s, false);
+            let r = l.address;
+            assert_eq!(l.hit(r.left, r.top), Some(Action::FocusAddress));
+            assert_eq!(l.hit(r.right - 1, r.bottom - 1), Some(Action::FocusAddress));
+            hit_center(
+                &l,
+                if loading {
+                    Action::Stop
+                } else {
+                    Action::Reload
+                },
+            );
+            assert!(!l.hits.iter().any(|(_, a)| *a
+                == if loading {
+                    Action::Reload
+                } else {
+                    Action::Stop
+                }));
+        }
+    }
+}

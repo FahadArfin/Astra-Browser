@@ -1,0 +1,2603 @@
+//! Win32 frame and native address field. The window procedure can run inside
+//! any Win32/COM call. It uses frame snapshots and queues app commands.
+//! The native sizing loop can adjust the two published pane bounds directly.
+mod accessibility;
+mod caption;
+mod drop_links;
+mod floating;
+pub(crate) mod keyboard;
+mod motion;
+mod preview;
+mod resize;
+mod transitions;
+mod wheel;
+
+use crate::{queue, Msg};
+use model::{Action, Settings, Tab, Window};
+use std::{
+    cell::{Cell, RefCell},
+    collections::{HashMap, HashSet},
+    io,
+    mem::size_of,
+    ptr::{null, null_mut, without_provenance},
+    rc::Rc,
+};
+use windows_sys::{
+    core::{w, PCWSTR},
+    Win32::{
+        Foundation::{
+            ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+        },
+        Graphics::{Dwm::*, Gdi::*},
+        System::LibraryLoader::GetModuleHandleW,
+        UI::{
+            Controls::*,
+            HiDpi::*,
+            Input::KeyboardAndMouse::*,
+            Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+            WindowsAndMessaging::*,
+        },
+    },
+};
+
+const CLASS: PCWSTR = w!("AstraBrowserFrame");
+const NOTICE_CLASS: PCWSTR = w!("AstraFullscreenNotice");
+const NO_REORDER: u32 = SWP_NOZORDER | SWP_NOACTIVATE;
+const MIN_WIDTH: i32 = 360;
+const MIN_HEIGHT: i32 = 240;
+
+fn pixels(dip: i32, dpi: u32) -> i32 {
+    ((dip as i64 * dpi as i64 + 48) / 96) as i32
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+
+fn label(text: &str) -> String {
+    text.chars()
+        .take(256)
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' |
+            '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+        .collect()
+}
+
+fn page_title(tab: &Tab) -> String {
+    let title = label(&tab.title);
+    if !title.trim().is_empty() {
+        title
+    } else if tab.url.is_empty() {
+        "New tab".into()
+    } else {
+        model::navigation::origin(&tab.url)
+    }
+}
+
+fn caption(w: &Window, private: bool) -> Vec<u16> {
+    let page = w.active_tab().map_or_else(|| "New tab".into(), page_title);
+    let suffix = if private { "Astra Private" } else { "Astra" };
+    wide(&format!("{page} — {suffix}"))
+}
+
+pub fn register() -> Result<(), String> {
+    unsafe {
+        InitCommonControlsEx(&INITCOMMONCONTROLSEX {
+            dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+            dwICC: ICC_WIN95_CLASSES,
+        });
+        let instance = GetModuleHandleW(null());
+        let icon = |x, y| {
+            LoadImageW(
+                instance,
+                without_provenance(1), // MAKEINTRESOURCEW(ASTRA_ICON)
+                IMAGE_ICON,
+                GetSystemMetrics(x),
+                GetSystemMetrics(y),
+                LR_SHARED,
+            )
+        };
+        let class = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: CS_DBLCLKS,
+            lpfnWndProc: Some(window_proc),
+            hInstance: instance,
+            hIcon: icon(SM_CXICON, SM_CYICON),
+            hIconSm: icon(SM_CXSMICON, SM_CYSMICON),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            lpszClassName: CLASS,
+            ..Default::default()
+        };
+        let notice = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: CS_DROPSHADOW,
+            lpfnWndProc: Some(notice_proc),
+            hInstance: instance,
+            hCursor: LoadCursorW(null_mut(), IDC_HAND),
+            lpszClassName: NOTICE_CLASS,
+            ..Default::default()
+        };
+        for definition in [class, notice, preview::class()] {
+            if RegisterClassExW(&definition) == 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() != Some(ERROR_CLASS_ALREADY_EXISTS as i32) {
+                    return Err(format!("Could not register the browser frame. {err}"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn monitor_info(monitor: HMONITOR) -> Option<MONITORINFO> {
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    (unsafe { GetMonitorInfoW(monitor, &mut info) } != 0).then_some(info)
+}
+
+fn fit(bounds: [i32; 4], work: RECT, dpi: u32, floating: bool) -> [i32; 4] {
+    let [x, y, width, height] = bounds;
+    let min = minimum_size(dpi, floating);
+    let width = width.max(min.cx).min(work.right - work.left);
+    let height = height.max(min.cy).min(work.bottom - work.top);
+    [
+        x.clamp(work.left, work.right - width),
+        y.clamp(work.top, work.bottom - height),
+        width,
+        height,
+    ]
+}
+
+fn minimum_size(dpi: u32, floating: bool) -> SIZE {
+    if floating {
+        return floating::minimum_size(dpi);
+    }
+    SIZE {
+        cx: pixels(MIN_WIDTH, dpi),
+        cy: pixels(MIN_HEIGHT, dpi),
+    }
+}
+
+fn initial_bounds(saved: Option<[i32; 4]>, size: Option<(i32, i32)>, floating: bool) -> [i32; 4] {
+    unsafe {
+        let mut dpi = GetDpiForSystem();
+        let [x, y, width, height] = saved.unwrap_or([0, 0, pixels(1280, dpi), pixels(840, dpi)]);
+        let (width, height) = size.unwrap_or((width, height));
+        let target = RECT {
+            left: x,
+            top: y,
+            right: x.saturating_add(width.max(1)),
+            bottom: y.saturating_add(height.max(1)),
+        };
+        let monitor = MonitorFromRect(&target, MONITOR_DEFAULTTONEAREST);
+        let Some(info) = monitor_info(monitor) else {
+            return [CW_USEDEFAULT, 0, CW_USEDEFAULT, 0];
+        };
+        let mut dy = 0;
+        GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dy);
+        if floating && saved.is_none() {
+            if let Some(bounds) = floating::initial_bounds(info.rcWork, dpi) {
+                return bounds;
+            }
+        }
+        let mut bounds = fit([x, y, width, height], info.rcWork, dpi, floating);
+        if saved.is_none() {
+            // Let Windows cascade new windows, including detached tabs.
+            bounds[0] = CW_USEDEFAULT;
+            bounds[1] = 0;
+        }
+        bounds
+    }
+}
+
+struct Snapshot {
+    window: Window,
+    settings: Rc<Settings>,
+    // Store full-list order for drag and layout invalidation. Only displayed
+    // tabs need complete records in the window passed to native callbacks.
+    tab_order: Rc<[TabPosition]>,
+    displayed_indices: Rc<[usize]>,
+    geometry: (i32, i32, u32, bool),
+    layout: Rc<ui::Layout>,
+}
+
+#[derive(PartialEq)]
+struct TabPosition {
+    id: u64,
+    group: Option<u64>,
+    pinned: bool,
+    in_workspace: bool,
+}
+
+impl TabPosition {
+    fn new(tab: &Tab, workspace: &str) -> Self {
+        let in_workspace = tab.workspace == workspace;
+        Self {
+            id: tab.id,
+            group: if in_workspace { tab.group } else { None },
+            pinned: in_workspace && tab.pinned,
+            in_workspace,
+        }
+    }
+}
+
+impl Snapshot {
+    fn new(
+        window: &Window,
+        settings: &Settings,
+        geometry: (i32, i32, u32, bool),
+        previous: Option<&Self>,
+    ) -> Self {
+        let (width, height, dpi, fullscreen) = geometry;
+        let settings = previous
+            .filter(|prev| prev.matches_settings(settings))
+            .map_or_else(
+                || {
+                    Rc::new(Settings {
+                        theme: settings.theme.clone(),
+                        accent: settings.accent,
+                        vertical: settings.vertical,
+                        collapsed: settings.collapsed,
+                        compact: settings.compact,
+                        mica: settings.mica,
+                        tab_previews: settings.tab_previews,
+                        shortcuts: settings.shortcuts.clone(),
+                        ..Settings::default()
+                    })
+                },
+                |prev| prev.settings.clone(),
+            );
+        // A resize can change pagination without changing the drag order.
+        // Media updates usually change neither. Never modify a snapshot still
+        // held by a reentrant window procedure.
+        let same_order = previous.filter(|prev| prev.matches_order(window));
+        let tab_order = same_order.map_or_else(
+            || {
+                window
+                    .tabs
+                    .iter()
+                    .map(|t| TabPosition::new(t, &window.workspace))
+                    .collect()
+            },
+            |prev| prev.tab_order.clone(),
+        );
+        let (layout, displayed_indices) = if let Some(prev) = same_order.filter(|prev| {
+            prev.geometry == geometry
+                && Rc::ptr_eq(&prev.settings, &settings)
+                && prev.same_layout_inputs(window)
+        }) {
+            (prev.layout.clone(), prev.displayed_indices.clone())
+        } else {
+            let layout = ui::layout(width, height, dpi, window, &settings, fullscreen);
+            let mut displayed: HashSet<_> = layout
+                .hits
+                .iter()
+                .filter_map(|&(_, action)| match action {
+                    Action::Select(id) => Some(id),
+                    _ => None,
+                })
+                .collect();
+            // The panes can need a tab even with no corresponding hit rectangle.
+            displayed.extend(window.active_tab().map(|tab| tab.id));
+            if layout.second.is_some() {
+                displayed.extend(window.split);
+            }
+            let indices = window
+                .tabs
+                .iter()
+                .enumerate()
+                .filter_map(|(i, tab)| displayed.contains(&tab.id).then_some(i))
+                .collect();
+            (Rc::new(layout), indices)
+        };
+        let tabs = displayed_indices
+            .iter()
+            .map(|&i| window.tabs[i].clone())
+            .collect();
+        Self {
+            window: Window {
+                id: window.id,
+                tabs,
+                active: window.active,
+                groups: window.groups.clone(),
+                workspace: window.workspace.clone(),
+                split: window.split,
+                streaming_pair: window.streaming_pair,
+                bounds: None,
+            },
+            settings,
+            tab_order,
+            displayed_indices,
+            geometry,
+            layout,
+        }
+    }
+
+    fn matches_settings(&self, settings: &Settings) -> bool {
+        self.settings.theme == settings.theme
+            && self.settings.accent == settings.accent
+            && self.settings.vertical == settings.vertical
+            && self.settings.collapsed == settings.collapsed
+            && self.settings.compact == settings.compact
+            && self.settings.mica == settings.mica
+            && self.settings.tab_previews == settings.tab_previews
+            && self.settings.shortcuts == settings.shortcuts
+    }
+
+    fn matches_order(&self, window: &Window) -> bool {
+        self.window.id == window.id
+            && self.window.workspace == window.workspace
+            && self.tab_order.len() == window.tabs.len()
+            && self
+                .tab_order
+                .iter()
+                .zip(&window.tabs)
+                .all(|(position, tab)| *position == TabPosition::new(tab, &window.workspace))
+    }
+
+    fn same_selection(&self, window: &Window) -> bool {
+        self.window.active == window.active
+            && self.window.split == window.split
+            && self.window.groups == window.groups
+    }
+
+    fn matches_window(&self, window: &Window) -> bool {
+        self.same_selection(window)
+            && self.tab_order.len() == window.tabs.len()
+            && self
+                .displayed_indices
+                .iter()
+                .zip(&self.window.tabs)
+                .all(|(&index, tab)| window.tabs[index] == *tab)
+            && self.matches_order(window)
+    }
+
+    // With placement fixed, only Reload/Stop and native new-tab controls
+    // depend on page state. Both can change keyboard and pointer targets.
+    fn same_layout_inputs(&self, window: &Window) -> bool {
+        self.same_selection(window)
+            && self
+                .displayed_indices
+                .iter()
+                .zip(&self.window.tabs)
+                .all(|(&index, old)| {
+                    let new = &window.tabs[index];
+                    (old.id != window.active || old.loading == new.loading)
+                        && (old.id != window.active && Some(old.id) != window.split
+                            || old.url.is_empty() == new.url.is_empty())
+                })
+    }
+
+    // Tooltip registrations can survive a resize. Update moved bounds and
+    // the dynamic site description independently.
+    fn same_tooltips(&self, other: &Self) -> bool {
+        self.geometry.2 == other.geometry.2
+            && self.settings.vertical == other.settings.vertical
+            && self.settings.collapsed == other.settings.collapsed
+            && self.settings.shortcuts == other.settings.shortcuts
+            && self.window.split.is_some() == other.window.split.is_some()
+            && self.window.groups == other.window.groups
+            && self.layout.hits.len() == other.layout.hits.len()
+            && self
+                .layout
+                .hits
+                .iter()
+                .zip(&other.layout.hits)
+                .all(|((_, a), (_, b))| a == b)
+    }
+
+    fn use_dormant_tab_tooltips(&self, private: bool) -> bool {
+        !self.geometry.3 && (private || !self.settings.tab_previews)
+    }
+
+    fn same_dormant_tab_tooltips(&self, other: &Self, private: bool) -> bool {
+        fn entries(
+            view: &Snapshot,
+            private: bool,
+        ) -> impl Iterator<Item = (u64, ui::TabDormancy, &str, &str)> {
+            view.window.tabs.iter().filter_map(move |tab| {
+                let status = ui::TabDormancy::of(tab)?;
+                let (title, url) = if private {
+                    ("", "")
+                } else {
+                    (tab.title.as_str(), tab.url.as_str())
+                };
+                Some((tab.id, status, title, url))
+            })
+        }
+
+        match (
+            self.use_dormant_tab_tooltips(private),
+            other.use_dormant_tab_tooltips(private),
+        ) {
+            (false, false) => true,
+            (true, true) => entries(self, private).eq(entries(other, private)),
+            _ => false,
+        }
+    }
+
+    fn changed_controls(&self, previous: &Self, mut redraw: impl FnMut(Action)) {
+        debug_assert!(Rc::ptr_eq(&self.layout, &previous.layout));
+        for (old, new) in previous.window.tabs.iter().zip(&self.window.tabs) {
+            if old != new {
+                redraw(Action::Select(new.id));
+                if new.id == self.window.active && (old.url != new.url || old.failed != new.failed)
+                {
+                    redraw(Action::SiteInfo);
+                }
+            }
+        }
+    }
+
+    // A single web pane has a uniform native background. When it shrinks
+    // in place, only the horizontal chrome needs an explicit repaint.
+    // Leave any damage already queued by Windows intact. Growing the pane
+    // can expose pixels painted with the previous snapshot during a size loop.
+    fn toolbar_damage(&self, old: &Self) -> Option<RECT> {
+        let (width, height, dpi, fullscreen) = self.geometry;
+        let single_web_pane = |view: &Self| {
+            view.layout.second.is_none()
+                && view.window.active_tab().is_some_and(|t| !t.url.is_empty())
+        };
+        (!fullscreen
+            && !old.geometry.3
+            && dpi == old.geometry.2
+            && width <= old.geometry.0
+            && height <= old.geometry.1
+            && self.layout.content.top == old.layout.content.top
+            && self.window.active == old.window.active
+            && Rc::ptr_eq(&self.settings, &old.settings)
+            && !self.settings.vertical
+            && single_web_pane(self)
+            && single_web_pane(old))
+        .then_some(RECT {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: self.layout.content.top,
+        })
+    }
+}
+
+fn same_rect(a: RECT, b: RECT) -> bool {
+    (a.left, a.top, a.right, a.bottom) == (b.left, b.top, b.right, b.bottom)
+}
+
+#[derive(Clone, Copy)]
+struct Press {
+    action: Action,
+    start: POINT,
+    dragging: bool,
+}
+
+#[derive(Clone, Copy)]
+struct TabDropMarker {
+    source: HWND,
+    destination: HWND,
+    rect: RECT,
+}
+
+thread_local! {
+    static TAB_DROP_MARKER: Cell<Option<TabDropMarker>> = const { Cell::new(None) };
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Address {
+    #[default]
+    Following,
+    Typing,
+    Navigating,
+}
+
+impl Address {
+    fn should_refresh(self, focused: bool, before: Option<&Tab>, after: Option<&Tab>) -> bool {
+        if before.map(|t| t.id) != after.map(|t| t.id) {
+            return true;
+        }
+        if self == Self::Typing {
+            return !focused;
+        }
+        if before.map(|t| &t.url) != after.map(|t| &t.url) {
+            return true;
+        }
+        // A submitted address can precede the engine's top-level Source event.
+        // Reconcile on completion too, e.g. on cancellation or same-URL reload.
+        self == Self::Navigating && after.is_none_or(|t| t.failed || !t.loading)
+    }
+}
+
+struct Host {
+    edit: HWND,
+    private: bool,
+    floating: floating::Sizing,
+    view: RefCell<Option<Rc<Snapshot>>>,
+    hover: Cell<Option<Action>>,
+    transitions: transitions::Transitions,
+    caption_hover: Cell<u32>,
+    caption_pressed: Cell<u32>,
+    preview: preview::Preview,
+    keyboard: keyboard::Navigation,
+    press: Cell<Option<Press>>,
+    wheel: wheel::Wheel,
+    resize: resize::Resize,
+    refresh_theme: Cell<bool>,
+    colors: Cell<(u32, u32)>,
+    input_method: Cell<keyboard::InputMethod>,
+    empty: Cell<bool>,
+    notice: Cell<HWND>,
+    show_on_activation: Cell<bool>,
+    writing: Cell<bool>,
+    address: Cell<Address>,
+}
+
+impl Host {
+    unsafe fn dismiss_notice(&self) {
+        let hwnd = self.notice.take();
+        if !hwnd.is_null() {
+            KillTimer(hwnd, 1);
+            DestroyWindow(hwnd);
+        }
+    }
+}
+
+// A lookup cannot dereference foreign HWND data on a cross-window drop. The
+// Rc also keeps the callback state alive through nested dispatch/destruction.
+thread_local! {
+    static HOSTS: RefCell<HashMap<HWND, Rc<Host>>> = RefCell::new(HashMap::new());
+}
+
+fn host(hwnd: HWND) -> Option<Rc<Host>> {
+    HOSTS.with(|hosts| hosts.borrow().get(&hwnd).cloned())
+}
+
+pub struct Frame {
+    pub hwnd: HWND,
+    pub edit: HWND,
+    pub fullscreen: bool,
+    before: WINDOWPLACEMENT,
+    host: Rc<Host>,
+    font: HFONT,
+    tooltip: HWND,
+    tips: Vec<(usize, Vec<u16>)>,
+    address_accessibility: accessibility::AddressEdit,
+    link_drop: Option<drop_links::Registration>,
+}
+
+impl Frame {
+    pub fn new(
+        w: &Window,
+        s: &Settings,
+        private: bool,
+        size: Option<(i32, i32)>,
+    ) -> Result<Self, String> {
+        Self::create(w, s, private, size, 0, SW_SHOW)
+    }
+
+    pub(super) fn new_floating(
+        w: &Window,
+        s: &Settings,
+        private: bool,
+        automatic: bool,
+    ) -> Result<Self, String> {
+        let show = if automatic {
+            SW_SHOWNOACTIVATE
+        } else {
+            SW_SHOW
+        };
+        Self::create(w, s, private, None, WS_EX_TOPMOST, show)
+    }
+
+    pub(super) fn floating_bounds(&self) -> Option<[i32; 4]> {
+        floating::monitor_bounds(self.hwnd)
+    }
+
+    pub(super) fn float_existing(&self) {
+        let bounds = self.floating_bounds();
+        unsafe {
+            if IsIconic(self.hwnd) != 0 || IsZoomed(self.hwnd) != 0 {
+                ShowWindow(self.hwnd, SW_RESTORE);
+            }
+            let ([x, y, width, height], flags) = bounds.map_or(
+                ([0; 4], SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE),
+                |bounds| (bounds, SWP_SHOWWINDOW),
+            );
+            let was_floating = self.host.floating.enabled.replace(true);
+            if SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, width, height, flags) == 0 {
+                self.host.floating.enabled.set(was_floating);
+                return;
+            }
+            SetForegroundWindow(self.hwnd);
+        }
+    }
+
+    fn create(
+        w: &Window,
+        s: &Settings,
+        private: bool,
+        size: Option<(i32, i32)>,
+        ex_style: WINDOW_EX_STYLE,
+        show: SHOW_WINDOW_CMD,
+    ) -> Result<Self, String> {
+        unsafe {
+            let floating = ex_style & WS_EX_TOPMOST != 0;
+            let [x, y, width, height] = initial_bounds(w.bounds, size, floating);
+            let instance = GetModuleHandleW(null());
+            let hwnd = CreateWindowExW(
+                ex_style,
+                CLASS,
+                caption(w, private).as_ptr(),
+                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                x,
+                y,
+                width,
+                height,
+                null_mut(),
+                null_mut(),
+                instance,
+                null(),
+            );
+            if hwnd.is_null() {
+                return Err(format!(
+                    "Could not open the browser window. {}",
+                    io::Error::last_os_error()
+                ));
+            }
+            let edit = CreateWindowExW(
+                0,
+                w!("EDIT"),
+                null(),
+                WS_CHILD | WS_TABSTOP | WS_CLIPSIBLINGS | ES_AUTOHSCROLL as u32,
+                0,
+                0,
+                0,
+                0,
+                hwnd,
+                100usize as HMENU,
+                instance,
+                null(),
+            );
+            if edit.is_null() {
+                let err = io::Error::last_os_error();
+                DestroyWindow(hwnd);
+                return Err(format!("Could not create the address field. {err}"));
+            }
+            SendMessageW(edit, EM_SETLIMITTEXT, 65_535, 0);
+            if SetWindowSubclass(edit, Some(edit_proc), 1, 0) == 0 {
+                SendMessageW(
+                    edit,
+                    EM_SETCUEBANNER,
+                    1,
+                    w!("Search or enter URL") as LPARAM,
+                );
+            }
+            let tooltip = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+                TOOLTIPS_CLASSW,
+                null(),
+                WS_POPUP | TTS_NOPREFIX,
+                0,
+                0,
+                0,
+                0,
+                hwnd,
+                null_mut(),
+                instance,
+                null(),
+            );
+            let host = Rc::new(Host {
+                edit,
+                private,
+                floating: floating::Sizing::new(floating),
+                view: RefCell::default(),
+                hover: Cell::default(),
+                transitions: transitions::Transitions::default(),
+                caption_hover: Cell::default(),
+                caption_pressed: Cell::default(),
+                preview: preview::Preview::default(),
+                keyboard: keyboard::Navigation::default(),
+                press: Cell::default(),
+                wheel: wheel::Wheel::default(),
+                resize: resize::Resize::default(),
+                refresh_theme: Cell::new(true),
+                colors: Cell::default(),
+                input_method: Cell::default(),
+                empty: Cell::new(true),
+                notice: Cell::new(null_mut()),
+                show_on_activation: Cell::default(),
+                writing: Cell::default(),
+                address: Cell::default(),
+            });
+            HOSTS.with(|hosts| hosts.borrow_mut().insert(hwnd, host.clone()));
+            let mut frame = Self {
+                hwnd,
+                edit,
+                fullscreen: false,
+                host,
+                font: null_mut(),
+                tooltip,
+                tips: Vec::new(),
+                address_accessibility: accessibility::AddressEdit::new(edit, s),
+                link_drop: drop_links::Registration::new(hwnd),
+                before: WINDOWPLACEMENT {
+                    length: size_of::<WINDOWPLACEMENT>() as u32,
+                    ..Default::default()
+                },
+            };
+            SetWindowPos(
+                hwnd,
+                null_mut(),
+                0,
+                0,
+                0,
+                0,
+                NO_REORDER | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED,
+            );
+            frame.sync(w, s);
+            ShowWindow(hwnd, show);
+            frame.sync(w, s);
+            UpdateWindow(hwnd);
+            Ok(frame)
+        }
+    }
+
+    pub fn sync(&mut self, w: &Window, s: &Settings) -> (RECT, Option<RECT>) {
+        let previewed = self.host.resize.layout.take().is_some();
+        let old = self.host.view.borrow().clone();
+        let prev = old.as_deref();
+        unsafe {
+            if prev.is_some_and(|v| v.settings.shortcuts != s.shortcuts) {
+                self.address_accessibility.update_shortcut(s, true);
+            }
+            let mut client = RECT::default();
+            GetClientRect(self.hwnd, &mut client);
+            let dpi = GetDpiForWindow(self.hwnd);
+            let geometry = (client.right, client.bottom, dpi, self.fullscreen);
+            let focused = GetFocus() == self.edit;
+            let before = prev.and_then(|v| v.window.active_tab());
+            let after = w.active_tab();
+            let address = if self.address_is_composing() {
+                Address::Typing
+            } else {
+                self.host.address.get()
+            };
+            if address.should_refresh(focused, before, after) {
+                self.set_text(after.map_or("", |tab| tab.url.as_str()));
+                self.host.address.set(Address::Following);
+                if focused {
+                    SendMessageW(self.edit, EM_SETSEL, 0, -1);
+                }
+            }
+            let theme_changed = self.host.refresh_theme.replace(false)
+                || prev.is_none_or(|v| v.settings.theme != s.theme || v.settings.mica != s.mica);
+            if theme_changed {
+                self.apply_theme(s);
+            }
+            let reactivated = self.host.show_on_activation.replace(false);
+            if let Some(v) = prev {
+                if !theme_changed
+                    && !reactivated
+                    && !previewed
+                    && v.geometry == geometry
+                    && v.matches_settings(s)
+                    && v.matches_window(w)
+                {
+                    return (v.layout.content, v.layout.second);
+                }
+            }
+            let view = Rc::new(Snapshot::new(w, s, geometry, prev));
+            if view.settings.tab_previews {
+                self.host.preview.reconcile(self.hwnd, prev, &view);
+            } else {
+                self.host.preview.cancel(self.hwnd);
+            }
+            let unchanged_layout = prev.filter(|old| Rc::ptr_eq(&view.layout, &old.layout));
+            let old_focus = if unchanged_layout.is_none() {
+                self.host.keyboard.focused_target(self.hwnd)
+            } else {
+                None
+            };
+            if unchanged_layout.is_none() {
+                clear_tab_drop_marker(self.hwnd);
+                self.host.keyboard.reconcile(&view);
+            }
+            self.host.view.replace(Some(view.clone()));
+            if before.map(|t| (&t.title, &t.url)) != after.map(|t| (&t.title, &t.url)) {
+                SetWindowTextW(self.hwnd, caption(w, self.host.private).as_ptr());
+            }
+            if prev.is_none_or(|v| v.geometry.2 != dpi) {
+                self.scale_edit(dpi);
+            }
+            if self.fullscreen
+                && (reactivated
+                    || prev.is_none_or(|v| !v.geometry.3)
+                    || before.map(|tab| tab.id) != after.map(|tab| tab.id)
+                    || (before.map(|tab| &tab.url) != after.map(|tab| &tab.url)
+                        && fullscreen_origin(before) != fullscreen_origin(after)))
+            {
+                self.show_notice(&view);
+            }
+            let r = view.layout.address;
+            if previewed
+                || prev.is_none_or(|old| {
+                    old.geometry.3 != self.fullscreen || !same_rect(old.layout.address, r)
+                })
+            {
+                resize::place_edit(self.edit, r, self.fullscreen);
+            }
+            if let Some(old) = prev.filter(|_| unchanged_layout.is_none()) {
+                accessibility::layout_changed(
+                    self.hwnd,
+                    old,
+                    &view,
+                    old_focus,
+                    self.host.keyboard.focused_target(self.hwnd),
+                );
+            }
+            if let Some(old) =
+                unchanged_layout.filter(|_| !theme_changed && !reactivated && !previewed)
+            {
+                if !view.same_dormant_tab_tooltips(old, self.host.private) {
+                    self.update_tips(&view, Some(old));
+                }
+                view.changed_controls(old, |action| {
+                    if action == Action::SiteInfo {
+                        self.refresh_site_tip(&view);
+                    }
+                    redraw_action(self.hwnd, &view.layout, action);
+                });
+            } else {
+                self.update_tips(&view, prev);
+                let damage = prev
+                    .filter(|_| !theme_changed && !reactivated && !previewed)
+                    .and_then(|old| view.toolbar_damage(old));
+                InvalidateRect(
+                    self.hwnd,
+                    damage.as_ref().map_or(null(), std::ptr::from_ref),
+                    0,
+                );
+            }
+            (view.layout.content, view.layout.second)
+        }
+    }
+
+    unsafe fn apply_theme(&self, settings: &Settings) {
+        let backdrop = if settings.mica {
+            DWMSBT_MAINWINDOW
+        } else {
+            DWMSBT_NONE
+        };
+        for (key, value) in [
+            (DWMWA_USE_IMMERSIVE_DARK_MODE, i32::from(ui::dark(settings))),
+            (DWMWA_SYSTEMBACKDROP_TYPE, backdrop),
+        ] {
+            // Older Windows builds can reject newer attributes. Native
+            // non-client controls remain intact with the platform defaults.
+            DwmSetWindowAttribute(self.hwnd, key as u32, (&value as *const i32).cast(), 4);
+        }
+        self.apply_window_corners();
+        self.host.colors.set(ui::address_colors(settings));
+        InvalidateRect(self.edit, null(), 1);
+    }
+
+    unsafe fn apply_window_corners(&self) {
+        // DWM handles maximized and snapped windows. Borderless fullscreen is
+        // an application state, so suppress rounding until the frame returns.
+        let preference = if self.fullscreen {
+            DWMWCP_DONOTROUND
+        } else {
+            DWMWCP_ROUND
+        };
+        DwmSetWindowAttribute(
+            self.hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+            std::ptr::from_ref(&preference).cast(),
+            size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+        );
+    }
+
+    unsafe fn scale_edit(&mut self, dpi: u32) {
+        let font = CreateFontW(
+            -pixels(14, dpi),
+            0,
+            0,
+            0,
+            400,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET.into(),
+            0,
+            0,
+            CLEARTYPE_QUALITY.into(),
+            DEFAULT_PITCH.into(),
+            w!("Segoe UI"),
+        );
+        if !font.is_null() {
+            SendMessageW(self.edit, WM_SETFONT, font as WPARAM, 1);
+            SendMessageW(
+                self.edit,
+                EM_SETMARGINS,
+                (EC_LEFTMARGIN | EC_RIGHTMARGIN) as WPARAM,
+                0,
+            );
+            if !self.font.is_null() {
+                DeleteObject(self.font);
+            }
+            self.font = font;
+        }
+    }
+
+    pub fn keyboard(&self, key: u16, shift: bool, repeated: bool) -> keyboard::Result {
+        if key == VK_ESCAPE && self.host.press.get().is_some_and(|press| press.dragging) {
+            unsafe { cancel_tab_drag(self.hwnd, &self.host) };
+            return keyboard::Result::Handled;
+        }
+        let Some(view) = self.host.view.borrow().clone() else {
+            return keyboard::Result::Unhandled;
+        };
+        unsafe {
+            self.host
+                .keyboard
+                .key(self.hwnd, &self.host, &view, key, shift, repeated)
+        }
+    }
+
+    pub fn refresh_preview(&self) {
+        unsafe {
+            self.host.preview.refresh(self.hwnd, &self.host);
+        }
+    }
+
+    pub fn redraw_tab(&self, id: u64) {
+        let current = self.host.view.borrow().clone();
+        if let Some(view) = current {
+            unsafe { redraw_action(self.hwnd, &view.layout, Action::Select(id)) };
+        }
+    }
+
+    pub fn show_preview(&self, id: u64) {
+        let Some(view) = self.host.view.borrow().clone() else {
+            return;
+        };
+        unsafe {
+            self.host.preview.request(self.hwnd, &self.host, &view, id);
+        }
+    }
+
+    pub fn focus_address(&self) {
+        unsafe {
+            SetFocus(self.edit);
+            SendMessageW(self.edit, EM_SETSEL, 0, -1);
+        }
+    }
+
+    pub fn address_is_composing(&self) -> bool {
+        self.host.input_method.get().active()
+    }
+
+    pub fn text(&self) -> String {
+        String::from_utf16_lossy(&window_text(self.edit))
+    }
+
+    pub fn set_text(&self, text: &str) {
+        let was_writing = self.host.writing.replace(true);
+        unsafe { SetWindowTextW(self.edit, wide(text).as_ptr()) };
+        self.host.writing.set(was_writing);
+        self.host.address.set(Address::Navigating);
+    }
+
+    pub fn bounds(&self) -> Option<[i32; 4]> {
+        let mut r = RECT::default();
+        unsafe {
+            if self.fullscreen
+                || IsIconic(self.hwnd) != 0
+                || IsZoomed(self.hwnd) != 0
+                || GetWindowRect(self.hwnd, &mut r) == 0
+            {
+                return None;
+            }
+        }
+        Some([r.left, r.top, r.right - r.left, r.bottom - r.top])
+    }
+
+    pub fn toggle_topmost(&mut self) {
+        unsafe {
+            let topmost = GetWindowLongW(self.hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0;
+            let after = if topmost {
+                HWND_NOTOPMOST
+            } else {
+                HWND_TOPMOST
+            };
+            SetWindowPos(
+                self.hwnd,
+                after,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    pub fn toggle_fullscreen(&mut self) {
+        unsafe {
+            let flags = NO_REORDER | SWP_FRAMECHANGED;
+            if self.fullscreen {
+                self.host.dismiss_notice();
+                self.fullscreen = false;
+                let style = GetWindowLongW(self.hwnd, GWL_STYLE) as u32;
+                SetWindowLongW(self.hwnd, GWL_STYLE, (style | WS_OVERLAPPEDWINDOW) as i32);
+                SetWindowPlacement(self.hwnd, &self.before);
+                SetWindowPos(
+                    self.hwnd,
+                    null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    flags | SWP_NOMOVE | SWP_NOSIZE,
+                );
+                self.apply_window_corners();
+            } else if GetWindowPlacement(self.hwnd, &mut self.before) != 0 {
+                let Some(info) =
+                    monitor_info(MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST))
+                else {
+                    return;
+                };
+                let r = info.rcMonitor;
+                self.fullscreen = true;
+                self.apply_window_corners();
+                if GetFocus() == self.edit {
+                    SetFocus(self.hwnd);
+                }
+                // Preserve the original showCmd and normal bounds. A maximized
+                // frame has invisible resize borders beyond the work area.
+                // Remove its maximized state before sizing to the full monitor.
+                if IsZoomed(self.hwnd) != 0 {
+                    ShowWindow(self.hwnd, SW_RESTORE);
+                }
+                let style = GetWindowLongW(self.hwnd, GWL_STYLE) as u32;
+                SetWindowLongW(self.hwnd, GWL_STYLE, (style & !WS_OVERLAPPEDWINDOW) as i32);
+                SetWindowPos(
+                    self.hwnd,
+                    null_mut(),
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    flags,
+                );
+            }
+        }
+    }
+}
+
+impl Drop for Frame {
+    fn drop(&mut self) {
+        HOSTS.with(|hosts| hosts.borrow_mut().remove(&self.hwnd));
+        unsafe {
+            // Retire timers, drag state and borrowed pane handles before
+            // releasing COM objects, which may dispatch nested messages.
+            KillTimer(self.hwnd, transitions::TIMER);
+            clear_tab_drop_marker(self.hwnd);
+            self.host.preview.cancel(self.hwnd);
+            self.host.dismiss_notice();
+            self.host.resize.shutdown(self.hwnd);
+            self.address_accessibility.clear();
+            drop(self.link_drop.take());
+            // Windows tears down the owned tooltip and child EDIT first.
+            DestroyWindow(self.hwnd);
+            if !self.font.is_null() {
+                DeleteObject(self.font);
+            }
+        }
+    }
+}
+
+fn window_text(hwnd: HWND) -> Vec<u16> {
+    unsafe {
+        let len = GetWindowTextLengthW(hwnd).max(0).saturating_add(1);
+        let mut buf = vec![0; len as usize];
+        let copied = GetWindowTextW(hwnd, buf.as_mut_ptr(), len);
+        buf.truncate(copied as usize);
+        buf
+    }
+}
+
+// The stock cue banner uses the system gray text color, which can be
+// unreadable on a dark custom background. Leave all text and IME handling
+// to EDIT and draw just the hint when its native field is empty.
+unsafe extern "system" fn edit_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    id: usize,
+    _: usize,
+) -> LRESULT {
+    if msg == WM_CONTEXTMENU
+        && wp as HWND == hwnd
+        && host(GetParent(hwnd)).is_some_and(|state| !state.input_method.get().active())
+        && crate::spelling::context_menu(hwnd, lp, window_text)
+    {
+        return 0;
+    }
+    if msg == WM_NCDESTROY {
+        RemoveWindowSubclass(hwnd, Some(edit_proc), id);
+    }
+    if matches!(msg, WM_MOUSEWHEEL | WM_MOUSEHWHEEL) {
+        let frame = GetParent(hwnd);
+        if let Some(state) = host(frame) {
+            let view = state.view.borrow().clone();
+            if let Some(view) = view {
+                let interim = state.resize.layout.borrow().clone();
+                let layout = interim.as_ref().map_or(&view.layout, |(layout, _)| layout);
+                state.preview.cancel(frame);
+                if wheel::handle(frame, &state, &view, layout, msg, wp, lp) {
+                    return 0;
+                }
+            }
+        }
+    }
+    if let Some(event) = keyboard::ImeEvent::from_message(msg, wp, lp) {
+        return event.dispatch(hwnd, msg, wp, lp);
+    }
+    if msg == WM_UNICHAR {
+        return keyboard::unicode_char(hwnd, wp, lp);
+    }
+    let result = DefSubclassProc(hwnd, msg, wp, lp);
+    if !matches!(msg, WM_PAINT | WM_PRINTCLIENT) || GetWindowTextLengthW(hwnd) != 0 {
+        return result;
+    }
+    let Some(state) = host(GetParent(hwnd)) else {
+        return result;
+    };
+    if state.input_method.get().active() {
+        return result;
+    }
+    let dc = if msg == WM_PRINTCLIENT {
+        wp as HDC
+    } else {
+        GetDC(hwnd)
+    };
+    let saved = SaveDC(dc);
+    if saved != 0 {
+        let hidden = GetFocus() == hwnd && HideCaret(hwnd) != 0;
+        let mut r = RECT::default();
+        GetClientRect(hwnd, &mut r);
+        r.left += pixels(2, GetDpiForWindow(hwnd));
+        let (fg, bg) = state.colors.get();
+        let channel = |shift: u32| (((fg >> shift & 255) * 3 + (bg >> shift & 255)) / 4) << shift;
+        SetTextColor(dc, channel(0) | channel(8) | channel(16));
+        SetBkMode(dc, TRANSPARENT as i32);
+        SelectObject(dc, SendMessageW(hwnd, WM_GETFONT, 0, 0) as HFONT);
+        for hint in [
+            "Search or enter a web address",
+            "Search or enter URL",
+            "Search",
+        ] {
+            let text = wide(hint);
+            let count = text.len() as i32 - 1;
+            let mut ext = SIZE::default();
+            if GetTextExtentPoint32W(dc, text.as_ptr(), count, &mut ext) != 0
+                && ext.cx <= r.right - r.left
+            {
+                DrawTextW(
+                    dc,
+                    text.as_ptr(),
+                    count,
+                    &mut r,
+                    DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+                );
+                break;
+            }
+        }
+        RestoreDC(dc, saved);
+        if hidden {
+            ShowCaret(hwnd);
+        }
+    }
+    if msg == WM_PAINT {
+        ReleaseDC(hwnd, dc);
+    }
+    result
+}
+
+fn fullscreen_origin(tab: Option<&Tab>) -> String {
+    let name = tab
+        .map(|t| model::navigation::origin(&t.url))
+        .unwrap_or_default();
+    if tab.is_none_or(|t| t.url.is_empty()) {
+        "Astra".into()
+    } else if name.is_empty() || name.len() > 512 {
+        "Origin unavailable".into()
+    } else {
+        name
+    }
+}
+
+fn exit_hint(s: &Settings) -> String {
+    model::shortcuts::display(Action::Escape, s)
+        .or_else(|| model::shortcuts::display(Action::Fullscreen, s))
+        .map(|key| format!("Press {key} to exit full screen"))
+        .unwrap_or_else(|| "Click here to exit full screen".into())
+}
+
+impl Frame {
+    unsafe fn show_notice(&self, view: &Snapshot) {
+        self.host.dismiss_notice();
+        if IsIconic(self.hwnd) != 0 || GetActiveWindow() != self.hwnd {
+            return;
+        }
+        let dpi = view.geometry.2;
+        let mut bounds = RECT::default();
+        if GetWindowRect(self.hwnd, &mut bounds) == 0 {
+            return;
+        }
+        let dc = GetDC(self.hwnd);
+        if dc.is_null() {
+            return;
+        }
+        let old = SelectObject(dc, self.font);
+        let pad = pixels(18, dpi);
+        let max_width = (bounds.right - bounds.left - pad * 4).clamp(1, pixels(600, dpi).max(1));
+        let mut text = Vec::new();
+        // Keep the whole serialized ASCII origin visible, including the
+        // registrable domain and port even for an unusually long host.
+        for line in [
+            fullscreen_origin(view.window.active_tab()),
+            exit_hint(&view.settings),
+        ] {
+            let encoded: Vec<u16> = line.encode_utf16().collect();
+            let mut rest = &encoded[..];
+            while !rest.is_empty() {
+                let mut fits = 0;
+                let mut ext = SIZE::default();
+                GetTextExtentExPointW(
+                    dc,
+                    rest.as_ptr(),
+                    rest.len() as i32,
+                    max_width,
+                    &mut fits,
+                    null_mut(),
+                    &mut ext,
+                );
+                let (part, tail) = rest.split_at((fits.max(1) as usize).min(rest.len()));
+                if !text.is_empty() {
+                    text.push(b'\n' as u16);
+                }
+                text.extend_from_slice(part);
+                rest = tail;
+            }
+        }
+        let mut size = RECT::default();
+        DrawTextW(
+            dc,
+            text.as_ptr(),
+            text.len() as i32,
+            &mut size,
+            DT_CALCRECT | DT_NOPREFIX,
+        );
+        SelectObject(dc, old);
+        ReleaseDC(self.hwnd, dc);
+        text.push(0);
+        let width = size.right + 2 * pad;
+        let height = size.bottom + pixels(22, dpi);
+        let popup = CreateWindowExW(
+            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            NOTICE_CLASS,
+            text.as_ptr(),
+            WS_POPUP | WS_BORDER,
+            bounds.left + (bounds.right - bounds.left - width) / 2,
+            bounds.top + pad,
+            width,
+            height,
+            self.hwnd,
+            null_mut(),
+            GetModuleHandleW(null()),
+            null(),
+        );
+        if popup.is_null() {
+            return;
+        }
+        self.host.notice.set(popup);
+        if SetTimer(popup, 1, 4000, None) == 0 {
+            self.host.dismiss_notice();
+        } else {
+            motion::apply_popup_preference(popup);
+            ShowWindow(popup, SW_SHOWNOACTIVATE);
+            UpdateWindow(popup);
+        }
+    }
+}
+
+unsafe extern "system" fn notice_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let Some(state) = host(GetWindow(hwnd, GW_OWNER)) else {
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    };
+    match msg {
+        WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
+        WM_ERASEBKGND => return 1,
+        WM_PAINT => {
+            let text = window_text(hwnd);
+            let font = SendMessageW(state.edit, WM_GETFONT, 0, 0);
+            let mut ps = PAINTSTRUCT::default();
+            let dc = BeginPaint(hwnd, &mut ps);
+            let mut r = RECT::default();
+            GetClientRect(hwnd, &mut r);
+            let (ink, paper) = state.colors.get();
+            SetDCBrushColor(dc, paper);
+            FillRect(dc, &r, GetStockObject(DC_BRUSH));
+            SetTextColor(dc, ink);
+            SetBkMode(dc, TRANSPARENT as i32);
+            let old = SelectObject(dc, font as HFONT);
+            r.top += pixels(10, GetDpiForWindow(hwnd));
+            DrawTextW(
+                dc,
+                text.as_ptr(),
+                text.len() as i32,
+                &mut r,
+                DT_CENTER | DT_NOPREFIX,
+            );
+            SelectObject(dc, old);
+            EndPaint(hwnd, &ps);
+        }
+        WM_NCDESTROY if state.notice.get() == hwnd => {
+            state.notice.set(null_mut());
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        WM_TIMER | WM_CLOSE | WM_LBUTTONUP if state.notice.get() == hwnd => {
+            state.dismiss_notice();
+            if msg == WM_LBUTTONUP {
+                let current = state.view.borrow().clone();
+                if let Some(view) = current.filter(|v| v.geometry.3) {
+                    queue(Msg::Act(view.window.id, Action::Fullscreen));
+                }
+            }
+        }
+        _ => return DefWindowProcW(hwnd, msg, wp, lp),
+    }
+    0
+}
+
+fn dormant_tab_tooltip_text(id: u64, view: &Snapshot, private: bool) -> Option<String> {
+    let tab = view.window.tabs.iter().find(|tab| tab.id == id)?;
+    let description = ui::TabDormancy::of(tab)?.description();
+    Some(if private {
+        description.into()
+    } else {
+        format!("{description}\n{}", page_title(tab))
+    })
+}
+
+fn tooltip_text(action: Action, view: &Snapshot) -> Option<String> {
+    let w = &view.window;
+    let name = match action {
+        Action::Select(_) => return None, // Tab tips are only registered on tab-strip hits.
+        Action::ToggleGroup(id) => {
+            let group = w.groups.iter().find(|g| g.id == id)?;
+            let verb = if group.collapsed {
+                "Expand"
+            } else {
+                "Collapse"
+            };
+            return Some(format!("{verb} group · {}", label(&group.name)));
+        }
+        Action::Close(_) => "Close tab",
+        Action::Back => "Back",
+        Action::Forward => "Forward",
+        Action::Reload => "Reload",
+        Action::Stop => "Stop loading",
+        Action::Home => "Home",
+        Action::Bookmarks => "Bookmarks",
+        Action::Bookmark => "Bookmark this page",
+        Action::SiteInfo => return Some(ui::site_tooltip(w.active_tab())),
+        Action::Menu => "Astra menu",
+        Action::Downloads => "Downloads",
+        Action::Split => {
+            if w.split.is_some() {
+                "Exit split view"
+            } else {
+                "Split view"
+            }
+        }
+        Action::Extensions => "Extensions",
+        Action::Workspace => "Workspaces",
+        Action::NewTab => "New tab",
+        Action::SearchTabs => "Search tabs",
+        Action::Vertical => {
+            if view.settings.vertical {
+                "Use horizontal tabs"
+            } else {
+                "Use vertical tabs"
+            }
+        }
+        Action::CollapseSidebar => {
+            if view.settings.collapsed {
+                "Expand sidebar"
+            } else {
+                "Collapse sidebar"
+            }
+        }
+        _ => return None,
+    };
+    Some(match model::shortcuts::display(action, &view.settings) {
+        Some(key) => format!("{name}  ({key})"),
+        None => name.into(),
+    })
+}
+
+impl Frame {
+    // Redirects and load errors can change the site without moving controls.
+    // Keep all other tooltip registrations and buffers intact.
+    unsafe fn refresh_site_tip(&mut self, view: &Snapshot) {
+        let Some(index) = self
+            .tips
+            .iter()
+            .position(|(hit, _)| view.layout.hits[*hit].1 == Action::SiteInfo)
+        else {
+            return;
+        };
+        let (hit, previous) = &mut self.tips[index];
+        let mut text = wide(&ui::site_tooltip(view.window.active_tab()));
+        if *previous == text {
+            return;
+        }
+        let info = TTTOOLINFOW {
+            cbSize: size_of::<TTTOOLINFOW>() as u32,
+            hwnd: self.hwnd,
+            uFlags: TTF_SUBCLASS | TTF_TRANSPARENT,
+            uId: index + 1,
+            rect: view.layout.hits[*hit].0,
+            lpszText: text.as_mut_ptr(),
+            ..Default::default()
+        };
+        SendMessageW(
+            self.tooltip,
+            TTM_UPDATETIPTEXTW,
+            0,
+            (&info as *const TTTOOLINFOW) as LPARAM,
+        );
+        *previous = text;
+    }
+
+    unsafe fn update_tips(&mut self, view: &Snapshot, previous: Option<&Snapshot>) {
+        if self.tooltip.is_null() {
+            return;
+        }
+        let mut info = TTTOOLINFOW {
+            cbSize: size_of::<TTTOOLINFOW>() as u32,
+            hwnd: self.hwnd,
+            uFlags: TTF_SUBCLASS | TTF_TRANSPARENT,
+            ..Default::default()
+        };
+        if let Some(old) = previous.filter(|old| {
+            view.same_tooltips(old) && view.same_dormant_tab_tooltips(old, self.host.private)
+        }) {
+            if old.window.active_tab().map(|t| (&t.url, t.failed))
+                != view.window.active_tab().map(|t| (&t.url, t.failed))
+            {
+                self.refresh_site_tip(view);
+            }
+            for (i, &(hit, _)) in self.tips.iter().enumerate() {
+                let rect = view.layout.hits[hit].0;
+                if !same_rect(old.layout.hits[hit].0, rect) {
+                    info.uId = i + 1;
+                    info.rect = rect;
+                    SendMessageW(
+                        self.tooltip,
+                        TTM_NEWTOOLRECTW,
+                        0,
+                        (&info as *const TTTOOLINFOW) as LPARAM,
+                    );
+                }
+            }
+            return;
+        }
+        for id in 1..=self.tips.len() {
+            info.uId = id;
+            SendMessageW(
+                self.tooltip,
+                TTM_DELTOOLW,
+                0,
+                (&info as *const TTTOOLINFOW) as LPARAM,
+            );
+        }
+        self.tips.clear();
+        SendMessageW(
+            self.tooltip,
+            TTM_SETMAXTIPWIDTH,
+            0,
+            pixels(320, view.geometry.2) as LPARAM,
+        );
+        let private = self.host.private;
+        let show_dormant = view.use_dormant_tab_tooltips(private);
+        for (hit, &(rect, action)) in view.layout.hits.iter().enumerate() {
+            let name = match action {
+                Action::Select(id)
+                    if show_dormant
+                        && in_tab_strip(
+                            &view.layout,
+                            POINT {
+                                x: rect.left,
+                                y: rect.top,
+                            },
+                        ) =>
+                {
+                    dormant_tab_tooltip_text(id, view, private)
+                }
+                _ => tooltip_text(action, view),
+            };
+            if let Some(name) = name {
+                let mut text = wide(&name);
+                info.rect = rect;
+                info.uId = self.tips.len() + 1;
+                info.lpszText = text.as_mut_ptr();
+                SendMessageW(
+                    self.tooltip,
+                    TTM_ADDTOOLW,
+                    0,
+                    (&info as *const TTTOOLINFOW) as LPARAM,
+                );
+                self.tips.push((hit, text));
+            }
+        }
+    }
+}
+
+fn point(lp: LPARAM) -> POINT {
+    POINT {
+        x: lp as i16 as i32,
+        y: (lp >> 16) as i16 as i32,
+    }
+}
+
+fn in_tab_strip(layout: &ui::Layout, p: POINT) -> bool {
+    if p.x < 0 || p.y < 0 {
+        return false;
+    }
+    if layout.content.left > 0 {
+        p.x < layout.content.left
+    } else {
+        p.y < layout.address.top
+    }
+}
+
+fn tab_at(layout: &ui::Layout, p: POINT) -> Option<u64> {
+    if !in_tab_strip(layout, p) {
+        return None;
+    }
+    layout.hits.iter().find_map(|&(r, a)| match a {
+        Action::Select(id) if p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom => {
+            Some(id)
+        }
+        _ => None,
+    })
+}
+
+fn insertion_anchor(view: &Snapshot, p: POINT, pinned: Option<bool>) -> Option<(u64, RECT, bool)> {
+    let mut last = None;
+    for &(r, a) in &view.layout.hits {
+        if let Action::Select(id) = a {
+            if !in_tab_strip(
+                &view.layout,
+                POINT {
+                    x: r.left,
+                    y: r.top,
+                },
+            ) || pinned.is_some_and(|pinned| {
+                !view
+                    .window
+                    .tabs
+                    .iter()
+                    .any(|tab| tab.id == id && tab.pinned == pinned)
+            }) {
+                continue;
+            }
+            let (pos, start, end) = if view.settings.vertical {
+                (p.y, r.top, r.bottom)
+            } else {
+                (p.x, r.left, r.right)
+            };
+            last = Some((id, r, pos >= (start + end) / 2));
+            if pos < end {
+                break;
+            }
+        }
+    }
+    last
+}
+
+fn insertion_index(view: &Snapshot, dragged: u64, p: POINT) -> usize {
+    // Session::move_tab expects a position in the full post-removal list.
+    let tabs = &view.tab_order;
+    let index = insertion_anchor(view, p, None)
+        .and_then(|(id, _, after)| {
+            tabs.iter()
+                .position(|t| t.id == id)
+                .map(|i| i + usize::from(after))
+        })
+        .unwrap_or(tabs.len());
+    index - usize::from(tabs[..index].iter().any(|tab| tab.id == dragged))
+}
+
+enum TabDropTarget {
+    Detach,
+    Window(HWND, Rc<Snapshot>, Option<POINT>),
+}
+
+unsafe fn tab_drop_target(
+    hwnd: HWND,
+    src: &Host,
+    source_view: &Snapshot,
+    mut p: POINT,
+) -> Option<TabDropTarget> {
+    if ClientToScreen(hwnd, &mut p) == 0 {
+        return None;
+    }
+    let hit = WindowFromPoint(p);
+    let dest = GetAncestor(hit, GA_ROOT);
+    let Some(target) = host(dest) else {
+        // An owned Astra popup can cover a strip but is not a tear-off target.
+        let owner = GetAncestor(hit, GA_ROOTOWNER);
+        return (source_view.tab_order.len() > 1 && host(owner).is_none())
+            .then_some(TabDropTarget::Detach);
+    };
+    if src.private != target.private || ScreenToClient(dest, &mut p) == 0 {
+        return None;
+    }
+    let view = target.view.borrow().clone()?;
+    let (width, height, _, fullscreen) = view.geometry;
+    if fullscreen
+        || !(0..width).contains(&p.x)
+        || !(0..height).contains(&p.y)
+        || caption::button(view.layout.frame_hit(p.x, p.y))
+    {
+        return None;
+    }
+    let strip_pos = in_tab_strip(&view.layout, p).then_some(p);
+    (dest != hwnd || strip_pos.is_some()).then_some(TabDropTarget::Window(dest, view, strip_pos))
+}
+
+fn marker_rect(view: &Snapshot, p: POINT, pinned: bool) -> Option<RECT> {
+    let (_, r, after) = insertion_anchor(view, p, Some(pinned))?;
+    let half = pixels(2, view.geometry.2).max(1);
+    let inset = pixels(5, view.geometry.2);
+    Some(if view.settings.vertical {
+        let y = if after { r.bottom } else { r.top };
+        RECT {
+            left: r.left + inset,
+            top: y - half,
+            right: r.right - inset,
+            bottom: y + half,
+        }
+    } else {
+        let x = if after { r.right } else { r.left };
+        RECT {
+            left: x - half,
+            top: r.top + inset,
+            right: x + half,
+            bottom: r.bottom - inset,
+        }
+    })
+}
+
+unsafe fn update_tab_drop_marker(next: Option<TabDropMarker>) {
+    let old = TAB_DROP_MARKER.with(|marker| marker.replace(next));
+    if old.zip(next).is_some_and(|(a, b)| {
+        a.source == b.source && a.destination == b.destination && same_rect(a.rect, b.rect)
+    }) {
+        return;
+    }
+    for marker in [old, next].into_iter().flatten() {
+        InvalidateRect(marker.destination, &marker.rect, 0);
+    }
+}
+
+unsafe fn clear_tab_drop_marker(hwnd: HWND) {
+    if TAB_DROP_MARKER
+        .with(Cell::get)
+        .is_some_and(|m| m.source == hwnd || m.destination == hwnd)
+    {
+        update_tab_drop_marker(None);
+    }
+}
+
+unsafe fn cancel_tab_drag(hwnd: HWND, state: &Host) {
+    state.press.set(None);
+    clear_tab_drop_marker(hwnd);
+    if GetCapture() == hwnd {
+        ReleaseCapture();
+    }
+    SetCursor(LoadCursorW(null_mut(), IDC_ARROW));
+}
+
+unsafe fn tab_drag_feedback(hwnd: HWND, src: &Host, view: &Snapshot, id: u64, p: POINT) {
+    let target = tab_drop_target(hwnd, src, view, p);
+    if GetCapture() != hwnd {
+        return;
+    }
+    let marker = match &target {
+        Some(TabDropTarget::Window(destination, target, Some(p))) => view
+            .window
+            .tabs
+            .iter()
+            .find(|tab| tab.id == id)
+            .and_then(|tab| marker_rect(target, *p, tab.pinned))
+            .map(|rect| TabDropMarker {
+                source: hwnd,
+                destination: *destination,
+                rect,
+            }),
+        _ => None,
+    };
+    update_tab_drop_marker(marker);
+    let cursor = if target.is_some() {
+        IDC_SIZEALL
+    } else {
+        IDC_NO
+    };
+    SetCursor(LoadCursorW(null_mut(), cursor));
+}
+
+unsafe fn drop_tab(hwnd: HWND, src: &Host, view: &Snapshot, id: u64, p: POINT) {
+    let wid = view.window.id;
+    match tab_drop_target(hwnd, src, view, p) {
+        Some(TabDropTarget::Detach) => queue(Msg::Drag(wid, id, 0, 0)),
+        Some(TabDropTarget::Window(dest, target, strip_pos)) => {
+            let index =
+                strip_pos.map_or(target.tab_order.len(), |p| insertion_index(&target, id, p));
+            queue(Msg::Drag(wid, id, target.window.id, index));
+            if dest != hwnd {
+                SetForegroundWindow(dest);
+            }
+        }
+        None => {}
+    }
+}
+
+unsafe fn redraw_action(hwnd: HWND, layout: &ui::Layout, action: Action) {
+    for &(mut rect, a) in &layout.hits {
+        if a == action
+            || matches!((a, action),
+            (Action::Select(id), Action::Close(other)) if id == other)
+        {
+            InflateRect(&mut rect, 2, 2);
+            InvalidateRect(hwnd, &rect, 0);
+        }
+    }
+}
+
+unsafe fn hover(hwnd: HWND, state: &Host, view: &Snapshot, next: Option<Action>) {
+    let old = state.hover.replace(next);
+    if next == old {
+        return;
+    }
+    if !view.geometry.3 && !state.press.get().is_some_and(|press| press.dragging) {
+        state
+            .transitions
+            .hover_changed(hwnd, &view.layout, old, next);
+    } else {
+        state.transitions.clear(hwnd, &view.layout);
+    }
+    state.preview.cancel(hwnd);
+    if let Some(Action::Select(id)) = next {
+        if view.settings.tab_previews
+            && !state.private
+            && state.press.get().is_none()
+            && !view.geometry.3
+        {
+            state.preview.arm(hwnd, id);
+        }
+    }
+    if old.is_none() {
+        TrackMouseEvent(&mut TRACKMOUSEEVENT {
+            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+            dwFlags: TME_LEAVE,
+            hwndTrack: hwnd,
+            dwHoverTime: 0,
+        });
+    }
+    for action in [old, next].into_iter().flatten() {
+        redraw_action(hwnd, &view.layout, action);
+    }
+}
+
+unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_NCCALCSIZE
+        && lp != 0
+        && GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_CAPTION == WS_CAPTION
+    {
+        return caption::calculate(hwnd, wp, lp);
+    }
+    if msg == WM_GETMINMAXINFO && lp != 0 {
+        let limits = &mut *(lp as *mut MINMAXINFO);
+        let floating = host(hwnd).map_or_else(
+            || GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0,
+            |state| state.floating.enabled.get(),
+        );
+        let dpi = floating::window_dpi(hwnd);
+        let min = if floating {
+            floating::track_minimum(hwnd, dpi)
+        } else {
+            minimum_size(dpi, false)
+        };
+        limits.ptMinTrackSize = POINT {
+            x: min.cx,
+            y: min.cy,
+        };
+        return 0;
+    }
+    let Some(state) = host(hwnd) else {
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    };
+    if state.floating.enabled.get() {
+        if matches!(msg, WM_ENTERSIZEMOVE | WM_EXITSIZEMOVE) {
+            state.floating.reset();
+        }
+        if msg == WM_SIZING && lp != 0 {
+            let bounds = &mut *(lp as *mut RECT);
+            if state.floating.constrain(hwnd, wp as u32, bounds) {
+                return 1;
+            }
+        }
+    }
+    // Release the RefCell before calling any APIs that can dispatch messages.
+    let current = state.view.borrow().clone();
+    let Some(view) = current else {
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    };
+    if msg == WM_GETOBJECT && lp as i32 == OBJID_CLIENT {
+        if let Some(result) = accessibility::object(hwnd, &state, wp) {
+            return result;
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    let wid = view.window.id;
+    let interim = state.resize.layout.borrow().clone();
+    let (layout, dpi) = interim
+        .as_ref()
+        .map_or((&view.layout, view.geometry.2), |(l, dpi)| (l, *dpi));
+    if matches!(msg, WM_MOUSEWHEEL | WM_MOUSEHWHEEL) {
+        state.preview.cancel(hwnd);
+        return if wheel::handle(hwnd, &state, &view, layout, msg, wp, lp) {
+            0
+        } else {
+            DefWindowProcW(hwnd, msg, wp, lp)
+        };
+    }
+    let p = point(lp);
+    if matches!(
+        msg,
+        WM_KILLFOCUS
+            | WM_LBUTTONDOWN
+            | WM_LBUTTONDBLCLK
+            | WM_RBUTTONDOWN
+            | WM_MBUTTONDOWN
+            | WM_NCLBUTTONDOWN
+    ) && state.keyboard.clear(hwnd, &view)
+        && msg != WM_KILLFOCUS
+    {
+        accessibility::focus_changed(hwnd, &view, None);
+    }
+    let resize = || state.resize.request(wid, false);
+    if matches!(
+        msg,
+        WM_ACTIVATE
+            | WM_LBUTTONDOWN
+            | WM_RBUTTONDOWN
+            | WM_MBUTTONDOWN
+            | WM_XBUTTONDOWN
+            | WM_KEYDOWN
+            | WM_SYSKEYDOWN
+            | WM_CONTEXTMENU
+            | WM_ENTERSIZEMOVE
+            | WM_ENTERMENULOOP
+            | WM_CANCELMODE
+            | WM_CLOSE
+            | WM_MOVE
+            | WM_SIZE
+            | WM_DISPLAYCHANGE
+            | WM_DPICHANGED
+            | WM_SETTINGCHANGE
+            | WM_SYSCOLORCHANGE
+            | WM_THEMECHANGED
+    ) {
+        state.preview.cancel(hwnd);
+    }
+    match msg {
+        drop_links::CONFIRM => drop_links::confirm(hwnd, &state, wid),
+        WM_NCHITTEST => return caption::hit(hwnd, &view, p) as LRESULT,
+        WM_NCMOUSEMOVE => {
+            hover(hwnd, &state, &view, None);
+            caption::highlight(hwnd, &state, &view, wp as u32);
+            // Keep Windows' normal processing of HTMAXBUTTON movement.
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        WM_NCMOUSEHOVER if wp as u32 == HTMAXBUTTON => {
+            if state.caption_pressed.get() == 0
+                && state.caption_hover.get() == HTMAXBUTTON
+                && caption::hit(hwnd, &view, p) == HTMAXBUTTON
+            {
+                return caption::nonclient_pointer(hwnd, msg, wp, lp);
+            }
+            // A queued hover can outlive a layout change or a pointer press.
+            return 0;
+        }
+        WM_NCMOUSELEAVE => {
+            caption::highlight(hwnd, &state, &view, 0);
+            return caption::nonclient_pointer(hwnd, msg, wp, lp);
+        }
+        WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if caption::button(wp as u32) && !view.geometry.3 => {
+            caption::press(hwnd, &state, &view, wp as u32);
+        }
+        WM_NCLBUTTONUP if state.caption_pressed.get() != 0 => {
+            caption::release(hwnd, &state, &view, caption::hit(hwnd, &view, p));
+        }
+        WM_TIMER if wp == preview::HOVER_TIMER => state.preview.show(hwnd, &state, &view),
+        WM_TIMER if wp == transitions::TIMER => state.transitions.tick(hwnd, layout),
+        WM_TIMER if wp == resize::TIMER => state.resize.tick(hwnd, state.edit, &view),
+        WM_ENTERSIZEMOVE => {
+            hover(hwnd, &state, &view, None);
+            state.transitions.clear(hwnd, layout);
+            state.wheel.reset();
+            state.resize.begin();
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        WM_EXITSIZEMOVE => {
+            state.resize.end(hwnd, wid);
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        WM_CLOSE => queue(Msg::Close(wid)),
+        WM_ACTIVATE => {
+            if wp as u16 as u32 == WA_INACTIVE {
+                state.dismiss_notice();
+                queue(Msg::ResetKeys);
+            } else if view.geometry.3 {
+                state.show_on_activation.set(true);
+                resize();
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        WM_ERASEBKGND => return 1,
+        WM_PAINT => {
+            let hover = state.hover.get();
+            let focused = GetFocus() == state.edit;
+            let now = state.transitions.time();
+            ui::paint(
+                hwnd,
+                layout,
+                dpi,
+                &view.window,
+                &view.settings,
+                hover,
+                |action| {
+                    state
+                        .transitions
+                        .hover_level(action, hover == Some(action), now)
+                },
+                state.private,
+                focused,
+                state.transitions.focus_level(focused, now),
+                state.caption_hover.get(),
+                state.caption_pressed.get(),
+                state
+                    .keyboard
+                    .focus_rect(hwnd, layout, view.settings.vertical),
+                TAB_DROP_MARKER
+                    .with(Cell::get)
+                    .filter(|m| m.destination == hwnd)
+                    .map(|m| m.rect),
+            );
+        }
+        WM_CTLCOLOREDIT if lp as HWND == state.edit => {
+            let dc = wp as HDC;
+            let (ink, paper) = state.colors.get();
+            SetTextColor(dc, ink);
+            SetBkColor(dc, paper);
+            SetDCBrushColor(dc, paper);
+            return GetStockObject(DC_BRUSH) as LRESULT;
+        }
+        WM_COMMAND if lp as HWND == state.edit => {
+            match (wp >> 16) as u32 {
+                EN_CHANGE => {
+                    let empty = GetWindowTextLengthW(state.edit) == 0;
+                    if state.empty.replace(empty) != empty {
+                        InvalidateRect(state.edit, null(), 1);
+                    }
+                    if !state.writing.get() && GetFocus() == state.edit {
+                        state.address.set(Address::Typing);
+                        if !state.input_method.get().active() {
+                            queue(Msg::Edit(wid));
+                        }
+                    }
+                }
+                EN_KILLFOCUS => {
+                    state.transitions.focus_changed(hwnd, layout, false);
+                    // A long URL must return to its origin when the caret leaves.
+                    SendMessageW(state.edit, EM_SETSEL, 0, 0);
+                    SendMessageW(state.edit, EM_SCROLLCARET, 0, 0);
+                    queue(Msg::Blur(wid));
+                }
+                EN_SETFOCUS => {
+                    state.transitions.focus_changed(hwnd, layout, true);
+                    PostMessageW(state.edit, EM_SETSEL, 0, -1);
+                }
+                _ => {}
+            }
+        }
+        WM_DPICHANGED if lp != 0 => {
+            state.resize.request(wid, true);
+            let r = *(lp as *const RECT);
+            SetWindowPos(
+                hwnd,
+                null_mut(),
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                NO_REORDER,
+            );
+            resize();
+        }
+        WM_MOVE => state.resize.request(wid, true),
+        WM_SIZE => {
+            resize();
+            if wp != SIZE_MINIMIZED as usize {
+                state.resize.update(hwnd, state.edit, &view);
+            }
+        }
+        WM_DISPLAYCHANGE => resize(),
+        WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED | WM_DWMCOMPOSITIONCHANGED => {
+            state.transitions.clear(hwnd, layout);
+            state.refresh_theme.set(true);
+            resize();
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        WM_MOUSEMOVE if state.caption_pressed.get() != 0 => {
+            caption::highlight(hwnd, &state, &view, caption::hit_client(hwnd, &view, p));
+        }
+        WM_MOUSEMOVE => {
+            caption::highlight(hwnd, &state, &view, 0);
+            match state.press.get() {
+                Some(
+                    mut press @ Press {
+                        action: Action::Select(id),
+                        start,
+                        ..
+                    },
+                ) if press.dragging
+                    || (in_tab_strip(layout, start)
+                        && ((p.x - start.x).abs() >= GetSystemMetricsForDpi(SM_CXDRAG, dpi)
+                            || (p.y - start.y).abs()
+                                >= GetSystemMetricsForDpi(SM_CYDRAG, dpi))) =>
+                {
+                    if !press.dragging {
+                        press.dragging = true;
+                        state.press.set(Some(press));
+                        state.preview.cancel(hwnd);
+                        SetFocus(hwnd);
+                    }
+                    if GetCapture() == hwnd {
+                        hover(hwnd, &state, &view, None);
+                        tab_drag_feedback(hwnd, &state, &view, id, p);
+                    }
+                }
+                _ => {
+                    hover(hwnd, &state, &view, layout.hit(p.x, p.y));
+                }
+            }
+        }
+        WM_MOUSELEAVE => {
+            state.wheel.reset();
+            hover(hwnd, &state, &view, None);
+        }
+        WM_SETCURSOR if wp as HWND == hwnd && lp as u16 as u32 == HTCLIENT => {
+            let mut cursor = POINT::default();
+            GetCursorPos(&mut cursor);
+            ScreenToClient(hwnd, &mut cursor);
+            let icon = match layout.hit(cursor.x, cursor.y) {
+                Some(Action::FocusAddress) => IDC_IBEAM,
+                Some(_) => IDC_HAND,
+                None => IDC_ARROW,
+            };
+            SetCursor(LoadCursorW(null_mut(), icon));
+            return 1;
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+            let clicked = layout.hit(p.x, p.y);
+            if clicked != Some(Action::FocusAddress) && GetFocus() == state.edit {
+                SetFocus(hwnd);
+            }
+            if let Some(action) = clicked {
+                state.press.set(Some(Press {
+                    action,
+                    start: p,
+                    dragging: false,
+                }));
+                SetCapture(hwnd);
+            }
+        }
+        WM_LBUTTONUP if state.caption_pressed.get() != 0 => {
+            caption::release(hwnd, &state, &view, caption::hit_client(hwnd, &view, p));
+        }
+        WM_LBUTTONUP => {
+            let Some(press) = state.press.take() else {
+                return 0;
+            };
+            if press.dragging {
+                clear_tab_drop_marker(hwnd);
+                SetCursor(LoadCursorW(null_mut(), IDC_ARROW));
+            }
+            if GetCapture() == hwnd {
+                ReleaseCapture();
+            }
+            if press.dragging {
+                if let Action::Select(id) = press.action {
+                    drop_tab(hwnd, &state, &view, id, p);
+                }
+            } else if layout.hit(p.x, p.y) == Some(press.action) {
+                if press.action == Action::Menu {
+                    queue(Msg::At(wid, press.action, p.x, p.y));
+                } else {
+                    queue(Msg::Act(wid, press.action));
+                }
+            }
+        }
+        WM_CAPTURECHANGED | WM_CANCELMODE => {
+            state.press.set(None);
+            clear_tab_drop_marker(hwnd);
+            state.caption_pressed.set(0);
+            caption::highlight(hwnd, &state, &view, 0);
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        WM_CONTEXTMENU if wp as HWND == hwnd => {
+            if lp as u32 == u32::MAX {
+                state.keyboard.context_menu(hwnd, layout, &view);
+            } else {
+                let mut at = p;
+                let mut client = RECT::default();
+                if ScreenToClient(hwnd, &mut at) == 0
+                    || GetClientRect(hwnd, &mut client) == 0
+                    || PtInRect(&client, at) == 0
+                {
+                    return DefWindowProcW(hwnd, msg, wp, lp);
+                }
+                let menu = tab_at(layout, at).map_or(Action::Menu, Action::TabMenu);
+                queue(Msg::At(wid, menu, at.x, at.y));
+            }
+        }
+        WM_MBUTTONUP => {
+            if let Some(id) = tab_at(layout, p) {
+                queue(Msg::Act(wid, Action::Close(id)));
+            } else if layout.hit(p.x, p.y) == Some(Action::NewTab) {
+                queue(Msg::Act(wid, Action::Reopen));
+            }
+        }
+        WM_XBUTTONDOWN => return 1,
+        WM_XBUTTONUP => {
+            let action = if (wp >> 16) as u16 == XBUTTON1 {
+                Action::Back
+            } else {
+                Action::Forward
+            };
+            queue(Msg::Act(wid, action));
+            return 1;
+        }
+        WM_APPCOMMAND => {
+            use engine::media::Command;
+            use windows_sys::Win32::System::SystemServices::{
+                APPCOMMAND_BROWSER_BACKWARD, APPCOMMAND_BROWSER_FORWARD,
+                APPCOMMAND_MEDIA_FAST_FORWARD, APPCOMMAND_MEDIA_NEXTTRACK, APPCOMMAND_MEDIA_PAUSE,
+                APPCOMMAND_MEDIA_PLAY, APPCOMMAND_MEDIA_PLAY_PAUSE, APPCOMMAND_MEDIA_PREVIOUSTRACK,
+                APPCOMMAND_MEDIA_REWIND, APPCOMMAND_MEDIA_STOP,
+            };
+            let app_command = ((lp >> 16) as u32 & 0xffff) & !FAPPCOMMAND_MASK;
+            let command = match app_command {
+                APPCOMMAND_BROWSER_BACKWARD | APPCOMMAND_BROWSER_FORWARD => {
+                    let action = if app_command == APPCOMMAND_BROWSER_BACKWARD {
+                        Action::Back
+                    } else {
+                        Action::Forward
+                    };
+                    queue(Msg::Act(wid, action));
+                    return 1;
+                }
+                APPCOMMAND_MEDIA_PLAY_PAUSE => Command::PlayPause,
+                APPCOMMAND_MEDIA_PLAY => Command::Play,
+                APPCOMMAND_MEDIA_PAUSE => Command::Pause,
+                APPCOMMAND_MEDIA_STOP => Command::Stop,
+                APPCOMMAND_MEDIA_FAST_FORWARD => Command::SeekForward,
+                APPCOMMAND_MEDIA_REWIND => Command::SeekBack,
+                APPCOMMAND_MEDIA_NEXTTRACK => Command::NextTrack,
+                APPCOMMAND_MEDIA_PREVIOUSTRACK => Command::PreviousTrack,
+                _ => return DefWindowProcW(hwnd, msg, wp, lp),
+            };
+            if GetForegroundWindow() != hwnd
+                || (matches!(command, Command::NextTrack | Command::PreviousTrack)
+                    && !crate::media_keys::accepts_track_command(&view.window))
+            {
+                return DefWindowProcW(hwnd, msg, wp, lp);
+            }
+            queue(Msg::MediaKey(wid, command));
+            return 1;
+        }
+        _ => return DefWindowProcW(hwnd, msg, wp, lp),
+    }
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restored_windows_stay_on_the_selected_monitor() {
+        let work = RECT {
+            left: -1920,
+            top: -120,
+            right: 0,
+            bottom: 920,
+        };
+        assert_eq!(
+            fit([-1800, 0, 900, 720], work, 144, false),
+            [-1800, 0, 900, 720],
+        );
+        assert_eq!(
+            fit([i32::MAX, i32::MAX, 0, -10], work, 144, false),
+            [-540, 560, 540, 360]
+        );
+        assert_eq!(
+            fit([i32::MIN, i32::MIN, i32::MAX, i32::MAX], work, 144, false),
+            [-1920, -120, 1920, 1040]
+        );
+    }
+
+    #[test]
+    fn edits_survive_redirects_only_while_typing_in_the_same_tab() {
+        let tab = Tab {
+            id: 42,
+            url: "https://example.org/".into(),
+            loading: true,
+            ..Default::default()
+        };
+        let mut redirected = tab.clone();
+        redirected.url.push_str("new");
+        assert!(Address::Following.should_refresh(true, Some(&tab), Some(&redirected)));
+        assert!(!Address::Typing.should_refresh(true, Some(&tab), Some(&redirected)));
+        assert!(Address::Typing.should_refresh(false, Some(&tab), Some(&tab)));
+        assert!(!Address::Navigating.should_refresh(false, Some(&tab), Some(&tab)));
+        assert!(Address::Navigating.should_refresh(false, Some(&tab), Some(&redirected)));
+        let mut cancelled = tab.clone();
+        cancelled.loading = false;
+        assert!(Address::Navigating.should_refresh(false, Some(&tab), Some(&cancelled)));
+        redirected.id += 1;
+        assert!(Address::Typing.should_refresh(true, Some(&tab), Some(&redirected)));
+    }
+
+    #[test]
+    fn captions_sanitize_page_text_and_keep_the_private_indicator() {
+        let w = Window {
+            active: 2,
+            tabs: vec![Tab {
+                id: 2,
+                title: "Hello\0\n\u{202e}".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(caption(&w, false), wide("Hello — Astra"));
+        assert_eq!(caption(&w, true), wide("Hello — Astra Private"));
+    }
+
+    #[test]
+    fn fullscreen_notice_uses_only_the_origin_and_the_effective_exit_action() {
+        let mut tab = Tab {
+            title: "https://misleading.invalid/".into(),
+            url: "https://Example.ORG:8443/secret?view=private#item".into(),
+            ..Default::default()
+        };
+        assert_eq!(fullscreen_origin(Some(&tab)), "https://example.org:8443");
+        tab.url = "data:text/plain,example".into();
+        assert_eq!(fullscreen_origin(Some(&tab)), "Origin unavailable");
+        let mut settings = Settings::default();
+        assert_eq!(exit_hint(&settings), "Press Escape to exit full screen");
+        settings
+            .shortcuts
+            .insert("Escape".into(), "Disabled".into());
+        assert_eq!(exit_hint(&settings), "Press F11 to exit full screen");
+        settings
+            .shortcuts
+            .insert("Fullscreen".into(), "Disabled".into());
+        assert_eq!(exit_hint(&settings), "Click here to exit full screen");
+    }
+
+    #[test]
+    fn drop_uses_full_tab_indices_after_removal_and_ignores_split_controls() {
+        let mut session = model::Session::default();
+        let wid = session.new_window(String::new());
+        let first = session.windows[0].active;
+        let hidden = session.new_tab(wid, String::new(), false);
+        session.move_to_workspace(hidden, "Other".into());
+        let second = session.new_tab(wid, String::new(), false);
+        let third = session.new_tab(wid, String::new(), false);
+        session.toggle_split(wid, second);
+        for (vertical, compact, collapsed) in [
+            (false, false, false),
+            (false, true, false),
+            (true, false, false),
+            (true, false, true),
+            (true, true, true),
+        ] {
+            let window = &session.windows[0];
+            let settings = Settings {
+                vertical,
+                compact,
+                collapsed,
+                ..Default::default()
+            };
+            let view = Snapshot::new(window, &settings, (1260, 800, 120, false), None);
+            assert!(!view.window.tabs.iter().any(|tab| tab.id == hidden));
+            let &(r, _) = view
+                .layout
+                .hits
+                .iter()
+                .find(|(_, a)| *a == Action::Select(second))
+                .unwrap();
+            let before = POINT {
+                x: r.left + 1,
+                y: r.top + 1,
+            };
+            let after = POINT {
+                x: r.right - 1,
+                y: r.bottom - 1,
+            };
+            assert_eq!(tab_at(&view.layout, before), Some(second));
+            assert_eq!(insertion_index(&view, third, before), 2);
+            assert_eq!(insertion_index(&view, first, after), 2);
+            assert_eq!(insertion_index(&view, 999, after), 3);
+            let pane = view.layout.second.unwrap();
+            let activate = POINT {
+                x: (pane.left + pane.right) / 2,
+                y: (pane.top + pane.bottom) / 2,
+            };
+            assert_eq!(tab_at(&view.layout, activate), None);
+            assert_eq!(insertion_index(&view, first, POINT { x: 1500, y: 1500 }), 3);
+        }
+    }
+
+    #[test]
+    fn drop_marker_stays_in_the_dragged_tabs_pin_region() {
+        let mut session = model::Session::default();
+        let wid = session.new_window(String::new());
+        let pinned = session.windows[0].active;
+        session.toggle_pin(pinned);
+        let regular = session.new_tab(wid, String::new(), false);
+        for vertical in [false, true] {
+            let settings = Settings {
+                vertical,
+                ..Settings::default()
+            };
+            let view = Snapshot::new(
+                &session.windows[0],
+                &settings,
+                (1200, 800, 120, false),
+                None,
+            );
+            let bounds = |id| {
+                view.layout
+                    .hits
+                    .iter()
+                    .find(|(_, a)| *a == Action::Select(id))
+                    .unwrap()
+                    .0
+            };
+            let tab = bounds(regular);
+            let p = POINT {
+                x: tab.left + 1,
+                y: tab.top + 1,
+            };
+            let marker = marker_rect(&view, p, true).unwrap();
+            if vertical {
+                assert_eq!((marker.top + marker.bottom) / 2, bounds(pinned).bottom);
+            } else {
+                assert_eq!((marker.left + marker.right) / 2, bounds(pinned).right);
+            }
+        }
+    }
+
+    #[test]
+    fn dropping_after_visible_tabs_does_not_jump_to_the_end_of_a_large_session() {
+        let mut session = model::Session::default();
+        let wid = session.new_window(String::new());
+        for _ in 1..100 {
+            session.new_tab(wid, String::new(), false);
+        }
+        let mut window = session.windows.remove(0);
+        let settings = Settings::default();
+        let view = Snapshot::new(&window, &settings, (800, 600, 96, false), None);
+        let count = view
+            .layout
+            .hits
+            .iter()
+            .filter(|(_, a)| matches!(a, Action::Select(_)))
+            .count();
+        assert!((2..100).contains(&count));
+        assert_eq!(view.window.tabs.len(), count);
+        let hidden = window.tabs.last_mut().unwrap();
+        hidden.title = "Background page".into();
+        hidden.url = "https://example.org/background".into();
+        hidden.discarded = true;
+        assert!(view.matches_window(&window));
+        window.tabs.last_mut().unwrap().pinned = true;
+        assert!(!view.matches_window(&window));
+        assert_eq!(
+            insertion_index(&view, view.window.active, POINT { x: 790, y: 15 }),
+            count - 1
+        );
+    }
+
+    #[test]
+    fn media_changes_reuse_layout_and_redraw_only_changed_controls() {
+        let mut session = model::Session::default();
+        let wid = session.new_window("https://example.org/video".into());
+        let other = session.new_tab(wid, "https://example.org/music".into(), false);
+        let mut window = session.windows.remove(0);
+        let active = window.active;
+        let settings = Settings::default();
+        let before = Snapshot::new(&window, &settings, (1440, 900, 120, false), None);
+        window.tabs[0].title = "Track 2".into();
+        window.tabs[1].audio = true;
+        let media = Snapshot::new(&window, &settings, before.geometry, Some(&before));
+        assert!(Rc::ptr_eq(&before.layout, &media.layout));
+        assert!(Rc::ptr_eq(
+            &before.displayed_indices,
+            &media.displayed_indices
+        ));
+        assert!(media.matches_window(&window));
+        assert!(!before.matches_window(&window));
+        let mut controls = Vec::new();
+        media.changed_controls(&before, |action| controls.push(action));
+        assert_eq!(controls, [Action::Select(active), Action::Select(other)]);
+
+        window.tabs[0].failed = true;
+        let failed = Snapshot::new(&window, &settings, media.geometry, Some(&media));
+        controls.clear();
+        failed.changed_controls(&media, |action| controls.push(action));
+        assert_eq!(controls, [Action::Select(active), Action::SiteInfo]);
+    }
+
+    #[test]
+    fn layout_reuse_respects_loading_split_and_native_page_transitions() {
+        let mut session = model::Session::default();
+        let wid = session.new_window("https://example.org/".into());
+        let split = session.new_tab(wid, String::new(), false);
+        session.toggle_split(wid, split);
+        let mut window = session.windows.remove(0);
+        let settings = Settings::default();
+        let geometry = (1280, 820, 96, false);
+        let before = Snapshot::new(&window, &settings, geometry, None);
+        window.tabs[0].loading = true;
+        let loading = Snapshot::new(&window, &settings, geometry, Some(&before));
+        assert!(loading.toolbar_damage(&before).is_none());
+        assert!(!Rc::ptr_eq(&before.layout, &loading.layout));
+        assert!(loading.layout.hits.iter().any(|(_, a)| *a == Action::Stop));
+        assert!(!before.same_tooltips(&loading));
+
+        window.tabs[1].url = "https://example.org/other".into();
+        let both = Snapshot::new(&window, &settings, geometry, Some(&loading));
+        assert!(!Rc::ptr_eq(&loading.layout, &both.layout));
+        assert_eq!(loading.layout.hits.len(), both.layout.hits.len() + 1);
+        window.tabs[0].url.clear();
+        let home = Snapshot::new(&window, &settings, geometry, Some(&both));
+        assert!(home.toolbar_damage(&both).is_none());
+        assert!(!Rc::ptr_eq(&home.layout, &both.layout));
+        assert!(home.layout.hits.len() > both.layout.hits.len());
+    }
+
+    #[test]
+    fn resize_reuses_order_and_tooltips_until_actions_or_dpi_change() {
+        let mut session = model::Session::default();
+        session.new_window("https://example.org/".into());
+        let mut window = session.windows.remove(0);
+        let settings = Settings::default();
+        let before = Snapshot::new(&window, &settings, (1280, 820, 96, false), None);
+        let wider = Snapshot::new(&window, &settings, (1320, 820, 96, false), Some(&before));
+        assert!(Rc::ptr_eq(&before.tab_order, &wider.tab_order));
+        assert!(!Rc::ptr_eq(&before.layout, &wider.layout));
+        assert!(before.same_tooltips(&wider));
+        assert!(!same_rect(before.layout.address, wider.layout.address));
+        let damage = before.toolbar_damage(&wider).unwrap();
+        assert_eq!(damage.right, 1280);
+        assert_eq!(damage.bottom, before.layout.content.top);
+        assert!(wider.toolbar_damage(&before).is_none());
+        let scaled = Snapshot::new(&window, &settings, (1320, 820, 120, false), Some(&wider));
+        assert!(!wider.same_tooltips(&scaled));
+        assert!(scaled.toolbar_damage(&wider).is_none());
+        window.tabs[0].pinned = true;
+        let pinned = Snapshot::new(&window, &settings, scaled.geometry, Some(&scaled));
+        assert!(!Rc::ptr_eq(&scaled.tab_order, &pinned.tab_order));
+        assert!(!scaled.same_tooltips(&pinned));
+    }
+
+    #[test]
+    fn snapshot_ignores_site_settings_but_detects_shortcuts_and_preview_settings() {
+        let window = Window::default();
+        let mut settings = Settings::default();
+        let site = "https://example.org";
+        settings.zoom.insert(site.into(), 1.5);
+        settings.muted_sites.insert(site.into());
+        settings.blocked_screen_share.insert(site.into());
+        settings.exclusions.push(site.into());
+        settings.blocked_hosts.push("example.org".into());
+        let view = Snapshot::new(&window, &settings, (800, 600, 96, false), None);
+        assert!(view.matches_settings(&settings));
+        assert!(view.settings.zoom.is_empty());
+        assert!(view.settings.muted_sites.is_empty());
+        assert!(view.settings.blocked_screen_share.is_empty());
+        assert!(view.settings.exclusions.is_empty());
+        assert!(view.settings.blocked_hosts.is_empty());
+        settings.zoom.clear();
+        assert!(view.matches_settings(&settings));
+        settings.tab_previews = !settings.tab_previews;
+        assert!(!view.matches_settings(&settings));
+        settings.tab_previews = !settings.tab_previews;
+        settings.shortcuts.insert("NewTab".into(), "Ctrl+B".into());
+        assert!(!view.matches_settings(&settings));
+        let updated = Snapshot::new(&window, &settings, view.geometry, Some(&view));
+        assert!(!view.same_tooltips(&updated));
+        assert_eq!(
+            tooltip_text(Action::NewTab, &updated).as_deref(),
+            Some("New tab  (Ctrl+B)")
+        );
+    }
+
+    #[test]
+    fn fullscreen_snapshot_retains_active_tab_and_split_snapshot_retains_both_panes() {
+        let mut session = model::Session::default();
+        let wid = session.new_window("https://example.org/active".into());
+        for _ in 0..20 {
+            session.new_tab(wid, String::new(), false);
+        }
+        let split = session.new_tab(wid, "https://example.org/split".into(), false);
+        session.toggle_split(wid, split);
+        let mut window = session.windows.remove(0);
+        let settings = Settings::default();
+        let normal = Snapshot::new(&window, &settings, (800, 600, 96, false), None);
+        assert!(normal.layout.second.is_some());
+        assert!(!normal.layout.hits.iter().any(|&(r, action)| {
+            action == Action::Select(split)
+                && in_tab_strip(
+                    &normal.layout,
+                    POINT {
+                        x: r.left,
+                        y: r.top,
+                    },
+                )
+        }));
+        assert!(normal.window.tabs.iter().any(|tab| tab.id == split));
+        let full = Snapshot::new(&window, &settings, (800, 600, 96, true), Some(&normal));
+        assert_eq!(full.window.tabs.len(), 1);
+        assert_eq!(
+            fullscreen_origin(full.window.active_tab()),
+            "https://example.org"
+        );
+        assert!(full.matches_window(&window));
+        let active = window.active;
+        window
+            .tabs
+            .iter_mut()
+            .find(|tab| tab.id == active)
+            .unwrap()
+            .discarded = true;
+        assert!(!full.matches_window(&window));
+        let updated = Snapshot::new(&window, &settings, full.geometry, Some(&full));
+        assert!(updated.window.active_tab().unwrap().discarded);
+        assert!(full.same_tooltips(&updated));
+    }
+}

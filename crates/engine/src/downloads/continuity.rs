@@ -1,0 +1,294 @@
+use super::*;
+use std::ffi::OsString;
+use std::io::ErrorKind;
+use std::os::windows::ffi::OsStringExt;
+use std::path::{Path, PathBuf};
+use std::rc::Weak;
+use webview2_com::CoTaskMemPWSTR;
+use windows::core::PWSTR;
+
+thread_local! {
+    static CONTROLLERS: RefCell<BTreeMap<usize, Weak<Transfers<Observer>>>> =
+        const { RefCell::new(BTreeMap::new()) };
+}
+
+pub(super) struct Registration {
+    key: usize,
+    owner: Rc<Transfers<Observer>>,
+}
+
+impl Registration {
+    pub(super) fn new(core: &ICoreWebView2, owner: Rc<Transfers<Observer>>) -> Self {
+        let key = core.as_raw() as usize;
+        CONTROLLERS.with(|controllers| {
+            controllers.borrow_mut().insert(key, Rc::downgrade(&owner));
+        });
+        Self { key, owner }
+    }
+
+    pub(super) fn refresh(&self) {
+        self.owner.refresh_states();
+    }
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        let _ = CONTROLLERS.try_with(|controllers| {
+            let mut controllers = controllers.borrow_mut();
+            if let Entry::Occupied(entry) = controllers.entry(self.key) {
+                if entry.get().as_ptr() == Rc::as_ptr(&self.owner) {
+                    entry.remove();
+                }
+            }
+        });
+    }
+}
+
+fn transfer_owner(core: &ICoreWebView2) -> Option<Rc<Transfers<Observer>>> {
+    CONTROLLERS.with(|controllers| {
+        controllers
+            .borrow()
+            .get(&(core.as_raw() as usize))?
+            .upgrade()
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Command {
+    Pause,
+    ResumePaused,
+    ResumeInterrupted(COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON),
+    ReviewInterrupted(COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON),
+}
+
+/// One user-selectable action on a runtime-owned download. Holding a choice
+/// while a native dialog is open does not keep the operation or its view alive.
+pub struct Control {
+    transfer: Weak<Observer>,
+    command: Command,
+    path: PathBuf,
+    progress: Option<Progress>,
+}
+
+impl Control {
+    pub fn label(&self) -> String {
+        let action = match self.command {
+            Command::Pause => "Pause",
+            Command::ResumePaused => "Resume paused",
+            Command::ResumeInterrupted(COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_NO_SPACE) => {
+                "Resume · Destination drive out of space"
+            }
+            Command::ResumeInterrupted(_) => "Resume interrupted",
+            Command::ReviewInterrupted(COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED) => {
+                "Paused · Resume unavailable"
+            }
+            Command::ReviewInterrupted(COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_NO_SPACE) => {
+                "Interrupted · Destination drive out of space"
+            }
+            Command::ReviewInterrupted(_) => "Interrupted · Resume unavailable",
+        };
+        let path: String = self
+            .path
+            .to_string_lossy()
+            .chars()
+            .filter(|c| {
+                !c.is_control()
+                    && !matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            })
+            .collect();
+        if let Some(progress) = self.progress {
+            format!("{action}  ·  {}  ·  {path}", progress.label())
+        } else {
+            format!("{action}  ·  {path}")
+        }
+    }
+
+    pub fn resume_confirmation(&self) -> Option<&'static str> {
+        match self.command {
+            Command::ResumeInterrupted(COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_NO_SPACE) => {
+                Some("Free space on the destination drive first. WebView2 may transfer some or all of the file again. Resume this download?")
+            }
+            Command::ResumeInterrupted(_) => Some(
+                "WebView2 may transfer some or all of the file again. Resume this download?",
+            ),
+            _ => None,
+        }
+    }
+
+    pub fn apply(&self, core: &ICoreWebView2) -> std::result::Result<(), &'static str> {
+        const STALE: &str =
+            "This download has changed. Open Downloads to see the available actions.";
+        let transfer = self.transfer.upgrade().ok_or(STALE)?;
+        let owner = transfer_owner(core).ok_or(STALE)?;
+        let is_current = owner
+            .operations
+            .borrow()
+            .iter()
+            .any(|(entry, _)| Rc::ptr_eq(entry, &transfer));
+        if !is_current || result_path(&transfer.download).as_ref() != Some(&self.path) {
+            return Err(STALE);
+        }
+        if let Command::ReviewInterrupted(reason) = self.command {
+            if command(&transfer.download).ok().flatten() != Some(self.command) {
+                return Err(STALE);
+            }
+            return Err(
+                if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_NO_SPACE {
+                    "Free space on the destination drive, then refresh Downloads to check whether WebView2 can resume."
+                } else {
+                    "WebView2 cannot resume this download right now. Refresh Downloads to check again."
+                },
+            );
+        }
+        if self.command != Command::Pause {
+            if !crate::reputation_checks_required(core).unwrap_or(false) {
+                return Err("WebView2 could not confirm the reputation check setting.");
+            }
+            ensure_destination_available(&self.path)?;
+        }
+        if command(&transfer.download).ok().flatten() != Some(self.command)
+            || result_path(&transfer.download).as_ref() != Some(&self.path)
+        {
+            return Err(STALE);
+        }
+        let result = if self.command == Command::Pause {
+            unsafe { transfer.download.Pause() }
+        } else {
+            unsafe { transfer.download.Resume() }
+        };
+        owner.check(&transfer);
+        result.map_err(|_| "WebView2 could not carry out the selected download action.")
+    }
+}
+
+/// Inspect only transfers belonging to this live UI-apartment controller.
+pub fn controls(core: &ICoreWebView2, limit: usize) -> Vec<Control> {
+    let Some(owner) = transfer_owner(core) else {
+        return Vec::new();
+    };
+    owner.refresh_states();
+    let snapshot = owner.operations.borrow().clone();
+    snapshot
+        .iter()
+        .filter_map(|(entry, _)| {
+            Some(Control {
+                transfer: Rc::downgrade(entry),
+                command: command(&entry.download).ok().flatten()?,
+                path: result_path(&entry.download)?,
+                progress: Progress::read(&entry.download),
+            })
+        })
+        .take(limit)
+        .collect()
+}
+
+pub fn refresh(core: &ICoreWebView2) {
+    if let Some(owner) = transfer_owner(core) {
+        owner.refresh_states();
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Progress {
+    received: u64,
+    total: Option<u64>,
+}
+
+impl Progress {
+    fn read(download: &ICoreWebView2DownloadOperation) -> Option<Self> {
+        let mut received = 0;
+        unsafe { download.BytesReceived(&mut received).ok()? };
+        let received = u64::try_from(received).ok()?;
+        let mut total = 0;
+        let total = unsafe { download.TotalBytesToReceive(&mut total).ok() }
+            .and_then(|()| u64::try_from(total).ok())
+            .filter(|&total| total > 0 && total >= received);
+        Some(Self { received, total })
+    }
+
+    fn label(self) -> String {
+        let received = size_label(self.received);
+        if let Some(total) = self.total {
+            let percent = (u128::from(self.received) * 100) / u128::from(total);
+            format!("{received} of {} ({percent}%)", size_label(total))
+        } else {
+            format!("{received} received")
+        }
+    }
+}
+
+fn size_label(bytes: u64) -> String {
+    for (scale, unit) in [
+        (1 << 60, "EiB"),
+        (1 << 50, "PiB"),
+        (1 << 40, "TiB"),
+        (1 << 30, "GiB"),
+        (1 << 20, "MiB"),
+        (1 << 10, "KiB"),
+    ] {
+        if bytes >= scale {
+            let whole = bytes / scale;
+            let fraction = (bytes % scale) * 10 / scale;
+            return format!("{whole}.{fraction} {unit}");
+        }
+    }
+    format!("{bytes} B")
+}
+
+fn command(download: &ICoreWebView2DownloadOperation) -> Result<Option<Command>> {
+    let mut state = COREWEBVIEW2_DOWNLOAD_STATE::default();
+    unsafe { download.State(&mut state)? };
+    match state {
+        COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS => Ok(Some(Command::Pause)),
+        COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED => {
+            let mut reason = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON::default();
+            unsafe { download.InterruptReason(&mut reason)? };
+            if reason != COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED
+                && !recoverable_interruption(reason)
+            {
+                return Ok(None);
+            }
+            let mut can_resume = BOOL::default();
+            let can_resume =
+                unsafe { download.CanResume(&mut can_resume) }.is_ok() && can_resume.as_bool();
+            Ok(Some(if !can_resume {
+                Command::ReviewInterrupted(reason)
+            } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED {
+                Command::ResumePaused
+            } else {
+                Command::ResumeInterrupted(reason)
+            }))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn result_path(download: &ICoreWebView2DownloadOperation) -> Option<PathBuf> {
+    let mut raw = PWSTR::null();
+    let result = unsafe { download.ResultFilePath(&mut raw) };
+    let owned = CoTaskMemPWSTR::from(raw);
+    result.ok()?;
+    let borrowed = owned.as_ref();
+    let text = borrowed.as_pcwstr();
+    if text.is_null() {
+        return None;
+    }
+    let path = PathBuf::from(OsString::from_wide(unsafe { text.as_wide() }));
+    (path.is_absolute() && path.file_name().is_some()).then_some(path)
+}
+
+fn ensure_destination_available(path: &Path) -> std::result::Result<(), &'static str> {
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            if path.parent().is_some_and(|parent| {
+                std::fs::metadata(parent).is_ok_and(|metadata| metadata.is_dir())
+            }) {
+                Ok(())
+            } else {
+                Err("The download folder is unavailable. Review the download in the WebView2 panel.")
+            }
+        }
+        Ok(_) => Err("A file already occupies this download destination. Review the download in the WebView2 panel."),
+        Err(_) => Err("Astra could not check this download destination. Review the download in the WebView2 panel."),
+    }
+}

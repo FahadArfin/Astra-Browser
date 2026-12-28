@@ -1,0 +1,736 @@
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write;
+use std::path::Path;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use engine::extensions::{self, Item};
+use ui::dialog;
+use webview2_com::{
+    CoTaskMemPWSTR, GetProcessExtendedInfosCompletedHandler,
+    Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2, ICoreWebView2Environment, ICoreWebView2Environment13,
+        ICoreWebView2FrameInfo2, ICoreWebView2ProcessExtendedInfoCollection,
+        COREWEBVIEW2_PROCESS_KIND, COREWEBVIEW2_PROCESS_KIND_RENDERER,
+    },
+};
+use windows::core::{Interface, BOOL, PWSTR};
+use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::UI::WindowsAndMessaging::IsWindow;
+
+type Post = Rc<dyn Fn(Box<dyn FnOnce()>)>;
+
+thread_local! {
+    static OPEN_MANAGERS: RefCell<HashSet<HWND>> = RefCell::new(HashSet::new());
+}
+
+#[derive(Default)]
+struct ExtensionFrames {
+    by_id: HashMap<String, BTreeMap<u32, usize>>,
+    renderers: HashMap<u32, FrameCounts>,
+    unreadable: bool,
+}
+
+#[derive(Default)]
+struct FrameCounts {
+    known: usize,
+    unreadable: usize,
+}
+
+type FrameCapture = Result<ExtensionFrames, &'static str>;
+const TASK_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+struct TaskResults {
+    items: Option<Result<Vec<Item>, String>>,
+    frames: Option<FrameCapture>,
+}
+
+pub(crate) struct TaskLookup {
+    started: Instant,
+    results: Rc<RefCell<TaskResults>>,
+}
+
+pub(crate) struct TaskInventory {
+    items: Vec<Item>,
+    frames: FrameCapture,
+}
+
+impl TaskInventory {
+    pub(crate) fn frame_pids(&self) -> impl Iterator<Item = u32> + '_ {
+        let frames = self.frames.as_ref().ok();
+        self.items
+            .iter()
+            .filter_map(move |item| frames?.by_id.get(&item.id))
+            .flat_map(|pids| pids.keys().copied())
+    }
+}
+
+impl TaskLookup {
+    pub(crate) fn start(core: &ICoreWebView2, env: Option<&ICoreWebView2Environment>) -> Self {
+        let started = Instant::now();
+        let results = Rc::new(RefCell::new(TaskResults::default()));
+        let weak = Rc::downgrade(&results);
+        extensions::list(core, move |items| {
+            if let Some(results) = weak.upgrade() {
+                results.borrow_mut().items = Some(items);
+            }
+        });
+
+        if let Some(env) = env.and_then(|env| env.cast::<ICoreWebView2Environment13>().ok()) {
+            let weak = Rc::downgrade(&results);
+            let callback =
+                GetProcessExtendedInfosCompletedHandler::create(Box::new(move |status, infos| {
+                    if let Some(results) = weak.upgrade() {
+                        let frames = if started.elapsed() >= TASK_LOOKUP_TIMEOUT {
+                            Err("WebView2 frame attribution timed out.")
+                        } else {
+                            status
+                                .ok()
+                                .and(infos)
+                                .and_then(extension_frames)
+                                .ok_or("WebView2 frame attribution could not be captured.")
+                        };
+                        results.borrow_mut().frames = Some(frames);
+                    }
+                    Ok(())
+                }));
+            if unsafe { env.GetProcessExtendedInfos(&callback) }.is_err() {
+                results.borrow_mut().frames =
+                    Some(Err("WebView2 rejected the frame attribution request."));
+            }
+        } else {
+            results.borrow_mut().frames = Some(Err(
+                "Frame attribution is unavailable in this WebView2 environment.",
+            ));
+        }
+
+        Self { started, results }
+    }
+
+    pub(crate) fn take_ready(&self) -> Option<Result<TaskInventory, String>> {
+        let expired = self.started.elapsed() >= TASK_LOOKUP_TIMEOUT;
+        let mut results = self.results.borrow_mut();
+        if !expired && results.frames.is_none() && !matches!(results.items.as_ref(), Some(Err(_))) {
+            return None;
+        }
+        let items = match results.items.take() {
+            Some(items) => items,
+            None if expired => {
+                Err("WebView2 did not return an extension inventory in time.".into())
+            }
+            None => return None,
+        };
+        let frames = results
+            .frames
+            .take()
+            .unwrap_or(Err("WebView2 frame attribution timed out."));
+        Some(items.map(|items| TaskInventory { items, frames }))
+    }
+}
+
+fn extension_frames(infos: ICoreWebView2ProcessExtendedInfoCollection) -> Option<ExtensionFrames> {
+    let mut frames = ExtensionFrames::default();
+    // Bound the on-demand snapshot, since pages can create arbitrary frame trees.
+    let mut remaining = 1_024usize;
+    unsafe {
+        let mut count = 0;
+        infos.Count(&mut count).ok()?;
+        if count > 1_024 {
+            return None;
+        }
+        for index in 0..count {
+            let process = infos.GetValueAtIndex(index).ok()?;
+            let info = process.ProcessInfo().ok()?;
+            let mut kind = COREWEBVIEW2_PROCESS_KIND(-1);
+            info.Kind(&mut kind).ok()?;
+            if kind != COREWEBVIEW2_PROCESS_KIND_RENDERER {
+                continue;
+            }
+            let mut pid = 0;
+            info.ProcessId(&mut pid).ok()?;
+            let pid = u32::try_from(pid).ok().filter(|&pid| pid > 0)?;
+            let mut counts = FrameCounts::default();
+            let mut has_extension = false;
+            let iter = process.AssociatedFrameInfos().ok()?.GetIterator().ok()?;
+            let mut current = BOOL::default();
+            iter.HasCurrent(&mut current).ok()?;
+            while current.as_bool() {
+                remaining = remaining.checked_sub(1)?;
+                let frame = iter
+                    .GetCurrent()
+                    .ok()?
+                    .cast::<ICoreWebView2FrameInfo2>()
+                    .ok()?;
+                let mut source = PWSTR::null();
+                let source_result = frame.Source(&mut source);
+                let _source_owner = CoTaskMemPWSTR::from(source);
+                let address = if source_result.is_ok() && !source.is_null() {
+                    source.as_wide()
+                } else {
+                    &[]
+                };
+                if address.is_empty() {
+                    counts.unreadable += 1;
+                } else {
+                    counts.known += 1;
+                    if let Some(id) = extension_origin_id(address) {
+                        let pids = frames.by_id.entry(id).or_default();
+                        *pids.entry(pid).or_default() += 1;
+                        has_extension = true;
+                    }
+                }
+                iter.MoveNext(&mut current).ok()?;
+            }
+            frames.unreadable |= counts.unreadable > 0;
+            if has_extension {
+                frames.renderers.insert(pid, counts);
+            }
+        }
+    }
+    Some(frames)
+}
+
+fn extension_origin_id(source: &[u16]) -> Option<String> {
+    const PREFIX: &[u8] = b"chrome-extension://";
+    let (scheme, path) = source.split_at_checked(PREFIX.len())?;
+    if !scheme
+        .iter()
+        .copied()
+        .eq(PREFIX.iter().copied().map(u16::from))
+    {
+        return None;
+    }
+    let (id, suffix) = path.split_at_checked(32)?;
+    if suffix.first() != Some(&u16::from(b'/'))
+        || !id
+            .iter()
+            .all(|unit| (u16::from(b'a')..=u16::from(b'p')).contains(unit))
+    {
+        return None;
+    }
+    String::from_utf16(id).ok()
+}
+
+pub(crate) enum TaskInventoryAction {
+    Refresh,
+    FindProcess(u32),
+}
+
+pub(crate) fn show_task_inventory(
+    hwnd: HWND,
+    inventory: Result<TaskInventory, String>,
+    process_sample: impl Fn(u32) -> Option<String>,
+) -> Option<TaskInventoryAction> {
+    const TITLE: &str = "Task Manager · Profile extensions";
+    let TaskInventory { mut items, frames } = match inventory {
+        Ok(inventory) => inventory,
+        Err(error) => {
+            dialog::info(hwnd, TITLE, &error);
+            return None;
+        }
+    };
+    if items.is_empty() {
+        dialog::info(
+            hwnd,
+            TITLE,
+            "WebView2 reported no extensions in this Astra profile.",
+        );
+        return None;
+    }
+    items.sort_by(|a, b| {
+        a.is_runtime_component()
+            .cmp(&b.is_runtime_component())
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let status = |item: &Item| {
+        if item.is_runtime_component() {
+            "WebView2 component"
+        } else {
+            state_label(item.enabled)
+        }
+    };
+    let mut choices = items
+        .iter()
+        .map(|item| {
+            format!(
+                "{} · {} · {} · {}",
+                display(&item.name),
+                status(item),
+                frame_status(&frames, &item.id),
+                display(&item.id)
+            )
+        })
+        .collect::<Vec<_>>();
+    choices.push("Refresh extension snapshot".into());
+    while let Some(index) = dialog::pick(hwnd, TITLE, &choices) {
+        let Some(item) = items.get(index) else {
+            return Some(TaskInventoryAction::Refresh);
+        };
+        let (usage, sampled_pids) = frame_report(&frames, &item.id, &process_sample);
+        if !sampled_pids.is_empty() {
+            let mut actions = vec!["View frame associations and process counters".into()];
+            actions.extend(
+                sampled_pids
+                    .iter()
+                    .map(|pid| format!("Find PID {pid} in Task Manager")),
+            );
+            let title = format!("Extension details · {}", display(&item.name));
+            match dialog::pick(hwnd, &title, &actions) {
+                Some(0) => {}
+                Some(index) => {
+                    return sampled_pids
+                        .get(index - 1)
+                        .copied()
+                        .map(TaskInventoryAction::FindProcess);
+                }
+                None => continue,
+            }
+        }
+        dialog::report(
+            hwnd,
+            "Extension process attribution",
+            &format!(
+                "{}\n{}\n\nExtension ID\n{}\n\n{usage}\n\n\
+                 Matching frame addresses come from the WebView2 environment. Process counters cover the entire renderer. \
+                 Separate usage for extension workers and scripts injected into web pages is unavailable.",
+                display(&item.name), status(item), display(&item.id)
+            ),
+        );
+    }
+    None
+}
+
+fn frame_status(capture: &FrameCapture, id: &str) -> String {
+    let Ok(frames) = capture else {
+        return "Frame data unavailable".into();
+    };
+    let Some(pids) = frames.by_id.get(id) else {
+        return if frames.unreadable {
+            "No match in readable frames".into()
+        } else {
+            "No matching frame".into()
+        };
+    };
+    let count = pids.len();
+    let noun = if count == 1 { "renderer" } else { "renderers" };
+    let sharing = if pids
+        .iter()
+        .any(|(pid, matches)| frames.renderers[pid].known > *matches)
+    {
+        " · Other frame addresses observed"
+    } else {
+        ""
+    };
+    format!("{count} matching {noun}{sharing}")
+}
+
+fn frame_report(
+    capture: &FrameCapture,
+    id: &str,
+    process_sample: impl Fn(u32) -> Option<String>,
+) -> (String, Vec<u32>) {
+    let frames = match capture {
+        Ok(frames) => frames,
+        Err(reason) => return ((*reason).into(), Vec::new()),
+    };
+    let Some(pids) = frames.by_id.get(id) else {
+        return (
+            format!("{} in this snapshot.", frame_status(capture, id)),
+            Vec::new(),
+        );
+    };
+    let mut report = String::from("Renderer processes with matching frames at capture");
+    let mut sampled_pids = Vec::new();
+    for (&pid, &matches) in pids {
+        let counts = &frames.renderers[&pid];
+        let other = counts.known.saturating_sub(matches);
+        if let Some(sample) = process_sample(pid) {
+            sampled_pids.push(pid);
+            let _ = write!(report, "\n\n{sample}");
+        } else {
+            let _ = write!(report, "\n\nPID {pid} · Process counters unavailable");
+        }
+        let _ = write!(
+            report,
+            "\nMatching frames {matches} · Other frame addresses {other}"
+        );
+        if counts.unreadable > 0 {
+            let _ = write!(
+                report,
+                " · Unreadable frame addresses {}",
+                counts.unreadable
+            );
+        }
+    }
+    (report, sampled_pids)
+}
+
+pub fn disabled(hwnd: HWND, inventory: &[String], post: Post) {
+    let inventory = inventory.to_vec();
+    post(Box::new(move || {
+        if unsafe { IsWindow(hwnd) } == 0 {
+            return;
+        }
+        review_only(
+            hwnd,
+            &inventory,
+            "Extensions are turned off",
+            "Enable extension support in Settings and restart Astra to load unpacked extensions.",
+        );
+    }));
+}
+
+pub fn show(hwnd: HWND, core: &ICoreWebView2, inventory: &[String], post: Post) {
+    if !OPEN_MANAGERS.with(|open| open.borrow_mut().insert(hwnd)) {
+        return;
+    }
+
+    let manager = Rc::new(Manager {
+        hwnd,
+        core: core.clone(),
+        inventory: inventory.to_vec(),
+        post: post.clone(),
+    });
+    post(Box::new(move || {
+        if unsafe { IsWindow(hwnd) } != 0 {
+            manager.refresh();
+        }
+    }));
+}
+
+struct Manager {
+    hwnd: HWND,
+    core: ICoreWebView2,
+    inventory: Vec<String>,
+    post: Post,
+}
+
+impl Drop for Manager {
+    fn drop(&mut self) {
+        let _ = OPEN_MANAGERS.try_with(|open| open.borrow_mut().remove(&self.hwnd));
+    }
+}
+
+impl Manager {
+    fn refresh(self: Rc<Self>) {
+        extensions::list(&self.core, self.defer(Self::show_list));
+    }
+
+    fn show_list(self: Rc<Self>, result: Result<Vec<Item>, String>) {
+        let mut items = match result {
+            Ok(items) => items,
+            Err(error) => {
+                review_only(
+                    self.hwnd,
+                    &self.inventory,
+                    "Could not list extensions",
+                    &error,
+                );
+                return;
+            }
+        };
+        items.sort_by(|a, b| {
+            a.is_runtime_component()
+                .cmp(&b.is_runtime_component())
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+
+        let mut choices = vec![
+            "Install or update from a folder…".into(),
+            "Review folder permissions and compatibility…".into(),
+            "WebView2 status and installation help".into(),
+            "Refresh extension list".into(),
+        ];
+        let inventory_index = choices.len();
+        if !self.inventory.is_empty() {
+            choices.push(format!(
+                "Imported extension inventory ({})",
+                self.inventory.len()
+            ));
+        }
+        let first_item = choices.len();
+        choices.extend(items.iter().map(|item| {
+            let status = if item.is_runtime_component() {
+                "Managed by WebView2"
+            } else {
+                state_label(item.enabled)
+            };
+            format!(
+                "{}  ·  {status}  ·  {}",
+                display(&item.name),
+                display(&item.id)
+            )
+        }));
+        let title = if items.iter().all(Item::is_runtime_component) {
+            "Extensions · No add-ons installed"
+        } else {
+            "Extensions for this profile"
+        };
+
+        while let Some(choice) = dialog::pick(self.hwnd, title, &choices) {
+            let pending = match choice {
+                0 => self.install(),
+                1 => {
+                    review_folder(self.hwnd);
+                    false
+                }
+                2 => {
+                    self.show_status(&items);
+                    false
+                }
+                3 => {
+                    self.clone().refresh();
+                    return;
+                }
+                index if index == inventory_index && index < first_item => {
+                    show_inventory(self.hwnd, &self.inventory);
+                    false
+                }
+                index if index >= first_item => items
+                    .get(index - first_item)
+                    .is_some_and(|item| self.manage(item)),
+                _ => false,
+            };
+            if pending {
+                return;
+            }
+        }
+    }
+
+    fn show_status(&self, items: &[Item]) {
+        let version =
+            extensions::runtime_version(&self.core).unwrap_or_else(|| "version unavailable".into());
+        let mut enabled = 0;
+        let mut disabled = 0;
+        for item in items.iter().filter(|item| !item.is_runtime_component()) {
+            if item.enabled {
+                enabled += 1;
+            } else {
+                disabled += 1;
+            }
+        }
+        dialog::report(self.hwnd, "WebView2 extension support", &format!(
+            "WebView2 {}\nThis profile reported {enabled} enabled and {disabled} disabled add-ons. Built-in components are listed separately.\n\n\
+             Select a trusted publisher’s unpacked Manifest V3 folder containing manifest.json. Keep the folder available. To update, review and install the new build manually. The same ID replaces the existing installation.\n\n\
+             Store installs, CRX files and toolbar popups are unavailable here. An enabled state does not verify site behavior, native messaging or individual API support. Test on a fresh page and compare with the extension disabled.\n\n\
+             Folder reviews show whether a package declares an options page and how it expects the browser to present it. WebView2 provides no options launcher in the extension manager.\n\n\
+             A folder review describes the selected files. WebView2 does not report current site grants here.",
+            display(&version)
+        ));
+    }
+
+    fn install(self: &Rc<Self>) -> bool {
+        let Some(folder) = dialog::folder(self.hwnd) else {
+            return false;
+        };
+        let Some(summary) = review(self.hwnd, &folder) else {
+            return false;
+        };
+        let prompt = format!(
+            "Installation enables this extension immediately and replaces any copy with the same ID. \
+             Changes to the folder can cause WebView2 to remove it.\n\n\
+             Folder\n{}\n\n{summary}",
+            display(&folder.to_string_lossy()),
+        );
+        if !dialog::confirm(self.hwnd, "Install and enable this extension?", &prompt) {
+            return false;
+        }
+
+        extensions::add_reviewed(
+            &self.core,
+            &folder,
+            &summary,
+            self.after_change("Could not install the extension"),
+        );
+        true
+    }
+
+    fn manage(self: &Rc<Self>, item: &Item) -> bool {
+        let name = display(&item.name);
+        let id = display(&item.id);
+        let details = format!(
+            "{name}\n\nExtension ID\n{id}\n\n{}",
+            state_label(item.enabled)
+        );
+        if item.is_runtime_component() {
+            dialog::info(
+                self.hwnd,
+                "WebView2 component",
+                &format!("{details}\n\nWebView2 manages this built-in component."),
+            );
+            return false;
+        }
+
+        let password_manager = extensions::is_password_manager_candidate(item);
+        let choices = [
+            "View extension details".into(),
+            if item.enabled { "Disable" } else { "Enable…" }.into(),
+            if password_manager {
+                "Review password manager settings and permissions…"
+            } else {
+                "Review a local folder independently…"
+            }
+            .into(),
+            "Remove…".into(),
+        ];
+        let title = format!("Manage {name} · {}", state_label(item.enabled));
+
+        while let Some(choice) = dialog::pick(self.hwnd, &title, &choices) {
+            match choice {
+                0 if password_manager => dialog::report(
+                    self.hwnd,
+                    "Password manager details",
+                    &format!(
+                        "{details}\n\nWebView2 reported this name, ID and state for the current profile. \
+                         Verify the publisher independently.\n\n\
+                         WebView2 provides no options launcher or toolbar action for this add-on. \
+                         Review the local package to check its declared settings page, shortcuts and permissions."
+                    ),
+                ),
+                0 => dialog::info(self.hwnd, "Extension details", &details),
+                1 => {
+                    if !item.enabled
+                        && !dialog::confirm(
+                            self.hwnd,
+                            "Enable this extension?",
+                            &format!(
+                                "{details}\n\nThe extension can immediately run on the sites it can access."
+                            ),
+                        )
+                    {
+                        continue;
+                    }
+                    item.enable(
+                        !item.enabled,
+                        self.after_change("Could not change the extension state"),
+                    );
+                    return true;
+                }
+                2 => review_folder(self.hwnd),
+                3 => {
+                    if dialog::confirm(
+                        self.hwnd,
+                        "Remove this extension?",
+                        &format!(
+                            "{details}\n\nThe extension will stop running in all open tabs in this profile."
+                        ),
+                    ) {
+                        item.remove(self.after_change("Could not remove the extension"));
+                        return true;
+                    }
+                }
+                _ => break,
+            }
+        }
+        false
+    }
+
+    fn after_change(
+        self: &Rc<Self>,
+        title: &'static str,
+    ) -> impl FnOnce(Result<(), String>) + 'static {
+        self.defer(move |manager, result| {
+            if let Err(error) = result {
+                dialog::info(manager.hwnd, title, &error);
+            }
+            manager.refresh();
+        })
+    }
+
+    fn defer<T: 'static>(
+        self: &Rc<Self>,
+        callback: impl FnOnce(Rc<Self>, Result<T, String>) + 'static,
+    ) -> impl FnOnce(Result<T, String>) + 'static {
+        let manager = self.clone();
+        let post = self.post.clone();
+        move |result| {
+            // WebView2 event and COM completion handlers must return before modal UI runs.
+            post(Box::new(move || {
+                if unsafe { IsWindow(manager.hwnd) } != 0 {
+                    callback(manager, result);
+                }
+            }));
+        }
+    }
+}
+
+fn review_only(hwnd: HWND, inventory: &[String], title: &str, reason: &str) {
+    let mut choices = vec![
+        "Review a local folder without installing…".into(),
+        "Why is installation unavailable?".into(),
+    ];
+    if !inventory.is_empty() {
+        choices.push(format!(
+            "Imported extension inventory ({})",
+            inventory.len()
+        ));
+    }
+    while let Some(index) = dialog::pick(hwnd, title, &choices) {
+        match index {
+            0 => review_folder(hwnd),
+            1 => dialog::info(hwnd, title, reason),
+            2 => show_inventory(hwnd, inventory),
+            _ => break,
+        }
+    }
+}
+
+fn review_folder(hwnd: HWND) {
+    let Some(folder) = dialog::folder(hwnd) else {
+        return;
+    };
+    if let Some(summary) = review(hwnd, &folder) {
+        dialog::report(
+            hwnd,
+            "Declared permissions and compatibility",
+            &format!(
+                "Folder\n{}\n\nThis review reads the selected manifest.json without installing anything. \
+                 It cannot verify that the folder matches an installed copy or report current site grants.\n\n{summary}",
+                display(&folder.to_string_lossy()),
+            ),
+        );
+    }
+}
+
+fn review(hwnd: HWND, folder: &Path) -> Option<String> {
+    match extensions::review(folder) {
+        Ok(summary) => Some(summary),
+        Err(error) => {
+            dialog::info(hwnd, "Could not review the extension", &error);
+            None
+        }
+    }
+}
+
+fn show_inventory(hwnd: HWND, inventory: &[String]) {
+    let choices = inventory
+        .iter()
+        .map(|entry| display(entry))
+        .collect::<Vec<_>>();
+    if let Some(index) = dialog::pick(hwnd, "Imported inventory · Reference only", &choices) {
+        if let Some(entry) = choices.get(index) {
+            dialog::info(
+                hwnd,
+                "Imported extension record",
+                &format!("{entry}\n\nImported records describe the source browser’s extensions."),
+            );
+        }
+    }
+}
+
+fn state_label(enabled: bool) -> &'static str {
+    if enabled {
+        "Enabled"
+    } else {
+        "Disabled"
+    }
+}
+
+fn display(value: &str) -> String {
+    // Escape control characters and invisible formatting while preserving Windows paths.
+    value.escape_debug().to_string().replace("\\\\", "\\")
+}

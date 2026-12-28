@@ -1,0 +1,574 @@
+//! Hover reads only the last native snapshot and the in-memory thumbnail cache.
+//! It never requests a capture, creates a web view or changes tab lifecycle.
+use super::*;
+
+const PREVIEW_CLASS: PCWSTR = w!("AstraTabPreview");
+pub(super) const HOVER_TIMER: usize = 0xA517;
+
+pub(super) unsafe fn class() -> WNDCLASSEXW {
+    WNDCLASSEXW {
+        cbSize: size_of::<WNDCLASSEXW>() as u32,
+        style: CS_DROPSHADOW,
+        lpfnWndProc: Some(popup_proc),
+        hInstance: GetModuleHandleW(null()),
+        lpszClassName: PREVIEW_CLASS,
+        ..Default::default()
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Preview {
+    id: Cell<Option<u64>>,
+    popup: Cell<HWND>,
+    image: RefCell<Option<Rc<Picture>>>,
+}
+
+fn tab_rect(view: &Snapshot, id: u64) -> Option<RECT> {
+    view.layout.hits.iter().find_map(|&(r, action)| {
+        (action == Action::Select(id)
+            && in_tab_strip(
+                &view.layout,
+                POINT {
+                    x: r.left,
+                    y: r.top,
+                },
+            ))
+        .then_some(r)
+    })
+}
+
+fn tab(view: &Snapshot, id: u64) -> Option<&Tab> {
+    view.window
+        .tabs
+        .iter()
+        .find(|t| t.id == id && t.workspace == view.window.workspace)
+}
+
+impl Preview {
+    pub(super) unsafe fn arm(&self, owner: HWND, id: u64) {
+        if SetTimer(owner, HOVER_TIMER, 450, None) != 0 {
+            self.id.set(Some(id));
+        }
+    }
+
+    pub(super) unsafe fn cancel(&self, owner: HWND) {
+        if self.id.take().is_none() {
+            return;
+        }
+        KillTimer(owner, HOVER_TIMER);
+        let popup = self.popup.take();
+        if !popup.is_null() {
+            KillTimer(popup, 1);
+            DestroyWindow(popup);
+        }
+        self.image.take();
+    }
+
+    pub(super) unsafe fn reconcile(
+        &self,
+        owner: HWND,
+        before: Option<&Snapshot>,
+        after: &Snapshot,
+    ) {
+        let Some(id) = self.id.get() else { return };
+        // A background audio or load event on a different tab shouldn't clear
+        // the preview. A tab changing identity, location or origin must clear it.
+        let bounds = |v: &Snapshot| tab_rect(v, id).map(|r| (r.left, r.top, r.right, r.bottom));
+        if before.is_none_or(|v| {
+            v.geometry != after.geometry
+                || v.window.active != after.window.active
+                || v.window.split != after.window.split
+                || v.settings.theme != after.settings.theme
+                || bounds(v) != bounds(after)
+                || tab(v, id) != tab(after, id)
+        }) {
+            self.cancel(owner);
+        }
+    }
+
+    pub(super) unsafe fn show(&self, owner: HWND, state: &Host, view: &Snapshot) {
+        KillTimer(owner, HOVER_TIMER);
+        let Some(id) = self.id.get() else { return };
+        if !self.popup.get().is_null() {
+            return;
+        }
+        let mut pointer = POINT::default();
+        if state.private
+            || view.geometry.3
+            || state.press.get().is_some()
+            || state.hover.get() != Some(Action::Select(id))
+            || GetActiveWindow() != owner
+            || GetCursorPos(&mut pointer) == 0
+            || WindowFromPoint(pointer) != owner
+        {
+            self.cancel(owner);
+            return;
+        }
+        let mut client = pointer;
+        if ScreenToClient(owner, &mut client) == 0
+            || view.layout.hit(client.x, client.y) != Some(Action::Select(id))
+            || !in_tab_strip(&view.layout, client)
+        {
+            self.cancel(owner);
+            return;
+        }
+        self.present(owner, state, view, id);
+    }
+
+    // An explicit menu action is usable without a hover-capable pointer.
+    // It can read a cached thumbnail, but it must never wake the hidden page.
+    pub(super) unsafe fn request(&self, owner: HWND, state: &Host, view: &Snapshot, id: u64) {
+        self.cancel(owner);
+        if !view.settings.tab_previews
+            || state.private
+            || view.geometry.3
+            || IsIconic(owner) != 0
+            || view.window.active == id
+            || view.window.split == Some(id)
+        {
+            return;
+        }
+        self.id.set(Some(id));
+        self.present(owner, state, view, id);
+    }
+
+    // Reuse the shell tick. A late thumbnail should fill an open card without
+    // creating another popup, restarting its timeout or waking the page.
+    pub(super) unsafe fn refresh(&self, owner: HWND, state: &Host) {
+        let Some(id) = self.id.get() else {
+            return;
+        };
+        if self.popup.get().is_null()
+            || self.image.borrow().as_ref().is_none_or(|p| p.has_pixels)
+            || !ui::previews::recent(id)
+        {
+            return;
+        }
+        let view = state.view.borrow().clone();
+        if let Some(view) = view.filter(|v| v.settings.tab_previews) {
+            self.present(owner, state, &view, id);
+        }
+    }
+
+    unsafe fn present(&self, owner: HWND, state: &Host, view: &Snapshot, id: u64) {
+        let Some(mut anchor) = tab_rect(view, id) else {
+            self.cancel(owner);
+            return;
+        };
+        MapWindowPoints(owner, null_mut(), (&mut anchor as *mut RECT).cast(), 2);
+        let monitor = MonitorFromRect(&anchor, MONITOR_DEFAULTTONEAREST);
+        let (Some(info), Some(t)) = (monitor_info(monitor), tab(view, id)) else {
+            self.cancel(owner);
+            return;
+        };
+        let mut dpi = view.geometry.2;
+        let mut dy = 0;
+        GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dy);
+        let dpi = dpi.clamp(96, 768);
+        let Some(image) = Picture::render(owner, state, view, t, dpi) else {
+            self.cancel(owner);
+            return;
+        };
+        let width = image.width + 2;
+        let height = image.height + 2;
+        let Some(point) = placement(
+            info.rcWork,
+            anchor,
+            view.settings.vertical,
+            width,
+            height,
+            pixels(5, dpi),
+        ) else {
+            self.cancel(owner);
+            return;
+        };
+        let existing = self.popup.get();
+        if !existing.is_null() {
+            if image.has_pixels && self.id.get() == Some(id) {
+                self.image.replace(Some(Rc::new(image)));
+                SetWindowPos(
+                    existing,
+                    null_mut(),
+                    point.x,
+                    point.y,
+                    width,
+                    height,
+                    SWP_NOACTIVATE | SWP_NOZORDER,
+                );
+                InvalidateRect(existing, null(), 0);
+            }
+            return;
+        }
+        let mut name = format!("{}\n{}", page_title(t), fullscreen_origin(Some(t)));
+        if let Some(status) = ui::TabDormancy::of(t) {
+            name.push('\n');
+            name.push_str(status.description());
+        }
+        let name = wide(&name);
+        let popup = CreateWindowExW(
+            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT,
+            PREVIEW_CLASS,
+            name.as_ptr(),
+            WS_POPUP | WS_BORDER,
+            point.x,
+            point.y,
+            width,
+            height,
+            owner,
+            null_mut(),
+            GetModuleHandleW(null()),
+            null(),
+        );
+        if popup.is_null() || self.id.get() != Some(id) {
+            if !popup.is_null() {
+                DestroyWindow(popup);
+            }
+            self.cancel(owner);
+            return;
+        }
+        self.image.replace(Some(Rc::new(image)));
+        self.popup.set(popup);
+        if SetTimer(popup, 1, 6000, None) == 0 {
+            self.cancel(owner);
+            return;
+        }
+        motion::apply_popup_preference(popup);
+        ShowWindow(popup, SW_SHOWNOACTIVATE);
+        UpdateWindow(popup);
+    }
+}
+
+fn placement(
+    work: RECT,
+    tab: RECT,
+    vertical: bool,
+    width: i32,
+    height: i32,
+    gap: i32,
+) -> Option<POINT> {
+    if width > work.right - work.left || height > work.bottom - work.top {
+        return None;
+    }
+    let x = if !vertical {
+        tab.left
+    } else if tab.right + gap + width <= work.right {
+        tab.right + gap
+    } else {
+        tab.left - gap - width
+    };
+    let y = if vertical {
+        tab.top
+    } else if tab.bottom + gap + height <= work.bottom {
+        tab.bottom + gap
+    } else {
+        tab.top - gap - height
+    };
+    Some(POINT {
+        x: x.clamp(work.left, work.right - width),
+        y: y.clamp(work.top, work.bottom - height),
+    })
+}
+
+struct Picture {
+    dc: HDC,
+    bitmap: HBITMAP,
+    original: HGDIOBJ,
+    has_pixels: bool,
+    width: i32,
+    height: i32,
+}
+
+impl Drop for Picture {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.original);
+            DeleteDC(self.dc);
+            DeleteObject(self.bitmap);
+        }
+    }
+}
+
+impl Picture {
+    unsafe fn render(
+        owner: HWND,
+        state: &Host,
+        view: &Snapshot,
+        t: &Tab,
+        dpi: u32,
+    ) -> Option<Self> {
+        if state.private {
+            return None;
+        }
+        let title = page_title(t);
+        let origin = fullscreen_origin(Some(t));
+        let d = |n| pixels(n, dpi);
+        let width = d(304);
+        let screen = GetDC(owner);
+        if screen.is_null() {
+            return None;
+        }
+        let dc = CreateCompatibleDC(screen);
+        if dc.is_null() {
+            ReleaseDC(owner, screen);
+            return None;
+        }
+        let lines = if t.url.is_empty() {
+            Vec::new()
+        } else {
+            origin_lines(dc, &origin, d(12), width - d(12) * 2)
+        };
+        let thumbnail = can_draw_thumbnail(&view.window, t);
+        let dormancy = ui::TabDormancy::of(t);
+        let status_height = dormancy.map_or(0, |_| d(19));
+        let max_height =
+            d(42) + lines.len() as i32 * d(18) + status_height + if thumbnail { d(172) } else { 0 };
+        let bitmap = CreateCompatibleBitmap(screen, width, max_height);
+        ReleaseDC(owner, screen);
+        if bitmap.is_null() {
+            DeleteDC(dc);
+            return None;
+        }
+        let original = SelectObject(dc, bitmap);
+        let mut image = Self {
+            dc,
+            bitmap,
+            original,
+            width,
+            height: 0,
+            has_pixels: false,
+        };
+        if original.is_null() {
+            return None;
+        }
+        // ui::address_colors already substitutes the user's system colors
+        // in high contrast. Use the full foreground for both labels.
+        let (ink, paper) = state.colors.get();
+        SetDCBrushColor(dc, paper);
+        FillRect(
+            dc,
+            &RECT {
+                left: 0,
+                top: 0,
+                right: width,
+                bottom: max_height,
+            },
+            GetStockObject(DC_BRUSH),
+        );
+        SetBkMode(dc, TRANSPARENT as i32);
+        SetTextColor(dc, ink);
+        let mut row = RECT {
+            left: d(12),
+            top: d(9),
+            right: width - d(12),
+            bottom: d(9),
+        };
+        if !title.is_empty() && (lines.is_empty() || title != origin) {
+            row.bottom = d(31);
+            draw_line(dc, &title, row, d(14), 600);
+        }
+        for line in lines {
+            row.top = row.bottom;
+            row.bottom = row.top + d(18);
+            draw_line(dc, &line, row, d(12), 400);
+        }
+        if let Some(status) = dormancy {
+            row.top = row.bottom;
+            row.bottom = row.top + status_height;
+            draw_line(dc, status.description(), row, d(12), 600);
+        }
+        image.height = row.bottom + d(9);
+        if thumbnail {
+            let thumb = RECT {
+                left: row.left,
+                top: image.height,
+                right: row.right,
+                bottom: image.height + d(158),
+            };
+            if ui::previews::draw(dc, t.id, thumb) {
+                image.has_pixels = true;
+                image.height = thumb.bottom + d(12);
+            }
+        }
+        Some(image)
+    }
+}
+
+fn can_draw_thumbnail(window: &Window, tab: &Tab) -> bool {
+    tab.id != window.active
+        && Some(tab.id) != window.split
+        && !tab.loading
+        && !tab.failed
+        && model::navigation::allowed(&tab.url)
+}
+
+unsafe fn font(height: i32, weight: i32) -> HFONT {
+    CreateFontW(
+        -height,
+        0,
+        0,
+        0,
+        weight,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET.into(),
+        0,
+        0,
+        CLEARTYPE_QUALITY.into(),
+        DEFAULT_PITCH.into(),
+        w!("Segoe UI"),
+    )
+}
+
+// Never hide the rightmost domain labels or port behind a title ellipsis.
+unsafe fn origin_lines(dc: HDC, origin: &str, height: i32, width: i32) -> Vec<String> {
+    let font = font(height, 400);
+    let old = SelectObject(dc, font);
+    let text: Vec<_> = origin.encode_utf16().collect();
+    let mut rest = &text[..];
+    let mut lines = Vec::new();
+    while !rest.is_empty() {
+        let mut fits = 0;
+        let mut ext = SIZE::default();
+        GetTextExtentExPointW(
+            dc,
+            rest.as_ptr(),
+            rest.len() as i32,
+            width - 2,
+            &mut fits,
+            null_mut(),
+            &mut ext,
+        );
+        if fits <= 0 {
+            lines = vec!["Origin unavailable".into()];
+            break;
+        }
+        let (part, tail) = rest.split_at((fits as usize).min(rest.len()));
+        lines.push(String::from_utf16_lossy(part));
+        rest = tail;
+    }
+    if !font.is_null() {
+        SelectObject(dc, old);
+        DeleteObject(font);
+    }
+    lines
+}
+
+unsafe fn draw_line(dc: HDC, text: &str, mut row: RECT, height: i32, weight: i32) {
+    let font = font(height, weight);
+    let old = SelectObject(dc, font);
+    let line = wide(text);
+    DrawTextW(
+        dc,
+        line.as_ptr(),
+        -1,
+        &mut row,
+        DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+    );
+    if !font.is_null() {
+        SelectObject(dc, old);
+        DeleteObject(font);
+    }
+}
+
+unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let owner = GetWindow(hwnd, GW_OWNER);
+    let Some(state) = host(owner) else {
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    };
+    match msg {
+        WM_NCHITTEST => return HTTRANSPARENT as LRESULT,
+        WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
+        WM_ERASEBKGND => return 1,
+        WM_PRINTCLIENT if wp != 0 => {
+            if let Some(image) = state.preview.image.borrow().clone() {
+                BitBlt(
+                    wp as HDC,
+                    0,
+                    0,
+                    image.width,
+                    image.height,
+                    image.dc,
+                    0,
+                    0,
+                    SRCCOPY,
+                );
+            }
+            return 0;
+        }
+        WM_PAINT => {
+            let image = state.preview.image.borrow().clone();
+            let mut ps = PAINTSTRUCT::default();
+            let dc = BeginPaint(hwnd, &mut ps);
+            if let Some(image) = image {
+                BitBlt(dc, 0, 0, image.width, image.height, image.dc, 0, 0, SRCCOPY);
+            }
+            EndPaint(hwnd, &ps);
+        }
+        WM_TIMER | WM_CLOSE if state.preview.popup.get() == hwnd => state.preview.cancel(owner),
+        WM_NCDESTROY if state.preview.popup.get() == hwnd => {
+            // An owner or the system can tear down an owned popup first.
+            // Forget the raw handle before Windows can recycle it.
+            state.preview.popup.set(null_mut());
+            state.preview.cancel(owner);
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        _ => return DefWindowProcW(hwnd, msg, wp, lp),
+    }
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_inactive_web_tabs_can_use_a_thumbnail_even_when_asleep() {
+        let w = Window {
+            active: 1,
+            split: Some(2),
+            ..Default::default()
+        };
+        let mut t = Tab {
+            id: 3,
+            url: "https://example.org/".into(),
+            sleeping: true,
+            ..Default::default()
+        };
+        assert!(can_draw_thumbnail(&w, &t));
+        for id in [1, 2] {
+            t.id = id;
+            assert!(!can_draw_thumbnail(&w, &t));
+        }
+        t.id = 3;
+        t.failed = true;
+        assert!(!can_draw_thumbnail(&w, &t));
+        t.failed = false;
+        t.loading = true;
+        assert!(!can_draw_thumbnail(&w, &t));
+        t.loading = false;
+        t.url.clear();
+        assert!(!can_draw_thumbnail(&w, &t));
+    }
+
+    #[test]
+    fn preview_fits_on_a_second_monitor_above_or_beside_the_tab() {
+        let work = RECT {
+            left: -1920,
+            top: -120,
+            right: 0,
+            bottom: 920,
+        };
+        let tab = RECT {
+            left: -150,
+            top: 862,
+            right: -4,
+            bottom: 896,
+        };
+        let above = placement(work, tab, false, 306, 226, 5).unwrap();
+        assert_eq!((above.x, above.y), (-306, 631));
+        let beside = placement(work, tab, true, 306, 226, 5).unwrap();
+        assert_eq!((beside.x, beside.y), (-461, 694));
+        assert!(placement(work, tab, false, 2000, 100, 5).is_none());
+    }
+}

@@ -1,0 +1,252 @@
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)]
+    [string]$ExePath,
+
+    [string]$OutputDir = (Join-Path $PSScriptRoot '..\dist'),
+
+    [ValidatePattern('^\d{1,5}\.\d{1,5}\.\d{1,5}$')]
+    [string]$Version,
+
+    [string]$MakensisPath
+)
+
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+
+# Keep output names and installer metadata aligned with the Rust package.
+$manifest = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\crates\app\Cargo.toml') -Raw
+if ($manifest -notmatch '(?m)^version\s*=\s*"(\d{1,5}\.\d{1,5}\.\d{1,5})"\s*$') {
+    throw 'The Astra application version is missing or not a release version.'
+}
+$manifestVersion = $Matches[1]
+if ($Version -and $Version -ne $manifestVersion) {
+    throw "Package version $Version does not match application version $manifestVersion."
+}
+$Version = $manifestVersion
+
+function Assert-X64Executable([string]$Path) {
+    $reader = [IO.BinaryReader]::new([IO.File]::OpenRead($Path))
+    try {
+        if ($reader.BaseStream.Length -lt 64 -or $reader.ReadUInt16() -ne 0x5A4D) {
+            throw "Expected a Windows x64 executable at $Path."
+        }
+        $reader.BaseStream.Position = 60
+        $peOffset = $reader.ReadUInt32()
+        if ($peOffset -lt 64 -or ([long]$peOffset + 24) -gt $reader.BaseStream.Length) {
+            throw "Invalid PE header in $Path."
+        }
+        $reader.BaseStream.Position = $peOffset
+        if ($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne 0x8664) {
+            throw "Expected an x64 PE image at $Path."
+        }
+        $reader.BaseStream.Position = [long]$peOffset + 22
+        if (($reader.ReadUInt16() -band 0x2002) -ne 0x0002) {
+            throw "Expected an executable image at $Path."
+        }
+    }
+    finally {
+        $reader.Dispose()
+    }
+}
+
+function Copy-PackageFile([string]$SourcePath, [string]$DestinationPath) {
+    if (-not (Test-Path -LiteralPath $SourcePath -PathType Leaf)) {
+        throw "Required package file is missing: $SourcePath"
+    }
+    [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($DestinationPath)) | Out-Null
+    [IO.File]::Copy($SourcePath, $DestinationPath, $true)
+}
+
+function Get-PackagingCompiler([string]$StagePath, [string]$CachePath) {
+    $nsisVersion = '3.13'
+    # SHA-256 published on the NSIS SourceForge download page.
+    $nsisSha256 = 'BA63DFFC4410EE89193E1CB5A41989991BD77C61068DA17E3156D136B7B0B3D8'
+    $archiveName = "nsis-$nsisVersion.zip"
+    $cachedArchive = Join-Path $CachePath $archiveName
+    $verifiedArchive = Join-Path $StagePath $archiveName
+    if (Test-Path -LiteralPath $cachedArchive -PathType Leaf) {
+        Copy-PackageFile $cachedArchive $verifiedArchive
+    }
+    else {
+        $downloadUrl = "https://downloads.sourceforge.net/project/nsis/NSIS%203/$nsisVersion/$archiveName"
+        & curl.exe --fail --silent --show-error --location --max-time 90 `
+            --proto '=https' --proto-redir '=https' --output $verifiedArchive $downloadUrl
+        if ($LASTEXITCODE -ne 0) {
+            throw "Could not download the NSIS $nsisVersion compiler archive."
+        }
+    }
+    if ((Get-FileHash -Algorithm SHA256 -LiteralPath $verifiedArchive).Hash -ne $nsisSha256) {
+        throw "NSIS $nsisVersion archive failed SHA-256 verification. Check the archive at $cachedArchive."
+    }
+    if (-not (Test-Path -LiteralPath $cachedArchive -PathType Leaf)) {
+        Copy-PackageFile $verifiedArchive $cachedArchive
+    }
+    $compilerDir = Join-Path $StagePath 'compiler'
+    Expand-Archive -LiteralPath $verifiedArchive -DestinationPath $compilerDir
+    return (Join-Path $compilerDir "nsis-$nsisVersion\makensis.exe")
+}
+
+function Write-PortableZip([string]$ZipPath, [hashtable]$PackageFiles) {
+    $archive = [IO.Compression.ZipFile]::Open($ZipPath, [IO.Compression.ZipArchiveMode]::Create)
+    $timestamp = [DateTimeOffset]::new(2000, 1, 1, 0, 0, 0, [TimeSpan]::Zero)
+    try {
+        foreach ($name in ($PackageFiles.Keys | Sort-Object)) {
+            $entry = $archive.CreateEntry($name, [IO.Compression.CompressionLevel]::Optimal)
+            $entry.LastWriteTime = $timestamp
+            $zipStream = $entry.Open()
+            try {
+                $source = [IO.File]::OpenRead($PackageFiles[$name])
+                try {
+                    $source.CopyTo($zipStream)
+                }
+                finally {
+                    $source.Dispose()
+                }
+            }
+            finally {
+                $zipStream.Dispose()
+            }
+        }
+    }
+    finally {
+        $archive.Dispose()
+    }
+
+    $archive = [IO.Compression.ZipFile]::OpenRead($ZipPath)
+    try {
+        if ($archive.Entries.Count -ne $PackageFiles.Count) {
+            throw "Unexpected file count in $ZipPath."
+        }
+        foreach ($name in $PackageFiles.Keys) {
+            $entry = $archive.GetEntry($name)
+            if ($null -eq $entry) {
+                throw "Portable ZIP is missing $name."
+            }
+            $stream = $entry.Open()
+            try {
+                $actual = (Get-FileHash -Algorithm SHA256 -InputStream $stream).Hash
+                $expected = (Get-FileHash -Algorithm SHA256 -LiteralPath $PackageFiles[$name]).Hash
+                if ($actual -ne $expected) {
+                    throw "Portable ZIP contains an unexpected copy of $name."
+                }
+            }
+            finally {
+                $stream.Dispose()
+            }
+        }
+    }
+    finally {
+        $archive.Dispose()
+    }
+}
+
+if ($Version.Split('.') | Where-Object { [int]$_ -gt 65535 }) {
+    throw 'Version components must fit in a Windows file version.'
+}
+
+$sourceExe = (Resolve-Path -LiteralPath $ExePath).Path
+Assert-X64Executable $sourceExe
+$repoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+$destination = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDir)
+$cacheRoot = Join-Path $repoRoot '.local\packaging'
+$stageName = 'build-' + [Guid]::NewGuid().ToString('N')
+$stage = Join-Path $cacheRoot $stageName
+$payload = Join-Path $stage 'payload'
+$artifacts = Join-Path $stage 'artifacts'
+[IO.Directory]::CreateDirectory($artifacts) | Out-Null
+
+try {
+    $packageFiles = @{
+        'astra.exe' = $sourceExe
+        'astra.ico' = Join-Path $repoRoot 'assets\astra.ico'
+        'QUICKSTART.txt' = Join-Path $PSScriptRoot 'QUICKSTART.txt'
+        'README.md' = Join-Path $repoRoot 'README.md'
+        'SECURITY.md' = Join-Path $repoRoot 'SECURITY.md'
+        'KNOWN_LIMITATIONS.md' = Join-Path $repoRoot 'KNOWN_LIMITATIONS.md'
+        'GPU_VIDEO.md' = Join-Path $repoRoot 'GPU_VIDEO.md'
+        'THIRD_PARTY_NOTICES.txt' = Join-Path $repoRoot 'THIRD_PARTY_NOTICES.txt'
+    }
+    $companionPath = Join-Path $repoRoot 'extensions\companion'
+    $extensionFiles = @('manifest.json', 'background.js', 'export.html', 'export.css', 'export.js', 'export-session.js')
+    if (Test-Path -LiteralPath (Join-Path $companionPath 'README.md') -PathType Leaf) {
+        $extensionFiles += 'README.md'
+    }
+    foreach ($name in $extensionFiles) {
+        $packageFiles["extensions/companion/$name"] = Join-Path $companionPath $name
+    }
+    $icons = @(Get-ChildItem -LiteralPath (Join-Path $companionPath 'icons') -Filter '*.png' -File)
+    if ($icons.Count -eq 0) {
+        throw 'No extension icons were found in extensions\companion\icons.'
+    }
+    foreach ($icon in $icons) {
+        if ($icon.Name -notmatch '^[a-zA-Z0-9_.-]+\.png$') {
+            throw "Unsupported extension icon filename: $($icon.Name)"
+        }
+        $packageFiles["extensions/companion/icons/$($icon.Name)"] = $icon.FullName
+    }
+
+    $uninstallCommands = foreach ($name in ($packageFiles.Keys | Sort-Object)) {
+        $stagedFile = Join-Path $payload $name
+        Copy-PackageFile $packageFiles[$name] $stagedFile
+        $packageFiles[$name] = $stagedFile
+        if ($name -ne 'astra.exe') {
+            'Delete "$INSTDIR\{0}"' -f $name.Replace('/', '\')
+        }
+    }
+    Set-Content -LiteralPath (Join-Path $stage 'payload-uninstall.nsh') -Value $uninstallCommands -Encoding Ascii
+    Copy-PackageFile (Join-Path $PSScriptRoot 'installer.nsi') (Join-Path $stage 'installer.nsi')
+
+    $compiler = if ($MakensisPath) {
+        (Resolve-Path -LiteralPath $MakensisPath).Path
+    }
+    else {
+        Get-PackagingCompiler $stage $cacheRoot
+    }
+    Push-Location -LiteralPath $stage
+    try {
+        & $compiler '/V3' '/WX' "/DASTRA_VERSION=$Version" 'installer.nsi'
+        if ($LASTEXITCODE -ne 0) {
+            throw "NSIS returned exit code $LASTEXITCODE."
+        }
+    }
+    finally {
+        Pop-Location
+    }
+
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $releaseName = "Astra-Browser-$Version-win-x64"
+    $setupName = "$releaseName-Setup.exe"
+    $zipName = "$releaseName-portable.zip"
+    $packageFiles['Launch Astra Portable.cmd'] = Join-Path $PSScriptRoot 'Launch Astra Portable.cmd'
+    Write-PortableZip (Join-Path $artifacts $zipName) $packageFiles
+    Copy-PackageFile $packageFiles['astra.exe'] (Join-Path $artifacts 'astra.exe')
+
+    Copy-PackageFile $packageFiles['THIRD_PARTY_NOTICES.txt'] (Join-Path $artifacts 'THIRD_PARTY_NOTICES.txt')
+    $releaseFiles = @('astra.exe', $setupName, $zipName, 'THIRD_PARTY_NOTICES.txt')
+    $releaseHashes = @{}
+    $manifestLines = foreach ($name in $releaseFiles) {
+        $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $artifacts $name)).Hash.ToLowerInvariant()
+        $releaseHashes[$name] = $hash
+        "$hash  $name"
+    }
+    Set-Content -LiteralPath (Join-Path $artifacts 'SHA256SUMS') -Value $manifestLines -Encoding Ascii
+
+    foreach ($name in $releaseFiles) {
+        $publishedPath = Join-Path $destination $name
+        Copy-PackageFile (Join-Path $artifacts $name) $publishedPath
+        if ((Get-FileHash -Algorithm SHA256 -LiteralPath $publishedPath).Hash -ne $releaseHashes[$name]) {
+            throw "Final SHA-256 verification failed for $publishedPath."
+        }
+    }
+    Copy-PackageFile (Join-Path $artifacts 'SHA256SUMS') (Join-Path $destination 'SHA256SUMS')
+    Write-Host "Verified release files in $destination"
+}
+finally {
+    $resolvedStage = (Resolve-Path -LiteralPath $stage).Path
+    if ([IO.Path]::GetDirectoryName($resolvedStage) -ieq $cacheRoot -and
+        [IO.Path]::GetFileName($resolvedStage) -eq $stageName) {
+        Remove-Item -LiteralPath $resolvedStage -Recurse -Force
+    }
+}

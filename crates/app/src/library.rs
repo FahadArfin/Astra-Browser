@@ -1,0 +1,1000 @@
+use crate::import_adapter::{bookmark_folder_path, bookmark_path};
+use model::{navigation, Action, Link, State, Tab};
+use std::cmp::Reverse;
+use std::collections::{BTreeSet, HashSet};
+use std::time::{SystemTime, UNIX_EPOCH};
+use ui::dialog::{ask, confirm, info, pick};
+use windows_sys::Win32::Foundation::HWND;
+
+const PAGE_SIZE: usize = 60;
+const MAX_HISTORY: usize = 100_000;
+type FolderPath = Vec<String>;
+
+pub fn show(hwnd: HWND, state: &mut State, wid: u64, action: Action) -> Option<u64> {
+    match action {
+        Action::Bookmark => return bookmark_current(hwnd, state, wid),
+        Action::BookmarkGroup => bookmark_group(hwnd, state, wid),
+        Action::Bookmarks => return bookmarks(hwnd, state, wid),
+        Action::History => return history(hwnd, state, wid),
+        Action::SearchTabs => return search_tabs(hwnd, state),
+        Action::Duplicates => return duplicates(hwnd, state, wid),
+        _ => {}
+    }
+    None
+}
+
+pub fn visit(state: &mut State, id: u64) {
+    let Some(tab) = state.session.tab(id).filter(|tab| !tab.failed) else {
+        return;
+    };
+    let Some(url) = web_url(&tab.url) else { return };
+    let title = label(tab.title.trim(), 512);
+    let timestamp = now();
+    let history = &mut state.history;
+    if history.len() > MAX_HISTORY {
+        history.sort_by_key(|entry| Reverse(entry.timestamp));
+        history.truncate(MAX_HISTORY);
+    }
+    if let Some(entry) = history.iter_mut().find(|entry| entry.url == url) {
+        if !title.trim().is_empty() {
+            entry.title = title;
+        }
+        entry.timestamp = timestamp;
+        return;
+    }
+    let entry = Link {
+        url,
+        title,
+        timestamp,
+        ..Default::default()
+    };
+    if history.len() < MAX_HISTORY {
+        history.push(entry);
+    } else if let Some(oldest) = history.iter_mut().min_by_key(|entry| entry.timestamp) {
+        *oldest = entry;
+    }
+}
+
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as i64)
+}
+
+fn web_url(input: &str) -> Option<String> {
+    navigation::storable_url(input.trim()).map(String::from)
+}
+
+fn label(text: &str, limit: usize) -> String {
+    let mut chars = text.chars().filter(|c| {
+        !c.is_control()
+            && !matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    });
+    let mut text: String = chars.by_ref().take(limit).collect();
+    if chars.next().is_some() {
+        text.push('…');
+    }
+    text
+}
+
+fn title_or_url(title: &str, url: &str) -> String {
+    let title = label(title.trim(), 100);
+    match (title.is_empty(), url.is_empty() || title == url) {
+        (true, true) => String::from("New tab"),
+        (true, false) => label(url, 160),
+        (false, true) => title,
+        (false, false) => format!("{title}  ·  {}", label(url, 125)),
+    }
+}
+
+fn folder_name(folder: &[String]) -> String {
+    let parts: Vec<_> = folder
+        .iter()
+        .map(|name| {
+            let name = label(name, 96);
+            if name.trim().is_empty() {
+                "(Untitled folder)".into()
+            } else {
+                name
+            }
+        })
+        .collect();
+    label(&parts.join(" / "), 160)
+}
+
+fn distinct_folder_paths(state: &State) -> HashSet<&str> {
+    state
+        .bookmark_folders
+        .iter()
+        .chain(state.bookmarks.iter().map(|link| &link.folder))
+        .map(String::as_str)
+        .filter(|path| !path.is_empty())
+        .collect()
+}
+
+fn folders(state: &State) -> BTreeSet<FolderPath> {
+    let mut result = BTreeSet::new();
+    for path in distinct_folder_paths(state) {
+        let parts = bookmark_path(path);
+        for depth in 1..=parts.len() {
+            result.insert(parts[..depth].to_vec());
+        }
+    }
+    result
+}
+
+fn child_folders(state: &State, parent: &[String]) -> Vec<String> {
+    let mut children = BTreeSet::new();
+    for path in distinct_folder_paths(state) {
+        let parts = bookmark_path(path);
+        if parts.starts_with(parent) {
+            if let Some(child) = parts.into_iter().nth(parent.len()) {
+                children.insert(child);
+            }
+        }
+    }
+    children.into_iter().collect()
+}
+
+fn choose<T: Clone>(hwnd: HWND, title: &str, choices: &[(&str, T)]) -> Option<T> {
+    let labels: Vec<_> = choices
+        .iter()
+        .map(|(label, _)| String::from(*label))
+        .collect();
+    pick(hwnd, title, &labels).and_then(|index| choices.get(index).map(|(_, item)| item.clone()))
+}
+
+fn paged_pick<T: Clone>(
+    hwnd: HWND,
+    title: &str,
+    commands: &[(&str, T)],
+    items: &[T],
+    label: impl Fn(&T) -> String,
+) -> Option<T> {
+    pick_paged_rows(
+        hwnd,
+        title,
+        commands,
+        items.len(),
+        |index| label(&items[index]),
+        |index| items[index].clone(),
+    )
+}
+
+fn pick_paged_rows<T: Clone>(
+    hwnd: HWND,
+    title: &str,
+    commands: &[(&str, T)],
+    item_count: usize,
+    label: impl Fn(usize) -> String,
+    select: impl FnOnce(usize) -> T,
+) -> Option<T> {
+    let pages = item_count.div_ceil(PAGE_SIZE).max(1);
+    let mut page = 0;
+    loop {
+        let start = page * PAGE_SIZE;
+        let end = (start + PAGE_SIZE).min(item_count);
+        let mut rows = Vec::with_capacity(commands.len() + end - start + 2);
+        rows.extend(commands.iter().map(|(name, _)| String::from(*name)));
+        rows.extend((start..end).map(&label));
+        let previous = rows.len();
+        if page > 0 {
+            rows.push(format!("Previous page ({}/{pages})", page));
+        }
+        let next = rows.len();
+        if page + 1 < pages {
+            rows.push(format!("Next page ({}/{pages})", page + 2));
+        }
+        let selected = pick(hwnd, title, &rows)?;
+        if selected < commands.len() {
+            return Some(commands[selected].1.clone());
+        }
+        if selected < previous {
+            return Some(select(start + selected - commands.len()));
+        }
+        if selected == previous && page > 0 {
+            page -= 1;
+        } else if selected == next && page + 1 < pages {
+            page += 1;
+        } else {
+            return None;
+        }
+    }
+}
+
+fn prompt_name(hwnd: HWND, title: &str, initial: &str) -> Option<String> {
+    let name = ask(hwnd, title, "Folder name", initial)?;
+    let name = name.trim();
+    if name.is_empty() || name.chars().any(char::is_control) {
+        info(hwnd, title, "Enter a folder name.");
+        return None;
+    }
+    Some(name.to_owned())
+}
+
+#[derive(Clone)]
+enum FolderChoice {
+    Create,
+    Existing(FolderPath),
+}
+
+fn choose_folder(hwnd: HWND, state: &State, selected: &str) -> Option<String> {
+    let current = bookmark_path(selected);
+    let mut items = vec![
+        FolderChoice::Existing(current.clone()),
+        FolderChoice::Create,
+    ];
+    if !current.is_empty() {
+        items.push(FolderChoice::Existing(Vec::new()));
+    }
+    items.extend(
+        folders(state)
+            .into_iter()
+            .filter(|path| *path != current)
+            .map(FolderChoice::Existing),
+    );
+    match paged_pick(
+        hwnd,
+        "Save bookmark to",
+        &[],
+        &items,
+        |choice| match choice {
+            FolderChoice::Existing(folder) if folder.is_empty() => String::from("Bookmarks"),
+            FolderChoice::Existing(folder) => folder_name(folder),
+            FolderChoice::Create => String::from("New folder…"),
+        },
+    )? {
+        FolderChoice::Create => {
+            let mut folder = current;
+            folder.push(prompt_name(hwnd, "New bookmark folder", "")?);
+            Some(bookmark_folder_path(&folder))
+        }
+        FolderChoice::Existing(folder) => Some(bookmark_folder_path(&folder)),
+    }
+}
+
+fn bookmark_current(hwnd: HWND, state: &mut State, wid: u64) -> Option<u64> {
+    let tab = state
+        .session
+        .window(wid)
+        .and_then(|win| state.session.tab(win.active))?;
+    let Some(url) = web_url(&tab.url) else {
+        info(
+            hwnd,
+            "Bookmark this page",
+            "Open an HTTP or HTTPS page without sign-in codes or credentials to bookmark it.",
+        );
+        return None;
+    };
+    if let Some(index) = state.bookmarks.iter().position(|entry| entry.url == url) {
+        return edit_existing_bookmark(hwnd, state, wid, index);
+    }
+    let bookmark = Link {
+        url,
+        title: tab.title.clone(),
+        ..Default::default()
+    };
+    edit_bookmark(hwnd, state, None, bookmark, false);
+    None
+}
+
+fn bookmark_group(hwnd: HWND, state: &mut State, wid: u64) {
+    let Some(window) = state.session.window(wid) else {
+        return;
+    };
+    let group = window
+        .tabs
+        .iter()
+        .find(|tab| tab.id == window.active)
+        .and_then(|tab| tab.group);
+    let Some(group) = window
+        .groups
+        .iter()
+        .find(|candidate| Some(candidate.id) == group)
+    else {
+        info(
+            hwnd,
+            "Bookmark tab group",
+            "Select a tab in the group you want to bookmark.",
+        );
+        return;
+    };
+    let mut seen = HashSet::new();
+    let pages: Vec<_> = window
+        .tabs
+        .iter()
+        .filter(|tab| tab.group == Some(group.id))
+        .filter_map(|tab| web_url(&tab.url).map(|url| (url, label(tab.title.trim(), 512))))
+        .filter(|(url, _)| seen.insert(url.clone()))
+        .collect();
+    if pages.is_empty() {
+        info(
+            hwnd,
+            "Bookmark tab group",
+            "This group has no web pages to bookmark without sign-in codes or credentials.",
+        );
+        return;
+    }
+    let Some(folder) = prompt_name(hwnd, "Bookmark tab group", &group.name) else {
+        return;
+    };
+    let folder = bookmark_folder_path(&[folder]);
+    let timestamp = now();
+    let existing: HashSet<_> = state
+        .bookmarks
+        .iter()
+        .filter(|link| link.folder == folder)
+        .map(|link| link.url.as_str())
+        .collect();
+    let links: Vec<_> = pages
+        .into_iter()
+        .filter(|(url, _)| !existing.contains(url.as_str()))
+        .map(|(url, title)| Link {
+            url,
+            title,
+            folder: folder.clone(),
+            timestamp,
+        })
+        .collect();
+    let count = links.len();
+    state.bookmarks.extend(links);
+    remember_folder(state, &folder);
+    if count == 0 {
+        info(
+            hwnd,
+            "Bookmark tab group",
+            "These pages are already in the selected folder.",
+        );
+    } else {
+        info(
+            hwnd,
+            "Bookmark tab group",
+            &format!("{count} new bookmarks saved."),
+        );
+    }
+}
+
+fn remember_folder(state: &mut State, path: &str) {
+    if !path.is_empty() && !state.bookmark_folders.iter().any(|folder| folder == path) {
+        state.bookmark_folders.push(path.to_owned());
+    }
+}
+
+fn edit_bookmark(
+    hwnd: HWND,
+    state: &mut State,
+    index: Option<usize>,
+    mut link: Link,
+    edit_url: bool,
+) {
+    let dialog_title = if index.is_some() {
+        "Edit bookmark"
+    } else {
+        "New bookmark"
+    };
+    if edit_url {
+        let Some(input) = ask(hwnd, dialog_title, "Web address", &link.url) else {
+            return;
+        };
+        let Some(url) = web_url(&input) else {
+            info(
+                hwnd,
+                dialog_title,
+                "Enter an HTTP or HTTPS address without credentials or sign-in codes.",
+            );
+            return;
+        };
+        link.url = url;
+    }
+    let Some(title) = ask(hwnd, dialog_title, "Name", &link.title) else {
+        return;
+    };
+    link.title = label(title.trim(), 512);
+    let Some(folder) = choose_folder(hwnd, state, &link.folder) else {
+        return;
+    };
+    if state.bookmarks.iter().enumerate().any(|(existing, other)| {
+        Some(existing) != index && other.folder == folder && other.url == link.url
+    }) {
+        info(
+            hwnd,
+            dialog_title,
+            "This address is already bookmarked in that folder.",
+        );
+        return;
+    }
+    remember_folder(state, &folder);
+    link.folder = folder;
+    if let Some(index) = index {
+        state.bookmarks[index] = link;
+    } else {
+        link.timestamp = now();
+        state.bookmarks.push(link);
+    }
+}
+
+#[derive(Clone)]
+enum BookmarkChoice {
+    Add,
+    NewFolder,
+    Search,
+    Parent,
+    OpenAll,
+    RenameFolder,
+    DeleteFolder,
+    Folder(FolderPath),
+    Link(usize),
+}
+
+fn bookmarks(hwnd: HWND, state: &mut State, wid: u64) -> Option<u64> {
+    use BookmarkChoice::*;
+    let mut folder = FolderPath::new();
+    let mut query = String::new();
+    loop {
+        let folder_key = bookmark_folder_path(&folder);
+        let searching = !query.is_empty();
+        let mut commands = vec![
+            ("Add bookmark…", Add),
+            ("New folder…", NewFolder),
+            ("Search bookmarks…", Search),
+        ];
+        if searching {
+            commands.insert(0, ("Back to bookmarks", Parent));
+        } else if !folder.is_empty() {
+            commands.insert(0, ("Up one folder", Parent));
+            commands.extend([
+                ("Open all bookmarks", OpenAll),
+                ("Rename folder…", RenameFolder),
+                ("Delete folder…", DeleteFolder),
+            ]);
+        }
+        let children = if searching {
+            Vec::new()
+        } else {
+            child_folders(state, &folder)
+        };
+        let links = if searching {
+            matching_links(&state.bookmarks, query_matcher(&query))
+        } else {
+            matching_links(&state.bookmarks, |link| link.folder == folder_key)
+        };
+        let title = if searching {
+            format!("Bookmark results for {}", label(&query, 80))
+        } else if folder.is_empty() {
+            String::from("Bookmarks")
+        } else {
+            folder_name(&folder)
+        };
+        match pick_paged_rows(
+            hwnd,
+            &title,
+            &commands,
+            children.len() + links.len(),
+            |index| {
+                if let Some(child) = children.get(index) {
+                    format!("Folder  ·  {}", folder_name(std::slice::from_ref(child)))
+                } else {
+                    let link = &state.bookmarks[links[index - children.len()]];
+                    let page = title_or_url(&link.title, &link.url);
+                    if searching && !link.folder.is_empty() {
+                        format!("{page}  ·  {}", folder_name(&bookmark_path(&link.folder)))
+                    } else {
+                        page
+                    }
+                }
+            },
+            |index| {
+                if let Some(child) = children.get(index) {
+                    let mut path = folder.clone();
+                    path.push(child.clone());
+                    Folder(path)
+                } else {
+                    Link(links[index - children.len()])
+                }
+            },
+        )? {
+            Add => edit_bookmark(
+                hwnd,
+                state,
+                None,
+                model::Link {
+                    folder: folder_key,
+                    ..Default::default()
+                },
+                true,
+            ),
+            NewFolder => {
+                if let Some(name) = prompt_name(hwnd, "New bookmark folder", "") {
+                    let mut path = folder.clone();
+                    path.push(name);
+                    if folders(state).contains(&path) {
+                        info(hwnd, "New bookmark folder", "This folder already exists.");
+                    } else {
+                        remember_folder(state, &bookmark_folder_path(&path));
+                        folder = path;
+                        query.clear();
+                    }
+                }
+            }
+            Search => {
+                if let Some(text) =
+                    ask(hwnd, "Search bookmarks", "Name, address, or folder", &query)
+                {
+                    query = text.trim().to_lowercase();
+                }
+            }
+            Parent if !query.is_empty() => query.clear(),
+            Parent => {
+                folder.pop();
+            }
+            Folder(path) => folder = path,
+            Link(index) => {
+                if let Some(id) = edit_existing_bookmark(hwnd, state, wid, index) {
+                    return Some(id);
+                }
+            }
+            OpenAll => {
+                if let Some(id) = open_folder(hwnd, state, wid, &folder_key) {
+                    return Some(id);
+                }
+            }
+            RenameFolder => {
+                if let Some(path) = rename_folder(hwnd, state, &folder) {
+                    folder = path;
+                }
+            }
+            DeleteFolder => {
+                if confirm(
+                    hwnd,
+                    "Delete bookmark folder",
+                    "Delete this folder and its bookmarks and subfolders?",
+                ) {
+                    state
+                        .bookmarks
+                        .retain(|link| !inside(&link.folder, &folder_key));
+                    state
+                        .bookmark_folders
+                        .retain(|path| !inside(path, &folder_key));
+                    folder.pop();
+                }
+            }
+        }
+    }
+}
+
+fn inside(path: &str, parent: &str) -> bool {
+    path == parent
+        || path
+            .strip_prefix(parent)
+            .is_some_and(|suffix| suffix.starts_with('/'))
+}
+
+fn rename_folder(hwnd: HWND, state: &mut State, folder: &[String]) -> Option<FolderPath> {
+    let (old_name, parents) = folder.split_last()?;
+    let name = prompt_name(hwnd, "Rename bookmark folder", old_name)?;
+    if &name == old_name {
+        return None;
+    }
+    let mut new = parents.to_vec();
+    new.push(name);
+    if folders(state).contains(&new) {
+        info(
+            hwnd,
+            "Rename bookmark folder",
+            "A folder with that name already exists.",
+        );
+        return None;
+    }
+    let old_path = bookmark_folder_path(folder);
+    let new_path = bookmark_folder_path(&new);
+    for path in state
+        .bookmark_folders
+        .iter_mut()
+        .chain(state.bookmarks.iter_mut().map(|link| &mut link.folder))
+    {
+        if inside(path, &old_path) {
+            *path = format!("{new_path}{}", &path[old_path.len()..]);
+        }
+    }
+    Some(new)
+}
+
+fn open_folder(hwnd: HWND, state: &mut State, wid: u64, path: &str) -> Option<u64> {
+    state.session.window(wid)?;
+    let mut seen = HashSet::new();
+    let urls: Vec<_> = state
+        .bookmarks
+        .iter()
+        .filter(|link| inside(&link.folder, path))
+        .filter_map(|link| web_url(&link.url))
+        .filter(|url| seen.insert(url.clone()))
+        .collect();
+    if urls.is_empty() {
+        info(
+            hwnd,
+            "Open bookmark folder",
+            "This folder has no web pages to open.",
+        );
+        return None;
+    }
+    if urls.len() > 15
+        && !confirm(
+            hwnd,
+            "Open bookmark folder",
+            &format!("Open {} bookmarks in new tabs?", urls.len()),
+        )
+    {
+        return None;
+    }
+    let ids = state.session.alloc_many(urls.len());
+    let first = *ids.first()?;
+    let window = state.session.window_mut(wid)?;
+    let workspace = window.workspace.clone();
+    window
+        .tabs
+        .extend(ids.into_iter().zip(urls).map(|(id, url)| Tab {
+            id,
+            url,
+            workspace: workspace.clone(),
+            ..Tab::default()
+        }));
+    state.session.select(first);
+    Some(first)
+}
+
+#[derive(Clone)]
+enum BookmarkCommand {
+    Open,
+    Edit,
+    Delete,
+}
+
+fn edit_existing_bookmark(hwnd: HWND, state: &mut State, wid: u64, index: usize) -> Option<u64> {
+    use BookmarkCommand::*;
+    let bookmark = state.bookmarks[index].clone();
+    let label = title_or_url(&bookmark.title, &bookmark.url);
+    match choose(
+        hwnd,
+        &label,
+        &[
+            ("Open in new tab", Open),
+            ("Edit bookmark…", Edit),
+            ("Delete bookmark", Delete),
+        ],
+    )? {
+        Open => open_link(state, wid, &bookmark.url),
+        Edit => {
+            edit_bookmark(hwnd, state, Some(index), bookmark, true);
+            None
+        }
+        Delete => {
+            if confirm(hwnd, "Delete bookmark", &format!("Delete {label}?")) {
+                state.bookmarks.remove(index);
+            }
+            None
+        }
+    }
+}
+
+fn matching_links(links: &[Link], mut matches: impl FnMut(&Link) -> bool) -> Vec<usize> {
+    links
+        .iter()
+        .enumerate()
+        .filter_map(|(index, link)| matches(link).then_some(index))
+        .collect()
+}
+
+fn query_matcher(query: &str) -> impl FnMut(&Link) -> bool + '_ {
+    let tokens: Vec<_> = query.split_whitespace().collect();
+    let mut search_text = String::new();
+    move |link| {
+        if tokens.is_empty() {
+            return true;
+        }
+
+        search_text.clear();
+        search_text.push_str(&link.title);
+        search_text.push('\n');
+        search_text.push_str(&link.url);
+        search_text.push('\n');
+        if link.folder.contains('\\') {
+            search_text.push_str(&bookmark_path(&link.folder).join(" "));
+        } else {
+            for (index, part) in link.folder.split('/').enumerate() {
+                if index > 0 {
+                    search_text.push(' ');
+                }
+                search_text.push_str(part);
+            }
+        }
+
+        let lowercase;
+        let searchable = if search_text.is_ascii() {
+            search_text.make_ascii_lowercase();
+            search_text.as_str()
+        } else {
+            lowercase = search_text.to_lowercase();
+            lowercase.as_str()
+        };
+        tokens.iter().all(|token| searchable.contains(token))
+    }
+}
+
+fn open_link(state: &mut State, wid: u64, url: &str) -> Option<u64> {
+    state.session.window(wid)?;
+    let address = web_url(url)?;
+    Some(state.session.new_tab(wid, address, true))
+}
+
+#[derive(Clone)]
+enum HistoryChoice {
+    Search,
+    Recent,
+    Clear,
+    Link(usize),
+}
+
+fn history(hwnd: HWND, state: &mut State, wid: u64) -> Option<u64> {
+    use HistoryChoice::*;
+    let mut query = String::new();
+    loop {
+        let mut entries: Vec<_> = if query.is_empty() {
+            (0..state.history.len()).collect()
+        } else {
+            matching_links(&state.history, query_matcher(&query))
+        };
+        entries.sort_unstable_by_key(|&index| Reverse((state.history[index].timestamp, index)));
+        let mut commands = vec![("Search history…", Search)];
+        let title = if query.is_empty() {
+            "Recently visited pages".to_owned()
+        } else {
+            commands.insert(0, ("Show recent visits", Recent));
+            format!("History results for {}", label(&query, 80))
+        };
+        if !state.history.is_empty() {
+            commands.push(("Clear browsing history…", Clear));
+        }
+        match pick_paged_rows(
+            hwnd,
+            &title,
+            &commands,
+            entries.len(),
+            |index| {
+                let entry = &state.history[entries[index]];
+                title_or_url(&entry.title, &entry.url)
+            },
+            |index| Link(entries[index]),
+        )? {
+            Search => {
+                if let Some(text) = ask(hwnd, "Search history", "Page name or address", &query) {
+                    query = text.trim().to_lowercase();
+                }
+            }
+            Recent => query.clear(),
+            Clear => {
+                if confirm(
+                    hwnd,
+                    "Clear browsing history",
+                    "Delete all entries from browsing history?",
+                ) {
+                    state.history = Vec::new();
+                    query.clear();
+                }
+            }
+            Link(index) => {
+                if let Some(item) = choose(
+                    hwnd,
+                    "History entry",
+                    &[("Open in new tab", true), ("Remove from history", false)],
+                ) {
+                    if item {
+                        let url = state.history[index].url.clone();
+                        return open_link(state, wid, &url);
+                    }
+                    state.history.remove(index);
+                }
+            }
+        }
+    }
+}
+
+fn search_tabs(hwnd: HWND, state: &mut State) -> Option<u64> {
+    let mut query = String::new();
+    loop {
+        query = ask(
+            hwnd,
+            "Search tabs",
+            "Name, address, or workspace. Leave blank to show all open tabs.",
+            &query,
+        )?;
+        let matches = state.session.search_tabs(query.trim());
+        if matches.is_empty() {
+            info(hwnd, "Search tabs", "No open tabs match your search.");
+            continue;
+        }
+        let window_ids: Vec<_> = state
+            .session
+            .windows
+            .iter()
+            .map(|window| window.id)
+            .collect();
+        let selected = paged_pick(hwnd, "Open tabs", &[], &matches, |(wid, tab)| {
+            let description = tab_label(tab);
+            if window_ids.len() > 1 {
+                if let Some(index) = window_ids.iter().position(|id| id == wid) {
+                    return format!("{description}  ·  Window {}", index + 1);
+                }
+            }
+            description
+        })?;
+        let id = selected.1.id;
+        state.session.select(id);
+        return Some(id);
+    }
+}
+
+fn tab_label(tab: &Tab) -> String {
+    let mut description = title_or_url(&tab.title, &tab.url);
+    if !tab.workspace.is_empty() {
+        description.push_str("  ·  ");
+        description.push_str(&label(&tab.workspace, 70));
+    }
+    if tab.pinned {
+        description.push_str("  ·  Pinned");
+    }
+    description
+}
+
+#[derive(Clone)]
+enum DuplicateChoice {
+    Group(usize),
+    CloseAll,
+    Switch(u64),
+    CloseGroup,
+}
+
+fn duplicates(hwnd: HWND, state: &mut State, wid: u64) -> Option<u64> {
+    use DuplicateChoice::*;
+    let active = state.session.window(wid)?.active;
+    loop {
+        let mut groups = state.session.duplicates(wid);
+        if groups.is_empty() {
+            info(hwnd, "Duplicate tabs", "This window has no duplicate tabs.");
+            return None;
+        }
+        for group in &mut groups {
+            group.sort_by_key(|&id| {
+                (
+                    id != active,
+                    !state.session.tab(id).is_some_and(|tab| tab.pinned),
+                )
+            });
+        }
+        let items: Vec<_> = (0..groups.len()).map(Group).collect();
+        let choice = paged_pick(
+            hwnd,
+            "Duplicate tabs",
+            &[("Close all extra copies…", CloseAll)],
+            &items,
+            |item| {
+                let Group(index) = item else {
+                    return String::new();
+                };
+                let group = &groups[*index];
+                let tab = group.first().and_then(|&id| state.session.tab(id));
+                format!(
+                    "{} copies  ·  {}",
+                    group.len(),
+                    tab.map_or_else(String::new, tab_label)
+                )
+            },
+        )?;
+        let mut close = Vec::new();
+        match choice {
+            Group(index) => {
+                let group = &groups[index];
+                let copies: Vec<_> = group.iter().copied().map(Switch).collect();
+                match paged_pick(
+                    hwnd,
+                    "Copies of this tab",
+                    &[("Close extra copies…", CloseGroup)],
+                    &copies,
+                    |item| {
+                        let Switch(id) = item else {
+                            return String::new();
+                        };
+                        let label = state.session.tab(*id).map_or_else(String::new, tab_label);
+                        if Some(id) == group.first() {
+                            format!("{label}  ·  Keep this copy")
+                        } else {
+                            label
+                        }
+                    },
+                ) {
+                    Some(Switch(id)) => {
+                        state.session.select(id);
+                        return Some(id);
+                    }
+                    Some(CloseGroup) => close.extend(group.iter().skip(1).copied()),
+                    _ => {}
+                }
+            }
+            CloseAll => close.extend(
+                groups
+                    .iter()
+                    .flat_map(|group| group.iter().skip(1).copied()),
+            ),
+            _ => {}
+        }
+        if close.is_empty() {
+            continue;
+        }
+        let prompt = format!(
+            "Close {} extra copies? Each page will stay open in one tab.",
+            close.len()
+        );
+        if confirm(hwnd, "Close duplicate tabs", &prompt) {
+            for id in close {
+                state.session.close_tab(id);
+            }
+            return None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn child_folders_include_implicit_parents_and_saved_empty_folders() {
+        let state = State {
+            bookmark_folders: vec!["Work/Empty".into(), "Other/Work".into()],
+            bookmarks: vec![
+                Link {
+                    folder: r"Work/Design\/Research/Deep".into(),
+                    ..Default::default()
+                },
+                Link {
+                    folder: r"Work/Design\/Research/Archive".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        assert_eq!(
+            child_folders(&state, &[]),
+            vec![String::from("Other"), String::from("Work")]
+        );
+        assert_eq!(
+            child_folders(&state, &["Work".into()]),
+            vec![String::from("Design/Research"), String::from("Empty")]
+        );
+    }
+
+    #[test]
+    fn library_search_matches_decoded_folders_and_unicode_across_entries() {
+        let ascii = Link {
+            title: "Release Notes".into(),
+            url: "https://example.test/Rust".into(),
+            folder: "Work/Reference".into(),
+            ..Default::default()
+        };
+        let unicode = Link {
+            title: "ΟΣ".into(),
+            url: "https://example.test/Other".into(),
+            folder: r"Engineering\/Research/\0/Drive\\Tools".into(),
+            ..Default::default()
+        };
+
+        assert!(query_matcher("release  rust reference")(&ascii));
+        assert!(!query_matcher("work/reference")(&ascii));
+
+        let mut matches = query_matcher(r"ος other engineering/research drive\tools");
+        assert!(!matches(&ascii));
+        assert!(matches(&unicode));
+        assert!(!matches(&ascii));
+        assert!(!query_matcher("οσ")(&unicode));
+    }
+}

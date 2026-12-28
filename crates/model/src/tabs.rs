@@ -1,0 +1,1237 @@
+use crate::navigation::credentials::redact_archived_tab;
+use crate::{Group, Session, Tab, Window};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use url::Url;
+
+const CLOSED_BUDGET: ArchiveSize = ArchiveSize {
+    tabs: 1_024,
+    bytes: 8 * 1024 * 1024,
+};
+
+impl Window {
+    /// The tabs in this workspace, showing one representative for each collapsed group.
+    pub fn visible(&self) -> Vec<&Tab> {
+        let collapsed: HashSet<_> = self
+            .groups
+            .iter()
+            .filter(|group| group.collapsed)
+            .map(|group| group.id)
+            .collect();
+        let active = self.active_tab();
+        let mut displayed_groups = HashSet::new();
+        self.tabs
+            .iter()
+            .filter(|tab| tab.workspace == self.workspace)
+            .filter_map(|tab| {
+                let Some(group) = tab.group.filter(|id| collapsed.contains(id)) else {
+                    return Some(tab);
+                };
+                displayed_groups.insert(group).then(|| {
+                    active
+                        .filter(|active| active.group == Some(group))
+                        .unwrap_or(tab)
+                })
+            })
+            .collect()
+    }
+
+    pub fn active_tab(&self) -> Option<&Tab> {
+        self.tabs
+            .iter()
+            .find(|tab| tab.id == self.active && tab.workspace == self.workspace)
+    }
+
+    pub fn workspaces(&self) -> BTreeSet<&str> {
+        self.tabs
+            .iter()
+            .map(|tab| tab.workspace.as_str())
+            .chain(["", self.workspace.as_str()])
+            .collect()
+    }
+
+    fn select_tab(&mut self, id: u64) {
+        let Some(tab) = self.tabs.iter().find(|tab| tab.id == id) else {
+            return;
+        };
+        if self.split == Some(id) {
+            self.split = Some(self.active);
+        }
+        self.active = id;
+        self.workspace.clone_from(&tab.workspace);
+        self.validate_split();
+    }
+
+    fn validate_split(&mut self) {
+        self.split = self.split.filter(|&id| {
+            self.active != 0
+                && self.active != id
+                && self
+                    .tabs
+                    .iter()
+                    .any(|tab| tab.id == id && tab.workspace == self.workspace)
+        });
+    }
+
+    fn insert_tab(&mut self, index: usize, tab: Tab) {
+        let pinned_count = self.tabs.iter().take_while(|tab| tab.pinned).count();
+        let index = if tab.pinned {
+            index.min(pinned_count)
+        } else {
+            index.clamp(pinned_count, self.tabs.len())
+        };
+        self.tabs.insert(index, tab);
+    }
+
+    fn remove_tab(&mut self, index: usize) -> Tab {
+        let removed = self.tabs.remove(index);
+        shrink_sparse(&mut self.tabs);
+        if self.active == removed.id {
+            self.select_neighbor(index);
+        }
+        self.validate_split();
+        removed
+    }
+
+    fn select_neighbor(&mut self, index: usize) {
+        let right = self.tabs[index..].iter();
+        let left = self.tabs[..index].iter().rev();
+        let neighbor = right
+            .clone()
+            .chain(left.clone())
+            .find(|tab| tab.workspace == self.workspace)
+            .or_else(|| right.chain(left).next());
+        self.active = neighbor.map_or(0, |tab| tab.id);
+        if let Some(tab) = neighbor {
+            self.workspace.clone_from(&tab.workspace);
+        }
+    }
+
+    fn place_after_group(&mut self, index: usize, group: u64) -> bool {
+        let tab = &self.tabs[index];
+        let Some(last) = self.tabs.iter().rposition(|member| {
+            member.id != tab.id
+                && member.group == Some(group)
+                && member.pinned == tab.pinned
+                && member.workspace == tab.workspace
+        }) else {
+            return false;
+        };
+        let tab = self.tabs.remove(index);
+        self.tabs.insert(last + usize::from(last < index), tab);
+        true
+    }
+}
+
+impl Session {
+    pub fn alloc(&mut self) -> u64 {
+        let mut next = self.next_id;
+        let id = next_free(&mut next, |id| self.ids().any(|occupied| occupied == id));
+        self.next_id = next;
+        id
+    }
+
+    pub fn alloc_many(&mut self, count: usize) -> Vec<u64> {
+        let mut occupied: HashSet<_> = self.ids().collect();
+        (0..count)
+            .map(|_| {
+                let id = next_free(&mut self.next_id, |id| occupied.contains(&id));
+                occupied.insert(id);
+                id
+            })
+            .collect()
+    }
+
+    fn ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.windows
+            .iter()
+            .chain(&self.closed_windows)
+            .flat_map(window_ids)
+            .chain(self.closed.iter().map(|tab| tab.id))
+    }
+
+    pub fn new_window(&mut self, url: String) -> u64 {
+        let id = self.alloc();
+        self.windows.push(Window {
+            id,
+            ..Window::default()
+        });
+        self.new_tab(id, url, true);
+        id
+    }
+
+    pub fn new_tab(&mut self, wid: u64, url: String, activate: bool) -> u64 {
+        let Some(window) = self.window(wid) else {
+            return 0;
+        };
+        let workspace = window.workspace.clone();
+        let id = self.alloc();
+        let window = self.window_mut(wid).expect("window exists");
+        window.tabs.push(Tab {
+            id,
+            url,
+            workspace,
+            ..Tab::default()
+        });
+        if activate || window.active == 0 {
+            window.select_tab(id);
+        }
+        id
+    }
+
+    pub fn window(&self, wid: u64) -> Option<&Window> {
+        self.windows.iter().find(|window| window.id == wid)
+    }
+
+    pub fn window_mut(&mut self, wid: u64) -> Option<&mut Window> {
+        self.windows.iter_mut().find(|window| window.id == wid)
+    }
+
+    pub fn tab(&self, id: u64) -> Option<&Tab> {
+        self.windows
+            .iter()
+            .flat_map(|window| &window.tabs)
+            .find(|tab| tab.id == id)
+    }
+
+    pub fn tab_mut(&mut self, id: u64) -> Option<&mut Tab> {
+        self.windows
+            .iter_mut()
+            .flat_map(|window| &mut window.tabs)
+            .find(|tab| tab.id == id)
+    }
+
+    pub fn window_for_tab(&self, id: u64) -> Option<u64> {
+        self.tab_location(id)
+            .map(|(window, _)| self.windows[window].id)
+    }
+
+    pub fn select(&mut self, id: u64) {
+        if let Some((window, _)) = self.tab_location(id) {
+            self.windows[window].select_tab(id);
+        }
+    }
+
+    pub fn cycle(&mut self, wid: u64, forward: bool) -> Option<u64> {
+        let window = self.window_mut(wid)?;
+        let visible = window.visible();
+        let id = match visible.iter().position(|tab| tab.id == window.active) {
+            Some(index) if forward => visible[(index + 1) % visible.len()].id,
+            Some(index) => visible[(index + visible.len() - 1) % visible.len()].id,
+            None if forward => visible.first()?.id,
+            None => visible.last()?.id,
+        };
+        window.select_tab(id);
+        Some(id)
+    }
+
+    pub fn close_tab(&mut self, id: u64) {
+        let Some((window_index, tab_index)) = self.tab_location(id) else {
+            return;
+        };
+        if self.windows[window_index].tabs.len() == 1 {
+            let mut window = self.windows.remove(window_index);
+            shrink_sparse(&mut self.windows);
+            // The final tab can be restored from either recently closed command.
+            redact_archived_tab(&mut window.tabs[0]);
+            let combined = ArchiveSize::tab(&window.tabs[0]).plus(ArchiveSize::window(&window));
+            if CLOSED_BUDGET.fits(combined) {
+                window.tabs.shrink_to_fit();
+                self.closed.push(window.tabs[0].clone());
+                self.closed_windows.push(window);
+            }
+            self.trim_closed_history(true);
+        } else {
+            let mut tab = self.windows[window_index].remove_tab(tab_index);
+            redact_archived_tab(&mut tab);
+            self.closed.push(tab);
+            self.trim_closed_history(false);
+        }
+    }
+
+    pub fn close_window(&mut self, wid: u64) {
+        if let Some(index) = self.windows.iter().position(|window| window.id == wid) {
+            let mut window = self.windows.remove(index);
+            shrink_sparse(&mut self.windows);
+            window.tabs.iter_mut().for_each(redact_archived_tab);
+            if CLOSED_BUDGET.fits(ArchiveSize::window(&window)) {
+                window.tabs.shrink_to_fit();
+                window.groups.shrink_to_fit();
+            }
+            self.closed_windows.push(window);
+            self.trim_closed_history(true);
+        }
+    }
+
+    /// Keep the most recent recoverable entries within the shared archive budget.
+    pub fn trim_closed(&mut self) {
+        self.trim_closed_history(true);
+    }
+
+    fn trim_closed_history(&mut self, mut window_first: bool) {
+        let mut remaining = CLOSED_BUDGET;
+        // A single stack needs neither a mirror index nor a retention bitmap.
+        // Walk newest first and keep looking past oversized entries.
+        if self.closed_windows.is_empty() {
+            let mut write = self.closed.len();
+            for read in (0..self.closed.len()).rev() {
+                if remaining.reserve(ArchiveSize::tab(&self.closed[read])) {
+                    write -= 1;
+                    if read != write {
+                        self.closed.swap(read, write);
+                    }
+                }
+            }
+            self.closed.drain(..write);
+            shrink_sparse(&mut self.closed);
+            return;
+        }
+        let fits = self
+            .closed
+            .iter()
+            .map(ArchiveSize::tab)
+            .chain(self.closed_windows.iter().map(ArchiveSize::window))
+            .all(|size| remaining.reserve(size));
+        if fits {
+            return;
+        }
+
+        let mut tab_mirrors = vec![None; self.closed.len()];
+        let mut window_mirrors = vec![None; self.closed_windows.len()];
+        let tab_indexes: HashMap<_, _> = self
+            .closed
+            .iter()
+            .enumerate()
+            .map(|(index, tab)| (tab.id, index))
+            .collect();
+        for (window_index, window) in self.closed_windows.iter().enumerate() {
+            if let Some(tab_index) = sole_tab_id(window)
+                .and_then(|id| tab_indexes.get(&id).copied())
+                .filter(|&index| {
+                    self.closed[index] == window.tabs[0] && tab_mirrors[index].is_none()
+                })
+            {
+                window_mirrors[window_index] = Some(tab_index);
+                tab_mirrors[tab_index] = Some(window_index);
+            }
+        }
+
+        let mut tabs = (0..self.closed.len()).rev().map(ClosedEntry::Tab);
+        let mut windows = (0..self.closed_windows.len())
+            .rev()
+            .map(ClosedEntry::Window);
+        let mut keep_tabs = vec![None; self.closed.len()];
+        let mut keep_windows = vec![None; self.closed_windows.len()];
+        remaining = CLOSED_BUDGET;
+        // The stacks have independent order. Alternate their newest remaining entries
+        // so a long run of one kind can still leave room for the other kind.
+        while let Some(entry) = if window_first {
+            windows.next().or_else(|| tabs.next())
+        } else {
+            tabs.next().or_else(|| windows.next())
+        } {
+            window_first = !window_first;
+            let (tab, window) = match entry {
+                ClosedEntry::Tab(index) if keep_tabs[index].is_none() => {
+                    (Some(index), tab_mirrors[index])
+                }
+                ClosedEntry::Window(index) if keep_windows[index].is_none() => {
+                    (window_mirrors[index], Some(index))
+                }
+                _ => continue,
+            };
+            let size = tab
+                .map_or_else(ArchiveSize::default, |index| {
+                    ArchiveSize::tab(&self.closed[index])
+                })
+                .plus(window.map_or_else(ArchiveSize::default, |index| {
+                    ArchiveSize::window(&self.closed_windows[index])
+                }));
+            let keep = remaining.reserve(size);
+            if let Some(index) = tab {
+                keep_tabs[index] = Some(keep);
+            }
+            if let Some(index) = window {
+                keep_windows[index] = Some(keep);
+            }
+        }
+        retain_archive(&mut self.closed, keep_tabs);
+        retain_archive(&mut self.closed_windows, keep_windows);
+    }
+
+    pub fn reopen(&mut self, wid: u64) -> Option<u64> {
+        self.window(wid)?;
+        let mut tab = self.closed.pop()?;
+        self.closed_windows
+            .retain(|window| sole_tab_id(window) != Some(tab.id));
+        shrink_sparse(&mut self.closed);
+        shrink_sparse(&mut self.closed_windows);
+        let window = self.window_mut(wid).expect("window exists");
+        tab.group = tab
+            .group
+            .filter(|id| window.groups.iter().any(|group| group.id == *id));
+        let id = tab.id;
+        reset_runtime(&mut tab);
+        window.insert_tab(window.tabs.len(), tab);
+        window.select_tab(id);
+        Some(id)
+    }
+
+    pub fn reopen_window(&mut self) -> Option<u64> {
+        let mut window = self.closed_windows.pop()?;
+        if let Some(id) = sole_tab_id(&window) {
+            self.closed.retain(|tab| tab.id != id);
+            shrink_sparse(&mut self.closed);
+        }
+        shrink_sparse(&mut self.closed_windows);
+        for tab in &mut window.tabs {
+            reset_runtime(tab);
+        }
+        let id = window.id;
+        self.windows.push(window);
+        Some(id)
+    }
+
+    pub fn close_right(&mut self, id: u64) {
+        self.close_neighbors(id, true);
+    }
+
+    pub fn close_others(&mut self, id: u64) {
+        self.close_neighbors(id, false);
+    }
+
+    fn close_neighbors(&mut self, id: u64, right_only: bool) {
+        let Some((window_index, tab_index)) = self.tab_location(id) else {
+            return;
+        };
+        let window = &mut self.windows[window_index];
+        let workspace = window.tabs[tab_index].workspace.clone();
+        let start = if right_only { tab_index + 1 } else { 0 };
+        let archived = self.closed.len();
+        let no_windows = self.closed_windows.is_empty();
+        let mut remaining = CLOSED_BUDGET;
+        let mut kept = 0;
+        let mut index = 0;
+        let mut selection = None;
+        window.tabs.retain_mut(|tab| {
+            let close = index >= start && tab.id != id && !tab.pinned && tab.workspace == workspace;
+            index += 1;
+            if close {
+                if window.active == tab.id {
+                    selection = Some(kept);
+                }
+                // The first closed neighbor is the next to reopen. Bound the
+                // new suffix eagerly when no window entries interleave with it.
+                redact_archived_tab(tab);
+                if !no_windows || remaining.reserve(ArchiveSize::tab(tab)) {
+                    self.closed.push(std::mem::take(tab));
+                }
+            } else {
+                kept += 1;
+            }
+            !close
+        });
+        if let Some(index) = selection {
+            window.select_neighbor(index);
+        }
+        if kept < index {
+            window.validate_split();
+            shrink_sparse(&mut window.tabs);
+            self.closed[archived..].reverse();
+            self.trim_closed_history(false);
+        }
+    }
+
+    pub fn duplicate(&mut self, id: u64) -> Option<u64> {
+        let (window_index, index) = self.tab_location(id)?;
+        let mut tab = self.windows[window_index].tabs[index].clone();
+        let id = self.alloc();
+        tab.id = id;
+        reset_runtime(&mut tab);
+        let window = &mut self.windows[window_index];
+        window.insert_tab(index + 1, tab);
+        window.select_tab(id);
+        Some(id)
+    }
+
+    pub fn toggle_pin(&mut self, id: u64) -> Option<bool> {
+        let (window, index) = self.tab_location(id)?;
+        let window = &mut self.windows[window];
+        let mut tab = window.tabs.remove(index);
+        tab.pinned = !tab.pinned;
+        let pinned = tab.pinned;
+        let boundary = window.tabs.iter().take_while(|tab| tab.pinned).count();
+        window.insert_tab(boundary, tab);
+        Some(pinned)
+    }
+
+    pub fn move_tab(&mut self, id: u64, dest_wid: u64, index: usize) {
+        let Some((source, tab_index)) = self.tab_location(id) else {
+            return;
+        };
+        let Some(dest) = self.windows.iter().position(|window| window.id == dest_wid) else {
+            return;
+        };
+        if source == dest {
+            let window = &mut self.windows[source];
+            let tab = window.tabs.remove(tab_index);
+            window.insert_tab(index, tab);
+            return;
+        }
+        let mut tab = self.windows[source].remove_tab(tab_index);
+        let dest = &mut self.windows[dest];
+        tab.group = None;
+        tab.workspace.clone_from(&dest.workspace);
+        dest.insert_tab(index, tab);
+        dest.select_tab(id);
+        if self.windows[source].tabs.is_empty() {
+            self.windows.remove(source);
+        }
+    }
+
+    pub fn detach(&mut self, id: u64) -> Option<u64> {
+        let (source, index) = self.tab_location(id)?;
+        if self.windows[source].tabs.len() == 1 {
+            return None;
+        }
+        let mut tab = self.windows[source].remove_tab(index);
+        let mut groups = Vec::new();
+        if let Some(mut group) = self.windows[source]
+            .groups
+            .iter()
+            .find(|group| Some(group.id) == tab.group)
+            .cloned()
+        {
+            group.id = self.alloc();
+            tab.group = Some(group.id);
+            groups.push(group);
+        } else {
+            tab.group = None;
+        }
+        let wid = self.alloc();
+        self.windows.push(Window {
+            id: wid,
+            workspace: tab.workspace.clone(),
+            tabs: vec![tab],
+            active: id,
+            groups,
+            ..Window::default()
+        });
+        Some(wid)
+    }
+
+    pub fn create_group(&mut self, id: u64, name: String, color: String) -> Option<u64> {
+        let (window, _) = self.tab_location(id)?;
+        let gid = self.alloc();
+        let window = &mut self.windows[window];
+        window.groups.push(Group {
+            id: gid,
+            name,
+            color,
+            collapsed: false,
+        });
+        self.set_group(id, Some(gid));
+        Some(gid)
+    }
+
+    pub fn set_group(&mut self, id: u64, group: Option<u64>) {
+        let Some((window, index)) = self.tab_location(id) else {
+            return;
+        };
+        let window = &mut self.windows[window];
+        let previous = window.tabs[index].group;
+        if previous != group
+            && (group.is_none() || window.groups.iter().any(|item| Some(item.id) == group))
+        {
+            window.tabs[index].group = group;
+            if group.is_some_and(|group| window.place_after_group(index, group)) {
+                return;
+            }
+            if let Some(previous) = previous {
+                window.place_after_group(index, previous);
+            }
+        }
+    }
+
+    pub fn toggle_group(&mut self, wid: u64, gid: u64) {
+        if let Some(group) = self
+            .window_mut(wid)
+            .and_then(|window| window.groups.iter_mut().find(|group| group.id == gid))
+        {
+            group.collapsed = !group.collapsed;
+        }
+    }
+
+    pub fn set_workspace(&mut self, wid: u64, workspace: String) {
+        let Some(window) = self.window_mut(wid) else {
+            return;
+        };
+        if window.workspace == workspace {
+            return;
+        }
+        window.active = window
+            .tabs
+            .iter()
+            .find(|tab| tab.workspace == workspace)
+            .map_or(0, |tab| tab.id);
+        window.workspace = workspace;
+        window.validate_split();
+    }
+
+    pub fn move_to_workspace(&mut self, id: u64, workspace: String) {
+        let Some((window, index)) = self.tab_location(id) else {
+            return;
+        };
+        let window = &mut self.windows[window];
+        window.tabs[index].workspace = workspace;
+        if window.active == id {
+            window.select_tab(id);
+        } else {
+            window.validate_split();
+        }
+    }
+
+    pub fn toggle_split(&mut self, wid: u64, id: u64) {
+        let Some(window) = self.window_mut(wid) else {
+            return;
+        };
+        if window.split == Some(id) || (window.active == id && window.split.is_some()) {
+            window.split = None;
+            return;
+        }
+        let candidate = if window.active == id {
+            window.visible().into_iter().find(|tab| tab.id != id)
+        } else {
+            window
+                .tabs
+                .iter()
+                .find(|tab| tab.id == id && tab.workspace == window.workspace)
+        };
+        if let Some(tab_id) = candidate.map(|tab| tab.id) {
+            window.split = Some(tab_id);
+            window.validate_split();
+        }
+    }
+
+    pub fn search_tabs(&self, query: &str) -> Vec<(u64, &Tab)> {
+        let query = query.to_lowercase();
+        let terms: Vec<_> = query.split_whitespace().collect();
+        self.windows
+            .iter()
+            .flat_map(|window| window.tabs.iter().map(move |tab| (window.id, tab)))
+            .filter(|(_, tab)| {
+                let title = tab.title.to_lowercase();
+                let url = tab.url.to_lowercase();
+                let workspace = tab.workspace.to_lowercase();
+                terms.iter().all(|term| {
+                    title.contains(term) || url.contains(term) || workspace.contains(term)
+                })
+            })
+            .collect()
+    }
+
+    pub fn duplicates(&self, wid: u64) -> Vec<Vec<u64>> {
+        let mut by_url: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+        if let Some(window) = self.window(wid) {
+            for tab in &window.tabs {
+                let raw_url = tab.url.trim();
+                if raw_url.is_empty() {
+                    continue;
+                }
+                let key =
+                    Url::parse(raw_url).map_or_else(|_| raw_url.to_owned(), |url| url.to_string());
+                by_url.entry(key).or_default().push(tab.id);
+            }
+        }
+        by_url.into_values().filter(|tabs| tabs.len() > 1).collect()
+    }
+
+    /// Group unpinned, ungrouped HTTP(S) tabs in this workspace by hostname.
+    /// Returns the number of groups added.
+    pub fn organize(&mut self, wid: u64) -> usize {
+        const COLORS: [&str; 6] = [
+            "#395BD9", "#168577", "#8B54C1", "#BC6A25", "#C04F76", "#477B35",
+        ];
+        let Some(window_index) = self.windows.iter().position(|window| window.id == wid) else {
+            return 0;
+        };
+        let window = &self.windows[window_index];
+        let mut by_host: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for (index, tab) in window.tabs.iter().enumerate() {
+            if tab.pinned || tab.group.is_some() || tab.workspace != window.workspace {
+                continue;
+            }
+            if let Ok(url) = Url::parse(&tab.url) {
+                if let Some(host) = url
+                    .host_str()
+                    .filter(|_| matches!(url.scheme(), "http" | "https"))
+                {
+                    by_host.entry(host.to_owned()).or_default().push(index);
+                }
+            }
+        }
+        let mut added = 0;
+        let mut order: HashMap<_, _> = window
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(index, tab)| (tab.id, index))
+            .collect();
+        for (host, indexes) in by_host.into_iter().filter(|(_, indexes)| indexes.len() > 1) {
+            let id = self.alloc();
+            let window = &mut self.windows[window_index];
+            let color = COLORS[window.groups.len() % COLORS.len()].into();
+            window.groups.push(Group {
+                id,
+                name: host,
+                color,
+                collapsed: false,
+            });
+            let first = indexes[0];
+            for index in indexes {
+                let tab = &mut window.tabs[index];
+                tab.group = Some(id);
+                order.insert(tab.id, first);
+            }
+            added += 1;
+        }
+        if added > 0 {
+            self.windows[window_index]
+                .tabs
+                .sort_by_key(|tab| order[&tab.id]);
+        }
+        added
+    }
+
+    pub fn normalize(&mut self) {
+        let reserved: HashSet<_> = self.ids().collect();
+        let highest = reserved.iter().copied().max().unwrap_or_default();
+        self.next_id = self.next_id.max(highest.saturating_add(1)).max(1);
+        let mut used = HashSet::new();
+        let mut mirrors = HashMap::new();
+        for window in &mut self.windows {
+            normalize_window(window, &reserved, &mut used, &mut self.next_id);
+        }
+        for window in &mut self.closed_windows {
+            let original_tab = sole_tab_id(window)
+                .filter(|&id| id != 0)
+                .map(|_| window.tabs[0].clone());
+            normalize_window(window, &reserved, &mut used, &mut self.next_id);
+            if let Some(original) = original_tab {
+                mirrors.entry(original.id).or_insert((
+                    original,
+                    window.tabs[0].id,
+                    window.tabs[0].group,
+                ));
+            }
+        }
+        for tab in &mut self.closed {
+            if let Some((_, id, group)) = mirrors
+                .remove(&tab.id)
+                .filter(|(original, _, _)| original == &*tab)
+            {
+                tab.id = id;
+                tab.group = group;
+            } else {
+                tab.id = repair_id(tab.id, &reserved, &mut used, &mut self.next_id);
+            }
+        }
+        self.trim_closed();
+    }
+
+    fn tab_location(&self, id: u64) -> Option<(usize, usize)> {
+        self.windows
+            .iter()
+            .enumerate()
+            .find_map(|(window_index, window)| {
+                window
+                    .tabs
+                    .iter()
+                    .position(|tab| tab.id == id)
+                    .map(|tab_index| (window_index, tab_index))
+            })
+    }
+}
+
+fn window_ids(window: &Window) -> impl Iterator<Item = u64> + '_ {
+    std::iter::once(window.id)
+        .chain(window.tabs.iter().map(|tab| tab.id))
+        .chain(window.groups.iter().map(|group| group.id))
+}
+
+fn sole_tab_id(window: &Window) -> Option<u64> {
+    (window.tabs.len() == 1).then(|| window.tabs[0].id)
+}
+
+enum ClosedEntry {
+    Tab(usize),
+    Window(usize),
+}
+
+#[derive(Clone, Copy, Default)]
+struct ArchiveSize {
+    tabs: usize,
+    bytes: usize,
+}
+
+impl ArchiveSize {
+    fn tab(tab: &Tab) -> Self {
+        Self {
+            tabs: 1,
+            bytes: archive_bytes(&[&tab.url, &tab.title, &tab.workspace]),
+        }
+    }
+
+    fn window(window: &Window) -> Self {
+        let tabs = window.tabs.len();
+        if tabs > CLOSED_BUDGET.tabs {
+            return Self { tabs, bytes: 0 };
+        }
+        let mut bytes = archive_bytes(&[&window.workspace]);
+        let group_bytes = window
+            .groups
+            .iter()
+            .map(|group| archive_bytes(&[&group.name, &group.color]));
+        let tab_bytes = window.tabs.iter().map(|tab| Self::tab(tab).bytes);
+        for added in group_bytes.chain(tab_bytes) {
+            bytes = bytes.saturating_add(added);
+            if bytes > CLOSED_BUDGET.bytes {
+                break;
+            }
+        }
+        Self { tabs, bytes }
+    }
+
+    fn plus(self, other: Self) -> Self {
+        Self {
+            tabs: self.tabs.saturating_add(other.tabs),
+            bytes: self.bytes.saturating_add(other.bytes),
+        }
+    }
+
+    fn fits(self, other: Self) -> bool {
+        self.tabs >= other.tabs && self.bytes >= other.bytes
+    }
+
+    fn reserve(&mut self, other: Self) -> bool {
+        if !self.fits(other) {
+            return false;
+        }
+        self.tabs -= other.tabs;
+        self.bytes -= other.bytes;
+        true
+    }
+}
+
+fn archive_bytes(strings: &[&str]) -> usize {
+    // JSON can expand one UTF-8 byte to a six-byte escape. Allow a fixed
+    // overhead for the other fields and the row that holds the payload.
+    strings.iter().fold(256, |bytes, value| {
+        bytes.saturating_add(value.len().saturating_mul(6))
+    })
+}
+
+fn retain_archive<T>(entries: &mut Vec<T>, keep: Vec<Option<bool>>) {
+    let mut keep = keep.into_iter();
+    entries.retain(|_| keep.next().flatten().unwrap_or(false));
+    shrink_sparse(entries);
+}
+
+// Release capacity after large removals without reallocating on every close.
+fn shrink_sparse<T>(entries: &mut Vec<T>) {
+    let spare_capacity = entries.len().max(16);
+    if entries.capacity() > spare_capacity.saturating_mul(2) {
+        entries.shrink_to(spare_capacity + spare_capacity / 4);
+    }
+}
+
+fn reset_runtime(tab: &mut Tab) {
+    tab.loading = false;
+    tab.audio = false;
+    tab.sleeping = false;
+    tab.discarded = false;
+    tab.failed = false;
+}
+
+fn next_free(next: &mut u64, mut contains: impl FnMut(u64) -> bool) -> u64 {
+    let mut candidate = (*next).max(1);
+    while contains(candidate) {
+        candidate = candidate.wrapping_add(1).max(1);
+    }
+    *next = candidate.wrapping_add(1).max(1);
+    candidate
+}
+
+fn repair_id(id: u64, reserved: &HashSet<u64>, used: &mut HashSet<u64>, next: &mut u64) -> u64 {
+    if id != 0 && used.insert(id) {
+        return id;
+    }
+    let id = next_free(next, |id| reserved.contains(&id) || used.contains(&id));
+    used.insert(id);
+    id
+}
+
+fn normalize_window(
+    window: &mut Window,
+    reserved: &HashSet<u64>,
+    used: &mut HashSet<u64>,
+    next: &mut u64,
+) {
+    window.id = repair_id(window.id, reserved, used, next);
+    let mut groups = HashMap::new();
+    for group in &mut window.groups {
+        let original = group.id;
+        group.id = repair_id(original, reserved, used, next);
+        groups.entry(original).or_insert(group.id);
+    }
+
+    // Only two references need remapping. Keep the first match for each
+    // legacy ID, just as the group map does for duplicate IDs.
+    let mut restored_active = None;
+    let mut restored_split = None;
+    for tab in &mut window.tabs {
+        let original = tab.id;
+        tab.id = repair_id(original, reserved, used, next);
+        tab.group = tab.group.and_then(|id| groups.get(&id).copied());
+        if original != 0 && original == window.active {
+            restored_active.get_or_insert(tab.id);
+        }
+        if Some(original) == window.split {
+            restored_split.get_or_insert(tab.id);
+        }
+    }
+    window.tabs.sort_by_key(|tab| !tab.pinned);
+
+    window.active = restored_active.unwrap_or_else(|| {
+        window
+            .tabs
+            .iter()
+            .find(|tab| tab.workspace == window.workspace)
+            .map_or(0, |tab| tab.id)
+    });
+    if let Some(tab) = window
+        .tabs
+        .iter()
+        .find(|tab| Some(tab.id) == restored_active)
+    {
+        window.workspace.clone_from(&tab.workspace);
+    }
+    window.split = restored_split;
+    window.validate_split();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tab_ids(window: &Window) -> Vec<u64> {
+        window.tabs.iter().map(|tab| tab.id).collect()
+    }
+
+    #[test]
+    fn closing_the_final_tab_can_restore_either_the_tab_or_the_window() {
+        let mut session = Session::default();
+        let first = session.new_window("https://first.test/".into());
+        let second = session.new_window("https://second.test/".into());
+        let tab = session.window(second).unwrap().active;
+        session.close_tab(tab);
+        session.normalize();
+        assert!(session.window(second).is_none());
+        assert_eq!(session.reopen_window(), Some(second));
+        assert_eq!(session.reopen(first), None);
+
+        session.close_tab(tab);
+        assert_eq!(session.reopen(first), Some(tab));
+        assert_eq!(session.reopen_window(), None);
+        assert_eq!(session.window(first).unwrap().active, tab);
+    }
+
+    #[test]
+    fn restoring_a_closed_window_preserves_order_selection_and_metadata() {
+        let mut session = Session::default();
+        let wid = session.new_window("https://first.test/".into());
+        let first = session.window(wid).unwrap().active;
+        let second = session.new_tab(wid, "https://second.test/".into(), true);
+        let group = session.create_group(first, "Sources".into(), "#395BD9".into());
+        session.set_group(second, group);
+        session.toggle_pin(second);
+        session.toggle_split(wid, first);
+        session.tab_mut(second).unwrap().scroll = 42;
+        session.tab_mut(second).unwrap().loading = true;
+        session.close_window(wid);
+        assert_eq!(session.reopen_window(), Some(wid));
+        let window = session.window(wid).unwrap();
+        assert_eq!(tab_ids(window), [second, first]);
+        assert_eq!(window.active, second);
+        assert_eq!(window.split, Some(first));
+        assert_eq!(window.active_tab().unwrap().group, group);
+        assert_eq!(window.active_tab().unwrap().scroll, 42);
+        assert!(!window.active_tab().unwrap().loading);
+    }
+
+    #[test]
+    fn collapse_keeps_the_selected_member_visible_and_switching_filters_workspaces() {
+        let mut session = Session::default();
+        let wid = session.new_window("https://first.test/".into());
+        let first = session.window(wid).unwrap().active;
+        let second = session.new_tab(wid, "https://second.test/".into(), true);
+        let group = session
+            .create_group(first, "Sources".into(), "#395BD9".into())
+            .unwrap();
+        session.set_group(second, Some(group));
+        session.toggle_group(wid, group);
+        let window = session.window(wid).unwrap();
+        assert_eq!(
+            window
+                .visible()
+                .iter()
+                .map(|tab| tab.id)
+                .collect::<Vec<_>>(),
+            [second]
+        );
+
+        session.set_workspace(wid, "Personal".into());
+        assert!(session.window(wid).unwrap().visible().is_empty());
+        let third = session.new_tab(wid, "https://third.test/".into(), false);
+        assert_eq!(session.window(wid).unwrap().active, third);
+        session.select(first);
+        assert_eq!(session.window(wid).unwrap().workspace, "");
+        assert_eq!(session.window(wid).unwrap().visible()[0].id, first);
+    }
+
+    #[test]
+    fn cross_window_moves_preserve_tab_identity_and_use_the_target_workspace() {
+        let mut session = Session::default();
+        let source = session.new_window("https://first.test/".into());
+        let tab = session.window(source).unwrap().active;
+        let dest = session.new_window("https://other.test/".into());
+        let other = session.window(dest).unwrap().active;
+        session.set_workspace(dest, "Projects".into());
+        session.toggle_pin(tab);
+        session.move_tab(tab, dest, usize::MAX);
+        let window = session.window(dest).unwrap();
+        assert_eq!(tab_ids(window), [tab, other]);
+        assert_eq!(window.active, tab);
+        assert_eq!(window.active_tab().unwrap().workspace, "Projects");
+        assert!(session.window(source).is_none());
+        assert!(session.closed_windows.is_empty());
+    }
+
+    #[test]
+    fn bulk_close_keeps_pins_and_other_workspaces() {
+        let mut session = Session::default();
+        let wid = session.new_window("https://pin.test/".into());
+        let pinned = session.window(wid).unwrap().active;
+        session.toggle_pin(pinned);
+        let keep = session.new_tab(wid, "https://keep.test/".into(), true);
+        let right = session.new_tab(wid, "https://right.test/".into(), false);
+        let hidden = session.new_tab(wid, "https://hidden.test/".into(), false);
+        session.move_to_workspace(hidden, "Other".into());
+
+        session.close_right(keep);
+        assert_eq!(session.reopen(wid), Some(right));
+        session.close_others(keep);
+        assert_eq!(
+            tab_ids(session.window(wid).unwrap()),
+            [pinned, keep, hidden]
+        );
+    }
+
+    #[test]
+    fn organize_and_search_include_local_data_without_merging_distinct_fragments() {
+        let mut session = Session::default();
+        let wid = session.new_window("https://browser.test/article#first".into());
+        let first = session.window(wid).unwrap().active;
+        let other = session.new_tab(wid, "https://other.test/".into(), false);
+        let second = session.new_tab(wid, "https://browser.test/article#second".into(), false);
+        let duplicate = session.duplicate(first).unwrap();
+        session.tab_mut(second).unwrap().title = "Setup Guide".into();
+        assert_eq!(session.duplicates(wid), [vec![first, duplicate]]);
+        assert_eq!(session.organize(wid), 1);
+        assert_eq!(session.organize(wid), 0);
+        assert_eq!(
+            tab_ids(session.window(wid).unwrap()),
+            [first, duplicate, second, other]
+        );
+        assert_eq!(
+            session.tab(first).unwrap().group,
+            session.tab(second).unwrap().group
+        );
+        assert_eq!(session.search_tabs("GUIDE browser.test")[0].1.id, second);
+    }
+
+    #[test]
+    fn normalize_repairs_legacy_ids_without_losing_group_or_selection() {
+        let mut session = Session {
+            windows: vec![Window {
+                id: 1,
+                active: 1,
+                split: Some(4),
+                groups: vec![Group {
+                    id: 1,
+                    ..Group::default()
+                }],
+                tabs: vec![
+                    Tab {
+                        id: 1,
+                        group: Some(1),
+                        ..Tab::default()
+                    },
+                    Tab {
+                        id: 4,
+                        pinned: true,
+                        ..Tab::default()
+                    },
+                    Tab {
+                        id: 0,
+                        group: Some(100),
+                        ..Tab::default()
+                    },
+                ],
+                ..Window::default()
+            }],
+            ..Session::default()
+        };
+        session.normalize();
+        let window = &session.windows[0];
+        assert_eq!(window.tabs[0].id, 4);
+        assert_eq!(window.split, Some(4));
+        assert_eq!(
+            window.active_tab().unwrap().group,
+            Some(window.groups[0].id)
+        );
+        assert_eq!(window.tabs[2].group, None);
+        let ids: HashSet<_> = window_ids(window).collect();
+        assert_eq!(ids.len(), 5);
+        assert!(!ids.contains(&0));
+        assert!(!ids.contains(&session.alloc()));
+    }
+
+    #[test]
+    fn batch_allocation_skips_archives_and_wraps_without_returning_zero() {
+        let mut session = Session {
+            closed: vec![Tab {
+                id: u64::MAX,
+                ..Tab::default()
+            }],
+            windows: vec![Window {
+                id: 1,
+                ..Window::default()
+            }],
+            next_id: u64::MAX,
+            ..Session::default()
+        };
+        assert_eq!(session.alloc_many(3), [2, 3, 4]);
+        assert_eq!(session.alloc(), 5);
+    }
+
+    #[test]
+    fn tab_and_window_archives_share_the_row_limit_and_evict_mirrors_together() {
+        let mut session = Session::default();
+        let old_window = session.new_window("https://old.test/".into());
+        let old_tab = session.window(old_window).unwrap().active;
+        session.close_tab(old_tab);
+        session.closed.push(Tab {
+            id: 5,
+            ..Tab::default()
+        });
+        let newer_tabs = (0..CLOSED_BUDGET.tabs - 1)
+            .map(|index| Tab {
+                id: 7 + index as u64,
+                ..Tab::default()
+            })
+            .collect();
+        session.windows.push(Window {
+            id: 6,
+            tabs: newer_tabs,
+            ..Window::default()
+        });
+
+        session.close_window(6);
+        assert_eq!(session.closed[0].id, 5);
+        assert_eq!(session.closed.len(), 1);
+        assert_eq!(session.closed_windows[0].id, 6);
+        assert_eq!(session.closed_windows.len(), 1);
+        assert_eq!(
+            session.closed.len() + session.closed_windows[0].tabs.len(),
+            CLOSED_BUDGET.tabs
+        );
+    }
+
+    #[test]
+    fn normalization_and_window_close_enforce_the_byte_budget() {
+        let title = "\u{0001}".repeat(CLOSED_BUDGET.bytes / 12);
+        let mut session = Session {
+            closed: vec![
+                Tab {
+                    id: 1,
+                    title: title.clone(),
+                    ..Tab::default()
+                },
+                Tab {
+                    id: 2,
+                    title,
+                    ..Tab::default()
+                },
+            ],
+            ..Session::default()
+        };
+        session.normalize();
+        assert_eq!(session.closed.len(), 1);
+        assert_eq!(session.closed[0].id, 2);
+
+        let wid = session.new_window("https://new.test/".into());
+        let tab = session.window(wid).unwrap().active;
+        session
+            .create_group(tab, "X".repeat(CLOSED_BUDGET.bytes / 6), String::new())
+            .unwrap();
+        session.close_window(wid);
+        assert!(session.closed_windows.is_empty());
+        assert_eq!(session.closed[0].id, 2);
+    }
+
+    #[test]
+    fn bulk_close_skips_oversized_rows_without_reordering_prior_history() {
+        let mut session = Session::default();
+        let wid = session.new_window("start".into());
+        let keep = session.window(wid).unwrap().active;
+        let old = session.new_tab(wid, "old".into(), false);
+        session.close_tab(old);
+        let first = session.new_tab(wid, "first".into(), false);
+        session.new_tab(wid, "x".repeat(CLOSED_BUDGET.bytes / 6), true);
+        let last = session.new_tab(wid, "last".into(), false);
+        session.close_right(keep);
+        assert_eq!(session.window(wid).unwrap().active, keep);
+        assert_eq!(session.reopen(wid), Some(first));
+        assert_eq!(session.reopen(wid), Some(last));
+        assert_eq!(session.reopen(wid), Some(old));
+        assert_eq!(session.reopen(wid), None);
+    }
+
+    #[test]
+    fn large_bulk_close_preserves_selection_and_nearest_reopen_order() {
+        let tab_count = CLOSED_BUDGET.tabs + 500;
+        let tabs = (2..=tab_count as u64 + 1)
+            .map(|id| Tab {
+                id,
+                ..Tab::default()
+            })
+            .collect();
+        let mut session = Session {
+            windows: vec![Window {
+                id: 1,
+                tabs,
+                active: tab_count as u64 + 1,
+                split: Some(3),
+                ..Window::default()
+            }],
+            ..Session::default()
+        };
+
+        session.close_right(2);
+        assert_eq!(session.window(1).unwrap().active, 2);
+        assert_eq!(session.window(1).unwrap().split, None);
+        assert_eq!(session.closed.len(), CLOSED_BUDGET.tabs);
+        assert_eq!(session.reopen(1), Some(3));
+        assert_eq!(session.reopen(1), Some(4));
+    }
+}

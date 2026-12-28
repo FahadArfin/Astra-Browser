@@ -1,0 +1,11 @@
+/target
+/dist
+/out
+/.local
+*.pdb
+*.log
+*.sqlite*
+*.db
+*.WebView2/
+__pycache__/
+.ruff_cache/

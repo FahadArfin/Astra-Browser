@@ -1,0 +1,283 @@
+//! Only query capability. WebView2 and Windows own registration and sign-in.
+
+use super::Site;
+use serde_json::{json, Value};
+use std::mem::size_of_val;
+use std::ptr::{null, null_mut};
+use ui::dialog::{confirm, info};
+use webview2_com::CallDevToolsProtocolMethodCompletedHandler;
+use windows::core::{w, HSTRING, PCWSTR};
+use windows_sys::{
+    core::{BOOL, HRESULT},
+    Win32::{
+        Foundation::{FreeLibrary, HWND, S_OK},
+        System::{
+            LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32},
+            Registry::{
+                RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
+                RRF_SUBKEY_WOW6464KEY,
+            },
+        },
+        UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
+    },
+};
+
+pub(super) const TITLE: &str = "Passkeys and Windows Hello";
+const PROBE: &str = r#"(async () => {
+    if (!window.isSecureContext) return "insecure";
+    if (typeof PublicKeyCredential !== "function" ||
+        typeof navigator.credentials?.create !== "function" ||
+        typeof navigator.credentials?.get !== "function") return "unsupported";
+    if (typeof PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable !== "function")
+        return "unknown";
+    return await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable();
+})()"#;
+
+struct Check {
+    site: Site,
+    source: String,
+}
+
+pub(super) fn show(site: Site) {
+    let Some(source) = site.checked_source() else {
+        return;
+    };
+    Check { site, source }.call(w!("Page.getFrameTree"), json!({}), Check::isolate);
+}
+
+impl Check {
+    fn call(self, method: PCWSTR, parameters: Value, next: fn(Self, Value)) {
+        let core = self.site.core.clone();
+        let fallback = self.site.clone();
+        let completed =
+            CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |status, body| {
+                let result = status.ok().and_then(|()| serde_json::from_str(&body).ok());
+                self.site.defer(move |site| {
+                    if site.source().as_deref() != Some(self.source.as_str()) {
+                        site.show_changed();
+                    } else if let Some(value) = result {
+                        next(
+                            Self {
+                                site,
+                                source: self.source,
+                            },
+                            value,
+                        );
+                    } else {
+                        display(site, Status::Failed);
+                    }
+                });
+                Ok(())
+            }));
+        let args = HSTRING::from(parameters.to_string());
+        if unsafe { core.CallDevToolsProtocolMethod(method, &args, &completed) }.is_err() {
+            display(fallback, Status::Failed);
+        }
+    }
+
+    fn isolate(self, tree: Value) {
+        let Some(frame) = tree["frameTree"]["frame"]["id"].as_str() else {
+            return display(self.site, Status::Failed);
+        };
+        // A page can replace WebAuthn in its own JS world. Use a separate
+        // top-level world without universal access or any host objects.
+        self.call(
+            w!("Page.createIsolatedWorld"),
+            json!({"frameId": frame, "worldName": "AstraPasskeyCheck"}),
+            Self::evaluate,
+        );
+    }
+
+    fn evaluate(self, world: Value) {
+        let Some(context) = world["executionContextId"].as_u64() else {
+            return display(self.site, Status::Failed);
+        };
+        self.call(
+            w!("Runtime.evaluate"),
+            json!({
+                "contextId": context, "expression": PROBE,
+                "awaitPromise": true, "returnByValue": true, "silent": true,
+                "userGesture": false, "timeout": 5000
+            }),
+            |check, reply| display(check.site, classify(&reply)),
+        );
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Status {
+    Insecure,
+    Unsupported,
+    Unknown,
+    Available,
+    NoPlatform,
+    Failed,
+}
+
+fn classify(reply: &Value) -> Status {
+    if reply.get("exceptionDetails").is_some() {
+        return Status::Failed;
+    }
+    match &reply["result"]["value"] {
+        Value::Bool(true) => Status::Available,
+        Value::Bool(false) => Status::NoPlatform,
+        Value::String(s) if s == "insecure" => Status::Insecure,
+        Value::String(s) if s == "unsupported" => Status::Unsupported,
+        Value::String(s) if s == "unknown" => Status::Unknown,
+        _ => Status::Failed,
+    }
+}
+
+fn display(site: Site, status: Status) {
+    let detail = match status {
+        Status::Insecure => "Passkeys require a secure context. Try opening the HTTPS version of this page.",
+        Status::Unsupported => "WebView2 does not expose WebAuthn on this page.",
+        Status::Unknown => "WebAuthn is supported, but this runtime cannot check for a built-in authenticator.",
+        Status::Available => "A built-in authenticator such as Windows Hello is available.",
+        Status::NoPlatform => "WebAuthn is supported, but no built-in authenticator is available. The site may still let you use a phone or a security key.",
+        Status::Failed => "Could not check WebAuthn availability in this page's WebView2 context.",
+    };
+    let windows = windows_authenticator_status();
+    let message = format!(
+        "{}\n\nBrowser capability\n{detail}\n\nWindows capability\n{windows}\n\n\
+         Website sign-in\nCheck the website's sign-in options to see whether it accepts passkeys. \
+         This check does not look for saved passkeys.",
+        site.origin
+    );
+    if !settings_supported() {
+        info(site.hwnd, TITLE, &message);
+    } else if confirm(
+        site.hwnd,
+        TITLE,
+        &format!("{message}\n\nOpen Windows Settings to manage passkeys for all sites?"),
+    ) && site.checked_source().is_some()
+        && !open_settings(site.hwnd)
+    {
+        info(site.hwnd, TITLE, "Could not open Windows passkey settings.");
+    }
+}
+
+fn windows_authenticator_status() -> &'static str {
+    type Availability = unsafe extern "system" fn(*mut BOOL) -> HRESULT;
+
+    // Resolve the optional system API on demand. Keep the library loaded only
+    // for the capability query, which does not invoke an authentication prompt.
+    let module = unsafe {
+        LoadLibraryExW(
+            windows_sys::w!("webauthn.dll"),
+            null_mut(),
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+    };
+    const API_UNAVAILABLE: &str = "The Windows authenticator availability API could not be loaded.";
+    if module.is_null() {
+        return API_UNAVAILABLE;
+    }
+    let export = unsafe {
+        GetProcAddress(
+            module,
+            windows_sys::s!("WebAuthNIsUserVerifyingPlatformAuthenticatorAvailable"),
+        )
+    };
+    let status = export.map_or(API_UNAVAILABLE, |export| {
+        // Signature from webauthn.h. The module reference outlives this call.
+        let available = unsafe {
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, Availability>(export)
+        };
+        let mut present = 0;
+        match unsafe { available(&mut present) } {
+            S_OK if present != 0 => "Windows reports an available built-in authenticator.",
+            S_OK => "Windows reports no available built-in authenticator.",
+            _ => "Windows could not check built-in authenticator availability.",
+        }
+    });
+    unsafe { FreeLibrary(module) };
+    status
+}
+
+// Windows 11 22H2 KB5030310 introduced the native passkey manager.
+fn has_manager(build: u32, revision: u32) -> bool {
+    (build, revision) >= (22621, 2361)
+}
+
+fn settings_supported() -> bool {
+    use windows_sys::w;
+    let key = w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion");
+    let mut digits = [0u16; 16];
+    let mut bytes = size_of_val(&digits) as u32;
+    let mut revision = 0u32;
+    let mut revision_size = size_of_val(&revision) as u32;
+    unsafe {
+        if RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            key,
+            w!("CurrentBuildNumber"),
+            RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY,
+            null_mut(),
+            digits.as_mut_ptr().cast(),
+            &mut bytes,
+        ) != 0
+            || RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                key,
+                w!("UBR"),
+                RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY,
+                null_mut(),
+                (&mut revision as *mut u32).cast(),
+                &mut revision_size,
+            ) != 0
+        {
+            return false;
+        }
+    }
+    String::from_utf16_lossy(&digits)
+        .trim_end_matches('\0')
+        .parse()
+        .is_ok_and(|build| has_manager(build, revision))
+}
+
+fn open_settings(hwnd: HWND) -> bool {
+    unsafe {
+        ShellExecuteW(
+            hwnd,
+            windows_sys::w!("open"),
+            windows_sys::w!("ms-settings:passkeys"),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        ) as isize
+            > 32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn distinguishes_platform_availability_from_webauthn_support() {
+        for (value, expected) in [
+            (json!(true), Status::Available),
+            (json!(false), Status::NoPlatform),
+            (json!("insecure"), Status::Insecure),
+            (json!("unsupported"), Status::Unsupported),
+            (json!("unknown"), Status::Unknown),
+            (json!("true"), Status::Failed),
+            (Value::Null, Status::Failed),
+        ] {
+            assert_eq!(classify(&json!({"result":{"value":value}})), expected);
+        }
+        assert_eq!(
+            classify(&json!({"exceptionDetails": {}, "result":{"value":true}})),
+            Status::Failed
+        );
+    }
+
+    #[test]
+    fn manager_requires_windows_passkey_update() {
+        assert!(!has_manager(19045, 9999));
+        assert!(!has_manager(22621, 2360));
+        assert!(has_manager(22621, 2361));
+        assert!(has_manager(26100, 1));
+    }
+}

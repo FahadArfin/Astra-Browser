@@ -1,0 +1,34 @@
+Astra Browser for Windows x64
+Unsigned local evaluation build. See KNOWN_LIMITATIONS.md before use.
+
+Astra uses the Microsoft Edge WebView2 Evergreen Runtime. If it is missing,
+install the Evergreen Runtime for Windows from Microsoft, then launch Astra.
+https://developer.microsoft.com/microsoft-edge/webview2/
+
+Windows setup
+
+Run the Setup executable. Setup installs Astra for your Windows account and
+adds a Start menu shortcut. To remove it, select Astra Browser in Settings >
+Apps > Installed apps. The uninstaller preserves your browsing profile.
+
+Portable ZIP
+
+Extract the ZIP to a folder where you have write access. Open Launch Astra
+Portable.cmd to put browsing data in the profile folder beside astra.exe.
+Close all portable Astra windows before moving the folder. Treat the profile
+as private, since it can contain history and signed-in sessions.
+
+Isolated smoke test
+
+Run this command from PowerShell in the extracted folder.
+
+  .\astra.exe --data-dir "$env:TEMP\AstraSmoke-$([guid]::NewGuid())" --no-first-run --no-restore
+
+Import an Edge or Chrome session
+
+Open edge://extensions in Edge or chrome://extensions in Chrome. Enable
+Developer mode and select Load unpacked. Select the extensions\companion
+folder in this package. Use the Astra Migration Companion to export your
+workspace, then open Astra's import wizard and select the export file.
+
+See README.md for application details and SECURITY.md for privacy and security.

@@ -1,0 +1,474 @@
+mod continuity;
+
+pub use continuity::{controls, refresh, Control};
+
+use std::cell::{Cell, RefCell};
+use std::collections::btree_map::Entry;
+use std::collections::BTreeMap;
+use std::rc::Rc;
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
+
+use webview2_com::Microsoft::Web::WebView2::Win32::*;
+use webview2_com::{
+    DownloadStartingEventHandler, NavigationCompletedEventHandler, StateChangedEventHandler,
+};
+use windows::core::{Interface, Result, BOOL};
+
+// Count controllers separately in case a replacement WebView reuses a tab ID.
+// The tree releases storage as tabs leave, even after a large burst of downloads.
+static ACTIVE: LazyLock<Mutex<BTreeMap<u64, usize>>> = LazyLock::new(Mutex::default);
+
+fn active_counts() -> MutexGuard<'static, BTreeMap<u64, usize>> {
+    ACTIVE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub fn active(id: u64) -> bool {
+    active_counts().contains_key(&id)
+}
+
+pub fn any_active() -> bool {
+    !active_counts().is_empty()
+}
+
+pub fn install(core: &ICoreWebView2, id: u64, send: crate::SendEvent) -> Result<()> {
+    let transfers = Rc::new(Transfers::new(id));
+    // A navigation can race a state callback or an unavailable state getter.
+    // Check again without resetting transfers when a new document takes over.
+    let check = continuity::Registration::new(core, Rc::clone(&transfers));
+    let core = core.cast::<ICoreWebView2_4>()?;
+    let navigation = NavigationCompletedEventHandler::create(Box::new(move |_, _| {
+        check.refresh();
+        Ok(())
+    }));
+    let mut token = 0;
+    unsafe { core.add_NavigationCompleted(&navigation, &mut token)? };
+
+    let handler = DownloadStartingEventHandler::create(Box::new(move |sender, args| {
+        let Some(args) = args else {
+            let _ = transfers.track(None);
+            send(crate::Event::DownloadWarning(
+                id,
+                "Download controls unavailable. Do not open the file.",
+            ));
+            return Err(windows::Win32::Foundation::E_POINTER.into());
+        };
+        let mut canceled = BOOL::default();
+        if unsafe { args.Cancel(&mut canceled) }.is_ok() && canceled.as_bool() {
+            return Ok(());
+        }
+        // Recheck at the transfer boundary, including after navigation and
+        // when the observer pool is full. This verifies a requirement only.
+        // Never hide the runtime's UI or change a verdict or destination.
+        let required = sender
+            .as_ref()
+            .is_some_and(|core| crate::reputation_checks_required(core).unwrap_or(false));
+        if !required {
+            let cancel = unsafe {
+                args.SetCancel(true)
+                    .or_else(|_| args.DownloadOperation()?.Cancel())
+            };
+            if cancel.is_err() {
+                let _ = transfers.track(None);
+                send(crate::Event::DownloadWarning(
+                    id,
+                    "Reputation settings unavailable. Cancellation failed. Do not open the file.",
+                ));
+            } else {
+                send(crate::Event::DownloadWarning(
+                    id,
+                    "Download canceled. WebView2 could not confirm the reputation check setting.",
+                ));
+            }
+            return cancel;
+        }
+        let download = unsafe { args.DownloadOperation().ok() };
+        let observer = download.map(|d| Observer::new(d, id, send.clone()));
+        if let Some(operation) = transfers.track(observer) {
+            transfers.observe(&operation);
+        }
+
+        // WebView2 handles the destination, reputation checks, and progress UI.
+        Ok(())
+    }));
+    unsafe { core.add_DownloadStarting(&handler, &mut token) }
+}
+
+struct PendingDownload {
+    tab_id: u64,
+}
+
+impl PendingDownload {
+    fn new(tab_id: u64) -> Self {
+        *active_counts().entry(tab_id).or_default() += 1;
+        Self { tab_id }
+    }
+}
+
+impl Drop for PendingDownload {
+    fn drop(&mut self) {
+        if let Entry::Occupied(mut entry) = active_counts().entry(self.tab_id) {
+            *entry.get_mut() -= 1;
+            if *entry.get() == 0 {
+                entry.remove();
+            }
+        }
+    }
+}
+
+// Bound only host bookkeeping. WebView2 still handles every download. If an
+// operation is unavailable or the cap is exceeded, keep a single conservative
+// veto until the controller closes, without retaining more COM objects.
+const MAX_OBSERVERS: usize = 64;
+
+struct Transfers<T> {
+    id: u64,
+    operations: RefCell<Vec<(Rc<T>, bool)>>,
+    veto: RefCell<Option<PendingDownload>>,
+    untracked: Cell<bool>,
+}
+
+impl<T> Transfers<T> {
+    fn new(id: u64) -> Self {
+        Self {
+            id,
+            operations: RefCell::new(Vec::new()),
+            veto: RefCell::new(None),
+            untracked: Cell::new(false),
+        }
+    }
+
+    fn track(&self, operation: Option<T>) -> Option<Rc<T>> {
+        self.veto
+            .borrow_mut()
+            .get_or_insert_with(|| PendingDownload::new(self.id));
+        let Some(operation) = operation else {
+            self.untracked.set(true);
+            return None;
+        };
+        let operation = Rc::new(operation);
+        let mut operations = self.operations.borrow_mut();
+        let evicted = if operations.len() == MAX_OBSERVERS {
+            let Some(index) = operations.iter().position(|(_, busy)| !busy) else {
+                self.untracked.set(true);
+                return None;
+            };
+            Some(operations.remove(index))
+        } else {
+            None
+        };
+        operations.push((Rc::clone(&operation), true));
+        drop(operations);
+        drop(evicted);
+        Some(operation)
+    }
+
+    fn finish(&self, operation: &Rc<T>) {
+        // The caller keeps the removed entry alive through this borrow. Its
+        // destructor can call back into WebView2 to unregister the listener.
+        let mut operations = self.operations.borrow_mut();
+        operations.retain(|(other, _)| !Rc::ptr_eq(operation, other));
+        self.update_veto(&operations);
+    }
+
+    fn update_veto(&self, operations: &[(Rc<T>, bool)]) {
+        if self.untracked.get() || operations.iter().any(|(_, busy)| *busy) {
+            self.veto
+                .borrow_mut()
+                .get_or_insert_with(|| PendingDownload::new(self.id));
+        } else {
+            self.veto.borrow_mut().take();
+        }
+    }
+
+    #[cfg(test)]
+    fn refresh(&self, finished: impl Fn(&T) -> bool) {
+        // Never hold a borrow of the registry across a COM call.
+        let snapshot = self.operations.borrow().clone();
+        for (operation, _) in snapshot {
+            if finished(&operation) {
+                self.finish(&operation);
+            }
+        }
+    }
+}
+
+struct Observer {
+    download: ICoreWebView2DownloadOperation,
+    token: Cell<Option<i64>>,
+    id: u64,
+    send: crate::SendEvent,
+    warning: Cell<Option<COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON>>,
+}
+
+impl Observer {
+    fn new(download: ICoreWebView2DownloadOperation, id: u64, send: crate::SendEvent) -> Self {
+        Self {
+            download,
+            token: Cell::new(None),
+            id,
+            send,
+            warning: Cell::new(None),
+        }
+    }
+}
+
+impl Drop for Observer {
+    fn drop(&mut self) {
+        if let Some(token) = self.token.take() {
+            let _ = unsafe { self.download.remove_StateChanged(token) };
+        }
+    }
+}
+
+impl Transfers<Observer> {
+    fn observe(self: &Rc<Self>, observer: &Rc<Observer>) {
+        // The controller owns the operations across navigations. Keep the
+        // callbacks weak so neither the operation nor its owner forms a cycle.
+        let owner = Rc::downgrade(self);
+        let entry = Rc::downgrade(observer);
+        let handler = StateChangedEventHandler::create(Box::new(move |_, _| {
+            if let (Some(owner), Some(entry)) = (owner.upgrade(), entry.upgrade()) {
+                owner.check(&entry);
+            }
+            Ok(())
+        }));
+        let mut token = 0;
+        if unsafe { observer.download.add_StateChanged(&handler, &mut token) }.is_ok() {
+            observer.token.set(Some(token));
+        }
+        // Cover completion during registration and retry on navigation if the
+        // runtime could not register or deliver the state callback.
+        self.check(observer);
+    }
+
+    fn check(&self, observer: &Rc<Observer>) {
+        match observer.read_state().unwrap_or(Observation::Busy) {
+            Observation::Finished => self.finish(observer),
+            state => {
+                let mut operations = self.operations.borrow_mut();
+                if let Some((_, busy)) = operations
+                    .iter_mut()
+                    .find(|(entry, _)| Rc::ptr_eq(entry, observer))
+                {
+                    *busy = state == Observation::Busy;
+                }
+                self.update_veto(&operations);
+            }
+        }
+    }
+
+    fn refresh_states(&self) {
+        let snapshot = self.operations.borrow().clone();
+        for (operation, _) in snapshot {
+            self.check(&operation);
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Observation {
+    Busy,
+    WaitingForRuntime,
+    Finished,
+}
+
+impl Observer {
+    fn read_state(&self) -> Result<Observation> {
+        let mut state = COREWEBVIEW2_DOWNLOAD_STATE::default();
+        unsafe { self.download.State(&mut state)? };
+        if state != COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED {
+            self.warning.set(None);
+            return Ok(if state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
+                Observation::Finished
+            } else {
+                Observation::Busy
+            });
+        }
+        let mut reason = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON::default();
+        unsafe { self.download.InterruptReason(&mut reason)? };
+        if self.warning.replace(Some(reason)) != Some(reason) {
+            if let Some(text) = security_warning(reason) {
+                (self.send)(crate::Event::DownloadWarning(self.id, text));
+            }
+        }
+        let mut can_resume = BOOL::default();
+        let can_resume = unsafe { self.download.CanResume(&mut can_resume) }
+            .ok()
+            .map(|()| can_resume.as_bool());
+        Ok(if !interruption_finished(reason, || can_resume) {
+            Observation::Busy
+        } else if recoverable_interruption(reason) {
+            // Keep the native handle in the bounded observer pool. CanResume
+            // may change after an interrupted-state notification.
+            Observation::WaitingForRuntime
+        } else {
+            Observation::Finished
+        })
+    }
+}
+
+fn recoverable_interruption(reason: COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON) -> bool {
+    matches!(
+        reason,
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_DISCONNECTED
+            | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_TIMEOUT
+            | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_SERVER_DOWN
+            | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_FAILED
+            | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_NO_SPACE
+            | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_TRANSIENT_ERROR
+    )
+}
+
+// Report only native interruption reasons. A policy block or incomplete
+// security check is distinct from a malicious-file verdict.
+fn security_warning(reason: COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON) -> Option<&'static str> {
+    match reason {
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_MALICIOUS => {
+            Some("WebView2 flagged a malicious file. Do not open it.")
+        }
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_BLOCKED_BY_POLICY => {
+            Some("A security policy blocked the download.")
+        }
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_SECURITY_CHECK_FAILED => {
+            Some("The file security check failed. Do not open the file.")
+        }
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_CERTIFICATE_PROBLEM => {
+            Some("Download interrupted by a server certificate problem.")
+        }
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_HASH_MISMATCH => {
+            Some("The downloaded data failed an integrity check.")
+        }
+        _ => None,
+    }
+}
+
+fn interruption_finished(
+    reason: COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON,
+    can_resume: impl FnOnce() -> Option<bool>,
+) -> bool {
+    match reason {
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED
+        | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_SHUTDOWN => true,
+        // A pause, a transition back to in-progress, or an automatic restart
+        // can precede a usable CanResume flag.
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED
+        | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NONE
+        | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_NO_RANGE
+        | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_HASH_MISMATCH
+        | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_TOO_SHORT => false,
+        _ => can_resume() == Some(false),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn distinguishes_malware_from_policy_and_failed_checks() {
+        let malicious = security_warning(COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_MALICIOUS);
+        assert!(malicious.is_some());
+        for reason in [
+            COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_BLOCKED_BY_POLICY,
+            COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_SECURITY_CHECK_FAILED,
+            COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_CERTIFICATE_PROBLEM,
+            COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_HASH_MISMATCH,
+        ] {
+            assert!(security_warning(reason).is_some());
+            assert_ne!(security_warning(reason), malicious);
+        }
+        for reason in [
+            COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_TIMEOUT,
+            COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED,
+            COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NONE,
+        ] {
+            assert_eq!(security_warning(reason), None);
+        }
+    }
+
+    #[test]
+    fn pauses_and_restarts_stay_protected_until_cancellation() {
+        for reason in [
+            COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED,
+            COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NONE,
+            COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_NO_RANGE,
+            COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_HASH_MISMATCH,
+            COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_TOO_SHORT,
+        ] {
+            assert!(!interruption_finished(reason, || Some(false)));
+        }
+        assert!(interruption_finished(
+            COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED,
+            || panic!("cancellation is final without CanResume"),
+        ));
+    }
+
+    #[test]
+    fn interrupted_download_needs_confirmed_non_resumable_state() {
+        let reason = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_DISCONNECTED;
+        assert!(!interruption_finished(reason, || Some(true)));
+        assert!(!interruption_finished(reason, || None));
+        assert!(interruption_finished(reason, || Some(false)));
+    }
+
+    #[test]
+    fn navigation_rechecks_missed_completion_without_losing_other_transfers() {
+        let id = u64::MAX;
+        let transfers = Transfers::new(id);
+        let first = transfers.track(Some(Cell::new(false))).unwrap();
+        let second = transfers.track(Some(Cell::new(false))).unwrap();
+        transfers.refresh(Cell::get);
+        assert!(active(id));
+        first.set(true);
+        transfers.refresh(Cell::get);
+        assert_eq!(Rc::strong_count(&first), 1);
+        transfers.finish(&first); // Late duplicate notification.
+        assert!(active(id));
+        transfers.finish(&second);
+        assert!(!active(id));
+    }
+
+    #[test]
+    fn overflow_retains_a_single_veto_until_controller_teardown() {
+        let id = u64::MAX - 1;
+        let transfers = Transfers::new(id);
+        for i in 0..(MAX_OBSERVERS * 3) {
+            assert_eq!(transfers.track(Some(i)).is_some(), i < MAX_OBSERVERS);
+        }
+        assert_eq!(transfers.operations.borrow().len(), MAX_OBSERVERS);
+        transfers.refresh(|_| true);
+        assert!(transfers.operations.borrow().is_empty());
+        assert!(transfers.track(Some(1)).is_some());
+        assert_eq!(active_counts().get(&id), Some(&1));
+        drop(transfers);
+        assert!(!active(id));
+    }
+
+    #[test]
+    fn reentrant_finish_during_navigation_keeps_a_new_transfer_alive() {
+        let id = u64::MAX - 3;
+        let transfers = Transfers::new(id);
+        let old = transfers.track(Some(1)).unwrap();
+        transfers.refresh(|_| {
+            transfers.finish(&old);
+            assert!(transfers.track(Some(2)).is_some());
+            true
+        });
+        assert!(active(id));
+        transfers.refresh(|n| *n == 2);
+        assert!(!active(id));
+    }
+
+    #[test]
+    fn closing_one_controller_does_not_clear_a_replacement_with_the_same_id() {
+        let id = u64::MAX - 2;
+        let old = Transfers::<()>::new(id);
+        old.track(None);
+        let replacement = Transfers::new(id);
+        let operation = replacement.track(Some(())).unwrap();
+        drop(old);
+        assert!(active(id));
+        replacement.finish(&operation);
+        assert!(!active(id));
+    }
+}

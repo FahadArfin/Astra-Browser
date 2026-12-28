@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light dark">
+    <title>Export workspace to Astra</title>
+    <link rel="stylesheet" href="export.css">
+    <script type="module" src="export.js"></script>
+  </head>
+  <body>
+    <main>
+      <header>
+        <div class="brand">
+          <img src="icons/48.png" width="26" height="26" alt="">
+          <span>Astra Migration</span>
+        </div>
+        <h1>Export your workspace</h1>
+        <p id="introduction">Export this browser profile. To export another profile, switch to it in the browser and reopen Astra Migration.</p>
+      </header>
+      <fieldset id="workspace">
+        <legend>Source workspace</legend>
+        <label class="preference-option" for="profile-name">
+          <strong>Source profile label <span class="optional">(optional)</span></strong>
+          <input type="text" id="profile-name" maxlength="128" autocomplete="off" spellcheck="false"
+            aria-describedby="profile-name-hint">
+          <small id="profile-name-hint">Appears in Astra’s import wizard. Use a label like Work or Personal.</small>
+        </label>
+        <label class="preference-option" for="window-scope">
+          <strong>Windows, tabs, and groups</strong>
+          <select id="window-scope">
+            <option value="all" selected>All open windows</option>
+            <option value="selected">Choose windows</option>
+            <option value="none">No windows</option>
+          </select>
+        </label>
+        <div id="window-choices" role="group" aria-label="Windows to include" hidden>
+          <p id="window-message" role="status"></p>
+          <div id="window-list"></div>
+        </div>
+      </fieldset>
+      <fieldset id="options">
+        <legend>Also include</legend>
+        <label>
+          <input type="checkbox" name="bookmarks">
+          <span><strong>Bookmarks</strong><small>Favorites and their folders</small></span>
+        </label>
+        <label>
+          <input type="checkbox" name="history">
+          <span><strong>Browsing history</strong><small>Up to 5,000 recent addresses</small></span>
+        </label>
+        <label>
+          <input type="checkbox" name="management">
+          <span><strong>Extension inventory</strong><small>Names, versions, and enabled status</small></span>
+        </label>
+        <label class="preference-option" for="search-engine">
+          <strong>Search engine in Astra</strong>
+          <select id="search-engine">
+            <option value="" selected>Keep Astra default</option>
+          </select>
+        </label>
+        <label class="preference-option" for="home-page">
+          <strong id="home-page-label">Home page in Astra</strong>
+          <input type="url" id="home-page" autocomplete="off" spellcheck="false"
+            aria-labelledby="home-page-label" aria-describedby="home-page-hint">
+          <small id="home-page-hint">Paste the address from your source browser’s settings or leave blank.</small>
+        </label>
+        <label>
+          <input type="checkbox" name="defaultZoom" id="default-zoom">
+          <span><strong>Default web zoom</strong><small>Use this profile’s default page zoom in Astra</small></span>
+        </label>
+      </fieldset>
+      <button type="button" id="download">Download export</button>
+      <div id="status" role="status" aria-live="polite" aria-atomic="true"></div>
+      <p class="privacy">Keep this file private and choose it in Astra’s import wizard. Sign in to websites separately after import.</p>
+    </main>
+  </body>
+</html>

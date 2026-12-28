@@ -1,0 +1,1747 @@
+use crate::extension_ui::{self, TaskInventoryAction, TaskLookup};
+use crate::metrics::{
+    self,
+    attribution::{frame_id, Sampler, Usage},
+    Row,
+};
+use engine::video_info::PlaybackWatch;
+use model::{Action, State};
+use std::{
+    cell::RefCell,
+    cmp::Ordering,
+    collections::{HashMap, HashSet},
+    mem::size_of,
+    ptr::null_mut,
+    time::Instant,
+};
+use webview2_com::Microsoft::Web::WebView2::Win32::{
+    ICoreWebView2, ICoreWebView2Environment, ICoreWebView2_8,
+};
+use windows::core::{Interface, BOOL};
+use windows_sys::{
+    core::{w, PCWSTR},
+    Win32::{
+        Foundation::{HWND, LPARAM, RECT, WPARAM},
+        Graphics::Gdi::{
+            CreateFontIndirectW, DeleteObject, GetMonitorInfoW, GetStockObject, InvalidateRect,
+            MonitorFromWindow, DEFAULT_GUI_FONT, HFONT, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+        },
+        System::LibraryLoader::GetModuleHandleW,
+        UI::{
+            Controls::*,
+            HiDpi::{
+                GetDpiForWindow, SetDialogDpiChangeBehavior, SystemParametersInfoForDpi,
+                DDC_DISABLE_ALL,
+            },
+            Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled, SetFocus},
+            WindowsAndMessaging::*,
+        },
+    },
+};
+
+mod resource_investigation;
+
+const REFRESH_TIMER: usize = 1;
+const REFRESH_MS: u32 = 2_000;
+const INSPECT: u16 = 101;
+const FIND_RENDERER: u16 = 111;
+const INVESTIGATE_RESOURCES: u16 = 114;
+const EXTENSIONS: u16 = 115;
+
+const TAB_ACTIONS: [(u16, &str, i32, Action); 7] = [
+    (102, "&Suspend", 86, Action::Sleep),
+    (103, "&Wake", 72, Action::Wake),
+    (104, "&Reload", 80, Action::Reload),
+    (105, "&Keep awake", 114, Action::KeepAwake),
+    (106, "Close &tab", 92, Action::CloseTab),
+    (109, "Play&back details", 118, Action::PlaybackStats),
+    (110, "De&vTools", 87, Action::DevTools),
+];
+
+const PROCESS_COLUMNS: [(&str, i32); 9] = [
+    ("Process", 183),
+    ("PID", 62),
+    ("CPU %", 76),
+    ("Working set", 108),
+    ("Private WS", 109),
+    ("Private commit", 120),
+    ("Dedicated GPU", 126),
+    ("Shared GPU", 111),
+    ("TCP", 64),
+];
+const PROCESS_WORKING_SET_COLUMN: usize = 3;
+const TAB_COLUMNS: [(&str, i32); 9] = [
+    ("Tab", 192),
+    ("Activity", 128),
+    ("Playback", 140),
+    ("Hidden for", 86),
+    ("Sleeping", 100),
+    ("Window", 66),
+    ("Renderer PID(s)", 115),
+    ("Renderer RAM", 117),
+    ("Address", 235),
+];
+const TAB_PLAYBACK_COLUMN: usize = 2;
+const TAB_HIDDEN_COLUMN: usize = 3;
+const TAB_RENDERER_PID_COLUMN: usize = 6;
+const TAB_RENDERER_RAM_COLUMN: usize = 7;
+
+#[derive(Clone, Copy)]
+pub enum TabActivity {
+    Foreground,
+    Background,
+    ActiveBackground,
+    Idle,
+    LowMemory,
+    Suspended,
+    Restoring,
+    StartPage,
+    Unloaded,
+}
+
+impl TabActivity {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Foreground => "Foreground",
+            Self::Background => "Background",
+            Self::ActiveBackground => "Active background",
+            Self::Idle => "Idle",
+            Self::LowMemory => "Low memory",
+            Self::Suspended => "Suspended",
+            Self::Restoring => "Restoring",
+            Self::StartPage => "Native start page",
+            Self::Unloaded => "Unloaded",
+        }
+    }
+}
+
+pub struct TabStatus<'a> {
+    pub activity: TabActivity,
+    pub hidden_since: Option<Instant>,
+    pub view: Option<&'a ICoreWebView2>,
+}
+
+struct TabRow {
+    id: u64,
+    title: String,
+    state: String,
+    hidden_seconds: Option<u64>,
+    audio_source: Option<ICoreWebView2_8>,
+    playback: Option<Playback>,
+    window: u64,
+    url: String,
+    frame: Option<u32>,
+    usage: Usage,
+    can_suspend: bool,
+    can_wake: bool,
+    can_inspect: bool,
+    keep_awake: bool,
+}
+
+impl TabRow {
+    fn watch_playback(&self) -> Option<PlaybackWatch> {
+        if !self.can_inspect {
+            return None;
+        }
+        let core = self.audio_source.as_ref()?.cast::<ICoreWebView2>().ok()?;
+        PlaybackWatch::start(&core)
+    }
+}
+
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum Playback {
+    Checking,
+    Unknown,
+    NoAudio,
+    Inactive,
+    TabMuted,
+    Playing,
+    PlayingQuietly,
+    PlayingMuted,
+    AudioPlaying,
+}
+
+impl Playback {
+    fn sample(audio: Option<bool>, muted: Option<bool>, player: bool) -> Option<Self> {
+        match (audio, muted, player) {
+            (Some(true), Some(true), _) | (_, Some(true), true) => Some(Self::PlayingMuted),
+            (Some(true), _, _) => Some(Self::AudioPlaying),
+            (Some(false), _, true) => Some(Self::PlayingQuietly),
+            (_, _, true) => Some(Self::Playing),
+            (_, Some(true), _) => Some(Self::TabMuted),
+            (Some(false), _, _) => Some(Self::NoAudio),
+            _ => None,
+        }
+    }
+
+    fn active(self) -> bool {
+        matches!(
+            self,
+            Self::Playing | Self::PlayingQuietly | Self::PlayingMuted | Self::AudioPlaying
+        )
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Checking => "Checking playback…",
+            Self::Unknown => "Playback unknown",
+            Self::NoAudio => "No audio detected",
+            Self::Inactive => "No active playback",
+            Self::TabMuted => "Tab muted",
+            Self::Playing => "Playing",
+            Self::PlayingQuietly => "Playing · quiet",
+            Self::PlayingMuted => "Playing · tab muted",
+            Self::AudioPlaying => "Audio playing",
+        }
+    }
+}
+
+#[derive(Default)]
+struct PlaybackObservation {
+    watch: Option<PlaybackWatch>,
+    attempts: u8,
+}
+
+impl PlaybackObservation {
+    fn refresh(&mut self, tab: &TabRow) -> Option<Playback> {
+        if !tab.can_inspect {
+            return None;
+        }
+        if self.watch.as_ref().is_some_and(PlaybackWatch::failed) {
+            self.watch = None;
+        }
+        if self.watch.is_none() && self.attempts < 3 {
+            self.attempts += 1;
+            self.watch = tab.watch_playback();
+        }
+        let Some(watch) = self.watch.as_ref() else {
+            return Some(if self.attempts < 3 {
+                Playback::Checking
+            } else {
+                Playback::Unknown
+            });
+        };
+        Some(match watch.playing() {
+            Some(true) => Playback::Playing,
+            Some(false) => Playback::Inactive,
+            None if watch.loading() => Playback::Checking,
+            None => Playback::Unknown,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ColumnSort {
+    index: usize,
+    descending: bool,
+}
+
+impl ColumnSort {
+    fn clicked(previous: Option<Self>, index: usize, descending: bool) -> Self {
+        Self {
+            index,
+            descending: previous
+                .filter(|sort| sort.index == index)
+                .map_or(descending, |sort| !sort.descending),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Controls {
+    process_label: HWND,
+    processes: HWND,
+    inspect: HWND,
+    investigate: HWND,
+    extensions: HWND,
+    metrics_note: HWND,
+    tab_label: HWND,
+    find_renderer: HWND,
+    tabs: HWND,
+    actions: [HWND; TAB_ACTIONS.len()],
+    close: HWND,
+}
+
+struct Manager {
+    owner: HWND,
+    active_tab: u64,
+    trend: Option<String>,
+    env: Option<ICoreWebView2Environment>,
+    extension_core: Option<ICoreWebView2>,
+    extension_lookup: Option<ExtensionLookup>,
+    tabs: Vec<TabRow>,
+    playback_watches: HashMap<u64, PlaybackObservation>,
+    extra_playback_tab: Option<u64>,
+    processes: Vec<Row>,
+    process_sampler: metrics::ProcessSampler,
+    process_sample: u64,
+    renderer_sampler: Sampler,
+    controls: Controls,
+    process_sort: ColumnSort,
+    tab_sort: Option<ColumnSort>,
+    font: HFONT,
+    dpi: u32,
+    outcome: Option<(u64, Action)>,
+}
+
+struct ExtensionLookup {
+    inventory: TaskLookup,
+    process_births: HashMap<u32, u64>,
+}
+
+struct ExtensionProcessSample {
+    started_at: u64,
+    detail: String,
+}
+
+impl Drop for Manager {
+    fn drop(&mut self) {
+        if !self.font.is_null() {
+            unsafe {
+                DeleteObject(self.font);
+            }
+        }
+    }
+}
+
+#[repr(C, align(4))]
+struct EmptyDialog {
+    template: DLGTEMPLATE,
+    menu: u16,
+    class: u16,
+    title: u16,
+}
+
+pub fn show(
+    hwnd: HWND,
+    active_tab: u64,
+    env: Option<&ICoreWebView2Environment>,
+    state: &State,
+    details: &HashMap<u64, TabStatus<'_>>,
+    trend: Option<String>,
+) -> Option<(u64, Action)> {
+    let mut tabs = Vec::new();
+    for window in &state.session.windows {
+        for tab in &window.tabs {
+            let visible = window.active == tab.id || window.split == Some(tab.id);
+            let fallback = if visible {
+                TabActivity::Foreground
+            } else if tab.sleeping {
+                TabActivity::Suspended
+            } else {
+                TabActivity::Background
+            };
+            let detail = details.get(&tab.id);
+            let activity = detail.map_or(fallback, |status| status.activity);
+            let unloaded = matches!(activity, TabActivity::Unloaded);
+            let view = detail.and_then(|status| status.view);
+            let hidden_seconds = detail
+                .and_then(|status| status.hidden_since)
+                .map(|since| since.elapsed().as_secs());
+            let mut activity = activity.label().to_owned();
+            if tab.loading {
+                activity.push_str(" · Loading");
+            }
+            tabs.push(TabRow {
+                id: tab.id,
+                title: if tab.title.is_empty() {
+                    "Untitled tab".into()
+                } else {
+                    tab.title.clone()
+                },
+                state: activity,
+                hidden_seconds,
+                audio_source: view.and_then(|core| core.cast().ok()),
+                playback: None,
+                window: window.id,
+                url: tab.url.clone(),
+                frame: view.and_then(frame_id),
+                usage: Usage::default(),
+                can_suspend: !visible
+                    && view.is_some()
+                    && !tab.sleeping
+                    && !tab.loading
+                    && !tab.audio
+                    && !tab.pinned
+                    && !tab.keep_awake
+                    && !tab.failed
+                    && !model::lifecycle::excluded(&tab.url, &state.settings.exclusions),
+                can_wake: tab.sleeping || unloaded,
+                can_inspect: view.is_some()
+                    && !tab.sleeping
+                    && model::navigation::allowed(&tab.url),
+                keep_awake: tab.keep_awake,
+            });
+        }
+    }
+
+    let manager = RefCell::new(Manager {
+        owner: hwnd,
+        active_tab,
+        trend,
+        env: env.cloned(),
+        extension_core: details
+            .get(&active_tab)
+            .and_then(|tab| tab.view)
+            .or_else(|| details.values().find_map(|tab| tab.view))
+            .cloned(),
+        extension_lookup: None,
+        tabs,
+        playback_watches: HashMap::new(),
+        extra_playback_tab: None,
+        processes: Vec::new(),
+        process_sampler: metrics::ProcessSampler::new(),
+        process_sample: 0,
+        renderer_sampler: Sampler::default(),
+        controls: Controls::default(),
+        process_sort: ColumnSort {
+            index: 4,
+            descending: true,
+        },
+        tab_sort: None,
+        font: null_mut(),
+        dpi: 96,
+        outcome: None,
+    });
+    let template = EmptyDialog {
+        template: DLGTEMPLATE {
+            style: WS_POPUP
+                | WS_CAPTION
+                | WS_SYSMENU
+                | WS_THICKFRAME
+                | WS_CLIPCHILDREN
+                | DS_MODALFRAME as u32,
+            dwExtendedStyle: 0,
+            cdit: 0,
+            x: 0,
+            y: 0,
+            cx: 300,
+            cy: 200,
+        },
+        menu: 0,
+        class: 0,
+        title: 0,
+    };
+    unsafe {
+        if InitCommonControlsEx(&INITCOMMONCONTROLSEX {
+            dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+            dwICC: ICC_LISTVIEW_CLASSES,
+        }) == 0
+            || DialogBoxIndirectParamW(
+                GetModuleHandleW(std::ptr::null()),
+                &template.template,
+                hwnd,
+                Some(dialog_proc),
+                &manager as *const RefCell<Manager> as LPARAM,
+            ) == -1
+        {
+            MessageBoxW(
+                hwnd,
+                w!("The Task Manager window could not be opened."),
+                w!("Browser Task Manager"),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+    }
+    manager.into_inner().outcome
+}
+
+unsafe extern "system" fn dialog_proc(
+    dialog: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> isize {
+    if message == WM_INITDIALOG {
+        SetWindowLongPtrW(dialog, GWLP_USERDATA, lparam);
+    }
+    // The modal call keeps this RefCell alive. Control messages and COM can
+    // reenter this procedure synchronously while a refresh is mutating it.
+    let state = GetWindowLongPtrW(dialog, GWLP_USERDATA) as *const RefCell<Manager>;
+    let Some(state) = state.as_ref() else {
+        return 0;
+    };
+    let Ok(mut manager) = state.try_borrow_mut() else {
+        return 0;
+    };
+
+    match message {
+        WM_INITDIALOG => {
+            if manager.initialize(dialog) {
+                SetFocus(manager.controls.processes);
+            } else {
+                EndDialog(dialog, -1);
+            }
+            return 0;
+        }
+        WM_SIZE => manager.layout(dialog),
+        WM_GETMINMAXINFO => {
+            let info = &mut *(lparam as *mut MINMAXINFO);
+            let work = work_area(dialog);
+            info.ptMinTrackSize.x = scale(615, manager.dpi).min(work.right - work.left);
+            info.ptMinTrackSize.y = scale(420, manager.dpi).min(work.bottom - work.top);
+            return 1;
+        }
+        WM_DPICHANGED => {
+            manager.change_dpi(dialog, (wparam & 0xffff) as u32, &*(lparam as *const RECT));
+            return 1;
+        }
+        WM_TIMER if wparam == REFRESH_TIMER => {
+            manager.refresh_processes(true);
+            manager.refresh_playback();
+            if IsWindowEnabled(dialog) != 0 {
+                if let Some((inventory, samples)) = manager.take_extension_lookup() {
+                    drop(manager);
+                    let action = extension_ui::show_task_inventory(dialog, inventory, |pid| {
+                        samples.get(&pid).map(|sample| sample.detail.clone())
+                    });
+                    if let Some(action) = action {
+                        if IsWindow(dialog) == 0 {
+                            return 0;
+                        }
+                        let Ok(mut manager) = state.try_borrow_mut() else {
+                            return 0;
+                        };
+                        match action {
+                            TaskInventoryAction::Refresh => {
+                                manager.start_extension_lookup();
+                            }
+                            TaskInventoryAction::FindProcess(pid) => {
+                                let index = samples.get(&pid).and_then(|sample| {
+                                    manager.processes.iter().position(|row| {
+                                        row.pid == pid && row.started_at == Some(sample.started_at)
+                                    })
+                                });
+                                if let Some(index) = index {
+                                    manager.focus_process(index);
+                                } else {
+                                    drop(manager);
+                                    ui::dialog::info(
+                                        dialog,
+                                        "Extension renderer",
+                                        "The renderer is no longer in the current process sample. Open Extensions to capture an updated snapshot.",
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        WM_NOTIFY => {
+            let notification = &*(lparam as *const NMHDR);
+            if notification.code == LVN_COLUMNCLICK {
+                let column = (*(lparam as *const NMLISTVIEW)).iSubItem as usize;
+                if notification.hwndFrom == manager.controls.processes
+                    && column < PROCESS_COLUMNS.len()
+                {
+                    manager.process_sort =
+                        ColumnSort::clicked(Some(manager.process_sort), column, column >= 2);
+                    manager.refresh_processes(false);
+                } else if notification.hwndFrom == manager.controls.tabs
+                    && column < TAB_COLUMNS.len()
+                {
+                    manager.tab_sort = Some(ColumnSort::clicked(
+                        manager.tab_sort,
+                        column,
+                        matches!(
+                            column,
+                            TAB_PLAYBACK_COLUMN | TAB_HIDDEN_COLUMN | TAB_RENDERER_RAM_COLUMN
+                        ),
+                    ));
+                    manager.sort_tabs(true);
+                }
+            } else if notification.code == LVN_ITEMCHANGED {
+                manager.update_buttons();
+            } else if notification.hwndFrom == manager.controls.processes
+                && notification.code == NM_DBLCLK
+            {
+                let summary = manager.process_summary();
+                drop(manager);
+                inspect_process(dialog, summary);
+            }
+        }
+        WM_COMMAND if (wparam >> 16) as u16 == BN_CLICKED as u16 => {
+            let command = wparam as u16;
+            if command == IDCANCEL as u16 {
+                EndDialog(dialog, 0);
+            } else if command == INSPECT {
+                let summary = manager.process_summary();
+                drop(manager);
+                inspect_process(dialog, summary);
+            } else if command == FIND_RENDERER {
+                manager.find_renderer();
+            } else if command == EXTENSIONS {
+                if !manager.start_extension_lookup() {
+                    drop(manager);
+                    ui::dialog::info(
+                        dialog,
+                        "Task Manager · Profile extensions",
+                        "Open a webpage in this Astra profile to load WebView2 before requesting extension details.",
+                    );
+                }
+            } else if command == INVESTIGATE_RESOURCES {
+                let investigation = manager.resource_investigation();
+                drop(manager);
+                resource_investigation::show(dialog, state, investigation);
+            } else if let Some((tab, action)) = manager.action(command) {
+                let id = tab.id;
+                if action == Action::CloseTab {
+                    let title = wide(&format!("Close “{}”?", tab.title));
+                    drop(manager);
+                    if MessageBoxW(
+                        dialog,
+                        title.as_ptr(),
+                        w!("Close tab"),
+                        MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2,
+                    ) == IDOK
+                    {
+                        state.borrow_mut().outcome = Some((id, action));
+                        EndDialog(dialog, 1);
+                    }
+                } else {
+                    manager.outcome = Some((id, action));
+                    EndDialog(dialog, 1);
+                }
+            }
+        }
+        WM_CLOSE => {
+            EndDialog(dialog, 0);
+        }
+        _ => return 0,
+    }
+    1
+}
+
+impl Manager {
+    unsafe fn initialize(&mut self, dialog: HWND) -> bool {
+        SetWindowTextW(dialog, w!("Browser Task Manager"));
+        SetDialogDpiChangeBehavior(dialog, DDC_DISABLE_ALL, DDC_DISABLE_ALL);
+        self.dpi = GetDpiForWindow(self.owner).max(96);
+        let work = work_area(self.owner);
+        let width = scale(1180, self.dpi).min(work.right - work.left);
+        let height = scale(680, self.dpi).min(work.bottom - work.top);
+        SetWindowPos(
+            dialog,
+            null_mut(),
+            work.left + (work.right - work.left - width) / 2,
+            work.top + (work.bottom - work.top - height) / 2,
+            width,
+            height,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+
+        let heading = self.trend.as_ref().map_or_else(
+            || "Processes".to_owned(),
+            |trend| format!("Processes  ·  {trend}"),
+        );
+        self.controls.process_label = label(dialog, &heading);
+        self.controls.processes = list(dialog, 107);
+        self.controls.inspect = button(dialog, INSPECT, "&Inspect process");
+        self.controls.investigate = button(dialog, INVESTIGATE_RESOURCES, "Investi&gate resources");
+        self.controls.extensions = button(dialog, EXTENSIONS, "E&xtensions");
+        self.controls.metrics_note = label(
+            dialog,
+            "Process samples refresh every 2 seconds. Memory is in MiB. A dash means unavailable.\nRenderer RAM is the mapped processes' working set. Shared renderers have no per-tab total.\nGPU memory is measured per process. Inspect a process for memory scope and network details.",
+        );
+        self.controls.tab_label = label(
+            dialog,
+            "Tabs · Activity at opening · Live playback and renderer samples",
+        );
+        self.controls.find_renderer = button(dialog, FIND_RENDERER, "Find re&nderer");
+        self.controls.tabs = list(dialog, 108);
+        for (control, &(id, title, _, _)) in self.controls.actions.iter_mut().zip(&TAB_ACTIONS) {
+            *control = button(dialog, id, title);
+        }
+        self.controls.close = button(dialog, IDCANCEL as u16, "Close");
+        if self.controls.all().any(|control| control.is_null()) {
+            return false;
+        }
+
+        self.set_font();
+        add_columns(
+            self.controls.processes,
+            &PROCESS_COLUMNS,
+            self.dpi,
+            |index| index > 0,
+        );
+        add_columns(self.controls.tabs, &TAB_COLUMNS, self.dpi, |index| {
+            index == TAB_RENDERER_RAM_COLUMN
+        });
+        self.render_tabs(true);
+        self.layout(dialog);
+        if let Some(index) = self.tabs.iter().position(|t| t.id == self.active_tab) {
+            select_row(self.controls.tabs, Some(index));
+            SendMessageW(self.controls.tabs, LVM_ENSUREVISIBLE, index, 0);
+        }
+        self.refresh_processes(true);
+        self.refresh_playback();
+        SetTimer(dialog, REFRESH_TIMER, REFRESH_MS, None);
+        true
+    }
+
+    unsafe fn change_dpi(&mut self, dialog: HWND, dpi: u32, bounds: &RECT) {
+        for list in [self.controls.processes, self.controls.tabs] {
+            let header = SendMessageW(list, LVM_GETHEADER, 0, 0) as HWND;
+            let count = SendMessageW(header, HDM_GETITEMCOUNT, 0, 0);
+            for index in 0..count as usize {
+                let width = SendMessageW(list, LVM_GETCOLUMNWIDTH, index, 0);
+                SendMessageW(
+                    list,
+                    LVM_SETCOLUMNWIDTH,
+                    index,
+                    width * dpi as isize / self.dpi as isize,
+                );
+            }
+        }
+        self.dpi = dpi;
+        self.set_font();
+        SetWindowPos(
+            dialog,
+            null_mut(),
+            bounds.left,
+            bounds.top,
+            bounds.right - bounds.left,
+            bounds.bottom - bounds.top,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        self.layout(dialog);
+    }
+
+    unsafe fn set_font(&mut self) {
+        let metrics_size = size_of::<NONCLIENTMETRICSW>() as u32;
+        let mut metrics = NONCLIENTMETRICSW {
+            cbSize: metrics_size,
+            ..Default::default()
+        };
+        let font = if SystemParametersInfoForDpi(
+            SPI_GETNONCLIENTMETRICS,
+            metrics_size,
+            (&mut metrics as *mut NONCLIENTMETRICSW).cast(),
+            0,
+            self.dpi,
+        ) != 0
+        {
+            CreateFontIndirectW(&metrics.lfMessageFont)
+        } else {
+            null_mut()
+        };
+        let display_font = if font.is_null() {
+            GetStockObject(DEFAULT_GUI_FONT)
+        } else {
+            font
+        };
+        for control in self.controls.all() {
+            SendMessageW(control, WM_SETFONT, display_font as WPARAM, 1);
+        }
+        if !self.font.is_null() {
+            DeleteObject(self.font);
+        }
+        self.font = font;
+    }
+
+    unsafe fn layout(&self, dialog: HWND) {
+        let mut rect = RECT::default();
+        GetClientRect(dialog, &mut rect);
+        let px = |value| scale(value, self.dpi);
+        let width = rect.right - 2 * px(14);
+        let margin = px(14);
+        let button_gap = px(7);
+        let row_height = px(35);
+        let close_x = rect.right - px(86);
+        let mut action_positions = [(0, 0); TAB_ACTIONS.len()];
+        let mut x = margin;
+        let mut row = 0;
+        for (position, &(_, _, action_width, _)) in action_positions.iter_mut().zip(&TAB_ACTIONS) {
+            if x > margin && x + px(action_width) + button_gap > close_x {
+                x = margin;
+                row += 1;
+            }
+            *position = (x, row);
+            x += px(action_width) + button_gap;
+        }
+        let close_row = row + i32::from(x > close_x);
+        let bottom = rect.bottom - px(42) - close_row * row_height;
+        let process_height = ((bottom - px(144)) * 3 / 5).max(0);
+        let process_bottom = px(48) + process_height;
+        let tab_top = process_bottom + px(95);
+        let place = |control, x, y, w: i32, h: i32| {
+            MoveWindow(control, x, y, w.max(0), h.max(0), 1);
+        };
+        let mut process_action_x = rect.right - margin;
+        for (control, button_width) in [
+            (self.controls.extensions, 108),
+            (self.controls.inspect, 133),
+            (self.controls.investigate, 151),
+        ] {
+            process_action_x -= px(button_width);
+            place(control, process_action_x, px(12), px(button_width), px(28));
+            process_action_x -= button_gap;
+        }
+        place(
+            self.controls.process_label,
+            margin,
+            px(20),
+            process_action_x - margin,
+            px(20),
+        );
+        place(
+            self.controls.processes,
+            px(14),
+            px(48),
+            width,
+            process_height,
+        );
+        place(
+            self.controls.metrics_note,
+            px(14),
+            process_bottom + px(6),
+            width,
+            px(58),
+        );
+        place(
+            self.controls.tab_label,
+            px(14),
+            tab_top - px(22),
+            width - px(145),
+            px(20),
+        );
+        place(
+            self.controls.find_renderer,
+            rect.right - px(147),
+            tab_top - px(32),
+            px(133),
+            px(28),
+        );
+        place(
+            self.controls.tabs,
+            px(14),
+            tab_top,
+            width,
+            bottom - tab_top - px(8),
+        );
+        for ((&control, &(_, _, width, _)), (x, row)) in self
+            .controls
+            .actions
+            .iter()
+            .zip(&TAB_ACTIONS)
+            .zip(action_positions)
+        {
+            place(control, x, bottom + row * row_height, px(width), px(28));
+        }
+        place(
+            self.controls.close,
+            close_x,
+            bottom + close_row * row_height,
+            px(72),
+            px(28),
+        );
+    }
+
+    unsafe fn refresh_processes(&mut self, resample: bool) {
+        let list = self.controls.processes;
+        let selected = selected_index(list)
+            .and_then(|index| self.processes.get(index))
+            .map(|row| row.pid);
+        let old_count = self.processes.len();
+        if resample {
+            self.processes = self.process_sampler.rows(self.env.as_ref());
+            self.process_sample = self.process_sample.wrapping_add(1);
+        }
+        self.processes
+            .sort_by(|left, right| compare_process(left, right, self.process_sort));
+        SendMessageW(list, WM_SETREDRAW, 0, 0);
+        for (index, row) in self.processes.iter().enumerate() {
+            let cells = process_cells(row);
+            set_row(
+                list,
+                index,
+                index >= old_count,
+                cells.each_ref().map(String::as_str),
+            );
+        }
+        for index in (self.processes.len()..old_count).rev() {
+            SendMessageW(list, LVM_DELETEITEM, index, 0);
+        }
+        if let Some(pid) = selected {
+            let selected = self.processes.iter().position(|row| row.pid == pid);
+            if selected != selected_index(list) {
+                select_row(list, None);
+                if let Some(index) = selected {
+                    select_row(list, Some(index));
+                    if !resample {
+                        SendMessageW(list, LVM_ENSUREVISIBLE, index, 0);
+                    }
+                }
+            }
+        }
+        if !resample || old_count == 0 {
+            update_sort_arrow(list, PROCESS_COLUMNS.len(), self.process_sort);
+        }
+        SendMessageW(list, WM_SETREDRAW, 1, 0);
+        InvalidateRect(list, std::ptr::null(), 0);
+        if resample {
+            self.refresh_tab_renderers();
+        }
+        self.update_buttons();
+    }
+
+    unsafe fn refresh_tab_renderers(&mut self) {
+        self.renderer_sampler
+            .refresh(self.env.as_ref(), &self.processes);
+        let sorted_by_renderer = self.tab_sort.is_some_and(|sort| {
+            matches!(
+                sort.index,
+                TAB_RENDERER_PID_COLUMN | TAB_RENDERER_RAM_COLUMN
+            )
+        });
+        let list = self.controls.tabs;
+        let mut changed = false;
+        for (index, tab) in self.tabs.iter_mut().enumerate() {
+            let usage = self.renderer_sampler.usage(tab.frame);
+            if tab.usage != usage {
+                tab.usage = usage;
+                changed = true;
+                if !sorted_by_renderer {
+                    let [pids, ram] = renderer_cells(&tab.usage);
+                    set_cell(list, index, TAB_RENDERER_PID_COLUMN, false, &pids);
+                    set_cell(list, index, TAB_RENDERER_RAM_COLUMN, false, &ram);
+                }
+            }
+        }
+        if sorted_by_renderer && changed {
+            self.sort_tabs(false);
+        }
+    }
+
+    unsafe fn render_tabs(&self, insert: bool) {
+        for (index, tab) in self.tabs.iter().enumerate() {
+            let hidden = tab
+                .hidden_seconds
+                .map_or_else(|| "—".to_owned(), |seconds| format!("{seconds} s"));
+            let sleeping = if tab.keep_awake {
+                "Keep awake"
+            } else {
+                "Automatic"
+            };
+            let window = tab.window.to_string();
+            let [pids, ram] = renderer_cells(&tab.usage);
+            set_row(
+                self.controls.tabs,
+                index,
+                insert,
+                [
+                    &tab.title,
+                    &tab.state,
+                    tab.playback.map_or("—", Playback::label),
+                    &hidden,
+                    sleeping,
+                    &window,
+                    &pids,
+                    &ram,
+                    &tab.url,
+                ],
+            );
+        }
+    }
+
+    unsafe fn sort_tabs(&mut self, user_sorted: bool) {
+        let Some(sort) = self.tab_sort else {
+            return;
+        };
+        let list = self.controls.tabs;
+        let selected = self.selected_tab().map(|tab| tab.id);
+        self.tabs
+            .sort_by(|left, right| compare_tab(left, right, sort));
+        SendMessageW(list, WM_SETREDRAW, 0, 0);
+        self.render_tabs(false);
+        if let Some(index) = selected.and_then(|id| self.tabs.iter().position(|tab| tab.id == id)) {
+            if selected_index(list) != Some(index) {
+                select_row(list, None);
+                select_row(list, Some(index));
+            }
+            if user_sorted {
+                SendMessageW(list, LVM_ENSUREVISIBLE, index, 0);
+            }
+        }
+        if user_sorted {
+            update_sort_arrow(list, TAB_COLUMNS.len(), sort);
+        }
+        SendMessageW(list, WM_SETREDRAW, 1, 0);
+        InvalidateRect(list, std::ptr::null(), 0);
+        self.update_buttons();
+    }
+
+    unsafe fn refresh_playback(&mut self) {
+        let list = self.controls.tabs;
+        let selected_id = selected_index(list)
+            .and_then(|index| self.tabs.get(index))
+            .map(|tab| tab.id)
+            .filter(|&id| id != self.active_tab);
+        let first_visible = SendMessageW(list, LVM_GETTOPINDEX, 0, 0).max(0) as usize;
+        let visible_count = SendMessageW(list, LVM_GETCOUNTPERPAGE, 0, 0).max(0) as usize;
+        // Leave a Media-domain slot available for other inspection requests.
+        // Keep the extra watch when it stays in view, favoring foreground views.
+        let extra_id = self
+            .tabs
+            .iter()
+            .skip(first_visible)
+            .take(visible_count.saturating_add(1))
+            .filter(|tab| {
+                tab.can_inspect
+                    && tab.audio_source.is_some()
+                    && tab.id != self.active_tab
+                    && Some(tab.id) != selected_id
+            })
+            .min_by_key(|tab| {
+                (
+                    tab.hidden_seconds.is_some(),
+                    self.extra_playback_tab != Some(tab.id),
+                )
+            })
+            .map(|tab| tab.id);
+        self.extra_playback_tab = extra_id;
+        let observed_ids = [Some(self.active_tab), selected_id, extra_id];
+        self.playback_watches
+            .retain(|id, _| observed_ids.contains(&Some(*id)));
+
+        let sorted_by_playback = self
+            .tab_sort
+            .is_some_and(|sort| sort.index == TAB_PLAYBACK_COLUMN);
+        let mut changed = false;
+        for (index, tab) in self.tabs.iter_mut().enumerate() {
+            let mut playing = BOOL::default();
+            let mut muted = BOOL::default();
+            let (audio, muted) = tab.audio_source.as_ref().map_or((None, None), |source| {
+                (
+                    source
+                        .IsDocumentPlayingAudio(&mut playing)
+                        .ok()
+                        .map(|()| playing.as_bool()),
+                    source.IsMuted(&mut muted).ok().map(|()| muted.as_bool()),
+                )
+            });
+            let observed = if observed_ids.contains(&Some(tab.id)) {
+                self.playback_watches
+                    .entry(tab.id)
+                    .or_default()
+                    .refresh(tab)
+            } else {
+                None
+            };
+            let playback = match observed {
+                Some(Playback::Checking | Playback::Unknown) if audio != Some(true) => observed,
+                Some(Playback::Inactive) if audio != Some(true) && muted != Some(true) => observed,
+                _ => {
+                    Playback::sample(audio, muted, observed == Some(Playback::Playing)).or(observed)
+                }
+            };
+            if tab.playback != playback {
+                tab.playback = playback;
+                changed = true;
+                if !sorted_by_playback {
+                    set_cell(
+                        list,
+                        index,
+                        TAB_PLAYBACK_COLUMN,
+                        false,
+                        playback.map_or("—", Playback::label),
+                    );
+                }
+            }
+        }
+        if changed {
+            if sorted_by_playback {
+                self.sort_tabs(false);
+            } else {
+                self.update_buttons();
+            }
+        }
+    }
+
+    unsafe fn selected_tab(&self) -> Option<&TabRow> {
+        self.tabs.get(selected_index(self.controls.tabs)?)
+    }
+
+    unsafe fn selected_tab_renderer(&self) -> Option<usize> {
+        heaviest_renderer(&self.processes, &self.selected_tab()?.usage)
+    }
+
+    unsafe fn find_renderer(&self) {
+        if let Some(index) = self.selected_tab_renderer() {
+            self.focus_process(index);
+        }
+    }
+
+    unsafe fn focus_process(&self, index: usize) {
+        let list = self.controls.processes;
+        select_row(list, None);
+        select_row(list, Some(index));
+        SendMessageW(list, LVM_ENSUREVISIBLE, index, 0);
+        SetFocus(list);
+        self.update_buttons();
+    }
+
+    unsafe fn update_buttons(&self) {
+        EnableWindow(
+            self.controls.inspect,
+            selected_index(self.controls.processes).is_some() as i32,
+        );
+        EnableWindow(
+            self.controls.find_renderer,
+            self.selected_tab_renderer().is_some() as i32,
+        );
+        let tab = self.selected_tab();
+        for (&control, &(_, _, _, action)) in self.controls.actions.iter().zip(&TAB_ACTIONS) {
+            EnableWindow(
+                control,
+                tab.is_some_and(|tab| action_allowed(tab, action)) as i32,
+            );
+        }
+        SetWindowTextW(
+            self.controls.actions[3],
+            if tab.is_some_and(|tab| tab.keep_awake) {
+                w!("Allow slee&ping")
+            } else {
+                w!("&Keep awake")
+            },
+        );
+    }
+
+    unsafe fn action(&self, command: u16) -> Option<(&TabRow, Action)> {
+        let tab = self.selected_tab()?;
+        let &(_, _, _, action) = TAB_ACTIONS.iter().find(|&&(id, _, _, _)| id == command)?;
+        action_allowed(tab, action).then_some((tab, action))
+    }
+
+    unsafe fn start_extension_lookup(&mut self) -> bool {
+        if self.extension_lookup.is_some() {
+            return true;
+        }
+        let Some(core) = self.extension_core.as_ref() else {
+            return false;
+        };
+        let process_births = self
+            .processes
+            .iter()
+            .filter_map(|row| Some((row.pid, row.started_at?)))
+            .collect();
+        let inventory = TaskLookup::start(core, self.env.as_ref());
+        self.extension_lookup = Some(ExtensionLookup {
+            inventory,
+            process_births,
+        });
+        SetWindowTextW(self.controls.extensions, w!("Reading…"));
+        true
+    }
+
+    unsafe fn take_extension_lookup(
+        &mut self,
+    ) -> Option<(
+        Result<extension_ui::TaskInventory, String>,
+        HashMap<u32, ExtensionProcessSample>,
+    )> {
+        let inventory = self.extension_lookup.as_ref()?.inventory.take_ready()?;
+        let lookup = self.extension_lookup.take()?;
+        SetWindowTextW(self.controls.extensions, w!("E&xtensions"));
+        let pids = inventory
+            .as_ref()
+            .into_iter()
+            .flat_map(|inventory| inventory.frame_pids())
+            .collect::<HashSet<_>>();
+        // Match PID and creation time on both sides of the frame query.
+        let samples = self
+            .processes
+            .iter()
+            .filter_map(|row| {
+                let started_at = row.started_at?;
+                if !pids.contains(&row.pid)
+                    || lookup.process_births.get(&row.pid).copied()? != started_at
+                {
+                    return None;
+                }
+                let [_, pid, cpu, working, private, commit, dedicated, shared, _] =
+                    process_cells(row);
+                let detail = format!(
+                    "PID {pid} · CPU {cpu} (% of system)\n\
+                     Working set {working} MiB · Private working set {private} MiB · Private commit {commit} MiB\n\
+                     Dedicated GPU {dedicated} MiB · Shared GPU {shared} MiB"
+                );
+                Some((row.pid, ExtensionProcessSample { started_at, detail }))
+            })
+            .collect();
+        Some((inventory, samples))
+    }
+
+    unsafe fn process_summary(&self) -> Option<String> {
+        let row = self
+            .processes
+            .get(selected_index(self.controls.processes)?)?;
+        let [role, pid, cpu, working, private, commit, dedicated, shared, tcp] = process_cells(row);
+        let scope = match row.role.as_str() {
+            "Renderer" => renderer_scope(row.pid, &self.tabs),
+            "Extension renderer" => String::from(
+                "\r\n\r\nThese are whole-process counters. Open Extensions for profile inventory and any frame associations WebView2 reports.",
+            ),
+            "GPU" => String::from(
+                "\r\n\r\nScope: WebView2 shares graphics and media services across tabs. GPU memory and engine activity here describe this process.",
+            ),
+            _ => String::new(),
+        };
+        Some(format!(
+            "{role} · PID {pid}\r\n{}{scope}\r\n\r\nCPU (% of system): {cpu}\r\nWorking set (MiB): {working} · private and shared pages in RAM\r\nPrivate working set (MiB): {private} · private pages in RAM\r\nPrivate commit (MiB): {commit} · private committed virtual memory\r\nDedicated GPU memory (MiB): {dedicated} · dedicated graphics memory\r\nShared GPU memory (MiB): {shared} · system RAM used for graphics\r\nEstablished TCP connections: {tcp}\r\n\r\nMemory counters can overlap. A dash means the sample is unavailable.\r\nUDP counts bound endpoints. TCP rates require continuing connections.",
+            row.inspection_detail(self.env.as_ref())
+        ))
+    }
+}
+
+impl Controls {
+    fn all(&self) -> impl Iterator<Item = HWND> + '_ {
+        [
+            self.process_label,
+            self.processes,
+            self.inspect,
+            self.investigate,
+            self.extensions,
+            self.metrics_note,
+            self.tab_label,
+            self.find_renderer,
+            self.tabs,
+        ]
+        .into_iter()
+        .chain(self.actions)
+        .chain([self.close])
+    }
+}
+
+fn action_allowed(tab: &TabRow, action: Action) -> bool {
+    match action {
+        Action::Sleep => tab.can_suspend && !tab.playback.is_some_and(Playback::active),
+        Action::Wake => tab.can_wake,
+        Action::PlaybackStats | Action::DevTools => tab.can_inspect,
+        _ => true,
+    }
+}
+
+fn compare_available<T>(
+    left: Option<T>,
+    right: Option<T>,
+    descending: bool,
+    compare: impl Fn(T, T) -> Ordering,
+) -> Ordering {
+    match (left, right) {
+        (Some(left), Some(right)) if descending => compare(right, left),
+        (Some(left), Some(right)) => compare(left, right),
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
+        (None, None) => Ordering::Equal,
+    }
+}
+
+fn compare_tab(left: &TabRow, right: &TabRow, sort: ColumnSort) -> Ordering {
+    let text = |left: &str, right: &str| {
+        left.chars()
+            .flat_map(char::to_lowercase)
+            .cmp(right.chars().flat_map(char::to_lowercase))
+    };
+    let comparison = match sort.index {
+        TAB_PLAYBACK_COLUMN => {
+            compare_available(left.playback, right.playback, sort.descending, |a, b| {
+                a.cmp(&b)
+            })
+        }
+        TAB_HIDDEN_COLUMN => compare_available(
+            left.hidden_seconds,
+            right.hidden_seconds,
+            sort.descending,
+            |a, b| a.cmp(&b),
+        ),
+        TAB_RENDERER_PID_COLUMN => compare_available(
+            (!left.usage.pids.is_empty()).then_some(left.usage.pids.as_slice()),
+            (!right.usage.pids.is_empty()).then_some(right.usage.pids.as_slice()),
+            sort.descending,
+            |a, b| a.cmp(b),
+        ),
+        TAB_RENDERER_RAM_COLUMN => compare_available(
+            left.usage.working_set_bytes,
+            right.usage.working_set_bytes,
+            sort.descending,
+            |a, b| a.cmp(&b),
+        ),
+        column => {
+            let (left, right) = if sort.descending {
+                (right, left)
+            } else {
+                (left, right)
+            };
+            match column {
+                0 => text(&left.title, &right.title),
+                1 => text(&left.state, &right.state),
+                4 => left.keep_awake.cmp(&right.keep_awake),
+                5 => left.window.cmp(&right.window),
+                8 => left.url.cmp(&right.url),
+                _ => Ordering::Equal,
+            }
+        }
+    };
+    comparison.then(left.id.cmp(&right.id))
+}
+
+fn compare_process(left: &Row, right: &Row, sort: ColumnSort) -> Ordering {
+    let number = |left, right| {
+        compare_available(left, right, sort.descending, |left: u64, right| {
+            left.cmp(&right)
+        })
+    };
+    let comparison = match sort.index {
+        0 => compare_available(
+            Some(&left.role),
+            Some(&right.role),
+            sort.descending,
+            |left, right| left.cmp(right),
+        ),
+        1 => number(Some(left.pid.into()), Some(right.pid.into())),
+        2 => compare_available(left.cpu, right.cpu, sort.descending, |left, right| {
+            left.total_cmp(&right)
+        }),
+        PROCESS_WORKING_SET_COLUMN => number(
+            left.memory_available.then_some(left.working_set_bytes),
+            right.memory_available.then_some(right.working_set_bytes),
+        ),
+        4 => number(
+            left.private_available.then_some(left.private_bytes),
+            right.private_available.then_some(right.private_bytes),
+        ),
+        5 => number(
+            left.memory_available.then_some(left.committed_bytes),
+            right.memory_available.then_some(right.committed_bytes),
+        ),
+        6 => number(left.dedicated_gpu_bytes, right.dedicated_gpu_bytes),
+        7 => number(left.shared_gpu_bytes, right.shared_gpu_bytes),
+        8 => number(
+            left.tcp_connections.map(u64::from),
+            right.tcp_connections.map(u64::from),
+        ),
+        _ => Ordering::Equal,
+    };
+    comparison.then(left.pid.cmp(&right.pid))
+}
+
+fn heaviest_renderer(processes: &[Row], usage: &Usage) -> Option<usize> {
+    let sort = ColumnSort {
+        index: PROCESS_WORKING_SET_COLUMN,
+        descending: true,
+    };
+    processes
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.role == "Renderer" && usage.pids.contains(&row.pid))
+        .min_by(|(_, left), (_, right)| compare_process(left, right, sort))
+        .map(|(index, _)| index)
+}
+
+fn renderer_scope(pid: u32, tabs: &[TabRow]) -> String {
+    let mut separate = 0;
+    let mut together = 0;
+    let mut unknown = 0;
+    let mut matching = tabs
+        .iter()
+        .filter(|tab| tab.usage.pids.contains(&pid))
+        .inspect(|tab| {
+            let sample = tab.usage.placement;
+            separate += sample.separate;
+            together += sample.together;
+            unknown += sample.unknown;
+        });
+    let Some(first) = matching.next() else {
+        return "\r\n\r\nThe latest renderer sample could not associate this process with a listed tab.".into();
+    };
+    let mut scope = String::from("\r\n\r\nTabs mapped to this renderer in the latest sample:");
+    for tab in std::iter::once(first).chain(matching.by_ref()).take(5) {
+        let mut chars = tab
+            .title
+            .chars()
+            .map(|ch| if ch.is_control() { ' ' } else { ch });
+        let title: String = chars.by_ref().take(64).collect();
+        let suffix = if chars.next().is_some() { "…" } else { "" };
+        scope.push_str(&format!("\r\n  {title}{suffix} (window {})", tab.window));
+    }
+    let remaining = matching.count();
+    if remaining > 0 {
+        scope.push_str(&format!("\r\n  +{remaining} more"));
+    }
+    scope.push_str("\r\nThe working set includes the entire renderer process.");
+    scope.push_str(&format!(
+        "\r\n\r\nCross-site frames across the mapped tabs, by HTTP(S) address\r\nDifferent renderer from parent {separate} · Same renderer {together}\r\nUnclassified frame pairs {unknown} · WebView2 manages site isolation.\r\nThis sample cannot verify enforcement."
+    ));
+    scope
+}
+
+fn memory_label(bytes: Option<u64>) -> String {
+    bytes.map_or_else(
+        || "—".into(),
+        |value| format!("{:.1}", value as f64 / 1_048_576.0),
+    )
+}
+
+fn renderer_cells(usage: &Usage) -> [String; 2] {
+    let pids = if usage.pids.is_empty() {
+        "—".into()
+    } else {
+        usage
+            .pids
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(" + ")
+    };
+    let ram = if usage.shared {
+        "Shared".into()
+    } else {
+        memory_label(usage.working_set_bytes)
+    };
+    [pids, ram]
+}
+
+fn process_cells(row: &Row) -> [String; PROCESS_COLUMNS.len()] {
+    [
+        row.role.clone(),
+        row.pid.to_string(),
+        row.cpu
+            .map_or_else(|| "—".into(), |value| format!("{value:.1}")),
+        memory_label(row.memory_available.then_some(row.working_set_bytes)),
+        memory_label(row.private_available.then_some(row.private_bytes)),
+        memory_label(row.memory_available.then_some(row.committed_bytes)),
+        memory_label(row.dedicated_gpu_bytes),
+        memory_label(row.shared_gpu_bytes),
+        row.tcp_connections
+            .map_or_else(|| "—".into(), |count| count.to_string()),
+    ]
+}
+
+unsafe fn inspect_process(dialog: HWND, summary: Option<String>) {
+    if let Some(summary) = summary {
+        let summary = wide(&summary);
+        MessageBoxW(
+            dialog,
+            summary.as_ptr(),
+            w!("Process details"),
+            MB_OK | MB_ICONINFORMATION,
+        );
+    }
+}
+
+unsafe fn label(dialog: HWND, title: &str) -> HWND {
+    control(dialog, WC_STATICW, title, 0, 0, 0)
+}
+
+unsafe fn button(dialog: HWND, id: u16, title: &str) -> HWND {
+    control(
+        dialog,
+        WC_BUTTONW,
+        title,
+        id,
+        WS_TABSTOP | BS_PUSHBUTTON as u32,
+        0,
+    )
+}
+
+unsafe fn list(dialog: HWND, id: u16) -> HWND {
+    let style = WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS;
+    let list = control(dialog, WC_LISTVIEWW, "", id, style, WS_EX_CLIENTEDGE);
+    SendMessageW(
+        list,
+        LVM_SETEXTENDEDLISTVIEWSTYLE,
+        0,
+        (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP) as LPARAM,
+    );
+    list
+}
+
+unsafe fn control(
+    dialog: HWND,
+    class: PCWSTR,
+    title: &str,
+    id: u16,
+    style: u32,
+    extended: u32,
+) -> HWND {
+    let title = wide(title);
+    CreateWindowExW(
+        extended,
+        class,
+        title.as_ptr(),
+        WS_CHILD | WS_VISIBLE | style,
+        0,
+        0,
+        1,
+        1,
+        dialog,
+        id as usize as HMENU,
+        GetModuleHandleW(std::ptr::null()),
+        std::ptr::null(),
+    )
+}
+
+unsafe fn add_columns(
+    list: HWND,
+    columns: &[(&str, i32)],
+    dpi: u32,
+    numeric: impl Fn(usize) -> bool,
+) {
+    for (index, &(name, width)) in columns.iter().enumerate() {
+        let mut name = wide(name);
+        let col = LVCOLUMNW {
+            mask: LVCF_TEXT | LVCF_WIDTH | LVCF_FMT,
+            fmt: if numeric(index) {
+                LVCFMT_RIGHT
+            } else {
+                LVCFMT_LEFT
+            },
+            pszText: name.as_mut_ptr(),
+            cx: scale(width, dpi),
+            ..Default::default()
+        };
+        SendMessageW(
+            list,
+            LVM_INSERTCOLUMNW,
+            index,
+            &col as *const LVCOLUMNW as LPARAM,
+        );
+    }
+}
+
+unsafe fn set_row<const N: usize>(list: HWND, index: usize, insert: bool, cells: [&str; N]) {
+    for (column, text) in cells.into_iter().enumerate() {
+        set_cell(list, index, column, insert && column == 0, text);
+    }
+}
+
+unsafe fn set_cell(list: HWND, index: usize, column: usize, insert: bool, text: &str) {
+    let mut text = wide(text);
+    let item = LVITEMW {
+        mask: LVIF_TEXT,
+        iItem: index as i32,
+        iSubItem: column as i32,
+        pszText: text.as_mut_ptr(),
+        ..Default::default()
+    };
+    let message = if insert {
+        LVM_INSERTITEMW
+    } else {
+        LVM_SETITEMTEXTW
+    };
+    SendMessageW(list, message, index, &item as *const LVITEMW as LPARAM);
+}
+
+unsafe fn selected_index(list: HWND) -> Option<usize> {
+    SendMessageW(list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as LPARAM)
+        .try_into()
+        .ok()
+}
+
+unsafe fn select_row(list: HWND, index: Option<usize>) {
+    let state_mask = LVIS_SELECTED | LVIS_FOCUSED;
+    let item = LVITEMW {
+        state: if index.is_some() { state_mask } else { 0 },
+        stateMask: state_mask,
+        ..Default::default()
+    };
+    SendMessageW(
+        list,
+        LVM_SETITEMSTATE,
+        index.unwrap_or(usize::MAX),
+        &item as *const LVITEMW as LPARAM,
+    );
+}
+
+unsafe fn update_sort_arrow(list: HWND, column_count: usize, sort: ColumnSort) {
+    let header = SendMessageW(list, LVM_GETHEADER, 0, 0) as HWND;
+    for index in 0..column_count {
+        let mut item = HDITEMW {
+            mask: HDI_FORMAT,
+            ..Default::default()
+        };
+        SendMessageW(
+            header,
+            HDM_GETITEMW,
+            index,
+            &mut item as *mut HDITEMW as LPARAM,
+        );
+        item.fmt &= !(HDF_SORTUP | HDF_SORTDOWN);
+        if index == sort.index {
+            item.fmt |= if sort.descending {
+                HDF_SORTDOWN
+            } else {
+                HDF_SORTUP
+            };
+        }
+        SendMessageW(
+            header,
+            HDM_SETITEMW,
+            index,
+            &item as *const HDITEMW as LPARAM,
+        );
+    }
+}
+
+unsafe fn work_area(window: HWND) -> RECT {
+    let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if GetMonitorInfoW(monitor, &mut info) != 0 {
+        info.rcWork
+    } else {
+        RECT {
+            left: 0,
+            top: 0,
+            right: GetSystemMetrics(SM_CXSCREEN),
+            bottom: GetSystemMetrics(SM_CYSCREEN),
+        }
+    }
+}
+
+fn scale(dip: i32, dpi: u32) -> i32 {
+    (dip * dpi as i32 + 48) / 96
+}
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16()
+        .map(|unit| if unit == 0 { 0xfffd } else { unit })
+        .chain([0])
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_renderer_prefers_the_largest_available_working_set() {
+        let row = |pid, role: &str, working_set_bytes, memory_available| Row {
+            pid,
+            role: role.into(),
+            working_set_bytes,
+            memory_available,
+            ..Row::default()
+        };
+        let processes = [
+            row(1, "Renderer", 500, false),
+            row(2, "Renderer", 10, true),
+            row(3, "GPU", 1_000, true),
+            row(4, "Renderer", 20, true),
+            row(5, "Renderer", 20, true),
+            row(6, "Renderer", 500, true),
+        ];
+        let usage = Usage {
+            pids: vec![1, 2, 3, 4, 5],
+            shared: true,
+            ..Usage::default()
+        };
+        assert_eq!(heaviest_renderer(&processes, &usage), Some(3));
+        assert_eq!(heaviest_renderer(&processes, &Usage::default()), None);
+    }
+
+    #[test]
+    fn tab_metrics_sort_by_value_with_unavailable_samples_last() {
+        let tab = |id, hidden_seconds, playback, usage| TabRow {
+            id,
+            title: String::new(),
+            state: String::new(),
+            hidden_seconds,
+            audio_source: None,
+            playback,
+            window: 1,
+            url: String::new(),
+            frame: None,
+            usage,
+            can_suspend: false,
+            can_wake: false,
+            can_inspect: false,
+            keep_awake: false,
+        };
+        let tabs = [
+            tab(1, None, None, Usage::default()),
+            tab(
+                2,
+                Some(2),
+                Some(Playback::AudioPlaying),
+                Usage {
+                    pids: vec![2, 100],
+                    shared: true,
+                    ..Usage::default()
+                },
+            ),
+            tab(
+                3,
+                Some(10),
+                Some(Playback::NoAudio),
+                Usage {
+                    pids: vec![10],
+                    working_set_bytes: Some(10 * 1_048_576),
+                    ..Usage::default()
+                },
+            ),
+            tab(
+                4,
+                None,
+                None,
+                Usage {
+                    pids: vec![1000],
+                    working_set_bytes: Some(2 * 1_048_576),
+                    ..Usage::default()
+                },
+            ),
+        ];
+        let order = |sort| {
+            let mut rows = tabs.each_ref();
+            rows.sort_by(|left, right| compare_tab(left, right, sort));
+            rows.map(|row| row.id)
+        };
+
+        let hidden = ColumnSort::clicked(None, TAB_HIDDEN_COLUMN, true);
+        assert_eq!(order(hidden), [3, 2, 1, 4]);
+        assert_eq!(
+            order(ColumnSort::clicked(Some(hidden), TAB_HIDDEN_COLUMN, true)),
+            [2, 3, 1, 4]
+        );
+
+        let playback = ColumnSort::clicked(Some(hidden), TAB_PLAYBACK_COLUMN, true);
+        assert_eq!(order(playback), [2, 3, 1, 4]);
+        assert_eq!(
+            order(ColumnSort::clicked(
+                Some(playback),
+                TAB_PLAYBACK_COLUMN,
+                true
+            )),
+            [3, 2, 1, 4]
+        );
+
+        let pid = ColumnSort::clicked(None, TAB_RENDERER_PID_COLUMN, false);
+        assert_eq!(order(pid), [2, 3, 4, 1]);
+        assert_eq!(
+            order(ColumnSort::clicked(
+                Some(pid),
+                TAB_RENDERER_PID_COLUMN,
+                false
+            )),
+            [4, 3, 2, 1]
+        );
+
+        let ram = ColumnSort::clicked(None, TAB_RENDERER_RAM_COLUMN, true);
+        assert_eq!(order(ram), [3, 4, 1, 2]);
+        assert_eq!(
+            order(ColumnSort::clicked(
+                Some(ram),
+                TAB_RENDERER_RAM_COLUMN,
+                true
+            )),
+            [4, 3, 1, 2]
+        );
+        assert_eq!(renderer_cells(&tabs[0].usage), ["—", "—"]);
+        assert_eq!(renderer_cells(&tabs[1].usage), ["2 + 100", "Shared"]);
+        assert_eq!(renderer_cells(&tabs[2].usage), ["10", "10.0"]);
+    }
+}

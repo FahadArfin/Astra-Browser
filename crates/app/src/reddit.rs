@@ -1,0 +1,332 @@
+//! Explicit navigation between Reddit's public browser routes.
+use model::{navigation, RedditCommand};
+use url::Url;
+
+const CLASSIC: &str = "old.reddit.com";
+const MODERN: &str = "www.reddit.com";
+const SHORT: &str = "redd.it";
+
+const COMMANDS: [(&str, RedditCommand); 10] = [
+    ("Open on old.reddit.com", RedditCommand::Classic),
+    ("Open on www.reddit.com", RedditCommand::Modern),
+    ("Open subreddit", RedditCommand::Community),
+    ("Show newest posts", RedditCommand::NewPosts),
+    ("Show top posts", RedditCommand::TopPosts),
+    ("Show top posts this week", RedditCommand::TopPostsThisWeek),
+    ("Sort comments by best", RedditCommand::BestComments),
+    ("Sort comments by newest", RedditCommand::NewComments),
+    ("Sort comments by top", RedditCommand::TopComments),
+    ("Open full discussion", RedditCommand::AllComments),
+];
+
+#[derive(Clone, Copy)]
+enum Page<'a> {
+    Feed {
+        subreddit: Option<&'a str>,
+        sort: Option<&'a str>,
+    },
+    Thread {
+        subreddit: Option<&'a str>,
+        id: &'a str,
+        focused: bool,
+    },
+}
+
+impl<'a> Page<'a> {
+    fn parent_community(self) -> Option<&'a str> {
+        match self {
+            Self::Feed {
+                subreddit,
+                sort: Some(_),
+            }
+            | Self::Thread { subreddit, .. } => subreddit,
+            _ => None,
+        }
+    }
+
+    fn supports(self, url: &Url, command: RedditCommand) -> bool {
+        match command {
+            RedditCommand::Classic => url.host_str() != Some(CLASSIC),
+            RedditCommand::Modern => url.host_str() != Some(MODERN),
+            RedditCommand::Community => self.parent_community().is_some(),
+            RedditCommand::NewPosts => {
+                matches!(self, Self::Feed { sort, .. } if sort != Some("new"))
+            }
+            RedditCommand::TopPosts | RedditCommand::TopPostsThisWeek => {
+                let Self::Feed { sort, .. } = self else {
+                    return false;
+                };
+                if sort != Some("top") {
+                    return true;
+                }
+                let period = url.query_pairs().find(|(key, _)| key == "t");
+                if command == RedditCommand::TopPostsThisWeek {
+                    !period.is_some_and(|(_, value)| value == "week")
+                } else {
+                    period.is_some()
+                }
+            }
+            RedditCommand::BestComments
+            | RedditCommand::NewComments
+            | RedditCommand::TopComments => {
+                matches!(self, Self::Thread { .. })
+            }
+            RedditCommand::AllComments => {
+                matches!(self, Self::Thread { focused, .. } if focused
+                    || url.fragment().is_some()
+                    || url.query_pairs().any(|(key, _)| matches!(key.as_ref(), "context" | "depth")))
+            }
+        }
+    }
+}
+
+fn reddit_url(raw: &str) -> Option<Url> {
+    let url = navigation::web_url(raw)?;
+    (url.scheme() == "https"
+        && url.port().is_none()
+        && matches!(
+            url.host_str(),
+            Some("reddit.com" | MODERN | CLASSIC | SHORT)
+        ))
+    .then_some(url)
+}
+
+fn subreddit_name(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+fn post_id(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_alphanumeric())
+}
+
+fn feed_sort(segment: &str) -> bool {
+    matches!(
+        segment,
+        "best" | "hot" | "new" | "top" | "rising" | "controversial"
+    )
+}
+
+fn thread<'a>(
+    mut segments: impl Iterator<Item = &'a str>,
+    subreddit: Option<&'a str>,
+) -> Option<Page<'a>> {
+    let id = segments.next().filter(|id| post_id(id))?;
+    let title = segments.next();
+    let comment = segments.next();
+    if title.is_some_and(|value| {
+        value.is_empty() || value.ends_with(".json") || value.ends_with(".rss")
+    }) || comment.is_some_and(|value| !post_id(value))
+        || segments.next().is_some()
+    {
+        return None;
+    }
+    Some(Page::Thread {
+        subreddit,
+        id,
+        focused: comment.is_some(),
+    })
+}
+
+fn page(url: &Url) -> Option<Page<'_>> {
+    let path = url.path().strip_prefix('/')?;
+    let mut segments = path.strip_suffix('/').unwrap_or(path).split('/');
+    let first = segments.next()?;
+
+    if url.host_str() == Some(SHORT) {
+        return (post_id(first) && segments.next().is_none()).then_some(Page::Thread {
+            subreddit: None,
+            id: first,
+            focused: false,
+        });
+    }
+
+    match first {
+        "" if url.path() == "/" => Some(Page::Feed {
+            subreddit: None,
+            sort: None,
+        }),
+        "r" => {
+            let subreddit = segments.next().filter(|name| subreddit_name(name))?;
+            match segments.next() {
+                None => Some(Page::Feed {
+                    subreddit: Some(subreddit),
+                    sort: None,
+                }),
+                Some("comments") => thread(segments, Some(subreddit)),
+                Some(sort) if feed_sort(sort) && segments.next().is_none() => Some(Page::Feed {
+                    subreddit: Some(subreddit),
+                    sort: Some(sort),
+                }),
+                _ => None,
+            }
+        }
+        "comments" => thread(segments, None),
+        sort if feed_sort(sort) && segments.next().is_none() => Some(Page::Feed {
+            subreddit: None,
+            sort: Some(sort),
+        }),
+        _ => None,
+    }
+}
+
+pub(super) fn commands(raw: &str) -> Vec<(&'static str, RedditCommand)> {
+    let Some(url) = reddit_url(raw) else {
+        return Vec::new();
+    };
+    let Some(page) = page(&url) else {
+        return Vec::new();
+    };
+    COMMANDS
+        .into_iter()
+        .filter(|&(_, command)| page.supports(&url, command))
+        .collect()
+}
+
+fn copy_view_options(source: &Url, destination: &mut Url, sort: Option<&str>, full_thread: bool) {
+    destination.set_query(None);
+    {
+        let options = source
+            .query_pairs()
+            .filter(|(key, value)| match key.as_ref() {
+                "sort" => sort.is_none(),
+                "context" | "depth" => !full_thread && value.parse::<u16>().is_ok(),
+                "t" => true,
+                _ => false,
+            });
+        let mut query = destination.query_pairs_mut();
+        query.extend_pairs(options);
+        if let Some(sort) = sort {
+            query.append_pair("sort", sort);
+        }
+    }
+    if destination.query() == Some("") {
+        destination.set_query(None);
+    }
+}
+
+fn set_thread_path(destination: &mut Url, subreddit: Option<&str>, id: &str) {
+    let path = match subreddit {
+        Some(name) => format!("/r/{name}/comments/{id}/"),
+        None => format!("/comments/{id}/"),
+    };
+    destination.set_path(&path);
+}
+
+pub(super) fn destination(raw: &str, command: RedditCommand) -> Option<Url> {
+    let source = reddit_url(raw)?;
+    let page = page(&source)?;
+    if !page.supports(&source, command) {
+        return None;
+    }
+    let mut destination = source.clone();
+    let short = source.host_str() == Some(SHORT);
+    let host = match command {
+        RedditCommand::Classic => Some(CLASSIC),
+        RedditCommand::Modern => Some(MODERN),
+        _ if short => Some(MODERN),
+        _ => None,
+    };
+    if let Some(host) = host {
+        destination.set_host(Some(host)).ok()?;
+    }
+    if short || command == RedditCommand::AllComments {
+        let Page::Thread { subreddit, id, .. } = page else {
+            return None;
+        };
+        set_thread_path(&mut destination, subreddit, id);
+    }
+    match command {
+        RedditCommand::Classic | RedditCommand::Modern => {
+            copy_view_options(&source, &mut destination, None, false);
+        }
+        RedditCommand::Community => {
+            destination.set_path(&format!("/r/{}/", page.parent_community()?));
+            destination.set_query(None);
+            destination.set_fragment(None);
+        }
+        RedditCommand::NewPosts | RedditCommand::TopPosts | RedditCommand::TopPostsThisWeek => {
+            let Page::Feed { subreddit, .. } = page else {
+                return None;
+            };
+            let sort = if command == RedditCommand::NewPosts {
+                "new"
+            } else {
+                "top"
+            };
+            let path = match subreddit {
+                Some(name) => format!("/r/{name}/{sort}/"),
+                None => format!("/{sort}/"),
+            };
+            destination.set_path(&path);
+            destination.set_query((command == RedditCommand::TopPostsThisWeek).then_some("t=week"));
+            destination.set_fragment(None);
+        }
+        RedditCommand::BestComments => {
+            copy_view_options(&source, &mut destination, Some("confidence"), false);
+        }
+        RedditCommand::NewComments => {
+            copy_view_options(&source, &mut destination, Some("new"), false);
+        }
+        RedditCommand::TopComments => {
+            copy_view_options(&source, &mut destination, Some("top"), false);
+        }
+        RedditCommand::AllComments => {
+            destination.set_fragment(None);
+            copy_view_options(&source, &mut destination, None, true);
+        }
+    }
+    Some(destination)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_untrusted_origins_and_non_browsing_routes() {
+        for raw in [
+            "http://www.reddit.com/r/rust/",
+            "https://www.reddit.com.evil.example/r/rust/",
+            "https://evil.example@www.reddit.com/r/rust/",
+            "https://www.reddit.com:8443/r/rust/",
+            "https://www.reddit.com/r/rust/s/sharecode",
+            "https://www.reddit.com/account/login/",
+        ] {
+            assert!(commands(raw).is_empty(), "{raw}");
+            assert!(destination(raw, RedditCommand::Classic).is_none(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn navigates_to_known_routes_with_only_view_options() {
+        let raw = concat!(
+            "https://www.reddit.com/r/rust/comments/ab12cd/thread/cd12ef/",
+            "?sort=old&sort=top&context=3&shareid=abc#comment"
+        );
+        for (command, expected) in [
+            (
+                RedditCommand::Classic,
+                concat!(
+                    "https://old.reddit.com/r/rust/comments/ab12cd/thread/cd12ef/",
+                    "?sort=old&sort=top&context=3#comment"
+                ),
+            ),
+            (
+                RedditCommand::NewComments,
+                concat!(
+                    "https://www.reddit.com/r/rust/comments/ab12cd/thread/cd12ef/",
+                    "?context=3&sort=new#comment"
+                ),
+            ),
+            (RedditCommand::Community, "https://www.reddit.com/r/rust/"),
+        ] {
+            assert_eq!(destination(raw, command).unwrap().as_str(), expected);
+        }
+        assert!(
+            destination("https://www.reddit.com/r/rust/", RedditCommand::TopComments).is_none()
+        );
+    }
+}
