@@ -123,6 +123,8 @@ def run(exe, url, desktop, report, firefox_diagnostics=False, lightweight=False)
         if report.get("memory_requested") and not probe.gecko:
             argv.insert(1, "--memory")
         child_environment = environment(profile)
+        if report.get("stream_uncached") is not None and not probe.gecko:
+            child_environment["WEBRUST2_STREAM_UNCACHED"] = "1" if report["stream_uncached"] else "0"
         if report.get("compact_js") is not None and not probe.gecko:
             child_environment["WEBRUST2_COMPACT_JS"] = "1" if report["compact_js"] else "0"
         if report.get("all_plugins") and not probe.gecko:
@@ -173,6 +175,10 @@ def assess(report, require_d3d11_decode=False):
         "clean_exit": report["shutdown"]["graceful_exit"] and not report["timeout"],
         "temporary_directory_removed": report["temporary_directory_removed"],
     }
+    if report.get("stream_uncached") is not None:
+        checks["response_streaming_setting"] = (
+            report.get("configuration", {}).get("streamUncached") is report["stream_uncached"]
+        )
     if require_d3d11_decode and report["executable"] == SERVO:
         checks["d3d11_decode"] = (
             report["playback"]["native_d3d11"]["decode"]["status"] == SUSTAINED_BUFFER_OUTPUT
@@ -189,12 +195,13 @@ def assess(report, require_d3d11_decode=False):
 
 def session(exe, url, firefox_diagnostics=False, lightweight=False,
             d3d11_convert=False, require_d3d11_decode=False, memory=False, interop=False,
-            compact_js=None, all_plugins=False, cpu_handoff=False):
+            compact_js=None, all_plugins=False, cpu_handoff=False, stream_uncached=None):
     executable = exe.name.lower()
     report = {
         "started_utc": runner.timestamp(), "executable": executable,
         "timeout": False, "status": "incomplete",
         "memory_requested": memory,
+        "stream_uncached": stream_uncached if executable == SERVO else None,
         "compact_js": compact_js if lightweight and executable == SERVO else None,
         "cpu_handoff": cpu_handoff and executable == SERVO,
         "all_plugins": all_plugins and lightweight and executable == SERVO,
@@ -248,6 +255,8 @@ def main():
     js = parser.add_mutually_exclusive_group()
     js.add_argument("--compact-js", action="store_true", default=None, help="request baseline JS and WebAssembly")
     js.add_argument("--full-jit", action="store_false", dest="compact_js", help="enable optimizing JS and WebAssembly compilers")
+    parser.add_argument("--stream-uncached", action=argparse.BooleanOptionalAction, default=None,
+                        help="require the requested Servo setting for forwarding uncached responses")
     parser.add_argument("--all-plugins", action="store_true", help="run with the full media plugin set")
     parser.add_argument("--lightweight", action="store_true", help="use official YouTube or Twitch player mode in Servo")
     parser.add_argument(
@@ -271,6 +280,8 @@ def main():
     if (args.compact_js is not None or args.all_plugins) and not args.lightweight:
         parser.error("--compact-js, --full-jit and --all-plugins apply to --lightweight")
     if all(p.name.lower() != SERVO for p in args.exe):
+        if args.stream_uncached is not None:
+            parser.error("--[no-]stream-uncached requires the Servo host")
         for option in ("cpu_handoff", "lightweight", "compact_js", "all_plugins", "d3d11_convert", "require_d3d11_decode", "d3d11_interop"):
             if getattr(args, option) or (option == "compact_js" and args.compact_js is not None):
                 parser.error(f"--{option.replace('_', '-')} requires the Servo host")
@@ -287,7 +298,7 @@ def main():
         run_report = session(
             exe, args.url, args.firefox_diagnostics, args.lightweight,
             compact_js=args.compact_js, all_plugins=args.all_plugins, cpu_handoff=args.cpu_handoff,
-            memory=args.memory, interop=args.d3d11_interop,
+            memory=args.memory, interop=args.d3d11_interop, stream_uncached=args.stream_uncached,
             d3d11_convert=args.d3d11_convert or args.d3d11_interop,
             require_d3d11_decode=args.require_d3d11_decode or args.d3d11_interop,
         )

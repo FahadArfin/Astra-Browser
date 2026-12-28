@@ -104,6 +104,32 @@ pub fn from_site(address: &str) -> Option<Target> {
     }
 }
 
+/// Canonical public link suitable for a focused player. Ignore known sharing
+/// parameters only. Timestamps, playlists and other options need a full page.
+pub fn focused_website(raw: &str) -> Option<String> {
+    if raw.len() > 8192 || raw.contains('\\') {
+        return None;
+    }
+    let url = crate::navigation::storable_url(raw)?;
+    if url.fragment().is_some() {
+        return None;
+    }
+    let target = from_site(url.as_str())?;
+    let watch =
+        matches!(target, Target::YouTube(_)) && url.path().trim_end_matches('/') == "/watch";
+    for (key, _) in url.query_pairs() {
+        if !(watch && key == "v")
+            && !matches!(
+                key.as_ref(),
+                "si" | "feature" | "utm_source" | "utm_medium" | "utm_campaign" | "utm_content"
+            )
+        {
+            return None;
+        }
+    }
+    Some(target.website())
+}
+
 pub fn local(url: &str) -> Option<Target> {
     let (kind, id) = url.strip_prefix(ROOT)?.split_once('/')?;
     match kind {
@@ -147,6 +173,35 @@ impl Target {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn focused_links_drop_attribution_and_keep_semantic_options_out() {
+        assert_eq!(
+            focused_website("https://youtu.be/8aGhZQkoFbQ?si=shared").as_deref(),
+            Some("https://www.youtube.com/watch?v=8aGhZQkoFbQ"),
+        );
+        assert_eq!(
+            focused_website("https://twitch.tv/Example?utm_source=chat").as_deref(),
+            Some("https://www.twitch.tv/example"),
+        );
+        for invalid in [
+            "https://www.youtube.com/watch?v=8aGhZQkoFbQ&v=8aGhZQkoFbQ",
+            "https://youtu.be/8aGhZQkoFbQ?start=22",
+            "https://youtu.be/8aGhZQkoFbQ?list=12",
+            "https://twitch.tv/example#t=3m",
+            "https://twitch.tv/example?access_token=ignored",
+            "https://twitch.tv/watch?v=8aGhZQkoFbQ",
+            "https://twitch.tv/example?next=https://example.com",
+            "https://twitch.tv.example.com/example",
+            "https://name@twitch.tv/example",
+            "https://twitch.tv:444/example",
+            "https://twitch.tv/example\\",
+            "https://twitch.tv/example\n",
+            "http://twitch.tv/example",
+        ] {
+            assert_eq!(focused_website(invalid), None, "{invalid:?}");
+        }
+    }
+
     #[test]
     fn isolated_routes_roundtrip_without_external_parameters() {
         for input in [

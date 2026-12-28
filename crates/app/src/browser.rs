@@ -894,6 +894,11 @@ impl App {
                 }
                 t.sleeping = false;
                 t.discarded = false;
+                if !self.profile.private {
+                    engine::video_link::register(&view, move |website, stamp| {
+                        queue(Msg::VideoLink(id, token, stamp, website));
+                    });
+                }
                 let result = view
                     .update_preferences(&self.state.settings)
                     .map_err(|_| "Could not activate this tab’s content filters.")
@@ -1110,6 +1115,35 @@ impl App {
             }
             Msg::Engine(token, e) => return self.engine(token, e),
             Msg::Go(wid, url) => return self.go(wid, &url),
+            Msg::VideoLink(id, generation, stamp, website) => {
+                // Dispatch outside the COM callback. The tab can navigate or
+                // be replaced while Chromium's menu or our prompt is open.
+                let Some(wid) = self.state.session.window_for_tab(id) else {
+                    return Ok(());
+                };
+                let valid = || {
+                    !self.profile.private
+                        && self.closing.is_none()
+                        && stamp.is_current()
+                        && self
+                            .live
+                            .get(&id)
+                            .is_some_and(|live| live.shown && live.generation == generation)
+                        && self
+                            .state
+                            .session
+                            .window(wid)
+                            .is_some_and(|w| w.active == id)
+                };
+                let Some(frame) = self.frames.get(&wid).filter(|_| valid()) else {
+                    return Ok(());
+                };
+                let request = webrust2_routes::offer_video(frame.hwnd, &website)?;
+                if let Some(request) = request.filter(|_| valid()) {
+                    return request.open_window();
+                }
+                return Ok(());
+            }
             Msg::DroppedLink(wid, url) => {
                 if self.state.session.window(wid).is_none()
                     || !navigation::web_url(&url).is_some_and(|u| {

@@ -1,5 +1,6 @@
 //! Optional foreground wait. WebView2 owns the transfer and its destination.
 //! The modal loop services COM events and Cancel only stops waiting.
+use engine::downloads::WaitDisposition;
 use std::{cell::Cell, mem::size_of, ptr::null_mut};
 use windows_sys::{
     core::w,
@@ -16,26 +17,43 @@ use windows_sys::{
     },
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Outcome {
+    Cancelled,
+    Idle,
+    Review,
+}
+
 struct Wait<'a> {
-    tabs: &'a [u64],
-    idle: Cell<bool>,
+    disposition: &'a dyn Fn() -> WaitDisposition,
+    outcome: Cell<Outcome>,
 }
 
 impl Wait<'_> {
-    fn check(&self, active: impl Fn(u64) -> bool) -> bool {
-        if self.idle.get() || self.tabs.iter().copied().any(active) {
+    fn check(&self) -> bool {
+        if self.outcome.get() != Outcome::Cancelled {
             return false;
         }
-        self.idle.set(true);
+        self.outcome.set(match (self.disposition)() {
+            WaitDisposition::InProgress => return false,
+            WaitDisposition::Idle => Outcome::Idle,
+            WaitDisposition::Review => Outcome::Review,
+        });
         true
     }
 }
 
-pub(super) fn wait(owner: HWND, tabs: &[u64]) -> Result<bool, String> {
+pub(super) fn wait(
+    owner: HWND,
+    disposition: &dyn Fn() -> WaitDisposition,
+) -> Result<Outcome, String> {
     let state = Wait {
-        tabs,
-        idle: Cell::new(false),
+        disposition,
+        outcome: Cell::new(Outcome::Cancelled),
     };
+    if state.check() {
+        return Ok(state.outcome.get());
+    }
     let config = TASKDIALOGCONFIG {
         cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
         hwndParent: owner,
@@ -43,7 +61,7 @@ pub(super) fn wait(owner: HWND, tabs: &[u64]) -> Result<bool, String> {
         dwCommonButtons: TDCBF_CANCEL_BUTTON,
         pszWindowTitle: w!("Astra downloads"),
         pszMainInstruction: w!("Waiting for downloads"),
-        pszContent: w!("Keep Astra open while these pages download files. Cancel stops waiting and keeps the pages open. Use Downloads to resume a paused transfer."),
+        pszContent: w!("Astra will wait while these pages have downloads in progress. Cancel stops waiting and keeps the pages open."),
         pfCallback: Some(on_timer),
         lpCallbackData: (&raw const state) as isize,
         ..TASKDIALOGCONFIG::default()
@@ -55,7 +73,7 @@ pub(super) fn wait(owner: HWND, tabs: &[u64]) -> Result<bool, String> {
             "Astra could not open the download wait dialog. The pages are still open.".into(),
         );
     }
-    Ok(state.idle.get())
+    Ok(state.outcome.get())
 }
 
 unsafe extern "system" fn on_timer(
@@ -68,9 +86,9 @@ unsafe extern "system" fn on_timer(
     if message == TDN_TIMER as u32 {
         // SAFETY: This is our own stable callback data, never a message pointer.
         let state = unsafe { &*(data as *const Wait<'_>) };
-        // Observer counts are maintained by WebView2 events. Do not re-enter
-        // controller APIs from the dialog callback. The caller refreshes them.
-        if state.check(engine::downloads::active) {
+        // The status comes from WebView2 events. The callback reads cached
+        // state only. The caller refreshes native state before closing.
+        if state.check() {
             unsafe { SendMessageW(hwnd, TDM_CLICK_BUTTON as u32, IDCANCEL as usize, 0) };
         }
     }
@@ -82,16 +100,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn waits_for_every_affected_tab_and_signals_once() {
+    fn stops_waiting_once_when_downloads_finish() {
+        let disposition = Cell::new(WaitDisposition::InProgress);
         let state = Wait {
-            tabs: &[13, 25, 64],
-            idle: Cell::new(false),
+            disposition: &|| disposition.get(),
+            outcome: Cell::new(Outcome::Cancelled),
         };
-        assert!(!state.check(|id| id == 13));
-        assert!(!state.check(|id| id == 64));
-        assert!(!state.idle.get());
-        assert!(state.check(|id| id == 2));
-        assert!(state.idle.get());
-        assert!(!state.check(|_| false));
+        assert!(!state.check());
+        assert_eq!(state.outcome.get(), Outcome::Cancelled);
+        disposition.set(WaitDisposition::Idle);
+        assert!(state.check());
+        assert_eq!(state.outcome.get(), Outcome::Idle);
+        assert!(!state.check());
+    }
+
+    #[test]
+    fn interruption_leaves_the_pages_open_for_review() {
+        let disposition = Cell::new(WaitDisposition::InProgress);
+        let state = Wait {
+            disposition: &|| disposition.get(),
+            outcome: Cell::new(Outcome::Cancelled),
+        };
+        assert!(!state.check());
+        disposition.set(WaitDisposition::Review);
+        assert!(state.check());
+        assert_eq!(state.outcome.get(), Outcome::Review);
+        disposition.set(WaitDisposition::Idle);
+        assert!(!state.check());
+        assert_eq!(state.outcome.get(), Outcome::Review);
     }
 }

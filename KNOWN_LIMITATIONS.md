@@ -1,10 +1,12 @@
-# Astra 0.1.15 evaluation limits
+# Astra 0.1.16 evaluation limits
 
 Astra uses WebView2 for normal tabs and its built-in lightweight player. The separate WebRust2 MSE package uses Servo and GStreamer. The optional Gecko launcher uses an installed Firefox. The stock Servo preview is a fourth option. Each has a separate graphics path. Playback quality and availability depend on the provider, stream and device.
 
 Astra can browse the web and recover local workspaces. Keep your primary browser and an independent copy of any session export. This build is unsigned, has no automatic application updater, and has not passed a production security or accessibility review. See the [security model](SECURITY.md).
 
 ## Experimental WebRust2
+
+Astra 0.1.16 pins WebRust2 MSE 0.1.1. The player is a separate download. Keep each version in a fresh folder with its matching runtime. The player can retain compressed samples longer than necessary. Short playback checks cannot establish the memory cost of a long session.
 
 Both Servo hosts are experimental and lack a security sandbox. Use public test content only. A Windows job can manage process lifetime but provides no website isolation. Neither Servo host inherits WebView2 permission controls, extensions, logins or profile state. Direct launch starts a separate session. The starting URL is visible to local processes. Normal browser protections do not apply to later requests in Servo. Abnormal termination may leave temporary files.
 

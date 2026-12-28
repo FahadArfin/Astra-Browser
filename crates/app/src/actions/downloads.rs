@@ -1,5 +1,5 @@
 use super::*;
-use engine::downloads;
+use engine::downloads::{self, WaitDisposition};
 
 mod waiting;
 use crate::closing::DownloadDecision;
@@ -29,24 +29,35 @@ impl App {
         hwnd: HWND,
         affected: &[u64],
     ) -> Result<DownloadDecision, String> {
-        let options = [
+        let mut options = vec![
             "Keep these pages open".to_owned(),
             "Review downloads".to_owned(),
-            "Wait for pending downloads, then review closing".to_owned(),
-            "Close anyway. Pending downloads may be lost.".to_owned(),
         ];
+        if self.download_wait_disposition(affected) == WaitDisposition::InProgress {
+            options.push("Wait for downloads in progress, then review closing".to_owned());
+        }
+        let close = options.len();
+        options.push("Close anyway. Pending downloads may be lost.".to_owned());
         match dialog::pick(hwnd, "Closing may interrupt downloads", &options) {
-            Some(3) => return Ok(DownloadDecision::Close),
+            Some(index) if index == close => return Ok(DownloadDecision::Close),
             Some(2) => {
-                if waiting::wait(hwnd, affected)?
-                    && !self.pending_downloads(affected)
-                    && dialog::confirm(
+                self.refresh_downloads(affected);
+                match waiting::wait(hwnd, &|| self.download_wait_disposition(affected))? {
+                    waiting::Outcome::Idle if !self.pending_downloads(affected) => {
+                        if dialog::confirm(
+                            hwnd,
+                            "Continue closing?",
+                            "These pages have no pending downloads. Check for edits and continue closing?",
+                        ) {
+                            return Ok(DownloadDecision::CheckAgain);
+                        }
+                    }
+                    waiting::Outcome::Idle | waiting::Outcome::Review => dialog::info(
                         hwnd,
-                        "Continue closing?",
-                        "These pages have no pending downloads. Check for edits and continue closing?",
-                    )
-                {
-                    return Ok(DownloadDecision::CheckAgain);
+                        TITLE,
+                        "The pages are still open. Use Downloads to review any paused, interrupted, or unconfirmed transfers.",
+                    ),
+                    waiting::Outcome::Cancelled => {}
                 }
             }
             Some(1) => {
@@ -69,12 +80,31 @@ impl App {
     }
 
     fn pending_downloads(&self, affected: &[u64]) -> bool {
-        affected.iter().copied().any(|id| {
-            if let Some(live) = self.live.get(&id) {
+        self.refresh_downloads(affected);
+        affected.iter().copied().any(downloads::active)
+    }
+
+    fn refresh_downloads(&self, affected: &[u64]) {
+        for id in affected {
+            if let Some(live) = self.live.get(id) {
                 downloads::refresh(&live.view.core);
             }
-            downloads::active(id)
-        })
+        }
+    }
+
+    fn download_wait_disposition(&self, affected: &[u64]) -> WaitDisposition {
+        let mut combined = WaitDisposition::Idle;
+        for id in affected.iter().copied().filter(|&id| downloads::active(id)) {
+            let disposition = self.live.get(&id).map_or(WaitDisposition::Idle, |live| {
+                downloads::wait_disposition(&live.view.core)
+            });
+            if disposition == WaitDisposition::InProgress {
+                return disposition;
+            }
+            // A veto without a matching live observation is still unresolved.
+            combined = WaitDisposition::Review;
+        }
+        combined
     }
 
     fn open_downloads_for(
@@ -104,7 +134,7 @@ impl App {
                 break;
             }
             let mut labels = vec![
-                "Open WebView2 downloads panel".to_owned(),
+                "Open WebView2 downloads and history".to_owned(),
                 "Refresh progress and available actions".to_owned(),
                 "Cancel a download".to_owned(),
             ];

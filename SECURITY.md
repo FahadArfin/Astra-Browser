@@ -2,9 +2,15 @@
 
 **Treat this build as a local evaluation build.** Use a disposable Astra profile and public or synthetic data while evaluating it. The protections below describe the source and the intended behavior of the installed WebView2 Runtime. They have not been independently audited. A successful build alone establishes neither isolation nor safe handling of sensitive accounts.
 
+## HTTPS-only navigation
+
+Astra prefers HTTPS for inferred web addresses. An explicit HTTP link can load in the default mode. With **HTTPS-only** enabled, Astra upgrades eligible addresses, cancels insecure navigation and filters HTTP document requests before transfer. Numeric loopback addresses remain available for local tools.
+
+Version 0.1.16 adds a request filter because WebView2 can start a GET before [navigation cancellation](https://learn.microsoft.com/en-us/microsoft-edge/webview2/reference/win32/icorewebview2navigationstartingeventargs#get_cancel) takes effect. In a local redirect check, the destination received no additional HTTP GET after the setting was enabled. This is a document policy. It does not enforce HTTPS for all background requests, application traffic or the separate experimental players.
+
 ## WebRust2 boundary
 
-Astra accepts one reviewed address for an explicit experimental launch. The command allows HTTPS and numeric HTTP loopback addresses. It rejects detected credential URLs and maps the app-only lightweight player origin to an ordinary provider page. URL filtering is heuristic. The URL is visible to local processes. The Tools action is disabled in private windows.
+In a regular window a supported video link or address can prefill a confirmation dialog. Cancel closes the prompt without starting the player. Astra accepts one reviewed address for an explicit experimental launch. The command allows HTTPS and numeric HTTP loopback addresses. It rejects detected credential URLs and maps the app-only lightweight player origin to an ordinary provider page. URL filtering is heuristic. The URL is visible to local processes. The Tools action is disabled in private windows.
 
 Astra checks the SHA-256 digest of each supported optional host. The MSE launcher also checks the pinned private runtime inventory and holds the files open during playback. Install these packages only from the matching release into a trusted directory. A digest does not establish the publisher's identity. The stock Servo helper checks its original download. The Gecko launcher relies on an installed Firefox.
 

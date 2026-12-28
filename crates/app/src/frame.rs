@@ -2052,22 +2052,26 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         WM_MOVE => state.resize.request(wid, true),
         WM_SIZE => {
-            drop(interim);
             resize();
             if wp == SIZE_MINIMIZED as usize {
                 // A minimize can interrupt a modal drag before WM_EXITSIZEMOVE.
                 // Restore through normal app sync with the current visible panes.
+                state.transitions.clear(hwnd, layout);
                 state.resize.end(hwnd, wid);
             } else {
+                drop(interim);
                 state.resize.update(hwnd, state.edit, &view);
             }
         }
-        WM_DISPLAYCHANGE => resize(),
+        WM_DISPLAYCHANGE => {
+            state.transitions.invalidate_preferences(hwnd, layout);
+            resize();
+        }
         WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED | WM_DWMCOMPOSITIONCHANGED => {
             if msg == WM_SETTINGCHANGE {
                 state.wheel.invalidate_routing();
             }
-            state.transitions.clear(hwnd, layout);
+            state.transitions.invalidate_preferences(hwnd, layout);
             state.refresh_theme.set(true);
             resize();
             return DefWindowProcW(hwnd, msg, wp, lp);

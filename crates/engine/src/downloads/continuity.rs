@@ -275,6 +275,11 @@ pub fn refresh(core: &ICoreWebView2) {
     }
 }
 
+/// Read the last observed state without calling WebView2 from the wait dialog.
+pub fn wait_disposition(core: &ICoreWebView2) -> WaitDisposition {
+    transfer_owner(core).map_or(WaitDisposition::Idle, |owner| owner.wait_disposition())
+}
+
 #[derive(Clone, Copy)]
 struct Progress {
     received: u64,

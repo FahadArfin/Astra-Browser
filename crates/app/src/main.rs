@@ -186,6 +186,7 @@ enum Msg {
     Blur(u64),
     Go(u64, String),
     DroppedLink(u64, String),
+    VideoLink(u64, u64, engine::DocumentStamp, String),
     AutoFloat(auto_float::Check, bool),
     UnloadChecked(Box<unload::Check>, bool, Option<i32>),
     NoticeDismiss(u64),

@@ -579,13 +579,15 @@ fn hand_off(remaining: Vec<Rc<Filter>>) {
     }
 }
 
-/// Register once before navigation. No requests are routed through this
-/// handler while filtering is disabled. Controller close releases the handler.
+/// Register once before navigation. Always intercept HTTP documents because
+/// HTTPS-only can change while the controller is open. Subresource registrations
+/// remain opt-in. Controller close releases the handler.
 pub(super) fn install(
     core: &ICoreWebView2,
     profile: &ICoreWebView2Profile,
     private: bool,
     settings: AppliedPreferences,
+    policy: Rc<crate::ProfilePreferences>,
 ) -> Result<Rc<Filter>> {
     let (active, lean) = {
         let current = settings.try_borrow().map_err(|_| E_UNEXPECTED)?;
@@ -608,6 +610,21 @@ pub(super) fn install(
     } else {
         None
     };
+    // WebView2 can send a GET before NavigationStarting cancellation. Use a
+    // request filter as well as the navigation policy, including on redirects.
+    let http = w!("http://*");
+    let document = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT;
+    unsafe {
+        if let Some(view) = modern.as_ref() {
+            view.AddWebResourceRequestedFilterWithRequestSourceKinds(
+                http,
+                document,
+                COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_DOCUMENT,
+            )?;
+        } else {
+            core.AddWebResourceRequestedFilter(http, document)?;
+        }
+    }
     let skipped = Rc::new(Cell::new(0u64));
     let count = skipped.clone();
     let handler = WebResourceRequestedEventHandler::create(Box::new(move |sender, args| {
@@ -617,6 +634,25 @@ pub(super) fn install(
         unsafe {
             let mut context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT::default();
             args.ResourceContext(&mut context)?;
+            if context == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT && policy.https_only.get() {
+                let mut raw = PWSTR::null();
+                let read = args.Request()?.Uri(&mut raw);
+                let url = take_pwstr(raw);
+                if read.is_ok() && navigation::allowed_in_https_only(&url) {
+                    return Ok(());
+                }
+                let env = sender
+                    .ok_or(E_POINTER)?
+                    .cast::<ICoreWebView2_2>()?
+                    .Environment()?;
+                let blocked = env.CreateWebResourceResponse(
+                    None,
+                    403,
+                    w!("HTTPS required"),
+                    w!("Cache-Control: no-store\r\nContent-Length: 0\r\n"),
+                )?;
+                return args.SetResponse(&blocked);
+            }
             if !subresource(context) {
                 return Ok(());
             }

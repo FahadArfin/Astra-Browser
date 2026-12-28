@@ -33,7 +33,7 @@ fn blend(a: u32, b: u32, percent: u32) -> u32 {
     channel(16) | channel(8) | channel(0)
 }
 
-fn contrast() -> bool {
+pub fn high_contrast() -> bool {
     let mut info = HIGHCONTRASTW {
         cbSize: size_of::<HIGHCONTRASTW>() as u32,
         ..Default::default()
@@ -50,7 +50,7 @@ fn contrast() -> bool {
 }
 
 pub fn dark(s: &Settings) -> bool {
-    resolve_dark(s, contrast())
+    resolve_dark(s, high_contrast())
 }
 
 fn resolve_dark(s: &Settings, high: bool) -> bool {
@@ -98,7 +98,7 @@ struct Palette {
 
 impl Palette {
     fn new(s: &Settings, private: bool) -> Self {
-        let high = contrast();
+        let high = high_contrast();
         let dark = resolve_dark(s, high);
         if high {
             let system = |index| rgb(unsafe { GetSysColor(index) });
@@ -269,15 +269,30 @@ struct ChromeState<'a> {
     hover: Option<Action>,
     hover_level: &'a dyn Fn(Action) -> u32,
     private: bool,
-    focused: bool,
     focus_level: u32,
 }
 
 impl ChromeState<'_> {
-    fn outline(&self, p: Palette, dpi: u32) -> (u32, i32) {
+    fn address_layers(
+        &self,
+        r: RECT,
+        p: Palette,
+        dpi: u32,
+    ) -> impl Iterator<Item = (RECT, i32, u32)> + Clone {
         let edge = blend(p.edge, p.sub, (self.hover_level)(Action::FocusAddress));
-        let width = if self.focused { px(2, dpi) } else { 1 };
-        (blend(edge, p.accent, self.focus_level), width)
+        let focus = self.focus_level;
+        let focused_width = px(2, dpi).max(1);
+        let width = if focus == 0 { 1 } else { focused_width };
+        // Fade the extra stroke pixels through the field color. Both renderers
+        // retain the native shape and widths at the transition endpoints.
+        [
+            Some((r, 18, blend(edge, p.accent, focus))),
+            (focused_width > 1 && (1..100).contains(&focus))
+                .then(|| (inset(r, 1, 1), 17, blend(p.field, p.accent, focus))),
+            Some((inset(r, width, width), 17, p.field)),
+        ]
+        .into_iter()
+        .flatten()
     }
 }
 
@@ -285,7 +300,7 @@ impl ChromeState<'_> {
 // batch. The DC target copies only the bound strip back to the paint DC.
 // Never bind the full client or allocate a swap chain over the WebView.
 mod accelerated {
-    use super::{inset, overlaps, px, rect, ChromeState, Layout, Palette, RectVisible, HDC, RECT};
+    use super::{overlaps, px, rect, ChromeState, Layout, Palette, RectVisible, HDC, RECT};
     use std::{cell::RefCell, ptr::null_mut, time::Instant};
     use windows::Win32::{
         Foundation::RECT as Bounds,
@@ -480,7 +495,7 @@ mod accelerated {
         {
             return false;
         }
-        let (focus, width) = state.outline(p, dpi);
+        let address = state.address_layers(l.omnibox, p, dpi);
         CACHE.with(|cache| {
             let Ok(mut slot) = cache.try_borrow_mut() else {
                 return false;
@@ -531,10 +546,7 @@ mod accelerated {
                     &local(rect(bar.left, bar.bottom - 1, bar.right, bar.bottom)),
                     brush,
                 );
-                for (r, radius, ink) in [
-                    (l.omnibox, 18, focus),
-                    (inset(l.omnibox, width, width), 17, p.field),
-                ] {
+                for (r, radius, ink) in address.clone() {
                     if !overlaps(r, tile) {
                         continue;
                     }
@@ -1338,9 +1350,9 @@ impl<'a> Canvas<'a> {
                 p.edge,
             );
             if visible(l.omnibox) {
-                let (focus, outline) = state.outline(p, self.dpi);
-                self.rounded(l.omnibox, 18, focus);
-                self.rounded(inset(l.omnibox, outline, outline), 17, p.field);
+                for (r, radius, color) in state.address_layers(l.omnibox, p, self.dpi) {
+                    self.rounded(r, radius, color);
+                }
             }
         }
         if bar.left > 0 {
@@ -1679,7 +1691,6 @@ pub unsafe fn paint(
             hover,
             hover_level: &hover_level,
             private,
-            focused,
             focus_level,
         };
         let draw = |dc: HDC, dirty: RECT, layer: Layer, toolbar_ready: bool| {

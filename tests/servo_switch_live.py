@@ -7,14 +7,16 @@ import json
 import os
 from pathlib import Path
 from queue import Empty
+import re
 import tempfile
 import time
 
 from isolated_checks import check_desktop
-from msaa_live import require
-from smoke import WM_CLOSE, SmokeFailure, bind, win_error
-from tabflows import loopback_tabs
-from tabs_live import STATE_BUSY
+from msaa_live import client_for, require
+from smoke import VK_SHIFT, WM_CLOSE, SmokeFailure, bind, win_error
+from tab_memory import cells
+from tabflows import VK_ESCAPE, loopback_tabs
+from tabs_live import STATE_BUSY, description
 from unload_live import BLANK, UnloadLive, job_processes
 from webrust2_routes import (
     SERVO_TITLE, checked_host, file_hash, loopback_fixture, runner,
@@ -25,7 +27,11 @@ from wheel_live import IsolatedWheel
 WEBVIEW = "msedgewebview2.exe"
 ASTRA = "astra.exe"
 SERVO = "webrust2-mse.exe"
+SERVO_ROLE = "WebRust2 Servo"
 PROMPT = "WebRust2 \u00b7 Servo MSE"
+MANAGER_TITLE = "Browser Task Manager"
+PROCESS_LIST = 107
+LVM_GETITEMCOUNT = 0x1004
 MSE_REQUIRED = (
     "original_page", "media_source", "source_buffer", "media_source_object_url",
     "mse_h264", "mse_aac", "mse_vp8", "mse_opus",
@@ -104,6 +110,49 @@ class ServoSwitch(UnloadLive):
         require("unavailable" not in result, f"The job sample is unavailable for {stage}")
         return result
 
+    def process_rows(self, listing):
+        count = self.browser.send(listing, LVM_GETITEMCOUNT, 0, ctypes.c_int())
+        require(0 < count <= 256, f"Unexpected Task Manager process count {count}")
+        try:
+            with client_for(self, listing) as client:
+                rows = [
+                    (client.name(index), description(client, index))
+                    for index in range(1, count + 1)
+                ]
+        except SmokeFailure:
+            if self.browser.send(listing, LVM_GETITEMCOUNT, 0, ctypes.c_int()) != count:
+                return None  # The native list changed during the read.
+            raise
+        if self.browser.send(listing, LVM_GETITEMCOUNT, 0, ctypes.c_int()) != count:
+            return None
+        return [{"role": name, **cells({"details": details})} for name, details in rows]
+
+    def registered_servo(self, listing, pid):
+        rows = self.wait("native Task Manager process rows", lambda: self.process_rows(listing))
+        matched = [row for row in rows if row["role"] == SERVO_ROLE or row.get("PID") == str(pid)]
+        require(
+            len(matched) == 1 and matched[0]["role"] == SERVO_ROLE and matched[0].get("PID") == str(pid),
+            f"Task Manager did not list one {SERVO_ROLE} row for the owned PID {pid}. Rows were {rows!r}.",
+        )
+        row = matched[0]
+        result = {"role": row["role"], "pid": pid}
+        for column, key in (("Private WS", "private_working_set_mib"), ("Private commit", "private_commit_mib")):
+            reading = row.get(column, "")
+            require(re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", reading),
+                    f"Task Manager displayed no numeric {column} for Servo PID {pid}. Value was {reading!r}.")
+            result[key] = float(reading)
+        return result
+
+    def wait_for_servo_row_removal(self, listing, pid):
+        def remaining():
+            rows = self.process_rows(listing)
+            if not rows or any(row["role"] == SERVO_ROLE or row.get("PID") == str(pid) for row in rows):
+                return None
+            return rows if any(row["role"] == "Browser UI" and row.get("PID") == str(self.browser.process.pid)
+                               for row in rows) else None
+
+        return self.wait("the same Task Manager to remove the exited Servo host", remaining)
+
     def run_switch(self, binary, url, fixture, report):
         self.api = runner.Windows()
         with self.session("servo-switch", (2,)):
@@ -125,6 +174,7 @@ class ServoSwitch(UnloadLive):
             self.submit(PROMPT, url)
             hwnd = self.wait("the owned pinned Servo window", self.servo_window)
             pid, process = self.servo_process(hwnd, binary)
+            manager = None
             try:
                 try:
                     capabilities = fixture.get(timeout=self.args.timeout)
@@ -176,12 +226,31 @@ class ServoSwitch(UnloadLive):
                     "The process sample changed after WebView2 exited",
                 )
                 report["source_tab"] = {"id": tabs[source_url], "status": status, "requests": 1}
+                if self.args.check_accounting:
+                    self.browser.stroke(self.frame, VK_SHIFT, False)
+                    self.browser.key(self.frame, VK_ESCAPE, VK_SHIFT)
+                    manager = self.dialog(MANAGER_TITLE)
+                    self.isolated.window_thread(self.browser, manager)
+                    get_item = bind(self.isolated.user, "GetDlgItem", wintypes.HWND, wintypes.HWND, ctypes.c_int)
+                    listing = get_item(manager, PROCESS_LIST)
+                    require(listing, "Task Manager is missing the native process list")
+                    self.browser.require_owned(listing)
+                    report["servo_task_manager"] = {"after_unload": self.registered_servo(listing, pid)}
             finally:
                 try:
                     self.close_servo(hwnd, pid, process)
                     report["servo_graceful_exit"] = True
+                    if "servo_task_manager" in report:
+                        rows = self.wait_for_servo_row_removal(listing, pid)
+                        report["servo_task_manager"]["after_servo_exit"] = rows
                 finally:
-                    self.api.close(process)
+                    try:
+                        if manager and self.browser.owns(manager):
+                            self.browser.post(manager, WM_CLOSE)
+                            self.wait("Task Manager to close", lambda: not self.browser.owns(manager))
+                            self.browser.stroke(self.frame, VK_SHIFT, False)
+                    finally:
+                        self.api.close(process)
             self.browser.post(self.frame, WM_CLOSE)
             require(self.browser.process.wait(timeout=3) == 0, "Astra did not exit cleanly")
             report["astra_graceful_exit"] = True
@@ -191,6 +260,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--check-accounting", action="store_true",
+                        help="Check the owned Servo process row before and after its exit")
     args = parser.parse_args()
     isolated = IsolatedWheel()
     check_desktop()

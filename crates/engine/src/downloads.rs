@@ -1,6 +1,6 @@
 mod continuity;
 
-pub use continuity::{controls, refresh, Control};
+pub use continuity::{controls, refresh, wait_disposition, Control};
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::btree_map::Entry;
@@ -125,9 +125,18 @@ impl Drop for PendingDownload {
 // conservative veto until the controller closes without retaining more handles.
 const MAX_OBSERVERS: usize = 64;
 
+/// Cached guidance for the close dialog. A watched transfer in progress makes
+/// waiting useful. An interrupted or unobserved transfer still vetoes closing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitDisposition {
+    Idle,
+    Review,
+    InProgress,
+}
+
 struct Transfers<T> {
     id: u64,
-    operations: RefCell<Vec<(Rc<T>, bool)>>,
+    operations: RefCell<Vec<(Rc<T>, Observation)>>,
     veto: RefCell<Option<PendingDownload>>,
     untracked: Cell<bool>,
     last_capacity_refresh: Cell<Option<Instant>>,
@@ -155,13 +164,15 @@ impl<T> Transfers<T> {
         let mut operations = self.operations.borrow_mut();
         let evicted = if operations.len() == MAX_OBSERVERS {
             self.untracked.set(true);
-            let index = operations.iter().position(|(_, busy)| !busy)?;
+            let index = operations
+                .iter()
+                .position(|(_, state)| *state == Observation::WaitingForRuntime)?;
             Some(operations.remove(index))
         } else {
             None
         };
         let operation = Rc::new(operation);
-        operations.push((Rc::clone(&operation), true));
+        operations.push((Rc::clone(&operation), Observation::NeedsReview));
         drop(operations);
         drop(evicted);
         Some(operation)
@@ -179,6 +190,36 @@ impl<T> Transfers<T> {
             if !self.untracked.get() {
                 self.veto.borrow_mut().take();
             }
+        }
+    }
+
+    fn update(&self, operation: &Rc<T>, observation: Observation) -> bool {
+        if observation == Observation::Finished {
+            self.finish(operation);
+            return false;
+        }
+        let mut operations = self.operations.borrow_mut();
+        let Some((_, state)) = operations
+            .iter_mut()
+            .find(|(entry, _)| Rc::ptr_eq(entry, operation))
+        else {
+            return false;
+        };
+        *state = observation;
+        true
+    }
+
+    fn wait_disposition(&self) -> WaitDisposition {
+        let operations = self.operations.borrow();
+        if operations
+            .iter()
+            .any(|(_, state)| *state == Observation::InProgress)
+        {
+            WaitDisposition::InProgress
+        } else if self.untracked.get() || !operations.is_empty() {
+            WaitDisposition::Review
+        } else {
+            WaitDisposition::Idle
         }
     }
 
@@ -262,23 +303,10 @@ impl Transfers<Observer> {
     }
 
     fn check(&self, observer: &Rc<Observer>) -> bool {
-        match observer.read_state().unwrap_or(Observation::Busy) {
-            Observation::Finished => {
-                self.finish(observer);
-                false
-            }
-            state => {
-                let mut operations = self.operations.borrow_mut();
-                if let Some((_, busy)) = operations
-                    .iter_mut()
-                    .find(|(entry, _)| Rc::ptr_eq(entry, observer))
-                {
-                    *busy = state == Observation::Busy;
-                    return true;
-                }
-                false
-            }
-        }
+        self.update(
+            observer,
+            observer.read_state().unwrap_or(Observation::NeedsReview),
+        )
     }
 
     fn refresh_states(&self) {
@@ -291,7 +319,8 @@ impl Transfers<Observer> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Observation {
-    Busy,
+    InProgress,
+    NeedsReview,
     WaitingForRuntime,
     Finished,
 }
@@ -302,10 +331,12 @@ impl Observer {
         unsafe { self.download.State(&mut state)? };
         if state != COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED {
             self.warning.set(None);
-            return Ok(if state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
-                Observation::Finished
-            } else {
-                Observation::Busy
+            return Ok(match state {
+                COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS if self.token.get().is_some() => {
+                    Observation::InProgress
+                }
+                COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED => Observation::Finished,
+                _ => Observation::NeedsReview,
             });
         }
         let mut reason = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON::default();
@@ -322,7 +353,7 @@ impl Observer {
                 .map(|()| can_resume.as_bool())
         });
         Ok(if !finished {
-            Observation::Busy
+            Observation::NeedsReview
         } else if recoverable_interruption(reason) {
             // Keep the native handle in the bounded observer pool. CanResume
             // may change after an interrupted-state notification.
@@ -470,6 +501,28 @@ mod tests {
     }
 
     #[test]
+    fn waiting_requires_known_progress_but_interruptions_still_protect_the_tab() {
+        let id = u64::MAX - 4;
+        let transfers = Transfers::new(id);
+        let interrupted = transfers.track(Some(1)).unwrap();
+        let other = transfers.track(Some(2)).unwrap();
+        assert_eq!(transfers.wait_disposition(), WaitDisposition::Review);
+
+        transfers.update(&interrupted, Observation::WaitingForRuntime);
+        transfers.update(&other, Observation::InProgress);
+        assert_eq!(transfers.wait_disposition(), WaitDisposition::InProgress);
+
+        transfers.update(&other, Observation::NeedsReview);
+        assert_eq!(transfers.wait_disposition(), WaitDisposition::Review);
+        assert!(active(id));
+
+        transfers.update(&interrupted, Observation::Finished);
+        transfers.update(&other, Observation::Finished);
+        assert_eq!(transfers.wait_disposition(), WaitDisposition::Idle);
+        assert!(!active(id));
+    }
+
+    #[test]
     fn overflow_retains_a_single_veto_until_controller_teardown() {
         let id = u64::MAX - 1;
         let transfers = Transfers::new(id);
@@ -479,6 +532,7 @@ mod tests {
         assert_eq!(transfers.operations.borrow().len(), MAX_OBSERVERS);
         transfers.refresh(|_| true);
         assert!(transfers.operations.borrow().is_empty());
+        assert_eq!(transfers.wait_disposition(), WaitDisposition::Review);
         assert!(transfers.track(Some(1)).is_some());
         assert_eq!(active_counts().get(&id), Some(&1));
         drop(transfers);

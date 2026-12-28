@@ -1,8 +1,19 @@
 use super::{motion, redraw_action, Action, Cell, InvalidateRect, KillTimer, SetTimer, HWND};
-use std::time::{Duration, Instant};
+use std::{
+    mem::size_of,
+    time::{Duration, Instant},
+};
+use windows_sys::Win32::{
+    Graphics::Gdi::{
+        EnumDisplaySettingsW, GetMonitorInfoW, MonitorFromWindow, DEVMODEW, DM_DISPLAYFREQUENCY,
+        ENUM_CURRENT_SETTINGS, HMONITOR, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST,
+    },
+    UI::WindowsAndMessaging::USER_TIMER_MINIMUM,
+};
 
 pub(super) const TIMER: usize = 0xA518;
 const DURATION: Duration = Duration::from_millis(100);
+const DEFAULT_INTERVAL_MS: u32 = 17;
 
 #[derive(Clone, Copy)]
 struct Fade {
@@ -29,6 +40,8 @@ pub(super) struct Transitions {
     // several controls before their fades complete.
     hover: Cell<[Option<(Action, Fade)>; 4]>,
     focus: Cell<Option<Fade>>,
+    enabled: Cell<Option<bool>>,
+    cadence: Cell<Option<(HMONITOR, u32)>>,
     running: Cell<bool>,
 }
 
@@ -45,6 +58,41 @@ fn level(on: bool) -> u32 {
 }
 
 impl Transitions {
+    fn enabled(&self) -> bool {
+        self.enabled.get().unwrap_or_else(|| {
+            let enabled = motion::animations_enabled() && !ui::high_contrast();
+            self.enabled.set(Some(enabled));
+            enabled
+        })
+    }
+
+    unsafe fn interval_ms(&self, hwnd: HWND) -> u32 {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if let Some((_, interval)) = self.cadence.get().filter(|(cached, _)| *cached == monitor) {
+            return interval;
+        }
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        let mut mode = DEVMODEW {
+            dmSize: size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        let interval = if GetMonitorInfoW(monitor, std::ptr::from_mut(&mut info).cast()) != 0
+            && EnumDisplaySettingsW(info.szDevice.as_ptr(), ENUM_CURRENT_SETTINGS, &mut mode) != 0
+            && mode.dmFields & DM_DISPLAYFREQUENCY != 0
+            && mode.dmDisplayFrequency > 1
+        {
+            // WM_TIMER provides a pacing hint. Its 10 ms floor still permits
+            // more animation updates on fast displays without a global timer change.
+            let hz = mode.dmDisplayFrequency;
+            ((1_000 + hz / 2) / hz).clamp(USER_TIMER_MINIMUM, DEFAULT_INTERVAL_MS)
+        } else {
+            DEFAULT_INTERVAL_MS
+        };
+        self.cadence.set(Some((monitor, interval)));
+        interval
+    }
+
     pub(super) fn time(&self) -> Option<Instant> {
         self.running.get().then(Instant::now)
     }
@@ -76,7 +124,7 @@ impl Transitions {
         if !eligible {
             return;
         }
-        if !motion::animations_enabled() {
+        if !self.enabled() {
             self.clear(hwnd, layout);
             return;
         }
@@ -123,7 +171,7 @@ impl Transitions {
     }
 
     pub(super) unsafe fn focus_changed(&self, hwnd: HWND, layout: &ui::Layout, focused: bool) {
-        if motion::animations_enabled() {
+        if self.enabled() {
             let now = Instant::now();
             let from = self.focus_level(!focused, Some(now));
             let to = level(focused);
@@ -159,7 +207,7 @@ impl Transitions {
     unsafe fn schedule(&self, hwnd: HWND, layout: &ui::Layout) {
         let active = self.hover.get().iter().any(Option::is_some) || self.focus.get().is_some();
         if active && !self.running.get() {
-            if SetTimer(hwnd, TIMER, 16, None) != 0 {
+            if SetTimer(hwnd, TIMER, self.interval_ms(hwnd), None) != 0 {
                 self.running.set(true);
             } else {
                 self.clear(hwnd, layout);
@@ -203,5 +251,11 @@ impl Transitions {
         if self.running.replace(false) {
             KillTimer(hwnd, TIMER);
         }
+    }
+
+    pub(super) unsafe fn invalidate_preferences(&self, hwnd: HWND, layout: &ui::Layout) {
+        self.enabled.set(None);
+        self.cadence.set(None);
+        self.clear(hwnd, layout);
     }
 }

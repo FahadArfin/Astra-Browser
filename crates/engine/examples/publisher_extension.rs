@@ -1,6 +1,10 @@
 //! Review a staged publisher package or opt in to a disposable WebView2 check.
-//! cargo run -p engine --release --example publisher_extension -- <absolute folder> <manifest SHA-256> [--install-reviewed]
+//! cargo run -p engine --release --example publisher_extension -- <absolute folder> <manifest SHA-256> [--install-reviewed [--verify-content]]
 
+#[path = "publisher_extension/content.rs"]
+mod content;
+
+use content::{Probe, Visit};
 use engine::{extensions, Event, SendEvent, View};
 use serde_json::{json, Value};
 use std::{
@@ -42,7 +46,7 @@ use windows_sys::Win32::{
 };
 
 const USAGE: &str =
-    "Usage: publisher_extension <absolute folder> <manifest SHA-256> [--install-reviewed]";
+    "Usage: publisher_extension <absolute folder> <manifest SHA-256> [--install-reviewed [--verify-content]]";
 const PROFILE_PREFIX: &str = "astra-publisher-extension-";
 const PROXY_ENV: &str = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS";
 const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
@@ -243,12 +247,13 @@ fn run() -> Result<(), String> {
             println!("{USAGE}");
             Ok(())
         }
-        [data, root, worker, folder, expected, install, port]
+        [data, root, worker, folder, expected, install, port, options @ ..]
             if data == "--data-dir"
                 && worker == "--publisher-extension-worker"
                 && install == "--install-reviewed" =>
         {
             let (folder, expected) = arguments(folder, expected)?;
+            let probe = content_option(options, expected)?;
             let port = port
                 .to_str()
                 .and_then(|port| port.parse::<u16>().ok())
@@ -259,6 +264,7 @@ fn run() -> Result<(), String> {
                 &folder,
                 expected,
                 port,
+                probe,
                 start + WORKER_TIMEOUT,
             )
         }
@@ -267,12 +273,21 @@ fn run() -> Result<(), String> {
             Approved::open(&folder, expected)?.describe();
             Ok(())
         }
-        [folder, expected, flag] if flag == "--install-reviewed" => {
+        [folder, expected, flag, options @ ..] if flag == "--install-reviewed" => {
             let (folder, expected) = arguments(folder, expected)?;
             let approved = Approved::open(&folder, expected)?;
+            let probe = content_option(options, &approved.digest)?;
             approved.describe();
-            launch_worker(&folder, &approved.digest, start + PARENT_TIMEOUT)
+            launch_worker(&folder, &approved.digest, probe, start + PARENT_TIMEOUT)
         }
+        _ => Err(USAGE.into()),
+    }
+}
+
+fn content_option(options: &[OsString], digest: &str) -> Result<Option<Probe>, String> {
+    match options {
+        [] => Ok(None),
+        [flag] if flag == "--verify-content" => Probe::from_manifest_digest(digest).map(Some),
         _ => Err(USAGE.into()),
     }
 }
@@ -296,7 +311,12 @@ fn proxy_arguments(port: u16) -> String {
     format!("--disable-background-networking --proxy-server=http://127.0.0.1:{port} --proxy-bypass-list=<-loopback>")
 }
 
-fn launch_worker(folder: &Path, expected: &str, deadline: Instant) -> Result<(), String> {
+fn launch_worker(
+    folder: &Path,
+    expected: &str,
+    probe: Option<Probe>,
+    deadline: Instant,
+) -> Result<(), String> {
     let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .map_err(|error| format!("Start the loopback deny proxy: {error}"))?;
     proxy
@@ -328,6 +348,9 @@ fn launch_worker(folder: &Path, expected: &str, deadline: Instant) -> Result<(),
             .stdin(Stdio::piped())
             .env_clear()
             .env(PROXY_ENV, proxy_arguments(port));
+        if probe.is_some() {
+            command.arg("--verify-content");
+        }
         // Keep Windows runtime discovery and the same temporary-directory
         // location without passing unrelated environment values to the worker.
         for name in [
@@ -352,7 +375,7 @@ fn launch_worker(folder: &Path, expected: &str, deadline: Instant) -> Result<(),
             .spawn()
             .map_err(|error| format!("Start extension worker: {error}"))?;
         let result = start_job_worker(&job, &mut worker)
-            .and_then(|()| wait_for_worker(&mut worker, &proxy, deadline));
+            .and_then(|()| wait_for_worker(&mut worker, &proxy, probe, deadline));
         // Only the parent owns a handle to this job. Closing it after the
         // worker has returned its status also stops any lingering descendants.
         drop(job);
@@ -427,6 +450,7 @@ fn start_job_worker(job: &OwnedHandle, worker: &mut Child) -> Result<(), String>
 fn wait_for_worker(
     worker: &mut Child,
     proxy: &TcpListener,
+    probe: Option<Probe>,
     deadline: Instant,
 ) -> Result<ExitStatus, String> {
     loop {
@@ -436,8 +460,8 @@ fn wait_for_worker(
         if Instant::now() >= deadline {
             return Err("The extension worker exceeded its time limit.".into());
         }
-        // The proxy never forwards a connection or logs headers. The short
-        // read gives the client time to send an HTTP request before rejection.
+        // The proxy never forwards a connection or logs headers. Only the
+        // explicit content check can answer its fixed local fixture URLs.
         match proxy.accept() {
             Ok((mut stream, _)) => {
                 let timeout = Some(Duration::from_millis(15));
@@ -450,7 +474,13 @@ fn wait_for_worker(
                 stream
                     .set_write_timeout(timeout)
                     .map_err(|error| error.to_string())?;
-                let _ = stream.read(&mut [0; 2048]);
+                let mut request = [0; 2048];
+                if let (Some(probe), Ok(n)) = (probe, stream.read(&mut request)) {
+                    match probe.write_response(&request[..n], &mut stream) {
+                        Ok(false) => {}
+                        Ok(true) | Err(_) => continue,
+                    }
+                }
                 let _ = stream.write_all(PROXY_RESPONSE);
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
@@ -503,6 +533,7 @@ fn run_worker(
     folder: &Path,
     expected: &str,
     port: u16,
+    probe: Option<Probe>,
     deadline: Instant,
 ) -> Result<(), String> {
     checked_root(root)?;
@@ -530,7 +561,7 @@ fn run_worker(
         println!("WebView2 runtime {version}");
     }
     println!("Using a fresh Default profile and loopback deny proxy.");
-    lifecycle(&view, folder, &approved, deadline)
+    lifecycle(&view, folder, &approved, probe, deadline)
 }
 
 fn verify_proxy(port: u16) -> io::Result<()> {
@@ -629,6 +660,7 @@ fn lifecycle(
     view: &View,
     folder: &Path,
     approved: &Approved,
+    probe: Option<Probe>,
     deadline: Instant,
 ) -> Result<(), String> {
     let initial = await_result(deadline, "initial extension inventory", |done| {
@@ -636,6 +668,11 @@ fn lifecycle(
     })?;
     if initial.iter().any(|item| !item.is_runtime_component()) {
         return Err("The fresh profile unexpectedly contains a user extension.".into());
+    }
+    if let Some(probe) = probe {
+        // Establish a successful fixture load through the proxy before any
+        // publisher code runs in the disposable profile.
+        probe.check(view, Visit::Baseline, deadline)?;
     }
 
     let (id, pages) = await_result(deadline, "extension install", |done| {
@@ -648,6 +685,7 @@ fn lifecycle(
     let installed = inventory(view, deadline, &id, true)?;
     println!("Installed and enabled {id}.");
 
+    let mut all_content_verified = verify_visit(probe, view, Visit::Installed, deadline);
     let mut all_pages_loaded = true;
     for (kind, label, declared) in [
         (extensions::PageKind::Options, "Options", approved.options()),
@@ -690,9 +728,11 @@ fn lifecycle(
     await_result(deadline, "disable", |done| installed.enable(false, done))?;
     let disabled = inventory(view, deadline, &id, false)?;
     println!("Disabled {id}.");
+    all_content_verified &= verify_visit(probe, view, Visit::Disabled, deadline);
     await_result(deadline, "re-enable", |done| disabled.enable(true, done))?;
     let reenabled = inventory(view, deadline, &id, true)?;
     println!("Re-enabled {id}.");
+    all_content_verified &= verify_visit(probe, view, Visit::Reenabled, deadline);
     await_result(deadline, "remove", |done| reenabled.remove(done))?;
     let remaining = await_result(deadline, "extension inventory after removal", |done| {
         extensions::list(&view.core, done);
@@ -704,10 +744,24 @@ fn lifecycle(
         return Err("The final profile inventory still contains a user extension.".into());
     }
     println!("Removed {id}. The final inventory contains no user extensions.");
-    if all_pages_loaded {
-        Ok(())
-    } else {
-        Err("One or more declared extension documents did not load.".into())
+    all_content_verified &= verify_visit(probe, view, Visit::Removed, deadline);
+    match (all_pages_loaded, all_content_verified) {
+        (true, true) => Ok(()),
+        (false, true) => Err("One or more declared extension documents did not load.".into()),
+        (true, false) => Err("One or more local extension content checks failed.".into()),
+        (false, false) => {
+            Err("Declared extension documents and local content checks failed.".into())
+        }
+    }
+}
+
+fn verify_visit(probe: Option<Probe>, view: &View, visit: Visit, deadline: Instant) -> bool {
+    match probe.map(|probe| probe.check(view, visit, deadline)) {
+        Some(Err(error)) => {
+            eprintln!("{error}");
+            false
+        }
+        _ => true,
     }
 }
 

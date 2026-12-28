@@ -2,6 +2,31 @@
 
 Astra uses a native Rust window and WebView2 Evergreen for web content. An empty start page can avoid launching a renderer. Opening a site starts a [browser process group](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/process-model) with a browser broker, renderer processes, GPU services and utility processes. Site isolation can put frames from one page in different processes. One tab does not imply one renderer.
 
+## Astra 0.1.16 and WebRust2 MSE
+
+Use the [matching optional 0.1.1 player](https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.1) with the [setup steps](../README.md#play-a-public-stream-without-webview2). To avoid loading the watch page, type a supported link and press **Ctrl+Shift+F9** before pressing Enter, then review and confirm. The player has no browser security sandbox. Keep it to public test media.
+
+### Short playback on a Radeon RX 9070 XT
+
+| Official embed | Private RAM | Commit | Dedicated VRAM | Shared GPU | Video frames | Reported drops |
+|---|---:|---:|---:|---:|---:|---:|
+| YouTube 720p AV1 | 207.3 | 513.9 | 277.0 | 6.8 | 320 | 0 |
+| Twitch 1080p H.264 | 314.0 | 596.0 | 255.2 | 13.8 | 476 | 0 |
+
+The [Windows CI package](https://github.com/FahadArfin/WebRust2/actions/runs/52245829156) opened the same public links as the earlier comparison in fresh, muted player processes on a non-input desktop. Values in MiB are medians of three one-second samples with advancing playback. A single WebRust2 process was measured in each case. The launcher, any separate Astra windows and the observer are outside these figures. None of the sampled job processes or modules identified WebView2 or Chromium.
+
+The native decoder and presentation counters advanced. The bridge performed 182 texture handoffs on YouTube and 499 on Twitch, including 3 and 25 redraws that reused an unchanged frame. New frames still use two GPU copies. The bridge recorded no fallback or video readback. This does not establish zero-copy scanout or count all driver traffic.
+
+Compared with 0.1.0, private RAM rose 3.2 MiB on YouTube and fell 11.4 MiB on Twitch. Site content and startup timing vary. Treat this as a mixed result. Short measurements cannot show whether retained compressed samples accumulate over a long session.
+
+### Where system RAM is still needed
+
+D3D11 can keep decoded frames and color conversion in dedicated VRAM. The CPU still runs the player scripts, handles requests and controls video playback. In separate diagnostic runs, Servo identified one JavaScript runtime on YouTube and four on Twitch. It reported 35.0 and 66.0 MiB of JavaScript malloc allocations, respectively. The dedicated Twitch worker also reported 37.7 MiB of non-heap storage. This category can include code and mapped buffers. These are allocation counters. They may overlap and include memory outside the resident working set.
+
+The player frees the network buffer after a successful XHR ArrayBuffer conversion and avoids retaining a duplicate response for eligible uncached requests. The traffic counters recorded 1,862,126 bytes on YouTube and 478,462 on Twitch over the run. Those totals are cumulative and cannot be subtracted from the RAM figures. A [local check](https://github.com/FahadArfin/WebRust2/blob/facdc0b70e4f0f757789a9b77f7db4de91d7c2a0/mse/tests/response_buffers.py) checked all 393,239 bytes in both modes, verified cache replay and exercised valid and invalid integrity metadata.
+
+Astra now lists a live **WebRust2 Servo** row for each player launched by the browser. In a separate loopback menu check, unloading the original tab closed all six WebView2 processes. The player stayed visible in Task Manager until its window exited. A separate process can still hold other tabs open. Save edits and check the new player before unloading the original page. It ends the original session, including chat in that tab.
+
 ## Astra 0.1.15 and WebRust2 MSE
 
 [WebRust2 MSE 0.1.0](https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.0) runs official YouTube and Twitch players in a Rust window using Servo and GStreamer. It requires separate installation. Use it only for public test media because the host lacks a browser security sandbox. Starting directly with --webrust2-mse or pasting a link from a blank Astra window with **Ctrl+Shift+F9** avoids loading an extra page in WebView2. See [installation and commands](../README.md#play-a-public-stream-without-webview2).

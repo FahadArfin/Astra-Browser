@@ -28,8 +28,8 @@ use windows_sys::Win32::{
 
 // Set a pin only after reviewing and testing the corresponding host release.
 const MSE_SHA256: Option<[u8; 32]> = Some([
-    0x1a, 0x4a, 0x7f, 0xc4, 0xb9, 0xdf, 0x3e, 0x1f, 0x00, 0xd8, 0xb6, 0xcf, 0x2e, 0x06, 0x8d, 0x0e,
-    0x96, 0xec, 0x47, 0x04, 0x88, 0x79, 0x71, 0x75, 0x77, 0x04, 0x39, 0xb1, 0xd6, 0xf6, 0x7a, 0xaf,
+    0x30, 0x1a, 0x2b, 0x02, 0xd5, 0x4f, 0x8d, 0xc8, 0xfb, 0xe2, 0xe3, 0xc5, 0x58, 0x89, 0xe5, 0x90,
+    0x8c, 0x0a, 0xa9, 0xa5, 0x72, 0x93, 0x11, 0xd4, 0x2e, 0xf2, 0x8d, 0xad, 0x03, 0x27, 0x66, 0x58,
 ]);
 const MSE_RUNTIME: Option<&str> = Some(include_str!("mse-runtime.sha256"));
 const GECKO_SHA256: Option<[u8; 32]> = Some([
@@ -38,6 +38,7 @@ const GECKO_SHA256: Option<[u8; 32]> = Some([
 ]);
 
 pub(super) struct HostProcess {
+    _metrics: Option<crate::metrics::players::Lease>,
     child: Child,
     // Servo can load verified libraries and plugins after CreateProcess returns.
     _runtime_locks: Vec<File>,
@@ -121,7 +122,13 @@ pub(super) fn launch(engine: Engine, url: &str) -> Result<HostProcess, String> {
     if inventory.is_some() {
         runtime_locks.extend([root_lock, folder_lock, file]);
     }
+    // Gecko's launcher process does not own the Firefox renderers.
+    let metrics = match engine {
+        Engine::Mse => crate::metrics::players::Lease::new(&child),
+        Engine::Gecko => None,
+    };
     Ok(HostProcess {
+        _metrics: metrics,
         child,
         _runtime_locks: runtime_locks,
     })

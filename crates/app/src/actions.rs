@@ -598,7 +598,16 @@ impl App {
                     } else {
                         webrust2_routes::Engine::Gecko
                     };
-                    let Some(request) = webrust2_routes::offer(hwnd, engine, &url)? else {
+                    // A direct public link in the address bar can go straight to
+                    // the player. Never turn an arbitrary search into a URL.
+                    let typed = if a == WebRust2Mse && unsafe { GetFocus() } == f.edit {
+                        model::player::focused_website(f.text().trim())
+                    } else {
+                        None
+                    };
+                    let Some(request) =
+                        webrust2_routes::offer(hwnd, engine, typed.as_deref().unwrap_or(&url))?
+                    else {
                         return Ok(());
                     };
                     if self.state.session.tab(id).is_none_or(|t| t.url != url)

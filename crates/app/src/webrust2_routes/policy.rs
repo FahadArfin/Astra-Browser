@@ -16,7 +16,7 @@ pub(super) fn approved_url(engine: Engine, raw: &str) -> Option<String> {
         // Common share links carry attribution that the official player does
         // not need. Never pass these identifiers to the native process.
         Engine::Mse => {
-            mse_host(&url, raw).then(|| focused_media_url(&url).unwrap_or_else(|| url.into()))
+            mse_host(&url, raw).then(|| player::focused_website(raw).unwrap_or_else(|| url.into()))
         }
     }
 }
@@ -25,32 +25,7 @@ pub(super) fn lightweight_target(engine: Engine, url: &str) -> Option<String> {
     if engine != Engine::Mse {
         return None;
     }
-    focused_media_url(&navigation::storable_url(url)?)
-}
-
-fn focused_media_url(url: &Url) -> Option<String> {
-    if let Some(website) = direct_media_url(url) {
-        return Some(website);
-    }
-    // Do not silently drop timestamps, playlists, second video IDs or
-    // unknown arguments. The full-page route preserves those semantics.
-    if url.fragment().is_some() || url.query().is_none() {
-        return None;
-    }
-    let watch = url.path().trim_end_matches('/') == "/watch";
-    let website = player::from_site(url.as_str())?.website();
-    for (name, _) in url.query_pairs() {
-        if (watch && name == "v")
-            || matches!(
-                name.as_ref(),
-                "si" | "feature" | "utm_source" | "utm_medium" | "utm_campaign" | "utm_content"
-            )
-        {
-            continue;
-        }
-        return None;
-    }
-    Some(website)
+    player::focused_website(url)
 }
 
 fn direct_media_url(url: &Url) -> Option<String> {

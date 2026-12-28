@@ -2,7 +2,7 @@
 #[path = "composition.rs"]
 mod composition;
 
-use super::{instance_pid, processes, GpuMap, GpuQuery, GpuUsage, Process};
+use super::{instance_pid, players, processes, GpuMap, GpuQuery, GpuUsage, Process};
 use std::{
     collections::{BTreeMap, HashMap},
     mem::size_of,
@@ -43,7 +43,7 @@ pub(crate) struct Snapshot {
 
 #[derive(Default)]
 struct Resident {
-    by_role: [u64; 4],
+    by_role: [u64; 5],
     read: usize,
 }
 
@@ -57,7 +57,8 @@ impl Resident {
             "Browser UI" => 0,
             "Renderer" => 1,
             "GPU" => 2,
-            _ => 3,
+            players::ROLE => 3,
+            _ => 4,
         };
         self.by_role[i] += bytes as u64;
     }
@@ -67,10 +68,15 @@ impl Resident {
             return "Private working set unavailable".into();
         }
         let mib = |bytes: u64| bytes as f64 / 1048576.0;
-        let [host, render, gpu, other] = self.by_role.map(mib);
+        let [host, render, gpu, servo, other] = self.by_role.map(mib);
+        let player = if self.by_role[3] == 0 {
+            String::new()
+        } else {
+            format!(" · WebRust2 {servo:.1}")
+        };
         let total = mib(self.by_role.iter().sum());
         let coverage = if self.read == count { "" } else { " (partial)" };
-        format!("Private working set{coverage}    {total:.1} MiB across {}/{count} listed processes\n    Host {host:.1} · Renderers {render:.1} · GPU process {gpu:.1} · Other {other:.1} MiB\n    Counts private resident RAM only. GPU allocations are reported separately.",self.read)
+        format!("Private working set{coverage}    {total:.1} MiB across {}/{count} listed processes\n    Host {host:.1} · Renderers {render:.1} · GPU process {gpu:.1}{player} · Other {other:.1} MiB\n    Counts private resident RAM only. GPU allocations are reported separately.",self.read)
     }
 }
 
@@ -87,15 +93,21 @@ pub(crate) fn sample(env: Option<&ICoreWebView2Environment>) -> Snapshot {
     let mut pids = Vec::new();
     let mut resident = Resident::default();
     let mut commit = 0u64;
-    for (pid, (role, _)) in listed {
-        if role == "GPU" {
-            pids.push(pid);
-        }
-        let Some(process) = Process::open(pid) else {
+    for (pid, listing) in listed {
+        let role = listing.description.0;
+        let Some(process) = listing.open(pid) else {
             continue;
         };
-        if process.times().is_none_or(|sample| sample.start > cutoff) {
+        let Some(sample) = process.times().filter(|sample| sample.start <= cutoff) else {
             continue;
+        };
+        if role == "GPU" || role == players::ROLE {
+            let label = if role == "GPU" {
+                "WebView2 GPU"
+            } else {
+                players::ROLE
+            };
+            pids.push((pid, sample.start, label));
         }
         if let Some(c) = process.counters() {
             commit += c.PrivateUsage as u64;
@@ -103,14 +115,14 @@ pub(crate) fn sample(env: Option<&ICoreWebView2Environment>) -> Snapshot {
         }
     }
     Snapshot {
-        gpu: start_worker(pids, cutoff),
+        gpu: start_worker(pids),
         commit_mib: commit / 1048576,
         system_load: super::system_memory_load(),
         resident: resident.describe(count),
     }
 }
 
-fn start_worker(pids: Vec<u32>, cutoff: u64) -> Option<Receiver<(String, String)>> {
+fn start_worker(pids: Vec<(u32, u64, &'static str)>) -> Option<Receiver<(String, String)>> {
     ACTIVE
         .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
         .ok()?;
@@ -123,16 +135,21 @@ fn start_worker(pids: Vec<u32>, cutoff: u64) -> Option<Receiver<(String, String)
             let _slot = slot;
             let mut targets: GpuMap = pids
                 .iter()
-                .filter_map(|&pid| {
-                    let start = started(pid)?;
-                    (start <= cutoff).then_some((pid, (start, GpuUsage::default())))
-                })
+                .map(|&(pid, start, _)| (pid, (start, GpuUsage::default())))
                 .collect();
             let composition_start = composition::sample();
             let engines = collect(&mut targets).unwrap_or_default();
             let mut lines: Vec<_> = pids
                 .into_iter()
-                .map(|pid| report(pid, targets.get(&pid), started(pid), engines.get(&pid)))
+                .map(|(pid, _, label)| {
+                    report(
+                        label,
+                        pid,
+                        targets.get(&pid),
+                        started(pid),
+                        engines.get(&pid),
+                    )
+                })
                 .collect();
             if lines.is_empty() {
                 lines.push("WebView2 GPU process counters unavailable.".into());
@@ -253,6 +270,7 @@ fn record(engines: &mut EngineMap, targets: &GpuMap, name: &str, percent: f64) {
 }
 
 fn report(
+    label: &str,
     pid: u32,
     reading: Option<&(u64, GpuUsage)>,
     current_start: Option<u64>,
@@ -266,7 +284,7 @@ fn report(
         None => "Unknown".into(),
     };
     let summary = format!(
-        "WebView2 GPU (PID {pid})    {} dedicated · {} shared",
+        "{label} (PID {pid})    {} dedicated · {} shared",
         amount(usage.and_then(|u| u.dedicated)),
         amount(usage.and_then(|u| u.shared))
     );
@@ -299,6 +317,10 @@ mod tests {
         assert!(summary.contains("(partial)"));
         assert!(summary.contains("1.5 MiB across 2/3"));
         assert!(summary.contains("Renderers 1.0"));
+        resident.record(players::ROLE, 2 * 1024 * 1024);
+        let with_player = resident.describe(3);
+        assert!(with_player.contains("3.5 MiB across 3/3"));
+        assert!(with_player.contains("WebRust2 2.0"));
     }
 
     use super::*;
@@ -313,7 +335,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let text = report(7, Some(&reading), Some(42), Some(&engines));
+        let text = report("WebView2 GPU", 7, Some(&reading), Some(42), Some(&engines));
         assert_eq!(
             text.lines().next(),
             Some("WebView2 GPU (PID 7)    1.5 MiB dedicated · Unknown shared")
@@ -321,7 +343,7 @@ mod tests {
         assert!(text.contains("3D 8.5%"));
         for start in [None, Some(43)] {
             assert_eq!(
-                report(7, Some(&reading), start, Some(&engines)),
+                report("WebView2 GPU", 7, Some(&reading), start, Some(&engines)),
                 "WebView2 GPU (PID 7)    Unknown dedicated · Unknown shared\r\n\
                  GPU engine usage unavailable for this process."
             );
@@ -345,7 +367,13 @@ mod tests {
             record(&mut engines, &targets, name, rate);
         }
         assert_eq!(engines.len(), 1);
-        let text = report(7, targets.get(&7), Some(42), engines.get(&7));
+        let text = report(
+            "WebView2 GPU",
+            7,
+            targets.get(&7),
+            Some(42),
+            engines.get(&7),
+        );
         assert!(text.contains("3D 0.0% · Video codec (combined) 34.5%"));
         assert!(!text.contains("Video decode"));
         for (kind, rate) in [("VideoDecode", 13.5), ("Video Decode 1", 42.0)] {
@@ -370,7 +398,13 @@ mod tests {
         }
         record(&mut engines, &targets, &format!("{name}#bad"), 22.0);
         assert!(engines.is_empty());
-        let text = report(7, targets.get(&7), Some(42), engines.get(&7));
+        let text = report(
+            "WebView2 GPU",
+            7,
+            targets.get(&7),
+            Some(42),
+            engines.get(&7),
+        );
         assert!(text.contains("1.0 MiB shared"));
         assert!(text.contains("GPU engine usage unavailable"));
         assert!(!text.contains('%'));

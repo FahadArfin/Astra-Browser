@@ -21,6 +21,7 @@ mod sleep_guard;
 pub mod tools;
 pub mod transport;
 pub mod video_info;
+pub mod video_link;
 
 use model::{shortcuts, Action, PageTheme, Settings};
 use std::{
@@ -491,6 +492,7 @@ impl View {
             &profile,
             private,
             view.preferences.applied.clone(),
+            view.preferences.profile.clone(),
         )?);
         view.accelerators(id, send)?;
         Ok(view)

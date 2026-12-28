@@ -1,10 +1,11 @@
-//! Resource accounting is by process in this WebView2 environment. A renderer
+//! Count the UI, this WebView2 environment and our active Servo hosts. A renderer
 //! can serve several tabs, and multiple renderers can serve a single tab.
 pub mod adapter;
 pub mod attribution;
 pub mod gpu_snapshot;
 mod isolation;
 mod network;
+pub(crate) mod players;
 mod roles;
 pub mod trend;
 use std::{
@@ -68,7 +69,7 @@ impl Row {
         let start = self.started_at?;
         // Reconfirm ownership in this environment, then reject PID reuse.
         // Both the creation time and the token come from the same handle.
-        if processes(env).get(&self.pid)?.0 != "Renderer" {
+        if processes(env).get(&self.pid)?.description.0 != "Renderer" {
             return None;
         }
         let process = Process::open(self.pid)?;
@@ -94,8 +95,37 @@ fn describe(kind: COREWEBVIEW2_PROCESS_KIND) -> Description {
     }
 }
 
-fn processes(env: Option<&ICoreWebView2Environment>) -> BTreeMap<u32, Description> {
-    let mut result = BTreeMap::from([(std::process::id(), ("Browser UI", "Astra native host"))]);
+struct Listing {
+    description: Description,
+    // Servo observations belong to this exact child. No search by image name.
+    launched_at: Option<u64>,
+}
+
+impl Listing {
+    fn new(role: &'static str, detail: &'static str) -> Self {
+        Self {
+            description: (role, detail),
+            launched_at: None,
+        }
+    }
+
+    fn open(&self, pid: u32) -> Option<Process> {
+        let process = Process::open(pid)?;
+        if let Some(expected) = self.launched_at {
+            if process.times()?.start != expected {
+                return None;
+            }
+        }
+        Some(process)
+    }
+}
+
+fn processes(env: Option<&ICoreWebView2Environment>) -> BTreeMap<u32, Listing> {
+    let mut result = BTreeMap::from([(
+        std::process::id(),
+        Listing::new("Browser UI", "Astra native host"),
+    )]);
+    players::extend(&mut result);
     let Some(runtime) = env.and_then(|e| e.cast::<ICoreWebView2Environment8>().ok()) else {
         return result;
     };
@@ -123,7 +153,9 @@ fn processes(env: Option<&ICoreWebView2Environment>) -> BTreeMap<u32, Descriptio
             } else {
                 describe(COREWEBVIEW2_PROCESS_KIND(-1))
             };
-            result.entry(pid as u32).or_insert(description);
+            result
+                .entry(pid as u32)
+                .or_insert_with(|| Listing::new(description.0, description.1));
         }
     }
     result
@@ -166,12 +198,16 @@ impl Process {
     }
 
     fn times(&self) -> Option<Sample> {
+        Self::read_times(self.0)
+    }
+
+    fn read_times(handle: HANDLE) -> Option<Sample> {
         fn ticks(t: FILETIME) -> u64 {
             (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)
         }
         let [mut start, mut end, mut kernel, mut user] = [FILETIME::default(); 4];
         // Exit time is unspecified for a running process.
-        if unsafe { GetProcessTimes(self.0, &mut start, &mut end, &mut kernel, &mut user) } == 0 {
+        if unsafe { GetProcessTimes(handle, &mut start, &mut end, &mut kernel, &mut user) } == 0 {
             return None;
         }
         Some(Sample {
@@ -187,8 +223,8 @@ impl Process {
 /// The pressure monitor never starts GPU sampling or resets CPU baselines.
 pub fn memory(env: Option<&ICoreWebView2Environment>) -> (u64, u32) {
     let total = processes(env)
-        .into_keys()
-        .filter_map(|pid| Process::open(pid)?.counters())
+        .into_iter()
+        .filter_map(|(pid, listing)| listing.open(pid)?.counters())
         .map(|c| c.PrivateUsage as u64)
         .sum::<u64>();
     (total / (1024 * 1024), system_memory_load())
@@ -249,14 +285,15 @@ impl ProcessSampler {
         let mut result = Vec::with_capacity(processes.len());
         let mut current = HashMap::with_capacity(processes.len());
         let cores = unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) };
-        for (pid, (role, detail)) in processes {
+        for (pid, listing) in processes {
+            let (role, detail) = listing.description;
             let mut row = Row {
                 pid,
                 role: role.into(),
                 detail: detail.into(),
                 ..Row::default()
             };
-            if let Some(process) = Process::open(pid) {
+            if let Some(process) = listing.open(pid) {
                 if let Some(c) = process.counters() {
                     row.memory_available = true;
                     row.working_set_bytes = c.WorkingSetSize as u64;

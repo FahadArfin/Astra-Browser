@@ -1,0 +1,317 @@
+"""Check the public video link command through the isolated Windows runner."""
+
+import argparse
+import ctypes
+from ctypes import wintypes as w
+from html import escape
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from unittest.mock import patch
+
+from features import GW_OWNER, powershell
+from isolated_checks import check_desktop
+from smoke import (
+    Browser, FixtureHandler, SmokeFailure, VK_CONTROL, VK_SHIFT, WM_GETTEXT, WM_KEYDOWN, WM_SETTEXT,
+    bind, loopback_fixture, win_error,
+)
+from tabflows import VK_ESCAPE, WM_MOUSEMOVE, mouse_coordinates
+from wheel_live import IsolatedWheel, close, wait
+from wizard import BM_CLICK
+
+
+MENU_ITEM = "Open video in WebRust2…"
+PROMPT = "WebRust2 · Servo MSE"
+SHARED = "https://www.youtube.com/watch?v=8aGhZQkoFbQ&si=fixture"
+CLEAN = "https://www.youtube.com/watch?v=8aGhZQkoFbQ"
+WM_RBUTTONDOWN, WM_RBUTTONUP, MK_RBUTTON = 0x0204, 0x0205, 0x0002
+EDIT_ID, IDCANCEL = 100, 2
+VK_F9 = 0x78
+
+PAGES = {"/video": ("Astra fixture public video", SHARED),
+         "/ordinary": ("Astra fixture ordinary link", "/unvisited")}
+
+
+class VideoFixture(FixtureHandler):
+    def do_GET(self):
+        path = self.path
+        if path not in PAGES:
+            if path == "/unvisited":
+                with self.server.lock:
+                    self.server.ready[path] += 1
+            return self.send_error(404)
+        title, href = PAGES[path]
+        page = f"""<!doctype html><meta charset="utf-8"><title>{title}</title>
+<style>a {{ position: fixed; inset: 12%; display: grid; place-items: center; }}</style>
+<link rel="icon" href="data:,">
+<a id="fixture" href="{escape(href, quote=True)}">Fixture link</a>
+<script>
+const link = document.querySelector('#fixture');
+const mark = (event) => navigator.sendBeacon(location.pathname + '/' + event);
+link.addEventListener('click', (e) => e.preventDefault());
+link.addEventListener('contextmenu', (e) => {{
+    if (e.isTrusted && e.button === 2) mark('context');
+}});
+addEventListener('load', () => mark('ready'));
+</script>""".encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(page)))
+        self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; "
+                         "style-src 'unsafe-inline'; img-src data:; connect-src 'self'")
+        self.end_headers()
+        self.wfile.write(page)
+
+    def do_POST(self):
+        path, _, event = self.path.rpartition("/")
+        origin = f"http://127.0.0.1:{self.server.server_port}"
+        if path not in PAGES or event not in ("ready", "context") or self.headers.get("Origin") != origin:
+            return self.send_error(404)
+        with self.server.lock:
+            self.server.ready[self.path] += 1
+        self.send_response(204)
+        self.end_headers()
+
+    def do_CONNECT(self):
+        with self.server.lock:
+            self.server.ready["blocked_connects"] += 1
+            if self.path.casefold() == "www.youtube.com:443":
+                self.server.ready["video_connects"] += 1
+        self.send_error(403)
+
+
+def inspect_link_menu(windows, invoke):
+    handles = ",".join(str(hwnd) for hwnd in windows)
+    should_invoke = "$true" if invoke else "$false"
+    try:
+        return json.loads(powershell(rf"""
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+$scope = [Windows.Automation.TreeScope]::Subtree
+$kind = [Windows.Automation.AutomationElement]::ControlTypeProperty
+$itemType = [Windows.Automation.ControlType]::MenuItem
+$condition = [Windows.Automation.PropertyCondition]::new($kind, $itemType)
+$linkCommands = 'Open link in new tab', 'Open link in new window', 'Copy link', 'Copy link address'
+$deadline = [Diagnostics.Stopwatch]::StartNew()
+do {{
+    foreach ($hwnd in @({handles})) {{
+        try {{
+            $root = [Windows.Automation.AutomationElement]::FromHandle([IntPtr]$hwnd)
+            $items = @($root.FindAll($scope, $condition))
+            $names = @($items | ForEach-Object {{ $_.Current.Name }})
+            if (-not ($names | Where-Object {{ $linkCommands -contains $_ }})) {{ continue }}
+            $matches = @($items | Where-Object {{ $_.Current.Name -ceq '{MENU_ITEM}' }})
+            $invoked = $false
+            if ({should_invoke} -and $matches.Count -eq 1) {{
+                $matches[0].GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+                $invoked = $true
+            }}
+            ConvertTo-Json -Compress -InputObject @{{ hwnd=$hwnd; names=$names; invoked=$invoked }}
+            exit
+        }} catch [Windows.Automation.ElementNotAvailableException] {{}}
+    }}
+    Start-Sleep -Milliseconds 60
+}} while ($deadline.ElapsedMilliseconds -lt 1800)
+throw 'No WebView2 link context menu was exposed through Windows UI Automation'
+"""))
+    except subprocess.CalledProcessError as error:
+        raise SmokeFailure(error.stderr.strip() or "Windows UI Automation could not read the link menu") from error
+
+
+class LinkCheck:
+    def __init__(self, browser, isolated, fixture):
+        self.browser = browser
+        self.isolated = isolated
+        self.native = browser.native
+        self.fixture = fixture
+        self.deadline = time.monotonic() + 22
+        self.owner = bind(isolated.user, "GetWindow", w.HWND, w.HWND, w.UINT)
+        self.control = bind(isolated.user, "GetDlgItem", w.HWND, w.HWND, ctypes.c_int)
+
+    def wait(self, description, condition):
+        return wait(self.browser, self.deadline, description, condition)
+
+    def windows(self, pids):
+        windows = {}
+
+        @self.native.enumerator
+        def visit(hwnd, _):
+            if self.native.pid(hwnd) in pids and self.native.visible(hwnd):
+                name = ctypes.create_unicode_buffer(256)
+                if self.native.class_name(hwnd, name, len(name)):
+                    windows[hwnd] = name.value
+            return True
+
+        self.native.enum_windows(visit, 0)
+        return windows
+
+    def caption(self, window):
+        text = ctypes.create_unicode_buffer(256)
+        self.native.window_title(window, text, len(text))
+        return text.value
+
+    def right_click(self, target, point):
+        self.isolated.window_thread(self.browser, target)
+        if not self.isolated.to_client(target, ctypes.byref(point)):
+            raise win_error("ScreenToClient(WebView2 render widget)")
+        position = mouse_coordinates((point.x, point.y))
+        for message, flags in ((WM_MOUSEMOVE, 0), (WM_RBUTTONDOWN, MK_RBUTTON), (WM_RBUTTONUP, 0)):
+            if not self.native.post_message(target, message, flags, position):
+                raise win_error("PostMessageW(WebView2 right-click)")
+
+    def load(self, frame, path):
+        title, _ = PAGES[path]
+        state = (f"{title} — Astra", f"http://127.0.0.1:{self.fixture.server_port}{path}")
+        self.browser.navigate(frame, state[1])
+        self.wait("the loopback link page", lambda: (
+            self.fixture.beacons(path + "/ready") and self.browser.state(frame) == state
+        ))
+        return state
+
+    def choose(self, frame, path, invoke):
+        target, point = self.wait("the owned WebView2 render widget", lambda: self.isolated.target(self.browser, frame))
+        pids = {self.browser.process.pid, self.native.pid(target)} - {None}
+        existing = self.windows(pids)
+        before = self.fixture.beacons(path + "/context")
+        self.right_click(target, point)
+        self.wait("trusted right-click on the fixture link", lambda: self.fixture.beacons(path + "/context") > before)
+
+        def menu_windows():
+            return [hwnd for hwnd, name in self.windows(pids).items()
+                    if hwnd not in existing and (name == "#32768" or name.startswith("Chrome_WidgetWin_"))]
+
+        # Chromium can expose the popup from a new top-level HWND or under the WebView's UIA tree.
+        popup_deadline = min(self.deadline, time.monotonic() + 0.5)
+        popups = menu_windows()
+        while not popups and time.monotonic() < popup_deadline:
+            time.sleep(0.025)
+            popups = menu_windows()
+        windows = [*popups, target, frame]
+        for window in windows:
+            self.isolated.window_thread(self.browser, window)
+        menu = inspect_link_menu(windows, invoke)
+        if menu["names"].count(MENU_ITEM) != int(invoke) or menu["invoked"] != invoke:
+            raise SmokeFailure(f"Unexpected link menu items for {path}: {menu['names']!r}")
+        menu_window = menu.pop("hwnd")
+        if not invoke:
+            self.isolated.window_thread(self.browser, menu_window)
+            if self.native.pid(menu_window) not in pids:
+                raise SmokeFailure("The right-click menu window changed before dismissal")
+            if not self.native.post_message(menu_window, WM_KEYDOWN, VK_ESCAPE, 1):
+                raise win_error("PostMessageW(Escape to link menu)")
+        return menu
+
+    def cancel_prompt(self, frame):
+        def prompt():
+            return next((hwnd for hwnd, name in self.windows({self.browser.process.pid}).items()
+                         if name == "#32770" and self.owner(hwnd, GW_OWNER) == frame
+                         and self.caption(hwnd) == PROMPT), None)
+
+        dialog = self.wait(f"the separate owner-modal {PROMPT} prompt", prompt)
+        self.isolated.window_thread(self.browser, dialog)
+        cancel = self.control(dialog, IDCANCEL)
+        self.browser.require_owned(cancel)
+        if self.caption(cancel) != "Cancel":
+            raise SmokeFailure("The WebRust2 prompt did not expose the Cancel button")
+        address = ctypes.create_unicode_buffer(1024)
+        try:
+            edit = self.control(dialog, EDIT_ID)
+            if not edit or not self.native.visible(edit):
+                raise SmokeFailure("The WebRust2 prompt did not expose its native address edit")
+            self.browser.send(edit, WM_GETTEXT, len(address), address)
+            if address.value != CLEAN:
+                raise SmokeFailure(f"Unexpected WebRust2 prompt address {address.value!r}")
+        finally:
+            self.browser.post(cancel, BM_CLICK)
+            self.wait("the cancelled WebRust2 prompt to close", lambda: not self.browser.owns(dialog))
+        return {"title": PROMPT, "prefilled_address": address.value, "cancelled": True}
+
+    def check_shortcut(self, frame, source):
+        edit = self.browser.address(frame)
+        thread = self.isolated.window_thread(self.browser, frame)
+        self.browser.key(frame, ord("L"), VK_CONTROL)
+        self.wait("focus on the native address bar", lambda: self.isolated.active_edit(thread, frame, edit))
+        loads = self.fixture.beacons("/video/ready")
+        if not self.browser.send(edit, WM_SETTEXT, 0, ctypes.create_unicode_buffer(SHARED)):
+            raise SmokeFailure("The native address edit rejected the share URL")
+        if self.browser.state(frame) != (source[0], SHARED):
+            raise SmokeFailure("The share URL was not entered on the original page")
+        self.browser.key(frame, VK_F9, VK_CONTROL, VK_SHIFT)
+        prompt = self.cancel_prompt(frame)
+        if (self.browser.frames() != [frame] or self.caption(frame) != source[0]
+                or self.fixture.beacons("/video/ready") != loads or self.fixture.beacons("video_connects")):
+            raise SmokeFailure("The focused address shortcut navigated the browser")
+        # Restore the displayed test address without submitting the address field.
+        if not self.browser.send(edit, WM_SETTEXT, 0, ctypes.create_unicode_buffer(source[1])):
+            raise SmokeFailure("Could not restore the loopback address text")
+        return prompt
+
+    def run(self, report):
+        frame = self.wait("the isolated Astra frame", lambda: next(iter(self.browser.frames()), None))
+        self.isolated.window_thread(self.browser, frame)
+        source = self.load(frame, "/video")
+        report["address_shortcut"] = self.check_shortcut(frame, source)
+        report["video_menu"] = self.choose(frame, "/video", True)
+        report["prompt"] = self.cancel_prompt(frame)
+        if self.browser.frames() != [frame] or self.browser.state(frame) != source:
+            raise SmokeFailure("Cancelling WebRust2 changed the original browser view")
+        ordinary = self.load(frame, "/ordinary")
+        report["ordinary_menu"] = self.choose(frame, "/ordinary", False)
+        if self.browser.state(frame) != ordinary or self.fixture.beacons("/unvisited"):
+            raise SmokeFailure("The unrelated link was unexpectedly followed")
+        if self.fixture.beacons("video_connects"):
+            raise SmokeFailure("The WebView2 test attempted to connect to the video site")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--exe", type=Path, required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    args = parser.parse_args()
+    args.exe, args.out = args.exe.resolve(), args.out.resolve()
+    if sys.platform != "win32" or not args.exe.is_file():
+        parser.error("Provide an existing Windows Astra executable")
+    check_desktop()
+    args.out.mkdir(parents=True, exist_ok=True)
+    with args.exe.open("rb") as executable:
+        report = {"sha256": hashlib.file_digest(executable, "sha256").hexdigest(), "status": "failed"}
+    try:
+        isolated = IsolatedWheel()
+        with (tempfile.TemporaryDirectory(prefix="astra-video-link-", ignore_cleanup_errors=True) as temp,
+              loopback_fixture() as fixture):
+            # An unexpected launch cannot find a WebRust2 bundle beside this exact executable copy.
+            root = Path(temp)
+            executable = root / "astra.exe"
+            shutil.copyfile(args.exe, executable)
+            with executable.open("rb") as staged:
+                if hashlib.file_digest(staged, "sha256").hexdigest() != report["sha256"]:
+                    raise SmokeFailure("The staged candidate differs from the supplied executable")
+            fixture.RequestHandlerClass = VideoFixture
+            env = {key: value for key, value in os.environ.items() if not key.upper().startswith("WEBVIEW2_")}
+            env["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = (
+                "--disable-background-networking "
+                f"--proxy-server=http://127.0.0.1:{fixture.server_port}"
+            )
+            with patch.dict(os.environ, env, clear=True):
+                browser = Browser(isolated.native(), executable, root / "profile", args.out, restore=False)
+            try:
+                LinkCheck(browser, isolated, fixture).run(report)
+            finally:
+                close(browser)
+                report["blocked_external_connects"] = fixture.beacons("blocked_connects")
+        report["status"] = "passed"
+    except (OSError, RuntimeError, subprocess.SubprocessError, ValueError) as error:
+        report["error"] = str(error)
+        print(f"FAIL  {error}", file=sys.stderr)
+    (args.out / "results.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    return int(report["status"] != "passed")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

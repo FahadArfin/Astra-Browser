@@ -1,5 +1,6 @@
 """Normalize the Gecko and Servo probes without retaining arbitrary page data."""
 
+from collections import Counter, defaultdict
 import json
 import math
 import time
@@ -12,8 +13,9 @@ D3D11_CONVERT_COUNTER = "d3d11Convert"
 NATIVE_BUFFER_COUNTERS = (
     *D3D11_DECODER_COUNTERS, "otherVideo", D3D11_CONVERT_COUNTER, "d3d11Interop",
     "surfaceReadbacks", "interopFallbacks", "createdTextures", "reusedTextures",
-    "failedTransfers", "failedRegistrations", "failedUnlocks",
+    "failedTransfers", "failedRegistrations", "failedUnlocks", "sameFrameHits",
 )
+NETWORK_BUFFER_COUNTERS = ("streamedResponses", "streamedBytes")
 SUSTAINED_BUFFER_OUTPUT = "sustained_buffer_output"
 
 
@@ -33,6 +35,7 @@ def flag(value):
 
 def normalize(row, gecko, observed):
     native_buffers = None
+    network_buffers = None
     if gecko:
         video = row
         playing = (
@@ -46,13 +49,19 @@ def normalize(row, gecko, observed):
         counters = row.get("nativeBuffers")
         counters = counters if isinstance(counters, dict) else {}
         native_buffers = {key: count(counters.get(key)) for key in NATIVE_BUFFER_COUNTERS}
+        network = row.get("networkBuffers")
+        if isinstance(network, dict):
+            network_buffers = {
+                key: value for key in NETWORK_BUFFER_COUNTERS
+                if (value := count(network.get(key))) is not None
+            }
         playing = (
             row.get("expectedDocument") is True and row.get("blocked") is False
             and row.get("primary") is True and video.get("paused") is False and video.get("ended") is False
             and video.get("muted") is True and video.get("errorCode") is None
             and count(video.get("readyState")) in (2, 3, 4)
         )
-    return {
+    result = {
         "observed_seconds": observed,
         "elapsed_ms": count(row.get("elapsed_ms" if gecko else "elapsedMs")),
         "playing": playing,
@@ -86,6 +95,9 @@ def normalize(row, gecko, observed):
         "totalVideoFrames": count(video.get("total_frames" if gecko else "totalVideoFrames")),
         "droppedVideoFrames": count(video.get("dropped_frames" if gecko else "droppedVideoFrames")),
     }
+    if network_buffers:
+        result["network_buffers"] = network_buffers
+    return result
 
 
 def buffer_evidence(windows, counters):
@@ -132,6 +144,58 @@ MEMORY_CATEGORIES = (
     "layoutStylist", "layoutTrees", "paintScrollTree", "systemFonts",
     "webRenderDisplayList", "webRenderFonts", "webRenderImages",
 )
+JS_RUNTIME_KINDS = ("window", "dedicated-worker", "shared-worker", "other-worker")
+JS_RUNTIME_COUNTERS = {
+    "nurseryCapacityBytes": "nursery_capacity_bytes",
+    "majorGcCount": "major_gc_count",
+    "minorGcCount": "minor_gc_count",
+}
+JS_RUNTIME_BYTES = (
+    "jsGcHeapUsed", "jsGcHeapUnused", "jsGcHeapAdmin", "jsGcHeapDecommitted",
+    "jsMallocHeap", "jsNonHeap",
+)
+# Match the detailed producer cap so optional rows stay within the JSONL budget.
+MAX_JS_RUNTIME_ROWS = 64
+
+
+def summarize_js_runtimes(rows):
+    """Aggregate complete anonymous rows by the four supported runtime kinds."""
+    if not isinstance(rows, list) or not 1 <= len(rows) <= MAX_JS_RUNTIME_ROWS:
+        return None
+
+    # Emit fixed keys and bounded integers. Runtime order, unknown fields,
+    # free text, identifiers, and the unaggregated rows stay out of the report.
+    # GC counts describe the lifetimes of the included runtimes.
+    sums = defaultdict(Counter)
+    for row in rows:
+        if not isinstance(row, dict) or row.get("kind") not in JS_RUNTIME_KINDS:
+            continue
+        memory = row.get("bytes")
+        if not isinstance(memory, dict):
+            continue
+        counters = {key: count(row.get(source)) for source, key in JS_RUNTIME_COUNTERS.items()}
+        if any(value is None or value > 2**32 - 1 for value in counters.values()):
+            continue
+        byte_counts = {key: count(memory.get(key)) for key in JS_RUNTIME_BYTES}
+        if None in byte_counts.values():
+            continue
+        group = sums[row["kind"]]
+        group["runtime_count"] += 1
+        group.update(counters)
+        group.update(byte_counts)
+
+    result = {}
+    for kind in JS_RUNTIME_KINDS:
+        if kind not in sums:
+            continue
+        group = sums[kind]
+        result[kind] = {
+            "runtime_count": group["runtime_count"],
+            **{key: group[key] for key in JS_RUNTIME_COUNTERS.values()},
+            # Suppress out-of-range byte totals rather than rounding or clipping.
+            "bytes": {key: group[key] for key in JS_RUNTIME_BYTES if count(group[key]) is not None},
+        }
+    return result or None
 
 
 def normalize_memory(row):
@@ -142,7 +206,7 @@ def normalize_memory(row):
     if not isinstance(totals, dict):
         raise ValueError("Invalid heap report categories")
     heap = row.get("processHeap")
-    return {
+    result = {
         "process_heap_bytes": {
             key: count(heap.get(key)) for key in ("allocated", "committed", "reserved")
         } if isinstance(heap, dict) else None,
@@ -152,6 +216,9 @@ def normalize_memory(row):
         "js_runtimes_reported": count(row.get("jsRuntimesReported")),
         "bytes": {key: count(totals[key]) for key in MEMORY_CATEGORIES if key in totals},
     }
+    if (runtime_summary := summarize_js_runtimes(row.get("jsRuntimeBreakdown"))) is not None:
+        result["js_runtime_summary"] = runtime_summary
+    return result
 
 
 class Probe:
@@ -194,6 +261,8 @@ class Probe:
                     if self.started or item.get("muted") is not True:
                         raise ValueError("Unexpected Servo startup report")
                     self.configuration = {key: flag(item.get(key)) for key in ("compactJs", "angleBuild")}
+                    if "streamUncached" in item:
+                        self.configuration["streamUncached"] = flag(item["streamUncached"])
                     self.started = True
                 elif event == "memory":
                     if self.memory is not None:

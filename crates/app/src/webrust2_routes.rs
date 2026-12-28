@@ -112,6 +112,23 @@ fn menu_address(engine: Engine, active: &str) -> String {
         .unwrap_or_default()
 }
 
+pub(super) fn offer_video(hwnd: HWND, website: &str) -> Result<Option<Request>, String> {
+    let Some(canonical) = model::player::focused_website(website) else {
+        return Ok(None);
+    };
+    let Some(input) = dialog::ask(
+        hwnd,
+        Engine::Mse.title(),
+        "Open this public video in a separate Servo player without loading a full browser tab? This experimental player has no security sandbox. Avoid private links and sign-ins.",
+        &canonical,
+    ) else {
+        return Ok(None);
+    };
+    let link = model::player::focused_website(&input)
+        .ok_or("Use a direct public YouTube or Twitch link without playlists, timestamps or private parameters.")?;
+    Request::new(Engine::Mse, &link).map(Some)
+}
+
 pub(super) fn offer(hwnd: HWND, engine: Engine, active: &str) -> Result<Option<Request>, String> {
     let initial = menu_address(engine, active);
     let prompt = format!(
