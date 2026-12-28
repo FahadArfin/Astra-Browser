@@ -183,25 +183,79 @@ $env:PSModulePath = [IO.Path]::Combine($PSHOME, 'Modules')
 Import-Module ([IO.Path]::Combine($env:PSModulePath, 'Microsoft.PowerShell.Utility\Microsoft.PowerShell.Utility.psd1'))
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, WindowsBase
 $root = [Windows.Automation.AutomationElement]::RootElement
-$id = [Windows.Automation.PropertyCondition]::new(
-    [Windows.Automation.AutomationElement]::AutomationIdProperty, 'IME_Candidate_Window')
-$visible = [Windows.Automation.PropertyCondition]::new(
-    [Windows.Automation.AutomationElement]::IsOffscreenProperty, $false)
-$condition = [Windows.Automation.AndCondition]::new($id, $visible)
+$children = [Windows.Automation.TreeScope]::Children
+$descendants = [Windows.Automation.TreeScope]::Descendants
 $bounds = [Windows.Rect]::new(__X__, __Y__, __WIDTH__, __HEIGHT__)
-$selected = [Windows.Automation.PropertyCondition]::new(
+$automationId = [Windows.Automation.AutomationElement]::AutomationIdProperty
+$menuId = [Windows.Automation.PropertyCondition]::new($automationId, 'IME_Candidate_Window')
+$panelId = [Windows.Automation.PropertyCondition]::new($automationId, 'TEMPLATE_PART_CandidatePanel')
+$textId = [Windows.Automation.PropertyCondition]::new($automationId, 'TEMPLATE_PART_CandidateItemText')
+$isSelected = [Windows.Automation.PropertyCondition]::new(
     [Windows.Automation.SelectionItemPattern]::IsSelectedProperty, $true)
-foreach ($list in $root.FindAll([Windows.Automation.TreeScope]::Descendants, $condition)) {
-    try {
-        if (-not $list.Current.BoundingRectangle.IntersectsWith($bounds)) { continue }
-        $choice = $list.FindFirst([Windows.Automation.TreeScope]::Descendants, $selected)
-        if ($choice -and -not $choice.Current.IsOffscreen) {
-            [pscustomobject]@{ automation_id = $list.Current.AutomationId; selected = $choice.Current.Name } |
-                ConvertTo-Json -Compress
-            break
+
+# The modern candidate menu is normally a child of Windows Input Experience.
+# Scope to those windows first, and retain exact-ID discovery for other hosts.
+$inputHosts = @(Get-Process -Name TextInputHost, InputApp -ErrorAction SilentlyContinue)
+$inputWindows = [Collections.Generic.List[string]]::new()
+$menus = @(
+    if ($inputHosts.Count) {
+        $hostIds = @($inputHosts | ForEach-Object Id)
+        foreach ($window in $root.FindAll($children, [Windows.Automation.Condition]::TrueCondition)) {
+            try {
+                if ($window.Current.ProcessId -notin $hostIds) { continue }
+                $inputWindows.Add($window.Current.ClassName)
+                $window.FindAll($descendants, $menuId)
+            } catch [Windows.Automation.ElementNotAvailableException] {}
         }
+    }
+)
+if (-not $menus.Count) { $menus = @($root.FindAll($descendants, $menuId)) }
+
+$panels = @(foreach ($menu in $menus) {
+    try {
+        $panel = $menu.FindFirst($descendants, $panelId)
+        if (-not $panel) { $panel = $menu }
+        $snapshot = [pscustomobject]@{
+            automation_id = $menu.Current.AutomationId
+            menu_offscreen = $menu.Current.IsOffscreen
+            panel_overlaps_astra = $panel.Current.BoundingRectangle.IntersectsWith($bounds)
+            selected = $null
+            selection_source = $null
+            item_offscreen = $null
+            item_overlaps_astra = $null
+        }
+
+        $marked = $panel.FindAll($descendants, $isSelected)
+        $choice = $null
+        if ($marked.Count -eq 1) {
+            $choice = $marked[0]
+            $snapshot.selection_source = 'selection item'
+        } elseif ($marked.Count -eq 0) {
+            $pattern = $null
+            if ($panel.TryGetCurrentPattern([Windows.Automation.SelectionPattern]::Pattern, [ref]$pattern)) {
+                $selection = $pattern.Current.GetSelection()
+                if ($selection.Count -eq 1) {
+                    $choice = $selection[0]
+                    $snapshot.selection_source = 'selection container'
+                }
+            }
+        }
+        if ($choice) {
+            # The row Name can include index and annotation. Prefer its actual
+            # candidate text element when the provider exposes one.
+            $text = $choice.FindFirst($descendants, $textId)
+            $snapshot.selected = if ($text -and $text.Current.Name) { $text.Current.Name } else { $choice.Current.Name }
+            $snapshot.item_offscreen = $choice.Current.IsOffscreen
+            $snapshot.item_overlaps_astra = $choice.Current.BoundingRectangle.IntersectsWith($bounds)
+        }
+        $snapshot
     } catch [Windows.Automation.ElementNotAvailableException] {}
-}
+})
+[pscustomobject]@{
+    input_processes = @($inputHosts | ForEach-Object ProcessName)
+    input_window_classes = $inputWindows.ToArray()
+    panels = $panels
+} | ConvertTo-Json -Depth 3 -Compress
 """
 
 
@@ -252,7 +306,7 @@ class HostedIme(FeatureRun):
                 if sequence > after_sequence
             ]
 
-    def candidate(self, focus):
+    def candidate(self, focus, evidence):
         if self.inputs.focus(self.frame) != focus:
             raise SmokeFailure("Astra lost focus while Windows was displaying a candidate")
         bounds = w.RECT()
@@ -267,23 +321,29 @@ class HostedIme(FeatureRun):
         output = powershell(script)
         if self.inputs.focus(self.frame) != focus:
             raise SmokeFailure("Astra lost focus during the Windows candidate readback")
-        if not output.strip():
-            return None
-        snapshot = json.loads(output)
-        if snapshot["automation_id"] == "IME_Candidate_Window" and JAPANESE.fullmatch(snapshot["selected"]):
-            return snapshot
-        return None
+        probe = json.loads(output)
+        evidence["candidate_probe"] = probe
+        matches = [
+            item for item in probe["panels"]
+            if item["automation_id"] == "IME_Candidate_Window"
+            and item["item_offscreen"] is False
+            and (item["item_overlaps_astra"] or item["panel_overlaps_astra"])
+            and JAPANESE.fullmatch(item["selected"] or "")
+        ]
+        return matches[0] if len(matches) == 1 else None
 
     def select_candidate(self, focus, evidence):
         self.inputs.key(self.frame, focus, VK_SPACE)
         self.inputs.key(self.frame, focus, VK_SPACE)
-        current = self.wait("the Windows conversion candidate list and selected row", lambda: self.candidate(focus))
+        current = self.wait(
+            "the Windows conversion candidate list and selected row", lambda: self.candidate(focus, evidence),
+        )
         evidence["initial_candidate"] = current
         for _ in range(5):
             self.inputs.key(self.frame, focus, VK_DOWN)
 
             def changed_selection():
-                after = self.candidate(focus)
+                after = self.candidate(focus, evidence)
                 return after if after and after["selected"] != current["selected"] else None
 
             current = self.wait("Windows to move the candidate selection by one row", changed_selection)

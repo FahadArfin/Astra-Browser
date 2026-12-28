@@ -1,4 +1,4 @@
-"""Capture Astra's native new tab, menus and dialogs on a private Windows desktop."""
+"""Capture Astra's native tabs, menus, flyouts and dialogs on a private Windows desktop."""
 
 import argparse
 from collections import Counter
@@ -16,6 +16,15 @@ from types import SimpleNamespace
 from isolated_desktop import run_on_desktop
 from keyboard_nav import GuiThreadInfo
 from msaa_live import ROLE_MENU_BUTTON, client_for
+from settings_tab import (
+    SETTINGS_CATEGORIES,
+    SETTINGS_URL,
+    close_settings_tab,
+    find_settings_tab,
+    select_settings_category,
+    settings_category_is_current,
+    wait_for_settings_tab,
+)
 from site_efficiency import OwnedBrowser, runner
 from smoke import BitmapHeader, Capture, PW_RENDERFULLCONTENT, WM_CLOSE, bind, win_error
 
@@ -25,7 +34,9 @@ GW_OWNER = 4
 MF_BYPOSITION, MN_GETHMENU, WM_CHAR = 0x400, 0x1E1, 0x102
 SRCCOPY = 0x00CC0020
 PW_CLIENTONLY = 0x1
-TAB_CONTROL, TCM_GETCURSEL, TCM_SETCURFOCUS = 100, 0x130B, 0x1330
+GWL_STYLE, WS_CAPTION = -16, 0x00C00000
+LWA_ALPHA = 0x0002
+SWP_NOMOVE, SWP_NOZORDER, SWP_NOACTIVATE, SWP_ASYNCWINDOWPOS = 0x2, 0x4, 0x10, 0x4000
 
 
 def wait_for(description, observe):
@@ -50,9 +61,15 @@ class Review:
         self.submenu = bind(user, "GetSubMenu", w.HMENU, w.HMENU, ctypes.c_int)
         self.get_dc = bind(user, "GetDC", w.HDC, w.HWND)
         self.get_client = bind(user, "GetClientRect", w.BOOL, w.HWND, ctypes.POINTER(w.RECT))
+        self.screen = bind(user, "ClientToScreen", w.BOOL, w.HWND, ctypes.POINTER(w.POINT))
         self.release_dc = bind(user, "ReleaseDC", ctypes.c_int, w.HWND, w.HDC)
         self.dpi = bind(user, "GetDpiForWindow", w.UINT, w.HWND)
-        self.child = bind(user, "GetDlgItem", w.HWND, w.HWND, ctypes.c_int)
+        self.enabled = bind(user, "IsWindowEnabled", w.BOOL, w.HWND)
+        self.style = bind(user, "GetWindowLongW", w.LONG, w.HWND, ctypes.c_int)
+        self.layered_attributes = bind(user, "GetLayeredWindowAttributes", w.BOOL, w.HWND,
+                                       ctypes.POINTER(w.DWORD), ctypes.POINTER(w.BYTE), ctypes.POINTER(w.DWORD))
+        self.position = bind(user, "SetWindowPos", w.BOOL, w.HWND, w.HWND,
+                             ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, w.UINT)
         self.blit = bind(gdi, "BitBlt", w.BOOL, w.HDC, ctypes.c_int, ctypes.c_int,
                          ctypes.c_int, ctypes.c_int, w.HDC, ctypes.c_int, ctypes.c_int, w.DWORD)
 
@@ -123,24 +140,84 @@ class Review:
                      and self.api.class_name(hwnd) == "#32770"
                      and self.api.title(hwnd).startswith(name)), None)
 
-    def capture_dialog(self, name, stem):
-        dialog = wait_for(f"the frame-owned {name} dialog", lambda: self.dialog(name))
+    def wait_for_flyout_placement(self, hwnd, name):
+        previous, stable_since = None, time.monotonic()
+
+        def settled():
+            nonlocal previous, stable_since
+            self.browser.require_owned(hwnd)
+            if not self.api.visible(hwnd) or self.api.get_window(hwnd, GW_OWNER) != self.frame:
+                raise RuntimeError(f"The {name} flyout closed or changed owner before capture")
+            bounds = self.api.bounds(hwnd)
+            alpha, flags = w.BYTE(), w.DWORD()
+            # Non-layered windows have no opacity attribute. Their position
+            # must still remain stable across several polls.
+            has_alpha = self.layered_attributes(hwnd, None, ctypes.byref(alpha), ctypes.byref(flags))
+            opaque = not (has_alpha and flags.value & LWA_ALPHA) or alpha.value == 255
+            now = time.monotonic()
+            if bounds != previous or not opaque:
+                previous, stable_since = bounds, now
+            return bounds and opaque and now - stable_since >= 0.20
+
+        wait_for(f"the {name} flyout to settle", settled)
+
+    def capture_dialog(self, name, stem, *, flyout=False):
+        surface = "flyout" if flyout else "dialog"
+        dialog = wait_for(f"the frame-owned {name} {surface}", lambda: self.dialog(name))
+        if flyout:
+            self.browser.require_owned(dialog)
+            if not self.enabled(self.frame) or self.style(dialog, GWL_STYLE) & WS_CAPTION:
+                raise RuntimeError(f"The {name} flyout must leave the frame enabled and omit a native caption")
+            self.wait_for_flyout_placement(dialog, name)
         self.capture(dialog, stem)
-        if stem == "settings":
-            tabs = self.child(dialog, TAB_CONTROL)
-            self.browser.require_owned(tabs)
-            for index, page in enumerate(("startup", "performance", "privacy", "shortcuts", "filters"), 1):
-                self.browser.require_owned(tabs)
-                selected = ctypes.c_size_t()
-                if not self.api.send(tabs, TCM_SETCURFOCUS, index, 0, 0x23, 750, ctypes.byref(selected)):
-                    raise win_error("Select an Astra settings tab")
-                if not self.api.send(tabs, TCM_GETCURSEL, 0, 0, 0x23, 750, ctypes.byref(selected)):
-                    raise win_error("Read the Astra settings tab")
-                if selected.value != index:
-                    raise RuntimeError(f"Settings did not switch to {page}")
-                self.capture(dialog, f"settings-{page}")
+        if flyout:
+            self.captures[stem].update(surface=surface, owner_enabled=True)
         self.browser.post(dialog, WM_CLOSE)
         wait_for(f"{name} to close", lambda: not self.dialog(name))
+
+    def capture_settings(self):
+        pane = wait_for_settings_tab(self.browser, wait_for, self.frame)
+        for category in SETTINGS_CATEGORIES:
+            select_settings_category(self.browser, pane, category, wait_for)
+            stem = "settings" if category == "Appearance" else f"settings-{category.lower()}"
+            self.capture(self.frame, stem, settings=(pane, category))
+        select_settings_category(self.browser, pane, "Appearance", wait_for)
+        self.capture_resized_settings(pane)
+        close_settings_tab(self.browser, wait_for, self.frame, pane)
+        wait_for("the original blank tab", lambda: self.browser.state(self.frame) == BLANK)
+
+    def capture_resized_settings(self, pane):
+        self.browser.require_owned(self.frame)
+        self.browser.require_owned(pane)
+        desktop = self.api.bounds(self.frame)
+        desktop_pane = self.api.bounds(pane)
+        if not desktop or not desktop_pane:
+            raise RuntimeError("Could not read the desktop Settings bounds")
+        x, y, width, height = desktop
+        narrow = width * 5 // 8  # 800 pixels at the standard 1280-pixel gallery width.
+        settings = pane, "Appearance"
+        flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
+
+        def resize(target_width):
+            self.browser.require_owned(self.frame)
+            if not self.position(self.frame, None, 0, 0, target_width, height, flags):
+                raise win_error("Resize Astra's disposable frame")
+
+        def narrowed():
+            current = self.api.bounds(pane)
+            return (self.api.bounds(self.frame) == (x, y, narrow, height)
+                    and current and current[2] < desktop_pane[2])
+
+        try:
+            resize(narrow)
+            wait_for("the resized frame and narrow Settings pane", narrowed)
+            self.capture(self.frame, "settings-narrow", settings=settings)
+        finally:
+            resize(width)
+        wait_for("the restored desktop Settings frame and pane", lambda: (
+            self.api.bounds(self.frame) == desktop and self.api.bounds(pane) == desktop_pane
+        ))
+        self.capture(self.frame, "settings-desktop", settings=settings)
 
     def pixels(self, hwnd, width, height):
         self.browser.require_owned(hwnd)
@@ -176,7 +253,45 @@ class Review:
                 native.delete_dc(dc)
             self.release_dc(hwnd, source)
 
-    def capture(self, hwnd, name, *, menu=False):
+    def printed_pixels(self, hwnd, width, height, flags):
+        picture = self.browser.capture(hwnd, flags)
+        if width == picture.width and height == picture.height:
+            return picture
+        if width > picture.width or height > picture.height:
+            raise RuntimeError("PrintWindow returned fewer pixels than the requested client area")
+        # PrintWindow's client origin is (0, 0), while the shared allocator
+        # reserves the outer dimensions.
+        stride = 4 * picture.width
+        return Capture(width, height, b"".join(
+            picture.pixels[row * stride:row * stride + 4 * width] for row in range(height)
+        ))
+
+    def settings_pixels(self, picture, pane):
+        self.browser.require_owned(pane)
+        pane_rect, pane_origin, frame_origin = w.RECT(), w.POINT(), w.POINT()
+        if (not self.get_client(pane, ctypes.byref(pane_rect))
+                or not self.screen(pane, ctypes.byref(pane_origin))
+                or not self.screen(self.frame, ctypes.byref(frame_origin))):
+            raise win_error("Locate the Settings client within Astra's frame")
+        x, y = pane_origin.x - frame_origin.x, pane_origin.y - frame_origin.y
+        width, height = pane_rect.right, pane_rect.bottom
+        if not (0 < width <= picture.width and 0 < height <= picture.height
+                and 0 <= x <= picture.width - width and 0 <= y <= picture.height - height):
+            raise RuntimeError("The Settings client extends outside Astra's frame")
+        child = self.printed_pixels(pane, width, height, PW_CLIENTONLY | PW_RENDERFULLCONTENT)
+        if len(set(child.samples())) < 3:
+            raise RuntimeError("PrintWindow did not render the Settings controls")
+
+        # The frame DC clips its child windows. Fill the Settings rectangle with
+        # the owned pane's client pixels at its actual position in the frame.
+        pixels = bytearray(picture.pixels)
+        stride = 4 * width
+        for row in range(height):
+            offset = 4 * ((y + row) * picture.width + x)
+            pixels[offset:offset + stride] = child.pixels[row * stride:(row + 1) * stride]
+        return Capture(picture.width, picture.height, bytes(pixels))
+
+    def capture(self, hwnd, name, *, menu=False, settings=None):
         self.browser.require_owned(hwnd)
         bounds = self.api.bounds(hwnd)
         if not bounds or not all(0 < size <= 4096 for size in bounds[2:]):
@@ -192,13 +307,23 @@ class Review:
             raise win_error("GetDpiForWindow")
         method, flag = "GetDC/BitBlt (client)", None
         dialog = not menu and hwnd != self.frame
-        if menu:
+        if settings:
+            pane, category = settings
+            pane_bounds = self.api.bounds(pane)
+            method = "GetDC/BitBlt (frame client) and PrintWindow (Settings client)"
+        elif menu:
             method, flag = "PrintWindow/PW_RENDERFULLCONTENT", PW_RENDERFULLCONTENT
         elif dialog:
             method, flag = "PrintWindow/PW_CLIENTONLY|PW_RENDERFULLCONTENT", PW_CLIENTONLY | PW_RENDERFULLCONTENT
 
         earliest = time.monotonic() + 0.20
         previous = None
+
+        def require_settings():
+            if (not self.enabled(hwnd) or find_settings_tab(self.browser, hwnd) != pane
+                    or self.api.bounds(pane) != pane_bounds
+                    or not settings_category_is_current(self.browser, pane, category)):
+                raise RuntimeError(f"Astra left the {category} Settings page during capture")
 
         def settled_sample():
             nonlocal previous
@@ -209,14 +334,13 @@ class Review:
                 raise RuntimeError(f"The {name} popup is no longer owned by the frame")
             if dialog and self.api.get_window(hwnd, GW_OWNER) != self.frame:
                 raise RuntimeError(f"The {name} dialog is no longer owned by the frame")
-            picture = self.pixels(hwnd, width, height) if flag is None else self.browser.capture(hwnd, flag)
-            if width != picture.width or height != picture.height:
-                # PrintWindow's client origin is (0, 0). The shared capture
-                # allocator reserves the outer dimensions, so discard its padding.
-                stride = 4 * picture.width
-                picture = Capture(width, height, b"".join(
-                    picture.pixels[row * stride:row * stride + 4 * width] for row in range(height)
-                ))
+            if settings:
+                require_settings()
+            picture = (self.pixels(hwnd, width, height) if flag is None
+                       else self.printed_pixels(hwnd, width, height, flag))
+            if settings:
+                picture = self.settings_pixels(picture, pane)
+                require_settings()
             stable = time.monotonic() >= earliest and picture == previous
             previous = picture
             return picture if stable else None
@@ -234,6 +358,8 @@ class Review:
         }
         if menu:
             details["items"] = [label for label in self.labels(hwnd)[1] if label]
+        elif settings:
+            details.update(category=category, pane_bounds=pane_bounds)
 
     def run(self):
         wait_for("the blank native new tab", lambda: self.browser.state(self.frame) == BLANK)
@@ -244,13 +370,15 @@ class Review:
         tools = self.choose(menu, "Tools", nested=True)
         self.capture(tools, "tools-submenu", menu=True)
         self.choose(tools, "Extensions")
-        self.capture_dialog("Extensions", "extensions")
+        self.capture_dialog("Extensions", "extensions", flyout=True)
 
-        for command, title in [("Bookmarks", "Bookmarks"), ("Downloads", "Downloads"),
-                               ("Settings", "Astra Browser Settings")]:
+        for command in ("Bookmarks", "Downloads"):
             wait_for("the original blank tab", lambda: self.browser.state(self.frame) == BLANK)
             self.choose(self.open_menu(), command)
-            self.capture_dialog(title, command.lower())
+            self.capture_dialog(command, command.lower(), flyout=True)
+
+        self.choose(self.open_menu(), "Settings")
+        self.capture_settings()
 
         self.choose(self.open_menu(), "About Astra and updates…")
         self.capture_dialog("About Astra and updates", "about")
@@ -290,6 +418,17 @@ def run(exe, out, desktop, themes, report):
             wait_for("the new workspace", lambda: not review.dialog("Astra setup"))
             if not job.graceful_exit("Astra"):
                 raise RuntimeError("The disposable profile did not close after first launch")
+
+        with runner.Job(api, [*argv, "--settings"], env, desktop=desktop) as job:
+            frame = wait_for("the Settings launch frame", lambda: job.main_window("Astra"))
+            review = Review(job, frame, out, report.setdefault("launch", {}))
+            pane = wait_for_settings_tab(review.browser, wait_for, frame)
+            wait_for("the Settings tab address", lambda: review.browser.state(frame) == ("Settings — Astra", SETTINGS_URL))
+            review.capture(frame, "settings-launch", settings=(pane, "Appearance"))
+            close_settings_tab(review.browser, wait_for, frame, pane)
+            wait_for("the launch tab after closing Settings", lambda: review.browser.state(frame) == BLANK)
+            if not job.graceful_exit("Astra"):
+                raise RuntimeError("Astra did not close after the Settings launch check")
 
         for theme in themes:
             captures = {}

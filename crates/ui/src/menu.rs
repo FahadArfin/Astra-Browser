@@ -1,5 +1,6 @@
 //! Native popup menus for the browser chrome. Positions are client pixels.
 
+use crate::layout::group_title;
 use model::{navigation, shortcuts, Action, RedditCommand, Settings, Tab, Window};
 use std::ptr;
 use windows_sys::Win32::Foundation::{HWND, POINT};
@@ -12,6 +13,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 mod glyphs;
 mod render;
 
+use glyphs::Icon;
 pub use render::track_popup;
 
 struct Popup(HMENU);
@@ -55,15 +57,21 @@ struct Menu<'a, T> {
 struct Command<T> {
     value: T,
     enabled: bool,
+    icon: Option<Icon>,
 }
 
 impl<T: Copy> Menu<'_, T> {
     fn item(&mut self, label: &str, value: T) {
-        self.command(label, value, MF_STRING);
+        self.command(label, value, MF_STRING, None);
     }
 
     fn when(&mut self, label: &str, value: T, available: bool) {
-        self.command(label, value, if available { MF_STRING } else { MF_GRAYED });
+        self.command(
+            label,
+            value,
+            if available { MF_STRING } else { MF_GRAYED },
+            None,
+        );
     }
 
     fn toggle(&mut self, label: &str, value: T, checked: bool) {
@@ -73,10 +81,10 @@ impl<T: Copy> Menu<'_, T> {
     fn toggle_when(&mut self, label: &str, value: T, checked: bool, available: bool) {
         let state = if checked { MF_CHECKED } else { MF_STRING };
         let availability = if available { MF_STRING } else { MF_GRAYED };
-        self.command(label, value, state | availability);
+        self.command(label, value, state | availability, None);
     }
 
-    fn command(&mut self, label: &str, value: T, flags: u32) {
+    fn command(&mut self, label: &str, value: T, flags: u32, icon: Option<Icon>) {
         let shortcut = (self.shortcut)(value);
         let caption = shortcut.as_ref().map(|key| format!("{label}\t{key}"));
         let id = self.commands.len() + 1;
@@ -87,6 +95,7 @@ impl<T: Copy> Menu<'_, T> {
             self.commands.push(Command {
                 value,
                 enabled: flags & MF_GRAYED == 0,
+                icon,
             });
         }
     }
@@ -115,7 +124,7 @@ fn show<T: Copy>(
     anchor: (i32, i32),
     align: u32,
     shortcut: impl Fn(T) -> Option<String>,
-    icon: impl Fn(T) -> Option<u16>,
+    icon: impl Fn(T) -> Option<Icon>,
     fill: impl FnOnce(&mut Menu<'_, T>),
 ) -> Option<T> {
     let mut commands = Vec::new();
@@ -142,7 +151,7 @@ fn show<T: Copy>(
             }
             id.checked_sub(1)
                 .and_then(|index| menu.commands.get(index as usize))
-                .and_then(|command| icon(command.value))
+                .and_then(|command| command.icon.or_else(|| icon(command.value)))
         })
     };
     // USER32 consumes Escape and returns zero when the menu is dismissed.
@@ -408,18 +417,35 @@ pub fn tab_menu(
                 move_tab.item("Move &right", MoveRight);
                 move_tab.item("Move to a &new window", Detach);
             });
-            menu.submenu("Tab &group", |group| {
-                group.item("&Add to a tab group…", Group);
-                group.when("&Remove from tab group", Ungroup, tab.group.is_some());
-                if let Some(tab_group) = tab_group {
-                    let label = if tab_group.collapsed {
-                        "&Expand group"
-                    } else {
-                        "&Collapse group"
-                    };
-                    group.item(label, ToggleGroup(tab_group.id));
+            menu.submenu("Add tab to &group", |group| {
+                group.item("&New group…", NewGroup);
+                let mut destinations = window
+                    .groups
+                    .iter()
+                    .filter(|destination| tab.group != Some(destination.id))
+                    .peekable();
+                if destinations.peek().is_some() {
+                    group.separator();
+                }
+                for destination in destinations {
+                    group.command(
+                        &literal_label(group_title(destination)),
+                        AddToGroup(destination.id),
+                        MF_STRING,
+                        Some(glyphs::group_dot(&destination.color)),
+                    );
                 }
             });
+            if let Some(group) = tab_group {
+                menu.item("&Edit group…", EditGroup(group.id));
+                menu.item("Remove tab from gro&up", Ungroup);
+                let label = if group.collapsed {
+                    "E&xpand group"
+                } else {
+                    "Co&llapse group"
+                };
+                menu.item(label, ToggleGroup(group.id));
+            }
             menu.submenu("Tab memor&y", |memory| {
                 memory.toggle("&Keep tab awake", KeepAwake, tab.keep_awake);
                 if tab.sleeping {

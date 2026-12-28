@@ -44,6 +44,8 @@ CHECKS = {
     "credential_storage_live": [],
     "password_saving_live": [],
     "shortcuts_live": [],
+    "performance_settings": ["--timeout", "8"],
+    "closing": ["--timeout", "6"],
     "recover_live": [],
     "reddit_link_live": ["--reddit"],
     "servo_switch_live": ["--check-accounting"],

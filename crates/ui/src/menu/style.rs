@@ -9,7 +9,7 @@ use windows_sys::{
     },
 };
 
-use super::{Item, Theme};
+use super::{Icon, Item, Theme};
 
 pub(super) struct Style {
     theme: Theme,
@@ -257,8 +257,11 @@ impl Style {
                 &[(-5, 0), (-2, 3), (5, -4)],
                 foreground,
             );
-        } else if let Some(glyph) = item.icon {
-            self.draw_glyph(dc, glyph, icon, bounds, subtle);
+        } else if let Some(mark) = item.icon {
+            match mark {
+                Icon::Glyph(glyph) => self.draw_glyph(dc, glyph, icon, bounds, subtle),
+                Icon::ColorDot(rgb) => self.draw_dot(dc, icon, middle, rgb, subtle),
+            }
         }
         if item.submenu {
             let arrow = axis.trailing_x(self.px(15));
@@ -309,6 +312,16 @@ impl Style {
             &mut bounds,
             DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX,
         );
+    }
+
+    unsafe fn draw_dot(&self, dc: HDC, x: i32, y: i32, rgb: Option<u32>, outline: u32) {
+        let radius = self.px(5);
+        // Stored colors are RRGGBB and Win32 uses BBGGRR.
+        SetDCBrushColor(dc, rgb.map_or(outline, |color| color.swap_bytes() >> 8));
+        SetDCPenColor(dc, outline);
+        SelectObject(dc, GetStockObject(DC_BRUSH));
+        SelectObject(dc, GetStockObject(DC_PEN));
+        Ellipse(dc, x - radius, y - radius, x + radius, y + radius);
     }
 
     unsafe fn stroke(&self, dc: HDC, center: POINT, points: &[(i32, i32); 3], ink: u32) {

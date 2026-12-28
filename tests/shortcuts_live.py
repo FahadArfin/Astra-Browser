@@ -12,15 +12,14 @@ import sys
 import time
 
 from keyboard_nav import GuiThreadInfo
-from performance_settings import SETTINGS_TITLE, TAB_CONTROL, TCM_GETCURSEL, SettingsBrowser
+from performance_settings import SettingsBrowser
 from smoke import (
-    SmokeFailure, VK_CONTROL, VK_RETURN, VK_SHIFT, WM_CLOSE, WM_SETTEXT, bind, loopback_fixture,
+    SmokeFailure, VK_CONTROL, VK_RETURN, VK_SHIFT, WM_SETTEXT, bind, loopback_fixture,
     win_error,
 )
 from wizard import BM_CLICK, IDOK, assert_equal, disposable_workspace, read_session
 
 
-SHORTCUTS_PANE = 4
 START_FRESH = 101
 COMMANDS = 150
 CHANGE = 151
@@ -29,8 +28,6 @@ PROMPT_EDIT = 100
 LB_GETCOUNT = 0x018B
 LB_GETTEXT = 0x0189
 LB_SETCURSEL = 0x0186
-WM_LBUTTONDOWN = 0x0201
-WM_LBUTTONUP = 0x0202
 VK_F5 = 0x74
 RELOAD = "Reload"
 REMAP = "Ctrl+Enter"
@@ -38,23 +35,7 @@ REMAP = "Ctrl+Enter"
 
 class ShortcutBrowser(SettingsBrowser):
     def shortcuts(self):
-        self.menu_command("s")
-        dialog = self.dialog(SETTINGS_TITLE)
-        tabs = self.control(dialog, TAB_CONTROL)
-        bounds = wintypes.RECT()
-        if not self.native.window_rect(tabs, ctypes.byref(bounds)):
-            raise win_error("GetWindowRect")
-        width = bounds.right - bounds.left
-        # Scan only the tab captions' top row. Prefer the Shortcuts end of the row.
-        y = max(1, width // 58)
-        for x in range(width * 5 // 6, 0, -max(1, width // 60)):
-            if self.scalar(tabs, TCM_GETCURSEL) == SHORTCUTS_PANE:
-                break
-            point = (y << 16) | x
-            self.scalar(tabs, WM_LBUTTONDOWN, 1, point)
-            self.scalar(tabs, WM_LBUTTONUP, 0, point)
-        assert_equal(self.scalar(tabs, TCM_GETCURSEL), SHORTCUTS_PANE, "Shortcuts tab")
-        return dialog
+        return self.open_settings("Shortcuts")
 
     def reload_row(self, dialog):
         control = self.control(dialog, COMMANDS)
@@ -90,13 +71,6 @@ class ShortcutBrowser(SettingsBrowser):
         self.set_edit(prompt, PROMPT_EDIT, binding, "replacement shortcut")
         self.post(self.control(prompt, IDOK), BM_CLICK)
         self.wait(f"Reload editor row to show {binding}", lambda: self.reload_row(dialog)[2] == binding)
-
-    def close_settings(self, dialog, *, save):
-        if save:
-            self.post(self.control(dialog, IDOK), BM_CLICK)
-        else:
-            self.post(dialog, WM_CLOSE)
-        self.wait("Settings dialog to close", lambda: not self.owns(dialog))
 
     def frame(self):
         return self.wait("Astra browser frame", lambda: next(iter(self.frames()), None))
@@ -186,7 +160,7 @@ def exercise(exe, out, timeout, report):
             dialog = browser.shortcuts()
             browser.expect_binding(dialog, "Ctrl+R")
             browser.change_binding(dialog, REMAP, conflict="Ctrl+W")
-            browser.close_settings(dialog, save=True)
+            browser.save_settings(dialog)
 
             edit = browser.draft_address(frame, server.url("two"))
             assert_equal(browser.reload_key(frame, server, VK_RETURN, VK_CONTROL, receiver=edit), 1,
@@ -214,7 +188,7 @@ def exercise(exe, out, timeout, report):
             browser.load_fixture(frame, server)
             dialog = browser.shortcuts()
             browser.expect_binding(dialog, REMAP)
-            browser.close_settings(dialog, save=False)
+            browser.close_settings(dialog)
             assert_equal(browser.reload_key(frame, server, VK_RETURN, VK_CONTROL), 1,
                          "Remapped shortcut after restart")
             report["checks"]["relaunch"] = {"binding": REMAP, "reloads": 1}
@@ -222,7 +196,7 @@ def exercise(exe, out, timeout, report):
             dialog = browser.shortcuts()
             browser.expect_binding(dialog, REMAP)
             browser.change_binding(dialog, "Disabled")
-            browser.close_settings(dialog, save=True)
+            browser.save_settings(dialog)
             browser.inert_key(frame, server, VK_RETURN, VK_CONTROL)
             browser.inert_key(frame, server, VK_F5)
 
@@ -230,7 +204,7 @@ def exercise(exe, out, timeout, report):
             browser.expect_binding(dialog, "Disabled")
             browser.post(browser.control(dialog, RESTORE), BM_CLICK)
             browser.wait("default shortcut in the draft editor", lambda: browser.reload_row(dialog)[2] == "Ctrl+R")
-            browser.close_settings(dialog, save=False)
+            browser.close_settings(dialog)
             browser.inert_key(frame, server, VK_F5)
             report["checks"]["disabled_and_cancelled_restore"] = True
 
@@ -238,7 +212,7 @@ def exercise(exe, out, timeout, report):
             browser.expect_binding(dialog, "Disabled")
             browser.post(browser.control(dialog, RESTORE), BM_CLICK)
             browser.wait("default shortcut in the draft editor", lambda: browser.reload_row(dialog)[2] == "Ctrl+R")
-            browser.close_settings(dialog, save=True)
+            browser.save_settings(dialog)
             assert_equal(browser.reload_key(frame, server, VK_F5), 1, "Restored F5 alias")
             assert_equal(browser.reload_key(frame, server, ord("R"), VK_CONTROL), 1, "Restored Ctrl+R alias")
             browser.close_window_shortcut(frame, server)

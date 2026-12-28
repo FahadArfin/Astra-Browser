@@ -28,7 +28,7 @@ use super::modal::{
     scale, text_width, window_dpi, with_control_font, wrapped_height, Layout, CONTEXT, EDIT, LABEL,
     LISTBOX, REFRESH_DPI_LAYOUT, SS_NOPREFIX, STATIC,
 };
-use super::{wide, Template};
+use super::{finish, flyout, wide, Template};
 
 const SEARCH: u16 = 101;
 const RESULTS: u16 = 102;
@@ -157,7 +157,10 @@ fn show(
     activate_on_click: bool,
     icons: &[ChoiceIcon],
 ) -> Option<usize> {
-    if labels.is_empty() && activate_on_click {
+    let anchor = activate_on_click
+        .then(|| flyout::take_anchor(owner))
+        .flatten();
+    if labels.is_empty() && activate_on_click && anchor.is_none() {
         super::info(
             owner,
             title,
@@ -186,13 +189,13 @@ fn show(
         pressed: Cell::new(None),
     };
     let template = state.template(title);
-    // The system's dialog loop keeps the state alive through live control destruction.
+    // Both dialog hosts retain the controls only while this borrow is live.
     let result = unsafe {
-        template.show_custom(
-            owner,
-            Some(dialog_proc),
-            &state as *const Picker<'_> as LPARAM,
-        )
+        let data = (&raw const state) as LPARAM;
+        match anchor {
+            Some(anchor) => template.show_flyout(owner, anchor, Some(dialog_proc), data),
+            None => template.show_custom(owner, Some(dialog_proc), data),
+        }
     };
     (result > 0).then(|| (result - 1) as usize)
 }
@@ -209,6 +212,10 @@ struct Picker<'a> {
 }
 
 impl Picker<'_> {
+    fn has_list_space(&self) -> bool {
+        !self.labels.is_empty() || self.description.is_empty()
+    }
+
     fn icon_width(&self, dpi: u32) -> i32 {
         if self.icons.is_empty() {
             0
@@ -300,7 +307,7 @@ impl Picker<'_> {
         let width = metrics.width(272, 570, width_hint);
         let inner = (width - pad * 2).max(1);
 
-        let mut top = metrics.px(12);
+        let mut top = metrics.content_top() + metrics.px(12);
         if !description.is_null() {
             let height = wrapped_height(description, self.description, inner)
                 .clamp(metrics.px(18), metrics.px(96));
@@ -328,7 +335,11 @@ impl Picker<'_> {
             0
         };
         let rows = visible_rows.min(((available - scroll_height) / row_height).max(1));
-        let list_height = rows * row_height + scroll_height;
+        let list_height = if self.has_list_space() {
+            rows * row_height + scroll_height
+        } else {
+            0
+        };
         let height = top + list_height + bottom;
         metrics.resize(width, height);
         SendMessageW(list, LB_SETITEMHEIGHT, 0, row_height as LPARAM);
@@ -399,7 +410,7 @@ impl Picker<'_> {
         SetWindowTextW(status, wide(message).as_ptr());
         ShowWindow(
             status,
-            if count == 0 {
+            if count == 0 && self.has_list_space() {
                 SW_SHOWNOACTIVATE
             } else {
                 SW_HIDE
@@ -493,14 +504,14 @@ unsafe extern "system" fn dialog_proc(dialog: HWND, message: u32, wp: WPARAM, lp
                 (RESULTS, LBN_DBLCLK) => accept(dialog),
                 (id, _) if i32::from(id) == IDOK => accept(dialog),
                 (id, _) if i32::from(id) == IDCANCEL => {
-                    EndDialog(dialog, 0);
+                    finish(dialog, 0);
                 }
                 _ => return 0,
             }
             1
         }
         WM_CLOSE => {
-            EndDialog(dialog, 0);
+            finish(dialog, 0);
             1
         }
         _ => 0,
@@ -691,7 +702,7 @@ unsafe fn selected_source(list: HWND) -> Option<usize> {
 
 unsafe fn accept(dialog: HWND) {
     if let Some(source) = selected_source(item(dialog, RESULTS)) {
-        EndDialog(dialog, source as isize + 1);
+        finish(dialog, source as isize + 1);
     }
 }
 

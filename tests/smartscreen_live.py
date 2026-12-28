@@ -1,7 +1,7 @@
 """Read Astra's SmartScreen requirement using real WebView2 controllers.
 
 Run with tests/isolated_checks.py on a disposable desktop. The default case
-uses loopback fixtures and reads the native Site information dialog. The
+uses loopback fixtures and reads the native Site information flyout. The
 separate opt-in case also observes two benign Microsoft URL reputation demos.
 Both cases use normal Windows policy.
 """
@@ -19,18 +19,22 @@ import tempfile
 import threading
 import time
 
-from features import LB_SETCURSEL, WM_COMMAND
 from isolated_checks import check_desktop
+from keyboard_nav import VK_ESCAPE
 from msaa_live import ROLE_PUSH_BUTTON, client_for, require
-from origin_live import IDCANCEL, OriginRun
+from origin_live import OriginRun
 from private import ProfileBrowser
+from site_information import (
+    MORE_SITE_INFORMATION, SITE_INFORMATION, click_site_action, open_site_subpanel,
+    site_button, site_panel,
+)
 from smoke import SmokeFailure, VK_CONTROL, loopback_fixture
 from websites import accessibility
 
 
-SITE = "Site information"
 REPORT = "Phishing and malware protection"
-REPORT_ROW = f"{REPORT} · SmartScreen"
+REPORT_ACTION = "SmartScreen protection"
+WM_NEXTDLGCTL = 0x0028
 HTTP_CUE = "HTTP is unencrypted. Avoid entering passwords or payment details."
 REQUIRED = "This tab requires SmartScreen reputation checks."
 OVERRIDE = "Windows can override this setting."
@@ -98,7 +102,7 @@ class SmartScreenRun(OriginRun):
                 matches = [
                     child for child in client.children()
                     if client.integer(13, "accRole", child) == ROLE_PUSH_BUTTON
-                    and client.name(child) == SITE
+                    and client.name(child) == SITE_INFORMATION
                     and client.string(12, "accDescription", child).splitlines() == cue
                 ]
                 if not matches:
@@ -108,7 +112,7 @@ class SmartScreenRun(OriginRun):
                 return True
 
         self.wait(f"the native HTTP indicator for {origin}", invoke_indicator)
-        return self.dialog(SITE)
+        return open_site_subpanel(self, site_panel(self), "More", MORE_SITE_INFORMATION)
 
     def report_on(self, server, page, suffix, *, cancel_first=False):
         url = server.url(page)
@@ -121,15 +125,10 @@ class SmartScreenRun(OriginRun):
 
         picker = self.open_site_picker(origin)
         if cancel_first:
-            # Highlight the SmartScreen row before canceling, so accidental
-            # activation of the highlighted action would open the report.
-            control, rows = self.list_rows(picker)
-            require(rows.count(REPORT_ROW) == 1, "The SmartScreen row is missing or duplicated")
-            index = rows.index(REPORT_ROW)
-            require(self.scalar(control, LB_SETCURSEL, index) == index,
-                    "The SmartScreen row could not be highlighted")
-            self.browser.post(picker, WM_COMMAND, IDCANCEL)
-            self.wait("Site information to cancel", lambda: picker not in self.windows())
+            # Focus the report action before dismissing the flyout with Escape.
+            self.browser.post(picker, WM_NEXTDLGCTL, site_button(self, picker, REPORT_ACTION), 1)
+            self.browser.stroke(picker, VK_ESCAPE, True)
+            self.wait("Site information to close on Escape", lambda: picker not in self.windows())
             require(not any(self.title(hwnd) == REPORT for hwnd in self.windows()),
                     "Cancel activated the SmartScreen report")
             require(self.browser.state(self.frame) == loaded, "Cancel changed the active document")
@@ -139,7 +138,7 @@ class SmartScreenRun(OriginRun):
         return {"dialog_text": lines, "menu_cancel_checked": cancel_first}
 
     def read_report(self, picker, origin, loaded):
-        require(self.select_row(picker, REPORT_ROW) == REPORT_ROW, "Unexpected SmartScreen action label")
+        click_site_action(self, picker, REPORT_ACTION)
         dialog = self.dialog(REPORT)
         lines = self.detail(dialog).splitlines()
         require(lines and lines[0] == origin, "The SmartScreen report names the wrong origin")
@@ -164,9 +163,9 @@ class SmartScreenRun(OriginRun):
             source.release_destination.set()
             self.wait("the destination document to render", lambda: target.beacons("three") > before)
             require(picker in self.windows(), "The source picker closed before the stale action could be selected")
-            require(self.select_row(picker, REPORT_ROW) == REPORT_ROW, "Unexpected SmartScreen action label")
+            click_site_action(self, picker, REPORT_ACTION)
             self.wait("the stale picker to close", lambda: picker not in self.windows())
-            changed = self.dialog(SITE)
+            changed = self.dialog(SITE_INFORMATION)
             require(self.detail(changed).strip() == SITE_CHANGED, "The stale SmartScreen action was not rejected")
             require(not any(self.title(hwnd) == REPORT for hwnd in self.windows()),
                     "The stale picker opened a SmartScreen report")

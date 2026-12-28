@@ -102,16 +102,32 @@ jobs:
           PYTHONUTF8: '1'
         run: |
           $ErrorActionPreference = 'Stop'
-          python -B tests/caption_paint_live.py --exe candidate/astra.exe --out out/caption
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python -B tests/surfaces_live.py --exe candidate/astra.exe --out out/interface
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          foreach ($item in 'caption','interface') {
+          $checks = [ordered]@{
+            caption = 'caption_paint_live'
+            interface = 'surfaces_live'
+            flyouts = 'toolbar_flyout_live'
+            edges = 'frame_edges_live'
+          }
+          $failed = @()
+          foreach ($item in $checks.Keys) {
+            python -B "tests/$($checks[$item]).py" --exe candidate/astra.exe --out "out/$item"
+            $exitCode = $LASTEXITCODE
             $report = Get-Content "out/$item/report.json" -Raw | ConvertFrom-Json
             if ($report.sha256 -cne $env:ASTRA_BUILD_SHA256 -or !$report.profile_removed) {
               throw "The $item run did not verify the candidate and remove its test profile."
             }
+            # Keep real window images and per-frame raw data on the guest.
+            "$item returned $exitCode, status $($report.status)"
+            if ($report.error) { Write-Output $report.error }
+            foreach ($section in 'phases','themes','sessions') {
+              if ($null -eq $report.$section) { continue }
+              foreach ($entry in $report.$section.PSObject.Properties) {
+                "$item/$($entry.Name) $($entry.Value.status) $($entry.Value.error)"
+              }
+            }
+            if ($exitCode) { $failed += $item }
           }
+          if ($failed.Count) { throw "Incomplete interface checks $($failed -join ', ')" }
           python -B tests/isolated_checks.py --exe candidate/astra.exe --out out/gestures --seconds 55 titlebar tabs_live sidebar_live
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Check foreground or private clipboard behavior

@@ -33,19 +33,19 @@ from hosted_clipboard import HOSTED_CLIPBOARD, require_hosted_candidate
 from isolated_checks import check_desktop
 from isolated_desktop import run_on_desktop
 from keyboard_nav import GuiThreadInfo
-from performance_settings import CB_ERR, CB_GETCURSEL, CB_GETLBTEXT, CB_SELECTSTRING, SETTINGS_TITLE
-from performance_settings import TAB_CONTROL, TCM_GETCURSEL
+from performance_settings import CB_ERR, CB_GETCURSEL, CB_GETLBTEXT, CB_SELECTSTRING
+from settings_tab import (
+    close_settings_tab, commit_settings, notify_combo_changed, select_settings_category, wait_for_settings_tab,
+)
 from smoke import Browser, FixtureHandler, SmokeFailure, VK_CONTROL, VK_RETURN, VK_SHIFT, WM_GETTEXT, WM_SETTEXT
 from smoke import Native, bind, loopback_fixture, win_error
 from wheel_live import IsolatedWheel, UOI_IO
-from wizard import BM_CLICK, IDOK, WM_CHAR, WM_CONTEXTMENU, assert_equal, disposable_workspace
+from wizard import WM_CHAR, WM_CONTEXTMENU, assert_equal, disposable_workspace
 
 
 ADDRESS_CONTROL = 100
 INFO_TEXT_CONTROL = 100
 SEARCH_CONTROL = 122
-STARTUP_PANE = 1
-TCM_SETCURFOCUS = 0x1330
 EM_GETSEL = 0x00B0
 EM_SETSEL = 0x00B1
 EM_CANUNDO = 0x00C6
@@ -814,11 +814,9 @@ class AddressRun(FeatureRun):
 
     def check_provider(self):
         self.menu("s")  # &Settings
-        dialog = self.dialog(SETTINGS_TITLE)
+        dialog = wait_for_settings_tab(self.browser, self.wait, self.frame)
         self.isolated.window_thread(self.browser, dialog)
-        tabs = self.control(dialog, TAB_CONTROL)
-        self.scalar(tabs, TCM_SETCURFOCUS, STARTUP_PANE)
-        assert_equal(self.scalar(tabs, TCM_GETCURSEL), STARTUP_PANE, "Startup and search pane")
+        select_settings_category(self.browser, dialog, "Startup", self.wait)
         choice = self.control(dialog, SEARCH_CONTROL)
         if not self.visible(choice):
             raise SmokeFailure("The native Search engine control was hidden")
@@ -828,8 +826,9 @@ class AddressRun(FeatureRun):
         if self.browser.send(choice, CB_SELECTSTRING, CB_ERR, provider) == CB_ERR:
             raise SmokeFailure("The native Search engine dropdown did not offer Bing")
         assert_equal(self.combo_label(choice), "Bing", "Selected search engine")
-        self.browser.post(self.control(dialog, IDOK), BM_CLICK)
-        self.wait("Astra to save Settings", lambda: not self.browser.owns(dialog))
+        notify_combo_changed(self.browser, dialog, choice, SEARCH_CONTROL)
+        commit_settings(self.browser, self.wait, dialog)
+        close_settings_tab(self.browser, self.wait, self.frame, dialog)
 
         query = "astra address fixture"
         expected = "https://www.bing.com/search?q=astra+address+fixture"

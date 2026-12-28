@@ -415,6 +415,49 @@ void prepare_suspended_token(HANDLE process, HANDLE restricted_primary, PSID low
     progress(L"Verified label and query access to the assigned token as the restricted user.");
 }
 
+DWORD probe_profile_directory(const std::wstring& path, DWORD access) {
+    const Handle directory(CreateFileW(path.c_str(), access,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    if (!valid(directory.value)) return GetLastError();
+    FILE_ATTRIBUTE_TAG_INFO attributes{};
+    if (!GetFileInformationByHandleEx(directory.value, FileAttributeTagInfo, &attributes, sizeof(attributes))) {
+        return GetLastError();
+    }
+    if (!(attributes.FileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return ERROR_DIRECTORY;
+    if (attributes.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) return ERROR_INVALID_REPARSE_DATA;
+    return ERROR_SUCCESS;
+}
+
+void attest_restricted_profile_access(HANDLE restricted_primary, const std::wstring& profile) {
+    // Astra reads metadata on each local ancestor below the drive root. A
+    // successful traversal to the final path does not establish those rights.
+    std::vector<std::wstring> paths;
+    for (size_t end = profile.find(L'\\', 3); end != std::wstring::npos;
+         end = profile.find(L'\\', end + 1)) {
+        paths.push_back(profile.substr(0, end));
+    }
+    paths.push_back(profile);
+
+    require(ImpersonateLoggedOnUser(restricted_primary), L"enter restricted identity for profile access check");
+    DWORD error = ERROR_SUCCESS;
+    size_t depth = 0;
+    for (; depth < paths.size(); ++depth) {
+        const bool final = depth + 1 == paths.size();
+        DWORD access = FILE_READ_ATTRIBUTES;
+        if (final) access |= FILE_LIST_DIRECTORY | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY;
+        error = probe_profile_directory(paths[depth], access);
+        if (error != ERROR_SUCCESS) break;
+    }
+    require(RevertToSelf(), L"leave restricted identity after profile access check");
+    if (error != ERROR_SUCCESS) {
+        std::wprintf(L"DIAG restricted profile depth %zu error %lu\n", depth + 1, error);
+        std::fflush(stdout);
+        throw Failure{L"attest restricted access to the disposable profile path", error};
+    }
+    progress(L"Verified restricted metadata and write access to the disposable profile path.");
+}
+
 void in_job(HANDLE process, HANDLE job, PCWSTR step) {
     BOOL member = FALSE;
     require(IsProcessInJob(process, job, &member), step);
@@ -1166,6 +1209,7 @@ void run(PCWSTR executable, PCWSTR scratch) {
     attest_token(process.value, source.value);
     check_label(process.value, low_sid.value, label_policy, L"attest suspended Astra process label");
     prepare_suspended_token(process.value, primary.value, low_sid.value, native_label, token_security);
+    attest_restricted_profile_access(primary.value, profile);
     progress(L"Suspended Astra host token, object labels and job verified.");
     const DWORD suspend_count = ResumeThread(thread.value);
     require(suspend_count != static_cast<DWORD>(-1), L"resume restricted Astra");

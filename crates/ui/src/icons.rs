@@ -290,7 +290,7 @@ impl Icon {
 
 /// # Safety
 /// The caller must hold a valid paint DC for the current thread.
-pub(crate) unsafe fn draw(dc: HDC, id: u64, bounds: RECT, side: i32, background: u32) -> bool {
+pub unsafe fn draw(dc: HDC, id: u64, bounds: RECT, side: i32, background: u32) -> bool {
     let Some(icon) = get(id) else {
         return false;
     };

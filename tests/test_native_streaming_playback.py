@@ -5,12 +5,14 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import time
 import unittest
+from unittest.mock import patch
 
 from native_streaming_support.playback import (
     MAX_JS_RUNTIME_ROWS,
     SUSTAINED_BUFFER_OUTPUT,
     Probe,
     heap_optimization_observed,
+    native_video_timing_counts,
     normalize,
     normalize_memory,
 )
@@ -47,6 +49,15 @@ MEMORY = {
     "jsRuntimesReported": 4,
     "bytes": {"jsGcHeapUsed": 100},
 }
+VIDEO_TIMING = {
+    "sinkSamples": 31,
+    "wallGapPairs": 30, "wallGapTotalUs": 900000, "wallGapMaxUs": 38000,
+    "ptsGapPairs": 29, "ptsGapTotalUs": 966657, "ptsGapMaxUs": 33333,
+    "bunchedPairs": 3, "publications": 30, "replacedBeforeAcquire": 1,
+    "firstLockAttempts": 28, "firstLockFailures": 1, "firstLockSuccesses": 27,
+    "publishToLockTotalUs": 56000, "publishToLockMaxUs": 4000,
+    "lockTotalUs": 2800, "lockMaxUs": 500, "ptsDiscontinuities": 1,
+}
 
 
 def runtime(kind="window", **overrides):
@@ -60,8 +71,8 @@ def runtime(kind="window", **overrides):
     }
 
 
-def playing_sample(index, counters, **probe_fields):
-    return normalize({
+def raw_playing_sample(index, counters, **probe_fields):
+    return {
         "event": "sample",
         "elapsedMs": index * 1000,
         "expectedDocument": True,
@@ -74,7 +85,11 @@ def playing_sample(index, counters, **probe_fields):
             "totalVideoFrames": index * 30, "droppedVideoFrames": 0,
         },
         **probe_fields,
-    }, False, index)
+    }
+
+
+def playing_sample(index, counters, **probe_fields):
+    return normalize(raw_playing_sample(index, counters, **probe_fields), False, index)
 
 
 class PlaybackExperimentTests(unittest.TestCase):
@@ -245,6 +260,98 @@ class NativeFrameCounterTests(unittest.TestCase):
         self.assertEqual(result["approx_presented_fps"], 30)
         self.assertNotIn("servo_sink_non_dropped_frames_per_second", result)
         self.assertNotIn("native_frames", result)
+
+
+class NativeVideoTimingTests(unittest.TestCase):
+    def read_probe(self, *samples, requested=True, startup=None, complete=True, d3d11=True):
+        with TemporaryDirectory() as tmp:
+            source = Path(tmp) / "playback.jsonl"
+            probe = Probe(source, gecko=False, video_timing=requested)
+            rows = [{**START, **({"videoTiming": True} if startup is None else startup)}]
+            with patch("native_streaming_support.playback.time.perf_counter",
+                       side_effect=range(1, len(samples) + 1)):
+                for index, fields in enumerate(samples, 1):
+                    rows.append(raw_playing_sample(index, {"d3d11Avc": 30 * index} if d3d11 else {}, **fields))
+                    final = index == len(samples)
+                    if final and complete:
+                        rows.append(END)
+                    source.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+                    probe.read(0, final=final)
+        return probe
+
+    def test_combine_interval_sums_and_maxima_inside_the_verified_window(self):
+        probe = self.read_probe(
+            {"nativeVideoTiming": {**VIDEO_TIMING, "replacedBeforeAcquire": 1000}},
+            {"nativeVideoTiming": {**VIDEO_TIMING, "url": "https://example.test/private"}},
+            {"nativeVideoTiming": {
+                **VIDEO_TIMING, "wallGapPairs": 20, "wallGapTotalUs": 500000, "wallGapMaxUs": 50000,
+                "ptsGapPairs": 20, "ptsGapTotalUs": 666660,
+            }},
+            {"nativeVideoTiming": VIDEO_TIMING},
+        )
+        result = probe.result()
+        evidence = result["native_video_timing"]
+        self.assertEqual(evidence["status"], "observed")
+        self.assertEqual(evidence["issues"], [])
+        self.assertEqual(evidence["coverage"]["observed_intervals"], 3)
+        self.assertEqual(evidence["intervals"][0]["start_elapsed_ms"], 1000)
+        self.assertEqual(evidence["intervals"][-1]["end_elapsed_ms"], 4000)
+        self.assertEqual(evidence["observed_totals"]["replaced_before_acquire"], 3)
+        self.assertEqual(evidence["observed_totals"]["wall_gap_total_us"], 2300000)
+        self.assertEqual(evidence["observed_totals"]["wall_gap_max_us"], 50000)
+        self.assertEqual(evidence["mean_us"], {
+            "wall_gap": 28750, "pts_gap": 33333, "publish_to_lock": 2000, "lock": 100,
+        })
+        self.assertNotIn("example.test", json.dumps(result))
+
+    def test_missing_malformed_and_empty_drains_reduce_evidence_coverage(self):
+        active = {"nativeVideoTiming": VIDEO_TIMING}
+        empty = {"nativeVideoTiming": dict.fromkeys(VIDEO_TIMING, 0)}
+        probe = self.read_probe(active, {}, {"nativeVideoTiming": {"sinkSamples": True}}, empty)
+        evidence = probe.result()["native_video_timing"]
+        self.assertEqual(evidence["status"], "incomplete")
+        self.assertEqual(evidence["issues"], ["incomplete_interval_coverage", "insufficient_timing_activity"])
+        self.assertEqual(evidence["coverage"]["expected_intervals"], 3)
+        self.assertEqual(evidence["coverage"]["observed_intervals"], 1)
+        self.assertEqual(evidence["coverage"]["missing_intervals"], 1)
+        self.assertEqual(evidence["coverage"]["malformed_intervals"], 1)
+        self.assertEqual(evidence["mean_us"], {})
+        self.assertEqual(evidence["coverage"]["active_intervals"]["sink_samples"], 0)
+
+    def test_standalone_opt_in_and_runtime_confirmation_are_required(self):
+        active = {"nativeVideoTiming": VIDEO_TIMING}
+        samples = (active,) * 4
+        probe = self.read_probe(*samples, requested=False)
+        self.assertNotIn("videoTiming", probe.configuration)
+        self.assertNotIn("native_video_timing", probe.result())
+        self.assertTrue(all("native_video_timing" not in row for row in probe.rows))
+        self.assertFalse(Probe(None, gecko=True, video_timing=True).video_timing)
+        for settings, issue in (
+            ({"startup": {}}, "configuration_unconfirmed"),
+            ({"startup": {"videoTiming": 1}}, "configuration_unconfirmed"),
+            ({"complete": False}, "probe_incomplete"),
+            ({"d3d11": False}, "d3d11_decode_unconfirmed"),
+        ):
+            with self.subTest(issue=issue, settings=settings):
+                evidence = self.read_probe(*samples, **settings).result()["native_video_timing"]
+                self.assertEqual(evidence["status"], "incomplete")
+                self.assertEqual(evidence["issues"], [issue])
+        evidence = self.read_probe(*samples[:3]).result()["native_video_timing"]
+        self.assertEqual(evidence["issues"], ["no_qualified_playback_window"])
+        self.assertNotIn("observed_totals", evidence)
+
+    def test_interval_validation_rejects_false_or_impossible_counters(self):
+        for changes in (
+            {"sinkSamples": False}, {"publications": -1}, {"sinkSamples": 2**64},
+            {"ptsGapPairs": 31}, {"ptsDiscontinuities": 2}, {"bunchedPairs": 30},
+            {"firstLockFailures": 2}, {"lockMaxUs": 3000}, {"wallGapTotalUs": 1140001},
+        ):
+            with self.subTest(changes=changes):
+                self.assertIsNone(native_video_timing_counts({**VIDEO_TIMING, **changes}))
+        # A publication or replaced generation can belong to a previous interval.
+        counts = native_video_timing_counts({**VIDEO_TIMING, "publications": 0})
+        self.assertEqual(counts["first_lock_attempts"], 28)
+        self.assertEqual(counts["replaced_before_acquire"], 1)
 
 
 class MemorySummaryTests(unittest.TestCase):

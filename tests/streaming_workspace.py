@@ -108,7 +108,7 @@ def close_loaded(window, expected_loads):
     )
     window.evidence["completed_loads"] = fixture.completions()
     started = time.perf_counter()
-    # Each closure gets its own time for Astra's asynchronous document probes.
+    # Allow each session its full shutdown timeout after the pages finish loading.
     window.deadline = started + CLOSE_TIMEOUT
     try:
         window.close()

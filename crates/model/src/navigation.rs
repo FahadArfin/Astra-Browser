@@ -547,6 +547,17 @@ fn canonicalize(raw: &mut String) -> bool {
 fn sanitize_tab(tab: &mut Tab) -> bool {
     sanitize_label(&mut tab.title);
     sanitize_label(&mut tab.workspace);
+    // Internal pages are restored by exact name only, never by scheme.
+    if tab.url == crate::SETTINGS_URL {
+        tab.title = "Settings".into();
+        tab.loading = false;
+        tab.sleeping = false;
+        tab.discarded = false;
+        tab.failed = false;
+        tab.audio = false;
+        tab.scroll = 0;
+        return true;
+    }
     // The native start page is represented by an empty address.
     tab.url.is_empty() || canonicalize(&mut tab.url)
 }
@@ -556,6 +567,12 @@ pub fn sanitize(state: &mut State) {
     let settings = &mut state.settings;
     if !(0.25..=5.0).contains(&settings.default_zoom) {
         settings.default_zoom = 1.0;
+    }
+    if !matches!(
+        settings.new_tab_background.as_str(),
+        "auto" | "night" | "dawn" | "plain"
+    ) {
+        settings.new_tab_background = "auto".into();
     }
     settings.search = provider(&settings.search).0.to_owned();
     if !canonicalize(&mut settings.home) {
@@ -611,6 +628,30 @@ pub fn sanitize(state: &mut State) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_local_new_tab_backgrounds_survive_restore() {
+        let mut state = crate::State::default();
+        assert_eq!(state.settings.new_tab_background, "auto");
+        for choice in [
+            "auto",
+            "night",
+            "dawn",
+            "plain",
+            "https://example.org/test",
+            "",
+        ] {
+            state.settings.new_tab_background = choice.into();
+            super::sanitize(&mut state);
+            assert_eq!(
+                state.settings.new_tab_background,
+                match choice {
+                    "night" | "dawn" | "plain" => choice,
+                    _ => "auto",
+                }
+            );
+        }
+    }
+
     #[test]
     fn default_zoom_is_overridden_per_origin_and_reset_returns_to_default() {
         use crate::Action;

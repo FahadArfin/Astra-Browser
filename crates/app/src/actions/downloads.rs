@@ -17,7 +17,9 @@ impl App {
         hwnd: HWND,
         selected: u64,
     ) -> Result<(), String> {
-        if recovery::show(self, wid, hwnd)? {
+        if crate::frame::with_action_flyout(hwnd, Action::Downloads, || {
+            recovery::show(self, wid, hwnd)
+        })? {
             return Ok(());
         }
         let Some(window) = self.state.session.window(wid) else {
@@ -29,7 +31,7 @@ impl App {
             .into_iter()
             .chain(tabs.filter(|tab| tab.id != selected))
             .map(|tab| tab.id);
-        self.open_downloads_for(window, hwnd, selected, ordered)
+        self.open_downloads_for(window, hwnd, selected, ordered, true)
     }
 
     pub(crate) fn review_closing_downloads(
@@ -77,7 +79,7 @@ impl App {
                         if dialog::confirm(
                             hwnd,
                             "Continue closing?",
-                            "These pages have no pending downloads. Check for edits and continue closing?",
+                            "These pages have no pending downloads. Continue closing?",
                         ) {
                             return Ok(DownloadDecision::CheckAgain);
                         }
@@ -92,7 +94,13 @@ impl App {
             }
             Some(1) => {
                 if let Some(window) = self.state.session.window(wid) {
-                    self.open_downloads_for(window, hwnd, window.active, affected.iter().copied())?;
+                    self.open_downloads_for(
+                        window,
+                        hwnd,
+                        window.active,
+                        affected.iter().copied(),
+                        false,
+                    )?;
                     if !self.pending_downloads(affected)
                         && dialog::confirm(
                             hwnd,
@@ -151,6 +159,7 @@ impl App {
         hwnd: HWND,
         selected: u64,
         tabs: impl Iterator<Item = u64> + Clone,
+        anchored: bool,
     ) -> Result<(), String> {
         let mut applied_action = false;
         loop {
@@ -181,7 +190,13 @@ impl App {
                 "Cancel a download".to_owned(),
             ];
             labels.extend(choices.iter().map(|(_, choice)| choice.label()));
-            let (index, cancel) = match dialog::choose(hwnd, TITLE, &labels) {
+            let show = || dialog::choose(hwnd, TITLE, &labels);
+            let choice = if anchored {
+                crate::frame::with_action_flyout(hwnd, Action::Downloads, show)
+            } else {
+                show()
+            };
+            let (index, cancel) = match choice {
                 None => return Ok(()),
                 Some(0) => break,
                 Some(1) => continue,
@@ -242,11 +257,18 @@ impl App {
         if panel_view.is_some_and(|live| tools::downloads(&live.view.core).is_ok()) {
             return Ok(());
         }
-        surface::show(
-            hwnd,
-            self.profile.private,
-            window.tabs.iter().any(|tab| downloads::active(tab.id)),
-            panel_view.is_some(),
-        )
+        let show = || {
+            surface::show(
+                hwnd,
+                self.profile.private,
+                window.tabs.iter().any(|tab| downloads::active(tab.id)),
+                panel_view.is_some(),
+            )
+        };
+        if anchored {
+            crate::frame::with_action_flyout(hwnd, Action::Downloads, show)
+        } else {
+            show()
+        }
     }
 }

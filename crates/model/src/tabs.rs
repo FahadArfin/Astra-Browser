@@ -49,6 +49,11 @@ impl Window {
             .find(|tab| tab.id == self.active && tab.workspace == self.workspace)
     }
 
+    /// Iterate through all members, including those in an inactive workspace.
+    pub fn group_tabs(&self, gid: u64) -> impl Iterator<Item = &Tab> {
+        self.tabs.iter().filter(move |tab| tab.group == Some(gid))
+    }
+
     /// Resolve the other web tab for a split drop in this workspace.
     pub fn split_peer(&self, dragged: u64) -> Option<u64> {
         let eligible = |tab: &Tab| tab.id != 0 && crate::navigation::allowed(&tab.url);
@@ -144,7 +149,7 @@ impl Window {
         });
     }
 
-    fn insert_tab(&mut self, index: usize, tab: Tab) {
+    fn insert_tab(&mut self, index: usize, tab: Tab) -> usize {
         let pinned_count = self.tabs.iter().take_while(|tab| tab.pinned).count();
         let index = if tab.pinned {
             index.min(pinned_count)
@@ -152,6 +157,7 @@ impl Window {
             index.clamp(pinned_count, self.tabs.len())
         };
         self.tabs.insert(index, tab);
+        index
     }
 
     fn remove_tab(&mut self, index: usize) -> Tab {
@@ -178,19 +184,34 @@ impl Window {
         }
     }
 
-    fn place_after_group(&mut self, index: usize, group: u64) -> bool {
+    fn place_after_group(&mut self, index: usize, group: u64) -> Option<usize> {
         let tab = &self.tabs[index];
-        let Some(last) = self.tabs.iter().rposition(|member| {
+        let last = self.tabs.iter().rposition(|member| {
             member.id != tab.id
                 && member.group == Some(group)
                 && member.pinned == tab.pinned
                 && member.workspace == tab.workspace
-        }) else {
-            return false;
-        };
+        })?;
         let tab = self.tabs.remove(index);
-        self.tabs.insert(last + usize::from(last < index), tab);
-        true
+        let destination = last + usize::from(last < index);
+        self.tabs.insert(destination, tab);
+        Some(destination)
+    }
+
+    fn compact_group(&mut self, index: usize, group: u64) {
+        let workspace = self.tabs[index].workspace.clone();
+        let pinned = self.tabs[index].pinned;
+        let same_lane = |tab: &Tab| tab.workspace == workspace && tab.pinned == pinned;
+        let member = |tab: &Tab| tab.group == Some(group) && same_lane(tab);
+        let first = self.tabs[..=index].iter().position(member).unwrap_or(index);
+        let last = self.tabs[index..]
+            .iter()
+            .rposition(member)
+            .map_or(index, |offset| index + offset);
+        let span = &mut self.tabs[first..=last];
+        if span.iter().any(|tab| same_lane(tab) && !member(tab)) {
+            span.sort_by_key(|tab| !member(tab));
+        }
     }
 }
 
@@ -443,8 +464,13 @@ impl Session {
             .group
             .filter(|id| window.groups.iter().any(|group| group.id == *id));
         let id = tab.id;
+        let group = tab.group;
         reset_runtime(&mut tab);
-        window.insert_tab(window.tabs.len(), tab);
+        let index = window.insert_tab(window.tabs.len(), tab);
+        if let Some(group) = group {
+            let index = window.place_after_group(index, group).unwrap_or(index);
+            window.compact_group(index, group);
+        }
         window.select_tab(id);
         Some(id)
     }
@@ -536,8 +562,13 @@ impl Session {
         let mut tab = window.tabs.remove(index);
         tab.pinned = !tab.pinned;
         let pinned = tab.pinned;
+        let group = tab.group;
         let boundary = window.tabs.iter().take_while(|tab| tab.pinned).count();
-        window.insert_tab(boundary, tab);
+        let index = window.insert_tab(boundary, tab);
+        if let Some(group) = group {
+            let index = window.place_after_group(index, group).unwrap_or(index);
+            window.compact_group(index, group);
+        }
         Some(pinned)
     }
 
@@ -621,20 +652,165 @@ impl Session {
             && (group.is_none() || window.groups.iter().any(|item| Some(item.id) == group))
         {
             window.tabs[index].group = group;
-            if group.is_some_and(|group| window.place_after_group(index, group)) {
-                return;
-            }
-            if let Some(previous) = previous {
-                window.place_after_group(index, previous);
+            let index = group
+                .and_then(|gid| window.place_after_group(index, gid))
+                .or_else(|| previous.and_then(|gid| window.place_after_group(index, gid)))
+                .unwrap_or(index);
+            if let Some(group) = group {
+                window.compact_group(index, group);
             }
         }
     }
 
+    pub fn rename_group(&mut self, wid: u64, gid: u64, name: String) -> bool {
+        let Some(group) = self.group_mut(wid, gid) else {
+            return false;
+        };
+        let name: String = name
+            .chars()
+            .filter(|ch| {
+                !ch.is_control()
+                    && !matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            })
+            .take(512)
+            .collect();
+        name.trim().clone_into(&mut group.name);
+        true
+    }
+
+    pub fn recolor_group(&mut self, wid: u64, gid: u64, color: String) -> bool {
+        let Some(rgb) = color.strip_prefix('#') else {
+            return false;
+        };
+        if rgb.len() != 6 || !rgb.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return false;
+        }
+        let Some(group) = self.group_mut(wid, gid) else {
+            return false;
+        };
+        group.color = color;
+        true
+    }
+
+    fn group_mut(&mut self, wid: u64, gid: u64) -> Option<&mut Group> {
+        self.window_mut(wid)?
+            .groups
+            .iter_mut()
+            .find(|group| group.id == gid)
+    }
+
+    /// Add and select a start page in a group visible in the current workspace.
+    pub fn new_tab_in_group(&mut self, wid: u64, gid: u64) -> Option<u64> {
+        let window = self.window(wid)?;
+        let group_index = window.groups.iter().position(|group| group.id == gid)?;
+        let index = window
+            .tabs
+            .iter()
+            .rposition(|tab| tab.group == Some(gid) && tab.workspace == window.workspace)?;
+        let workspace = window.workspace.clone();
+        let id = self.alloc();
+        let window = self.window_mut(wid).expect("window exists");
+        let index = window.insert_tab(
+            index + 1,
+            Tab {
+                id,
+                workspace,
+                group: Some(gid),
+                ..Tab::default()
+            },
+        );
+        window.compact_group(index, gid);
+        window.groups[group_index].collapsed = false;
+        window.select_tab(id);
+        Some(id)
+    }
+
+    /// Remove the group metadata and keep the tabs in their existing order.
+    pub fn ungroup(&mut self, wid: u64, gid: u64) -> bool {
+        let Some(window) = self.window_mut(wid) else {
+            return false;
+        };
+        let Some(group_index) = window.groups.iter().position(|group| group.id == gid) else {
+            return false;
+        };
+        window.groups.remove(group_index);
+        for tab in &mut window.tabs {
+            if tab.group == Some(gid) {
+                tab.group = None;
+            }
+        }
+        true
+    }
+
+    /// Move every member and the original group into a new window.
+    pub fn move_group_to_new_window(&mut self, wid: u64, gid: u64) -> Option<u64> {
+        let source_index = self.windows.iter().position(|window| window.id == wid)?;
+        let source = &self.windows[source_index];
+        let group_index = source.groups.iter().position(|group| group.id == gid)?;
+        let selected = source.group_tabs(gid).min_by_key(|tab| {
+            (
+                tab.id != source.active,
+                tab.workspace != source.workspace,
+                !tab.workspace_selected,
+            )
+        })?;
+        let active = selected.id;
+        let workspace = selected.workspace.clone();
+        let id = self.alloc();
+
+        let source = &mut self.windows[source_index];
+        let group = source.groups.remove(group_index);
+        let mut tabs = Vec::new();
+        let mut kept = 0;
+        let mut selection = None;
+        source.tabs.retain_mut(|tab| {
+            if tab.group != Some(gid) {
+                kept += 1;
+                return true;
+            }
+            if tab.id == source.active {
+                selection = Some(kept);
+            }
+            tabs.push(std::mem::take(tab));
+            false
+        });
+
+        let moved = |id| tabs.iter().any(|tab| tab.id == id);
+        let split = source.split.filter(|&id| selection.is_some() && moved(id));
+        let streaming_pair = source
+            .streaming_pair
+            .filter(|pair| pair.iter().copied().all(moved));
+        source.streaming_pair = source
+            .streaming_pair
+            .filter(|pair| !pair.iter().copied().any(moved));
+
+        if source.tabs.is_empty() {
+            self.windows.remove(source_index);
+        } else {
+            if let Some(index) = selection {
+                source.select_neighbor(index);
+            }
+            source.validate_split();
+            shrink_sparse(&mut source.tabs);
+        }
+
+        let mut window = Window {
+            id,
+            tabs,
+            active,
+            groups: vec![group],
+            workspace,
+            split,
+            streaming_pair,
+            ..Window::default()
+        };
+        window.validate_split();
+        self.windows.push(window);
+        Some(id)
+    }
+
     pub fn toggle_group(&mut self, wid: u64, gid: u64) {
-        if let Some(group) = self
-            .window_mut(wid)
-            .and_then(|window| window.groups.iter_mut().find(|group| group.id == gid))
-        {
+        if let Some(group) = self.group_mut(wid, gid) {
             group.collapsed = !group.collapsed;
         }
     }
@@ -668,6 +844,10 @@ impl Session {
         }
         window.tabs[index].workspace = workspace;
         window.tabs[index].workspace_selected = false;
+        if let Some(group) = window.tabs[index].group {
+            let index = window.place_after_group(index, group).unwrap_or(index);
+            window.compact_group(index, group);
+        }
         if window.active == id {
             window.select_tab(id);
         } else {
@@ -1167,6 +1347,161 @@ mod tests {
         assert_eq!(window.active_tab().unwrap().group, group);
         assert_eq!(window.active_tab().unwrap().scroll, 42);
         assert!(!window.active_tab().unwrap().loading);
+    }
+
+    #[test]
+    fn group_assignment_collects_members_without_mixing_pins_or_workspaces() {
+        let mut session = Session::default();
+        let wid = session.new_window("pinned".into());
+        let pinned = session.window(wid).unwrap().active;
+        session.toggle_pin(pinned);
+        let first = session.new_tab(wid, "first".into(), false);
+        let neighbor = session.new_tab(wid, "neighbor".into(), false);
+        let second = session.new_tab(wid, "second".into(), false);
+        let hidden = session.new_tab(wid, "hidden".into(), false);
+        let third = session.new_tab(wid, "third".into(), false);
+        let group = session.create_group(first, "Reading".into(), "#395BD9".into());
+        session.set_group(second, group);
+        assert_eq!(
+            tab_ids(session.window(wid).unwrap()),
+            [pinned, first, second, neighbor, hidden, third]
+        );
+
+        // A manually reordered legacy group may straddle an unrelated tab.
+        session.move_tab(second, wid, 3);
+        session.move_to_workspace(hidden, "Work".into());
+        session.set_group(pinned, group);
+        session.set_group(hidden, group);
+        session.set_group(third, group);
+
+        let window = session.window(wid).unwrap();
+        assert_eq!(
+            tab_ids(window),
+            [pinned, first, second, third, neighbor, hidden]
+        );
+        assert_eq!(window.group_tabs(group.unwrap()).count(), 5);
+        assert_eq!(window.active, pinned);
+        assert!(session.tab(pinned).unwrap().pinned);
+        assert_eq!(session.tab(hidden).unwrap().workspace, "Work");
+    }
+
+    #[test]
+    fn group_editing_inserts_a_start_page_and_ungroups_without_closing_tabs() {
+        let mut session = Session::default();
+        let wid = session.new_window("first".into());
+        let first = session.window(wid).unwrap().active;
+        let neighbor = session.new_tab(wid, "neighbor".into(), false);
+        let hidden = session.new_tab(wid, "hidden".into(), false);
+        session.move_to_workspace(hidden, "Work".into());
+        let gid = session
+            .create_group(first, "Reading".into(), "#395BD9".into())
+            .unwrap();
+        session.set_group(hidden, Some(gid));
+        assert!(!session.rename_group(0, gid, "Other".into()));
+        assert!(!session.recolor_group(wid, gid, "#1234567".into()));
+        assert!(session.rename_group(wid, gid, "  New\nname\u{202e}  ".into()));
+        assert!(session.recolor_group(wid, gid, "#C04F76".into()));
+        session.toggle_group(wid, gid);
+        let id = session.new_tab_in_group(wid, gid).unwrap();
+        let window = session.window(wid).unwrap();
+        assert_eq!(tab_ids(window), [first, id, neighbor, hidden]);
+        assert_eq!(window.groups[0].name, "Newname");
+        assert_eq!(window.groups[0].color, "#C04F76");
+        assert!(!window.groups[0].collapsed);
+        assert_eq!(window.active, id);
+        assert_eq!(window.active_tab().unwrap().group, Some(gid));
+        assert!(window.active_tab().unwrap().url.is_empty());
+
+        session.set_workspace(wid, "Empty".into());
+        let before = session.clone();
+        assert_eq!(session.new_tab_in_group(wid, gid), None);
+        assert_eq!(session, before);
+        session.select(id);
+        assert!(session.ungroup(wid, gid));
+        assert!(!session.ungroup(wid, gid));
+        let window = session.window(wid).unwrap();
+        assert_eq!(tab_ids(window), [first, id, neighbor, hidden]);
+        assert_eq!(window.active, id);
+        assert!(window.tabs.iter().all(|tab| tab.group.is_none()));
+        assert!(window.groups.is_empty());
+        assert!(session.closed.is_empty());
+    }
+
+    #[test]
+    fn group_move_preserves_memberships_workspaces_pins_and_split_pair() {
+        let mut session = Session::default();
+        let wid = session.new_window("keep".into());
+        let keep = session.window(wid).unwrap().active;
+        session.set_workspace(wid, "Research".into());
+        let first = session.new_tab(wid, "https://first.test/".into(), true);
+        let second = session.new_tab(wid, "https://second.test/".into(), false);
+        let hidden = session.new_tab(wid, "https://hidden.test/".into(), false);
+        session.move_to_workspace(hidden, "Archive".into());
+        let gid = session
+            .create_group(first, "Reading".into(), "#395BD9".into())
+            .unwrap();
+        session.set_group(second, Some(gid));
+        session.set_group(hidden, Some(gid));
+        session.toggle_pin(second);
+        session.toggle_split(wid, second);
+        session.toggle_group(wid, gid);
+        session.tab_mut(second).unwrap().scroll = 25;
+        session.tab_mut(hidden).unwrap().muted = true;
+        session.window_mut(wid).unwrap().streaming_pair = Some([first, second]);
+        let window = session.window(wid).unwrap();
+        let expected: Vec<_> = window.group_tabs(gid).cloned().collect();
+        let group = window.groups[0].clone();
+
+        let dest = session.move_group_to_new_window(wid, gid).unwrap();
+        assert_ne!(dest, wid);
+        let window = session.window(dest).unwrap();
+        assert_eq!(window.active, first);
+        assert_eq!(window.workspace, "Research");
+        assert_eq!(window.split, Some(second));
+        assert_eq!(window.streaming_pair, Some([first, second]));
+        assert_eq!(window.tabs, expected);
+        assert_eq!(window.groups, [group]);
+        assert_eq!(session.window_for_tab(hidden), Some(dest));
+        let source = session.window(wid).unwrap();
+        assert_eq!(tab_ids(source), [keep]);
+        assert_eq!(source.active_tab().unwrap().id, keep);
+        assert_eq!(source.split, None);
+        assert_eq!(source.streaming_pair, None);
+        assert!(source.groups.is_empty());
+        assert!(session.closed.is_empty());
+        assert!(session.closed_windows.is_empty());
+    }
+
+    #[test]
+    fn group_move_prefers_the_viewed_workspace_and_never_leaves_an_empty_window() {
+        let mut session = Session::default();
+        let wid = session.new_window("hidden".into());
+        let hidden = session.window(wid).unwrap().active;
+        let gid = session
+            .create_group(hidden, "Reading".into(), "#395BD9".into())
+            .unwrap();
+        session.set_workspace(wid, "Work".into());
+        let keep = session.new_tab(wid, "keep".into(), true);
+        let moved = session.new_tab(wid, "moved".into(), false);
+        session.set_group(moved, Some(gid));
+        session.toggle_split(wid, moved);
+        let before = session.clone();
+        assert_eq!(session.move_group_to_new_window(wid, 0), None);
+        assert_eq!(session, before);
+
+        let dest = session.move_group_to_new_window(wid, gid).unwrap();
+        let source = session.window(wid).unwrap();
+        assert_eq!(source.active, keep);
+        assert_eq!(source.split, None);
+        let window = session.window(dest).unwrap();
+        assert_eq!(window.active, moved);
+        assert_eq!(window.workspace, "Work");
+        assert_eq!(tab_ids(window), [hidden, moved]);
+
+        let next = session.move_group_to_new_window(dest, gid).unwrap();
+        assert!(session.window(dest).is_none());
+        assert_eq!(tab_ids(session.window(next).unwrap()), [hidden, moved]);
+        assert!(session.closed_windows.is_empty());
     }
 
     #[test]

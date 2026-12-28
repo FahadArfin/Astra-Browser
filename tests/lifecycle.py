@@ -7,6 +7,7 @@ import ctypes
 import hashlib
 import http.server
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -167,28 +168,13 @@ class Lifecycle(smoke.Smoke):
         return self.dialog("Browser Task Manager")
 
     def close_fixtures(self):
-        """Respond only to this temporary profile's unsaved draft warning."""
         self.browser.post(self.frame, smoke.WM_CLOSE)
         deadline = time.monotonic() + 10
-        accepted = False
         while self.browser.process.poll() is None and time.monotonic() < deadline:
-            if not accepted and (hwnd := self.dialog("Close pages?")):
-                edit = self.browser.address(hwnd)
-                require(edit, "Missing close confirmation text")
-                body = ctypes.create_unicode_buffer(4096)
-                self.browser.send(edit, smoke.WM_GETTEXT, len(body), body)
-                require(
-                    body.value.strip()
-                    == "A page may have unsaved changes or could not be checked. Close anyway?",
-                    "Unexpected close warning",
-                )
-                yes = self.native.find_child(hwnd, None, "Button", "Yes")
-                require(yes, "Missing close confirmation button")
-                self.browser.post(yes, 0x00F5)  # BM_CLICK
-                accepted = True
+            require(not self.dialog("Close pages?"), "Unexpected Astra close warning")
             time.sleep(0.05)
-        self.report["accepted_draft_warning"] = accepted
         require(self.browser.process.poll() == 0, "Astra failed to close cleanly")
+        self.passed("Window close exited without prompting about the background draft")
 
     def inspect(self, phase, *, enable_keep_awake=False):
         self.browser.key(self.frame, 27, smoke.VK_SHIFT)
@@ -407,6 +393,10 @@ def main():
             fixtures() as server,
         ):
             test = Lifecycle(args, Path(root) / "profile", server)
+            if os.environ.get("ASTRA_DIAGNOSTIC_DESKTOP"):
+                from wheel_live import IsolatedWheel
+
+                test.native = IsolatedWheel().native()
             report["checks"] = test.checks
             try:
                 test.run(report)

@@ -6,6 +6,7 @@ mod auto_float;
 mod browser;
 mod cli_info;
 mod closing;
+mod color_swatch;
 mod dislikes;
 mod emotes;
 mod filter_import;
@@ -30,6 +31,7 @@ mod profiles;
 mod resources;
 mod runtime_restart;
 mod settings;
+mod settings_page;
 mod signin;
 mod site_ui;
 mod sleep;
@@ -73,6 +75,7 @@ struct Args {
     private: bool,
     no_first: bool,
     no_restore: bool,
+    open_settings: bool,
     no_address_menu_clipboard: bool,
     require_unelevated: bool,
     lazy: bool,
@@ -109,6 +112,7 @@ impl Args {
                 "--private" => a.private = true,
                 "--no-first-run" => a.no_first = true,
                 "--no-restore" => a.no_restore = true,
+                "--settings" => a.open_settings = true,
                 "--no-address-menu-clipboard" => a.no_address_menu_clipboard = true,
                 "--require-unelevated" => a.require_unelevated = true,
                 "--lazy" => a.lazy = true,
@@ -140,6 +144,9 @@ impl Args {
                     );
                 }
             }
+        }
+        if a.open_settings && (a.media_session || a.player) {
+            return Err("Open Settings in a regular browser window, outside player mode.".into());
         }
         if a.memory_saver {
             if !a.media_session {
@@ -196,6 +203,8 @@ enum Msg {
     MediaControlsReady(actions::MediaControlsReady),
     At(u64, Action, i32, i32),
     Drag(u64, u64, u64, usize),
+    TearOff(u64, u64, i32, i32),
+    SettingsApply(u64, u64, Box<model::Settings>, Option<Action>),
     SplitDrop {
         wid: u64,
         dragged: u64,
@@ -350,6 +359,7 @@ struct App {
     memory_saver: bool,
     compact_requested: Option<bool>,
     popup: suggestions::Suggestions,
+    settings_tabs: HashMap<u64, settings_page::Tab>,
     frames: HashMap<u64, Frame>,
     state: State,
     store: Option<Store>,
@@ -463,6 +473,7 @@ impl App {
             memory_saver: a.memory_saver,
             compact_requested: None,
             popup: Default::default(),
+            settings_tabs: HashMap::new(),
             frames: HashMap::new(),
             state,
             store,
@@ -496,7 +507,11 @@ impl App {
         // App::sync will still reconcile visible panes and explicit loads.
         for window in &mut app.state.session.windows {
             for tab in &mut window.tabs {
-                if !tab.url.is_empty() && tab.id != window.active && Some(tab.id) != window.split {
+                if !tab.url.is_empty()
+                    && tab.url != model::SETTINGS_URL
+                    && tab.id != window.active
+                    && Some(tab.id) != window.split
+                {
                     tab.sleeping = true;
                     tab.discarded = true;
                 }
@@ -528,8 +543,12 @@ impl App {
             )?;
             app.frames.insert(window.id, frame);
         }
-        app.sync()?;
-        if first {
+        if a.open_settings {
+            app.open_settings(wid, settings::StartAt::Appearance)?;
+        } else {
+            app.sync()?;
+        }
+        if !a.open_settings && first {
             queue(Msg::Welcome(wid))
         } else if app
             .state
@@ -568,11 +587,12 @@ impl App {
         ) {
             return false;
         }
-        let Some((&wid, f)) = self
-            .frames
-            .iter()
-            .find(|(_, f)| msg.hwnd == f.hwnd || msg.hwnd == f.edit)
-        else {
+        let native_tab = self.settings_target(msg.hwnd);
+        let Some((&wid, f)) = self.frames.iter().find(|(id, f)| {
+            msg.hwnd == f.hwnd
+                || msg.hwnd == f.edit
+                || native_tab.is_some_and(|tab| tab.wid == **id)
+        }) else {
             return false;
         };
         let down = msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN;
@@ -589,6 +609,19 @@ impl App {
             return false;
         }
         let action = model::shortcuts::lookup(vk, ctrl, shift, alt, &self.state.settings);
+        if let Some(tab) = native_tab {
+            // Let the child handle editing, mnemonics, and arrows. Browser
+            // accelerators (including Ctrl+W and Ctrl+Tab) still work here.
+            if action == Some(Action::Find) {
+                tab.panel.focus_search();
+                return true;
+            }
+            if !(ctrl || alt || matches!(vk as u16, VK_F5 | VK_F6 | VK_F11 | VK_F12))
+                || (ctrl && !alt && matches!(vk, 0x41 | 0x43 | 0x56 | 0x58 | 0x59 | 0x5a))
+            {
+                return false;
+            }
+        }
         // Keep local dismissal for unmodified Escape. Other assigned chords
         // must reach the browser command before the address and chrome handle them.
         let local_navigation = action.is_none()
@@ -726,7 +759,10 @@ impl App {
                     self.last_sweep = Instant::now();
                     self.sweep();
                 }
-            } else if !segments::dialog_message(&m) && !self.keyboard(&m) {
+            } else if !segments::dialog_message(&m)
+                && !self.keyboard(&m)
+                && !self.settings_dialog_message(&m)
+            {
                 unsafe {
                     TranslateMessage(&m);
                     DispatchMessageW(&m);

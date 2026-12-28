@@ -400,9 +400,30 @@ impl Resize {
         // Take each handle out of its slot before calling COM. No application
         // borrow or RefCell guard may cross a reentrant window callback.
         let mut resized_pixels = 0_u64;
+        let (first, second) = child_bounds(hwnd, &layout, dpi, view.geometry.3);
+        if view
+            .window
+            .active_tab()
+            .is_some_and(|t| t.url == model::SETTINGS_URL)
+        {
+            if let Some(child) = host(hwnd)
+                .map(|state| state.settings_panel.get())
+                .filter(|child| !child.is_null() && GetParent(*child) == hwnd)
+            {
+                SetWindowPos(
+                    child,
+                    null_mut(),
+                    first.left,
+                    first.top,
+                    (first.right - first.left).max(1),
+                    (first.bottom - first.top).max(1),
+                    SWP_NOACTIVATE | SWP_NOZORDER,
+                );
+            }
+        }
         for (slot, (id, rect)) in self.panes.iter().zip([
-            (Some(view.window.active), Some(layout.content)),
-            (view.window.split, layout.second),
+            (Some(view.window.active), Some(first)),
+            (view.window.split, second),
         ]) {
             if !self.active.get() {
                 break;

@@ -31,11 +31,14 @@ from wheel_live import IsolatedWheel, WEBVIEW_HOST_CLASS
 
 
 WM_SETTEXT, WM_GETTEXT, WM_COMMAND = 0x000C, 0x000D, 0x0111
+BM_GETCHECK, BM_CLICK = 0x00F0, 0x00F5
 LB_GETCOUNT, LB_GETTEXT, LB_GETTEXTLEN, LB_SETCURSEL = 0x018B, 0x0189, 0x018A, 0x0186
 STATE_BUSY, STATE_EXPANDED, STATE_COLLAPSED = 0x800, 0x200, 0x400
 GROUP = "127.0.0.1"
 FOLDER = "Loopback group bookmarks"
 SPLIT_DROP_HINT_CLASS = "AstraSplitDropHint"
+TAB_DRAG_PREVIEW_CLASS = "AstraTabDragPreview"
+NEW_TAB = "New tab"
 AUDIO_PAGE = 2
 AUDIO_ROUTE = "/tabflows/audio/"
 DUPLICATE_DRAFT = "?duplicate-draft"
@@ -175,6 +178,7 @@ class TabsLive(TabFlows):
         self.gui_thread_info = bind(
             user32, "GetGUIThreadInfo", wintypes.BOOL, wintypes.DWORD, ctypes.POINTER(GuiThreadInfo)
         )
+        self.dialog_item = bind(user32, "GetDlgItem", hwnd, hwnd, ctypes.c_int)
         self.set_window_pos = bind(
             user32, "SetWindowPos", wintypes.BOOL, hwnd, hwnd,
             ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT,
@@ -254,6 +258,10 @@ class TabsLive(TabFlows):
             child = client.find(client.children(), self.tab_name(page), ROLE_PAGE_TAB)
             return bounds(client, child)
 
+    def control_rect(self, label):
+        with client_for(self, self.frame) as client:
+            return client.location(self.control(client, label))
+
     def window(self, cls, *, title=None, exclude=None):
         matches = []
 
@@ -297,13 +305,20 @@ class TabsLive(TabFlows):
     def dialog(self, title):
         return self.wait(title, lambda: self.window("#32770", title=title))
 
+    def item(self, dialog, identifier):
+        control = self.dialog_item(dialog, identifier)
+        require(control and self.browser.owns(control) and self.native.visible(control),
+                f"Dialog control {identifier} is missing or hidden")
+        return control
+
+    def control_text(self, control):
+        value = ctypes.create_unicode_buffer(512)
+        self.browser.send(control, WM_GETTEXT, len(value), value)
+        return value.value
+
     def dialog_text(self, dialog):
         edit = self.native.find_child(dialog, None, "Edit", None)
-        if not edit:
-            return ""
-        value = ctypes.create_unicode_buffer(512)
-        self.browser.send(edit, WM_GETTEXT, len(value), value)
-        return value.value
+        return self.control_text(edit) if edit else ""
 
     def submit(self, title, text):
         dialog = self.dialog(title)
@@ -478,48 +493,39 @@ class TabsLive(TabFlows):
         self.case("Group bookmarking", lambda: self.group_bookmarks(members))
 
     def group_color(self, group, members):
-        rgb = bytes.fromhex(group["color"].removeprefix("#"))
-        require(len(rgb) == 3, f"Invalid saved group color {group['color']!r}")
-        bgr = rgb[::-1]
+        title = TitleBar(self, self.frame)
         observed = []
-        # Group rails inset one DIP above the rounded bottom tab edge.
-        px = TitleBar(self, self.frame).px
-        rail_rows = range(-px(3), -px(1))
 
         def painted():
             tabs = [self.tab_rect(page) for page in (1, 2)]
-            outer = wintypes.RECT()
-            if not self.native.window_rect(self.frame, byref(outer)):
-                raise win_error("GetWindowRect")
+            chip_x, _, chip_width, _ = self.control_rect(f"{GROUP} group")
+            origin_x, origin_y, _, _ = title.bounds(self.frame)
+            # The sample starts inside the chip's rail and crosses both tabs and their gap.
+            left = chip_x + chip_width // 2 - origin_x
+            right = tabs[-1][0] + tabs[-1][2] // 2 - origin_x
+            bottom = tabs[0][1] - origin_y
+            top = bottom - title.px(3)
             observed.clear()
             for flags in (PW_RENDERFULLCONTENT, 0):
-                capture = self.browser.capture(
-                    self.frame, flags,
-                    top_height=max(y + h for _, y, _, h in tabs) - outer.top + 8,
-                )
-                samples = []
-                for x, y, w, h in tabs:
-                    left, right = x - outer.left + w // 4, x - outer.left + 3 * w // 4
-                    bottom = y + h - outer.top
-                    require(
-                        0 <= left < right <= capture.width and 2 <= bottom <= capture.height,
-                        "Group tab is outside the owned capture",
-                    )
-                    matches = {}
-                    for row in range(max(0, bottom - 12), min(capture.height, bottom + 8)):
-                        pixels = capture.pixels[(row * capture.width + left) * 4:(row * capture.width + right) * 4]
-                        count = sum(pixels[offset:offset + 3] == bgr for offset in range(0, len(pixels), 4))
-                        if count:
-                            matches[row - bottom] = count
-                    samples.append({"bounds": (x, y, w, h), "matches_by_row": matches, "minimum": w // 4})
-                observation = {"print_window_flags": flags, "tabs": samples}
-                observed.append(observation)
-                if all(sum(tab["matches_by_row"].get(row, 0) for row in rail_rows) >= tab["minimum"] for tab in samples):
-                    return observation
+                strip_bottom = max(y + height for _, y, _, height in tabs) - origin_y
+                capture = self.browser.capture(self.frame, flags, top_height=strip_bottom)
+                require(0 <= left < right <= capture.width and 0 <= top < bottom <= capture.height,
+                        "The group rail is outside the owned capture")
+                for row in range(top, bottom):
+                    start = (row * capture.width + left) * 4
+                    pixels = capture.pixels[start:start + (right - left) * 4]
+                    blue, green, red = pixels[:3]
+                    # Blue is the first automatic color. Astra can adjust its contrast for the theme.
+                    matching = sum(pixels[offset:offset + 3] == pixels[:3] for offset in range(0, len(pixels), 4))
+                    sample = {"flags": flags, "row": row, "rgb": (red, green, blue), "pixels": matching}
+                    observed.append(sample)
+                    if blue > max(red, green) + 25 and matching == right - left:
+                        capture.save(self.args.out / "tab-group-strip.png")
+                        return sample
             return None
 
-        # Session storage and accessibility can update before the new strip is painted.
-        pixels = self.wait(f"both group underlines in {group['color']}", painted, diagnostic=lambda: observed)
+        pixels = self.wait("the blue rail to span the chip, both tabs and their gaps", painted,
+                           diagnostic=lambda: observed)
         self.passed("Colored tab group", {"color": group["color"], "painted_tabs": members, "pixels": pixels})
 
     def group_fold(self, saved_group):
@@ -564,6 +570,72 @@ class TabsLive(TabFlows):
         require({(link["folder"], link["url"]) for link in links} == {(FOLDER, url) for url in members}, f"Wrong group bookmarks {links}")
         self.passed("Group bookmarking", {"folder": FOLDER, "links": members})
 
+    def edit_group_chip(self, name):
+        x, y, width, height = self.control_rect(f"{name} group")
+        point = (x + width // 2, y + height // 2)
+        self.browser.post(self.frame, WM_CONTEXTMENU, self.frame, mouse_coordinates(point))
+        editor = self.dialog("Edit tab group")
+        title = TitleBar(self, self.frame)
+        left, top, right, bottom = title.bounds(editor)
+        gap = min(abs(top - y - height), abs(y - bottom))
+        require(left < x + width and x < right and gap <= title.px(24),
+                "The group editor did not open beside its chip")
+        require(self.control_text(self.item(editor, 101)) == name, "The group chip opened the wrong editor")
+        return editor
+
+    def group_editor(self):
+        initial_tabs = [(tab["id"], tab["group"]) for tab in self.committed_tabs()]
+        member = next((tab for tab in self.committed_tabs() if tab["url"] == self.server.url(3)), None)
+        require(member and member["group"] is None, "The third fixture tab should start ungrouped")
+        original, renamed = "Reading list", "Research queue"
+
+        def write_name(dialog, text):
+            require(self.browser.send(self.item(dialog, 101), WM_SETTEXT, 0, ctypes.create_unicode_buffer(text)),
+                    "Could not enter the group name")
+
+        def choose_color(dialog, control_id, label):
+            swatch = self.item(dialog, control_id)
+            require(self.control_text(swatch) == label, f"Expected a {label} group swatch")
+            self.browser.post(swatch, BM_CLICK)
+            self.wait(f"the {label} swatch to be selected",
+                      lambda: self.control_text(self.item(dialog, 102)) == label
+                      and self.browser.send(swatch, BM_GETCHECK, 0, ctypes.c_int()) == 1)
+
+        def saved(name, color):
+            group = next((group for owner, group in self.rows(5) if owner == 0 and group["name"] == name), None)
+            if not group or group["color"] != color or f"{name} group" not in self.layout():
+                return None
+            membership = [tab["id"] for tab in self.committed_tabs() if tab["group"] == group["id"]]
+            return group if membership == [member["id"]] else None
+
+        self.menu("g", "n", tab=3)  # Add tab to &group → &New group…
+        create = self.dialog("New tab group")
+        write_name(create, original)
+        choose_color(create, 116, "Green")
+        self.browser.post(self.item(create, 1), BM_CLICK)
+        group = self.wait("the named group, color and member in the session and strip",
+                          lambda: saved(original, "#477B35"))
+
+        editor = self.edit_group_chip(original)
+        require(self.control_text(self.item(editor, 102)) == "Green", "The editor lost the current color")
+        write_name(editor, renamed)
+        choose_color(editor, 111, "Purple")
+        self.browser.post(self.item(editor, 1), BM_CLICK)
+        updated = self.wait("the renamed and recolored group", lambda: saved(renamed, "#8B54C1"))
+        require(updated["id"] == group["id"], "Editing replaced the original group")
+        require(f"{original} group" not in self.layout(), "The old group name still appears in the tab strip")
+
+        editor = self.edit_group_chip(renamed)
+        require(self.control_text(self.item(editor, 102)) == "Purple", "The selected swatch was not saved")
+        self.browser.capture(editor, PW_RENDERFULLCONTENT).save(self.args.out / "tab-group-editor.png")
+        self.browser.post(self.item(editor, 122), BM_CLICK)
+        self.wait("the group to disappear while its tab and existing groups remain",
+                  lambda: f"{renamed} group" not in self.layout()
+                  and all(saved_group["id"] != group["id"] for _, saved_group in self.rows(5))
+                  and [(tab["id"], tab["group"]) for tab in self.committed_tabs()] == initial_tabs)
+        self.passed("Tab group editor", {"group_id": group["id"], "tab_id": member["id"],
+                                          "name": renamed, "color": updated["color"], "ungrouped": True})
+
     def chrome_spacing(self, *, vertical, compact):
         titlebar = TitleBar(self, self.frame)
         px = titlebar.px
@@ -572,7 +644,7 @@ class TabsLive(TabFlows):
             ("Extensions", "Bookmarks", "Downloads", "Astra menu"),
         )
         names = set(navigation_lanes[0] + navigation_lanes[1])
-        tabs, navigation = [], {}
+        tabs, group_chips, navigation = [], [], {}
         new_tab = None
         with client_for(self, self.frame) as client:
             for child in client.children():
@@ -590,6 +662,8 @@ class TabsLive(TabFlows):
                 elif name in names:
                     require(name not in navigation, f"Duplicate navigation control {name}")
                     navigation[name] = bounds(client, child)
+                elif name == f"{GROUP} group":
+                    group_chips.append(bounds(client, child))
 
         require(len(tabs) >= 2 and new_tab is not None, "Expected at least two tabs and New tab")
         require(
@@ -628,14 +702,15 @@ class TabsLive(TabFlows):
             origin_x, origin_y = titlebar.screen_point(0, 0)
             toolbar_height = px(40 if compact else 46)
             back_left = navigation["Back"][0]
+            first_item = min([*tabs, *group_chips], key=lambda rect: rect[1])
             margins = {
                 "client_left_to_tabs_px": tabs[0][0] - origin_x,
-                "toolbar_bottom_to_first_tab_px": tabs[0][1] - origin_y - toolbar_height,
+                "toolbar_bottom_to_first_item_px": first_item[1] - origin_y - toolbar_height,
                 "tabs_to_back_button_px": [back_left - x - width for x, _, width, _ in strip],
             }
             expected = {
                 "client_left_to_tabs_px": px(6),
-                "toolbar_bottom_to_first_tab_px": px(4),
+                "toolbar_bottom_to_first_item_px": px(4),
                 "tabs_to_back_button_px": [px(6) + px(8)] * len(strip),
             }
             require(margins == expected, f"Sidebar margins {margins}, expected {expected}")
@@ -759,7 +834,10 @@ class TabsLive(TabFlows):
         return mouse_coordinates((point.x, point.y))
 
     def start_drag(self, source, page, finish, destination=None):
-        x, y, width, height = self.tab_rect(page, source)
+        return self.drag_from(source, self.tab_rect(page, source), finish, destination)
+
+    def drag_from(self, source, tab, finish, destination):
+        x, y, width, height = tab
         start = (x + width // 2, y + height // 2)
         self.check_drag_point(source, start)
         self.check_drag_point(destination, finish)
@@ -848,9 +926,16 @@ class TabsLive(TabFlows):
             side = "left" if on_left else "right"
             popup = self.wait(f"the {side} split drag preview to appear", visible_hint)
             require(self.owner(popup, 4) == frame, "The split drag preview has the wrong owner")  # GW_OWNER
+            # The hint covers the native pane. Only the WebView child is inset at the resize edges.
+            client = wintypes.RECT()
+            if not self.get_client_rect(frame, byref(client)):
+                raise win_error("GetClientRect for the split drag frame")
+            pane_left, _ = title.screen_point(0, 0)
+            pane_right, pane_bottom = title.screen_point(client.right, client.bottom)
             gap = title.px(6)
-            mid = left + (right - left - gap) // 2
-            expected = (left, top, mid, bottom) if on_left else (mid + gap, top, right, bottom)
+            mid = pane_left + (pane_right - pane_left - gap) // 2
+            expected = ((pane_left, top, mid, pane_bottom) if on_left
+                        else (mid + gap, top, pane_right, pane_bottom))
             actual = title.bounds(popup)
             require(actual == expected, f"Expected {side} split drag preview bounds {expected}, got {actual}")
             return end, actual
@@ -982,6 +1067,7 @@ class TabsLive(TabFlows):
 
         x, y, width, height = self.tab_rect(2)
         after_tab = (x + width * 3 // 4, y + height // 2)
+        self.case("Live tab-strip drag motion", lambda: self.held_strip_motion(after_tab, expected))
         end = self.start_drag(self.frame, 3, after_tab, self.frame)
         self.browser.post(self.frame, WM_LBUTTONUP, 0, end)
         index += 1
@@ -989,6 +1075,192 @@ class TabsLive(TabFlows):
         self.wait("the same tab ID reordered after fixture tab 2", lambda: committed() == reordered)
         require(self.browser.frames() == [self.frame], "Reordering opened another frame")
         self.passed("Reorder a tab within its window", {"tab_id": moved, "order": [tab for _, tab in reordered]})
+
+    def held_strip_motion(self, after_tab, expected_order):
+        frame = self.frame
+        title = TitleBar(self, frame)
+        px = title.px
+        origin_x, origin_y, _, _ = title.bounds(frame)
+        source = self.tab_rect(3)
+        neighbor = self.tab_rect(2)
+        source_x, y = source[0] - origin_x, source[1] - origin_y
+        peer_x = neighbor[0] - origin_x
+        title_end = min(source[2], neighbor[2], px(184)) - px(34)
+        require(source_x < peer_x and title_end > px(82),
+                "The fixture needs two ordinary horizontal tabs to sample their titles")
+
+        def capture():
+            return self.browser.capture(frame, PW_RENDERFULLCONTENT, top_height=y + source[3])
+
+        def pixel(image, x, row):
+            offset = (row * image.width + x) * 4
+            return image.pixels[offset:offset + 3]
+
+        def ink(image, at):
+            # Sample the title interior, excluding the leading icon, close glyph and edges.
+            background = pixel(image, at + px(44), y + px(5))
+            return {
+                (col, row)
+                for row in range(px(8), source[3] - px(7))
+                for col in range(px(32), title_end)
+                if max(abs(a - b) for a, b in zip(pixel(image, at + col, y + row), background)) >= 50
+            }
+
+        def similarity(expected, actual):
+            return len(expected & actual) / len(expected | actual)
+
+        still = capture()
+        source_ink, neighbor_ink = ink(still, source_x), ink(still, peer_x)
+        require(len(source_ink) >= 25 and len(neighbor_ink) >= 25, "The captured tabs had no usable title pixels")
+        accent = pixel(still, source_x + px(12), y + px(2))
+        middle = y + source[3] // 2
+        require(accent != pixel(still, source_x + px(1), middle), "The static tab already had a lifted edge")
+        still.save(self.args.out / "tab-motion-before.png")
+
+        first = (neighbor[0] + neighbor[2] // 4, after_tab[1])
+        self.start_drag(frame, 3, first, frame)
+        final = self.drag_coordinates(frame, after_tab)
+        observed = {}
+
+        def moving(point, *, slide=False):
+            image = capture()
+            # The last tab slot stops the lifted tab before it covers New tab.
+            target = min(peer_x, point[0] - origin_x - source[2] // 2)
+            dragged_title = similarity(source_ink, ink(image, target))
+            edge = [pixel(image, col, middle) for col in (target + px(1), target + source[2] - px(2))]
+            peer_title = similarity(neighbor_ink, ink(image, source_x)) if slide else None
+            observed.update(target=target, dragged_title=dragged_title, edge=edge, accent=accent, peer_title=peer_title)
+            return image if dragged_title >= 0.8 and all(color == accent for color in edge) and (
+                peer_title is None or peer_title >= 0.8) else None
+
+        try:
+            self.wait("the in-strip tab drag to own capture", lambda: self.drag_capture(frame))
+            first_image = self.wait("the lifted tab title and shape at the first pointer position",
+                                    lambda: moving(first), diagnostic=lambda: observed)
+            first_image.save(self.args.out / "tab-motion-held-first.png")
+            self.check_drag_point(frame, after_tab)
+            self.browser.post(frame, WM_MOUSEMOVE, MK_LBUTTON, final)
+            last_image = self.wait("the lifted tab at the last slot and displaced neighbor at the old slot",
+                                   lambda: moving(after_tab, slide=True), diagnostic=lambda: observed)
+            last_image.save(self.args.out / "tab-motion-held-crossed.png")
+        finally:
+            self.browser.key(frame, VK_ESCAPE)
+            self.wait("Escape to end the in-strip preview", lambda: not self.drag_capture(frame))
+            self.browser.post(frame, WM_LBUTTONUP, 0, final)
+
+        def restored():
+            image = capture()
+            return image if (similarity(source_ink, ink(image, source_x)) >= 0.8
+                             and similarity(neighbor_ink, ink(image, peer_x)) >= 0.8
+                             and pixel(image, source_x + px(1), middle) != accent) else None
+
+        self.wait("the strip title positions and inactive edge to return after Escape", restored).save(
+            self.args.out / "tab-motion-cancelled.png")
+        require(self.browser.frames() == [frame] and [(owner, tab["id"]) for owner, tab in self.rows(4)] == expected_order,
+                "A cancelled in-strip drag moved tabs in the session")
+        self.passed("Live tab-strip drag motion", {"pointer_positions": [first, after_tab],
+                                                  "neighbor_slid": True, "escape_restored": True})
+
+    def blank_tabs(self, frame):
+        with client_for(self, frame) as client:
+            return [
+                (client.integer(14, "accState", child), client.location(child))
+                for child in client.children()
+                if client.integer(13, "accRole", child) == ROLE_PAGE_TAB and client.name(child) == NEW_TAB
+            ]
+
+    def blank_tear_off(self):
+        frame = self.frame
+        blank_state = (f"{NEW_TAB} \u2014 Astra", "")
+        for count in (1, 2):
+            self.browser.key(frame, ord("T"), VK_CONTROL)
+            self.wait(f"{count} empty tabs in the strip and the selected start page",
+                      lambda: len(self.blank_tabs(frame)) == count and self.browser.state(frame) == blank_state)
+        self.invoke(f"Close {self.tab_name(1)}")
+
+        def committed():
+            return [(owner, tab["id"], tab["url"]) for owner, tab in self.rows(4)]
+
+        def both_blank():
+            rows = committed()
+            return rows if len(rows) == 2 and all(owner == 0 and url == "" for owner, _, url in rows) else None
+
+        initial = self.wait("exactly two saved blank tabs in one window", both_blank)
+        _, remaining, _ = initial[0]
+        _, moved, _ = initial[1]
+        title = TitleBar(self, frame)
+        width, height = self.place_drag_frames(frame)
+        point = title.screen_point(width // 2 - title.px(25), height // 3)
+        farther = title.screen_point(width // 2 + title.px(48), height // 3 - title.px(24))
+
+        def preview_bounds():
+            preview = self.window(TAB_DRAG_PREVIEW_CLASS)
+            if not preview:
+                return None
+            require(self.owner(preview, 4) == frame, "The drag preview belongs to the wrong window")
+            return title.bounds(preview)
+
+        def begin(point):
+            tabs = self.blank_tabs(frame)
+            require(len(tabs) == 2 and tabs[1][0] & STATE_SELECTED, "The second blank tab must be active")
+            end = self.drag_from(frame, tabs[1][1], point, frame)
+            self.wait("the blank tab drag to own capture", lambda: self.drag_capture(frame))
+            return end
+
+        begin(farther)
+        first_preview = self.wait("the owned blank tab preview over the source content", preview_bounds)
+        require(all(0 <= first_preview[i] - farther[i] <= title.px(40) for i in (0, 1)),
+                "The drag preview did not initially open beside the pointer")
+        end = self.drag_coordinates(frame, point)
+        self.check_drag_point(frame, point)
+        self.browser.post(frame, WM_MOUSEMOVE, MK_LBUTTON, end)
+
+        def following():
+            bounds = preview_bounds()
+            if not bounds:
+                return None
+            drift = [abs((bounds[i] - first_preview[i]) - (point[i] - farther[i])) for i in (0, 1)]
+            return bounds if max(drift) <= title.px(2) else None
+
+        followed = self.wait("the preview to move with the drag pointer", following, diagnostic=preview_bounds)
+        require(self.browser.frames() == [frame] and committed() == initial,
+                "Showing the preview moved a tab before release")
+        self.browser.key(frame, VK_ESCAPE)
+        self.wait("Escape to release capture and hide the preview",
+                  lambda: not self.drag_capture(frame) and not self.window(TAB_DRAG_PREVIEW_CLASS))
+        self.browser.post(frame, WM_LBUTTONUP, 0, end)
+
+        end = begin(point)
+        self.wait("the preview after restarting the drag", preview_bounds)
+        self.browser.post(frame, WM_CANCELMODE)
+        self.wait("cancel mode to release capture and hide the preview",
+                  lambda: not self.drag_capture(frame) and not self.window(TAB_DRAG_PREVIEW_CLASS))
+        self.browser.post(frame, WM_LBUTTONUP, 0, end)
+        # Keep checking through a session write so a queued drop cannot hide behind the preview check.
+        deadline = time.monotonic() + 0.35
+        while time.monotonic() < deadline:
+            require(self.browser.frames() == [frame] and committed() == initial,
+                    "A cancelled drag moved a blank tab")
+            time.sleep(0.05)
+
+        end = begin(point)
+        self.wait("the preview before dropping into the source content", preview_bounds)
+        self.browser.post(frame, WM_LBUTTONUP, 0, end)
+        detached = self.wait("a distinct frame for the blank tab released over its source", self.other_frame)
+        self.wait("the same two tab IDs in separate start-page windows",
+                  lambda: committed() == [(0, remaining, ""), (1, moved, "")]
+                  and all(self.browser.state(window) == blank_state and len(self.blank_tabs(window)) == 1
+                          for window in (frame, detached)))
+        require(not self.window(TAB_DRAG_PREVIEW_CLASS) and not self.drag_capture(frame),
+                "A completed tear-off retained the drag preview or capture")
+        left, top, right, _ = title.bounds(detached)
+        require(left <= point[0] < right and 0 <= point[1] - top <= title.px(100),
+                f"The detached frame {(left, top, right)} did not open near the drop point {point}")
+        self.passed("Tear off a blank tab over its own content", {
+            "source_tab_id": remaining, "detached_tab_id": moved, "release": point,
+            "new_frame": title.bounds(detached), "preview_before": first_preview, "preview_after": followed,
+            "escape_cancelled": True, "capture_cancelled": True,
+        })
 
     def duplicate_cleanup(self):
         url = self.server.url(1) + DUPLICATE_DRAFT
@@ -1009,9 +1281,7 @@ class TabsLive(TabFlows):
         both = open_copy(2)
         (selected,) = both - first
 
-        def request_cleanup():
-            self.menu("t", "d")  # &Tabs and workspaces → Find &duplicate tabs…
-            picker = self.dialog("Duplicate tabs")
+        def request_cleanup(picker):
             results = self.native.find_child(picker, None, "ListBox", None)
             require(results, "Duplicate picker had no list")
             require(self.browser.send(results, LB_GETCOUNT, 0, ctypes.c_int()) == 2,
@@ -1025,21 +1295,24 @@ class TabsLive(TabFlows):
             require(self.browser.send(results, LB_SETCURSEL, 0, ctypes.c_int()) == 0,
                     "Could not choose duplicate cleanup")
             self.browser.post(picker, WM_COMMAND, 1)  # IDOK
-            confirmation = self.dialog("Close duplicate tabs")
-            started = time.monotonic()
-            self.browser.post(confirmation, WM_COMMAND, 1)
-            warning = self.dialog("Close pages?")
-            require(time.monotonic() - started < 3, "The edit check reached the probe timeout")
-            require("unsaved changes" in self.dialog_text(warning), "Missing unsaved edits warning")
-            return warning
+            return self.dialog("Close duplicate tabs")
 
-        warning = request_cleanup()
-        self.browser.post(warning, WM_COMMAND, 2)  # IDCANCEL
-        self.wait("the warning to dismiss", lambda: not self.browser.owns(warning))
+        self.menu("t", "d")  # &Tabs and workspaces → Find &duplicate tabs…
+        confirmation = request_cleanup(self.dialog("Duplicate tabs"))
+        self.browser.post(confirmation, WM_COMMAND, 2)  # IDCANCEL
+        self.wait("the duplicate confirmation to dismiss", lambda: not self.browser.owns(confirmation))
+        picker = self.dialog("Duplicate tabs")
         require(copies(2) == both, "Cancelling removed a duplicate draft")
-        self.browser.post(request_cleanup(), WM_COMMAND, 1)
-        self.wait("only the selected copy to remain", lambda: copies(1) == {selected})
-        self.passed("Duplicate tabs check for unsaved edits", {
+        confirmation = request_cleanup(picker)
+        self.browser.post(confirmation, WM_COMMAND, 1)  # IDOK
+
+        def cleaned():
+            require(not self.window("#32770", title="Close pages?"),
+                    "Duplicate cleanup opened the retired generic close prompt")
+            return not self.browser.owns(confirmation) and copies(1) == {selected}
+
+        self.wait("only the selected copy to remain after the duplicate confirmation", cleaned)
+        self.passed("Duplicate close confirmation", {
             "cancel_kept_copies": sorted(both),
             "confirmed_kept_selected": selected,
         })
@@ -1051,12 +1324,15 @@ class TabsLive(TabFlows):
             self.case("Tab suspension indicator", self.sleeping)
             self.case("Tab search", self.search)
             self.case("Tab group setup", self.group)
+            self.case("Tab group editor", self.group_editor)
             self.case("Tab layout", self.settings)
             self.case("Tab window transfer flow", self.window_transfers)
             self.case("Tab drag tear-off and strip insertion", self.drag_tear_off_and_insert)
-            self.case("Duplicate tabs check for unsaved edits", self.duplicate_cleanup)
+            self.case("Duplicate close confirmation", self.duplicate_cleanup)
         with self.session("split-drag", (1, 2)):
             self.case("Snap a tab into split view", self.split_edge_drag)
+        with self.session("blank-tear-off", (1,)):
+            self.case("Tear off a blank tab over its own content", self.blank_tear_off)
 
 
 def main():

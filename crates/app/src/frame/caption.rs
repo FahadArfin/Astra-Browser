@@ -26,17 +26,20 @@ unsafe fn resize_frame(dpi: u32) -> SIZE {
 }
 
 pub(super) unsafe fn calculate(hwnd: HWND, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    // Both forms of WM_NCCALCSIZE start with the proposed window rectangle.
-    // Retain native side and bottom insets. A maximized window extends beyond
-    // the work area by the size of the invisible resize frame on all sides.
+    if IsIconic(hwnd) != 0 {
+        return DefWindowProcW(hwnd, WM_NCCALCSIZE, wp, lp);
+    }
+    // Both forms start with the proposed window rectangle. Use it in full
+    // while restored so Astra's client paint reaches all four edges.
+    if IsZoomed(hwnd) == 0 {
+        return 0;
+    }
+    // The maximized resize frame extends past the work area. Retain Windows'
+    // side and bottom insets and replace the caption with just the top inset.
     let rect = lp as *mut RECT;
     let top = (*rect).top;
     DefWindowProcW(hwnd, WM_NCCALCSIZE, wp, lp);
-    let extra = if IsZoomed(hwnd) != 0 {
-        resize_frame(GetDpiForWindow(hwnd)).cy
-    } else {
-        0
-    };
+    let extra = resize_frame(floating::window_dpi(hwnd)).cy;
     (*rect).top = (top + extra).min((*rect).bottom);
     0
 }
@@ -45,22 +48,37 @@ fn contains(rect: RECT, at: POINT) -> bool {
     (rect.left..rect.right).contains(&at.x) && (rect.top..rect.bottom).contains(&at.y)
 }
 
-fn resize_hit(client: RECT, at: POINT, frame: SIZE) -> Option<u32> {
-    // The side and bottom borders are outside the client rectangle. Only
-    // the top border occupies client pixels because the title row starts there.
-    let height = client.bottom - client.top;
-    let edges = if at.y < client.top + frame.cy.min(height / 2) {
+pub(super) fn resize_gutter(dpi: u32) -> i32 {
+    // Leave most of the client area available to the toolbar and the page.
+    pixels(4, dpi)
+}
+
+fn resize_hit(client: RECT, at: POINT, frame: SIZE, gutter: i32) -> Option<u32> {
+    let half_width = (client.right - client.left) / 2;
+    let half_height = (client.bottom - client.top) / 2;
+    let side = gutter.min(half_width);
+    let bottom = gutter.min(half_height);
+    let vertical_corner = frame.cy.max(gutter).min(half_height);
+    let edges = if at.y < client.top + frame.cy.min(half_height) {
         [HTTOPLEFT, HTTOP, HTTOPRIGHT]
-    } else if at.y >= client.bottom {
+    } else if at.y >= client.bottom - bottom {
         [HTBOTTOMLEFT, HTBOTTOM, HTBOTTOMRIGHT]
-    } else if at.x < client.left {
-        return Some(HTLEFT);
-    } else if at.x >= client.right {
-        return Some(HTRIGHT);
+    } else if at.x < client.left + side {
+        return Some(if at.y >= client.bottom - vertical_corner {
+            HTBOTTOMLEFT
+        } else {
+            HTLEFT
+        });
+    } else if at.x >= client.right - side {
+        return Some(if at.y >= client.bottom - vertical_corner {
+            HTBOTTOMRIGHT
+        } else {
+            HTRIGHT
+        });
     } else {
         return None;
     };
-    let corner = frame.cx.min((client.right - client.left) / 2);
+    let corner = frame.cx.max(gutter).min(half_width);
     Some(if at.x < client.left + corner {
         edges[0]
     } else if at.x >= client.right - corner {
@@ -88,14 +106,15 @@ pub(super) unsafe fn hit(
     if ScreenToClient(hwnd, &mut at) == 0 || GetClientRect(hwnd, &mut client) == 0 {
         return HTNOWHERE;
     }
-    let dpi = GetDpiForWindow(hwnd);
-    if IsZoomed(hwnd) == 0 {
-        if let Some(hit) = resize_hit(client, at, resize_frame(dpi)) {
-            return hit;
-        }
-    }
     if !contains(client, at) {
         return HTNOWHERE;
+    }
+    let dpi = floating::window_dpi(hwnd);
+    let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+    if style & WS_THICKFRAME != 0 && IsZoomed(hwnd) == 0 {
+        if let Some(hit) = resize_hit(client, at, resize_frame(dpi), resize_gutter(dpi)) {
+            return hit;
+        }
     }
     // The close button ends at the client width used for this layout.
     // Reject targets until either the resize preview or full layout catches up.
@@ -104,7 +123,7 @@ pub(super) unsafe fn hit(
         return HTCLIENT;
     }
     let hit = layout.frame_hit(at.x, at.y);
-    if hit == HTMAXBUTTON && GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_MAXIMIZEBOX == 0 {
+    if hit == HTMAXBUTTON && style & WS_MAXIMIZEBOX == 0 {
         return HTCLIENT;
     }
     hit
@@ -210,19 +229,33 @@ mod tests {
             ..Default::default()
         };
         let frame = SIZE { cx: 14, cy: 16 };
+        let gutter = resize_gutter(144);
         for (x, y, expected) in [
             (13, 15, Some(HTTOPLEFT)),
             (14, 15, Some(HTTOP)),
             (705, 15, Some(HTTOP)),
             (706, 15, Some(HTTOPRIGHT)),
             (650, 16, None),
-            (-1, 240, Some(HTLEFT)),
-            (720, 240, Some(HTRIGHT)),
-            (-1, 480, Some(HTBOTTOMLEFT)),
-            (360, 480, Some(HTBOTTOM)),
-            (720, 480, Some(HTBOTTOMRIGHT)),
+            (5, 240, Some(HTLEFT)),
+            (6, 240, None),
+            (713, 240, None),
+            (714, 240, Some(HTRIGHT)),
+            (360, 473, None),
+            (0, 473, Some(HTBOTTOMLEFT)),
+            (13, 474, Some(HTBOTTOMLEFT)),
+            (14, 474, Some(HTBOTTOM)),
+            (360, 479, Some(HTBOTTOM)),
+            (706, 479, Some(HTBOTTOMRIGHT)),
+            (719, 473, Some(HTBOTTOMRIGHT)),
         ] {
-            assert_eq!(resize_hit(client, POINT { x, y }, frame), expected);
+            assert_eq!(resize_hit(client, POINT { x, y }, frame, gutter), expected);
+        }
+    }
+
+    #[test]
+    fn resize_gutter_scales_with_monitor_dpi() {
+        for (dpi, gutter) in [(96, 4), (120, 5), (144, 6), (192, 8)] {
+            assert_eq!(resize_gutter(dpi), gutter);
         }
     }
 
@@ -230,20 +263,31 @@ mod tests {
     fn small_client_keeps_resize_edges_from_overlapping() {
         let client = RECT {
             right: 9,
-            bottom: 8,
+            bottom: 9,
             ..Default::default()
         };
         let frame = SIZE { cx: 14, cy: 16 };
+        let gutter = resize_gutter(192);
         assert_eq!(
-            resize_hit(client, POINT { x: 3, y: 3 }, frame),
+            resize_hit(client, POINT { x: 3, y: 3 }, frame, gutter),
             Some(HTTOPLEFT)
         );
-        assert_eq!(resize_hit(client, POINT { x: 4, y: 3 }, frame), Some(HTTOP));
         assert_eq!(
-            resize_hit(client, POINT { x: 5, y: 3 }, frame),
+            resize_hit(client, POINT { x: 4, y: 3 }, frame, gutter),
+            Some(HTTOP)
+        );
+        assert_eq!(
+            resize_hit(client, POINT { x: 5, y: 3 }, frame, gutter),
             Some(HTTOPRIGHT)
         );
-        assert_eq!(resize_hit(client, POINT { x: 4, y: 4 }, frame), None);
+        assert_eq!(
+            resize_hit(client, POINT { x: 4, y: 4 }, frame, gutter),
+            None
+        );
+        assert_eq!(
+            resize_hit(client, POINT { x: 4, y: 5 }, frame, gutter),
+            Some(HTBOTTOM)
+        );
     }
 
     #[test]

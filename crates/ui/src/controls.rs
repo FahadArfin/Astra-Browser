@@ -3,6 +3,8 @@
 mod button;
 mod field;
 
+pub use button::switch_label_width;
+
 use crate::{px, theme::Theme};
 use std::{
     mem::size_of,
@@ -44,7 +46,7 @@ pub unsafe fn install(dialog: HWND) {
         return;
     }
     let theme = Theme::for_window(dialog);
-    let Some(colors) = DialogColors::new(theme) else {
+    let Some(colors) = DialogColors::new(theme, false) else {
         return;
     };
     if !theme.high {
@@ -56,6 +58,21 @@ pub unsafe fn install(dialog: HWND) {
         return;
     }
     apply_theme(dialog, theme);
+}
+
+/// Styles the dialog's direct native auto-checkboxes as preference switches.
+///
+/// # Safety
+/// Call on the owning UI thread after installing the dialog's native styling.
+pub unsafe fn use_switches(dialog: HWND) {
+    let Some(state) = dialog_state(dialog) else {
+        return;
+    };
+    if (*state).switches {
+        return;
+    }
+    (*state).switches = true;
+    RedrawWindow(dialog, null(), null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN);
 }
 
 /// Gives a native static label the dialog's muted foreground color.
@@ -102,14 +119,16 @@ struct DialogColors {
     theme: Theme,
     surface: Brush,
     field: Brush,
+    switches: bool,
 }
 
 impl DialogColors {
-    fn new(theme: Theme) -> Option<Self> {
+    fn new(theme: Theme, switches: bool) -> Option<Self> {
         Some(Self {
             theme,
             surface: Brush::new(theme.surface)?,
             field: Brush::new(theme.field)?,
+            switches,
         })
     }
 }
@@ -219,7 +238,7 @@ unsafe extern "system" fn dialog_proc(
                 return result;
             };
             let theme = Theme::for_window(hwnd);
-            if let Some(colors) = DialogColors::new(theme) {
+            if let Some(colors) = DialogColors::new(theme, (*state).switches) {
                 *state = colors;
                 apply_theme(hwnd, theme);
             }
@@ -241,7 +260,8 @@ unsafe extern "system" fn dialog_proc(
         WM_NOTIFY if !theme.high && lp != 0 => {
             let header = &*(lp as *const NMHDR);
             if header.code == NM_CUSTOMDRAW && class(header.hwndFrom) == ControlClass::Button {
-                if let Some(result) = button::custom_draw(theme, header.hwndFrom, lp) {
+                let switches = (*state).switches && GetParent(header.hwndFrom) == hwnd;
+                if let Some(result) = button::custom_draw(theme, header.hwndFrom, lp, switches) {
                     return result;
                 }
             }

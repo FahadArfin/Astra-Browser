@@ -19,11 +19,8 @@ import sys
 import time
 
 from performance_settings import (
-    CB_ERR,
-    CB_SELECTSTRING,
     PERFORMANCE_CHECKBOXES,
     START_FRESH,
-    WM_COMMAND,
     SettingsBrowser,
 )
 from smoke import (
@@ -46,7 +43,7 @@ from tabflows import (
     WM_MOUSEMOVE,
     mouse_coordinates,
 )
-from wizard import BM_CLICK, IDOK, assert_equal, disposable_workspace, read_session
+from wizard import BM_CLICK, assert_equal, disposable_workspace, read_session
 
 
 TIMEOUT = 5
@@ -265,11 +262,12 @@ def verify(browser, fixture, profile, out, evidence, use_menu, visible_renderer)
     )
     if visible_renderer:
         expected_mode = "Performance" if visible_renderer == "hardware" else "Balanced"
-        dialog, mode, _ = browser.performance()
-        browser.send(mode, CB_SELECTSTRING, CB_ERR, ctypes.create_unicode_buffer(expected_mode))
-        assert_equal(browser.mode(mode), expected_mode, "Preview performance mode")
-        browser.post(dialog, WM_COMMAND, IDOK)
-        browser.wait("settings dialog closing", lambda: dialog not in browser.owned_windows())
+        dialog = browser.performance()
+        if browser.preferences(dialog)["mode"] != expected_mode:
+            browser.set_mode(dialog, expected_mode)
+            browser.save_settings(dialog)
+        else:
+            browser.close_settings(dialog)
         evidence["performance_mode"] = expected_mode
     one = ("Astra Fixture One \u2014 Astra", fixture.url("one"))
     two = ("Astra Fixture Two \u2014 Astra", fixture.url("two"))
@@ -415,7 +413,7 @@ def verify(browser, fixture, profile, out, evidence, use_menu, visible_renderer)
     else:
         browser.scalar(frame, WM_MOUSELEAVE)
         browser.position(frame, original.left, original.top)
-    dialog, _, _ = browser.performance()
+    dialog = browser.performance()
     checkbox = browser.control(dialog, PERFORMANCE_CHECKBOXES["tab_previews"])
     assert_equal(
         browser.checkbox_state(checkbox), True, "Default Show tab previews setting"
@@ -425,11 +423,7 @@ def verify(browser, fixture, profile, out, evidence, use_menu, visible_renderer)
         "Show tab previews to be unchecked",
         lambda: not browser.checkbox_state(checkbox),
     )
-    browser.post(dialog, WM_COMMAND, IDOK)
-    browser.wait(
-        "the saved settings dialog to close",
-        lambda: dialog not in browser.owned_windows(),
-    )
+    browser.save_settings(dialog)
     database = profile / "profiles" / "Default" / "session.sqlite3"
 
     def previews_disabled():

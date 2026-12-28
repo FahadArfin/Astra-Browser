@@ -13,6 +13,9 @@ Use --d3d11-convert to request the optional Servo conversion sink and
 --require-d3d11-decode to require sustained decoder buffers during playback.
 Use --angle-direct or --angle-copy to verify direct or copied ANGLE sampling. Use
 --optimize-heap with --lightweight --startup-gc for the post-collection heap experiment.
+Use --video-timing to sample D3D11 sink cadence, native frame publication and
+first-lock timing in the standalone Servo player. Use matching routes and
+playback dimensions when comparing runs. These timings are upstream of display.
 For a GC comparison, use the same Servo executable, URL and options in both
 arms, including --lightweight --compact-js --no-startup-gc. Add one
 --compact-gc mode only to the experimental arm. Use separate output
@@ -126,7 +129,10 @@ def run(exe, url, desktop, report, firefox_diagnostics=False, lightweight=False)
         angle_direct = report.get("angle_direct_requested", False)
         angle_copy = report.get("angle_copy_requested", False)
         optimize_heap = report.get("optimize_heap_requested", False)
-        probe = Probe(profile / "playback.jsonl", report["executable"] == GECKO, angle_direct=angle_direct)
+        probe = Probe(
+            profile / "playback.jsonl", report["executable"] == GECKO, angle_direct=angle_direct,
+            video_timing=report.get("video_timing_requested", False),
+        )
         argv = [str(exe), "--probe", "--muted", "--report", str(probe.path), url]
         if lightweight and not probe.gecko:
             argv.insert(1, "--lightweight")
@@ -136,6 +142,8 @@ def run(exe, url, desktop, report, firefox_diagnostics=False, lightweight=False)
         if not probe.gecko and (compact_gc := report.get("compact_gc_requested")) is not None:
             argv[-1:-1] = ["--compact-gc", compact_gc]
         child_environment = environment(profile)
+        if probe.video_timing:
+            child_environment["WEBRUST2_D3D11_VIDEO_TIMING"] = "1"
         if report.get("video_repaint_requested") is not None and not probe.gecko:
             child_environment["WEBRUST2_D3D11_VIDEO_REPAINT"] = (
                 "1" if report["video_repaint_requested"] else "0"
@@ -238,6 +246,8 @@ def assess(report, require_d3d11_decode=False):
             report.get("configuration", {}).get("videoPaintCadence")
             is report["video_paint_cadence_requested"]
         )
+    if report.get("video_timing_requested"):
+        checks["video_timing"] = report["playback"]["native_video_timing"]["status"] == "observed"
     if report.get("startup_gc") is not None:
         checks["startup_gc_setting"] = (
             report.get("configuration", {}).get("startupGc") is report["startup_gc"]
@@ -298,7 +308,8 @@ def session(exe, url, firefox_diagnostics=False, lightweight=False,
             compact_js=None, all_plugins=False, cpu_handoff=False, stream_uncached=None, startup_gc=None,
             compact_cache=None, angle_direct=False, optimize_heap=False, angle_copy=False,
             compact_media_cache=None, angle_converter=None, compact_gc=None,
-            discard_history_documents=None, video_repaint=None, video_paint_cadence=None):
+            discard_history_documents=None, video_repaint=None, video_paint_cadence=None,
+            video_timing=False):
     executable = exe.name.lower()
     report = {
         "started_utc": runner.timestamp(), "executable": executable,
@@ -318,6 +329,8 @@ def session(exe, url, firefox_diagnostics=False, lightweight=False,
         report["video_repaint_requested"] = video_repaint
     if video_paint_cadence is not None and executable == SERVO:
         report["video_paint_cadence_requested"] = video_paint_cadence
+    if video_timing and executable == SERVO:
+        report["video_timing_requested"] = True
     if compact_gc is not None and executable == SERVO:
         report["compact_gc_requested"] = compact_gc
     if discard_history_documents is not None and executable == SERVO:
@@ -388,6 +401,8 @@ def main():
                         help="compare direct D3D11 native video frame scheduling in Servo")
     parser.add_argument("--video-paint-cadence", action=argparse.BooleanOptionalAction, default=None,
                         help="compare video-only follow-ups after WebRender paint with --video-repaint")
+    parser.add_argument("--video-timing", action="store_true",
+                        help="measure D3D11 sink cadence and native texture handoff in Servo")
     parser.add_argument("--startup-gc", action=argparse.BooleanOptionalAction, default=None,
                         help="compare the post-startup shrinking collection in compact Servo playback")
     parser.add_argument("--compact-gc", choices=("malloc", "nursery", "growth"),
@@ -455,6 +470,7 @@ def main():
         for option in (
             "cpu_handoff", "lightweight", "compact_js", "all_plugins", "d3d11_convert",
             "require_d3d11_decode", "d3d11_interop", "angle_direct", "angle_copy", "optimize_heap",
+            "video_timing",
         ):
             if getattr(args, option) or (option == "compact_js" and args.compact_js is not None):
                 parser.error(f"--{option.replace('_', '-')} requires the Servo host")
@@ -475,7 +491,7 @@ def main():
             startup_gc=args.startup_gc, compact_cache=args.compact_cache, compact_gc=args.compact_gc,
             compact_media_cache=args.compact_media_cache, angle_converter=args.angle_converter,
             discard_history_documents=args.discard_history_documents, video_repaint=args.video_repaint,
-            video_paint_cadence=args.video_paint_cadence,
+            video_paint_cadence=args.video_paint_cadence, video_timing=args.video_timing,
             angle_direct=args.angle_direct, angle_copy=args.angle_copy, optimize_heap=args.optimize_heap,
             d3d11_convert=args.d3d11_convert or args.d3d11_interop,
             require_d3d11_decode=args.require_d3d11_decode or args.d3d11_interop,

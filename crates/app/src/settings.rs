@@ -1,9 +1,15 @@
+mod host;
 mod layout;
+mod navigation;
+mod theme_tiles;
 mod visual;
 
+pub(crate) use host::Panel;
+
 use crate::page_theme;
-use layout::{layout, Placement, Resize, BASE_HEIGHT, BASE_WIDTH};
-use model::{navigation, shortcuts, Action, Settings};
+use host::State;
+use layout::Placement;
+use model::{navigation as addresses, shortcuts, Settings};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem::size_of;
@@ -11,17 +17,13 @@ use std::ptr::{null, null_mut};
 use std::rc::Rc;
 use ui::dialog;
 use url::{Host, Url};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows_sys::Win32::UI::Controls::Dialogs::{
     ChooseColorW, CC_ENABLEHOOK, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW,
 };
 use windows_sys::Win32::UI::Controls::{
-    CheckDlgButton, InitCommonControlsEx, IsDlgButtonChecked, DRAWITEMSTRUCT, EM_LIMITTEXT,
-    EM_SCROLLCARET, EM_SETSEL, ICC_TAB_CLASSES, INITCOMMONCONTROLSEX, NMHDR, TCIF_TEXT, TCITEMW,
-    TCM_GETCURSEL, TCM_INSERTITEMW, TCM_SETCURFOCUS, TCM_SETCURSEL, TCN_SELCHANGE,
+    CheckDlgButton, IsDlgButtonChecked, EM_LIMITTEXT, EM_SCROLLCARET, EM_SETSEL,
 };
-use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 pub const PRIVACY_NOTICE: &str = "Astra has no usage analytics or crash upload service.\n\n\
@@ -33,10 +35,19 @@ pub const PRIVACY_NOTICE: &str = "Astra has no usage analytics or crash upload s
     https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/data-privacy\n\
     https://privacy.microsoft.com/privacystatement";
 
-const RESIZE_AFTER_DPI: u32 = WM_APP + 1;
-const TABS: u16 = 100;
+const SAVE_CHANGES: u16 = 600;
+const RESET_EDITS: u16 = 601;
+const SAVE_STATUS: u16 = 602;
 const THEME: u16 = 110;
 const ACCENT: u16 = 111;
+const PREVIEW_BACKGROUND: u16 = 169;
+const ACCENTS: [(u16, &str, u32); 5] = [
+    (170, "Astra blue", 0x395BD9),
+    (171, "Violet", 0x9055D6),
+    (172, "Rose", 0xD64480),
+    (173, "Amber", 0xE58A32),
+    (174, "Jade", 0x0C9379),
+];
 const MICA: u16 = 112;
 const VERTICAL: u16 = 113;
 const COLLAPSED: u16 = 114;
@@ -47,6 +58,7 @@ const PAGE_THEME: u16 = 118;
 const RESTORE: u16 = 120;
 const HOME: u16 = 121;
 const SEARCH: u16 = 122;
+const BACKGROUND: u16 = 123;
 const HTTPS_ONLY: u16 = 607;
 const MODE: u16 = 130;
 const SLEEP: u16 = 131;
@@ -82,6 +94,12 @@ const THEMES: &[(&str, &str)] = &[
     ("Follow system", "system"),
     ("Light", "light"),
     ("Dark", "dark"),
+];
+const BACKGROUNDS: &[(&str, &str)] = &[
+    ("Match browser theme", "auto"),
+    ("Alpine night", "night"),
+    ("Alpine dawn", "dawn"),
+    ("Solid color", "plain"),
 ];
 const SEARCH_ENGINES: &[(&str, &str)] = &[
     ("Google", "Google"),
@@ -141,13 +159,16 @@ pub(crate) enum StartAt {
 }
 
 struct Editor {
-    start_at: StartAt,
+    committed: Settings,
     settings: Settings,
     controls: Rc<[Placement]>,
     fonts: visual::Fonts,
     initial_extensions: bool,
     custom_colors: [u32; 16],
-    follow_up: Option<Action>,
+    dirty: BTreeSet<u16>,
+    pending: Option<BTreeSet<u16>>,
+    repaint: BTreeSet<u16>,
+    acknowledged: bool,
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -170,10 +191,13 @@ unsafe fn read_text(hwnd: HWND, id: u16) -> String {
     String::from_utf16_lossy(&text[..len as usize])
 }
 
-unsafe fn init_combo(hwnd: HWND, id: u16, options: &[(&str, &str)], value: &str, fallback: usize) {
-    for (label, _) in options {
-        send(hwnd, id, CB_ADDSTRING, 0, wide(label).as_ptr() as LPARAM);
-    }
+unsafe fn select_combo(
+    hwnd: HWND,
+    id: u16,
+    options: &[(&str, &str)],
+    value: &str,
+    fallback: usize,
+) {
     let current = options
         .iter()
         .position(|(_, key)| key.eq_ignore_ascii_case(value))
@@ -203,103 +227,6 @@ unsafe fn focus_control(hwnd: HWND, id: u16) {
     );
 }
 
-unsafe fn show_page(hwnd: HWND, controls: &[Placement], page: Page, focus: Option<u16>) {
-    for control in controls {
-        if let Some(section) = control.page {
-            ShowWindow(
-                GetDlgItem(hwnd, i32::from(control.id)),
-                if section == page { SW_SHOWNA } else { SW_HIDE },
-            );
-        }
-    }
-    if let Some(id) = focus {
-        let index = Page::TABS
-            .iter()
-            .position(|(section, _)| *section == page)
-            .unwrap_or(0);
-        send(hwnd, TABS, TCM_SETCURSEL, index, 0);
-        send(hwnd, TABS, TCM_SETCURFOCUS, index, 0);
-        focus_control(hwnd, id);
-    }
-}
-
-unsafe fn base_client_rect(hwnd: HWND) -> Option<RECT> {
-    let mut rect = RECT {
-        right: i32::from(BASE_WIDTH),
-        bottom: i32::from(BASE_HEIGHT),
-        ..Default::default()
-    };
-    (MapDialogRect(hwnd, &mut rect) != 0).then_some(rect)
-}
-
-unsafe fn set_minimum_size(hwnd: HWND, info: &mut MINMAXINFO) -> bool {
-    let Some(mut rect) = base_client_rect(hwnd) else {
-        return false;
-    };
-    let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
-    let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-    if AdjustWindowRectExForDpi(&mut rect, style, 0, ex_style, GetDpiForWindow(hwnd)) == 0 {
-        return false;
-    }
-    info.ptMinTrackSize.x = info.ptMinTrackSize.x.max(rect.right - rect.left);
-    info.ptMinTrackSize.y = info.ptMinTrackSize.y.max(rect.bottom - rect.top);
-    true
-}
-
-unsafe fn resize_controls(hwnd: HWND, controls: &[Placement]) {
-    let Some(base) = base_client_rect(hwnd) else {
-        return;
-    };
-    let mut client = RECT::default();
-    if GetClientRect(hwnd, &mut client) == 0 {
-        return;
-    }
-    let extra_width = (client.right - base.right).max(0);
-    let extra_height = (client.bottom - base.bottom).max(0);
-    let mut batch = BeginDeferWindowPos(controls.len() as i32);
-    for control in controls {
-        if batch.is_null() {
-            return;
-        }
-        let (move_x, move_y, grow_width, grow_height) = match control.resize {
-            Resize::Fixed => continue,
-            Resize::Right => (extra_width, 0, 0, 0),
-            Resize::Wider => (0, 0, extra_width, 0),
-            Resize::Larger => (0, 0, extra_width, extra_height),
-            Resize::Bottom => (0, extra_height, 0, 0),
-            Resize::BottomWide => (0, extra_height, extra_width, 0),
-            Resize::BottomRight => (extra_width, extra_height, 0, 0),
-        };
-        let [x, y, width, height] = control.bounds.map(i32::from);
-        // Map position and size independently, like the dialog template does.
-        let mut rect = RECT {
-            left: x,
-            top: y,
-            right: width,
-            bottom: height,
-        };
-        if MapDialogRect(hwnd, &mut rect) == 0 {
-            continue;
-        }
-        let child = GetDlgItem(hwnd, i32::from(control.id));
-        if !child.is_null() {
-            batch = DeferWindowPos(
-                batch,
-                child,
-                null_mut(),
-                rect.left + move_x,
-                rect.top + move_y,
-                rect.right + grow_width,
-                rect.bottom + grow_height,
-                SWP_NOACTIVATE | SWP_NOZORDER,
-            );
-        }
-    }
-    if !batch.is_null() {
-        EndDeferWindowPos(batch);
-    }
-}
-
 fn popup_origin(input: &str) -> Option<String> {
     let input = input.trim();
     let (_, address) = input.split_once("://")?;
@@ -307,15 +234,15 @@ fn popup_origin(input: &str) -> Option<String> {
     if authority.contains(['/', '\\', '?', '#', '*']) {
         return None;
     }
-    let origin = navigation::origin(input);
+    let origin = addresses::origin(input);
     (!origin.is_empty() && !origin.contains('*') && origin.len() <= 320).then_some(origin)
 }
 
-fn edit_popup_exceptions(hwnd: HWND, state: &RefCell<Editor>) {
+fn edit_popup_exceptions(hwnd: HWND, state: &State) -> bool {
     const TITLE: &str = "Pop-up exceptions";
     // Work on the dialog's draft only. No RefCell borrow spans a modal call.
-    let mut sites = state.borrow().settings.popup_exceptions.clone();
-    loop {
+    let mut sites = state.editor.borrow().settings.popup_exceptions.clone();
+    while state.live(hwnd) {
         let mut rows = vec![
             "Done · Save settings to apply changes".into(),
             "Add a site…".into(),
@@ -323,8 +250,14 @@ fn edit_popup_exceptions(hwnd: HWND, state: &RefCell<Editor>) {
         rows.extend(sites.iter().map(|site| format!("Remove · {site}")));
         match dialog::pick(hwnd, TITLE, &rows) {
             Some(0) => {
-                state.borrow_mut().settings.popup_exceptions = sites;
-                return;
+                if state.live(hwnd) {
+                    let mut editor = state.editor.borrow_mut();
+                    if editor.settings.popup_exceptions != sites {
+                        editor.settings.popup_exceptions = sites;
+                        return true;
+                    }
+                }
+                return false;
             }
             Some(1) => {
                 if sites.len() >= 128 {
@@ -335,6 +268,9 @@ fn edit_popup_exceptions(hwnd: HWND, state: &RefCell<Editor>) {
                     );
                     continue;
                 }
+                if !state.live(hwnd) {
+                    return false;
+                }
                 let Some(input) = dialog::ask(
                     hwnd,
                     TITLE,
@@ -343,6 +279,9 @@ fn edit_popup_exceptions(hwnd: HWND, state: &RefCell<Editor>) {
                 ) else {
                     continue;
                 };
+                if !state.live(hwnd) {
+                    return false;
+                }
                 let Some(site) = popup_origin(&input) else {
                     dialog::info(hwnd, TITLE, "Enter an exact HTTP or HTTPS site without credentials, paths, queries or fragments.");
                     continue;
@@ -358,16 +297,38 @@ fn edit_popup_exceptions(hwnd: HWND, state: &RefCell<Editor>) {
                     sites.insert(site);
                 }
             }
-            Some(index) => {
+            Some(index) if state.live(hwnd) => {
                 if let Some(site) = sites.iter().nth(index - 2).cloned() {
                     if dialog::confirm(hwnd, TITLE, &format!("Remove the exception for {site}?")) {
                         sites.remove(&site);
                     }
                 }
             }
-            None => return,
+            _ => return false,
         }
     }
+    false
+}
+
+unsafe fn display_accent(hwnd: HWND, color: u32) {
+    for (id, _, rgb) in ACCENTS {
+        let checked = color == rgb;
+        send(hwnd, id, BM_SETCHECK, usize::from(checked), 0);
+        // Keep the group keyboard-reachable when a custom color is selected.
+        let first = id == ACCENTS[0].0 && !ACCENTS.iter().any(|&(_, _, c)| c == color);
+        let radio = GetDlgItem(hwnd, id.into());
+        let style = GetWindowLongW(radio, GWL_STYLE) as u32;
+        let next = if checked || first {
+            style | WS_TABSTOP
+        } else {
+            style & !WS_TABSTOP
+        };
+        if style != next {
+            SetWindowLongW(radio, GWL_STYLE, next as i32);
+        }
+    }
+    set_text(hwnd, ACCENT, &accent_caption(color));
+    visual::refresh_accent(hwnd);
 }
 
 fn accent_caption(color: u32) -> String {
@@ -385,9 +346,9 @@ fn swap_red_blue(color: u32) -> u32 {
     ((color & 0xff) << 16) | (color & 0xff00) | ((color >> 16) & 0xff)
 }
 
-unsafe fn choose_accent(hwnd: HWND, state: &RefCell<Editor>) {
+unsafe fn choose_accent(hwnd: HWND, state: &State) -> bool {
     let (accent, mut custom_colors) = {
-        let state = state.borrow();
+        let state = state.editor.borrow();
         (state.settings.accent, state.custom_colors)
     };
     unsafe extern "system" fn color_hook(hwnd: HWND, message: u32, _: WPARAM, _: LPARAM) -> usize {
@@ -408,16 +369,17 @@ unsafe fn choose_accent(hwnd: HWND, state: &RefCell<Editor>) {
         lpfnHook: Some(color_hook),
         lpTemplateName: null(),
     };
-    if ChooseColorW(&mut picker) != 0 {
+    if ChooseColorW(&mut picker) != 0 && state.live(hwnd) {
         let color = swap_red_blue(picker.rgbResult);
         {
-            let mut state = state.borrow_mut();
+            let mut state = state.editor.borrow_mut();
             state.settings.accent = color;
             state.custom_colors = custom_colors;
         }
-        set_text(hwnd, ACCENT, &accent_caption(color));
-        visual::refresh_accent(hwnd);
+        display_accent(hwnd, color);
+        return color != accent;
     }
+    false
 }
 
 fn web_address(text: &str) -> Option<Url> {
@@ -429,7 +391,7 @@ fn web_address(text: &str) -> Option<Url> {
     } else {
         format!("https://{input}")
     };
-    navigation::web_url(&address)
+    addresses::web_url(&address)
 }
 
 fn exclusions(text: &str) -> Result<Vec<String>, String> {
@@ -532,7 +494,7 @@ fn read_tracker_exceptions(text: &str, settings: &mut Settings) -> Result<(), St
         )
         };
         let inserted = if let Some((site, host)) = line.split_once(char::is_whitespace) {
-            let origin = navigation::web_url(site)
+            let origin = addresses::web_url(site)
                 .filter(|url| {
                     url.path() == "/" && url.query().is_none() && url.fragment().is_none()
                 })
@@ -571,16 +533,21 @@ fn tracker_exceptions_text(settings: &Settings) -> String {
     lines.join("\r\n")
 }
 
-unsafe fn import_filter_list(hwnd: HWND) {
+unsafe fn import_filter_list(hwnd: HWND, state: &State) -> bool {
     let existing = match filter_hosts(&read_text(hwnd, BLOCKED_HOSTS)) {
         Ok(hosts) => hosts,
         Err(message) => {
             dialog::info(hwnd, "Check blocked hosts", &message);
-            focus_control(hwnd, BLOCKED_HOSTS);
-            return;
+            if state.live(hwnd) {
+                focus_control(hwnd, BLOCKED_HOSTS);
+            }
+            return false;
         }
     };
     if let Some(hosts) = crate::filter_import::choose(hwnd, existing, MAX_BLOCKED_HOSTS) {
+        if !state.live(hwnd) {
+            return false;
+        }
         let text = hosts.join("\r\n");
         if !set_text(hwnd, BLOCKED_HOSTS, &text) {
             dialog::info(
@@ -588,13 +555,15 @@ unsafe fn import_filter_list(hwnd: HWND) {
                 "Import filter list",
                 "Astra could not update the blocked hosts field.",
             );
-            return;
+            return false;
         }
         focus_control(hwnd, BLOCKED_HOSTS);
         let end = text.encode_utf16().count();
         send(hwnd, BLOCKED_HOSTS, EM_SETSEL, end, end as LPARAM);
         send(hwnd, BLOCKED_HOSTS, EM_SCROLLCARET, 0, 0);
+        return true;
     }
+    false
 }
 
 unsafe fn refresh_shortcuts(hwnd: HWND, settings: &Settings, selected: usize) {
@@ -612,21 +581,27 @@ unsafe fn refresh_shortcuts(hwnd: HWND, settings: &Settings, selected: usize) {
     send(hwnd, COMMANDS, LB_SETCURSEL, selected, 0);
 }
 
-unsafe fn update_shortcut(hwnd: HWND, state: &RefCell<Editor>, reset: bool) {
+unsafe fn update_shortcut(hwnd: HWND, state: &State, reset: bool) -> bool {
     let index = send(hwnd, COMMANDS, LB_GETCURSEL, 0, 0) as usize;
     let Some((id, label)) = shortcuts::choices().nth(index) else {
-        return;
+        return false;
     };
-    let mut settings = state.borrow().settings.clone();
+    let mut settings = state.editor.borrow().settings.clone();
     let mut initial = shortcuts::effective(id, &settings)
         .filter(|binding| shortcuts::validate(id, binding))
         .unwrap_or_default();
     if !reset {
         loop {
+            if !state.live(hwnd) {
+                return false;
+            }
             let prompt = format!("{label}\n\nEnter a shortcut such as Ctrl+Shift+Y. Enter Disabled to remove its binding.");
             let Some(input) = dialog::ask(hwnd, "Change shortcut", &prompt, &initial) else {
-                return;
+                return false;
             };
+            if !state.live(hwnd) {
+                return false;
+            }
             let input = input.trim();
             if !shortcuts::validate(id, input) {
                 dialog::info(
@@ -653,14 +628,21 @@ unsafe fn update_shortcut(hwnd: HWND, state: &RefCell<Editor>, reset: bool) {
                 "Default shortcut already assigned",
                 &format!("{binding} is assigned to {action}. Change that binding before restoring the default shortcuts for {label}."),
             );
-            return;
+            return false;
         }
         settings
             .shortcuts
             .retain(|key, _| !key.trim().eq_ignore_ascii_case(id));
     }
-    state.borrow_mut().settings.shortcuts = settings.shortcuts.clone();
+    {
+        let mut editor = state.editor.borrow_mut();
+        if editor.settings.shortcuts == settings.shortcuts {
+            return false;
+        }
+        editor.settings.shortcuts.clone_from(&settings.shortcuts);
+    }
     refresh_shortcuts(hwnd, &settings, index);
+    true
 }
 
 unsafe fn update_availability(hwnd: HWND, initial_extensions: bool) {
@@ -675,28 +657,100 @@ unsafe fn update_availability(hwnd: HWND, initial_extensions: bool) {
     );
 }
 
-unsafe fn populate(hwnd: HWND, state: &RefCell<Editor>) {
-    let (settings, controls) = {
-        let state = state.borrow();
-        (state.settings.clone(), state.controls.clone())
+const LIVE_APPEARANCE: &[u16] = &[
+    THEME,
+    PAGE_THEME,
+    BACKGROUND,
+    ACCENT,
+    MICA,
+    VERTICAL,
+    COLLAPSED,
+    COMPACT,
+    AUTO_FLOAT_VIDEO,
+];
+
+macro_rules! settings_fields {
+    ($visit:ident) => {
+        $visit! {
+            THEME => theme,
+            PAGE_THEME => page_theme,
+            BACKGROUND => new_tab_background,
+            ACCENT => accent,
+            MICA => mica,
+            VERTICAL => vertical,
+            COLLAPSED => collapsed,
+            COMPACT => compact,
+            AUTO_FLOAT_VIDEO => auto_float_video,
+            DEFAULT_ZOOM => default_zoom,
+            RESTORE => restore,
+            HOME => home,
+            SEARCH => search,
+            HTTPS_ONLY => https_only,
+            MODE => mode,
+            SLEEP => sleep_minutes,
+            MEMORY => memory_mb,
+            EXCLUSIONS => exclusions,
+            TAB_PREVIEWS => tab_previews,
+            RELEASE_SLEEPERS => release_sleepers,
+            TRACKING => tracking,
+            POPUPS => block_popups,
+            POPUP_EXCEPTIONS => popup_exceptions,
+            EXTENSIONS => extensions,
+            COMMANDS => shortcuts,
+            BLOCKED_HOSTS => blocked_hosts,
+            BLOCK_KNOWN_TRACKERS => block_known_trackers,
+            TRACKER_EXCEPTIONS => {tracker_exceptions, tracker_site_exceptions},
+        }
     };
-    for (index, (_, label)) in Page::TABS.iter().enumerate() {
-        let mut name = wide(label);
-        let item = TCITEMW {
-            mask: TCIF_TEXT,
-            pszText: name.as_mut_ptr(),
-            ..Default::default()
+}
+
+fn settings_delta(before: &Settings, after: &Settings) -> BTreeSet<u16> {
+    let mut ids = BTreeSet::new();
+    macro_rules! visit {
+        ($($id:ident => $field:tt,)*) => {
+            $(visit!(@field $id $field);)*
         };
-        send(
-            hwnd,
-            TABS,
-            TCM_INSERTITEMW,
-            index,
-            &item as *const TCITEMW as LPARAM,
-        );
+        (@field $id:ident $field:ident) => {
+            if before.$field != after.$field {
+                ids.insert($id);
+            }
+        };
+        (@field $id:ident {$($field:ident),+}) => {
+            $(visit!(@field $id $field);)+
+        };
     }
-    init_combo(hwnd, THEME, THEMES, &settings.theme, 0);
-    for (index, (label, theme)) in page_theme::OPTIONS.iter().enumerate() {
+    settings_fields!(visit);
+    ids
+}
+
+fn merge_settings(target: &mut Settings, source: &Settings, changed: &BTreeSet<u16>) {
+    macro_rules! visit {
+        ($($id:ident => $field:tt,)*) => {
+            $(if changed.contains(&$id) { visit!(@field $field); })*
+        };
+        (@field $field:ident) => {
+            target.$field.clone_from(&source.$field);
+        };
+        (@field {$($field:ident),+}) => {
+            $(visit!(@field $field);)+
+        };
+    }
+    settings_fields!(visit);
+}
+
+unsafe fn initialize_controls(hwnd: HWND) {
+    for (id, options) in [
+        (THEME, THEMES),
+        (BACKGROUND, BACKGROUNDS),
+        (SEARCH, SEARCH_ENGINES),
+        (MODE, MODES),
+        (TRACKING, TRACKING_LEVELS),
+    ] {
+        for (label, _) in options {
+            send(hwnd, id, CB_ADDSTRING, 0, wide(label).as_ptr() as LPARAM);
+        }
+    }
+    for (label, _) in page_theme::OPTIONS {
         send(
             hwnd,
             PAGE_THEME,
@@ -704,18 +758,58 @@ unsafe fn populate(hwnd: HWND, state: &RefCell<Editor>) {
             0,
             wide(label).as_ptr() as LPARAM,
         );
-        if *theme == settings.page_theme {
-            send(hwnd, PAGE_THEME, CB_SETCURSEL, index, 0);
-        }
     }
-    init_combo(hwnd, SEARCH, SEARCH_ENGINES, &settings.search, 0);
+    for (id, limit) in [
+        (DEFAULT_ZOOM, 32),
+        (HOME, MAX_INPUT),
+        (SLEEP, 10),
+        (MEMORY, 10),
+        (EXCLUSIONS, MAX_INPUT),
+        (BLOCKED_HOSTS, MAX_FILTER_INPUT),
+        (TRACKER_EXCEPTIONS, MAX_TRACKER_INPUT),
+    ] {
+        send(hwnd, id, EM_LIMITTEXT, limit, 0);
+    }
+}
+
+unsafe fn populate(
+    hwnd: HWND,
+    settings: &Settings,
+    initial_extensions: bool,
+    update: impl Fn(u16) -> bool,
+) {
     let mode = if settings.mode.eq_ignore_ascii_case("Maximum") {
         "Maximum Memory Savings"
     } else {
         &settings.mode
     };
-    init_combo(hwnd, MODE, MODES, mode, 1);
-    init_combo(hwnd, TRACKING, TRACKING_LEVELS, &settings.tracking, 1);
+    for (id, options, value, fallback) in [
+        (THEME, THEMES, settings.theme.as_str(), 0),
+        (
+            BACKGROUND,
+            BACKGROUNDS,
+            settings.new_tab_background.as_str(),
+            0,
+        ),
+        (SEARCH, SEARCH_ENGINES, settings.search.as_str(), 0),
+        (MODE, MODES, mode, 1),
+        (TRACKING, TRACKING_LEVELS, settings.tracking.as_str(), 1),
+    ] {
+        if update(id) {
+            select_combo(hwnd, id, options, value, fallback);
+        }
+    }
+    if update(THEME) {
+        theme_tiles::refresh(hwnd);
+    }
+    if update(PAGE_THEME) {
+        let index = page_theme::OPTIONS
+            .iter()
+            .position(|(_, theme)| *theme == settings.page_theme)
+            .unwrap_or(0);
+        send(hwnd, PAGE_THEME, CB_SETCURSEL, index, 0);
+    }
+
     for (id, value) in [
         (MICA, settings.mica),
         (VERTICAL, settings.vertical),
@@ -730,280 +824,160 @@ unsafe fn populate(hwnd: HWND, state: &RefCell<Editor>) {
         (EXTENSIONS, settings.extensions),
         (BLOCK_KNOWN_TRACKERS, settings.block_known_trackers),
     ] {
-        CheckDlgButton(hwnd, i32::from(id), u32::from(value));
+        if update(id) {
+            CheckDlgButton(hwnd, i32::from(id), u32::from(value));
+        }
     }
-    for (id, value, limit) in [
-        (DEFAULT_ZOOM, zoom_percent(settings.default_zoom), 32),
-        (HOME, settings.home.clone(), MAX_INPUT),
-        (SLEEP, settings.sleep_minutes.to_string(), 10),
-        (MEMORY, settings.memory_mb.to_string(), 10),
-        (EXCLUSIONS, settings.exclusions.join("\r\n"), MAX_INPUT),
-        (
-            BLOCKED_HOSTS,
-            settings.blocked_hosts.join("\r\n"),
-            MAX_FILTER_INPUT,
-        ),
-        (
-            TRACKER_EXCEPTIONS,
-            tracker_exceptions_text(&settings),
-            MAX_TRACKER_INPUT,
-        ),
+
+    for id in [
+        DEFAULT_ZOOM,
+        HOME,
+        SLEEP,
+        MEMORY,
+        EXCLUSIONS,
+        BLOCKED_HOSTS,
+        TRACKER_EXCEPTIONS,
     ] {
-        send(hwnd, id, EM_LIMITTEXT, limit, 0);
-        set_text(hwnd, id, &value);
+        if !update(id) {
+            continue;
+        }
+        let value = match id {
+            DEFAULT_ZOOM => zoom_percent(settings.default_zoom),
+            HOME => settings.home.clone(),
+            SLEEP => settings.sleep_minutes.to_string(),
+            MEMORY => settings.memory_mb.to_string(),
+            EXCLUSIONS => settings.exclusions.join("\r\n"),
+            BLOCKED_HOSTS => settings.blocked_hosts.join("\r\n"),
+            _ => tracker_exceptions_text(settings),
+        };
+        if read_text(hwnd, id) != value {
+            set_text(hwnd, id, &value);
+        }
     }
-    set_text(hwnd, ACCENT, &accent_caption(settings.accent));
-    refresh_shortcuts(hwnd, &settings, 0);
-    update_availability(hwnd, settings.extensions);
-    show_page(hwnd, &controls, Page::Appearance, None);
+
+    if update(ACCENT) {
+        display_accent(hwnd, settings.accent);
+    }
+    if update(COMMANDS) {
+        let selected = send(hwnd, COMMANDS, LB_GETCURSEL, 0, 0).max(0) as usize;
+        refresh_shortcuts(hwnd, settings, selected);
+    }
+    update_availability(hwnd, initial_extensions);
 }
 
 type InputError = (Page, u16, String);
 
-unsafe fn read_settings(hwnd: HWND, mut settings: Settings) -> Result<Settings, InputError> {
-    let zoom = read_text(hwnd, DEFAULT_ZOOM);
-    let zoom = zoom.trim();
-    let zoom = zoom.strip_suffix('%').unwrap_or(zoom).trim_end();
-    // Keep the exact stored factor when the displayed percentage is unchanged.
-    if zoom != zoom_percent(settings.default_zoom) {
-        settings.default_zoom = zoom
-            .parse::<f64>()
-            .ok()
-            .map(|percent| percent / 100.0)
-            .filter(|factor| (0.25..=5.0).contains(factor))
-            .ok_or_else(|| {
-                (
-                    Page::Appearance,
-                    DEFAULT_ZOOM,
-                    "Enter a percentage from 25 to 500 for the default page zoom.".into(),
-                )
-            })?;
+unsafe fn read_settings(
+    hwnd: HWND,
+    mut settings: Settings,
+    fields: &BTreeSet<u16>,
+) -> Result<Settings, InputError> {
+    if fields.contains(&DEFAULT_ZOOM) {
+        let zoom = read_text(hwnd, DEFAULT_ZOOM);
+        let zoom = zoom.trim();
+        let zoom = zoom.strip_suffix('%').unwrap_or(zoom).trim_end();
+        // Retain the exact factor when the displayed percentage is unchanged.
+        if zoom != zoom_percent(settings.default_zoom) {
+            settings.default_zoom = zoom
+                .parse::<f64>()
+                .ok()
+                .map(|percent| percent / 100.0)
+                .filter(|factor| (0.25..=5.0).contains(factor))
+                .ok_or_else(|| {
+                    (
+                        Page::Appearance,
+                        DEFAULT_ZOOM,
+                        "Enter a percentage from 25 to 500 for the default page zoom.".into(),
+                    )
+                })?;
+        }
     }
-    let home = read_text(hwnd, HOME);
-    settings.home = if home.trim().is_empty() {
-        String::new()
-    } else {
-        let address = web_address(&home).ok_or_else(|| {
-            (
-                Page::Startup,
-                HOME,
-                "Enter a valid HTTP or HTTPS address without credentials.".into(),
-            )
-        })?;
-        navigation::storable_url(address.as_str())
-            .map(String::from)
-            .ok_or_else(|| {
+    if fields.contains(&HOME) {
+        let home = read_text(hwnd, HOME);
+        settings.home = if home.trim().is_empty() {
+            String::new()
+        } else {
+            let address = web_address(&home).ok_or_else(|| {
                 (
                     Page::Startup,
                     HOME,
-                    "Choose a home page address without sign-in parameters.".into(),
+                    "Enter a valid HTTP or HTTPS address without credentials.".into(),
                 )
-            })?
-    };
+            })?;
+            addresses::storable_url(address.as_str())
+                .map(String::from)
+                .ok_or_else(|| {
+                    (
+                        Page::Startup,
+                        HOME,
+                        "Choose a home page address without sign-in parameters.".into(),
+                    )
+                })?
+        };
+    }
     for (id, field, label) in [
         (SLEEP, &mut settings.sleep_minutes, "sleep delay"),
         (MEMORY, &mut settings.memory_mb, "memory target"),
     ] {
-        *field = read_text(hwnd, id).trim().parse().map_err(|_| {
-            (
-                Page::Performance,
-                id,
-                format!("Enter a whole number from 0 to 4,294,967,295 for the {label}."),
-            )
-        })?;
+        if fields.contains(&id) {
+            *field = read_text(hwnd, id).trim().parse().map_err(|_| {
+                (
+                    Page::Performance,
+                    id,
+                    format!("Enter a whole number from 0 to 4,294,967,295 for the {label}."),
+                )
+            })?;
+        }
     }
-    settings.exclusions = exclusions(&read_text(hwnd, EXCLUSIONS))
-        .map_err(|message| (Page::Performance, EXCLUSIONS, message))?;
-    let blocked_hosts = filter_hosts(&read_text(hwnd, BLOCKED_HOSTS))
-        .map_err(|message| (Page::Filters, BLOCKED_HOSTS, message))?;
-    if blocked_hosts.as_slice() != settings.blocked_hosts.as_ref() {
-        settings.blocked_hosts = blocked_hosts.into();
+    if fields.contains(&EXCLUSIONS) {
+        settings.exclusions = exclusions(&read_text(hwnd, EXCLUSIONS))
+            .map_err(|message| (Page::Performance, EXCLUSIONS, message))?;
     }
-    read_tracker_exceptions(&read_text(hwnd, TRACKER_EXCEPTIONS), &mut settings)
-        .map_err(|message| (Page::Privacy, TRACKER_EXCEPTIONS, message))?;
-    settings.theme = combo_value(hwnd, THEME, THEMES, 0);
-    let page_theme_index = send(hwnd, PAGE_THEME, CB_GETCURSEL, 0, 0);
-    settings.page_theme = page_theme::OPTIONS
-        .get(page_theme_index as usize)
-        .map_or(settings.page_theme, |(_, theme)| *theme);
-    settings.search = combo_value(hwnd, SEARCH, SEARCH_ENGINES, 0);
-    settings.mode = combo_value(hwnd, MODE, MODES, 1);
-    settings.tracking = combo_value(hwnd, TRACKING, TRACKING_LEVELS, 1);
-    settings.block_known_trackers = checked(hwnd, BLOCK_KNOWN_TRACKERS);
-    settings.mica = checked(hwnd, MICA);
-    settings.vertical = checked(hwnd, VERTICAL);
-    settings.collapsed = checked(hwnd, COLLAPSED);
-    settings.compact = checked(hwnd, COMPACT);
-    settings.auto_float_video = checked(hwnd, AUTO_FLOAT_VIDEO);
-    settings.restore = checked(hwnd, RESTORE);
-    settings.https_only = checked(hwnd, HTTPS_ONLY);
-    settings.tab_previews = checked(hwnd, TAB_PREVIEWS);
-    settings.release_sleepers = checked(hwnd, RELEASE_SLEEPERS);
-    settings.block_popups = checked(hwnd, POPUPS);
-    settings.extensions = checked(hwnd, EXTENSIONS);
+    if fields.contains(&BLOCKED_HOSTS) {
+        let blocked_hosts = filter_hosts(&read_text(hwnd, BLOCKED_HOSTS))
+            .map_err(|message| (Page::Filters, BLOCKED_HOSTS, message))?;
+        if blocked_hosts.as_slice() != settings.blocked_hosts.as_ref() {
+            settings.blocked_hosts = blocked_hosts.into();
+        }
+    }
+    if fields.contains(&TRACKER_EXCEPTIONS) {
+        read_tracker_exceptions(&read_text(hwnd, TRACKER_EXCEPTIONS), &mut settings)
+            .map_err(|message| (Page::Privacy, TRACKER_EXCEPTIONS, message))?;
+    }
+    if fields.contains(&PAGE_THEME) {
+        let index = send(hwnd, PAGE_THEME, CB_GETCURSEL, 0, 0);
+        settings.page_theme = page_theme::OPTIONS
+            .get(index as usize)
+            .map_or(settings.page_theme, |(_, theme)| *theme);
+    }
+    for (id, field, options, fallback) in [
+        (THEME, &mut settings.theme, THEMES, 0),
+        (BACKGROUND, &mut settings.new_tab_background, BACKGROUNDS, 0),
+        (SEARCH, &mut settings.search, SEARCH_ENGINES, 0),
+        (MODE, &mut settings.mode, MODES, 1),
+        (TRACKING, &mut settings.tracking, TRACKING_LEVELS, 1),
+    ] {
+        if fields.contains(&id) {
+            *field = combo_value(hwnd, id, options, fallback);
+        }
+    }
+    for (id, field) in [
+        (BLOCK_KNOWN_TRACKERS, &mut settings.block_known_trackers),
+        (MICA, &mut settings.mica),
+        (VERTICAL, &mut settings.vertical),
+        (COLLAPSED, &mut settings.collapsed),
+        (COMPACT, &mut settings.compact),
+        (AUTO_FLOAT_VIDEO, &mut settings.auto_float_video),
+        (RESTORE, &mut settings.restore),
+        (HTTPS_ONLY, &mut settings.https_only),
+        (TAB_PREVIEWS, &mut settings.tab_previews),
+        (RELEASE_SLEEPERS, &mut settings.release_sleepers),
+        (POPUPS, &mut settings.block_popups),
+        (EXTENSIONS, &mut settings.extensions),
+    ] {
+        if fields.contains(&id) {
+            *field = checked(hwnd, id);
+        }
+    }
     Ok(settings)
-}
-
-unsafe fn save(hwnd: HWND, state: &RefCell<Editor>, follow_up: Option<Action>) {
-    let settings = state.borrow().settings.clone();
-    match read_settings(hwnd, settings) {
-        Ok(settings) => {
-            {
-                let mut state = state.borrow_mut();
-                state.settings = settings;
-                state.follow_up = follow_up;
-            }
-            EndDialog(hwnd, IDOK as isize);
-        }
-        Err((page, field, message)) => {
-            let controls = state.borrow().controls.clone();
-            dialog::info(hwnd, "Check your settings", &message);
-            show_page(hwnd, &controls, page, Some(field));
-        }
-    }
-}
-
-unsafe extern "system" fn dialog_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> isize {
-    if msg == WM_INITDIALOG {
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, lparam);
-        let state = &*(lparam as *const RefCell<Editor>);
-        visual::refresh_fonts(hwnd, state);
-        populate(hwnd, state);
-        ui::controls::install(hwnd);
-        visual::install_navigation(hwnd);
-        if state.borrow().start_at == StartAt::Extensions {
-            let controls = state.borrow().controls.clone();
-            show_page(hwnd, &controls, Page::Privacy, Some(EXTENSIONS));
-            return 0;
-        }
-        return 1;
-    }
-    let Some(state) = (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<Editor>).as_ref()
-    else {
-        return 0;
-    };
-    match msg {
-        WM_GETMINMAXINFO if lparam != 0 => {
-            return set_minimum_size(hwnd, &mut *(lparam as *mut MINMAXINFO)) as isize;
-        }
-        WM_SIZE if wparam != SIZE_MINIMIZED as WPARAM => {
-            let controls = Rc::clone(&state.borrow().controls);
-            resize_controls(hwnd, &controls);
-        }
-        WM_DPICHANGED => {
-            // Apply the anchors after the per-monitor-aware dialog manager has scaled its children.
-            PostMessageW(hwnd, RESIZE_AFTER_DPI, 0, 0);
-        }
-        RESIZE_AFTER_DPI => {
-            visual::refresh_fonts(hwnd, state);
-            let controls = Rc::clone(&state.borrow().controls);
-            resize_controls(hwnd, &controls);
-            return 1;
-        }
-        WM_DRAWITEM => {
-            if let Some(item) = (lparam as *const DRAWITEMSTRUCT).as_ref() {
-                return visual::draw_item(hwnd, state, item) as isize;
-            }
-        }
-        WM_NOTIFY => {
-            let Some(notification) = (lparam as *const NMHDR).as_ref() else {
-                return 0;
-            };
-            if notification.idFrom == usize::from(TABS) && notification.code == TCN_SELCHANGE {
-                let selected = send(hwnd, TABS, TCM_GETCURSEL, 0, 0) as usize;
-                if let Some(&(page, _)) = Page::TABS.get(selected) {
-                    let controls = state.borrow().controls.clone();
-                    show_page(hwnd, &controls, page, None);
-                }
-                return 1;
-            }
-        }
-        WM_COMMAND => {
-            let id = wparam as u16;
-            let code = (wparam >> 16) as u16;
-            match (id, code) {
-                (id, _) if i32::from(id) == IDOK => save(hwnd, state, None),
-                (id, _) if i32::from(id) == IDCANCEL => {
-                    EndDialog(hwnd, IDCANCEL as isize);
-                }
-                (ACCENT, 0) => choose_accent(hwnd, state),
-                (VERTICAL | EXTENSIONS, 0) => {
-                    let initial_extensions = state.borrow().initial_extensions;
-                    update_availability(hwnd, initial_extensions);
-                }
-                (CLEAR_DATA, 0) => save(hwnd, state, Some(Action::ClearData)),
-                (POPUP_EXCEPTIONS, 0) => edit_popup_exceptions(hwnd, state),
-                (PRIVACY_DETAILS, 0) => {
-                    dialog::info(hwnd, "Privacy and diagnostics", PRIVACY_NOTICE)
-                }
-                (MANAGE_EXTENSIONS, 0) => save(hwnd, state, Some(Action::Extensions)),
-                (IMPORT_FILTER_LIST, 0) => import_filter_list(hwnd),
-                (REBIND, 0) | (COMMANDS, 2) => update_shortcut(hwnd, state, false),
-                (DEFAULT_BINDING, 0) => update_shortcut(hwnd, state, true),
-                (TRACKER_DETAILS, 0) => dialog::report(
-                    hwnd,
-                    "Known tracker hosts",
-                    &format!(
-                        "Enter one exception per line. Enter a tracker hostname such as google-analytics.com to allow it everywhere. For a site-only exception, enter its exact origin followed by the tracker hostname, such as https://example.com google-analytics.com. The scheme and any non-default port must match. Site-only exceptions require the request to identify the page that sent it. They apply only to the built-in list.\r\n\r\nBuilt-in tracker hosts and their subdomains:\r\n{}",
-                        engine::filter::KNOWN_TRACKER_HOSTS.join("\r\n"),
-                    ),
-                ),
-                _ => return 0,
-            }
-            return 1;
-        }
-        WM_NCDESTROY => {
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-        }
-        _ => {}
-    }
-    0
-}
-
-/// Open the native modal preferences editor. Apply only after the user saves.
-pub(crate) fn edit(hwnd: HWND, settings: &mut Settings, start_at: StartAt) -> Option<Action> {
-    let mut template = layout();
-    let words = template.template();
-    let state = RefCell::new(Editor {
-        start_at,
-        settings: settings.clone(),
-        controls: template.controls.into(),
-        fonts: visual::Fonts::default(),
-        initial_extensions: settings.extensions,
-        custom_colors: [0x00ff_ffff; 16],
-        follow_up: None,
-    });
-    let classes = INITCOMMONCONTROLSEX {
-        dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
-        dwICC: ICC_TAB_CLASSES,
-    };
-    let result = unsafe {
-        InitCommonControlsEx(&classes);
-        DialogBoxIndirectParamW(
-            GetModuleHandleW(null()),
-            words.as_ptr().cast(),
-            hwnd,
-            Some(dialog_proc),
-            &state as *const RefCell<Editor> as LPARAM,
-        )
-    };
-    if result == IDOK as isize {
-        let state = state.into_inner();
-        *settings = state.settings;
-        state.follow_up
-    } else {
-        if result == -1 {
-            dialog::info(
-                hwnd,
-                "Settings unavailable",
-                "Windows could not open the settings dialog.",
-            );
-        }
-        None
-    }
 }

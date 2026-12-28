@@ -483,6 +483,14 @@ impl Navigation {
     pub(super) unsafe fn context_menu(&self, hwnd: HWND, layout: &ui::Layout, view: &Snapshot) {
         let wid = view.window.id;
         if let Some(Target {
+            action: Action::ToggleGroup(id),
+            ..
+        }) = self.focused.get()
+        {
+            queue(Msg::Act(wid, Action::EditGroup(id)));
+            return;
+        }
+        if let Some(Target {
             action: Action::Select(id) | Action::Close(id),
             region: Region::Tabs,
         }) = self.focused.get()

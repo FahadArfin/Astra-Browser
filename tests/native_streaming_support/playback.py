@@ -27,6 +27,35 @@ NETWORK_BUFFER_COUNTERS = (
 )
 APPEND_MEMORY_COUNTERS = ("retainedBytes", "peakRetainedBytes", "limitBytes", "rejectedAppends")
 NATIVE_FRAME_COUNTERS = ("published", "acquired", "repeated", "hostPaints")
+VIDEO_TIMING_COUNTERS = {
+    "sink_samples": "sinkSamples",
+    "wall_gap_pairs": "wallGapPairs",
+    "wall_gap_total_us": "wallGapTotalUs",
+    "wall_gap_max_us": "wallGapMaxUs",
+    "pts_gap_pairs": "ptsGapPairs",
+    "pts_gap_total_us": "ptsGapTotalUs",
+    "pts_gap_max_us": "ptsGapMaxUs",
+    "bunched_pairs": "bunchedPairs",
+    "publications": "publications",
+    "replaced_before_acquire": "replacedBeforeAcquire",
+    "first_lock_attempts": "firstLockAttempts",
+    "first_lock_failures": "firstLockFailures",
+    "first_lock_successes": "firstLockSuccesses",
+    "publish_to_lock_total_us": "publishToLockTotalUs",
+    "publish_to_lock_max_us": "publishToLockMaxUs",
+    "lock_total_us": "lockTotalUs",
+    "lock_max_us": "lockMaxUs",
+    "pts_discontinuities": "ptsDiscontinuities",
+}
+VIDEO_TIMING_SPANS = {
+    "wall_gap": "wall_gap_pairs",
+    "pts_gap": "pts_gap_pairs",
+    "publish_to_lock": "first_lock_attempts",
+    "lock": "first_lock_attempts",
+}
+VIDEO_TIMING_ACTIVITY = (
+    "sink_samples", "wall_gap_pairs", "pts_gap_pairs", "publications", "first_lock_successes",
+)
 BLOCKED_REASONS = ("ad", "consent", "error", "gate", "dialog")
 SUSTAINED_BUFFER_OUTPUT = "sustained_buffer_output"
 HEAP_OPTIMIZATION_MIN_ELAPSED_MS = 8000
@@ -48,6 +77,25 @@ def native_frame_counts(counters):
     counts = {key: counters.get(key) for key in NATIVE_FRAME_COUNTERS}
     if any(type(value) is not int or not 0 <= value < 2**64 for value in counts.values()):
         return None
+    return counts
+
+
+def native_video_timing_counts(counters):
+    if not isinstance(counters, dict):
+        return None
+    counts = {key: counters.get(wire_key) for key, wire_key in VIDEO_TIMING_COUNTERS.items()}
+    if any(type(value) is not int or not 0 <= value < 2**64 for value in counts.values()):
+        return None
+    if (
+        counts["wall_gap_pairs"] + counts["pts_discontinuities"] > counts["sink_samples"]
+        or not counts["bunched_pairs"] <= counts["pts_gap_pairs"] <= counts["wall_gap_pairs"]
+        or counts["first_lock_attempts"] != counts["first_lock_successes"] + counts["first_lock_failures"]
+    ):
+        return None
+    for span, count_key in VIDEO_TIMING_SPANS.items():
+        total, maximum = counts[f"{span}_total_us"], counts[f"{span}_max_us"]
+        if not maximum <= total <= counts[count_key] * maximum:
+            return None
     return counts
 
 
@@ -182,6 +230,64 @@ def native_frame_evidence(window):
             },
         })
     return {**evidence, "status": "observed", "intervals": intervals}
+
+
+def native_video_timing_evidence(window, *, enabled, probe_complete, d3d11_decode):
+    """Combine completed drains whose bounds fall inside qualified playback."""
+    intervals = []
+    drains = []
+    issues = []
+    if not enabled:
+        issues.append("configuration_unconfirmed")
+    if not probe_complete:
+        issues.append("probe_incomplete")
+    if not window:
+        issues.append("no_qualified_playback_window")
+    elif not d3d11_decode:
+        issues.append("d3d11_decode_unconfirmed")
+    for before, after in zip(window, window[1:]):
+        counters = after.get("native_video_timing")
+        if "native_video_timing" not in after:
+            status = "missing_counters"
+        elif counters is None:
+            status = "malformed_counters"
+        else:
+            status = "observed"
+            drains.append(counters)
+        intervals.append({
+            "start_elapsed_ms": before["elapsed_ms"], "end_elapsed_ms": after["elapsed_ms"],
+            "status": status,
+        })
+    interval_counts = Counter(row["status"] for row in intervals)
+    activity = {key: sum(drain[key] > 0 for drain in drains) for key in VIDEO_TIMING_ACTIVITY}
+    if len(drains) < len(intervals):
+        issues.append("incomplete_interval_coverage")
+    if drains and any(value < len(drains) for value in activity.values()):
+        issues.append("insufficient_timing_activity")
+    evidence = {
+        "scope": "servo_process",
+        "status": "incomplete" if issues else "observed",
+        "issues": issues,
+        "coverage": {
+            "expected_intervals": len(intervals),
+            "observed_intervals": len(drains),
+            "missing_intervals": interval_counts["missing_counters"],
+            "malformed_intervals": interval_counts["malformed_counters"],
+            "active_intervals": activity,
+        },
+        "intervals": intervals,
+    }
+    if drains:
+        totals = {
+            key: (max if key.endswith("_max_us") else sum)(drain[key] for drain in drains)
+            for key in VIDEO_TIMING_COUNTERS
+        }
+        evidence["observed_totals"] = totals
+        evidence["mean_us"] = {
+            span: round(totals[f"{span}_total_us"] / totals[count_key], 2)
+            for span, count_key in VIDEO_TIMING_SPANS.items() if totals[count_key]
+        }
+    return evidence
 
 
 def buffer_evidence(windows, counters):
@@ -407,10 +513,11 @@ def normalize_memory(row):
 class Probe:
     """Timestamp complete new lines to match playback with job measurements."""
 
-    def __init__(self, path, gecko, angle_direct=False):
+    def __init__(self, path, gecko, angle_direct=False, video_timing=False):
         self.path = path
         self.gecko = gecko
         self.angle_direct = angle_direct
+        self.video_timing = video_timing and not gecko
         self.prefix = b""
         self.rows = []
         self.configuration = {}
@@ -452,6 +559,8 @@ class Probe:
                     ):
                         if key in item:
                             self.configuration[key] = flag(item[key])
+                    if self.video_timing and "videoTiming" in item:
+                        self.configuration["videoTiming"] = flag(item["videoTiming"])
                     if (mode := item.get("compactGc")) is not None:
                         if mode not in ("malloc", "nursery", "growth"):
                             raise ValueError("Unrecognized compact GC mode")
@@ -476,6 +585,8 @@ class Probe:
                     raise ValueError("Unexpected Servo probe event")
             row = normalize(item, self.gecko, observed)
             if row is not None:
+                if self.video_timing and "nativeVideoTiming" in item:
+                    row["native_video_timing"] = native_video_timing_counts(item["nativeVideoTiming"])
                 self.rows.append(row)
         self.prefix = complete
 
@@ -570,4 +681,11 @@ class Probe:
                 playback["native_d3d11"]["angle_copy"] = angle_direct_evidence(native_windows, copied=True)
             if any(ANGLE_CONVERTER_COUNTER in row["native_buffers"] for row in self.rows):
                 playback["native_d3d11"]["angle_converter_texture"] = angle_converter_evidence(native_windows)
+            if self.video_timing:
+                playback["native_video_timing"] = native_video_timing_evidence(
+                    native_windows[0] if native_windows else [],
+                    enabled=self.configuration.get("videoTiming") is True,
+                    probe_complete=self.ended and not self.errors,
+                    d3d11_decode=playback["native_d3d11"]["decode"]["status"] == SUSTAINED_BUFFER_OUTPUT,
+                )
         return playback

@@ -2,7 +2,7 @@
 
 **Keep hardware decoding automatic.** In four paired runs, Astra used 131.6 MiB of private resident RAM for AV1 with GPU decoding and 398.0 MiB with software decoding. The GPU path saved about 266 MiB of RAM and used about 158 MiB more dedicated VRAM. CPU use fell from 8.13% to 1.11% of this PC's total capacity. These short local measurements cover one video window.
 
-## WebRust2 MSE with Astra 0.1.21
+## WebRust2 MSE with Astra 0.1.22
 
 The current [short decoder comparison](https://github.com/FahadArfin/Astra-Browser/blob/main/benchmarks/D3D-DECODE.md) uses H.264 and AV1 at 1080p60. Direct D3D12 output reduced the cost of a D3D12 decoder feeding D3D11 textures. D3D11 still had the smallest private working set on the tested RX 9070 XT. See the separate [official player results](https://github.com/FahadArfin/Astra-Browser/blob/main/docs/RAM-AND-VIDEO.md#astra-0119-and-webrust2-mse-018) for the cost of JavaScript, media handling and rendering together.
 

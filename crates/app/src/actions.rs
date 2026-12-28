@@ -255,12 +255,19 @@ fn check(r: windows::core::Result<()>) -> Result<(), String> {
     })
 }
 impl App {
-    pub(super) fn edit_settings(&mut self, wid: u64, hwnd: HWND, start_at: settings::StartAt) {
+    pub(super) fn apply_preferences(
+        &mut self,
+        wid: u64,
+        hwnd: HWND,
+        next: model::Settings,
+        follow: Option<Action>,
+    ) {
         let old_theme = self.state.settings.theme.clone();
         let old_page_theme = self.state.settings.page_theme;
         let old_sleep_minutes = self.state.settings.sleep_minutes;
         let old_exclusions = self.state.settings.exclusions.clone();
-        let follow = settings::edit(hwnd, &mut self.state.settings, start_at);
+        self.state.settings = next;
+        self.dirty = true;
         if self.state.settings.sleep_minutes != old_sleep_minutes
             || self.state.settings.exclusions != old_exclusions
         {
@@ -369,6 +376,33 @@ impl App {
             );
             return Ok(());
         }
+        if matches!(a, Group | NewGroup | AddToGroup(_) | EditGroup(_)) {
+            let outcome = tab_commands::group_action(hwnd, &mut self.state.session, wid, id, a);
+            if let tab_commands::GroupOutcome::Close(group) = outcome {
+                return self.request_close(wid, Operation::Group(group));
+            }
+            self.dirty = true;
+            self.sync()?;
+            if let tab_commands::GroupOutcome::Focus(target) = outcome {
+                if let Some(frame) = self.frames.get(&target) {
+                    unsafe {
+                        SetForegroundWindow(frame.hwnd);
+                    }
+                    if self
+                        .state
+                        .session
+                        .window(target)
+                        .and_then(|w| w.active_tab())
+                        .is_some_and(|t| t.url.is_empty())
+                    {
+                        frame.focus_address();
+                    } else {
+                        self.focus_view(target);
+                    }
+                }
+            }
+            return Ok(());
+        }
         if matches!(a, CloseRight | CloseOthers) {
             return self.request_close(wid, Operation::Neighbors(id, a == CloseRight));
         }
@@ -425,7 +459,6 @@ impl App {
                 | CloseOthers
                 | KeepAwake
                 | Detach
-                | Group
                 | Ungroup
                 | ToggleGroup(_)
                 | Workspace
@@ -647,7 +680,19 @@ impl App {
                 }
             }
             Import => self.import(wid, hwnd, false)?,
-            Settings => self.edit_settings(wid, hwnd, settings::StartAt::Appearance),
+            Settings => return self.open_settings(wid, settings::StartAt::Appearance),
+            SiteInfo | Find if url == model::SETTINGS_URL => {
+                if let Some(tab) = self.settings_tabs.get(&id) {
+                    tab.panel.focus_search();
+                }
+                return Ok(());
+            }
+            Reload | HardReload if url == model::SETTINGS_URL => {
+                if let Some(tab) = self.settings_tabs.get(&id) {
+                    tab.panel.refresh();
+                }
+                return Ok(());
+            }
             Vertical => self.state.settings.vertical = !self.state.settings.vertical,
             CollapseSidebar => self.state.settings.collapsed = !self.state.settings.collapsed,
             Compact => self.state.settings.compact = !self.state.settings.compact,

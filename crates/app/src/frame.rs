@@ -3,6 +3,8 @@
 //! The native sizing loop can adjust the two published pane bounds directly.
 mod accessibility;
 mod caption;
+mod drag_motion;
+mod drag_preview;
 mod drop_links;
 mod floating;
 pub(crate) mod keyboard;
@@ -179,7 +181,13 @@ pub fn register() -> Result<(), String> {
             lpszClassName: NOTICE_CLASS,
             ..Default::default()
         };
-        for definition in [class, notice, preview::class(), split_hint::class()] {
+        for definition in [
+            class,
+            notice,
+            preview::class(),
+            split_hint::class(),
+            drag_preview::class(),
+        ] {
             if RegisterClassExW(&definition) == 0 {
                 let err = io::Error::last_os_error();
                 if err.raw_os_error() != Some(ERROR_CLASS_ALREADY_EXISTS as i32) {
@@ -349,6 +357,7 @@ impl Snapshot {
                 || {
                     Rc::new(Settings {
                         theme: settings.theme.clone(),
+                        new_tab_background: settings.new_tab_background.clone(),
                         accent: settings.accent,
                         vertical: settings.vertical,
                         collapsed: settings.collapsed,
@@ -468,6 +477,7 @@ impl Snapshot {
 
     fn matches_settings(&self, settings: &Settings) -> bool {
         self.settings.theme == settings.theme
+            && self.settings.new_tab_background == settings.new_tab_background
             && self.settings.accent == settings.accent
             && self.settings.vertical == settings.vertical
             && self.settings.collapsed == settings.collapsed
@@ -670,6 +680,7 @@ impl Address {
 
 struct Host {
     edit: HWND,
+    settings_panel: Cell<HWND>,
     edit_font: Cell<(u32, HFONT)>,
     private: bool,
     floating: floating::Sizing,
@@ -681,6 +692,7 @@ struct Host {
     preview: preview::Preview,
     keyboard: keyboard::Navigation,
     press: Cell<Option<Press>>,
+    drag_motion: drag_motion::DragMotion,
     middle_press: Cell<Option<Action>>,
     wheel: wheel::Wheel,
     resize: resize::Resize,
@@ -752,6 +764,81 @@ fn host(hwnd: HWND) -> Option<Rc<Host>> {
     HOSTS.with(|hosts| hosts.borrow().get(&hwnd).cloned())
 }
 
+/// Resolve against the *current* layout, even if a profile operation completed
+/// asynchronously or the button moved to the overflow menu in the meantime.
+pub(crate) fn action_anchor(hwnd: HWND, action: Action) -> Option<RECT> {
+    let owner = host(hwnd)?;
+    let layout = owner
+        .resize
+        .layout
+        .borrow()
+        .as_ref()
+        .map(|(l, _)| Rc::clone(l))
+        .or_else(|| owner.view.borrow().as_ref().map(|v| Rc::clone(&v.layout)))?;
+    let lookup = |target| {
+        layout
+            .hits
+            .iter()
+            .find(|(_, a)| *a == target)
+            .map(|&(r, _)| r)
+    };
+    let r = lookup(action).or_else(|| lookup(Action::Menu))?;
+    let mut pt = POINT {
+        x: r.left,
+        y: r.top,
+    };
+    if r.right <= r.left || r.bottom <= r.top || unsafe { ClientToScreen(hwnd, &mut pt) } == 0 {
+        return None;
+    }
+    Some(RECT {
+        left: pt.x,
+        top: pt.y,
+        right: pt.x + (r.right - r.left),
+        bottom: pt.y + (r.bottom - r.top),
+    })
+}
+
+pub(crate) fn with_action_flyout<T>(hwnd: HWND, action: Action, show: impl FnOnce() -> T) -> T {
+    match action_anchor(hwnd, action) {
+        Some(anchor) => ui::dialog::with_flyout(hwnd, anchor, show),
+        None => show(),
+    }
+}
+
+/// Native painting covers the full window. Only child windows are kept away
+/// from the thin, host-owned resize targets along the outside of restored frames.
+fn child_bounds(
+    hwnd: HWND,
+    layout: &ui::Layout,
+    dpi: u32,
+    fullscreen: bool,
+) -> (RECT, Option<RECT>) {
+    let mut client = RECT::default();
+    if fullscreen
+        || unsafe {
+            IsZoomed(hwnd) != 0
+                || GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_THICKFRAME == 0
+                || GetClientRect(hwnd, &mut client) == 0
+        }
+    {
+        return (layout.content, layout.second);
+    }
+    let gap = caption::resize_gutter(dpi);
+    let clip = |mut r: RECT| {
+        r.left = r.left.max(gap).min(r.right.saturating_sub(1).max(r.left));
+        r.right = r
+            .right
+            .min(client.right - gap)
+            .max((r.left + 1).min(r.right));
+        r.bottom = r
+            .bottom
+            .min(client.bottom - gap)
+            .max((r.top + 1).min(r.bottom));
+        r
+    };
+    (clip(layout.content), layout.second.map(clip))
+}
+
 pub struct Frame {
     pub hwnd: HWND,
     pub edit: HWND,
@@ -767,6 +854,18 @@ pub struct Frame {
 }
 
 impl Frame {
+    pub(super) fn set_settings_panel(&self, panel: HWND) {
+        self.host.settings_panel.set(panel);
+    }
+
+    pub(super) fn displayed_tab(&self) -> Option<u64> {
+        self.host
+            .view
+            .borrow()
+            .as_ref()
+            .map(|view| view.window.active)
+    }
+
     pub(super) fn address_paint_summary(&self) -> String {
         format!(
             "{}\n{}",
@@ -807,6 +906,59 @@ impl Frame {
             show,
             no_address_menu_clipboard,
         )
+    }
+
+    /// Derive the new window's position before creating its HWND so the
+    /// first compositor frame is already under the pointer, including when
+    /// coming from a maximized window on a monitor with a different scale.
+    pub(super) fn tear_off_bounds(&self, x: i32, y: i32) -> Option<[i32; 4]> {
+        unsafe {
+            let monitor = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+            let work = monitor_info(monitor)?.rcWork;
+            let from_dpi = GetDpiForWindow(self.hwnd).max(1);
+            let mut dpi = from_dpi;
+            let mut dy = 0;
+            GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dy);
+            let [_, _, width, height] =
+                self.bounds()
+                    .unwrap_or([0, 0, pixels(1120, from_dpi), pixels(760, from_dpi)]);
+            let scale = |v: i32| ((i64::from(v) * i64::from(dpi)) / i64::from(from_dpi)) as i32;
+            let width = scale(width).min((work.right - work.left) * 9 / 10);
+            let height = scale(height).min((work.bottom - work.top) * 9 / 10);
+            let vertical = self
+                .host
+                .view
+                .borrow()
+                .as_ref()
+                .is_some_and(|v| v.settings.vertical);
+            let grip = (
+                pixels(if vertical { 64 } else { 145 }, dpi),
+                pixels(if vertical { 70 } else { 20 }, dpi),
+            );
+            Some(fit(
+                [x - grip.0, y - grip.1, width, height],
+                work,
+                dpi,
+                false,
+            ))
+        }
+    }
+
+    pub(super) fn move_to_drop(&self, [x, y, width, height]: [i32; 4]) {
+        unsafe {
+            if IsZoomed(self.hwnd) != 0 {
+                ShowWindow(self.hwnd, SW_RESTORE);
+            }
+            SetWindowPos(
+                self.hwnd,
+                HWND_TOP,
+                x,
+                y,
+                width,
+                height,
+                SWP_SHOWWINDOW | SWP_NOOWNERZORDER,
+            );
+        }
     }
 
     pub(super) fn floating_bounds(&self) -> Option<[i32; 4]> {
@@ -926,6 +1078,7 @@ impl Frame {
                 private,
                 floating: floating::Sizing::new(floating),
                 view: RefCell::default(),
+                settings_panel: Cell::default(),
                 hover: Cell::default(),
                 transitions: transitions::Transitions::default(),
                 caption_hover: Cell::default(),
@@ -933,6 +1086,7 @@ impl Frame {
                 preview: preview::Preview::default(),
                 keyboard: keyboard::Navigation::default(),
                 press: Cell::default(),
+                drag_motion: Default::default(),
                 middle_press: Cell::default(),
                 wheel: wheel::Wheel::default(),
                 resize: resize::Resize::default(),
@@ -1018,6 +1172,8 @@ impl Frame {
             if theme_changed {
                 self.apply_theme(s);
             }
+            let repaint_page = theme_changed
+                || prev.is_some_and(|old| old.settings.new_tab_background != s.new_tab_background);
             let reactivated = self.host.show_on_activation.replace(false);
             if let Some(v) = prev {
                 if !theme_changed
@@ -1028,7 +1184,7 @@ impl Frame {
                     && v.matches_window(w)
                     && v.matches_site_mutes(s)
                 {
-                    return (v.layout.content, v.layout.second);
+                    return child_bounds(self.hwnd, &v.layout, dpi, self.fullscreen);
                 }
             }
             let view = Rc::new(Snapshot::new(w, s, geometry, prev));
@@ -1092,7 +1248,7 @@ impl Frame {
                 accessibility::properties_changed(self.hwnd, old, &view);
             }
             if let Some(old) =
-                unchanged_layout.filter(|_| !theme_changed && !reactivated && !previewed)
+                unchanged_layout.filter(|_| !repaint_page && !reactivated && !previewed)
             {
                 if !view.same_dormant_tab_tooltips(old, self.host.private) {
                     self.update_tips(&view, Some(old));
@@ -1106,7 +1262,7 @@ impl Frame {
             } else {
                 self.update_tips(&view, prev);
                 let damage = prev
-                    .filter(|_| !theme_changed && !reactivated && !previewed)
+                    .filter(|_| !repaint_page && !reactivated && !previewed)
                     .and_then(|old| view.toolbar_damage(old));
                 InvalidateRect(
                     self.hwnd,
@@ -1114,7 +1270,7 @@ impl Frame {
                     0,
                 );
             }
-            (view.layout.content, view.layout.second)
+            child_bounds(self.hwnd, &view.layout, dpi, self.fullscreen)
         }
     }
 
@@ -2084,8 +2240,7 @@ unsafe fn tab_drop_target(
     let Some(target) = host(dest) else {
         // An owned Astra popup can cover a strip but is not a tear-off target.
         let owner = GetAncestor(hit, GA_ROOTOWNER);
-        return (source_view.tab_order.len() > 1 && host(owner).is_none())
-            .then_some(TabDropTarget::Detach);
+        return (!source_view.geometry.3 && host(owner).is_none()).then_some(TabDropTarget::Detach);
     };
     if src.private != target.private || ScreenToClient(dest, &mut p) == 0 {
         return None;
@@ -2115,7 +2270,21 @@ unsafe fn tab_drop_target(
         }
     }
     let strip_pos = in_tab_strip(&view.layout, p).then_some(p);
-    (dest != hwnd || strip_pos.is_some()).then_some(TabDropTarget::Window(dest, view, strip_pos))
+    if dest == hwnd && strip_pos.is_none() {
+        // Give horizontal reordering a little slack. A deliberate pull
+        // across the toolbar must tear off even over our own WebView.
+        let slack = pixels(14, view.geometry.2);
+        let out = if view.settings.vertical {
+            p.x >= view.layout.content.left + slack
+        } else {
+            p.y >= view.layout.address.top + slack
+        };
+        if out {
+            return Some(TabDropTarget::Detach);
+        }
+        return Some(TabDropTarget::Window(dest, view, Some(p)));
+    }
+    Some(TabDropTarget::Window(dest, view, strip_pos))
 }
 
 fn marker_rect(view: &Snapshot, p: POINT, pinned: bool) -> Option<RECT> {
@@ -2154,6 +2323,10 @@ unsafe fn update_tab_drop_marker(next: Option<TabDropMarker>) {
 }
 
 unsafe fn clear_tab_drop_marker(hwnd: HWND) {
+    drag_preview::hide(hwnd);
+    if let Some(owner) = host(hwnd) {
+        owner.drag_motion.clear(hwnd);
+    }
     split_hint::hide(hwnd);
     if TAB_DROP_MARKER
         .with(Cell::get)
@@ -2182,8 +2355,43 @@ unsafe fn tab_drag_feedback(hwnd: HWND, src: &Host, view: &Snapshot, id: u64, p:
     } else {
         split_hint::hide(hwnd);
     }
+    if matches!(target, Some(TabDropTarget::Detach)) {
+        let mut screen = p;
+        if ClientToScreen(hwnd, &mut screen) != 0 {
+            if let Some(tab) = view.window.tabs.iter().find(|t| t.id == id) {
+                drag_preview::show(
+                    hwnd,
+                    screen,
+                    view.geometry.2,
+                    &page_title(tab),
+                    id,
+                    ui::theme::Theme::for_window(hwnd).dark,
+                );
+            }
+        }
+    } else {
+        drag_preview::hide(hwnd);
+    }
+    if let (Some(TabDropTarget::Window(dest, target, Some(at))), Some(press)) =
+        (&target, src.press.get())
+    {
+        if *dest == hwnd {
+            src.drag_motion.update(
+                hwnd,
+                view,
+                id,
+                press.start,
+                *at,
+                insertion_index(target, id, *at),
+            );
+        } else {
+            src.drag_motion.clear(hwnd);
+        }
+    } else {
+        src.drag_motion.clear(hwnd);
+    }
     let marker = match &target {
-        Some(TabDropTarget::Window(destination, target, Some(p))) => view
+        Some(TabDropTarget::Window(destination, target, Some(p))) if *destination != hwnd => view
             .window
             .tabs
             .iter()
@@ -2214,7 +2422,12 @@ unsafe fn drop_tab(hwnd: HWND, src: &Host, view: &Snapshot, id: u64, p: POINT) {
             active: view.window.active,
             on_left,
         }),
-        Some(TabDropTarget::Detach) => queue(Msg::Drag(wid, id, 0, 0)),
+        Some(TabDropTarget::Detach) => {
+            let mut screen = p;
+            if ClientToScreen(hwnd, &mut screen) != 0 {
+                queue(Msg::TearOff(wid, id, screen.x, screen.y));
+            }
+        }
         Some(TabDropTarget::Window(dest, target, strip_pos)) => {
             let index =
                 strip_pos.map_or(target.tab_order.len(), |p| insertion_index(&target, id, p));
@@ -2445,6 +2658,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         WM_TIMER if wp == preview::HOVER_TIMER => state.preview.show(hwnd, &state, &view),
         WM_TIMER if wp == transitions::TIMER => state.transitions.tick(hwnd, layout),
+        WM_TIMER if wp == drag_motion::TIMER => state.drag_motion.tick(hwnd),
         WM_TIMER if wp == resize::TIMER => {
             // Let the resize loop reuse its layout unless another callback holds it.
             drop(interim);
@@ -2503,6 +2717,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     .with(Cell::get)
                     .filter(|m| m.destination == hwnd)
                     .map(|m| m.rect),
+                state.drag_motion.offsets().as_ref(),
                 &state.address_paint,
             );
         }
@@ -2723,7 +2938,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 {
                     return DefWindowProcW(hwnd, msg, wp, lp);
                 }
-                let menu = tab_at(layout, at).map_or(Action::Menu, Action::TabMenu);
+                let menu = match layout.hit(at.x, at.y) {
+                    Some(Action::ToggleGroup(id)) => Action::EditGroup(id),
+                    _ => tab_at(layout, at).map_or(Action::Menu, Action::TabMenu),
+                };
                 queue(Msg::At(wid, menu, at.x, at.y));
             }
         }

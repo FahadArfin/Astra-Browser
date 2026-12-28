@@ -17,6 +17,7 @@ import sys
 import tempfile
 
 from features import FeatureRun, IDOK, LB_SETCURSEL, WM_COMMAND
+from site_information import click_site_action, site_panel
 from smoke import SmokeFailure, WM_GETTEXT, bind, loopback_fixture, win_error
 
 
@@ -67,7 +68,7 @@ class Notifications(FeatureRun):
         where = point.x | (point.y << 16)
         self.browser.post(self.frame, 0x0201, 1, where)
         self.browser.post(self.frame, 0x0202, 0, where)
-        self.choose("Site information", "Site permissions")
+        click_site_action(self, site_panel(self), "Site permissions")
         self.choose(f"Site permissions · {origin}", f"{label} · {previous}")
         if self.browser.state(self.frame)[1] != self.fixture.url(page):
             raise SmokeFailure("The active page changed before updating permission")

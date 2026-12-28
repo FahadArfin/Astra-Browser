@@ -7,16 +7,37 @@ use windows_sys::Win32::UI::{
     Input::KeyboardAndMouse::GetFocus,
 };
 
-pub(super) unsafe fn custom_draw(theme: Theme, button: HWND, data: LPARAM) -> Option<LRESULT> {
+const SWITCH_WIDTH: i32 = 36;
+const SWITCH_GAP: i32 = 12;
+const SWITCH_PAD: i32 = 2;
+
+/// Returns the physical width available for a preference switch's label.
+pub fn switch_label_width(row_width: i32, dpi: u32) -> i32 {
+    let dpi = if dpi == 0 { 96 } else { dpi };
+    (row_width - px(SWITCH_WIDTH, dpi) - px(SWITCH_GAP, dpi) - px(SWITCH_PAD, dpi)).max(0)
+}
+
+pub(super) unsafe fn custom_draw(
+    theme: Theme,
+    button: HWND,
+    data: LPARAM,
+    switches: bool,
+) -> Option<LRESULT> {
     let draw = &*(data as *const NMCUSTOMDRAW);
     if draw.dwDrawStage != CDDS_PREPAINT || draw.hdc.is_null() {
         return None;
     }
     let style = GetWindowLongW(button, GWL_STYLE) as u32;
-    if style & (BS_BITMAP | BS_ICON | BS_MULTILINE | BS_PUSHLIKE) as u32 != 0 {
+    let kind = (style & BS_TYPEMASK as u32) as i32;
+    let scale = dpi(button);
+    let switch_row = switches && kind == BS_AUTOCHECKBOX;
+    let label_width = switch_label_width(draw.rc.right - draw.rc.left, scale);
+    if style & (BS_BITMAP | BS_ICON | BS_PUSHLIKE) as u32 != 0
+        || (!switch_row && style & BS_MULTILINE as u32 != 0)
+        || (switch_row && label_width == 0)
+    {
         return None;
     }
-    let kind = (style & BS_TYPEMASK as u32) as i32;
     let command = matches!(kind, BS_COMMANDLINK | BS_DEFCOMMANDLINK);
     let push = command || matches!(kind, BS_PUSHBUTTON | BS_DEFPUSHBUTTON);
     let check = matches!(
@@ -34,7 +55,6 @@ pub(super) unsafe fn custom_draw(theme: Theme, button: HWND, data: LPARAM) -> Op
         return None;
     }
     let mut rect = draw.rc;
-    let scale = dpi(button);
     let state = SendMessageW(button, BM_GETSTATE, 0, 0) as u32;
     let ui_state = SendMessageW(button, WM_QUERYUISTATE, 0, 0) as u32;
     let enabled = IsWindowEnabled(button) != 0;
@@ -43,7 +63,11 @@ pub(super) unsafe fn custom_draw(theme: Theme, button: HWND, data: LPARAM) -> Op
     let focused = enabled && GetFocus() == button && ui_state & UISF_HIDEFOCUS == 0;
     let primary = matches!(kind, BS_DEFPUSHBUTTON | BS_DEFCOMMANDLINK) && enabled;
     let rtl = GetWindowLongW(button, GWL_EXSTYLE) as u32 & WS_EX_RTLREADING != 0;
-    let mut text_flags = DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS;
+    let mut text_flags = if switch_row {
+        DT_WORDBREAK
+    } else {
+        DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS
+    };
     if ui_state & UISF_HIDEACCEL != 0 {
         text_flags |= DT_HIDEPREFIX;
     }
@@ -71,38 +95,58 @@ pub(super) unsafe fn custom_draw(theme: Theme, button: HWND, data: LPARAM) -> Op
             DT_CENTER
         };
     } else {
-        let glyph_right = style & BS_LEFTTEXT as u32 != 0;
-        let size = px(16, scale).min(rect.bottom - rect.top).max(1);
-        let padding = px(2, scale);
-        let left = if glyph_right {
-            rect.right - size - padding
-        } else {
-            rect.left + padding
-        };
-        let top = rect.top + (rect.bottom - rect.top - size) / 2;
-        let glyph = RECT {
-            left,
-            top,
-            right: left + size,
-            bottom: top + size,
-        };
-        if hot {
-            rounded(dc, rect, theme.hover, px(4, scale).max(1));
-        }
         let value = SendMessageW(button, BM_GETCHECK, 0, 0) as u32;
-        check_glyph(dc, glyph, scale, theme, enabled, pressed, radio, value);
-        let gap = px(8, scale);
-        if glyph_right {
-            rect.right = glyph.left - gap;
-            text_flags |= DT_RIGHT;
+        let row_color = if switch_row && pressed {
+            background
+        } else if hot {
+            theme.hover
         } else {
-            rect.left = glyph.right + gap;
+            theme.surface
+        };
+        if row_color != theme.surface {
+            rounded(dc, rect, row_color, px(4, scale).max(1));
+        }
+        if switch_row {
+            switch_glyph(
+                dc,
+                rect,
+                scale,
+                theme,
+                enabled,
+                pressed,
+                value != BST_UNCHECKED,
+            );
+            rect.right = rect.left + label_width;
+        } else {
+            let glyph_right = style & BS_LEFTTEXT as u32 != 0;
+            let size = px(16, scale).min(rect.bottom - rect.top).max(1);
+            let padding = px(2, scale);
+            let left = if glyph_right {
+                rect.right - size - padding
+            } else {
+                rect.left + padding
+            };
+            let top = rect.top + (rect.bottom - rect.top - size) / 2;
+            let glyph = RECT {
+                left,
+                top,
+                right: left + size,
+                bottom: top + size,
+            };
+            check_glyph(dc, glyph, scale, theme, enabled, pressed, radio, value);
+            let gap = px(8, scale);
+            if glyph_right {
+                rect.right = glyph.left - gap;
+                text_flags |= DT_RIGHT;
+            } else {
+                rect.left = glyph.right + gap;
+            }
         }
         if focused {
             let focus = inset(draw.rc, 0, 1);
             // Use the native focus cue, honoring the system focus metrics.
             SetTextColor(dc, theme.text);
-            SetBkColor(dc, if hot { theme.hover } else { theme.surface });
+            SetBkColor(dc, row_color);
             DrawFocusRect(dc, &focus);
         }
     }
@@ -126,6 +170,18 @@ pub(super) unsafe fn custom_draw(theme: Theme, button: HWND, data: LPARAM) -> Op
             ui_state & UISF_HIDEACCEL != 0,
         );
     } else if count > 0 {
+        if switch_row {
+            let mut measured = rect;
+            DrawTextW(
+                dc,
+                units.as_ptr(),
+                count,
+                &mut measured,
+                text_flags | DT_CALCRECT,
+            );
+            rect.top += ((rect.bottom - measured.bottom) / 2).max(0);
+            text_flags |= DT_WORD_ELLIPSIS;
+        }
         DrawTextW(dc, units.as_ptr(), count, &mut rect, text_flags);
     }
     RestoreDC(dc, saved);
@@ -244,6 +300,52 @@ fn colors(
         );
     }
     (theme.field, theme.text, theme.edge)
+}
+
+unsafe fn switch_glyph(
+    dc: HDC,
+    row: RECT,
+    dpi: u32,
+    theme: Theme,
+    enabled: bool,
+    pressed: bool,
+    checked: bool,
+) {
+    let right = row.right - px(SWITCH_PAD, dpi);
+    let height = px(20, dpi).min(row.bottom - row.top);
+    let top = row.top + (row.bottom - row.top - height) / 2;
+    let track = RECT {
+        left: right - px(SWITCH_WIDTH, dpi),
+        top,
+        right,
+        bottom: top + height,
+    };
+    let (background, thumb, edge) = if !enabled {
+        let background = if checked {
+            mix(theme.field, theme.primary, 18)
+        } else {
+            theme.field
+        };
+        (
+            background,
+            mix(theme.muted, theme.surface, 32),
+            mix(theme.edge, theme.muted, 15),
+        )
+    } else if checked {
+        colors(theme, true, true, false, pressed)
+    } else {
+        (theme.field, theme.muted, mix(theme.edge, theme.text, 38))
+    };
+    rounded_border(dc, track, dpi, background, edge, 10);
+
+    let mut knob = inset(track, px(3, dpi), px(3, dpi));
+    let diameter = knob.bottom - knob.top;
+    if checked {
+        knob.left = knob.right - diameter;
+    } else {
+        knob.right = knob.left + diameter;
+    }
+    rounded(dc, knob, thumb, (diameter + 1) / 2);
 }
 
 #[allow(clippy::too_many_arguments)]

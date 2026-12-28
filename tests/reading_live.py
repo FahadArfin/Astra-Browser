@@ -14,7 +14,8 @@ import threading
 import time
 
 from isolated_checks import check_desktop
-from performance_settings import CB_ERR, CB_SELECTSTRING, SETTINGS_TITLE, START_FRESH, SettingsBrowser
+from performance_settings import CB_ERR, CB_SELECTSTRING, START_FRESH, SettingsBrowser
+from settings_tab import notify_combo_changed, settings_status
 from smoke import FixtureHandler, FixtureServer, Smoke, SmokeFailure, WM_CLOSE, bind
 from wheel_live import IsolatedWheel
 from wizard import (
@@ -116,14 +117,15 @@ class ReadingBrowser(SettingsBrowser):
         self.wait("the dialog to close", lambda: not self.owns(dialog))
 
     def set_website_appearance(self, isolated, label):
-        self.menu_command("s")
-        dialog = self.dialog(SETTINGS_TITLE)
+        dialog = self.open_settings("Appearance")
         isolated.window_thread(self, dialog)
         combo = self.control(dialog, PAGE_THEME)
         if self.send(combo, CB_SELECTSTRING, CB_ERR, ctypes.create_unicode_buffer(label)) == CB_ERR:
             raise SmokeFailure(f"Missing website appearance option {label!r}")
         assert_equal(self.mode(combo), label, "Selected website appearance")
-        self.close_dialog(dialog)
+        notify_combo_changed(self, dialog, combo, PAGE_THEME)
+        self.wait("website appearance to apply live", lambda: settings_status(self, dialog) == "Changes saved")
+        self.close_settings(dialog)
 
     def save_path(self, dialog, path):
         def filename_edit():

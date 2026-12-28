@@ -1,4 +1,4 @@
-"""Check the owned native Settings dialog across existing Windows display scales."""
+"""Check the native Settings tab across existing Windows display scales."""
 
 import argparse
 import ctypes
@@ -14,15 +14,16 @@ from frame_effects_live import physical_pixels
 from isolated_checks import check_desktop
 from monitor_dpi_live import PER_MONITOR_V2, reference_dpis
 from performance_settings import START_FRESH
+from settings_tab import RESET_EDITS, SAVE_CHANGES, SETTINGS_SEARCH, discard_settings
 from smoke import Smoke, SmokeFailure, WM_CLOSE, bind, loopback_fixture, win_error
 from wheel_live import IsolatedWheel
 from wizard import assert_equal, disposable_workspace
 
 
-GW_OWNER = 4
-BM_CLICK = 0x00F5
 PLACEMENT_FLAGS = 0x0015  # SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
-CONTROLS = {"tabs": 100, "mica": 112, "save": 1, "cancel": 2}
+FRAME_WIDTH_DIP, FRAME_HEIGHT_DIP = 980, 690
+DEFAULT_ZOOM = 117
+CONTROLS = {"category": 700, "search": SETTINGS_SEARCH, "mica": 112, "save": SAVE_CHANGES, "reset": RESET_EDITS}
 
 
 def monitor_bounds(user):
@@ -49,8 +50,7 @@ def dimensions(sample):
 
 def has_scaled(baseline, sample):
     scale = sample["dpi"] / baseline["dpi"]
-    # Native dialog units use rounded font metrics. Positions and sizes can
-    # differ by more than a pixel from an exact DPI ratio.
+    # Frame chrome and individual control rectangles round independently.
     comparable = zip(dimensions(baseline), dimensions(sample), strict=True)
     if any(abs(after - before * scale) > max(3, before * scale * 0.12) for before, after in comparable):
         return False
@@ -58,7 +58,7 @@ def has_scaled(baseline, sample):
     # covers a small difference between monitor scales.
     for before, after in (
         (baseline["client_size"], sample["client_size"]),
-        (baseline["controls"]["tabs"][2:], sample["controls"]["tabs"][2:]),
+        (baseline["controls"]["category"][2:], sample["controls"]["category"][2:]),
     ):
         changes = [(new - old) * (scale - 1) for old, new in zip(before, after, strict=True)]
         if max(changes) <= 0 or min(changes) < 0:
@@ -71,27 +71,26 @@ def has_returned(baseline, sample):
                for before, after in zip(dimensions(baseline), dimensions(sample), strict=True))
 
 
-class ModalProbe:
+class SettingsProbe:
     def __init__(self, browser, isolated, frame, dialog):
         self.browser, self.isolated, self.frame, self.dialog = browser, isolated, frame, dialog
         self.controls = {name: browser.control(dialog, identifier) for name, identifier in CONTROLS.items()}
         user = isolated.user
-        self.owner = bind(user, "GetWindow", w.HWND, w.HWND, w.UINT)
         self.monitor = bind(user, "MonitorFromWindow", w.HANDLE, w.HWND, w.DWORD)
         self.dpi = bind(user, "GetDpiForWindow", w.UINT, w.HWND)
         self.context = bind(user, "GetWindowDpiAwarenessContext", w.HANDLE, w.HWND)
         self.contexts_equal = bind(user, "AreDpiAwarenessContextsEqual", w.BOOL, w.HANDLE, w.HANDLE)
         self.place = bind(user, "SetWindowPos", w.BOOL, w.HWND, w.HWND, ctypes.c_int, ctypes.c_int,
                           ctypes.c_int, ctypes.c_int, w.UINT)
-        self.require_modal()
+        self.require_native_tab()
 
-    def require_modal(self):
+    def require_native_tab(self):
         self.browser.require_owned(self.dialog)
         self.browser.require_owned(self.frame)
-        if self.owner(self.dialog, GW_OWNER) != self.frame or self.browser.is_enabled(self.frame):
-            raise SmokeFailure("The Settings dialog lost its modal ownership of the Astra frame")
+        if self.browser.get_parent(self.dialog) != self.frame or not self.browser.is_enabled(self.frame):
+            raise SmokeFailure("The Settings tab must be a child of an enabled Astra frame")
         if not self.contexts_equal(self.context(self.dialog), PER_MONITOR_V2):
-            raise SmokeFailure("The Settings dialog is not per-monitor V2 aware")
+            raise SmokeFailure("The Settings tab is not per-monitor V2 aware")
 
     def bounds(self, hwnd):
         self.browser.require_owned(hwnd)
@@ -101,13 +100,13 @@ class ModalProbe:
         return rect.left, rect.top, rect.right, rect.bottom
 
     def move(self, x, y):
-        self.require_modal()
-        if not self.place(self.dialog, None, x, y, 0, 0, PLACEMENT_FLAGS):
-            raise win_error("SetWindowPos for owned Settings dialog")
+        self.require_native_tab()
+        if not self.place(self.frame, None, x, y, 0, 0, PLACEMENT_FLAGS):
+            raise win_error("SetWindowPos for the Astra frame containing Settings")
 
     def center_on(self, monitor):
         left, top, right, bottom = monitor
-        x, y, end_x, end_y = self.bounds(self.dialog)
+        x, y, end_x, end_y = self.bounds(self.frame)
         self.move((left + right - (end_x - x)) // 2, (top + bottom - (end_y - y)) // 2)
 
     def wait_for(self, monitor, dpi, row, accept):
@@ -115,11 +114,12 @@ class ModalProbe:
 
         def sample():
             nonlocal previous
-            self.require_modal()
+            self.require_native_tab()
             current = row["last_observed"] = {
                 "on_monitor": self.monitor(self.dialog, 0) == monitor,
                 "dpi": self.dpi(self.dialog),
                 "window_rect": self.bounds(self.dialog),
+                "frame_rect": self.bounds(self.frame),
             }
             if not current["on_monitor"] or current["dpi"] != dpi:
                 previous = None
@@ -137,13 +137,15 @@ class ModalProbe:
         area = w.RECT()
         origin = w.POINT()
         if not self.isolated.client_rect(self.dialog, ctypes.byref(area)):
-            raise win_error("GetClientRect for Settings dialog")
+            raise win_error("GetClientRect for the Settings tab")
         if not self.isolated.to_screen(self.dialog, ctypes.byref(origin)):
-            raise win_error("ClientToScreen for Settings dialog")
+            raise win_error("ClientToScreen for the Settings tab")
         width, height = area.right, area.bottom
         sample["client_size"] = (width, height)
         sample["controls"] = controls = {}
-        usable = width > 0 and height > 0
+        frame_left, frame_top, frame_right, frame_bottom = sample["frame_rect"]
+        usable = (frame_left <= origin.x < origin.x + width <= frame_right
+                  and frame_top <= origin.y < origin.y + height <= frame_bottom)
         for name, hwnd in self.controls.items():
             left, top, right, bottom = self.bounds(hwnd)
             controls[name] = (left - origin.x, top - origin.y, right - left, bottom - top)
@@ -152,9 +154,8 @@ class ModalProbe:
                 and origin.x <= left < right <= origin.x + width
                 and origin.y <= top < bottom <= origin.y + height
             )
-            if name in ("save", "cancel"):
-                center = w.POINT((left + right) // 2, (top + bottom) // 2)
-                usable &= self.isolated.child_at_screen_point(self.dialog, center) == hwnd
+            center = w.POINT((left + right) // 2, (top + bottom) // 2)
+            usable &= self.isolated.child_at_screen_point(self.dialog, center) == hwnd
         sample["controls_usable"] = usable
 
 
@@ -165,13 +166,22 @@ def exercise(smoke, browser, isolated, report):
     (frame,) = smoke.wait("one owned Astra frame", lambda: smoke.window_count(1))
     isolated.window_thread(browser, frame)
     smoke.blank_tab(frame)
+    dpi_for = bind(isolated.user, "GetDpiForWindow", w.UINT, w.HWND)
+    place = bind(isolated.user, "SetWindowPos", w.BOOL, w.HWND, w.HWND, ctypes.c_int, ctypes.c_int,
+                 ctypes.c_int, ctypes.c_int, w.UINT)
+    frame_dpi = dpi_for(frame)
+    if not frame_dpi or not place(frame, None, 0, 0, round(FRAME_WIDTH_DIP * frame_dpi / 96),
+                                  round(FRAME_HEIGHT_DIP * frame_dpi / 96), 0x0016):
+        raise win_error("SetWindowPos for the reference frame size")
     dialog = browser.settings(isolated)
-    probe = ModalProbe(browser, isolated, frame, dialog)
+    saved_zoom = browser.edit_text(browser.control(dialog, DEFAULT_ZOOM))
+    browser.set_edit(dialog, DEFAULT_ZOOM, str(int(saved_zoom) + 10), "default zoom draft")
+    probe = SettingsProbe(browser, isolated, frame, dialog)
     bounds = monitor_bounds(isolated.user)
     references = reference_dpis(isolated.user, bounds)
     origin = probe.monitor(dialog, 0)
     if origin not in references:
-        raise SmokeFailure("The Settings dialog monitor is missing from the independent Windows enumeration")
+        raise SmokeFailure("The Settings tab monitor is missing from the independent Windows enumeration")
     report["monitors"] = [
         {"rect": rect, "effective_dpi": references[monitor], "origin": monitor == origin}
         for monitor, rect in bounds.items()
@@ -179,7 +189,7 @@ def exercise(smoke, browser, isolated, report):
     origin_dpi = references[origin]
     report["initial"] = {}
     baseline = probe.wait_for(origin, origin_dpi, report["initial"], lambda _sample: True)
-    origin_position = baseline["window_rect"][:2]
+    origin_position = baseline["frame_rect"][:2]
     report["moves"] = moves = []
     for monitor, rect in bounds.items():
         dpi = references[monitor]
@@ -194,10 +204,10 @@ def exercise(smoke, browser, isolated, report):
         probe.wait_for(origin, origin_dpi, returned, lambda sample: has_returned(baseline, sample))
     if monitor_bounds(isolated.user) != bounds or reference_dpis(isolated.user, bounds) != references:
         raise SmokeFailure("Windows display topology or effective DPI changed while measuring Settings")
-    browser.post(probe.controls["cancel"], BM_CLICK)
-    browser.wait("Settings Cancel to close the dialog and re-enable the owner",
-                 lambda: not browser.owns(dialog) and bool(browser.is_enabled(frame)))
-    report["canceled"] = True
+    discard_settings(browser, browser.wait, dialog)
+    assert_equal(browser.edit_text(browser.control(dialog, DEFAULT_ZOOM)), saved_zoom, "Default zoom after Reset edits")
+    browser.close_settings(dialog)
+    report["reset_and_closed"] = True
     browser.post(frame, WM_CLOSE)
     assert_equal(browser.process.wait(timeout=browser.timeout), 0, "Astra clean exit")
     if not moves:
@@ -223,7 +233,7 @@ def main():
         "executable": str(args.exe),
         "sha256": checksum,
         "status": "failed",
-        "scope": "Native Settings dialog and child HWNDs on a non-input desktop with programmatic monitor moves.",
+        "scope": "Native Settings tab and child HWNDs on a non-input desktop, moving the Astra frame between monitors.",
     }
     try:
         with physical_pixels(), disposable_workspace() as workspace, loopback_fixture() as server:

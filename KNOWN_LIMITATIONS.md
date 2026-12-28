@@ -1,4 +1,4 @@
-# Astra 0.1.21 evaluation limits
+# Astra 0.1.22 evaluation limits
 
 Astra uses WebView2 for normal tabs and its built-in lightweight player. The separate WebRust2 MSE package uses Servo and GStreamer. The optional Gecko launcher uses an installed Firefox. The stock Servo preview is a fourth option. Each has a separate graphics path. Playback quality and availability depend on the provider, stream and device.
 
@@ -6,7 +6,7 @@ Astra can browse the web and recover local workspaces. Keep your primary browser
 
 ## Experimental WebRust2
 
-Astra 0.1.21 pins the optional WebRust2 MSE 0.1.8 release. Install it in a fresh folder with its matching runtime. WebRust2 MSE 0.1.2 fixed excess GStreamer sample retention. Version 0.1.8 skips eligible media replay copies during focused playback and can sample D3D11 converter textures directly in ANGLE. Hardware color conversion, ANGLE composition and Windows display composition still require GPU work. Active transfers, cache metadata and other player allocations are outside the cache budget. Short playback checks cannot establish the memory cost of a long session. [WebRust2 MSE 0.1.8](https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.8)
+Astra 0.1.22 pins the optional WebRust2 MSE 0.1.8 release. Install it in a fresh folder with its matching runtime. WebRust2 MSE 0.1.2 fixed excess GStreamer sample retention. Version 0.1.8 skips eligible media replay copies during focused playback and can sample D3D11 converter textures directly in ANGLE. Hardware color conversion, ANGLE composition and Windows display composition still require GPU work. Active transfers, cache metadata and other player allocations are outside the cache budget. Short playback checks cannot establish the memory cost of a long session. [WebRust2 MSE 0.1.8](https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.8)
 
 The default Servo launches run with your Windows user permissions. Astra also offers an experimental `--webrust2-mse-sandboxed` launch for the pinned MSE player. A public document rendered inside its Windows AppContainer. Streaming under these restrictions still needs verification. The AppContainer restricts the player as a whole and provides no process separation between sites. Use public test content only. A Windows job can manage process lifetime but provides no website isolation. Neither Servo host inherits WebView2 permission controls, extensions, logins or profile state. Direct launch starts a separate session. The starting URL is visible to local processes. Normal browser protections do not apply to later requests in Servo. Abnormal termination may leave temporary files.
 
@@ -21,6 +21,8 @@ This experimental preference changes the next WebView2 startup for the entire pr
 An embedded video may require a click, display ads, choose a different rendition or be unavailable. Login state, playlist continuity, chat, time offsets and the full page history may be lost when switching. Use Ctrl+Shift+K to reopen the regular page. The standard diagnostics can show frame progression without the embedded decoder name. Developer tests can inspect the frame separately in disposable profiles. Native automatic floating and picture-in-picture may be unavailable for cross-origin content.
 
 ## Before using real accounts
+
+- **Save unsent work before closing a tab, window or group.** A direct close releases its web controller. A website may have no chance to ask for confirmation. Reopening a tab restores its address and may restore its scroll position. A form draft or an editor session can be lost. Astra still checks for active downloads and reports session-save failures.
 
 - Windows and the installed Evergreen runtime provide the web platform, renderer sandbox and certificate handling. Astra's host and browser broker run with the launching user's rights. Enterprise policy and the actual sandbox configuration have not been exhaustively validated. WebView2 sends required diagnostics and reputation checks to Microsoft. Astra adds no analytics service.
 - Astra profiles store ordinary SQLite records and recovery snapshots. Known credential fields are filtered from native saved URLs, but arbitrary URLs, page titles, exports, engine storage, logs or screenshots can still contain sensitive data. Private browsing uses isolated folders and cleans up after normal exit. A crash or file lock can leave data behind. Use a protected, local, unsynced profile path. Read [what data is kept](SECURITY.md).

@@ -126,16 +126,22 @@ class FrameProbe:
             raise SmokeFailure(f"Native minimum tracking size {minimum} exceeds the compact frame {size}")
 
         original = title.bounds(self.frame)
+        result["restored_client_bounds"] = title.client_bounds()
+        assert_equal(result["restored_client_bounds"], original, "Restored client bounds")
+        result["resize_hits"] = title.resize_hits()
 
         def compact_layout():
-            left, top, right, bottom = title.bounds(self.frame)
+            bounds = title.bounds(self.frame)
+            left, top, right, bottom = bounds
             if (right - left, bottom - top) != size:
                 return None
-            width = title.client_width()
+            client = title.client_bounds()
+            if client != bounds:
+                return None
+            width = right - left
             y = title.px(20)
-            # The 60 epx inset lies inside the narrow and standard maximize targets.
-            maximize = title.hit(title.screen_point(width - title.px(60), y))
-            if maximize != HTMAXBUTTON:
+            caption_hits = {name: title.hit(point) for name, point in title.buttons().items()}
+            if caption_hits != BUTTON_HITS:
                 return None
             drag = next((x for x in range(width - title.px(200), width - title.px(140), title.px(4))
                          if title.hit(title.screen_point(x, y)) == HTCAPTION), None)
@@ -147,7 +153,10 @@ class FrameProbe:
             return {
                 "size_px": size,
                 "client_width_px": width,
-                "maximize_hit": maximize,
+                "client_bounds": client,
+                "maximize_hit": caption_hits["maximize"],
+                "caption_hits": caption_hits,
+                "resize_hits": title.resize_hits(),
                 "drag_hit_x_px": drag,
                 "address_width_px": address["width"],
                 "address_hit": title.verify_address(self.edit),
@@ -214,7 +223,7 @@ class FrameProbe:
         def mica(on):
             dialog = self.browser.settings(self.isolated)
             self.browser.set_checkbox(dialog, MICA_CONTROL, on)
-            self.browser.save(dialog)
+            self.browser.close_settings(dialog)
 
         self.dwm_check("corner_preference", DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, (
             ("fullscreen", lambda: fullscreen(True), DWMWCP_DONOTROUND),
@@ -242,8 +251,7 @@ class FrameProbe:
             dialog = self.browser.settings(self.isolated)
             checked = self.browser.checkbox_state(self.browser.control(dialog, MICA_CONTROL))
             assert_equal(checked, True, "Saved Mica setting under a Windows contrast theme")
-            self.browser.post(dialog, WM_CLOSE)
-            self.browser.wait("Astra Settings to close", lambda: not self.browser.owns(dialog))
+            self.browser.close_settings(dialog)
             sample = capture_appearance(self.smoke, self.title, self.edit,
                                         "mica-contrast-fallback", "contrast", windows)
             fallback.update(mica_enabled=checked, caption_gap_rgb=sample["caption_gap_rgb"],
@@ -397,12 +405,11 @@ class FrameProbe:
                 if observed["edit_height"] != self.title.px(22):
                     return None
                 if settled:
-                    # These insets intersect the 36- and 46-DIP caption buttons.
-                    width = self.title.client_width()
-                    observed["caption_hits"] = {
-                        name: self.title.hit(self.title.screen_point(width - self.title.px(inset), self.title.px(20)))
-                        for name, inset in zip(BUTTON_HITS, (18, 60, 100), strict=True)
-                    }
+                    observed["client_rect"] = self.title.client_bounds()
+                    if observed["client_rect"] != observed["window_rect"]:
+                        return None
+                    observed["caption_hits"] = {name: self.title.hit(point)
+                                                for name, point in self.title.buttons().items()}
                     if observed["caption_hits"] != BUTTON_HITS:
                         return None
                     observed["address_hit"] = self.title.verify_address(self.edit)
@@ -749,7 +756,8 @@ def main():
         checksum = hashlib.file_digest(executable, "sha256").hexdigest()
     report = {"executable": str(args.exe), "sha256": checksum, "status": "failed",
               "scope": "Owned frame and loopback pages on a non-input desktop. Snap hit testing at regular "
-                       "and compact sizes, native minimum tracking size, DWM preference readback, physical DPI, "
+                       "and compact sizes, full restored client coverage, native minimum tracking size, "
+                       "DWM preference readback, physical DPI, "
                        "native resize, split viewports and sampled paint colors. On a move to a different DPI, "
                        "sample the New tab and Astra menu icons. Shell flyout presentation, composited outer "
                        "corners, desktop material appearance and compositor frame pacing are unverified."}

@@ -219,8 +219,8 @@ class DownloadRestart(Transfers):
             raise SmokeFailure("Expected exactly one initial and one fresh attachment request")
 
     def finish_restarted_session(self, frame, controls):
-        # The exact fresh file has already been checked and removed. The shell
-        # can still request an edit review or briefly retain download activity.
+        # The fresh file has been checked and removed. Transfer activity can
+        # briefly remain while WebView2 publishes its final status.
         self.browser.post(frame, WM_CLOSE)
         deadline = time.monotonic() + self.args.timeout
         reviewed = set()
@@ -235,9 +235,7 @@ class DownloadRestart(Transfers):
                     key = (dialog, title)
                     if key in reviewed:
                         continue
-                    if title == "Close pages?":
-                        self.browser.post(dialog, WM_COMMAND, IDOK)
-                    elif title == "Closing may interrupt downloads":
+                    if title == "Closing may interrupt downloads":
                         self.check_attachment_counts()
                         controls.select_row(dialog, CLOSE_ANYWAY)
                     else:

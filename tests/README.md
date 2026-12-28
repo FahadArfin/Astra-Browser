@@ -77,7 +77,21 @@ The default Edge job verifies three regular tabs and two selected preferences in
 
 Enable `verify_display` for high contrast, motion and display scaling. Enable `verify_desktop_extras` for cross-process drag and drop, Japanese input, NVDA, a temporary URL handler and a synthetic login on a loopback page. Each extra runs in a separate guest. The candidate submits the synthetic login with trusted input, accepts the WebView2 Save prompt and checks for matching autofill after a broker restart. The fixture turns saving off, verifies the existing login still works, removes saved passwords and checks that both fields stay empty after another restart. These checks must stay on the disposable runners. A missing system feature or a fixture that never reaches the intended interaction leaves that outcome unverified.
 
-## Native WebRust2 MSE playback in Astra 0.1.21
+## Native Settings and toolbar checks
+
+Use distinct empty output paths for each run. These checks use disposable profiles on private desktops. Keep generated captures and per-run output local.
+
+```powershell
+$exe = 'target/release/astra.exe'
+python -B tests/surfaces_live.py --exe $exe --out out/surfaces
+python -B tests/toolbar_flyout_live.py --exe $exe --out out/flyouts
+python -B tests/frame_edges_live.py --exe $exe --out out/edges
+python -B tests/isolated_checks.py --exe $exe --out out/ui --seconds 45 appearance_live performance_settings tabs_live closing origin_security_live
+```
+
+The gallery captures both themes, the six Settings sections, narrow and restored layouts, and the direct Settings launch. The Appearance run checks accent selection, the wallpaper preview and the saved result after a restart. The toolbar check samples window bounds, opacity, hit regions and dismissal with Windows motion preferences intact. The frame check inspects the owned window edges in regular and private sessions.
+
+## Native WebRust2 MSE playback in Astra 0.1.22
 
 Install the [matching MSE release](https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.8) beside the exact Astra executable. Use only public content in this experimental, unsandboxed host. Run the two network checks separately and use fresh output directories. A private desktop isolates window input. It leaves the real graphics and media paths active.
 

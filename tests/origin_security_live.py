@@ -3,6 +3,7 @@
 import argparse
 import base64
 import ctypes
+from ctypes import wintypes
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -23,15 +24,19 @@ from secure_navigation_live import (
     CERTIFICATE_TITLE, FAILED_CUE, PAGE_TITLE, UPGRADE_ADDRESS, ProxyHandler,
     fixture, server_context,
 )
+from site_information import (
+    COOKIES_AND_SITE_DATA, MORE_SITE_INFORMATION, SITE_INFORMATION, click_site_action,
+    named_controls, open_blocked_certificate_action, open_site_subpanel, site_buttons, site_panel,
+)
 from smoke import Browser, SmokeFailure, VK_CONTROL
 from tabs_live import bounds
 
 
-SITE_INFORMATION = "Site information"
 CONNECTION = "Connection information"
 VIEW_CERTIFICATE = "View server certificate"
 HTTP_CUE = "HTTP is unencrypted. Avoid entering passwords or payment details."
 HTTP_STATUS = "Unencrypted HTTP. Avoid entering sensitive information."
+HTTP_SUMMARY = "HTTP · Connection is unencrypted"
 ENCODED_CUE = "Check the spelling of this encoded domain before sharing information."
 ENCODED_HOST = "xn--caf-dma.test"
 ENCODED_REQUEST = "/encoded?marker=local"
@@ -160,27 +165,37 @@ class OriginSecurity(OriginRun):
                 for child in client.children():
                     if client.integer(13, "accRole", child) != ROLE_PUSH_BUTTON:
                         continue
-                    if (client.name(child) == "Site information"
+                    if (client.name(child) == SITE_INFORMATION
                             and client.string(12, "accDescription", child).splitlines() == list(expected_lines)):
                         matches.append(child)
                 if not matches:
                     return None
                 require(len(matches) == 1, "Expected one native origin indicator")
                 child = matches[0]
-                _, _, width, height = bounds(client, child)
+                left, top, width, height = bounds(client, child)
                 require(width > 0 and height > 0, "Native origin indicator has no visible bounds")
                 if invoke:
                     client.invoke(child)
-                return {"label": list(expected_lines), "bounds_size": [width, height]}
+                return {"label": list(expected_lines), "bounds_size": [width, height],
+                        "bounds": [left, top, width, height]}
 
         return self.wait(f"the native indicator for {expected_lines[-1]}", read)
 
-    def connection_dialog(self, site, origin):
-        self.select_row(site, f"{CONNECTION} · {origin}")
+    def connection_dialog(self, site):
+        click_site_action(self, site, "Connection details")
         dialog = self.dialog(CONNECTION)
         lines = self.detail(dialog).splitlines()
         self.close_dialog(dialog)
         return lines
+
+    def site_actions(self, site):
+        main_actions = site_buttons(self, site)
+        more = open_site_subpanel(self, site, "More", MORE_SITE_INFORMATION)
+        more_actions = site_buttons(self, more)
+        site = open_site_subpanel(self, more, "Back", SITE_INFORMATION)
+        require(site_buttons(self, site) == main_actions,
+                "Back did not restore the original Site information actions")
+        return site, main_actions, more_actions
 
     def http(self, request, address, origin, event, *additional_cues):
         server = self.fixture
@@ -190,14 +205,31 @@ class OriginSecurity(OriginRun):
                   server.count(event) > before and
                   self.browser.state(self.frame) == (f"{PAGE_TITLE} — Astra", address))
         indicator = self.indicator(HTTP_CUE, *additional_cues, origin, invoke=True)
-        site = self.dialog(SITE_INFORMATION)
-        _, rows = self.list_rows(site)
-        require(VIEW_CERTIFICATE not in rows and CERTIFICATE_TITLE not in rows,
+        site = site_panel(self)
+        rect = wintypes.RECT()
+        left, top, width, height = indicator["bounds"]
+
+        def anchored():
+            require(self.native.window_rect(site, ctypes.byref(rect)), "The Site information flyout has no bounds")
+            gap = max(rect.top - (top + height), top - rect.bottom)
+            return rect.left < left + width and left < rect.right and 0 < gap <= height
+
+        self.wait("the Site information flyout to clear its toolbar button", anchored)
+        summary = [name for _, name in named_controls(self, site, "Static")]
+        require(origin in summary and HTTP_SUMMARY in summary,
+                "The Site information flyout did not show the exact HTTP origin and warning")
+        site, main_actions, more_actions = self.site_actions(site)
+        expected_actions = ["Close", "Connection details", "Site permissions", COOKIES_AND_SITE_DATA, "More"]
+        require(sorted(main_actions) == sorted(expected_actions),
+                f"Unexpected HTTP Site information actions: {main_actions!r}")
+        require(VIEW_CERTIFICATE not in more_actions and CERTIFICATE_TITLE not in more_actions,
                 "The plain HTTP site listed a certificate or a stale blocked request")
-        details = self.connection_dialog(site, origin)
+        details = self.connection_dialog(site)
         require(details == [origin, "", HTTP_STATUS],
                 f"Unexpected native HTTP connection details: {details!r}")
         return {"indicator": indicator, "connection_information": details,
+                "flyout_bounds": [rect.left, rect.top, rect.right, rect.bottom],
+                "flyout_actions": main_actions, "more_actions": more_actions,
                 "http_requests": server.count(event) - before}
 
     def embedded_origin(self):
@@ -212,7 +244,7 @@ class OriginSecurity(OriginRun):
         state = self.browser.state(self.frame)
         require(state == (title, address), "The native address did not retain the top-level page")
         indicator = self.indicator(HTTP_CUE, server.http, invoke=True)
-        details = self.connection_dialog(self.dialog(SITE_INFORMATION), server.http)
+        details = self.connection_dialog(site_panel(self))
         require(details == [server.http, "", HTTP_STATUS],
                 "The native connection details did not identify the top-level origin")
         return {"native_state": state, "indicator": indicator, "connection_information": details,
@@ -237,11 +269,12 @@ class OriginSecurity(OriginRun):
                             proxy_connects=server.count("connect") - before_connect,
                             native_state=self.browser.state(self.frame))
         indicator = self.indicator(FAILED_CUE, server.https, invoke=True)
-        title = self.wait("Site information or the blocked certificate report", lambda: next(
-            (title for hwnd in self.windows()
-             if (title := self.title(hwnd)) in (SITE_INFORMATION, CERTIFICATE_TITLE)), None))
-        if title == SITE_INFORMATION:
-            self.select_row(self.dialog(title), CERTIFICATE_TITLE)
+        site = site_panel(self)
+        evidence["flyout_actions"] = site_buttons(self, site)
+        evidence["flyout_labels"] = [name for _, name in named_controls(self, site, "Static")]
+        if self.child(site, "Edit"):
+            evidence["flyout_detail"] = self.detail(site)
+        open_blocked_certificate_action(self, CERTIFICATE_TITLE)
         dialog = self.dialog(CERTIFICATE_TITLE)
         lines = self.detail(dialog).splitlines()
         self.close_dialog(dialog)
@@ -261,10 +294,10 @@ class OriginSecurity(OriginRun):
                   self.fixture.count("public_tunnel") > 0 and
                   self.browser.state(self.frame) == (PUBLIC_TITLE, address))
         indicator = self.indicator(HTTPS_CUE, PUBLIC_ORIGIN, invoke=True)
-        site = self.dialog(SITE_INFORMATION)
-        _, rows = self.list_rows(site)
-        require(CERTIFICATE_TITLE not in rows, "A stale blocked request appeared on the public site")
-        self.select_row(site, VIEW_CERTIFICATE)
+        site, main_actions, more_actions = self.site_actions(site_panel(self))
+        require(CERTIFICATE_TITLE not in main_actions + more_actions,
+                "A stale blocked request appeared on the public site")
+        click_site_action(self, site, VIEW_CERTIFICATE)
         dialog = self.dialog("Server certificate")
         lines = self.detail(dialog).splitlines()
         self.close_dialog(dialog)
@@ -308,7 +341,7 @@ class OriginSecurity(OriginRun):
             raise SmokeFailure("No independently validated leaf matched the native SHA-256 fingerprint")
 
         self.indicator(HTTPS_CUE, PUBLIC_ORIGIN, invoke=True)
-        details = self.connection_dialog(self.dialog(SITE_INFORMATION), PUBLIC_ORIGIN)
+        details = self.connection_dialog(site_panel(self))
         require(details == expected, "Connection information disagreed with the server certificate")
         evidence["connection_information"] = details
         evidence["status"] = "verified"
@@ -356,10 +389,9 @@ class OriginSecurity(OriginRun):
             self.wait("the encoded HTTP tab to become active again", lambda:
                       self.browser.state(self.frame) == (f"{PAGE_TITLE} — Astra", encoded_address))
             switch["encoded_http"] = self.indicator(HTTP_CUE, ENCODED_CUE, encoded_origin, invoke=True)
-            site = self.dialog(SITE_INFORMATION)
-            _, rows = self.list_rows(site)
+            site, main_actions, more_actions = self.site_actions(site_panel(self))
             self.close_dialog(site)
-            require(CERTIFICATE_TITLE not in rows and VIEW_CERTIFICATE not in rows,
+            require(not {CERTIFICATE_TITLE, VIEW_CERTIFICATE}.intersection(main_actions + more_actions),
                     "The encoded HTTP tab inherited certificate actions from the failed tab")
             switch["encoded_http_certificate_actions"] = 0
 

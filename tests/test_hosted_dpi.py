@@ -1,4 +1,4 @@
-"""Verify the evidence contract between the hosted frame and isolated modal probes."""
+"""Verify the evidence contract between the hosted frame and isolated Settings probes."""
 
 import json
 from pathlib import Path
@@ -9,7 +9,7 @@ import hosted_dpi
 
 
 class HostedDpiEvidenceTests(unittest.TestCase):
-    def test_compares_the_live_frame_tuple_and_the_serialized_modal_list(self):
+    def test_compares_the_live_frame_tuple_and_the_serialized_settings_list(self):
         for dpi in (96, 120, 144):
             with self.subTest(dpi=dpi):
                 self.check_candidate(dpi, (0, 0, 1920, 1080), dpi)
@@ -37,21 +37,21 @@ class HostedDpiEvidenceTests(unittest.TestCase):
                 },
             },
         }
-        modal = json.loads(json.dumps({
+        settings = json.loads(json.dumps({
             "status": "unverified",
             "initial": {"settled": {"on_monitor": True, "dpi": dpi, "controls_usable": True}},
             "monitors": [{"rect": bounds, "effective_dpi": dpi, "origin": True}],
             "moves": [],
-            "canceled": True,
+            "reset_and_closed": True,
         }))
         with (
             patch.object(hosted_dpi, "wait_for_display") as display,
             patch.object(hosted_dpi, "run_frame", return_value=frame),
-            patch.object(hosted_dpi, "run_modal", return_value=modal),
+            patch.object(hosted_dpi, "run_settings", return_value=settings),
         ):
             result = hosted_dpi.run_candidate(Path("astra.exe"), "digest", Path("fixture"), bounds, dpi)
         self.assertEqual(display.call_args_list, [call(bounds, dpi), call(bounds, dpi)])
-        self.assertEqual(result["settings"], modal["initial"]["settled"])
+        self.assertEqual(result["settings"], settings["initial"]["settled"])
         self.assertEqual(result["dpi"], dpi)
 
 

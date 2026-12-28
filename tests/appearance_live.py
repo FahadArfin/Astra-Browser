@@ -10,6 +10,7 @@ import itertools
 import json
 from pathlib import Path
 import sqlite3
+from statistics import median
 import subprocess
 import sys
 import time
@@ -17,11 +18,15 @@ import winreg
 
 from chrome_icon_probe import verify_chrome_icons
 from isolated_checks import check_desktop
+from keyboard_nav import VK_TAB
 from local_suggestions import Omnibox, VK_DOWN
 from msaa_live import ROLE_LIST_ITEM, ROLE_PAGE_TAB, STATE_SELECTED, client_for
-from performance_settings import CB_ERR, CB_SELECTSTRING, SETTINGS_TITLE, START_FRESH, SettingsBrowser
+from performance_settings import CB_ERR, CB_SELECTSTRING, START_FRESH, SettingsBrowser
+from settings_tab import (
+    find_settings_tab, get_settings_control, notify_combo_changed, settings_status, wait_for_settings_tab,
+)
 from smoke import (
-    PW_RENDERFULLCONTENT, Smoke, SmokeFailure, WM_CLOSE, WM_SETTEXT, bind, loopback_fixture, win_error,
+    PW_RENDERFULLCONTENT, VK_CONTROL, Smoke, SmokeFailure, WM_CLOSE, WM_SETTEXT, bind, loopback_fixture, win_error,
 )
 from titlebar import BUTTON_HITS, HTCAPTION, TitleBar
 from visual import edit_rect, pixel, resize
@@ -33,12 +38,24 @@ THEME_CONTROL = 110
 ACCENT_CONTROL = 111
 MICA_CONTROL = 112
 COMPACT_CONTROL = 115
+VERTICAL_CONTROL = 113
+BACKGROUND_CONTROL = 123
+BACKGROUND_PREVIEW = 169
+ACCENT_PRESETS = (170, 171, 172, 173, 174)
+ROSE_PRESET = 172
+ROSE_HEX = "#D64480"
+THEME_PREVIEWS = {"Follow system": (166, "System"), "Light": (167, "Light"), "Dark": (168, "Dark")}
+BACKGROUNDS = {
+    "Match browser theme": "auto", "Alpine night": "night", "Alpine dawn": "dawn", "Solid color": "plain",
+}
+FINAL_BACKGROUND = "Alpine dawn"
 COLOR_FIELDS = (706, 707, 708)  # Win32 ChooseColor RGB edit controls.
 ACCENT = (201, 47, 131)
 ACCENT_HEX = "#C92F83"
 WM_ENTERSIZEMOVE = 0x0231
 WM_EXITSIZEMOVE = 0x0232
-GW_OWNER = 4
+GA_ROOT = 2
+GA_ROOTOWNER = 3
 SPI_GETHIGHCONTRAST = 0x0042
 HCF_HIGHCONTRASTON = 1
 COLOR_WINDOW = 5
@@ -89,33 +106,116 @@ def windows_appearance(user):
 
 class AppearanceBrowser(SettingsBrowser):
     def settings(self, isolated):
-        self.menu_command("s")
-        dialog = self.dialog(SETTINGS_TITLE)
+        dialog = self.open_settings("Appearance")
         isolated.window_thread(self, dialog)
         return dialog
 
-    def select_theme(self, dialog, label):
-        choice = self.control(dialog, THEME_CONTROL)
+    def theme_controls(self, dialog, contrast):
+        previews = {label: get_settings_control(self, dialog, identifier)
+                    for label, (identifier, _) in THEME_PREVIEWS.items()}
+        combo = get_settings_control(self, dialog, THEME_CONTROL)
+        if contrast:
+            if not combo or any(previews.values()):
+                raise SmokeFailure("Expected the theme combo in Windows contrast mode")
+            return combo
+        if combo or not all(previews.values()):
+            raise SmokeFailure("Expected three visible browser theme previews")
+        for label, control in previews.items():
+            self.require_radio(control, THEME_PREVIEWS[label][1])
+        return previews
+
+    def require_radio(self, control, label):
+        style = bind(ctypes.WinDLL("user32.dll"), "GetWindowLongW", ctypes.c_long, wintypes.HWND, ctypes.c_int)
+        assert_equal(self.class_of(control), "Button", f"{label} control class")
+        assert_equal(style(control, -16) & 0xF, 9, f"{label} native auto radio button style")
+        assert_equal(self.edit_text(control), label, f"{label} radio button caption")
+
+    def selected_theme(self, controls):
+        if not isinstance(controls, dict):
+            return self.mode(controls)
+        checked = [label for label, button in controls.items() if self.checkbox_state(button)]
+        return checked[0] if len(checked) == 1 else None
+
+    def select_combo(self, dialog, identifier, label):
+        choice = self.control(dialog, identifier)
         value = ctypes.create_unicode_buffer(label)
         if self.send(choice, CB_SELECTSTRING, CB_ERR, value) == CB_ERR:
-            raise SmokeFailure(f"Missing browser theme {label!r}")
-        assert_equal(self.mode(choice), label, "Selected browser theme")
+            raise SmokeFailure(f"Missing appearance choice {label!r} in control {identifier}")
+        assert_equal(self.mode(choice), label, f"Selected appearance choice in control {identifier}")
+        notify_combo_changed(self, dialog, choice, identifier)
+
+    def select_theme(self, dialog, label, contrast):
+        controls = self.theme_controls(dialog, contrast)
+        if isinstance(controls, dict):
+            self.post(controls[label], BM_CLICK)
+        else:
+            self.select_combo(dialog, THEME_CONTROL, label)
+        self.wait(f"{label} browser theme to apply live", lambda: (
+            self.selected_theme(controls) == label and settings_status(self, dialog) == "Changes saved"
+        ))
+
+    def background_control(self, pane, isolated):
+        self.search_settings(pane, "new tab background", "New tab background  ·  Appearance")
+        combo = self.control(pane, BACKGROUND_CONTROL)
+        self.wait_for_setting_focus(combo)
+        self.require_in_settings_viewport(pane, isolated, combo)
+        return combo
+
+    def require_in_settings_viewport(self, pane, isolated, control):
+        rect, client, origin = wintypes.RECT(), wintypes.RECT(), wintypes.POINT()
+        if (not self.native.window_rect(control, ctypes.byref(rect))
+                or not isolated.client_rect(pane, ctypes.byref(client))
+                or not isolated.to_screen(pane, ctypes.byref(origin))):
+            raise win_error("Measure the visible Settings control")
+        if not (origin.x <= rect.left < rect.right <= origin.x + client.right
+                and origin.y <= rect.top < rect.bottom <= origin.y + client.bottom):
+            raise SmokeFailure(f"Settings did not reveal the whole control {self.control_id(control)}")
 
     def set_checkbox(self, dialog, control_id, checked):
         control = self.control(dialog, control_id)
         if self.checkbox_state(control) != checked:
             self.post(control, BM_CLICK)
-        self.wait(f"appearance checkbox {control_id} to become {checked}",
-                  lambda: self.checkbox_state(control) == checked)
+            self.wait(f"appearance checkbox {control_id} to apply live", lambda: (
+                self.checkbox_state(control) == checked and settings_status(self, dialog) == "Changes saved"
+            ))
+
+    def select_accent_preset(self, pane, contrast, database):
+        radios = {identifier: get_settings_control(self, pane, identifier) for identifier in ACCENT_PRESETS}
+        if contrast:
+            assert_equal(any(radios.values()), False, "Accent swatches visible in Windows contrast mode")
+            return {"presentation": "custom picker"}
+        if not all(radios.values()):
+            raise SmokeFailure("Expected five visible accent swatches")
+        self.require_radio(radios[ROSE_PRESET], "Rose")
+        custom = self.control(pane, ACCENT_CONTROL)
+        self.post(radios[ROSE_PRESET], BM_CLICK)
+
+        def saved_rose():
+            saved = read_session(database)
+            return saved and saved[0].get((0, 0, 0), {}).get("accent") == int(ROSE_HEX[1:], 16)
+
+        self.wait("the Rose accent swatch to apply live", lambda: (
+            [key for key, radio in radios.items() if self.checkbox_state(radio)] == [ROSE_PRESET]
+            and self.edit_text(custom).rstrip("\u2026") == ROSE_HEX
+            and settings_status(self, pane) == "Changes saved"
+            and saved_rose()
+        ))
+        return {"presentation": "native radio", "selected": "Rose", "live_accent": ROSE_HEX}
 
     def choose_accent(self, isolated, settings):
-        get_owner = bind(isolated.user, "GetWindow", wintypes.HWND, wintypes.HWND, wintypes.UINT)
+        get_ancestor = bind(isolated.user, "GetAncestor", wintypes.HWND, wintypes.HWND, wintypes.UINT)
+        root = get_ancestor(settings, GA_ROOT)
+        if root not in self.frames():
+            raise SmokeFailure("The accent control is outside the Astra frame")
         button = self.control(settings, ACCENT_CONTROL)
+        existing_windows = set(self.owned_windows())
         self.post(button, BM_CLICK)
 
         def color_picker():
+            # Win32 assigns a child-owned common dialog to its top-level root.
             return next((hwnd for hwnd in self.owned_windows()
-                         if self.class_of(hwnd) == "#32770" and get_owner(hwnd, GW_OWNER) == settings), None)
+                         if hwnd not in existing_windows and self.class_of(hwnd) == "#32770"
+                         and get_ancestor(hwnd, GA_ROOTOWNER) == root), None)
 
         picker = self.wait("the native color picker owned by Astra Settings", color_picker)
         isolated.window_thread(self, picker)
@@ -128,10 +228,7 @@ class AppearanceBrowser(SettingsBrowser):
         self.post(self.control(picker, IDOK), BM_CLICK)
         self.wait("native color picker to close", lambda: not self.owns(picker))
         assert_equal(self.edit_text(button).rstrip("\u2026"), ACCENT_HEX, "Selected browser accent")
-
-    def save(self, dialog):
-        self.post(self.control(dialog, IDOK), BM_CLICK)
-        self.wait("Astra Settings to save", lambda: not self.owns(dialog))
+        self.wait("browser accent to apply live", lambda: settings_status(self, settings) == "Changes saved")
 
 
 def accent_pixels(capture, dark):
@@ -600,6 +697,119 @@ def verify_contrast_suggestions(smoke, isolated, title, windows, report):
     evidence["status"] = "verified"
 
 
+def verify_appearance_columns(smoke, isolated, title, original_size):
+    browser, frame = smoke.browser, title.frame
+    pane = browser.settings(isolated)
+    mica = browser.control(pane, MICA_CONTROL)
+    vertical = browser.control(pane, VERTICAL_CONTROL)
+
+    def reading(columns):
+        chrome, tabs = title.bounds(mica), title.bounds(vertical)
+        if columns == 2:
+            arranged = chrome[2] < tabs[0] and abs(chrome[1] - tabs[1]) < title.px(140)
+        else:
+            arranged = abs(chrome[0] - tabs[0]) <= 2 and tabs[1] > chrome[3]
+        return {"chrome_checkbox": chrome, "tabs_checkbox": tabs} if arranged else None
+
+    results = {}
+    try:
+        for columns, width in ((2, 1260), (1, 650)):
+            resize(smoke, frame, title.px(width), original_size[1])
+            results[str(columns)] = smoke.wait(f"Appearance cards arranged in {columns} columns",
+                                               lambda: reading(columns))
+    finally:
+        resize(smoke, frame, *original_size)
+        browser.close_settings(pane)
+    return results
+
+
+def capture_background(smoke, title, windows, stage, expected, result):
+    browser, frame = smoke.browser, title.frame
+    smoke.blank_tab(frame)
+
+    def painted():
+        client_left, client_top, client_right, client_bottom = title.client_bounds()
+        window_left, window_top, _, _ = title.bounds(frame)
+        page_top = client_top + title.px(105)
+        points = [(client_left - window_left + (client_right - client_left) * x // 100,
+                   page_top - window_top + (client_bottom - page_top) * y // 100)
+                  for y in (23, 38, 54, 71) for x in (4, 8, 92, 96)]
+        for flags in (PW_RENDERFULLCONTENT, 0):
+            try:
+                image = browser.capture(frame, flags)
+            except OSError as error:
+                result["capture_error"] = str(error)
+                continue
+            if not all(0 <= x < image.width and 0 <= y < image.height for x, y in points):
+                continue
+            samples = [pixel(image, x, y) for x, y in points]
+            luma = median(sum(rgb) / 3 for rgb in samples)
+            unique = len(set(samples))
+            result["last_sample"] = {"rgb": samples, "unique_colors": unique, "median_brightness": luma}
+            if windows["contrast"]:
+                correct = set(samples) == {tuple(windows["window_rgb"])}
+            elif expected == "plain":
+                correct = unique == 1 and (8 <= luma < 100 if windows["app_theme"] == "dark" else luma > 185)
+            else:
+                correct = unique >= 8 and (luma < 105 if expected == "night" else luma > 150)
+            if correct:
+                return image
+        return None
+
+    image = smoke.wait(f"the {stage} new tab background to paint", painted)
+    screenshot = f"background-{stage}.png"
+    image.save(smoke.args.out / screenshot)
+    result["screenshot"] = screenshot
+
+
+def preview_background(smoke, isolated, title, pane, windows, result):
+    browser, frame = smoke.browser, title.frame
+    combo = browser.control(pane, BACKGROUND_CONTROL)
+    button = browser.control(pane, BACKGROUND_PREVIEW)
+    browser.key(combo, VK_TAB)
+    browser.wait_for_setting_focus(button)
+    browser.require_in_settings_viewport(pane, isolated, button)
+    assert_equal(browser.edit_text(button), "Preview in new tab", "Wallpaper preview button")
+
+    def tab_count():
+        with client_for(smoke, frame) as client:
+            return sum(client.integer(13, "accRole", child) == ROLE_PAGE_TAB for child in client.children())
+
+    before = tab_count()
+    browser.post(button, BM_CLICK)
+    smoke.blank_tab(frame)
+    smoke.wait("the new preview tab alongside Settings", lambda: (
+        tab_count() == before + 1 and browser.owns(pane) and find_settings_tab(browser, frame) is None
+    ))
+    capture_background(smoke, title, windows, "night", "night", result)
+    browser.key(frame, ord("W"), VK_CONTROL)
+    assert_equal(wait_for_settings_tab(browser, browser.wait, frame), pane, "Settings pane after closing the preview")
+    assert_equal(tab_count(), before, "Tab count after closing the preview")
+    assert_equal(browser.mode(combo), result["choice"], "Selected background on return to Settings")
+    result["preview_returned_to_settings"] = True
+
+
+def verify_backgrounds(smoke, isolated, title, windows, results):
+    browser = smoke.browser
+    pane = browser.settings(isolated)
+    assert_equal(browser.mode(browser.background_control(pane, isolated)), "Match browser theme",
+                 "Default new tab background")
+    for label in ("Alpine night", "Solid color", "Match browser theme", FINAL_BACKGROUND):
+        value = BACKGROUNDS[label]
+        browser.select_combo(pane, BACKGROUND_CONTROL, label)
+        browser.wait(f"{label} background to apply live", lambda: settings_status(browser, pane) == "Changes saved")
+        expected = value if value != "auto" else ("night" if windows.get("app_theme") == "dark" else "dawn")
+        result = results[value] = {"choice": label, "expected_palette": "contrast" if windows["contrast"] else expected}
+        if value == "night":
+            preview_background(smoke, isolated, title, pane, windows, result)
+        browser.close_settings(pane)
+        if value != "night":
+            capture_background(smoke, title, windows, value, expected, result)
+        if label != FINAL_BACKGROUND:
+            pane = browser.settings(isolated)
+            browser.background_control(pane, isolated)
+
+
 def exercise(smoke, isolated, database, report):
     browser = smoke.browser
     setup = browser.dialog("Astra setup")
@@ -633,11 +843,13 @@ def exercise(smoke, isolated, database, report):
     verify_address_typography(smoke, title, edit, report)
 
     dialog = browser.settings(isolated)
-    assert_equal(browser.mode(browser.control(dialog, THEME_CONTROL)), "Follow system", "Initial theme")
+    controls = browser.theme_controls(dialog, windows["contrast"])
+    assert_equal(browser.selected_theme(controls), "Follow system", "Initial theme")
+    report["theme_control"] = "theme preview radios" if isinstance(controls, dict) else "contrast theme list"
     assert_equal(browser.checkbox_state(browser.control(dialog, COMPACT_CONTROL)), False, "Initial density")
     for theme in ("Light", "Dark"):
-        browser.select_theme(dialog, theme)
-        browser.save(dialog)
+        browser.select_theme(dialog, theme, windows["contrast"])
+        browser.close_settings(dialog)
         palette = theme.lower()
         regular = cases[f"{palette}_regular"] = capture_case(
             f"{palette}-regular", palette,
@@ -648,11 +860,11 @@ def exercise(smoke, isolated, database, report):
         verify_address_typography(smoke, title, edit, regular)
         dialog = browser.settings(isolated)
 
-    browser.select_theme(dialog, "Light")
+    browser.select_theme(dialog, "Light", windows["contrast"])
     browser.set_checkbox(dialog, MICA_CONTROL, False)
     browser.set_checkbox(dialog, COMPACT_CONTROL, True)
+    report["accent_preset"] = browser.select_accent_preset(dialog, windows["contrast"], database)
     browser.choose_accent(isolated, dialog)
-    browser.save(dialog)
 
     def compact_layout():
         return edit_rect(smoke, frame, edit)["top"] - title.screen_point(0, 0)[1] < (
@@ -660,20 +872,21 @@ def exercise(smoke, isolated, database, report):
         )
 
     smoke.wait("compact address edit to move up within the client", compact_layout)
+    browser.close_settings(dialog)
     cases["light_compact"] = capture_case("light-compact", "light", check_rounding="compact")
     verify_address_typography(smoke, title, edit, cases["light_compact"])
     verify_chrome_icons(smoke, title, cases["light_compact"], windows, report)
 
     dialog = browser.settings(isolated)
-    browser.select_theme(dialog, "Dark")
-    browser.save(dialog)
+    browser.select_theme(dialog, "Dark", windows["contrast"])
+    browser.close_settings(dialog)
     cases["dark_compact"] = capture_case("dark-compact", "dark", check_rounding="compact")
     verify_address_typography(smoke, title, edit, cases["dark_compact"])
     verify_chrome_icons(smoke, title, cases["dark_compact"], windows, report)
 
     dialog = browser.settings(isolated)
-    browser.select_theme(dialog, "Follow system")
-    browser.save(dialog)
+    browser.select_theme(dialog, "Follow system", windows["contrast"])
+    browser.close_settings(dialog)
     cases["system_compact"] = capture_case("system-compact", system_theme)
     verify_address_typography(smoke, title, edit, cases["system_compact"])
     widths = [cases["system_compact"]["address_edit_in_client"]["width"]]
@@ -698,6 +911,9 @@ def exercise(smoke, isolated, database, report):
     restored = smoke.wait("restored native caption geometry", lambda: geometry(smoke, title, edit))
     assert_equal(restored, {key: cases["system_compact"][key] for key in restored}, "Restored chrome geometry")
     report["restored_geometry"] = restored
+    report["appearance_columns"] = verify_appearance_columns(smoke, isolated, title, wide)
+    backgrounds = report["backgrounds"] = {}
+    verify_backgrounds(smoke, isolated, title, windows, backgrounds)
     if smoke.args.require_high_contrast:
         verify_contrast_suggestions(smoke, isolated, title, windows, report)
 
@@ -707,10 +923,26 @@ def exercise(smoke, isolated, database, report):
     if not saved or (0, 0, 0) not in saved[0]:
         raise SmokeFailure("The disposable profile has no SQLite settings row")
     settings = saved[0][(0, 0, 0)]
-    expected = {"theme": "system", "accent": int(ACCENT_HEX[1:], 16), "compact": True, "mica": False}
+    expected = {"theme": "system", "accent": int(ACCENT_HEX[1:], 16), "compact": True, "mica": False,
+                "new_tab_background": BACKGROUNDS[FINAL_BACKGROUND]}
     persisted = {key: settings.get(key) for key in expected}
     assert_equal(persisted, expected, "Persisted appearance preferences")
     report["persisted"] = persisted
+
+
+def verify_restored_background(smoke, isolated, report):
+    browser = smoke.browser
+    (frame,) = smoke.wait("the relaunched Astra frame", lambda: smoke.window_count(1))
+    isolated.window_thread(browser, frame)
+    title = TitleBar(smoke, frame)
+    result = report["restored_background"] = {"choice": FINAL_BACKGROUND}
+    capture_background(smoke, title, report["windows_appearance"], "restored", BACKGROUNDS[FINAL_BACKGROUND], result)
+    pane = browser.settings(isolated)
+    assert_equal(browser.mode(browser.background_control(pane, isolated)), FINAL_BACKGROUND,
+                 "New tab background after relaunch")
+    browser.close_settings(pane)
+    browser.post(frame, WM_CLOSE)
+    assert_equal(browser.process.wait(timeout=smoke.args.timeout), 0, "Astra relaunch clean exit")
 
 
 def main():
@@ -743,6 +975,8 @@ def main():
             "ordinary and keyboard-selected rows of the native suggestions popup. "
             "Address edit character advances are compared with Windows font references at that DPI "
             "in regular and compact density for system, light and dark theme settings. "
+            "The Appearance controls switch themes and background choices live, and the chosen "
+            "background is checked in SQLite, the reopened control, and the painted new tab after restart. "
             "The resize samples exercise native layout while the sizing state is active. Desktop presentation, "
             "Snap flyout, Mica appearance, cross-monitor transitions, and frame pacing are outside this check."
         ),
@@ -763,13 +997,22 @@ def main():
                 exercise(smoke, isolated, database, report)
             finally:
                 browser.cleanup()
+            restart_out = args.out / "restart"
+            restart_out.mkdir()
+            browser = AppearanceBrowser(args.exe, profile, restart_out, server.server_port, args.timeout)
+            try:
+                smoke.browser = browser
+                smoke.native = browser.native = isolated.native()
+                verify_restored_background(smoke, isolated, report)
+            finally:
+                browser.cleanup()
         if args.require_high_contrast:
             assert_equal(
                 windows_appearance(isolated.user), windows, "Windows contrast palette at the end of the check",
             )
         report["status"] = "passed"
-        print("PASS  Native appearance controls, address typography, title bar pixels, compact layout, "
-              "and in-progress resize")
+        print("PASS  Native appearance, background repaint and relaunch, address typography, "
+              "title bar pixels, compact layout, and in-progress resize")
     except (OSError, RuntimeError, sqlite3.Error, subprocess.SubprocessError) as error:
         report["error"] = str(error)
         print(f"FAIL  {error}", file=sys.stderr)

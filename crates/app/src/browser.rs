@@ -253,6 +253,7 @@ impl App {
     }
 
     pub(super) fn sync(&mut self) -> Result<(), String> {
+        self.retire_settings_pages();
         let _retired_presentation = self.retire_invalid_presentation();
         let presentation = self.auto_float.placement();
         let s = &mut self.state.session;
@@ -266,6 +267,7 @@ impl App {
         // index proportional to live views, pending creations and explicit
         // reloads, even during a busy video session with thousands of tabs.
         let eager: HashSet<_> = self.eager.iter().copied().collect();
+        let mut native_home_visible = false;
         let mut visible = Vec::new();
         let mut rects = HashMap::new();
         let mut locations = HashMap::with_capacity(self.live.len() + self.creating.0.len());
@@ -318,7 +320,27 @@ impl App {
                 }
             }
             let (r, second) = frame.sync(w, &self.state.settings);
+            native_home_visible |= !minimized && w.active_tab().is_none_or(|t| t.url.is_empty());
+            frame.set_settings_panel(null_mut());
             for (ti, t) in w.tabs.iter_mut().enumerate() {
+                if t.url == model::SETTINGS_URL {
+                    let shown = t.id == w.active && !minimized;
+                    if shown || self.settings_tabs.contains_key(&t.id) {
+                        let child = settings_page::present(
+                            &mut self.settings_tabs,
+                            frame.hwnd,
+                            w.id,
+                            t.id,
+                            &self.state.settings,
+                            r,
+                            shown,
+                        )?;
+                        if shown {
+                            frame.set_settings_panel(child);
+                        }
+                    }
+                    continue;
+                }
                 if t.url.is_empty() {
                     continue;
                 }
@@ -359,6 +381,9 @@ impl App {
                     t.discarded = true;
                 }
             }
+        }
+        if !native_home_visible || self.state.settings.new_tab_background == "plain" {
+            ui::home::release_wallpaper();
         }
         for c in &mut self.creating.0 {
             if !locations.contains_key(&c.id) {
@@ -645,7 +670,13 @@ impl App {
     }
     pub(super) fn focus_view(&self, wid: u64) {
         if let Some(w) = self.state.session.window(wid) {
-            if let Some(l) = self.live.get(&w.active) {
+            if let Some(tab) = self
+                .settings_tabs
+                .get(&w.active)
+                .filter(|_| w.active_tab().is_some_and(|t| t.url == model::SETTINGS_URL))
+            {
+                tab.panel.focus();
+            } else if let Some(l) = self.live.get(&w.active) {
                 unsafe {
                     let _ = l
                         .view
@@ -664,6 +695,9 @@ impl App {
             return Ok(());
         };
         let id = w.active;
+        if settings_page::is_address(input) {
+            return self.open_settings(wid, settings::StartAt::Appearance);
+        }
         let url = navigation::resolve_for_settings(input, &self.state.settings)?;
         if !navigation::allowed(&url) {
             return Err("Only HTTP and HTTPS pages can be opened here.".into());
@@ -1393,14 +1427,34 @@ impl App {
             Msg::Checked(token, id, risk, scroll) => return self.checked(token, id, risk, scroll),
             Msg::Act(wid, a) => return self.action(wid, a, None, None),
             Msg::ExtensionSettings(wid) => {
-                let Some(frame) = self.frames.get(&wid).filter(|_| !self.profile.private) else {
+                if self.profile.private {
+                    return Ok(());
+                }
+                self.modifiers = [false; 3];
+                return self.open_settings(wid, settings::StartAt::Extensions);
+            }
+            Msg::SettingsApply(origin, id, proposed, follow) => {
+                let Some(tab) = self.settings_tabs.get(&id) else {
                     return Ok(());
                 };
-                self.modifiers = [false; 3];
-                self.popup.hide();
-                self.dirty = true;
-                self.edit_settings(wid, frame.hwnd, settings::StartAt::Extensions);
-                return self.sync();
+                let Some(wid) = self.state.session.window_for_tab(id) else {
+                    return Ok(());
+                };
+                if (origin != wid && tab.wid != wid)
+                    || self
+                        .state
+                        .session
+                        .tab(id)
+                        .is_none_or(|t| t.url != model::SETTINGS_URL)
+                {
+                    return Ok(());
+                }
+                let Some(frame) = self.frames.get(&wid) else {
+                    return Ok(());
+                };
+                if let Some(next) = tab.panel.merge(&self.state.settings, &proposed) {
+                    self.apply_preferences(wid, frame.hwnd, next, follow);
+                }
             }
             Msg::TabWheel(wid, steps) => {
                 let destination = self.state.session.window(wid).and_then(|window| {
@@ -1464,16 +1518,45 @@ impl App {
                 }
                 self.dirty = true;
             }
-            Msg::Drag(wid, id, to, index) => {
+            Msg::TearOff(wid, id, x, y) => {
+                let Some(src) = self.frames.get(&wid).filter(|frame| !frame.fullscreen) else {
+                    return Ok(());
+                };
                 if self.state.session.window_for_tab(id) != Some(wid) {
                     return Ok(());
                 }
-                if to == 0 {
-                    self.state.session.detach(id);
-                } else {
-                    self.state.session.move_tab(id, to, index);
-                    self.state.session.select(id);
+                let placement = src.tear_off_bounds(x, y);
+                if let Some(dest) = self.state.session.detach(id) {
+                    if let Some(w) = self.state.session.window_mut(dest) {
+                        w.bounds = placement;
+                    }
+                    self.dirty = true;
+                    self.sync()?;
+                    if let Some(frame) = self.frames.get(&dest) {
+                        unsafe {
+                            SetForegroundWindow(frame.hwnd);
+                        }
+                        if self.state.session.tab(id).is_some_and(|t| t.url.is_empty()) {
+                            frame.focus_address();
+                        } else {
+                            self.focus_view(dest);
+                        }
+                    }
+                    return Ok(());
                 }
+                if let Some(bounds) = placement {
+                    src.move_to_drop(bounds);
+                    self.dirty = true;
+                }
+            }
+            Msg::Drag(wid, id, to, index) => {
+                if self.state.session.window_for_tab(id) != Some(wid)
+                    || !self.frames.contains_key(&to)
+                {
+                    return Ok(());
+                }
+                self.state.session.move_tab(id, to, index);
+                self.state.session.select(id);
                 self.dirty = true;
             }
             Msg::Edit(wid) => {

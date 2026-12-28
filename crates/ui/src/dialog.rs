@@ -6,7 +6,7 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::ptr::null;
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, MAX_PATH};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, MAX_PATH, RECT};
 use windows_sys::Win32::System::Com::{
     CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED,
 };
@@ -24,9 +24,11 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+mod flyout;
 mod modal;
 mod picker;
 
+pub use flyout::{finish, with_flyout};
 pub use modal::{ask, confirm, info, report};
 pub use picker::{
     choose, choose_with_description, choose_with_icons, choose_with_selection, pick,
@@ -168,9 +170,10 @@ fn path_from_wide(path: &[u16]) -> PathBuf {
     PathBuf::from(OsString::from_wide(&path[..end]))
 }
 
-/// An in-memory Win32 template for an owner-modal dialog using system controls.
+/// An in-memory Win32 template for a dialog using system controls.
 pub struct Template {
     words: Vec<u16>,
+    items: Vec<usize>,
 }
 
 impl Template {
@@ -181,7 +184,10 @@ impl Template {
 
     /// Creates a centered dialog at the given Segoe UI point size.
     pub fn with_point_size(title: &str, width: u16, height: u16, point_size: u16) -> Self {
-        let mut template = Self { words: Vec::new() };
+        let mut template = Self {
+            words: Vec::new(),
+            items: Vec::new(),
+        };
         template.dword(
             WS_POPUP | WS_CAPTION | WS_SYSMENU | (DS_MODALFRAME | DS_CENTER | DS_SETFONT) as u32,
         );
@@ -214,6 +220,7 @@ impl Template {
         text: &str,
     ) {
         self.align_item();
+        self.items.push(self.words.len());
         self.words[4] += 1;
         self.dword(WS_CHILD | WS_VISIBLE | style);
         self.dword(extended);
@@ -228,20 +235,10 @@ impl Template {
     /// # Safety
     /// Any data referenced by `data` must satisfy the callback's validity and aliasing
     /// requirements until this call returns. The callback must not unwind across the ABI.
-    pub unsafe fn show_custom(mut self, owner: HWND, callback: DLGPROC, data: LPARAM) -> isize {
-        self.align_item();
-        // Use u32 storage to align the base as well as each item on DWORD boundaries.
-        let aligned: Vec<u32> = self
-            .words
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|pair| u32::from(pair[0]) | (u32::from(pair[1]) << 16))
-            .collect();
+    pub unsafe fn show_custom(self, owner: HWND, callback: DLGPROC, data: LPARAM) -> isize {
+        let aligned = self.aligned();
         // Per-monitor v2 lets the dialog manager update the template font and child layout.
-        let _dpi_context = DialogDpiContext(SetThreadDpiAwarenessContext(
-            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
-        ));
+        let _dpi_context = DialogDpiContext::enter();
         DialogBoxIndirectParamW(
             GetModuleHandleW(null()),
             aligned.as_ptr().cast(),
@@ -250,9 +247,60 @@ impl Template {
             data,
         )
     }
+
+    /// Shows an owned flyout aligned with `anchor` in screen pixels. Use [`finish`]
+    /// in the dialog procedure to return a value. Clicking away or pressing Escape returns 0.
+    ///
+    /// # Safety
+    /// `owner` must belong to the calling UI thread. The callback and data must meet
+    /// the requirements of [`Self::show_custom`].
+    pub unsafe fn show_flyout(
+        self,
+        owner: HWND,
+        anchor: RECT,
+        callback: DLGPROC,
+        data: LPARAM,
+    ) -> isize {
+        flyout::show(self, owner, anchor, callback, data)
+    }
+
+    /// Consumes the current [`with_flyout`] anchor for `owner`, if one was supplied.
+    /// Uses the centered dialog and the same callback when invoked without an anchor.
+    ///
+    /// # Safety
+    /// The caller must meet the requirements of [`Self::show_flyout`]. The callback
+    /// must use [`finish`] both for anchored and centered invocation.
+    pub unsafe fn show_flyout_if_anchored(
+        self,
+        owner: HWND,
+        callback: DLGPROC,
+        data: LPARAM,
+    ) -> isize {
+        match flyout::take_anchor(owner) {
+            Some(anchor) => self.show_flyout(owner, anchor, callback, data),
+            None => self.show_custom(owner, callback, data),
+        }
+    }
+
+    fn aligned(mut self) -> Vec<u32> {
+        self.align_item();
+        // Use u32 storage to align the base as well as each item on DWORD boundaries.
+        self.words
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u32::from(pair[0]) | (u32::from(pair[1]) << 16))
+            .collect()
+    }
 }
 
 struct DialogDpiContext(DPI_AWARENESS_CONTEXT);
+
+impl DialogDpiContext {
+    fn enter() -> Self {
+        Self(unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) })
+    }
+}
 
 impl Drop for DialogDpiContext {
     fn drop(&mut self) {

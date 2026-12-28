@@ -1152,7 +1152,16 @@ mod tests {
             "1 tab is outside the visible strip."
         );
 
-        let taller = Snapshot::new(&window, &settings, (900, 436, 96, false), Some(&view));
+        // The eighth row represents the collapsed group. Its 22-DIP
+        // label and 4-DIP gap also have to fit above that tab.
+        let last_row = Snapshot::new(&window, &settings, (900, 436, 96, false), Some(&view));
+        assert_eq!(last_row.layout.hidden_tab_count(), 1);
+        let taller = Snapshot::new(&window, &settings, (900, 462, 96, false), Some(&last_row));
+        assert!(taller
+            .layout
+            .hits
+            .iter()
+            .any(|(_, action)| *action == Action::ToggleGroup(42)));
         assert_eq!(
             search_tabs_description(&taller).to_string(),
             "Search open tabs by name, address, or workspace."

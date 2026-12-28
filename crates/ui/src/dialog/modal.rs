@@ -302,6 +302,7 @@ pub(super) unsafe fn layout_buttons(metrics: &Layout, width: i32, height: i32) {
 pub(super) struct Layout {
     dialog: HWND,
     dpi: u32,
+    anchor: Option<RECT>,
     work: RECT,
     window: RECT,
     frame_width: i32,
@@ -314,12 +315,15 @@ impl Layout {
         let mut client = RECT::default();
         GetWindowRect(dialog, &mut window);
         GetClientRect(dialog, &mut client);
+        let anchor = super::flyout::anchor(dialog);
         let mut monitor = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
         let handle = MonitorFromWindow(dialog, MONITOR_DEFAULTTONEAREST);
-        let work = if GetMonitorInfoW(handle, &mut monitor) != 0 {
+        let work = if let Some(anchor) = anchor {
+            super::flyout::work_area(anchor)
+        } else if GetMonitorInfoW(handle, &mut monitor) != 0 {
             monitor.rcWork
         } else {
             RECT {
@@ -331,6 +335,7 @@ impl Layout {
         Self {
             dialog,
             dpi: window_dpi(dialog),
+            anchor,
             work,
             window,
             frame_width: (window.right - window.left - client.right).max(0),
@@ -344,18 +349,38 @@ impl Layout {
 
     pub(super) fn width(&self, min: i32, max: i32, preferred: i32) -> i32 {
         let available = self.work.right - self.work.left - self.frame_width - self.px(16);
+        let title_width = if self.anchor.is_some() {
+            unsafe { super::flyout::header_width(self.dialog) }
+        } else {
+            0
+        };
         preferred
+            .max(title_width)
             .clamp(self.px(min), self.px(max))
             .min(available.max(1))
     }
 
     pub(super) fn max_height(&self) -> i32 {
+        if let Some(anchor) = self.anchor {
+            return (super::flyout::available_height(anchor, self.work, self.dpi)
+                - self.frame_height)
+                .max(1);
+        }
         (self.work.bottom - self.work.top - self.frame_height - self.px(16)).max(1)
+    }
+
+    pub(super) unsafe fn content_top(&self) -> i32 {
+        self.anchor
+            .map_or(0, |_| super::flyout::header_height(self.dialog))
     }
 
     pub(super) unsafe fn resize(&self, width: i32, height: i32) {
         let width = width + self.frame_width;
         let height = height + self.frame_height;
+        if let Some(anchor) = self.anchor {
+            super::flyout::place_dialog(self.dialog, anchor, self.work, self.dpi, width, height, 0);
+            return;
+        }
         let left = (self.window.left + (self.window.right - self.window.left - width) / 2).clamp(
             self.work.left,
             (self.work.right - width).max(self.work.left),

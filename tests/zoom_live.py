@@ -2,7 +2,6 @@
 
 import argparse
 import ctypes
-from ctypes import wintypes
 import hashlib
 import json
 import math
@@ -12,17 +11,18 @@ import sys
 import tempfile
 
 from features import FeatureRun, VK_ADD
-from performance_settings import SETTINGS_TITLE, TAB_CONTROL, TCM_GETCURSEL, WM_COMMAND
+from settings_tab import (
+    close_settings_tab, commit_settings, get_settings_control, settings_category_is_current, wait_for_settings_tab,
+)
 from smoke import (
     FixtureHandler,
     SmokeFailure,
     VK_CONTROL,
     WM_GETTEXT,
     WM_SETTEXT,
-    bind,
     loopback_fixture,
 )
-from wizard import IDOK, WM_CHAR, WM_CONTEXTMENU
+from wizard import WM_CHAR, WM_CONTEXTMENU
 
 
 DEFAULT_ZOOM_EDIT = 117
@@ -77,19 +77,11 @@ class ZoomRun(FeatureRun):
             ),
         )
         self.browser.post(menu, WM_CHAR, ord("s"), 1)
-        dialog = self.dialog(SETTINGS_TITLE)
-        self.browser.require_owned(dialog)
-        get_control = bind(
-            ctypes.WinDLL("user32.dll", use_last_error=True),
-            "GetDlgItem",
-            wintypes.HWND,
-            wintypes.HWND,
-            ctypes.c_int,
-        )
-        tabs = get_control(dialog, TAB_CONTROL)
-        if self.scalar(tabs, TCM_GETCURSEL) != 0:
-            raise SmokeFailure("Settings did not open on the Appearance tab")
-        edit = get_control(dialog, DEFAULT_ZOOM_EDIT)
+        dialog = wait_for_settings_tab(self.browser, self.wait, self.frame)
+        self.wait("Appearance page selected",
+                  lambda: settings_category_is_current(self.browser, dialog, "Appearance"))
+        edit = self.wait("the default page zoom field",
+                         lambda: get_settings_control(self.browser, dialog, DEFAULT_ZOOM_EDIT))
         if not self.browser.send(
             edit, WM_SETTEXT, 0, ctypes.create_unicode_buffer("125")
         ):
@@ -100,8 +92,8 @@ class ZoomRun(FeatureRun):
             raise SmokeFailure(
                 f"Default page zoom field contained {value.value!r} instead of '125'"
             )
-        self.browser.post(dialog, WM_COMMAND, IDOK)
-        self.wait("Settings to close", lambda: dialog not in self.windows())
+        commit_settings(self.browser, self.wait, dialog)
+        close_settings_tab(self.browser, self.wait, self.frame, dialog)
 
     def latest_sample(self):
         with self.fixture.lock:

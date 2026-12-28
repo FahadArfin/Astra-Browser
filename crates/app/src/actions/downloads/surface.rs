@@ -11,7 +11,6 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows_sys::Win32::UI::Shell::{
     FOLDERID_Downloads, SHGetKnownFolderIDList, SHOpenFolderAndSelectItems, KF_FLAG_DEFAULT,
 };
@@ -46,33 +45,27 @@ pub(super) fn show(
         "Open Downloads from a web tab to see recent transfers."
     };
 
-    let mut template = ui::dialog::Template::new(TITLE, 256, 82);
-    template.add(STATIC, STATUS, 0, 0, [12, 10, 232, 15], status);
-    template.add(STATIC, NOTE, 0, 0, [12, 29, 232, 19], note);
+    let height = if private { 53 } else { 76 };
+    let mut template = ui::dialog::Template::new(TITLE, 224, height);
+    template.add(STATIC, STATUS, 0, 0, [12, 9, 200, 14], status);
+    template.add(STATIC, NOTE, 0, 0, [12, 27, 200, 17], note);
     if !private {
         template.add(
             BUTTON,
             OPEN_FOLDER as u16,
-            WS_TABSTOP | BS_PUSHBUTTON as u32,
+            WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
             0,
-            [83, 54, 103, 19],
+            [12, 49, 108, 19],
             "&Open Downloads folder",
         );
     }
-    template.add(
-        BUTTON,
-        IDCANCEL as u16,
-        WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
-        0,
-        [192, 54, 52, 19],
-        "Close",
-    );
 
     let heading = HeadingFont(Cell::new(null_mut()));
-    // SAFETY: show_custom is modal. The heading font stays available until the
-    // dialog and its controls are destroyed.
-    let result =
-        unsafe { template.show_custom(hwnd, Some(dialog_proc), (&raw const heading) as LPARAM) };
+    // SAFETY: Both presentations wait for the window to close. The heading font stays
+    // available until the dialog and its controls are destroyed.
+    let result = unsafe {
+        template.show_flyout_if_anchored(hwnd, Some(dialog_proc), (&raw const heading) as LPARAM)
+    };
     if result == -1 {
         return Err("Windows could not open the Downloads dialog.".into());
     }
@@ -91,8 +84,7 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
             }
             ui::controls::install(hwnd);
             ui::controls::set_muted(GetDlgItem(hwnd, i32::from(NOTE)));
-            SetFocus(GetDlgItem(hwnd, IDCANCEL));
-            0
+            1
         }
         WM_DPICHANGED => {
             // Let the dialog manager update its controls before setting the heading font.
@@ -107,15 +99,15 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
             1
         }
         WM_COMMAND if wp == OPEN_FOLDER as usize => {
-            EndDialog(hwnd, OPEN_FOLDER as isize);
+            ui::dialog::finish(hwnd, OPEN_FOLDER as isize);
             1
         }
         WM_COMMAND if wp == IDCANCEL as usize => {
-            EndDialog(hwnd, 0);
+            ui::dialog::finish(hwnd, 0);
             1
         }
         WM_CLOSE => {
-            EndDialog(hwnd, 0);
+            ui::dialog::finish(hwnd, 0);
             1
         }
         _ => 0,

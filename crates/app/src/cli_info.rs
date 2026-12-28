@@ -19,6 +19,7 @@ Browser options
   --private                    Start a private window.
   --no-first-run               Skip the first-run dialog.
   --no-restore                 Skip the saved session.
+  --settings                   Open the native Settings tab.
   --require-unelevated         Require an unelevated browser launch.
   --size WIDTHxHEIGHT          Set the initial window size (e.g. 1280x800).
   --lazy                       Defer background launch URLs.

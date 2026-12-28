@@ -17,6 +17,7 @@ import sys
 import tempfile
 
 from features import FeatureRun, IDOK, LB_SETCURSEL, WM_COMMAND
+from site_information import COOKIES_AND_SITE_DATA, click_site_action, open_site_subpanel, site_panel
 from smoke import SmokeFailure, WM_GETTEXT, bind, loopback_fixture, win_error
 
 
@@ -61,7 +62,8 @@ class CookieRun(FeatureRun):
         where = point.x | (point.y << 16)
         self.browser.post(self.frame, 0x0201, 1, where)  # WM_LBUTTONDOWN
         self.browser.post(self.frame, 0x0202, 0, where)  # WM_LBUTTONUP
-        self.select_row(self.dialog("Site information"), "Cookies")
+        data = open_site_subpanel(self, site_panel(self), COOKIES_AND_SITE_DATA, COOKIES_AND_SITE_DATA)
+        click_site_action(self, data, "Review cookies")
 
     def detail(self, dialog):
         edit = self.wait("dialog text", lambda: self.child(dialog, "Edit"))

@@ -12,7 +12,7 @@ use windows_sys::Win32::{
     },
 };
 
-use super::{glyphs, Popup};
+use super::{glyphs, Icon, Popup};
 use crate::theme::Theme;
 
 #[path = "style.rs"]
@@ -36,7 +36,7 @@ pub(super) unsafe fn track(
     menu: HMENU,
     anchor: POINT,
     align: u32,
-    icon: impl Fn(u32, bool, &str) -> Option<u16>,
+    icon: impl Fn(u32, bool, &str) -> Option<Icon>,
 ) -> u32 {
     let rtl = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_LAYOUTRTL != 0;
     let alignment = if rtl { align | TPM_LAYOUTRTL } else { align };
@@ -71,7 +71,7 @@ unsafe fn build(
     anchor: POINT,
     theme: Theme,
     rtl: bool,
-    icon: &dyn Fn(u32, bool, &str) -> Option<u16>,
+    icon: &dyn Fn(u32, bool, &str) -> Option<Icon>,
 ) -> Option<(Popup, Rc<Session>)> {
     let dc = GetDC(hwnd);
     if dc.is_null() {
@@ -103,7 +103,7 @@ struct Item {
     submenu: bool,
     separator: bool,
     state: u32,
-    icon: Option<u16>,
+    icon: Option<Icon>,
     mnemonic: Option<u16>,
     width: i32,
     key_width: i32,
@@ -140,7 +140,7 @@ impl Session {
         &mut self,
         dc: HDC,
         source: HMENU,
-        icon: &dyn Fn(u32, bool, &str) -> Option<u16>,
+        icon: &dyn Fn(u32, bool, &str) -> Option<Icon>,
     ) -> Option<Popup> {
         let count = u32::try_from(GetMenuItemCount(source)).ok()?;
         let menu = Popup::new()?;
@@ -196,7 +196,7 @@ impl Session {
             } else {
                 source_info.wID
             };
-            let glyph = (!separator)
+            let row_icon = (!separator)
                 .then(|| icon(id, submenu, &String::from_utf16_lossy(&title[..label_len])))
                 .flatten();
             let mut item = Box::new(Item {
@@ -218,7 +218,7 @@ impl Session {
                 submenu,
                 separator,
                 state: source_info.fState,
-                icon: glyph,
+                icon: row_icon,
                 width: 0,
                 key_width: 0,
                 has_submenus: false,

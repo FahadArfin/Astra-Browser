@@ -48,10 +48,6 @@ pub(super) struct Transitions {
     running: Cell<bool>,
 }
 
-fn animate_hover(action: Action) -> bool {
-    !matches!(action, Action::Quick(_) | Action::Import)
-}
-
 fn level(on: bool) -> u32 {
     if on {
         FULL_LEVEL
@@ -130,10 +126,6 @@ impl Transitions {
         old: Option<Action>,
         next: Option<Action>,
     ) {
-        let eligible = [old, next].into_iter().flatten().any(animate_hover);
-        if !eligible {
-            return;
-        }
         if !self.enabled() {
             self.clear(hwnd, layout);
             return;
@@ -141,7 +133,7 @@ impl Transitions {
         let now = Instant::now();
         let mut entries = self.hover.get();
         for (action, on) in [(old, false), (next, true)] {
-            let Some(action) = action.filter(|action| animate_hover(*action)) else {
+            let Some(action) = action else {
                 continue;
             };
             let slot = hover_slot(&entries, action, now);
@@ -196,11 +188,7 @@ impl Transitions {
     }
 
     unsafe fn redraw_hover(&self, hwnd: HWND, layout: &ui::Layout, action: Action) {
-        if action == Action::FocusAddress {
-            Self::redraw_address(hwnd, layout);
-        } else {
-            redraw_action(hwnd, layout, action);
-        }
+        redraw_action(hwnd, layout, action);
     }
 
     unsafe fn schedule(&self, hwnd: HWND, layout: &ui::Layout) {

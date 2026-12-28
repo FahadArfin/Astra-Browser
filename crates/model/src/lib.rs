@@ -90,6 +90,7 @@ pub enum PageTheme {
 #[serde(default)]
 pub struct Settings {
     pub theme: String,
+    pub new_tab_background: String,
     pub page_theme: PageTheme,
     pub accent: u32,
     pub vertical: bool,
@@ -160,6 +161,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             theme: "system".into(),
+            new_tab_background: "auto".into(),
             page_theme: PageTheme::MatchBrowser,
             accent: 0x395BD9,
             vertical: false,
@@ -324,7 +326,14 @@ pub enum Action {
     UnloadTab,
     WebRust2MseSandboxed,
     MoveVideoToServo,
+    NewGroup,
+    AddToGroup(u64),
+    EditGroup(u64),
 }
+
+/// A local native tab. This must never be passed to a web controller or
+/// accepted as a destination by the network navigation allowlist.
+pub const SETTINGS_URL: &str = "astra://settings";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum RedditCommand {

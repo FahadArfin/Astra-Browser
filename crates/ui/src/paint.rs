@@ -1,7 +1,11 @@
 mod backdrop;
 
-use super::{home, icons, px, rect, Layout};
-use model::{Action, Settings, Tab, Window};
+use super::{
+    home, icons,
+    layout::{group_chip_width, group_title},
+    px, rect, Layout, TabMotion,
+};
+use model::{Action, Group, Settings, Tab, Window};
 use std::{
     cell::{Cell, OnceCell, RefCell},
     collections::HashSet,
@@ -34,6 +38,38 @@ fn blend(a: u32, b: u32, percent: u32) -> u32 {
         ((((a >> shift) & 255) * (100 - percent) + ((b >> shift) & 255) * percent) / 100) << shift
     };
     channel(16) | channel(8) | channel(0)
+}
+
+fn luminance(color: u32) -> f64 {
+    let channel = |shift: u32| {
+        let srgb = f64::from((color >> shift) & 255) / 255.0;
+        if srgb <= 0.04045 {
+            srgb / 12.92
+        } else {
+            ((srgb + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+}
+
+fn group_color(group: &Group, p: Palette) -> u32 {
+    if p.high {
+        return p.ink;
+    }
+    let color = u32::from_str_radix(group.color.trim().trim_start_matches('#'), 16)
+        .ok()
+        .filter(|value| *value <= 0xFFFFFF)
+        .unwrap_or(p.accent);
+    let tray = luminance(p.tray) + 0.05;
+    // Retain the saved hue where it has enough contrast against the strip.
+    for amount in [0, 16, 32, 48, 64, 80] {
+        let adjusted = blend(color, p.ink, amount);
+        let foreground = luminance(adjusted) + 0.05;
+        if foreground.max(tray) >= 3.0 * foreground.min(tray) {
+            return adjusted;
+        }
+    }
+    p.ink
 }
 
 pub fn high_contrast() -> bool {
@@ -120,6 +156,20 @@ impl Palette {
                 hover_text: system(COLOR_HIGHLIGHTTEXT),
             };
         }
+        Self::standard(s, private, dark)
+    }
+
+    fn for_home(self, s: &Settings, private: bool) -> Self {
+        // Wallpaper and its foreground always use a matched palette. The
+        // rest of the frame continues to follow the browser theme.
+        match s.new_tab_background.as_str() {
+            "night" if !self.high && !self.dark => Self::standard(s, private, true),
+            "dawn" if !self.high && self.dark => Self::standard(s, private, false),
+            _ => self,
+        }
+    }
+
+    fn standard(s: &Settings, private: bool, dark: bool) -> Self {
         let accent = if private { 0x8150C9 } else { s.accent };
         if dark {
             Self {
@@ -164,12 +214,15 @@ pub fn address_colors(s: &Settings) -> (u32, u32) {
 #[derive(Debug, PartialEq, Eq)]
 enum SiteCue {
     NewTab,
+    Settings,
     Unknown,
     Failed,
     Http,
     CheckHost,
     Https,
 }
+
+const SETTINGS_GLYPH: &str = "\u{e713}";
 
 struct SiteAddress {
     url: url::Url,
@@ -180,6 +233,9 @@ fn site_cue(tab: Option<&Tab>) -> (SiteCue, Option<SiteAddress>) {
     let Some(tab) = tab.filter(|tab| !tab.url.is_empty()) else {
         return (SiteCue::NewTab, None);
     };
+    if tab.url == model::SETTINGS_URL {
+        return (SiteCue::Settings, None);
+    }
     let Some(url) = model::navigation::web_url(&tab.url) else {
         return (SiteCue::Unknown, None);
     };
@@ -211,6 +267,7 @@ pub fn site_tooltip(tab: Option<&Tab>) -> String {
     let (cue, address) = site_cue(tab);
     let details = match cue {
         SiteCue::NewTab => return "New tab · No site connection".into(),
+        SiteCue::Settings => return "Astra Settings · Browser page".into(),
         SiteCue::Unknown => {
             return "Cannot identify this site. Avoid entering sensitive information.".into();
         }
@@ -641,6 +698,7 @@ mod accelerated {
 /// Release this UI thread's cached Direct2D address target. The next paint
 /// can recreate it in Performance mode.
 pub fn release_paint_cache() {
+    home::release_wallpaper();
     accelerated::release();
     icons::release_glyph_cache();
 }
@@ -779,6 +837,13 @@ struct Canvas<'a> {
     saved: i32,
     resources: &'a PaintResources,
     dirty: RECT,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TabStyle {
+    Static,
+    Sliding,
+    Lifted,
 }
 
 impl Drop for Canvas<'_> {
@@ -1017,13 +1082,14 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    fn tab_background(&self, id: u64, w: &Window, hot: u32) -> u32 {
+    fn tab_background(&self, id: u64, w: &Window, hot: u32, style: TabStyle) -> u32 {
         let p = self.colors;
-        if id == w.active {
+        if style == TabStyle::Lifted || id == w.active {
             if p.high {
                 p.hover
             } else {
-                blend(p.surface, p.accent, 8 + 6 * hot / 100)
+                let lift = if style == TabStyle::Lifted { 10 } else { 0 };
+                blend(p.surface, p.accent, 8 + lift + 6 * hot / 100)
             }
         } else {
             let base = if !p.high && Some(id) == w.split {
@@ -1035,43 +1101,95 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    fn tab(
-        &self,
-        r: RECT,
-        tab: &Tab,
-        state: &ChromeState<'_>,
-        chip: Option<RECT>,
-        horizontal: bool,
-    ) {
+    fn group_chip(&self, r: RECT, group: &Group, color: u32, hot: u32) {
+        let p = self.colors;
+        let (background, ink) = if p.high {
+            if hot != 0 {
+                (p.hover, p.hover_text)
+            } else {
+                (p.ink, p.tray)
+            }
+        } else {
+            // Black and white meet 4.5:1 at their contrast crossover.
+            let ink = if luminance(color) >= 0.179 {
+                0
+            } else {
+                0xFFFFFF
+            };
+            (blend(color, 0xFFFFFF ^ ink, hot * 16 / 100), ink)
+        };
+        if p.high {
+            self.rounded(r, 7, p.ink);
+            self.rounded(inset(r, self.d(1), self.d(1)), 6, background);
+        } else {
+            self.rounded(r, 7, background);
+        }
+        let width = r.right - r.left;
+        let title = group_title(group);
+        if width < self.d(38) {
+            let initial = title
+                .chars()
+                .next()
+                .map_or("", |ch| &title[..ch.len_utf8()]);
+            self.label(r, initial, Face::Small, ink, true);
+            return;
+        }
+        let mut text = inset(r, self.d(5), 0);
+        if width >= self.d(56).max(group_chip_width(group, self.dpi)) {
+            let arrow = if group.collapsed {
+                "\u{e76c}"
+            } else {
+                "\u{e70d}"
+            };
+            let right = text.right + self.d(3);
+            text.right -= self.d(13);
+            self.glyph(rect(text.right, r.top, right, r.bottom), arrow, ink, true);
+        }
+        self.label(text, title, Face::Small, ink, false);
+    }
+
+    fn tab(&self, r: RECT, tab: &Tab, state: &ChromeState<'_>, horizontal: bool, style: TabStyle) {
         let p = self.colors;
         let d = |n| self.d(n);
         let (w, hover_level) = (state.window, state.hover_level);
         let active = tab.id == w.active;
         let split = Some(tab.id) == w.split;
+        let lifted = style == TabStyle::Lifted;
         let hot_level =
             (hover_level(Action::Select(tab.id)) + hover_level(Action::Close(tab.id))).min(100);
-        let bg = self.tab_background(tab.id, w, hot_level);
-        let highlighted = p.high && (active || hot_level != 0);
+        let bg = self.tab_background(tab.id, w, hot_level, style);
+        let highlighted = p.high && (active || lifted || hot_level != 0);
         let fg = if highlighted {
             p.hover_text
         } else {
             blend(
-                if active || split { p.ink } else { p.sub },
+                if active || split || lifted {
+                    p.ink
+                } else {
+                    p.sub
+                },
                 p.hover_text,
                 hot_level,
             )
         };
-        if (active && !p.high) || split {
-            let edge = if p.high {
+        if lifted || (active && !p.high) || split {
+            let edge = if lifted {
+                if p.high {
+                    p.ink
+                } else {
+                    p.accent
+                }
+            } else if p.high {
                 fg
             } else if active {
                 blend(p.edge, p.accent, 31)
             } else {
                 p.edge
             };
+            let inset_width = d(if lifted { 2 } else { 1 });
             self.rounded(r, 8, edge);
-            self.rounded(inset(r, d(1), d(1)), 7, bg);
-        } else if hot_level != 0 || active {
+            self.rounded(inset(r, inset_width, inset_width), 7, bg);
+        } else if hot_level != 0 || active || style == TabStyle::Sliding {
             self.rounded(r, 8, bg);
         }
         if active {
@@ -1089,61 +1207,20 @@ impl<'a> Canvas<'a> {
             self.fill(mark, if p.high { fg } else { p.accent });
         }
         let compact = r.right - r.left < d(88);
-        if let Some(group) = tab
-            .group
-            .and_then(|id| w.groups.iter().find(|g| g.id == id))
+        if tab.group.is_none()
+            && horizontal
+            && !active
+            && !split
+            && !lifted
+            && hot_level == 0
+            && !compact
         {
-            let color = if p.high {
-                fg
-            } else {
-                u32::from_str_radix(group.color.trim_start_matches('#'), 16).unwrap_or(p.accent)
-            };
-            self.fill(
-                rect(
-                    r.left + d(8),
-                    r.bottom - d(3),
-                    r.right - d(8),
-                    r.bottom - d(1),
-                ),
-                color,
-            );
-            if let Some(c) = chip {
-                let level = hover_level(Action::ToggleGroup(group.id));
-                let (fill, ink) = if p.high {
-                    if level != 0 {
-                        (p.hover, p.hover_text)
-                    } else {
-                        (bg, fg)
-                    }
-                } else {
-                    (
-                        blend(bg, color, 19 + 16 * level / 100),
-                        blend(fg, p.hover_text, level),
-                    )
-                };
-                self.rounded(c, 6, fill);
-                let arrow = if group.collapsed {
-                    "\u{e76c}"
-                } else {
-                    "\u{e70d}"
-                };
-                let glyph_right = c.left + d(24);
-                self.glyph(rect(c.left, c.top, glyph_right, c.bottom), arrow, ink, true);
-                self.label(
-                    rect(glyph_right, c.top, c.right - d(4), c.bottom),
-                    &group.name,
-                    Face::Small,
-                    ink,
-                    false,
-                );
-            }
-        } else if horizontal && !active && !split && hot_level == 0 && !compact {
             self.fill(
                 rect(r.right - d(1), r.top + d(8), r.right, r.bottom - d(8)),
                 p.edge,
             );
         }
-        let mut left = chip.map_or(r.left + d(8), |c| c.right + d(3));
+        let mut left = r.left + d(8);
         let mut right = r.right - d(8);
         let show_close = !tab.pinned && !compact;
         if show_close {
@@ -1152,7 +1229,10 @@ impl<'a> Canvas<'a> {
         let dormancy = TabDormancy::of(tab);
         let cue_ink = if highlighted { fg } else { p.ink };
         let attention = tab.failed || tab.loading || dormancy.is_some();
-        let status = if tab.failed {
+        let settings = tab.url == model::SETTINGS_URL;
+        let status = if settings {
+            SETTINGS_GLYPH
+        } else if tab.failed {
             "\u{e7ba}"
         } else if tab.loading {
             "\u{e895}"
@@ -1185,6 +1265,7 @@ impl<'a> Canvas<'a> {
         };
         let icon = |bounds| {
             !attention
+                && !settings
                 && overlaps(bounds, self.dirty)
                 && !tab.url.is_empty()
                 && unsafe { icons::draw(self.dc, tab.id, bounds, d(16), bg) }
@@ -1205,7 +1286,7 @@ impl<'a> Canvas<'a> {
             }
             if let Some(state) = dormancy {
                 self.dormancy_mark(primary, state, cue_ink, bg);
-            } else if attention {
+            } else if attention || settings {
                 self.glyph(primary, status, status_color, false);
             } else if let Some(audio) = audio {
                 self.glyph(primary, audio, cue_ink, false);
@@ -1238,7 +1319,7 @@ impl<'a> Canvas<'a> {
         let available = right - left;
         if dormancy.is_some()
             || available >= d(54)
-            || ((attention || tab.pinned) && available >= d(28))
+            || ((settings || attention || tab.pinned) && available >= d(28))
         {
             let bounds = rect(left, r.top, (left + d(20)).min(right), r.bottom);
             if let Some(state) = dormancy {
@@ -1274,6 +1355,8 @@ impl<'a> Canvas<'a> {
         }
         let title = if !tab.title.trim().is_empty() {
             &tab.title
+        } else if settings {
+            "Settings"
         } else if tab.url.is_empty() {
             "New tab"
         } else {
@@ -1376,7 +1459,8 @@ impl<'a> Canvas<'a> {
             }
             Action::Close(id) => {
                 mini = true;
-                let highlighted = id == w.active || state.hover == Some(Action::Select(id));
+                let highlighted =
+                    id == w.active || state.hover == Some(Action::Select(id)) || base == p.hover;
                 let rest = if p.high && highlighted {
                     p.hover_text
                 } else {
@@ -1407,6 +1491,7 @@ impl<'a> Canvas<'a> {
                 };
                 match cue {
                     SiteCue::NewTab => "\u{e721}",
+                    SiteCue::Settings => SETTINGS_GLYPH,
                     SiteCue::Https => "\u{e946}",
                     _ => "\u{e7ba}",
                 }
@@ -1511,12 +1596,116 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    fn tab_control(
+        &self,
+        r: RECT,
+        action: Action,
+        state: &ChromeState<'_>,
+        horizontal: bool,
+        style: TabStyle,
+    ) {
+        let w = state.window;
+        match action {
+            Action::Select(id) => {
+                if let Some(tab) = w.tabs.iter().find(|tab| tab.id == id) {
+                    self.tab(r, tab, state, horizontal, style);
+                }
+            }
+            Action::Close(id) => {
+                let level = state.hover_level;
+                let hot = (level(Action::Select(id)) + level(action)).min(100);
+                let base = self.tab_background(id, w, hot, style);
+                self.button(r, action, base, state, 0);
+            }
+            _ => {}
+        }
+    }
+
+    fn moving_tabs(
+        &self,
+        l: &Layout,
+        state: &ChromeState<'_>,
+        motion: &TabMotion,
+        visible: &impl Fn(RECT) -> bool,
+        paint_groups: &impl Fn(),
+    ) -> bool {
+        let horizontal = l.toolbar.left == 0;
+        let hits = &l.hits[..l.chrome_count];
+        let strip = hits
+            .iter()
+            .filter_map(|&(r, action)| {
+                matches!(action, Action::Select(_) | Action::ToggleGroup(_)).then_some(r)
+            })
+            .reduce(|a, b| {
+                rect(
+                    a.left.min(b.left),
+                    a.top.min(b.top),
+                    a.right.max(b.right),
+                    a.bottom.max(b.bottom),
+                )
+            });
+        let Some(strip) = strip.filter(|&r| visible(r)) else {
+            paint_groups();
+            return true;
+        };
+        // Clip each moving layer to the strip. Group rails can extend
+        // beyond that clip and belong immediately below the dragged tab.
+        for style in [TabStyle::Sliding, TabStyle::Lifted] {
+            if style == TabStyle::Lifted {
+                paint_groups();
+            }
+            unsafe {
+                let saved = SaveDC(self.dc);
+                if saved == 0 {
+                    return false;
+                }
+                if IntersectClipRect(self.dc, strip.left, strip.top, strip.right, strip.bottom)
+                    == ERROR
+                {
+                    RestoreDC(self.dc, saved);
+                    return false;
+                }
+                for &(mut r, action) in hits.iter().rev() {
+                    let (Action::Select(id) | Action::Close(id)) = action else {
+                        continue;
+                    };
+                    if (id == motion.dragged) != (style == TabStyle::Lifted) {
+                        continue;
+                    }
+                    let offset = motion
+                        .offsets
+                        .iter()
+                        .find_map(|&(tab, offset)| (tab == id).then_some(offset))
+                        .unwrap_or(0);
+                    if horizontal {
+                        r.left += offset;
+                        r.right += offset;
+                    } else {
+                        r.top += offset;
+                        r.bottom += offset;
+                    }
+                    if intersection(r, strip).is_some_and(visible) {
+                        let style = if style == TabStyle::Sliding && offset == 0 {
+                            TabStyle::Static
+                        } else {
+                            style
+                        };
+                        self.tab_control(r, action, state, horizontal, style);
+                    }
+                }
+                RestoreDC(self.dc, saved);
+            }
+        }
+        true
+    }
+
     fn chrome(
         &self,
         l: &Layout,
         state: &ChromeState<'_>,
         sparse: bool,
         address_ready: Option<RECT>,
+        tab_motion: Option<&TabMotion>,
     ) -> bool {
         let (w, hover, hover_level) = (state.window, state.hover, state.hover_level);
         let p = self.colors;
@@ -1573,29 +1762,42 @@ impl<'a> Canvas<'a> {
                 }
             }
         }
+        // Keep each chip above sliding neighbors but below the lifted tab.
+        let paint_groups = || {
+            for run in &l.group_runs {
+                let rail_visible = visible(run.rail);
+                let chip_visible = visible(run.chip);
+                if !rail_visible && !chip_visible {
+                    continue;
+                }
+                if let Some(group) = w.groups.iter().find(|group| group.id == run.id) {
+                    let color = group_color(group, p);
+                    if rail_visible {
+                        self.fill(run.rail, color);
+                    }
+                    if chip_visible {
+                        let hot = hover_level(Action::ToggleGroup(group.id));
+                        self.group_chip(run.chip, group, color, hot);
+                    }
+                }
+            }
+        };
+        let moving = tab_motion
+            .is_some_and(|motion| self.moving_tabs(l, state, motion, &visible, &paint_groups));
         // Hit precedence is the reverse of draw order.
-        let hits = &l.hits[..l.chrome_count];
-        for (i, &(r, a)) in hits.iter().enumerate().rev() {
+        for &(r, a) in l.hits[..l.chrome_count].iter().rev() {
             if !visible(r) {
                 continue;
             }
             match a {
-                Action::Select(id) => {
-                    if let Some(t) = w.tabs.iter().find(|t| t.id == id) {
-                        let chip = i.checked_sub(1).and_then(|j| match hits[j] {
-                            (bounds, Action::ToggleGroup(_)) => Some(bounds),
-                            _ => None,
-                        });
-                        self.tab(r, t, state, chip, bar.left == 0);
+                Action::Select(_) | Action::Close(_) => {
+                    if !moving {
+                        self.tab_control(r, a, state, bar.left == 0, TabStyle::Static);
                     }
                 }
                 Action::ToggleGroup(_) | Action::FocusAddress => {}
                 _ => {
                     let base = match a {
-                        Action::Close(id) => {
-                            let hot = (hover_level(Action::Select(id)) + hover_level(a)).min(100);
-                            self.tab_background(id, w, hot)
-                        }
                         Action::SiteInfo | Action::Bookmark if overlaps(r, l.omnibox) => p.field,
                         _ if overlaps(r, bar) => p.surface,
                         _ => p.tray,
@@ -1603,6 +1805,9 @@ impl<'a> Canvas<'a> {
                     self.button(r, a, base, state, l.hidden);
                 }
             }
+        }
+        if !moving {
+            paint_groups();
         }
         gdi_address
     }
@@ -1827,6 +2032,7 @@ pub unsafe fn paint(
     caption_pressed: u32,
     control_focus: Option<RECT>,
     tab_drop_marker: Option<RECT>,
+    tab_motion: Option<&TabMotion>,
     address_stats: &Cell<AddressPaintStats>,
 ) {
     let mut ps = PAINTSTRUCT::default();
@@ -1910,7 +2116,13 @@ pub unsafe fn paint(
             }
             let mut gdi_address = false;
             if let Layer::Chrome = layer {
-                gdi_address = canvas.chrome(l, &chrome, complex && dc == target, address_ready);
+                gdi_address = canvas.chrome(
+                    l,
+                    &chrome,
+                    complex && dc == target,
+                    address_ready,
+                    tab_motion,
+                );
                 if l.chrome_count != 0 && l.controls.iter().any(|&(r, _)| overlaps(r, dirty)) {
                     canvas.caption_controls(l, caption_hover, caption_pressed, IsZoomed(hwnd) != 0);
                 }
@@ -1941,9 +2153,11 @@ pub unsafe fn paint(
                     home::paint(
                         dc,
                         &home::layout(r, dpi),
-                        &crate::theme::Theme::from_palette(p),
+                        &crate::theme::Theme::from_palette(p.for_home(s, private)),
+                        s.new_tab_background != "plain",
                         hover.as_ref(),
                         private,
+                        &hover_level,
                     );
                 }
             }
@@ -2185,7 +2399,7 @@ fn contrast_chrome_paints_windows_system_colors() {
                 private: true,
                 focus_level: 100,
             };
-            assert!(canvas.chrome(&layout, &state, false, None));
+            assert!(canvas.chrome(&layout, &state, false, None, None));
             canvas.caption_controls(&layout, HTCLOSE, HTCLOSE, false);
         }
         let actual = samples.map(|(_, x, y, _)| GetPixel(dc, x, y));

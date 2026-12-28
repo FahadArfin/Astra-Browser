@@ -18,6 +18,13 @@ from features import FeatureRun, GW_OWNER, IDOK, LB_SETCURSEL, WM_COMMAND
 from isolated_checks import check_desktop
 from msaa_live import ROLE_PAGE_TAB, ROLE_PUSH_BUTTON, client_for, require
 from keyboard_nav import GuiThreadInfo
+from settings_tab import (
+    close_settings_tab, get_settings_control, settings_category_is_current, wait_for_settings_tab,
+)
+from site_information import (
+    COOKIES_AND_SITE_DATA, MORE_SITE_INFORMATION, SITE_INFORMATION, click_site_action,
+    open_site_subpanel, site_panel,
+)
 from smoke import Browser, SmokeFailure, WM_GETTEXT, bind
 from wizard import WM_CHAR, WM_CONTEXTMENU
 
@@ -187,16 +194,23 @@ class OriginRun(FeatureRun):
                 f"Could not select {text!r}")
         self.browser.post(dialog, WM_COMMAND, IDOK)
 
-    def open_site_action(self, server, row):
+    def open_site_action(self, server, action, section=None):
         with client_for(self, self.frame) as client:
-            cue = client.find(client.children(), "Site information", ROLE_PUSH_BUTTON)
+            cue = client.find(client.children(), SITE_INFORMATION, ROLE_PUSH_BUTTON)
             lines = client.string(12, "accDescription", cue).splitlines()
             require(lines == ["HTTP is unencrypted. Avoid entering passwords or payment details.", server.origin], "Incorrect native HTTP origin cue")
             client.invoke(cue)
-        self.select_row(self.dialog("Site information"), row)
+        panel = site_panel(self)
+        if section:
+            label, title = section
+            panel = open_site_subpanel(self, panel, label, title)
+        click_site_action(self, panel, action)
+
+    def open_site_credentials(self, server):
+        self.open_site_action(server, "Passwords and credentials", ("More", MORE_SITE_INFORMATION))
 
     def site_address(self, server):
-        self.open_site_action(server, f"Site address · {server.origin}")
+        self.open_site_action(server, "Site address", ("More", MORE_SITE_INFORMATION))
         dialog = self.dialog("Site address")
         expected = [
             f"Origin · {server.origin}", f"ASCII host · {server.host}", "Scheme · HTTP",
@@ -208,7 +222,7 @@ class OriginRun(FeatureRun):
         return expected
 
     def site_storage(self, server):
-        self.open_site_action(server, "Site data and storage")
+        self.open_site_action(server, "Site storage", (COOKIES_AND_SITE_DATA, COOKIES_AND_SITE_DATA))
         return self.dialog(f"Site data and storage · {server.origin}")
 
     def session_cookies(self, server):
@@ -320,7 +334,7 @@ class OriginRun(FeatureRun):
 
     def cancel_credential_manager(self, server):
         before = self.browser.state(self.frame)
-        self.open_site_action(server, CREDENTIAL_STORAGE)
+        self.open_site_credentials(server)
         self.decline_credential_manager()
         require(self.browser.frames() == [self.frame] and self.browser.state(self.frame) == before,
                 "Canceling the handoff changed the active browsing context")
@@ -341,20 +355,19 @@ class OriginRun(FeatureRun):
             require("Review folder permissions…" in self.list_rows(review)[1],
                     "The profile handoff did not offer existing extension review")
             self.select_row(review, "Extension settings…")
-            settings = self.dialog("Astra Browser Settings")
-            tabs = self.wait("settings navigation", lambda: self.child(settings, "SysTabControl32"))
-            self.wait("Privacy page selected", lambda: self.scalar(tabs, 0x130B) == 3)
+            settings = wait_for_settings_tab(self.browser, self.wait, self.frame)
+            self.wait("Privacy page selected",
+                      lambda: settings_category_is_current(self.browser, settings, "Privacy"))
             user = ctypes.WinDLL("user32", use_last_error=True)
-            control = bind(user, "GetDlgItem", wintypes.HWND, wintypes.HWND, ctypes.c_int)
-            extensions = control(settings, 142)
-            self.browser.require_owned(extensions)
+            extensions = self.wait("the native Extensions checkbox",
+                                   lambda: get_settings_control(self.browser, settings, 142))
             keyboard = bind(user, "GetGUIThreadInfo", wintypes.BOOL, wintypes.DWORD, ctypes.POINTER(GuiThreadInfo))
             thread = bind(user, "GetWindowThreadProcessId", wintypes.DWORD, wintypes.HWND, ctypes.c_void_p)
             info = GuiThreadInfo(size=ctypes.sizeof(GuiThreadInfo))
             self.wait("focus on the extensions checkbox",
                       lambda: keyboard(thread(settings, None), ctypes.byref(info)) and info.focus == extensions)
             require(self.scalar(extensions, 0x00F0) == 0, "Opening extension settings enabled extensions")
-            self.close_dialog(settings)
+            close_settings_tab(self.browser, self.wait, self.frame, settings)
             checks["extension_settings"] = "Focused the unchecked option on the Privacy page, then canceled."
             self.probe(first, "seed", "seeded")
             first_address = self.site_address(first)

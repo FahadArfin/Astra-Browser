@@ -3,6 +3,7 @@
 mod cookies;
 mod credentials;
 mod passkeys;
+mod popup;
 
 pub(crate) use credentials::{
     report_saved_password_cleanup, show_profile as show_password_managers,
@@ -16,7 +17,7 @@ use engine::{
     privacy::{self, SiteStorage, SiteStorageUsage},
     tools, DocumentStamp,
 };
-use model::navigation;
+use model::{navigation, Action};
 use ui::dialog::{confirm, info, pick, report};
 use webview2_com::{take_pwstr, Microsoft::Web::WebView2::Win32::ICoreWebView2};
 use windows::core::PWSTR;
@@ -227,10 +228,13 @@ impl Site {
         result.ok().map(|_| source)
     }
 
+    fn source_at_origin(&self) -> Option<String> {
+        self.source()
+            .filter(|source| navigation::origin(source) == self.origin)
+    }
+
     fn checked_source(&self) -> Option<String> {
-        let source = self
-            .source()
-            .filter(|source| navigation::origin(source) == self.origin);
+        let source = self.source_at_origin();
         if source.is_none() {
             self.show_changed();
         }
@@ -246,72 +250,70 @@ impl Site {
     }
 
     fn menu(self) {
-        let certificate_error = engine::security::last_certificate_error(&self.core);
-        if self.origin.is_empty()
-            || self
-                .source()
-                .is_none_or(|source| navigation::origin(&source) != self.origin)
-        {
-            if let Some(report) = certificate_error {
-                info(self.hwnd, CERTIFICATE_ERROR_TITLE, &report);
-            } else if self.origin.is_empty() {
-                info(
-                    self.hwnd,
-                    "Site information",
-                    "Open an HTTP or HTTPS website without embedded credentials to see its site information.",
-                );
-            } else {
-                self.show_changed();
-            }
-            return;
-        }
+        use popup::{Page, SiteAction};
 
-        let https = self.origin.starts_with("https://");
-        let mut actions = vec![
-            format!("Connection information · {}", self.origin),
-            "Site permissions".into(),
-            "Site data and storage".into(),
-        ];
-        if https {
-            actions.push("View server certificate".into());
-        }
-        let reputation_index = actions.len();
-        actions.push("Phishing and malware protection · SmartScreen".into());
-        let cookies_index = actions.len();
-        actions.push("Cookies".into());
-        let passkeys_index = actions.len();
-        actions.push(passkeys::TITLE.into());
-        let address_index = actions.len();
-        actions.push(format!("Site address · {}", self.origin));
-        let certificate_error_index = certificate_error.is_some().then(|| {
-            let index = actions.len();
-            actions.push(CERTIFICATE_ERROR_TITLE.into());
-            index
-        });
-        let credentials_index = actions.len();
-        actions.push(credentials::TITLE.into());
-        match pick(self.hwnd, "Site information", &actions) {
-            Some(0) => self.connection(false),
-            Some(1) => self.permissions(),
-            Some(2) => self.storage(),
-            Some(3) if https => self.connection(true),
-            Some(index) if index == reputation_index => self.reputation(),
-            Some(index) if index == cookies_index => cookies::show(self),
-            Some(index) if index == passkeys_index => passkeys::show(self),
-            Some(index) if index == credentials_index => credentials::show(&self),
-            Some(index) if index == address_index => self.site_address(),
-            Some(index) if Some(index) == certificate_error_index => {
-                let report = engine::security::last_certificate_error(&self.core);
-                info(
-                    self.hwnd,
-                    CERTIFICATE_ERROR_TITLE,
-                    report
-                        .as_deref()
-                        .unwrap_or("There is no recent blocked certificate request."),
-                );
+        let mut page = Page::Overview;
+        let address =
+            navigation::web_url(&self.origin).filter(|_| self.source_at_origin().is_some());
+        loop {
+            let has_certificate_error =
+                engine::security::last_certificate_error(&self.core).is_some();
+            // A canceled TLS navigation can leave WebView2 on the previous document.
+            // The tab's blocked-request report is scoped separately from page controls.
+            if !self.origin.is_empty() && address.is_none() && !has_certificate_error {
+                return self.show_changed();
             }
-            _ => {}
+            let Some(anchor) = crate::frame::action_anchor(self.hwnd, Action::SiteInfo)
+                .or_else(|| crate::frame::action_anchor(self.hwnd, Action::Menu))
+            else {
+                return;
+            };
+            let Some(action) = popup::show(
+                self.hwnd,
+                anchor,
+                page,
+                &self.origin,
+                address.as_ref(),
+                has_certificate_error,
+            ) else {
+                return;
+            };
+            if address.is_none() {
+                if matches!(action, SiteAction::CertificateError) {
+                    self.show_certificate_error();
+                }
+                return;
+            }
+            if self.checked_source().is_none() {
+                return;
+            }
+            page = match action {
+                SiteAction::Back => Page::Overview,
+                SiteAction::CookiesAndData => Page::CookiesAndData,
+                SiteAction::More => Page::More,
+                SiteAction::Connection => return self.connection(false),
+                SiteAction::Certificate => return self.connection(true),
+                SiteAction::Permissions => return self.permissions(),
+                SiteAction::Cookies => return cookies::show(self),
+                SiteAction::Storage => return self.storage(),
+                SiteAction::Passkeys => return passkeys::show(self),
+                SiteAction::Credentials => return credentials::show(&self),
+                SiteAction::Address => return self.site_address(),
+                SiteAction::SmartScreen => return self.reputation(),
+                SiteAction::CertificateError => return self.show_certificate_error(),
+            };
         }
+    }
+
+    fn show_certificate_error(&self) {
+        let report = engine::security::last_certificate_error(&self.core);
+        info(
+            self.hwnd,
+            CERTIFICATE_ERROR_TITLE,
+            report
+                .as_deref()
+                .unwrap_or("There is no recent blocked certificate request."),
+        );
     }
 
     fn site_address(&self) {
@@ -645,7 +647,7 @@ impl Site {
         let message = format!(
             "{host}\n\n{total} host-only session {noun} for this page. This count excludes \
              persistent cookies and shared domain cookies.\n\nCookies can be shared across ports \
-             and between HTTP and HTTPS. Use Site information → Cookies to review individual cookies."
+             and between HTTP and HTTPS. Use Site information → Cookies and site data to review individual cookies."
         );
         info(self.hwnd, TITLE, &message);
     }

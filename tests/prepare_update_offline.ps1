@@ -186,7 +186,7 @@ $prepare = Join-Path $testRoot 'prepare-update-offline.ps1'
 New-OfflinePreparationScript (Join-Path $PackagingDirectory 'prepare-update.ps1') $prepare
 
 $previousVersion = '0.1.18'
-$version = '0.1.21'
+$version = '0.1.22'
 $repository = 'FahadArfin/Astra-Browser'
 $releaseApi = "https://api.github.com/repos/$repository/releases/latest"
 $releasePage = "https://github.com/$repository/releases/tag/v$version"

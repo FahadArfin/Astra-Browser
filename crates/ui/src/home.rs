@@ -6,6 +6,12 @@ use windows_sys::Win32::Foundation::{COLORREF, RECT};
 use windows_sys::Win32::Graphics::Gdi::*;
 
 mod glyphs;
+mod wallpaper;
+
+/// Release decoded artwork as soon as the last visible home pane goes away.
+pub fn release_wallpaper() {
+    wallpaper::release();
+}
 
 pub const LINKS: &[(&str, &str)] = &[
     ("X", "https://x.com/"),
@@ -28,7 +34,6 @@ pub struct HomeLayout {
     density: Density,
     brand: Option<RECT>,
     search: RECT,
-    quick_heading: RECT,
     links: [RECT; LINKS.len()],
     import: Option<RECT>,
 }
@@ -79,7 +84,6 @@ struct HomeSpacing {
     search_gap: i32,
     search_height: i32,
     grid_gap: i32,
-    heading_height: i32,
     row_height: i32,
 }
 
@@ -90,12 +94,11 @@ impl HomeSpacing {
             Density::Regular => Self {
                 top_margin: px(12),
                 cell_min: px(80).max(1),
-                brand_height: px(60),
-                search_gap: px(16),
-                search_height: px(46),
-                grid_gap: px(20),
-                heading_height: px(26),
-                row_height: px(64),
+                brand_height: px(76),
+                search_gap: px(20),
+                search_height: px(54),
+                grid_gap: px(30),
+                row_height: px(84),
             },
             Density::Compact => Self {
                 top_margin: px(8),
@@ -104,7 +107,6 @@ impl HomeSpacing {
                 search_gap: px(8),
                 search_height: px(38),
                 grid_gap: px(10),
-                heading_height: 0,
                 row_height: px(48),
             },
             Density::Minimal => Self {
@@ -114,7 +116,6 @@ impl HomeSpacing {
                 search_gap: px(4),
                 search_height: px(32),
                 grid_gap: px(4),
-                heading_height: 0,
                 row_height: px(32),
             },
         }
@@ -125,7 +126,7 @@ impl HomeSpacing {
     }
 
     fn controls_height(&self, rows: usize) -> i32 {
-        self.search_height + self.grid_gap + self.heading_height + rows as i32 * self.row_height
+        self.search_height + self.grid_gap + rows as i32 * self.row_height
     }
 
     fn fits(&self, width: i32, height: i32) -> bool {
@@ -141,7 +142,7 @@ pub fn layout(body: RECT, dpi: u32) -> HomeLayout {
     let margin = px(if width < px(528) { 16 } else { 24 }).min(width / 8);
     let available = width - 2 * margin;
     let center = body.left + width / 2;
-    let search_width = available.min(px(528));
+    let search_width = available.min(px(588));
     let regular = HomeSpacing::new(dpi, Density::Regular);
     let compact = HomeSpacing::new(dpi, Density::Compact);
     let (density, spacing) = if width >= px(528) && regular.fits(search_width, height) {
@@ -154,13 +155,13 @@ pub fn layout(body: RECT, dpi: u32) -> HomeLayout {
     let columns = spacing.columns(search_width);
     let rows = TILE_COUNT.div_ceil(columns);
     let cell_width = search_width / columns as i32;
-    let grid_width = columns as i32 * cell_width;
     let controls_height = spacing.controls_height(rows);
     let brand_height = spacing.brand_height + spacing.search_gap;
     let show_brand =
         search_width >= px(120) && controls_height + brand_height + spacing.top_margin <= height;
     let block_height = controls_height + if show_brand { brand_height } else { 0 };
-    let top = body.top + ((height - block_height) * 2 / 7).clamp(spacing.top_margin, px(140));
+    // Reserve the horizon for the landscape and keep the grid in open sky.
+    let top = body.top + ((height - block_height) * 31 / 100).max(spacing.top_margin);
     let brand = show_brand.then(|| centered(center, top, search_width, spacing.brand_height));
     let search = centered(
         center,
@@ -168,18 +169,13 @@ pub fn layout(body: RECT, dpi: u32) -> HomeLayout {
         search_width,
         spacing.search_height,
     );
-    let quick_heading = centered(
-        center,
-        search.bottom + spacing.grid_gap,
-        grid_width,
-        spacing.heading_height,
-    );
+    let grid_top = search.bottom + spacing.grid_gap;
     let cell = |index| {
         let row = index / columns;
         let row_items = columns.min(TILE_COUNT - row * columns);
         let left =
             center - (row_items as i32 * cell_width) / 2 + (index % columns) as i32 * cell_width;
-        let top = quick_heading.bottom + row as i32 * spacing.row_height;
+        let top = grid_top + row as i32 * spacing.row_height;
         rect(
             left + px(2),
             top,
@@ -196,7 +192,6 @@ pub fn layout(body: RECT, dpi: u32) -> HomeLayout {
         density,
         brand,
         search,
-        quick_heading,
         links,
         import,
     }
@@ -208,8 +203,10 @@ pub unsafe fn paint(
     hdc: HDC,
     layout: &HomeLayout,
     theme: &Theme,
+    show_wallpaper: bool,
     hot: Option<&Action>,
     private: bool,
+    hover_level: &dyn Fn(Action) -> u32,
 ) {
     let saved = SaveDC(hdc);
     if saved == 0 {
@@ -218,17 +215,18 @@ pub unsafe fn paint(
     let body = layout.body;
     IntersectClipRect(hdc, body.left, body.top, body.right, body.bottom);
     let dpi = layout.dpi;
-    let px = |value| scale(value, dpi);
     let regular = layout.density == Density::Regular;
-    SetDCBrushColor(hdc, page_color(theme));
-    FillRect(hdc, &body, GetStockObject(DC_BRUSH));
+    if theme.high || !show_wallpaper || !wallpaper::paint(hdc, body, theme.dark) {
+        SetDCBrushColor(hdc, page_color(theme));
+        FillRect(hdc, &body, GetStockObject(DC_BRUSH));
+    }
     SetBkMode(hdc, TRANSPARENT as i32);
 
     let icons = GlyphPainter::new();
-    let title = Font::new(dpi, if regular { 42 } else { 30 }, FW_SEMIBOLD);
+    let title = Font::new(dpi, if regular { 54 } else { 30 }, FW_SEMIBOLD);
     let label = Font::new(dpi, 13, FW_SEMIBOLD);
     let link_font = Font::new(dpi, if regular { 13 } else { 12 }, FW_NORMAL);
-    let search_font = Font::new(dpi, if regular { 15 } else { 14 }, FW_NORMAL);
+    let search_font = Font::new(dpi, if regular { 16 } else { 14 }, FW_NORMAL);
 
     paint_brand(hdc, layout, theme, &title, &label, &icons, private);
     if layout.fits(layout.search) && RectVisible(hdc, &layout.search) != 0 {
@@ -238,17 +236,8 @@ pub unsafe fn paint(
             theme,
             &search_font,
             &icons,
-            hot == Some(&Action::FocusAddress),
+            hover_level(Action::FocusAddress),
             private,
-        );
-    }
-    if regular && layout.links().next().is_some() {
-        label.draw(
-            hdc,
-            "Quick links",
-            inset_sides(layout.quick_heading, px(4), px(4)),
-            theme.muted,
-            DT_LEFT,
         );
     }
     for tile @ (bounds, action) in layout.tiles() {
@@ -257,7 +246,11 @@ pub unsafe fn paint(
                 hdc,
                 layout,
                 tile,
-                hot == Some(&action),
+                if theme.high {
+                    u32::from(hot == Some(&action)) * 100
+                } else {
+                    hover_level(action)
+                },
                 theme,
                 &link_font,
                 &icons,
@@ -289,29 +282,44 @@ unsafe fn paint_search(
     theme: &Theme,
     font: &Font,
     icons: &GlyphPainter,
-    hot: bool,
+    level: u32,
     private: bool,
 ) {
     let dpi = layout.dpi;
     let px = |value| scale(value, dpi);
     let bounds = layout.search;
     let width = bounds.right - bounds.left;
-    let (fill, control_ink) = control_colors(theme, hot);
-    let ink = if hot || theme.high {
-        control_ink
+    let hot = level != 0;
+    let (fill, ink, edge) = if theme.high {
+        let (fill, ink) = control_colors(theme, hot);
+        (fill, ink, ink)
     } else {
-        theme.muted
+        let (surface, line, subtle) = if theme.dark {
+            (rgb(0x151E38), rgb(0x485679), rgb(0xCCD6EE))
+        } else {
+            (rgb(0xFDFEFF), rgb(0xBACAE2), rgb(0x415273))
+        };
+        (
+            mix(theme.primary, surface, level * 6 / 100),
+            mix(theme.text, subtle, level),
+            mix(theme.primary, line, level),
+        )
     };
-    let focus_ink = mix(theme.primary, control_ink, 80);
-    let edge = if hot && !theme.high {
-        focus_ink
+    let focus_ink = if theme.high {
+        ink
     } else {
-        theme.edge
+        mix(theme.primary, ink, 68)
     };
-    round_box(hdc, bounds, px(8), fill, Some(edge));
+    round_box(
+        hdc,
+        bounds,
+        (bounds.bottom - bounds.top) / 2,
+        fill,
+        Some(edge),
+    );
 
     let icon_bounds = rect(
-        bounds.left + px(12),
+        bounds.left + px(19).min((width - px(16)).max(0) / 2),
         bounds.top,
         px(16),
         bounds.bottom - bounds.top,
@@ -320,7 +328,7 @@ unsafe fn paint_search(
         icons.draw(hdc, "\u{e721}", icon_bounds, px(16), ink);
     }
     let show_arrow = width >= px(216);
-    let text_bounds = inset_sides(bounds, px(40), px(if show_arrow { 40 } else { 8 }));
+    let text_bounds = inset_sides(bounds, px(48), px(if show_arrow { 46 } else { 8 }));
     let text = if private && layout.brand.is_none() {
         "Search in private window"
     } else {
@@ -330,7 +338,7 @@ unsafe fn paint_search(
     if show_arrow {
         let arrow_ink = if hot && !theme.high { focus_ink } else { ink };
         let arrow_bounds = rect(
-            bounds.right - px(30),
+            bounds.right - px(36) + (px(3) * level as i32 / 100),
             bounds.top,
             px(16),
             bounds.bottom - bounds.top,
@@ -360,7 +368,7 @@ unsafe fn paint_brand(
     let middle = midpoint(brand.top, brand.bottom) - if private { px(6) } else { 0 };
     let regular = layout.density == Density::Regular;
     let word_width = title.width(hdc, "Astra") + px(2);
-    let mark_width = px(if regular { 46 } else { 33 });
+    let mark_width = px(if regular { 60 } else { 33 });
     let gap = px(if regular { 10 } else { 8 });
     let row_left = center - (word_width + mark_width + gap) / 2;
     let mark_color = if theme.high {
@@ -390,7 +398,7 @@ unsafe fn paint_brand(
         mark_width,
         mark_color,
     );
-    let title_height = px(if regular { 48 } else { 32 });
+    let title_height = px(if regular { 66 } else { 32 });
     let word = rect(
         if drawn {
             row_left + mark_width + gap
@@ -417,7 +425,7 @@ unsafe fn paint_link(
     hdc: HDC,
     layout: &HomeLayout,
     (bounds, action): (RECT, Action),
-    selected: bool,
+    level: u32,
     theme: &Theme,
     font: &Font,
     icons: &GlyphPainter,
@@ -441,7 +449,14 @@ unsafe fn paint_link(
         Some(9) => (0xB22E45, 0xFDAEB0),
         _ => (0x246641, 0x9DDCC0),
     };
-    let (control_fill, control_ink) = control_colors(theme, selected);
+    let selected = level != 0;
+    let (control_fill, control_ink) = if theme.high {
+        control_colors(theme, selected)
+    } else if theme.dark {
+        (rgb(0x15203C), rgb(0xF6F8FF))
+    } else {
+        (rgb(0xFBFDFF), rgb(0x172648))
+    };
     let glyph_ink = if theme.high {
         control_ink
     } else if index.is_none() {
@@ -459,38 +474,52 @@ unsafe fn paint_link(
         mix(
             glyph_ink,
             control_fill,
-            match (theme.dark, selected) {
-                (true, true) => 20,
-                (true, false) => 15,
-                (false, true) => 13,
-                (false, false) => 8,
+            if theme.dark {
+                10 + level * 17 / 100
+            } else {
+                3 + level * 12 / 100
             },
         )
     };
-    if selected {
+    if selected && theme.high {
         round_box(hdc, bounds, px(8), control_fill, Some(theme.edge));
     }
     let (tile_size, glyph_size, inset, gap, label_height) = match layout.density {
-        Density::Regular => (38, 23, 3, 4, 18),
+        Density::Regular => (47, 26, 5, 6, 19),
         Density::Compact => (28, 21, 1, 2, 16),
         Density::Minimal => (16, 16, 0, 0, 14),
     };
+    let rise = if layout.density == Density::Regular && !theme.high {
+        px(4) * level as i32 / 100
+    } else {
+        0
+    };
     let side = px(tile_size).min(bounds.right - bounds.left);
     let center = midpoint(bounds.left, bounds.right);
-    let tile = centered(center, bounds.top + px(inset), side, side);
+    let tile = centered(center, bounds.top + px(inset) - rise, side, side);
     if layout.density != Density::Minimal {
         let tile_edge = if theme.high {
             Some(control_ink)
         } else if index.is_none() {
             Some(mix(glyph_ink, tile_fill, 46))
         } else {
-            None
+            Some(mix(glyph_ink, tile_fill, 16 + level * 32 / 100))
         };
-        round_box(hdc, tile, px(8), tile_fill, tile_edge);
+        round_box(
+            hdc,
+            tile,
+            px(if layout.density == Density::Regular {
+                15
+            } else {
+                9
+            }),
+            tile_fill,
+            tile_edge,
+        );
     }
     let mark = index.map_or(Mark::Import, Mark::Service);
     glyphs::draw(icons, hdc, mark, tile, px(glyph_size), glyph_ink);
-    let text_top = tile.bottom + px(gap);
+    let text_top = tile.bottom + px(gap) + rise;
     let text = RECT {
         top: text_top,
         bottom: (text_top + px(label_height)).min(bounds.bottom),
@@ -501,6 +530,24 @@ unsafe fn paint_link(
         Some(index) => LINKS[index].0,
         None => "Import",
     };
+    if !theme.high {
+        let shadow = RECT {
+            top: text.top + 1,
+            bottom: text.bottom + 1,
+            ..text
+        };
+        font.draw(
+            hdc,
+            name,
+            shadow,
+            if theme.dark {
+                rgb(0x090E20)
+            } else {
+                rgb(0xEAF3FF)
+            },
+            DT_CENTER,
+        );
+    }
     font.draw(hdc, name, text, control_ink, DT_CENTER);
 }
 
@@ -693,7 +740,7 @@ mod tests {
                 let body = rect(24, 40, scale(width, dpi), scale(height, dpi));
                 let home = layout(body, dpi);
                 assert!(home.density != Density::Regular);
-                assert_eq!(home.quick_heading.top, home.quick_heading.bottom);
+                assert!(home.links[0].top >= home.search.bottom);
                 let expected = std::iter::once(Action::FocusAddress)
                     .chain((0..LINKS.len()).map(Action::Quick))
                     .chain(std::iter::once(Action::Import));
@@ -708,10 +755,10 @@ mod tests {
     }
 
     #[test]
-    fn roomy_home_keeps_the_quick_links_heading_and_two_complete_rows() {
+    fn roomy_home_keeps_a_clear_search_gap_and_two_complete_rows() {
         let home = layout(rect(0, 80, 800, 600), 96);
         assert!(home.density == Density::Regular);
-        assert!(home.quick_heading.bottom > home.quick_heading.top);
+        assert!(home.links[0].top - home.search.bottom >= 24);
         assert_eq!(home.links().count(), LINKS.len());
         for column in 0..5 {
             assert_eq!(home.links[column].left, home.links[column + 6].left);

@@ -22,7 +22,7 @@ from web_motion_live import HOSTED_INPUT_DESKTOP, require_input_desktop, require
 from wizard import disposable_workspace
 
 
-MODAL_CASE = "modal_dpi_live"
+SETTINGS_CASE = "modal_dpi_live"
 ROOMY_DISPLAY = (1920, 1080)
 
 
@@ -124,49 +124,49 @@ def run_frame(exe, digest, out):
         print(json.dumps({"hosted_frame_dpi": report}), flush=True)
 
 
-def run_modal(exe, digest, out, dpi):
+def run_settings(exe, digest, out, dpi):
     process = subprocess.run(
         [sys.executable, "-B", "tests/isolated_checks.py", "--exe", str(exe), "--out", str(out),
-         "--seconds", "30", MODAL_CASE],
+         "--seconds", "30", SETTINGS_CASE],
         timeout=40, check=False,
     )
     summary = json.loads((out / "summary.json").read_text(encoding="utf-8"))
-    case = summary["cases"].get(MODAL_CASE, {})
+    case = summary["cases"].get(SETTINGS_CASE, {})
     if process.returncode != 1 or case.get("exit") != 2:
-        log = out / f"{MODAL_CASE}.log"
+        log = out / f"{SETTINGS_CASE}.log"
         detail = log.read_text(encoding="utf-8", errors="replace")[-1200:] if log.is_file() else ""
-        raise RuntimeError(f"The {dpi} DPI modal probe did not complete. {case!r} {detail}")
-    modal = json.loads((out / MODAL_CASE / "results.json").read_text(encoding="utf-8"))
-    if summary["sha256"] != digest or modal["sha256"] != digest:
-        raise RuntimeError(f"The {dpi} DPI modal probe did not use the exact candidate")
-    return modal
+        raise RuntimeError(f"The {dpi} DPI Settings probe did not complete. {case!r} {detail}")
+    evidence = json.loads((out / SETTINGS_CASE / "results.json").read_text(encoding="utf-8"))
+    if summary["sha256"] != digest or evidence["sha256"] != digest:
+        raise RuntimeError(f"The {dpi} DPI Settings probe did not use the exact candidate")
+    return evidence
 
 
 def run_candidate(exe, digest, out, bounds, dpi):
     wait_for_display(bounds, dpi)
     frame = run_frame(exe, digest, out / "frame_dpi_live")
-    modal = run_modal(exe, digest, out / "isolated", dpi)
+    settings_probe = run_settings(exe, digest, out / "isolated", dpi)
     native = frame["dpi"]
     frame_layout = native["initial_layout"]
     viewport = native["initial_viewport"]
-    settings = modal["initial"]["settled"]
+    settings = settings_probe["initial"]["settled"]
     mixed = native["mixed_dpi"]
-    # The frame sample is still in memory. The modal sample crossed a JSON boundary.
+    # The frame sample is still in memory. The Settings sample crossed a JSON boundary.
     expected_frame_display = {"monitor_rect": tuple(bounds), "effective_dpi": dpi, "origin": True}
-    expected_modal_display = {"rect": list(bounds), "effective_dpi": dpi, "origin": True}
-    if mixed["references"] != [expected_frame_display] or modal["monitors"] != [expected_modal_display]:
+    expected_settings_display = {"rect": list(bounds), "effective_dpi": dpi, "origin": True}
+    if mixed["references"] != [expected_frame_display] or settings_probe["monitors"] != [expected_settings_display]:
         raise RuntimeError(
             f"Windows did not corroborate the expected display {bounds} at {dpi} DPI. "
-            f"Frame references: {mixed['references']!r}. Modal references: {modal['monitors']!r}."
+            f"Frame references: {mixed['references']!r}. Settings references: {settings_probe['monitors']!r}."
         )
     if (
         native["status"] != "verified"
         or frame["fixture_document_requests"] < 1 or frame["fixture_ready_callbacks"] < 1
-        or mixed["status"] != "unverified" or modal["status"] != "unverified"
-        or mixed["moves"] or modal["moves"]
+        or mixed["status"] != "unverified" or settings_probe["status"] != "unverified"
+        or mixed["moves"] or settings_probe["moves"]
         or frame_layout["dpi"] != dpi or settings["dpi"] != dpi
         or not frame_layout["on_monitor"] or not settings["on_monitor"]
-        or not settings["controls_usable"] or modal["canceled"] is not True
+        or not settings["controls_usable"] or settings_probe["reset_and_closed"] is not True
         or abs(viewport["scale"] - dpi / 96) > 0.001
     ):
         raise RuntimeError(f"Astra and Windows did not corroborate the requested {dpi} DPI in {out}")
@@ -293,7 +293,7 @@ def main():
         "sha256": digest,
         "commit": os.environ["GITHUB_SHA"],
         "scope": "Clean launches on one Windows display at stock and elevated effective DPI. "
-                 "Frame on the hosted input desktop, Settings modal on a separate non-input desktop.",
+                 "Frame on the hosted input desktop, Settings tab on a separate non-input desktop.",
         "status": "failed",
         "mixed_monitor_transitions": "unverified",
     }

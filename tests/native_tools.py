@@ -19,6 +19,7 @@ import tempfile
 from unittest.mock import patch
 
 from features import FeatureRun, GW_OWNER, IDOK, WM_COMMAND
+from site_information import MORE_SITE_INFORMATION, SITE_INFORMATION, click_site_action, open_site_subpanel, site_panel
 from smoke import (
     SmokeFailure,
     VK_CONTROL,
@@ -234,7 +235,7 @@ class NativeToolsRun(FeatureRun):
         where = point.x | (point.y << 16)
         self.browser.post(self.frame, 0x0201, 1, where)  # WM_LBUTTONDOWN
         self.browser.post(self.frame, 0x0202, 0, where)  # WM_LBUTTONUP
-        return self.dialog("Site information")
+        return site_panel(self)
 
     def check_passkeys(self, evidence):
         # The fixture records the genuine result before replacing its own API.
@@ -283,7 +284,7 @@ class NativeToolsRun(FeatureRun):
             lambda: self.fixture.beacons("three") > before
             and self.browser.state(self.frame) == (f"{RELOAD_TITLE} — Astra", url),
         )
-        menu = self.open_site_information()
+        menu = open_site_subpanel(self, self.open_site_information(), "More", MORE_SITE_INFORMATION)
         before = self.fixture.beacons("four")
         # Only arm the reload once Site information holds the old document.
         self.fixture.html = PASSKEY_RELOADED_PAGE
@@ -291,12 +292,12 @@ class NativeToolsRun(FeatureRun):
             "the replacement document's load beacon",
             lambda: self.fixture.beacons("four") > before,
         )
-        self.select_row(menu, PASSKEYS)
+        click_site_action(self, menu, PASSKEYS)
 
         def outcome():
             for dialog in self.windows():
                 title = self.title(dialog)
-                if title not in ("Site information", PASSKEYS) or self.child(dialog, "ListBox"):
+                if title not in (SITE_INFORMATION, PASSKEYS):
                     continue
                 if detail := self.child(dialog, "Edit"):
                     return dialog, title, self.text(detail)
@@ -309,7 +310,7 @@ class NativeToolsRun(FeatureRun):
             or self.get_window(dialog, GW_OWNER) != self.frame
         ):
             raise SmokeFailure("The stale-document dialog was not owned by the fixture frame")
-        if title != "Site information" or message != SITE_CHANGED:
+        if title != SITE_INFORMATION or message != SITE_CHANGED:
             raise SmokeFailure("The same-URL reload did not invalidate the stale passkey check")
         self.close_dialog(dialog)
         self.wait(
@@ -330,7 +331,8 @@ class NativeToolsRun(FeatureRun):
         evidence["windows_build"] = list(build)
         # Windows 11 22H2 added the Settings passkey manager at this build.
         settings_supported = build >= (22621, 2361)
-        self.select_row(self.open_site_information(), PASSKEYS)
+        menu = open_site_subpanel(self, self.open_site_information(), "More", MORE_SITE_INFORMATION)
+        click_site_action(self, menu, PASSKEYS)
         dialog = self.dialog(PASSKEYS)
         if (
             self.class_name(dialog) != "#32770"
@@ -400,7 +402,7 @@ class NativeToolsRun(FeatureRun):
         )
 
     def sharing_permissions(self, origin, expected_state):
-        self.select_row(self.open_site_information(), "Site permissions")
+        click_site_action(self, self.open_site_information(), "Site permissions")
         permissions = self.dialog(f"Site permissions · {origin}")
         _, rows = self.list_rows(permissions)
         sharing = [row for row in rows if row.startswith("Screen sharing · ")]

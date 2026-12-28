@@ -21,9 +21,11 @@ from smoke import BitmapHeader, Capture, WM_CLOSE, bind, loopback_fixture, win_e
 
 WM_SYSCOMMAND, SC_MINIMIZE, SC_RESTORE = 0x0112, 0xF020, 0xF120
 WM_CHAR = 0x0102
+TDM_CLICK_BUTTON, IDCLOSE = 0x0466, 8
 GW_HWNDNEXT, GW_OWNER = 2, 4
 SRCCOPY = 0x00CC0020
 TIMEOUT = 12
+ABOUT_TITLE = "About Astra and updates"
 
 
 class WindowPixels:
@@ -246,7 +248,7 @@ class PopupTransitions:
         self.gui = bind(user, "GetGUIThreadInfo", w.BOOL, w.DWORD, ctypes.POINTER(GuiThreadInfo))
         self.enabled = bind(user, "IsWindowEnabled", w.BOOL, w.HWND)
 
-    def popup(self, window_class):
+    def popup(self, window_class, title="Bookmarks"):
         info = GuiThreadInfo(size=ctypes.sizeof(GuiThreadInfo))
         if window_class == "#32768" and (
             not self.gui(self.thread, ctypes.byref(info)) or info.menu_owner != self.frame
@@ -267,7 +269,8 @@ class PopupTransitions:
             if not self.browser.owns(hwnd):
                 continue
             if window_class == "#32768" or (
-                self.api.get_window(hwnd, GW_OWNER) == self.frame and self.api.title(hwnd) == "Bookmarks"
+                self.api.get_window(hwnd, GW_OWNER) == self.frame
+                and (title is None or self.api.title(hwnd) == title)
             ):
                 return hwnd
         return None
@@ -287,7 +290,7 @@ class PopupTransitions:
     def returned(self):
         self.browser.require_owned(self.frame)
         return (self.enabled(self.frame) and self.active_window() in (None, self.frame)
-                and not self.popup("#32768") and not self.popup("#32770"))
+                and not self.popup("#32768") and not self.popup("#32770", None))
 
 
 def observe_popup_transitions(browser, pixels, frame, out, phases):
@@ -301,18 +304,37 @@ def observe_popup_transitions(browser, pixels, frame, out, phases):
     phases["menu_return"] = observe(browser, pixels, frame, out, "menu-return", guard=popup.returned)
 
     browser.post(popup.menu(), WM_CHAR, ord("b"), 1)  # &Bookmarks
-    dialog = wait_for("the frame-owned Bookmarks dialog", lambda: popup.popup("#32770"))
+    bookmarks = wait_for("the frame-owned Bookmarks flyout", lambda: popup.popup("#32770"))
+    # The private desktop may retain the frame as the thread's active window.
+    active_bookmarks = (bookmarks,) if pixels.visible else (None, frame, bookmarks)
+
+    def flyout_is_active():
+        return (popup.enabled(frame) and popup.active_window() in active_bookmarks
+                and popup.popup("#32770") == bookmarks)
+
+    wait_for("Bookmarks to activate with its frame enabled", flyout_is_active)
+    phases["bookmarks_open"] = observe(browser, pixels, frame, out, "bookmarks-open",
+                                       guard=flyout_is_active, foreground=(bookmarks,))
+    phases["bookmarks_open"]["owner_enabled"] = True
+    phases["bookmarks_open"]["gui_thread_reports_active_flyout"] = popup.active_window() == bookmarks
+    browser.post(bookmarks, WM_CLOSE)
+    wait_for("the frame to return from Bookmarks", popup.returned)
+    phases["bookmarks_return"] = observe(browser, pixels, frame, out, "bookmarks-return", guard=popup.returned)
+
+    browser.post(popup.menu(), WM_CHAR, ord("a"), 1)  # &About Astra
+    dialog = wait_for("the frame-owned About dialog", lambda: popup.popup("#32770", ABOUT_TITLE))
 
     def modal_is_active():
         return (not popup.enabled(frame) and popup.active_window() in (None, dialog)
-                and popup.popup("#32770") == dialog)
+                and popup.popup("#32770", ABOUT_TITLE) == dialog)
 
     wait_for("the modal to disable and deactivate its owner", modal_is_active)
     phases["dialog_active"] = observe(browser, pixels, frame, out, "dialog-active",
                                       guard=modal_is_active, foreground=(dialog,))
+    phases["dialog_active"]["title"] = ABOUT_TITLE
     phases["dialog_active"]["owner_disabled"] = True
     phases["dialog_active"]["gui_thread_reports_active_dialog"] = popup.active_window() == dialog
-    browser.post(dialog, WM_CLOSE)
+    browser.post(dialog, TDM_CLICK_BUTTON, IDCLOSE)
     wait_for("the frame to return from its modal", popup.returned)
     phases["dialog_return"] = observe(browser, pixels, frame, out, "dialog-return", guard=popup.returned)
     phases["dialog_return"]["owner_enabled"] = True

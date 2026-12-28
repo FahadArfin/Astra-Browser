@@ -510,7 +510,9 @@ fn bookmarks(hwnd: HWND, state: &mut State, wid: u64) -> Option<u64> {
         });
         match pick_paged_rows_from(
             |labels, icons| {
-                choose_with_icons(hwnd, &title, description.unwrap_or(""), labels, None, icons)
+                crate::frame::with_action_flyout(hwnd, Action::Bookmarks, || {
+                    choose_with_icons(hwnd, &title, description.unwrap_or(""), labels, None, icons)
+                })
             },
             &commands,
             item_count,

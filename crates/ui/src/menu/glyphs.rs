@@ -1,11 +1,24 @@
 use model::Action;
 
+#[derive(Clone, Copy)]
+pub(super) enum Icon {
+    Glyph(u16),
+    ColorDot(Option<u32>),
+}
+
+pub(super) fn group_dot(color: &str) -> Icon {
+    let rgb = u32::from_str_radix(color.trim().trim_start_matches('#'), 16)
+        .ok()
+        .filter(|value| *value <= 0xFFFFFF);
+    Icon::ColorDot(rgb)
+}
+
 // Shared by Windows 11 Segoe Fluent Icons and Windows 10 Segoe MDL2 Assets.
-pub(super) fn action(action: Action) -> Option<u16> {
+pub(super) fn action(action: Action) -> Option<Icon> {
     use Action::*;
 
-    Some(match action {
-        NewTab => 0xe710,
+    Some(Icon::Glyph(match action {
+        NewTab | NewGroup => 0xe710,
         NewWindow | Detach => 0xe78b,
         External => 0xe8a7,
         PrivateWindow => 0xe72e,
@@ -14,6 +27,8 @@ pub(super) fn action(action: Action) -> Option<u16> {
         Bookmark | Bookmarks | BookmarkGroup => 0xe734,
         SearchTabs | Find => 0xe721,
         Workspace => 0xe8a9,
+        Group => 0xe902,
+        EditGroup(_) => 0xe70f,
         Reload | HardReload => 0xe72c,
         Fullscreen => 0xe740,
         Split => 0xe89a,
@@ -51,24 +66,24 @@ pub(super) fn action(action: Action) -> Option<u16> {
         About | SiteInfo => 0xe946,
         CloseTab | Exit => 0xe711,
         _ => return None,
-    })
+    }))
 }
 
-pub(super) fn submenu(label: &str) -> Option<u16> {
-    Some(match label {
+pub(super) fn submenu(label: &str) -> Option<Icon> {
+    Some(Icon::Glyph(match label {
         "&Tabs and workspaces" => 0xe8a9,
         label if label.starts_with("&Zoom (") => 0xe71e,
         "&View" => 0xe890,
         "&Page" => 0xe8a5,
         "T&ools" => 0xe90f,
         "Mo&ve tab" => 0xe8ab,
-        "Tab &group" => 0xe902,
+        "Add tab to &group" => 0xe902,
         _ => return None,
-    })
+    }))
 }
 
-pub(super) fn editing(label: &str) -> Option<u16> {
-    Some(match label {
+pub(super) fn editing(label: &str) -> Option<Icon> {
+    Some(Icon::Glyph(match label {
         "&Undo" => 0xe7a7,
         "Cu&t" => 0xe8c6,
         "&Copy" | "Copy clean &link" => 0xe8c8,
@@ -76,5 +91,5 @@ pub(super) fn editing(label: &str) -> Option<u16> {
         "&Delete" => 0xe74d,
         "Select &all" => 0xe8b3,
         _ => return None,
-    })
+    }))
 }

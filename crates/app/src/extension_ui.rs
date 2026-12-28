@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use crate::task_ui::ExtensionProcessSample;
 use engine::extensions::{self, Item, PageKind, Pages};
+use model::Action;
 use ui::dialog::{self, ChoiceIcon};
 use webview2_com::{
     CoTaskMemPWSTR, GetProcessExtendedInfosCompletedHandler,
@@ -991,7 +992,9 @@ impl Manager {
             _ => None,
         };
         while let Some(choice) =
-            dialog::choose_with_icons(self.hwnd, title, "", &choices, initial_selection, &icons)
+            crate::frame::with_action_flyout(self.hwnd, Action::Extensions, || {
+                dialog::choose_with_icons(self.hwnd, title, "", &choices, initial_selection, &icons)
+            })
         {
             let Some(action) = actions.get(choice).copied() else {
                 break;
@@ -1412,9 +1415,9 @@ fn review_only(
         })
         .collect::<Vec<_>>();
 
-    while let Some(index) =
+    while let Some(index) = crate::frame::with_action_flyout(hwnd, Action::Extensions, || {
         dialog::choose_with_icons(hwnd, title, description, &choices, None, &icons)
-    {
+    }) {
         match actions.get(index) {
             Some(ReviewAction::Settings(window)) => {
                 crate::queue(crate::Msg::ExtensionSettings(*window));

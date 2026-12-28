@@ -4,7 +4,6 @@ import argparse
 from collections import Counter
 from contextlib import contextmanager
 import ctypes
-from ctypes import wintypes
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -20,16 +19,11 @@ from isolated_checks import check_desktop
 from performance_settings import (
     CB_ERR,
     CB_SELECTSTRING,
-    SETTINGS_TITLE,
     START_FRESH,
-    TAB_CONTROL,
-    TCM_GETCURSEL,
-    WM_COMMAND,
-    WM_LBUTTONDOWN,
-    WM_LBUTTONUP,
     SettingsBrowser,
 )
-from smoke import SmokeFailure, WM_CLOSE, WM_SETTEXT, win_error
+from settings_tab import notify_combo_changed, replace_settings_text
+from smoke import SmokeFailure
 from wizard import BM_CLICK, IDOK, assert_equal, disposable_workspace, read_session
 
 
@@ -41,7 +35,6 @@ PHASES = {
     "on": ("rejected", "rejected"),
     "exception": ("loaded", "rejected"),
 }
-PRIVACY_PANE = 3
 TRACKING_PREVENTION = 140
 PRIVACY_DETAILS = 145
 DETAILS_TEXT = 100
@@ -165,22 +158,7 @@ def fixture():
 
 class TrackerBrowser(SettingsBrowser):
     def privacy(self):
-        self.menu_command("s")
-        dialog = self.dialog(SETTINGS_TITLE)
-        tabs = self.control(dialog, TAB_CONTROL)
-        bounds = wintypes.RECT()
-        if not self.native.window_rect(tabs, ctypes.byref(bounds)):
-            raise win_error("GetWindowRect")
-        width = bounds.right - bounds.left
-        y = max(1, width // 58)
-        for percent in (56, 53, 59, 50, 62, 47, 65, 44, 68, 41, 71):
-            if self.scalar(tabs, TCM_GETCURSEL) == PRIVACY_PANE:
-                break
-            point = (y << 16) | round(width * percent / 100)
-            self.scalar(tabs, WM_LBUTTONDOWN, 1, point)
-            self.scalar(tabs, WM_LBUTTONUP, 0, point)
-        assert_equal(self.scalar(tabs, TCM_GETCURSEL), PRIVACY_PANE, "Privacy tab selection")
-        return dialog
+        return self.open_settings("Privacy")
 
     def check_privacy_notice(self):
         settings = self.privacy()
@@ -199,8 +177,7 @@ class TrackerBrowser(SettingsBrowser):
                 raise SmokeFailure(f"The native privacy notice omits {expected!r}")
         self.post(self.control(details, IDOK), BM_CLICK)
         self.wait("privacy notice to close", lambda: details not in self.owned_windows())
-        self.post(settings, WM_CLOSE)
-        self.wait("privacy settings to close", lambda: settings not in self.owned_windows())
+        self.close_settings(settings)
 
     def save_privacy(self, previous, enabled, exception):
         dialog = self.privacy()
@@ -212,15 +189,14 @@ class TrackerBrowser(SettingsBrowser):
         tracking = self.control(dialog, TRACKING_PREVENTION)
         if self.send(tracking, CB_SELECTSTRING, CB_ERR, ctypes.create_unicode_buffer("Off")) == CB_ERR:
             raise SmokeFailure("Tracking prevention's Off option is unavailable")
+        notify_combo_changed(self, dialog, tracking, TRACKING_PREVENTION)
         if enabled != previous:
             self.post(checkbox, BM_CLICK)
             self.wait("the Tracker preset checkbox to toggle", lambda: self.checkbox_state(checkbox) == enabled)
         if exception:
-            if not self.send(edit, WM_SETTEXT, 0, ctypes.create_unicode_buffer(exception)):
-                raise SmokeFailure("Astra rejected the tracker exception text")
+            replace_settings_text(self, edit, exception)
             assert_equal(self.edit_text(edit), exception, "Entered tracker exception")
-        self.post(dialog, WM_COMMAND, IDOK)
-        self.wait("Privacy settings to save", lambda: dialog not in self.owned_windows())
+        self.save_settings(dialog)
 
     def check_phase(self, frame, server, phase, result):
         url = f"{server.origin}/document/{phase}"

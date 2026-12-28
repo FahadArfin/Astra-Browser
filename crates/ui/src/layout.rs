@@ -1,6 +1,6 @@
 use crate::{home, px, rect};
-use model::{Action, Settings, Tab, Window};
-use std::collections::VecDeque;
+use model::{Action, Group, Settings, Tab, Window};
+use std::collections::{HashMap, VecDeque};
 use windows_sys::Win32::{
     Foundation::RECT,
     UI::WindowsAndMessaging::{HTCAPTION, HTCLIENT, HTCLOSE, HTMAXBUTTON, HTMINBUTTON},
@@ -21,8 +21,94 @@ pub struct Layout {
     pub(crate) omnibox: RECT,
     pub(crate) chrome_count: usize,
     pub(crate) hidden: usize,
+    pub(crate) group_runs: Vec<GroupRun>,
     pub(crate) activate_second: Option<RECT>,
     pub(crate) headers: Option<[RECT; 2]>,
+}
+
+pub(crate) struct GroupRun {
+    pub(crate) id: u64,
+    pub(crate) chip: RECT,
+    pub(crate) rail: RECT,
+}
+
+pub(crate) fn group_title(group: &Group) -> &str {
+    let name = group.name.trim();
+    if name.is_empty() {
+        "Group"
+    } else {
+        name
+    }
+}
+
+pub(crate) fn group_chip_width(group: &Group, dpi: u32) -> i32 {
+    let characters = group_title(group).chars().take(18).count() as i32;
+    px((24 + 7 * characters).max(44), dpi)
+}
+
+#[derive(Clone, Copy)]
+struct StripTab<'a> {
+    tab: &'a Tab,
+    group: Option<&'a Group>,
+}
+
+impl StripTab<'_> {
+    fn starts_group(self, previous: Option<&Self>) -> bool {
+        self.group.is_some_and(|group| {
+            previous.and_then(|entry| entry.group.map(|g| g.id)) != Some(group.id)
+        })
+    }
+}
+
+struct TabPage<'a> {
+    tabs: VecDeque<StripTab<'a>>,
+    used: i32,
+    hidden: usize,
+}
+
+fn tab_page<'a>(
+    w: &'a Window,
+    available: i32,
+    group_step: i32,
+    minimum: impl Fn(StripTab<'a>) -> i32,
+) -> TabPage<'a> {
+    let active = w.active_tab().map(|tab| tab.id);
+    let groups: HashMap<_, _> = w.groups.iter().map(|group| (group.id, group)).collect();
+    let mut tabs = w.visible_tabs().map(|tab| StripTab {
+        tab,
+        group: tab.group.and_then(|group| groups.get(&group).copied()),
+    });
+    let mut page = TabPage {
+        tabs: VecDeque::new(),
+        used: 0,
+        hidden: 0,
+    };
+    let mut reached_active = false;
+    for entry in tabs.by_ref() {
+        let next_step = |page: &TabPage<'_>| {
+            minimum(entry) + group_step * i32::from(entry.starts_group(page.tabs.back()))
+        };
+        if reached_active && page.used + next_step(&page) > available {
+            page.hidden += 1;
+            break;
+        }
+        // Keep the active tab reachable even when its minimum size exceeds the strip.
+        while page.used + next_step(&page) > available {
+            let Some(oldest) = page.tabs.pop_front() else {
+                break;
+            };
+            page.used -= minimum(oldest);
+            if oldest.starts_group(page.tabs.front()) {
+                page.used -= group_step;
+            }
+            page.hidden += 1;
+        }
+        page.used += next_step(&page);
+        page.tabs.push_back(entry);
+        reached_active |= active.is_none_or(|id| id == entry.tab.id);
+    }
+    page.hidden += tabs.count();
+    page
 }
 
 impl Layout {
@@ -31,7 +117,7 @@ impl Layout {
         self.hidden
     }
 
-    /// Nested buttons (close, group, site information) precede their parent.
+    /// Nested buttons (close and site information) precede their parent.
     pub fn hit(&self, x: i32, y: i32) -> Option<Action> {
         self.hits.iter().find_map(|(r, a)| {
             (x >= r.left && x < r.right && y >= r.top && y < r.bottom).then_some(*a)
@@ -55,7 +141,7 @@ impl Layout {
         }
     }
 
-    fn tab(&mut self, r: RECT, tab: &Tab, dpi: u32, vertical: bool, group_start: bool) {
+    fn tab(&mut self, r: RECT, tab: &Tab, dpi: u32) {
         let d = |n| px(n, dpi);
         let width = r.right - r.left;
         if width >= d(88) && !tab.pinned {
@@ -66,23 +152,12 @@ impl Layout {
                 Action::Close(tab.id),
             );
         }
-        if group_start {
-            if let Some(g) = tab.group {
-                if width >= d(110) && (vertical || !tab.pinned) {
-                    let chip = if width >= d(196) { d(72) } else { d(24) };
-                    self.add(
-                        rect(
-                            r.left + d(6),
-                            r.top + d(4),
-                            r.left + d(6) + chip,
-                            r.bottom - d(4),
-                        ),
-                        Action::ToggleGroup(g),
-                    );
-                }
-            }
-        }
         self.add(r, Action::Select(tab.id));
+    }
+
+    fn group_run(&mut self, id: u64, chip: RECT, rail: RECT) {
+        self.add(chip, Action::ToggleGroup(id));
+        self.group_runs.push(GroupRun { id, chip, rail });
     }
 
     fn horizontal(&mut self, w: &Window, s: &Settings, dpi: u32, width: i32) {
@@ -112,62 +187,70 @@ impl Layout {
         let available = (end - x - slot - grip).max(0);
         let min = d(if s.compact { 100 } else { 116 });
         let pin = d(if s.compact { 36 } else { 40 }) + gap;
-        // Keep the suffix that fits up to the active tab, then fill any space
-        // to its right. Only the page needs to retain tab references.
-        let active = w.active_tab().map(|tab| tab.id);
-        let minimum = |tab: &Tab| if tab.pinned { pin } else { min };
-        let mut tabs = w.visible_tabs();
-        let mut page = VecDeque::new();
-        let mut used = 0;
-        let mut hidden = 0;
-        for tab in tabs.by_ref() {
-            let width = minimum(tab);
-            while used + width > available {
-                let Some(oldest) = page.pop_front() else {
-                    break;
-                };
-                used -= minimum(oldest);
-                hidden += 1;
+        let group_step = d(48) + gap;
+        let page = tab_page(w, available, group_step, |entry| {
+            if entry.tab.pinned {
+                pin
+            } else if entry.group.is_some() {
+                min - d(30)
+            } else {
+                min
             }
-            page.push_back(tab);
-            used += width;
-            if active.is_none_or(|id| id == tab.id) {
-                break;
-            }
-        }
-        for tab in tabs.by_ref() {
-            let width = minimum(tab);
-            if used + width > available {
-                hidden += 1;
-                break;
-            }
-            used += width;
-            page.push_back(tab);
-        }
-        self.hidden = hidden + tabs.count();
-        let count = page.len() as i32;
-        let pinned = page.iter().filter(|tab| tab.pinned).count() as i32;
-        let regular = ((available - pin * pinned) / (count - pinned).max(1)).min(d(if s.compact {
+        });
+        self.hidden = page.hidden;
+        let pinned = page.tabs.iter().filter(|entry| entry.tab.pinned).count() as i32;
+        let unpinned = page.tabs.len() as i32 - pinned;
+        let groups = page
+            .tabs
+            .iter()
+            .scan(None, |previous, entry| {
+                let started = entry.starts_group(*previous);
+                *previous = Some(entry);
+                Some(entry.group.filter(|_| started))
+            })
+            .flatten();
+        let group_count = groups.clone().count() as i32;
+        let spare = (available - page.used).max(0) / (group_count + unpinned).max(1);
+        // When only a clipped active tab fits, keep both its pill and its icon available.
+        let fallback_tab = d(24).min(available / 2);
+        let chip_limit = (group_step + spare).min(available - fallback_tab);
+        let chip_step = |group| (group_chip_width(group, dpi) + gap).min(chip_limit);
+        let tab_space = available - groups.map(chip_step).sum::<i32>();
+        let pinned_step = pin.min(tab_space);
+        let regular = ((tab_space - pinned_step * pinned) / unpinned.max(1)).min(d(if s.compact {
             202
         } else {
             236
         }));
-        let mut last = None;
-        for tab in page {
-            let step = if tab.pinned {
-                pin.min(available)
+        let chip_height = d(22).min(button);
+        let chip_top = top + (button - chip_height) / 2;
+        let mut previous = None;
+        for entry in &page.tabs {
+            if let Some(group) = entry.group.filter(|_| entry.starts_group(previous)) {
+                let step = chip_step(group);
+                if step > gap {
+                    let chip = rect(x, chip_top, x + step - gap, chip_top + chip_height);
+                    let rail = rect(x, top - d(3), chip.right, top);
+                    self.group_run(group.id, chip, rail);
+                    x += step;
+                }
+            }
+            let step = if entry.tab.pinned {
+                pinned_step
             } else {
                 regular
             };
-            self.tab(
-                rect(x, top, x + step - gap, bottom),
-                tab,
-                dpi,
-                false,
-                tab.group != last,
-            );
+            let bounds = rect(x, top, x + step - gap, bottom);
+            self.tab(bounds, entry.tab, dpi);
+            if let Some(run) = self
+                .group_runs
+                .last_mut()
+                .filter(|run| entry.group.is_some_and(|group| group.id == run.id))
+            {
+                run.rail.right = run.rail.right.max(bounds.right);
+            }
             x += step;
-            last = tab.group;
+            previous = Some(entry);
         }
         self.add(rect(x, top, x + button, bottom), Action::NewTab);
         self.caption_backdrop = rect((x + button).min(end), 0, end, self.drag.bottom);
@@ -200,37 +283,41 @@ impl Layout {
             self.add(rect(edge, bottom - button, end, bottom), Action::SearchTabs);
             bottom -= stride;
         }
-        let room = ((bottom - y) / stride.max(1) - 1).max(0) as usize;
-        let active = w.active_tab().map(|tab| tab.id);
-        let mut tabs = w.visible_tabs();
-        let mut page = VecDeque::new();
-        let mut hidden = 0;
-        if room > 0 {
-            for tab in tabs.by_ref() {
-                if page.len() == room {
-                    page.pop_front();
-                    hidden += 1;
+        let available = bottom - y - stride;
+        let gap = d(4);
+        if available >= stride {
+            let group_step = d(22) + gap;
+            let page = tab_page(w, available, group_step, |_| stride);
+            self.hidden = page.hidden;
+            let chip_step = group_step.min(available - stride);
+            let mut previous = None;
+            for entry in &page.tabs {
+                if let Some(group) = entry.group.filter(|_| entry.starts_group(previous)) {
+                    if chip_step > gap {
+                        let chip = rect(
+                            edge,
+                            y,
+                            end.min(edge + group_chip_width(group, dpi)),
+                            y + chip_step - gap,
+                        );
+                        let rail = rect(edge - d(4), y, edge - d(1), chip.bottom);
+                        self.group_run(group.id, chip, rail);
+                        y += chip_step;
+                    }
                 }
-                page.push_back(tab);
-                if active.is_none_or(|id| id == tab.id) {
-                    break;
+                self.tab(rect(edge, y, end, y + button), entry.tab, dpi);
+                if let Some(run) = self
+                    .group_runs
+                    .last_mut()
+                    .filter(|run| entry.group.is_some_and(|group| group.id == run.id))
+                {
+                    run.rail.bottom = y + button;
                 }
+                y += stride;
+                previous = Some(entry);
             }
-            let remaining = room - page.len();
-            page.extend(tabs.by_ref().take(remaining));
-        }
-        self.hidden = hidden + tabs.count();
-        let mut last = None;
-        for tab in page {
-            self.tab(
-                rect(edge, y, end, y + button),
-                tab,
-                dpi,
-                true,
-                tab.group != last,
-            );
-            last = tab.group;
-            y += stride;
+        } else {
+            self.hidden = w.visible_tabs().count();
         }
         if y + button <= bottom {
             self.add(rect(edge, y, end, y + button), Action::NewTab);

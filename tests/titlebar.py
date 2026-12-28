@@ -36,7 +36,6 @@ HTBOTTOMLEFT = 16
 HTBOTTOMRIGHT = 17
 HTCLOSE = 20
 BUTTON_HITS = {"close": HTCLOSE, "maximize": HTMAXBUTTON, "minimize": HTMINBUTTON}
-BUTTON_WIDTH_DIP = 46
 TAB_ROW_DIP = 40
 START_SIZE = (1280, 800)
 
@@ -85,12 +84,20 @@ class TitleBar:
             raise win_error("GetWindowRect")
         return rect.left, rect.top, rect.right, rect.bottom
 
-    def client_width(self):
+    def read_client_rect(self):
         self.browser.require_owned(self.frame)
         rect = wintypes.RECT()
         if not self.client_rect(self.frame, ctypes.byref(rect)):
             raise win_error("GetClientRect")
+        return rect
+
+    def client_width(self):
+        rect = self.read_client_rect()
         return rect.right - rect.left
+
+    def client_bounds(self):
+        rect = self.read_client_rect()
+        return (*self.screen_point(rect.left, rect.top), *self.screen_point(rect.right, rect.bottom))
 
     def screen_point(self, x, y):
         self.browser.require_owned(self.frame)
@@ -123,11 +130,19 @@ class TitleBar:
             )
         return actual
 
+    def caption_button_width(self, width):
+        if width < self.px(425):
+            return min(self.px(36), width // 3)
+        if width < self.px(600):
+            return self.px(40)
+        return self.px(46)
+
     def buttons(self):
         width = self.client_width()
+        button = self.caption_button_width(width)
         return {
             name: self.screen_point(
-                width - self.px(BUTTON_WIDTH_DIP * index + BUTTON_WIDTH_DIP // 2),
+                width - button * (index + 1) + button // 2,
                 self.px(TAB_ROW_DIP // 2),
             )
             for index, name in enumerate(BUTTON_HITS)
@@ -182,7 +197,8 @@ class TitleBar:
         }
 
     def caption_gap(self):
-        end = self.client_width() - self.px(BUTTON_WIDTH_DIP * len(BUTTON_HITS))
+        width = self.client_width()
+        end = width - self.caption_button_width(width) * len(BUTTON_HITS)
         previous = None
         for x in range(self.px(360), end, self.px(8)):
             point = self.screen_point(x, self.px(TAB_ROW_DIP // 2))
@@ -214,7 +230,8 @@ class TitleBar:
 
     def wait_restored(self, bounds):
         self.smoke.wait(
-            f"the restored frame bounds {bounds}", lambda: self.restored(bounds)
+            f"the restored frame and full client bounds {bounds}",
+            lambda: self.restored(bounds) and self.client_bounds() == bounds,
         )
 
     def tab_strip(self):
@@ -244,10 +261,11 @@ def run(smoke, report):
         )
     report["dpi"] = title.dpi
     report["restored_bounds"] = original
-    report["client_origin"] = title.screen_point(0, 0)
-    if not 0 <= report["client_origin"][1] - top <= title.px(5):
+    report["client_bounds"] = title.client_bounds()
+    report["client_origin"] = report["client_bounds"][:2]
+    if report["client_bounds"] != original:
         raise SmokeFailure(
-            f"The client area still begins below the integrated title row: {report['client_origin']}"
+            f"The restored client bounds {report['client_bounds']} differ from the frame bounds {original}"
         )
     report["caption_hits"] = title.caption_hits()
     report["resize_hits"] = title.resize_hits()

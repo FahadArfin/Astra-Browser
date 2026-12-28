@@ -34,10 +34,11 @@ from features import FeatureRun, GW_OWNER, powershell
 from isolated_checks import check_desktop
 from msaa_live import ROLE_PAGE_TAB, ROLE_PUSH_BUTTON, require
 from origin_live import client_for
+from site_information import SITE_INFORMATION, click_site_action, site_panel
 from smoke import Browser, FixtureHandler, SmokeFailure, WM_CLOSE, WM_GETTEXT, bind, loopback_fixture, win_error
 from tabflows import mouse_coordinates
 from wheel_live import IsolatedWheel, close
-from wizard import BM_CLICK, TDM_CLICK_BUTTON, disposable_workspace
+from wizard import BM_CLICK, disposable_workspace
 
 
 TITLE = "Astra local permission fixture"
@@ -45,7 +46,8 @@ BLOCKED_PROTOCOLS = ("Blocked external app launch", "Blocked unsafe navigation")
 NAVIGATION_BANNER = "Astra navigation protection"
 NAVIGATION_BANNER_CLASS = "AstraSiteNotification"
 BANNER_TITLE_ID = 101
-GWL_EXSTYLE = -20
+GWL_STYLE, GWL_EXSTYLE = -16, -20
+ES_READONLY = 0x0800
 WS_EX_NOACTIVATE = 0x08000000
 DENY_BUTTONS = ("Block", "Don't allow", "Deny")
 NOTIFICATION_DIALOG = "Notification permission"
@@ -531,12 +533,12 @@ class PermissionRun(FeatureRun):
 
     def site_permissions(self):
         with client_for(self, self.frame) as client:
-            cue = client.find(client.children(), "Site information", ROLE_PUSH_BUTTON)
+            cue = client.find(client.children(), SITE_INFORMATION, ROLE_PUSH_BUTTON)
             require(client.string(12, "accDescription", cue).splitlines() == [
                 "HTTP is unencrypted. Avoid entering passwords or payment details.", self.fixture.origin
             ], "Wrong site permissions origin")
             client.invoke(cue)
-        self.select_row(self.dialog("Site information"), "Site permissions")
+        click_site_action(self, site_panel(self), "Site permissions")
         return self.dialog(f"Site permissions · {self.fixture.origin}")
 
     def sharing(self):
@@ -666,108 +668,65 @@ class PermissionRun(FeatureRun):
                 "The notification prompt did not belong to the disposable Astra frame")
         self.input.window_thread(self.browser, dialog)
 
+        user = self.input.user
+        is_child = bind(user, "IsChild", wintypes.BOOL, wintypes.HWND, wintypes.HWND)
+        enabled = bind(user, "IsWindowEnabled", wintypes.BOOL, wintypes.HWND)
+        style = bind(user, "GetWindowLongW", wintypes.LONG, wintypes.HWND, ctypes.c_int)
+        control_id = bind(user, "GetDlgCtrlID", ctypes.c_int, wintypes.HWND)
+
+        def visible_child(control):
+            return self.browser.owns(control) and is_child(dialog, control) and self.native.visible(control)
+
+        def is_origin_field(control):
+            # TaskPage's scrollable content is a read-only Edit so the user
+            # can inspect and copy the full canonical origin.
+            return (visible_child(control) and self.class_name(control).lower() == "edit"
+                    and style(control, GWL_STYLE) & ES_READONLY
+                    and self.control_text(control) == self.fixture.origin)
+
+        origin_fields = []
+        native_buttons = []
+        matching_buttons = []
+
         controls = []
 
         @self.native.enumerator
         def visit(control, _):
-            if self.browser.owns(control) and self.native.visible(control):
+            if visible_child(control):
                 controls.append(control)
             return True
 
-        enum_children = bind(self.input.user, "EnumChildWindows", wintypes.BOOL, wintypes.HWND,
+        enum_children = bind(user, "EnumChildWindows", wintypes.BOOL, wintypes.HWND,
                              self.native.enumerator, wintypes.LPARAM)
         enum_children(dialog, visit, 0)
-        labels = []
-        native_buttons = []
-        matching_buttons = []
-        enabled = bind(self.input.user, "IsWindowEnabled", wintypes.BOOL, wintypes.HWND)
         for control in controls:
-            name = self.class_name(control)
-            if name == "Static":
-                labels.append(self.control_text(control))
-            elif name == "Button":
+            if self.class_name(control).lower() == "button":
                 caption = self.control_text(control).replace("&", "")
                 is_enabled = bool(enabled(control))
-                native_buttons.append({"text": caption, "enabled": is_enabled})
+                native_buttons.append({"text": caption, "enabled": is_enabled, "id": control_id(control)})
                 if is_enabled and caption == choice:
                     matching_buttons.append(control)
-        require(len(matching_buttons) <= 1, f"The notification prompt exposed duplicate {choice} buttons")
-        origin_seen = self.fixture.origin in labels
-        button = matching_buttons[0] if matching_buttons else None
-        button_seen = button is not None
-        action = "native-button-caption"
-        evidence["notification_prompt_controls"] = {
-            "origin_seen": origin_seen, "native_buttons": native_buttons, "uia_buttons": [],
-        }
-        if not origin_seen or not button_seen:
-            # The themed TaskDialog can present controls without stable HWNDs
-            # or automation IDs. Use UIA only to observe the visible dialog.
-            script = """
-$ErrorActionPreference = "Stop"
-Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
-$root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]__DIALOG__)
-if ($root.Current.ProcessId -ne __OWNER__) {
-    throw "The notification dialog's owning process changed."
-}
-# Read the owned dialog in one UIA request. Fetching each property over
-# a separate process boundary can outlast the Windows runner deadline.
-$cache = [Windows.Automation.CacheRequest]::new()
-foreach ($property in @(
-    [Windows.Automation.AutomationElement]::ProcessIdProperty,
-    [Windows.Automation.AutomationElement]::AutomationIdProperty,
-    [Windows.Automation.AutomationElement]::NameProperty,
-    [Windows.Automation.AutomationElement]::IsEnabledProperty,
-    [Windows.Automation.AutomationElement]::IsOffscreenProperty,
-    [Windows.Automation.AutomationElement]::ControlTypeProperty
-)) { $cache.Add($property) }
-$active = $cache.Activate()
-try {
-    $all = $root.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)
-} finally {
-    $active.Dispose()
-}
-$result = @(foreach ($item in $all) {
-    $node = $item.Cached
-    if ($node.ProcessId -eq __OWNER__ -and $node.Name) {
-        @{id=$node.AutomationId; text=$node.Name; enabled=$node.IsEnabled;
-          offscreen=$node.IsOffscreen; role=$node.ControlType.ProgrammaticName}
-    }
-})
-ConvertTo-Json -InputObject $result -Compress
-"""
-            try:
-                entries = json.loads(powershell(script.replace("__DIALOG__", str(dialog))
-                                                 .replace("__OWNER__", str(self.browser.process.pid))))
-            except subprocess.TimeoutExpired as error:
-                raise SmokeFailure("UI Automation timed out reading the owned notification dialog") from error
-            except subprocess.CalledProcessError as error:
-                raise SmokeFailure(error.stderr.strip() or "Could not inspect the owned notification dialog") from error
-            origin_seen = origin_seen or any(item["text"] == self.fixture.origin and not item["offscreen"]
-                                             for item in entries)
-            buttons = [item for item in entries if item["role"] == "ControlType.Button"]
-            matches = [item for item in buttons if item["enabled"] and not item["offscreen"]
-                       and item["text"].replace("&", "") == choice]
-            evidence["notification_prompt_controls"].update(origin_seen=origin_seen, uia_buttons=buttons)
-            button_seen = button_seen or len(matches) == 1
+            elif is_origin_field(control):
+                origin_fields.append(control)
 
-        require(origin_seen, "The native notification prompt did not name the exact loopback origin")
-        require(button_seen,
+        evidence["notification_prompt_controls"] = {
+            "origin_seen": len(origin_fields) == 1, "native_buttons": native_buttons,
+        }
+        require(len(origin_fields) == 1,
+                "The native notification prompt did not expose one read-only field with the exact loopback origin")
+        require(len(matching_buttons) == 1,
                 f"The notification prompt did not expose one visible, enabled {choice} button")
         require(find_prompt() == dialog and self.class_name(dialog) == "#32770"
                 and self.get_window(dialog, GW_OWNER) == self.frame,
                 f"The notification prompt changed before the {choice} decision")
-        if button is not None:
-            is_child = bind(self.input.user, "IsChild", wintypes.BOOL, wintypes.HWND, wintypes.HWND)
-            require(self.browser.owns(button) and is_child(dialog, button) and self.native.visible(button)
-                    and enabled(button) and self.control_text(button).replace("&", "") == choice,
-                    f"The observed {choice} button changed before activation")
-            self.browser.post(button, BM_CLICK)
-        else:
-            # TaskDialog's command IDs are independent of its child HWNDs.
-            # A matching visible UIA button is required before using the command ID.
-            self.browser.post(dialog, TDM_CLICK_BUTTON, button_id)
-            action = "ui-automation-assisted-button-id"
-        evidence["native_prompt_action"] = action
+        require(is_origin_field(origin_fields[0]), "The observed notification origin changed before activation")
+        button = matching_buttons[0]
+        require(visible_child(button) and self.class_name(button).lower() == "button"
+                and enabled(button) and control_id(button) == button_id
+                and self.control_text(button).replace("&", "") == choice,
+                f"The observed {choice} button changed before activation")
+        self.browser.post(button, BM_CLICK)
+        evidence["native_prompt_action"] = "native-button-caption"
         evidence["native_prompt"] = {"title": NOTIFICATION_DIALOG, "origin": self.fixture.origin, "button": choice}
 
         self.wait(f"the {expected} notification outcome from the loopback page",

@@ -3,8 +3,6 @@
 import argparse
 from collections import Counter
 from contextlib import contextmanager
-import ctypes
-from ctypes import wintypes
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -15,24 +13,14 @@ import sys
 import threading
 from urllib.parse import urlsplit
 
-from performance_settings import (
-    START_FRESH,
-    TAB_CONTROL,
-    TCM_GETCURSEL,
-    WM_COMMAND,
-    WM_LBUTTONDOWN,
-    WM_LBUTTONUP,
-    SettingsBrowser,
-)
-from smoke import VK_CONTROL, WM_CLOSE, WM_SETTEXT, SmokeFailure, win_error
-from wizard import IDOK, disposable_workspace, read_session
+from performance_settings import START_FRESH, SettingsBrowser
+from settings_tab import replace_settings_text
+from smoke import VK_CONTROL, WM_CLOSE, SmokeFailure
+from wizard import disposable_workspace, read_session
 
 
 HOST = "127.0.0.1"
-SETTINGS_TITLE = "Astra Browser Settings"
-FILTERS_PANE = 5
 BLOCKED_HOSTS = 160
-VK_END = 0x23
 PHASES = {"baseline", "blocked", "unblocked"}
 WORKER_PHASES = PHASES | {"peer", "handoff"}
 WORKERS = ("dedicated", "shared", "service")
@@ -156,30 +144,12 @@ def fixture():
 
 class FiltersBrowser(SettingsBrowser):
     def set_filter(self, value):
-        self.menu_command("s")
-        dialog = self.dialog(SETTINGS_TITLE)
-        tabs = self.control(dialog, TAB_CONTROL)
-        self.key(tabs, VK_END)
-        bounds = wintypes.RECT()
-        if not self.native.window_rect(tabs, ctypes.byref(bounds)):
-            raise win_error("GetWindowRect")
-        width = bounds.right - bounds.left
-        y = max(1, width // 58)
-        for percent in (64, 67, 70, 73, 76, 79, 82, 85, 88, 91, 94, 97, 61, 58, 55):
-            if self.scalar(tabs, TCM_GETCURSEL) == FILTERS_PANE:
-                break
-            point = (y << 16) | round(width * percent / 100)
-            self.scalar(tabs, WM_LBUTTONDOWN, 1, point)
-            self.scalar(tabs, WM_LBUTTONUP, 0, point)
-        if self.scalar(tabs, TCM_GETCURSEL) != FILTERS_PANE:
-            raise SmokeFailure("Could not select the Filters settings tab")
+        dialog = self.open_settings("Filters")
         edit = self.control(dialog, BLOCKED_HOSTS)
-        if not self.send(edit, WM_SETTEXT, 0, ctypes.create_unicode_buffer(value)):
-            raise SmokeFailure("The Filters settings field rejected the test value")
+        replace_settings_text(self, edit, value)
         if self.edit_text(edit) != value:
             raise SmokeFailure("The Filters settings field did not contain the requested value")
-        self.post(dialog, WM_COMMAND, IDOK)
-        self.wait("Filters settings to apply", lambda: dialog not in self.owned_windows())
+        self.save_settings(dialog)
 
     def check_phase(self, frame, server, phase, outcome):
         url = f"http://{HOST}:{server.server_port}/document/{phase}"

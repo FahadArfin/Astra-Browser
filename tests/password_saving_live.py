@@ -107,7 +107,7 @@ class PasswordSavingRun(CredentialRun):
         origin = self.fixture.url("one").removesuffix("/smoke/one")
         # Site information reads the active view's runtime settings even with
         # multiple tabs. Always decline its Windows Credential Manager handoff.
-        self.open_site_action(SimpleNamespace(origin=origin), CREDENTIAL_STORAGE)
+        self.open_site_credentials(SimpleNamespace(origin=origin))
         prompt = self.dialog(CREDENTIAL_STORAGE)
         lines = self.detail(prompt).splitlines()
         require(lines and lines[0] == expected and EXISTING_PASSWORDS in lines

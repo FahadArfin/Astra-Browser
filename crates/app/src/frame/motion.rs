@@ -10,7 +10,6 @@ use windows_sys::{
                 ENUM_CURRENT_SETTINGS, HMONITOR, MONITORINFOEXW,
             },
         },
-        UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION},
     },
 };
 
@@ -33,18 +32,7 @@ pub(super) fn display_frequency(monitor: HMONITOR) -> Option<u32> {
         .then_some(mode.dmDisplayFrequency)
 }
 
-pub(super) fn animations_enabled() -> bool {
-    let mut enabled: BOOL = 0;
-    let result = unsafe {
-        SystemParametersInfoW(
-            SPI_GETCLIENTAREAANIMATION,
-            0,
-            std::ptr::from_mut(&mut enabled).cast(),
-            0,
-        )
-    };
-    result != 0 && enabled != 0 && !ui::high_contrast()
-}
+pub(super) use ui::animations_enabled;
 
 pub(crate) unsafe fn apply_popup_preference(hwnd: HWND) {
     // Some popups reuse their HWND, so restore DWM transitions when allowed again.

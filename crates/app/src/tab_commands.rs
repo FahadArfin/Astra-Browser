@@ -1,5 +1,7 @@
-use model::{navigation, Action, Session, State};
-use ui::dialog;
+mod group_editor;
+
+use model::{navigation, Action, Session, State, Window};
+use ui::dialog::{self, ChoiceIcon};
 use windows_sys::Win32::Foundation::HWND;
 
 pub fn run(hwnd: HWND, state: &mut State, wid: u64, id: u64, action: Action) -> bool {
@@ -45,7 +47,6 @@ pub fn run(hwnd: HWND, state: &mut State, wid: u64, id: u64, action: Action) -> 
                 );
             }
         }
-        Action::Group => group(hwnd, session, wid, id),
         Action::Ungroup => session.set_group(id, None),
         Action::ToggleGroup(group) => session.toggle_group(wid, group),
         Action::Workspace => workspace(hwnd, session, wid, id),
@@ -81,32 +82,121 @@ pub fn run(hwnd: HWND, state: &mut State, wid: u64, id: u64, action: Action) -> 
     true
 }
 
-fn group(hwnd: HWND, session: &mut Session, wid: u64, id: u64) {
-    const COLORS: [&str; 6] = [
-        "#395BD9", "#168577", "#8B54C1", "#BC6A25", "#C04F76", "#477B35",
-    ];
+pub(super) enum GroupOutcome {
+    Nothing,
+    Focus(u64),
+    Close(u64),
+}
 
-    let Some(window) = session
-        .window(wid)
-        .filter(|w| w.tabs.iter().any(|tab| tab.id == id))
-    else {
-        return;
+pub(super) fn group_action(
+    hwnd: HWND,
+    session: &mut Session,
+    wid: u64,
+    id: u64,
+    action: Action,
+) -> GroupOutcome {
+    use self::GroupOutcome::{Close, Focus, Nothing};
+
+    let Some(window) = session.window(wid) else {
+        return Nothing;
     };
+    if matches!(
+        action,
+        Action::Group | Action::NewGroup | Action::AddToGroup(_)
+    ) && !window.tabs.iter().any(|tab| tab.id == id)
+    {
+        return Nothing;
+    }
+    let action = if action == Action::Group {
+        let Some(choice) = choose_group(hwnd, window, id) else {
+            return Nothing;
+        };
+        choice
+    } else {
+        action
+    };
+
+    match action {
+        Action::NewGroup => {
+            const COLORS: [&str; 6] = [
+                "#395BD9", "#168577", "#8B54C1", "#BC6A25", "#C04F76", "#477B35",
+            ];
+            let color = COLORS[window.groups.len() % COLORS.len()];
+            let selection = crate::frame::with_action_flyout(hwnd, Action::Select(id), || {
+                group_editor::show(hwnd, "", color, true)
+            });
+            if let Some(selection) = selection {
+                session.create_group(id, selection.name, selection.color);
+            }
+            Nothing
+        }
+        Action::AddToGroup(group) => {
+            session.set_group(id, Some(group));
+            Nothing
+        }
+        Action::EditGroup(gid) => {
+            let Some(group) = window.groups.iter().find(|group| group.id == gid) else {
+                return Nothing;
+            };
+            if !window
+                .group_tabs(gid)
+                .any(|tab| tab.workspace == window.workspace)
+            {
+                return Nothing;
+            }
+            let selection =
+                crate::frame::with_action_flyout(hwnd, Action::ToggleGroup(gid), || {
+                    group_editor::show(hwnd, &group.name, &group.color, false)
+                });
+            let Some(selection) = selection else {
+                return Nothing;
+            };
+            match selection.action {
+                group_editor::Action::Save => {
+                    let rename = selection.name != group.name;
+                    let recolor = selection.color != group.color;
+                    if rename {
+                        session.rename_group(wid, gid, selection.name);
+                    }
+                    if recolor {
+                        session.recolor_group(wid, gid, selection.color);
+                    }
+                    Nothing
+                }
+                group_editor::Action::NewTab => session
+                    .new_tab_in_group(wid, gid)
+                    .map_or(Nothing, |_| Focus(wid)),
+                group_editor::Action::MoveWindow => session
+                    .move_group_to_new_window(wid, gid)
+                    .map_or(Nothing, Focus),
+                group_editor::Action::Ungroup => {
+                    session.ungroup(wid, gid);
+                    Nothing
+                }
+                group_editor::Action::CloseTabs => Close(gid),
+            }
+        }
+        _ => Nothing,
+    }
+}
+
+fn choose_group(hwnd: HWND, window: &Window, tab: u64) -> Option<Action> {
     let mut choices = vec!["Create a group…".to_owned()];
-    choices.extend(window.groups.iter().map(|group| group.name.clone()));
-    match dialog::pick(hwnd, "Tab group", &choices) {
-        Some(0) => {
-            if let Some(name) = ask_name(hwnd, "New tab group", "Group name") {
-                let color = COLORS[window.groups.len() % COLORS.len()].to_owned();
-                session.create_group(id, name, color);
-            }
-        }
-        Some(index) => {
-            if let Some(group) = window.groups.get(index - 1) {
-                session.set_group(id, Some(group.id));
-            }
-        }
-        None => {}
+    choices.extend(window.groups.iter().map(|group| {
+        let name = group.name.trim();
+        if name.is_empty() { "Group" } else { name }.to_owned()
+    }));
+    let mut icons = vec![ChoiceIcon::Folder; choices.len()];
+    icons[0] = ChoiceIcon::Add;
+    let index = crate::frame::with_action_flyout(hwnd, Action::Select(tab), || {
+        dialog::choose_with_icons(hwnd, "Tab group", "", &choices, None, &icons)
+    })?;
+    match index {
+        0 => Some(Action::NewGroup),
+        index => window
+            .groups
+            .get(index - 1)
+            .map(|group| Action::AddToGroup(group.id)),
     }
 }
 

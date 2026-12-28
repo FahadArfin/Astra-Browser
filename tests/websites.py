@@ -6,7 +6,7 @@ import argparse
 import base64
 import ctypes
 from ctypes import wintypes
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -14,7 +14,6 @@ import os
 from pathlib import Path
 import re
 import shutil
-import stat
 import struct
 import subprocess
 import sys
@@ -70,10 +69,6 @@ CASES = (
 FRAME_CLASS = "AstraBrowserFrame"
 DIALOG_CLASS = "#32770"
 CLOSE_TITLE = "Close pages?"
-CLOSE_BODY = "A page may have unsaved changes or could not be checked. Close anyway?"
-CLOSE_TEXT_ID = 100
-IDOK = 1
-BM_CLICK = 0x00F5
 WM_CLOSE = 0x0010
 WM_GETTEXT = 0x000D
 GW_OWNER = 4
@@ -431,78 +426,26 @@ def capture(hwnd: int, pid: int, destination: Path) -> dict:
         return {"error": f"Window-only capture failed ({type(error).__name__})"}
 
 
-def profile_marker(path: Path) -> bool:
-    info = path.lstat()
-    return (stat.S_ISREG(info.st_mode) and info.st_size == 0
-            and not info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
-
-
-@dataclass
-class CloseFixture:
-    profile: Path
-    identity: os.stat_result
-    frame: int | None = None
-    evidence: dict = field(default_factory=lambda: {"shown": False, "click_posted": False, "accepted": False})
-
-    def owns_profile(self) -> bool:
-        try:
-            folder = self.profile / "profiles" / "Default"
-            return (self.profile.parent == Path(tempfile.gettempdir()).resolve()
-                    and self.profile.name.startswith("astra-web-test-")
-                    and self.profile.resolve(strict=True) == self.profile
-                    and os.path.samestat(self.identity, self.profile.stat())
-                    and folder.resolve(strict=True) == folder
-                    and profile_marker(self.profile / ".astra-data-v1")
-                    and profile_marker(folder / ".astra-profile-v1"))
-        except OSError:
-            return False
-
-    def observe(self, api: WindowAPI, pid: int):
-        if self.frame is None or self.evidence["click_posted"] or not api.owned(self.frame, pid, FRAME_CLASS):
-            return
-        dialogs = [hwnd for hwnd in api.windows(pid, DIALOG_CLASS)
-                   if api.get_window(hwnd, GW_OWNER) == self.frame and api.title(hwnd) == CLOSE_TITLE]
-        if len(dialogs) != 1:
-            return
-        dialog = dialogs[0]
-        message = api.get_dialog_item(dialog, CLOSE_TEXT_ID)
-        if (not message or not api.owned(message, pid, "Edit") or api.get_parent(message) != dialog
-                or api.control_text(message) != CLOSE_BODY):
-            return
-        self.evidence.update(shown=True, title=CLOSE_TITLE, message=CLOSE_BODY)
-        button = api.get_dialog_item(dialog, IDOK)
-        if (not button or not api.owned(button, pid, "Button") or api.get_parent(button) != dialog
-                or api.control_text(button) != "Yes" or not api.is_enabled(button)):
-            return
-        if self.owns_profile() and api.owned(dialog, pid, DIALOG_CLASS) and api.owned(button, pid, "Button"):
-            self.evidence["click_posted"] = bool(api.post(button, BM_CLICK, 0, 0))
-
-
-def stop_trial(api: WindowAPI, process: subprocess.Popen, fixture: CloseFixture | None = None) -> str:
+def stop_trial(api: WindowAPI, process: subprocess.Popen) -> str:
     if process.poll() is not None:
         return "already_exited"
-    frames = api.frames(process.pid)
     close_sent = set()
-    for frame in frames:
+    for frame in api.frames(process.pid):
         if api.owned(frame, process.pid, FRAME_CLASS) and api.post(frame, WM_CLOSE, 0, 0):
             close_sent.add(frame)
-    if fixture and frames == [fixture.frame] and fixture.frame in close_sent:
-        deadline = time.monotonic() + 8
-        while process.poll() is None and time.monotonic() < deadline:
-            fixture.observe(api, process.pid)
-            time.sleep(0.08)
+    shutdown = "terminated_trial_process"
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
         if process.poll() is not None:
-            fixture.evidence["accepted"] = fixture.evidence["click_posted"] and process.returncode == 0
-            return "closed"
-    else:
-        try:
-            process.wait(timeout=8)
-            return "closed"
-        except subprocess.TimeoutExpired:
-            pass
+            return "closed" if process.returncode == 0 else "exit_failed"
+        if any(api.get_window(hwnd, GW_OWNER) in close_sent and api.title(hwnd) == CLOSE_TITLE
+               for hwnd in api.windows(process.pid, DIALOG_CLASS)):
+            shutdown = "close_prompt_observed"
+            break
+        time.sleep(0.08)
     process.kill()
     process.wait(timeout=5)
-    return "terminated_trial_process"
+    return shutdown
 
 
 def clean_profile(profile: Path) -> str | None:
@@ -518,18 +461,13 @@ def clean_profile(profile: Path) -> str | None:
     return str(profile)
 
 
-def trial(api: WindowAPI, exe: Path, case: Case, directory: Path, timeout: float, settle: float,
-          confirm_close_for_public_fixture: bool = False) -> dict:
+def trial(api: WindowAPI, exe: Path, case: Case, directory: Path, timeout: float, settle: float) -> dict:
     result = {"site": case.name, "scenario": case.scenario, "requested_url": case.url,
               "outcome": "frame_timeout", "signals": []}
     profile = Path(tempfile.mkdtemp(prefix="astra-web-test-")).resolve()
-    fixture = None
     process = None
     start = time.monotonic()
     try:
-        if confirm_close_for_public_fixture:
-            fixture = CloseFixture(profile, profile.stat())
-            result["close_confirmation"] = fixture.evidence
         process = subprocess.Popen([exe, "--data-dir", profile, "--no-first-run", "--no-restore",
                                     "--size", "1280x800", case.url], cwd=profile)
         deadline = start + timeout
@@ -539,8 +477,6 @@ def trial(api: WindowAPI, exe: Path, case: Case, directory: Path, timeout: float
             frames = api.frames(process.pid)
             if frames and time.monotonic() >= next_read:
                 frame = frames[0]
-                if fixture and fixture.frame is None:
-                    fixture.frame = frame
                 url = scrub_url(api.address(frame, process.pid))
                 title = api.title(frame)
                 probe_timeout = max(0.2, min(5, deadline - time.monotonic()))
@@ -573,7 +509,7 @@ def trial(api: WindowAPI, exe: Path, case: Case, directory: Path, timeout: float
         return result
     finally:
         if process is not None:
-            result["shutdown"] = stop_trial(api, process, fixture)
+            result["shutdown"] = stop_trial(api, process)
         retained = clean_profile(profile)
         if retained:
             result["profile_cleanup_error"] = retained
@@ -591,8 +527,6 @@ def main() -> int:
                         help="Select a case. Repeat to select multiple cases. Defaults to all.")
     parser.add_argument("--timeout", type=float, default=24, help="Observation limit per site in seconds")
     parser.add_argument("--settle", type=float, default=5, help="Seconds before the first observation")
-    parser.add_argument("--confirm-close-for-public-fixture", action="store_true",
-                        help="Record and accept Astra's exact unsaved-changes warning in owned disposable trials")
     parser.add_argument("--list", action="store_true", help="List the fixed public scenarios without launching")
     args = parser.parse_args()
     cases = [case for case in CASES if not args.site or case.name in args.site]
@@ -621,14 +555,15 @@ def main() -> int:
               "requested_window_size": "1280x800", "timeout_seconds": args.timeout,
               "settle_seconds": args.settle, "results": []}
     for case in cases:
-        result = trial(api, exe, case, directory, args.timeout, args.settle, args.confirm_close_for_public_fixture)
+        result = trial(api, exe, case, directory, args.timeout, args.settle)
         report["results"].append(result)
         report_path.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         print(f"{case.name:14} {result['outcome']}", flush=True)
     print(report_path)
     observed = {"public_surface_observed", "auth_boundary_observed", "access_challenge_observed",
                 "consent_boundary_observed", "external_app_prompt_observed"}
-    return int(any(result["outcome"] not in observed or result.get("profile_cleanup_error")
+    return int(any(result["outcome"] not in observed or result.get("shutdown") != "closed"
+                   or result.get("profile_cleanup_error")
                    or result.get("screenshot", {}).get("error") for result in report["results"]))
 
 

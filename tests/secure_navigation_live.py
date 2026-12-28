@@ -4,7 +4,6 @@ import argparse
 from collections import Counter
 from contextlib import contextmanager
 import ctypes
-from ctypes import wintypes
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -21,9 +20,12 @@ from unittest.mock import patch
 from features import FeatureRun, GW_OWNER
 from isolated_checks import check_desktop
 from msaa_live import ROLE_PUSH_BUTTON, client_for, require
-from performance_settings import SETTINGS_TITLE, TAB_CONTROL, TCM_GETCURSEL
-from smoke import Browser, SmokeFailure, VK_CONTROL, WM_GETTEXT, bind
-from wizard import BM_CLICK, BM_GETCHECK, IDOK, WM_CHAR, WM_CONTEXTMENU
+from site_information import SITE_INFORMATION, open_blocked_certificate_action
+from settings_tab import (
+    close_settings_tab, commit_settings, get_settings_control, select_settings_category, wait_for_settings_tab,
+)
+from smoke import Browser, SmokeFailure, VK_CONTROL, WM_GETTEXT
+from wizard import BM_CLICK, BM_GETCHECK, WM_CHAR, WM_CONTEXTMENU
 
 
 HOST = "secure-navigation.test"
@@ -33,8 +35,6 @@ FAILED_CUE = "Page failed to load. Connection details may be unavailable."
 UPGRADE_REQUEST = "/upgrade?marker=local"
 UPGRADE_ADDRESS = UPGRADE_REQUEST + "#retained"
 HTTPS_ONLY_CONTROL = 607
-TCM_SETCURFOCUS = 0x1330
-STARTUP_PANE = 1
 
 
 def server_context(directory):
@@ -169,20 +169,16 @@ class SecureNavigation(FeatureRun):
         menu = self.wait("Astra's browser menu", lambda: next(
             (hwnd for hwnd in self.windows() if self.class_name(hwnd) == "#32768"), None))
         self.browser.post(menu, WM_CHAR, ord("s"), 1)
-        dialog = self.dialog(SETTINGS_TITLE)
-        get_item = bind(ctypes.WinDLL("user32", use_last_error=True), "GetDlgItem",
-                        wintypes.HWND, wintypes.HWND, ctypes.c_int)
-        tabs = get_item(dialog, TAB_CONTROL)
-        self.scalar(tabs, TCM_SETCURFOCUS, STARTUP_PANE)
-        require(self.scalar(tabs, TCM_GETCURSEL) == STARTUP_PANE, "Startup settings did not open")
-        checkbox = get_item(dialog, HTTPS_ONLY_CONTROL)
-        self.browser.require_owned(checkbox)
+        dialog = wait_for_settings_tab(self.browser, self.wait, self.frame)
+        select_settings_category(self.browser, dialog, "Startup", self.wait)
+        checkbox = self.wait("the native HTTPS-only control",
+                             lambda: get_settings_control(self.browser, dialog, HTTPS_ONLY_CONTROL))
         require(self.native.visible(checkbox) and self.scalar(checkbox, BM_GETCHECK) == 0,
                 "Expected to find the unchecked native HTTPS-only control")
         self.browser.post(checkbox, BM_CLICK)
         self.wait("the native HTTPS-only checkbox to be checked", lambda: self.scalar(checkbox, BM_GETCHECK) == 1)
-        self.browser.post(get_item(dialog, IDOK), BM_CLICK)
-        self.wait("native settings to save", lambda: dialog not in self.windows())
+        commit_settings(self.browser, self.wait, dialog)
+        close_settings_tab(self.browser, self.wait, self.frame, dialog)
 
     def blank_tab(self):
         self.press(ord("T"), VK_CONTROL)
@@ -195,18 +191,14 @@ class SecureNavigation(FeatureRun):
             with client_for(self, self.frame) as client:
                 for child in client.children():
                     if (client.integer(13, "accRole", child) == ROLE_PUSH_BUTTON
-                            and client.name(child) == "Site information"
+                            and client.name(child) == SITE_INFORMATION
                             and client.string(12, "accDescription", child).splitlines() == expected_cue):
                         client.invoke(child)
                         return True
             return False
 
         self.wait("the native failed connection cue", open_diagnostic)
-        title = self.wait("site information or the certificate report", lambda: next(
-            (title for hwnd in self.windows()
-             if (title := self.title(hwnd)) in ("Site information", CERTIFICATE_TITLE)), None))
-        if title == "Site information":
-            self.select_row(self.dialog(title), CERTIFICATE_TITLE)
+        open_blocked_certificate_action(self, CERTIFICATE_TITLE)
         dialog = self.dialog(CERTIFICATE_TITLE)
         edit = self.wait("native certificate report text", lambda: self.child(dialog, "Edit"))
         detail = ctypes.create_unicode_buffer(2048)

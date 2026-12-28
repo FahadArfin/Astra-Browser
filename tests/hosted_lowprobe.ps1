@@ -90,6 +90,7 @@ $probeLock = $null
 $failed = $false
 $standard = 'STANDARD medium integrity, default elevation type, Administrators SID absent.'
 $restrictedTokenAccess = 'Verified label and query access to the assigned token as the restricted user.'
+$restrictedProfileAccess = 'Verified restricted metadata and write access to the disposable profile path.'
 $pass = 'PASS scripted Astra caption, restricted host and runtime process job, zero remaining job processes.'
 $runtimeVersion = $null
 $stage = 'runner provisioning identity'
@@ -111,7 +112,9 @@ try {
     }
 
     $stage = 'runner scratch directory ancestry'
-    $scratchBase = 'C:\Users\Public\Documents'
+    # Astra inspects every ancestor. Keep the fresh, explicitly ACL-scoped
+    # fixture directly below the verified drive, outside shared profile trees.
+    $scratchBase = 'C:\'
     $current = Get-Item -LiteralPath $scratchBase -Force
     while ($null -ne $current) {
         # DirectoryInfo.Parent returns a CLR object without provider-added properties.
@@ -187,6 +190,7 @@ try {
         $diagnostics = @(
             $standard
             $restrictedTokenAccess
+            $restrictedProfileAccess
             'Reapplied the reviewed DACL to the assigned Astra token.'
             'Suspended Astra host token, object labels and job verified.'
             'Observed the scripted Astra caption on the private desktop.'
@@ -196,6 +200,7 @@ try {
             'loopback connections [0-9]{1,10} requests [0-9]{1,10} matching [0-9]{1,10} served [01]'
             'job active [0-9]{1,10} total [0-9]{1,10}'
             'profile root [01] default [01] marker [01] lock [01] database [01]'
+            'restricted profile depth [0-9]{1,10} error [0-9]{1,10}'
             'thread desktop (fixture-name|other-name|error [0-9]{1,10})'
             'thread cpu (kernel-ms [0-9]{1,20} user-ms [0-9]{1,20}|error [0-9]{1,10})'
             'thread windows (frame [01] dialog [01]|error [0-9]{1,10})'
@@ -216,8 +221,9 @@ try {
     }
     $versions = @($lines | Where-Object { $_ -cmatch '^Evergreen [0-9]{1,8}(\.[0-9]{1,8}){3}$' })
     if ($lines -cnotcontains $standard -or $lines -cnotcontains $restrictedTokenAccess -or
+        $lines -cnotcontains $restrictedProfileAccess -or
         $lines -cnotcontains $pass -or $versions.Count -ne 1) {
-        throw 'The fixture exit code lacks the expected token, runtime and cleanup evidence.'
+        throw 'The fixture exit code lacks the expected token, profile, runtime and cleanup evidence.'
     }
     $runtimeVersion = $versions[0]
 } catch {
@@ -251,5 +257,6 @@ try {
 if ($failed) { throw 'The disposable standard-user fixture did not verify.' }
 Write-Host $standard
 Write-Host $restrictedTokenAccess
+Write-Host $restrictedProfileAccess
 Write-Host $runtimeVersion
 Write-Host $pass

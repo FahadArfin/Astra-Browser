@@ -1,9 +1,19 @@
-Astra Browser 0.1.21 for Windows x64
+Astra Browser 0.1.22 for Windows x64
 Unsigned local evaluation build. See KNOWN_LIMITATIONS.md before use.
 
 Astra uses the Microsoft Edge WebView2 Evergreen Runtime. If it is missing,
 install the Evergreen Runtime for Windows from Microsoft, then launch Astra.
 https://developer.microsoft.com/microsoft-edge/webview2/
+
+Tabs and windows
+
+Drag a tab along the strip to reorder it, or pull it away to start a new
+window. Right-click a tab and choose Add tab to group > New group to give
+it a name and color. Click a group name to collapse or expand its tabs.
+Right-click the name to edit the group.
+
+Save unsent work before closing a tab, group or window. Pages can close
+without asking about unsaved edits. Active download checks still apply.
 
 Side by side
 
@@ -48,9 +58,12 @@ First launch and Settings
 
 Choose Start fresh to begin browsing, or Import from Edge or Chrome to
 bring over browsing data. You can import later from the Astra menu. Open
-the Astra menu using the three-dot button or Alt+F. Choose Settings to
-change preferences for the current profile, then choose Save. Choose
-Profiles in the menu to create or open a separate local profile.
+the Astra menu using the three-dot button or Alt+F. Choose Settings or
+enter astra://settings in the address bar. Use the search field to find a
+preference. Select a theme and accent in Appearance, then choose a new tab
+background. Preview in new tab opens the start page. Press Ctrl+W to return.
+Some controls apply right away. For pending edits, choose Save changes.
+Choose Profiles in the menu to create or open a separate local profile.
 
 To check for Astra releases, choose About Astra and updates > Check for
 Astra updates in the Astra menu. This checks GitHub for stable releases.
@@ -79,7 +92,7 @@ WebRust2 MSE is an experimental player for public test videos. The regular
 launch runs with your Windows user permissions. Use public links and keep
 accounts and confidential URLs out of either launch mode.
 
-Use WebRust2 MSE 0.1.8 with Astra 0.1.21. Verify the MSE ZIP before extracting
+Use WebRust2 MSE 0.1.8 with Astra 0.1.22. Verify the MSE ZIP before extracting
 it. In x64 PowerShell 7.3 or later, run its installer with -AstraDirectory
 set to the folder containing astra.exe on your local drive. If you upgraded
 an existing installation, close Astra and the Servo player, then move its
