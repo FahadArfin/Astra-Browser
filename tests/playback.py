@@ -221,8 +221,8 @@ def tab_shortcut(job, key):
             raise RuntimeError("Could not send the tab shortcut to the owned Astra window")
 
 
-def click_video(job):
-    """Target only a visible render widget inside this fresh single-tab job."""
+def render_widget(job):
+    """Locate the visible render widget inside this fresh single-tab job."""
     frame = job.main_window("Astra")
     if not frame or job.api.pid(frame) != job.process.pid:
         raise RuntimeError("Missing playback frame")
@@ -239,7 +239,11 @@ def click_video(job):
     enum(frame, visit, 0)
     if len(renderers) != 1:
         raise RuntimeError(f"Expected one owned render widget, found {len(renderers)}")
-    target = renderers[0]
+    return frame, renderers[0]
+
+
+def click_video(job):
+    _, target = render_widget(job)
     # WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP. The fixture fills the viewport.
     for message in (0x200, 0x201, 0x202):
         if not job.post_owned(target, message, int(message == 0x201), (64 << 16) | 64):

@@ -2,14 +2,15 @@
 
     python -B tests/hdr_playback.py --exe target/release/astra.exe
 
-Add --expect-display high to require a high CSS video-dynamic-range result.
-The test verifies encoded color metadata, accelerated playback and live frame
-color. It records the decoder's texture selections, frame format when exposed,
-CSS capability signals, and private working set. Physical display output
-requires a separate measurement.
+Pass --output-probe with the built hdr_display_sample.exe to measure live
+desktop composition on the selected Windows output. The probe retains only
+five median RGB triplets from the synthetic fixture. Use --expect-output hdr
+to require measured HDR headroom. Add --expect-display high to require that
+the WebView2 CSS video-dynamic-range capability independently reports high.
 """
 
 import argparse
+import math
 import re
 from datetime import datetime, timezone
 import json
@@ -39,18 +40,43 @@ FRAME_COLORS = {
     "pq": {"primaries": "bt2020", "transfer": "pq", "matrix": "bt2020-ncl", "full_range": False},
 }
 TEN_BIT_FRAME_FORMATS = ("I420P10", "I422P10", "I444P10")
+PLAYBACK_OUTPUT_PAGE = playback.PAGE.replace(
+    b"video {width:100vw;height:100vh}",
+    b"video {display:block;width:100vw;height:75vh;object-fit:fill}"
+    b"aside {height:25vh;background:linear-gradient(to right,#000 50%,#fff 50%)}",
+).replace(b"</video>", b"</video><aside></aside>")
 
 
-def generate(ffmpeg, ffprobe, clip, signal):
+def pq_code(nits):
+    m1, m2 = 2610 / 16384, 2523 / 32
+    c1, c2, c3 = 3424 / 4096, 2413 / 128, 2392 / 128
+    luminance = (nits / 10_000) ** m1
+    return round(64 + 876 * ((c1 + c2 * luminance) / (1 + c3 * luminance)) ** m2)
+
+
+def fixture_patches(signal):
+    # Use limited-range neutral 10-bit samples and retain the moving pattern
+    # in the bottom eighth so this still exercises ongoing media rendering.
+    middle, high = (500, 940) if signal == "sdr" else (pq_code(100), pq_code(600))
+    return (
+        "format=yuv420p10le,geq="
+        f"lum='if(lt(Y,H*7/8),if(lt(X,W/3),64,if(lt(X,W*2/3),{middle},{high})),lum(X,Y))':"
+        "cb='if(lt(Y,H*7/8),512,cb(X,Y))':cr='if(lt(Y,H*7/8),512,cr(X,Y))'"
+    )
+
+
+def generate(ffmpeg, ffprobe, clip, signal, *, display_fixture=False):
     primaries, transfer, matrix = COLORS[signal]
     # Realtime libaom builds can omit the sequence-header color description
     # despite writing the MP4 colr atom. Signal the same tuple in both.
     cp, trc, coeff = {"sdr": (1, 1, 1), "pq": (9, 16, 9)}[signal]
     metadata = f"av1_metadata=color_primaries={cp}:transfer_characteristics={trc}:matrix_coefficients={coeff}:color_range=tv"
     source = f"testsrc2=size={WIDTH}x{HEIGHT}:rate={FPS}:duration=9"
+    patches = ["-vf", fixture_patches(signal)] if display_fixture else []
     args = [
         "-hide_banner", "-loglevel", "error", "-nostdin", "-f", "lavfi", "-i", source,
-        "-an", "-pix_fmt", "yuv420p10le", "-c:v", "libaom-av1", "-usage", "realtime",
+        "-an", *patches, "-pix_fmt", "yuv420p10le",
+        "-c:v", "libaom-av1", "-usage", "realtime",
         "-cpu-used", "8", "-threads", "4", "-row-mt", "1", "-g", str(FPS), "-crf", "36", "-b:v", "0",
         "-color_primaries", primaries, "-color_trc", transfer, "-colorspace", matrix,
         "-color_range", "tv", "-bsf:v", metadata, "-movflags", "+faststart+write_colr",
@@ -96,6 +122,80 @@ def stable_range(samples, field):
     if len(samples) != len(decoder.COLOR_PROBE_IDS):
         return "unavailable"
     return observations.pop() if len(observations) == 1 else "changed"
+
+
+def output_targets(probe):
+    reply = subprocess.run([probe, "--list"], capture_output=True, check=True, timeout=3)
+    targets = json.loads(reply.stdout)
+    return [target for target in targets if target["desktop_mode"] in ("hdr", "sdr")]
+
+
+def place_fixture(job, output):
+    root = decoder.wait_for(lambda: job.main_window("Astra"), 5)
+    if not root or job.api.pid(root) != job.process.pid:
+        raise decoder.DiagnosticError("Fixture window unavailable")
+    left, top, right, bottom = output["desktop_rect"]
+    width = min(1100, right - left - 48)
+    height = min(720, bottom - top - 80)
+    # Keep the owned fixture within one monitor and away from desktop chrome.
+    if width < 400 or height < 300 or not job.api.resize(
+        root, None, left + (right - left - width) // 2, top + (bottom - top - height) // 2,
+        width, height, 0x0014,  # SWP_NOACTIVATE | SWP_NOZORDER
+    ):
+        raise decoder.DiagnosticError("Could not place the fixture on the selected output")
+
+
+def sample_fixture(job, probe):
+    root, renderer = playback.render_widget(job)
+    reply = subprocess.run([probe, str(root), str(renderer), str(job.process.pid)],
+                           capture_output=True, timeout=2)
+    return json.loads(reply.stdout)
+
+
+def sample_levels(sample, target):
+    if sample.get("status") != "sampled" or any(
+        sample.get(field) != target[field] for field in
+        ("output", "desktop_rect", "desktop_mode", "desktop_color_space")
+    ):
+        return None
+    expected = "scRGB-fp16" if target["desktop_mode"] == "hdr" else "sRGB-bgra8"
+    values = sample.get("samples", [])
+    if sample.get("capture_format") != expected or len(values) != 5 or any(
+        len(patch) != 3 or any(not math.isfinite(c) for c in patch) for patch in values
+    ):
+        return None
+    # These are grayscale panels. Allow small rounding and display-pipeline
+    # differences while rejecting colored/occluding content.
+    if any(max(patch) - min(patch) > max(0.05, max(patch) * .18) for patch in values):
+        return None
+    black, middle, white, css_black, css_white = (sum(patch) / 3 for patch in values)
+    if css_white <= .3 or max(black, css_black) >= css_white * .12 or not (
+        black + css_white * .02 < middle < white - css_white * .02
+    ):
+        return None
+    return {"video_black": black, "video_middle": middle, "video_white": white,
+            "css_black": css_black, "css_white": css_white}
+
+
+def assess_output(report, target):
+    sdr, pq = (report["runs"][signal] for signal in COLORS)
+    pairs = {signal: sample_levels(run.get("desktop_sample", {}), target)
+             for signal, run in report["runs"].items()}
+    report["output_levels"] = pairs
+    report["composition_result"] = "inconclusive"
+    if not all(pairs.values()) or not all(run["decoded_color_playback_passed"] for run in (sdr, pq)):
+        return
+    sdr_css, pq_css = (pairs[signal]["css_white"] for signal in COLORS)
+    if not .9 <= pq_css / sdr_css <= 1.1:
+        return
+    reference = max(pairs["sdr"]["video_white"], sdr_css, pq_css)
+    highlight = pairs["pq"]["video_white"]
+    report["pq_highlight_over_sdr_white"] = highlight / reference
+    if target["desktop_mode"] == "hdr":
+        report["composition_result"] = ("hdr_headroom_observed" if highlight > reference * 1.25
+                                        else "hdr_headroom_unconfirmed")
+    elif highlight <= reference * 1.10:
+        report["composition_result"] = "sdr_playback_observed"
 
 
 def assess(result, signal, expected_display):
@@ -153,16 +253,33 @@ def assess(result, signal, expected_display):
 def verify(args, report):
     browser = decoder.Browser("Astra", args.exe, report["exe_sha256"])
     api = decoder.Windows()
+    target = None
+    if args.output_probe:
+        targets = output_targets(args.output_probe)
+        target = next((output for output in targets if output["desktop_mode"] == "hdr"),
+                      targets[0] if targets else None)
+        if args.expect_output:
+            target = next((output for output in targets if output["desktop_mode"] == args.expect_output), None)
+        report["output_target"] = target
+        if target is None:
+            report["composition_result"] = "eligible_output_unavailable"
+            raise decoder.DiagnosticError("No desktop output matches the requested capture mode")
     with tempfile.TemporaryDirectory(prefix="astra-hdr-fixtures-") as directory:
         clips = {}
         for signal in COLORS:
             clip = Path(directory) / f"{signal}.mp4"
-            report["fixtures"][signal] = generate(args.ffmpeg, args.ffprobe, clip, signal)
+            report["fixtures"][signal] = generate(
+                args.ffmpeg, args.ffprobe, clip, signal, display_fixture=target is not None)
             clips[signal] = clip
         for signal, clip in clips.items():
             result = report["runs"][signal] = {"height": HEIGHT, "samples": [], "passed": False}
             try:
-                decoder.trial(api, browser, clip, result, report_track_color=True)
+                options = {} if target is None else {
+                    "document": PLAYBACK_OUTPUT_PAGE,
+                    "prepare_window": lambda job: place_fixture(job, target),
+                    "sample_display": lambda job: sample_fixture(job, args.output_probe),
+                }
+                decoder.trial(api, browser, clip, result, report_track_color=True, **options)
             except decoder.DiagnosticError as error:
                 result["error"] = str(error)
             except Exception as error:
@@ -176,6 +293,14 @@ def verify(args, report):
     report["accelerated_playback_passed"] = all(run["accelerated_playback_passed"] for run in (sdr, pq))
     report["decoded_color_playback_passed"] = all(run["decoded_color_playback_passed"] for run in (sdr, pq))
     report["passed"] = sdr["passed"] and pq["passed"] and report["stable_video_dynamic_range"]
+    if target is not None:
+        assess_output(report, target)
+        expected = "hdr_headroom_observed" if target["desktop_mode"] == "hdr" else "sdr_playback_observed"
+        # The measured output supplies its own evidence. CSS may not expose
+        # a video capability and GPU frames may omit the WebCodecs format.
+        report["passed"] = (report["composition_result"] == expected
+                            and (args.expect_display is None or report["stable_video_dynamic_range"]
+                                 and sdr_range == args.expect_display))
     medians = [result["private_resident_ram"]["median_bytes"] for result in (sdr, pq)]
     if report["decoded_color_playback_passed"] and all(value is not None for value in medians):
         report["pq_minus_sdr_median_private_ws_bytes"] = medians[1] - medians[0]
@@ -189,6 +314,10 @@ def main():
     parser.add_argument("--ffprobe", type=Path)
     parser.add_argument("--expect-display", choices=("standard", "high"),
                         help="require the CSS video-dynamic-range capability to match")
+    parser.add_argument("--output-probe", type=Path,
+                        help="measure actual Windows desktop composition with hdr_display_sample.exe")
+    parser.add_argument("--expect-output", choices=("sdr", "hdr"),
+                        help="require an output already in this desktop color mode")
     args = parser.parse_args()
     args.exe = args.exe.resolve()
     if sys.platform != "win32" or not args.exe.is_file():
@@ -200,14 +329,22 @@ def main():
         args.ffprobe = sibling if sibling.is_file() else shutil.which("ffprobe")
     if not args.ffprobe or not Path(args.ffprobe).is_file():
         parser.error("Provide an ffprobe executable")
+    if args.output_probe:
+        args.output_probe = args.output_probe.resolve()
+        if not args.output_probe.is_file():
+            parser.error("Provide the built hdr_display_sample executable")
+    elif args.expect_output:
+        parser.error("--expect-output requires --output-probe")
 
     args.out.mkdir(parents=True, exist_ok=True)
     report = {
         "utc": datetime.now(timezone.utc).isoformat(), "exe_sha256": playback.digest(args.exe),
-        "scope": "Source color, decoder selections, frame metadata and CSS display capabilities",
-        "physical_display_output": "unmeasured",
+        "scope": "Source color, decoder, frame metadata, CSS and optional Windows composition samples",
+        "physical_display_output": "unmeasured", "composition_result": "not_sampled",
         "expected_display_range": args.expect_display, "passed": False, "fixtures": {}, "runs": {},
     }
+    if args.output_probe:
+        report.update(output_probe_sha256=playback.digest(args.output_probe), expected_output=args.expect_output)
     try:
         verify(args, report)
     except decoder.DiagnosticError as error:
@@ -217,8 +354,8 @@ def main():
     artifact = args.out / "results.json"
     artifact.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(f"{'PASS' if report.get('decoded_color_playback_passed') else 'FAIL'} paired accelerated AV1 color playback.")
-    print(f"{'PASS' if report['passed'] else 'INCOMPLETE'} verified frame format and video-plane capability. "
-          f"Evidence in {artifact}")
+    outcome = report["composition_result"] if args.output_probe else "frame format and CSS video capability"
+    print(f"{'PASS' if report['passed'] else 'INCOMPLETE'} {outcome}. Evidence in {artifact}")
     return int(not report["passed"])
 
 

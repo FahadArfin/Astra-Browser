@@ -1,4 +1,5 @@
 //! Start the pinned Servo executable in a private job and attest its policies while suspended.
+use super::app_container;
 use std::{
     ffi::{OsStr, OsString},
     io,
@@ -12,6 +13,7 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::{HANDLE, WAIT_FAILED, WAIT_OBJECT_0},
+    Security::SECURITY_CAPABILITIES,
     System::JobObjects::{
         CreateJobObjectW, IsProcessInJob, JobObjectExtendedLimitInformation,
         QueryInformationJobObject, SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
@@ -29,7 +31,8 @@ use windows_sys::Win32::{
         CREATE_UNICODE_ENVIRONMENT, DETACHED_PROCESS, EXTENDED_STARTUPINFO_PRESENT, INFINITE,
         LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROCESS_MITIGATION_POLICY,
         PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, PROC_THREAD_ATTRIBUTE_JOB_LIST,
-        PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, STARTUPINFOEXW,
+        PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+        STARTUPINFOEXW,
     },
 };
 
@@ -60,7 +63,10 @@ pub(super) struct Process {
 impl Process {
     /// The command must have been prepared by runtime::configure_command. The
     /// only environment supplied to Windows is the command's explicit entries.
-    pub(super) fn spawn(command: &Command) -> io::Result<Self> {
+    pub(super) fn spawn(
+        command: &Command,
+        sandbox: Option<&app_container::Session>,
+    ) -> io::Result<Self> {
         let program = wide_z(command.get_program())?;
         let mut args = command_line(command)?;
         let environment = environment_block(command)?;
@@ -73,7 +79,11 @@ impl Process {
         let mut desktop = current_desktop()?;
         let job = create_job()?;
         let job_list = [job.as_raw_handle()];
-        let mut attrs = Attributes::new(&job_list)?;
+        let mut internet = sandbox.map(app_container::Session::internet);
+        let capabilities = sandbox
+            .zip(internet.as_mut())
+            .map(|(session, internet)| session.security_capabilities(internet));
+        let mut attrs = Attributes::new(&job_list, capabilities.as_ref())?;
         let mut startup = STARTUPINFOEXW::default();
         startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
         startup.StartupInfo.lpDesktop = desktop.as_mut_ptr();
@@ -109,18 +119,24 @@ impl Process {
         let process = unsafe { OwnedHandle::from_raw_handle(result.hProcess) };
         let thread = unsafe { OwnedHandle::from_raw_handle(result.hThread) };
         let handle = process.as_raw_handle();
-        let started = attest_launch(handle, job.as_raw_handle()).and_then(|()| {
-            // SAFETY: this handle owns the suspended primary thread.
-            match unsafe { ResumeThread(thread.as_raw_handle()) } {
-                1 => Ok(()),
-                u32::MAX => Err(io::Error::last_os_error()),
-                _ => Err(io::Error::other("Unexpected Servo thread suspend count")),
-            }
-        });
+        let started = attest_launch(handle, job.as_raw_handle())
+            .and_then(|()| sandbox.map_or(Ok(()), |session| session.attest(handle)))
+            .and_then(|()| {
+                // SAFETY: this handle owns the suspended primary thread.
+                match unsafe { ResumeThread(thread.as_raw_handle()) } {
+                    1 => Ok(()),
+                    u32::MAX => Err(io::Error::last_os_error()),
+                    _ => Err(io::Error::other("Unexpected Servo thread suspend count")),
+                }
+            });
         if let Err(error) = started {
             // SAFETY: the new process handle includes terminate access. There is
             // no alternate launch with weaker settings if verification fails.
-            unsafe { TerminateProcess(handle, 1) };
+            unsafe {
+                if TerminateProcess(handle, 1) != 0 {
+                    WaitForSingleObject(handle, 5000);
+                }
+            };
             return Err(error);
         }
         Ok(Self {
@@ -256,8 +272,11 @@ struct Attributes<'a> {
 }
 
 impl<'a> Attributes<'a> {
-    fn new(job_list: &'a [HANDLE; 1]) -> io::Result<Self> {
-        let count = 3;
+    fn new(
+        job_list: &'a [HANDLE; 1],
+        capabilities: Option<&'a SECURITY_CAPABILITIES>,
+    ) -> io::Result<Self> {
+        let count = 3 + u32::from(capabilities.is_some());
         let mut bytes = 0;
         // SAFETY: a null list asks Windows for required storage only.
         unsafe { InitializeProcThreadAttributeList(null_mut(), count, 0, &mut bytes) };
@@ -283,6 +302,9 @@ impl<'a> Attributes<'a> {
             &CHILD_PROCESS_POLICY,
         )?;
         attrs.set(PROC_THREAD_ATTRIBUTE_JOB_LIST, job_list)?;
+        if let Some(capabilities) = capabilities {
+            attrs.set(PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, capabilities)?;
+        }
         Ok(attrs)
     }
 

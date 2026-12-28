@@ -55,6 +55,34 @@ impl WindowOutput {
             && hdr::without_nul(&self.device_name) == hdr::without_nul(name)
     }
 
+    fn desktop_color(&self) -> Option<(LUID, DXGI_OUTPUT_DESC1)> {
+        let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1().ok()? };
+        for index in 0..32 {
+            let adapter = unsafe { factory.EnumAdapters1(index).ok()? };
+            let Ok(adapter_desc) = (unsafe { adapter.GetDesc1() }) else {
+                continue;
+            };
+            for index in 0..32 {
+                let Ok(output) = (unsafe { adapter.EnumOutputs(index) }) else {
+                    break;
+                };
+                let Ok(output) = output.cast::<IDXGIOutput6>() else {
+                    continue;
+                };
+                let Ok(desc) = (unsafe { output.GetDesc1() }) else {
+                    continue;
+                };
+                if desc.AttachedToDesktop.as_bool() && self.matches(desc.Monitor, &desc.DeviceName)
+                {
+                    return unsafe { factory.IsCurrent() }
+                        .as_bool()
+                        .then_some((adapter_desc.AdapterLuid, desc));
+                }
+            }
+        }
+        None
+    }
+
     fn unavailable(window: Option<&Self>) -> String {
         match window {
             Some(window) => format!(
@@ -67,7 +95,7 @@ impl WindowOutput {
 }
 
 /// Sample Windows color mode for the currently visible WebView2 host window.
-/// DisplayConfig supplies the state without opening a graphics device.
+/// Read DisplayConfig and DXGI output metadata without opening a graphics device.
 pub(crate) fn window_hdr(hwnd: HWND) -> String {
     fn capture(hwnd: HWND) -> Option<WindowOutput> {
         // MonitorFromWindow would use the restored bounds of an iconic window.
@@ -80,11 +108,17 @@ pub(crate) fn window_hdr(hwnd: HWND) -> String {
     let Some(window) = capture(hwnd) else {
         return "Tab host display at probe • visible monitor unavailable".into();
     };
-    let mut line = format!(
-        "Tab host display at probe • {}",
-        display_name(&window.device_name, 0)
-    );
-    hdr::Displays::snapshot().append(None, &window.device_name, None, true, &mut line);
+    let mut line = "Tab host display at probe • ".to_owned();
+    let (adapter, signal) = if let Some((adapter, desc)) = window.desktop_color() {
+        let signal = desktop_signal(desc.ColorSpace);
+        line.push_str(&desktop_headline(&desc, 0, signal));
+        (Some(adapter), Some(signal))
+    } else {
+        line.push_str(&display_name(&window.device_name, 0));
+        line.push_str(" • DXGI desktop signal unavailable");
+        (None, None)
+    };
+    hdr::Displays::snapshot().append(adapter, &window.device_name, signal, true, &mut line);
     if capture(hwnd).as_ref() != Some(&window) {
         return "Tab host display at probe • monitor changed during capture".into();
     }
@@ -127,7 +161,12 @@ pub(super) fn report(window: Option<&WindowOutput>) -> String {
             format!("Logical adapter {ordinal}"),
             name(&desc.Description),
             capacity(&desc),
-            d3d12::capability(&adapter, desc.AdapterLuid, [local, nonlocal]),
+            d3d12::capability(
+                &adapter,
+                newer.as_ref(),
+                desc.AdapterLuid,
+                [local, nonlocal],
+            ),
             format!(
                 "Astra host only (node 0) • usage / budget • local {} • non-local {}",
                 usage(local),
@@ -355,7 +394,7 @@ fn desktop_signal(color_space: DXGI_COLOR_SPACE_TYPE) -> Signal {
     }
 }
 
-fn display_color(desc: &DXGI_OUTPUT_DESC1, index: u32, signal: Signal) -> String {
+fn desktop_headline(desc: &DXGI_OUTPUT_DESC1, index: u32, signal: Signal) -> String {
     use std::fmt::Write;
 
     let mut line = display_name(&desc.DeviceName, index);
@@ -372,6 +411,16 @@ fn display_color(desc: &DXGI_OUTPUT_DESC1, index: u32, signal: Signal) -> String
     };
     if desc.BitsPerColor > 0 {
         let _ = write!(line, ", {} bits per channel", desc.BitsPerColor);
+    }
+    line
+}
+
+fn display_color(desc: &DXGI_OUTPUT_DESC1, index: u32, signal: Signal) -> String {
+    use std::fmt::Write;
+
+    let mut line = desktop_headline(desc, index, signal);
+    if !desc.AttachedToDesktop.as_bool() {
+        return line;
     }
     let peak = desc.MaxLuminance;
     let full = desc.MaxFullFrameLuminance;

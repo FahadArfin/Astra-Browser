@@ -25,14 +25,14 @@ EXPECTED_RUNNER = {
     "RUNNER_OS": "Windows",
     "RUNNER_ARCH": "X64",
     "ImageOS": "win22",
-    "ASTRA_DESKTOP_SCOPE": "clipboard",
 }
 
 
-def valid_runner_context(env):
+def valid_runner_context(env, *, scope="clipboard"):
     commit = env.get("GITHUB_SHA", "")
     return (
         all(env.get(key) == value for key, value in EXPECTED_RUNNER.items())
+        and env.get("ASTRA_DESKTOP_SCOPE") == scope
         and re.fullmatch(r"[1-9][0-9]{0,17}", env.get("GITHUB_RUN_ID", "")) is not None
         and re.fullmatch(r"[0-9a-f]{40}", commit) is not None
         and env.get("GITHUB_WORKFLOW_SHA") == commit
@@ -40,15 +40,15 @@ def valid_runner_context(env):
     )
 
 
-def require_hosted_candidate(candidate):
-    if os.name != "nt" or ctypes.sizeof(w.HANDLE) != 8 or not valid_runner_context(os.environ):
-        raise SmokeFailure("Hosted clipboard requires the public Windows 2022 workflow on main")
+def require_hosted_candidate(candidate, *, scope="clipboard"):
+    if os.name != "nt" or ctypes.sizeof(w.HANDLE) != 8 or not valid_runner_context(os.environ, scope=scope):
+        raise SmokeFailure(f"Hosted {scope} requires the public Windows 2022 workflow on main")
     workspace = Path(os.environ.get("GITHUB_WORKSPACE", "")).resolve(strict=True)
     if workspace != Path(__file__).resolve().parents[1] or candidate != workspace / "candidate" / "astra.exe":
-        raise SmokeFailure("Hosted clipboard requires the exact workflow candidate")
+        raise SmokeFailure(f"Hosted {scope} requires the exact workflow candidate")
     with candidate.open("rb") as executable:
         if hashlib.file_digest(executable, "sha256").hexdigest() != os.environ["ASTRA_BUILD_SHA256"]:
-            raise SmokeFailure("The hosted clipboard candidate changed after download")
+            raise SmokeFailure(f"The hosted {scope} candidate changed after download")
 
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     system_dir = bind(kernel, "GetSystemDirectoryW", w.UINT, w.LPWSTR, w.UINT)
@@ -72,4 +72,5 @@ if ($machine.Manufacturer -cne 'Microsoft Corporation' -or $machine.Model -cne '
         timeout=10, check=False,
     )
     if result.returncode != 0:
-        raise SmokeFailure("Hosted clipboard requires the dedicated unjoined Windows Server 2022 VM account")
+        raise SmokeFailure(f"Hosted {scope} requires the dedicated unjoined Windows Server 2022 VM account")
+    return powershell

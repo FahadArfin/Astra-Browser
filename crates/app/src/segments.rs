@@ -55,6 +55,7 @@ const SEGMENTS: i32 = 102;
 const SKIP_CURRENT: i32 = 103;
 const UNDO_JUMP: i32 = 104;
 const AUTO_SKIP: i32 = 105;
+const JUMP_START: i32 = 106;
 const AUTO_CATEGORY_BASE: i32 = 110;
 const AUTO_SKIP_ON: &str =
     "Automatically skipping the checked categories while this panel is open.";
@@ -348,6 +349,7 @@ fn timestamp(seconds: f64) -> String {
 #[derive(Clone, Copy)]
 enum JumpTarget {
     Selected(Segment),
+    Start(Segment),
     Current,
     Automatic,
     Undo(ResumePoint),
@@ -386,7 +388,9 @@ enum SeekOutcome {
 fn seek_outcome(body: &str, target: JumpTarget, segment_count: usize) -> SeekOutcome {
     let outcome = serde_json::from_str(body).unwrap_or_default();
     match (&outcome, target) {
-        (SeekOutcome::Jumped { row: None, .. }, JumpTarget::Selected(_)) => outcome,
+        (SeekOutcome::Jumped { row: None, .. }, JumpTarget::Selected(_) | JumpTarget::Start(_)) => {
+            outcome
+        }
         (
             SeekOutcome::Jumped { row: Some(row), .. },
             JumpTarget::Current | JumpTarget::Automatic,
@@ -425,7 +429,9 @@ fn seek(
     }
     let segment_count = state.segments.len();
     let (timings, undo) = match target {
-        JumpTarget::Selected(segment) => (vec![Some(segment.timing())], None),
+        JumpTarget::Selected(segment) | JumpTarget::Start(segment) => {
+            (vec![Some(segment.timing())], None)
+        }
         JumpTarget::Current => (
             state
                 .segments
@@ -453,6 +459,7 @@ fn seek(
         timings,
         undo,
         matches!(target, JumpTarget::Automatic),
+        matches!(target, JumpTarget::Start(_)),
     )) else {
         complete_seek(hwnd, token, SeekOutcome::Unavailable);
         return;
@@ -606,7 +613,7 @@ fn panel_template() -> Vec<u32> {
     ];
     // Standard DLGTEMPLATE followed by no menu, the standard dialog class,
     // window title and font. Child records begin on DWORD boundaries.
-    words.extend([7 + Category::SUPPORTED.len() as u16, 0, 0, 350, 254, 0, 0]);
+    words.extend([8 + Category::SUPPORTED.len() as u16, 0, 0, 350, 276, 0, 0]);
     words.extend(TITLE.encode_utf16().chain([0, 9]));
     words.extend("Segoe UI".encode_utf16().chain([0]));
     let mut item = |class: u16, id: i32, style: u32, bounds: [u16; 4], text: &str| {
@@ -666,16 +673,23 @@ fn panel_template() -> Vec<u32> {
     );
     item(
         0x80,
+        JUMP_START,
+        WS_TABSTOP | WS_DISABLED,
+        [212, 230, 126, 16],
+        "Jump to segment start",
+    );
+    item(
+        0x80,
         IDOK,
         WS_TABSTOP | WS_DISABLED,
-        [212, 230, 68, 16],
+        [196, 252, 84, 16],
         "Jump to end",
     );
     item(
         0x80,
         IDCANCEL,
         WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
-        [286, 230, 52, 16],
+        [286, 252, 52, 16],
         "Cancel",
     );
     words.push(0);
@@ -747,12 +761,15 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             sync_automatic_controls(hwnd, state);
         }
         WM_COMMAND
-            if matches!(i32::from(wp as u16), IDOK | SKIP_CURRENT | UNDO_JUMP)
-                && (*state).pending_manual.is_none()
+            if matches!(
+                i32::from(wp as u16),
+                IDOK | JUMP_START | SKIP_CURRENT | UNDO_JUMP
+            ) && (*state).pending_manual.is_none()
                 && matches!((*state).seeking, None | Some(JumpTarget::Automatic)) =>
         {
             let state = &mut *state;
-            let target = match i32::from(wp as u16) {
+            let command = i32::from(wp as u16);
+            let target = match command {
                 UNDO_JUMP => state.undo.map(JumpTarget::Undo),
                 SKIP_CURRENT => (!state.segments.is_empty()).then_some(JumpTarget::Current),
                 _ => {
@@ -760,14 +777,20 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                     usize::try_from(selected)
                         .ok()
                         .and_then(|index| state.segments.get(index).copied())
-                        .map(JumpTarget::Selected)
+                        .map(|segment| {
+                            if command == JUMP_START {
+                                JumpTarget::Start(segment)
+                            } else {
+                                JumpTarget::Selected(segment)
+                            }
+                        })
                 }
             };
             let Some(target) = target else {
                 return 1;
             };
-            if matches!(target, JumpTarget::Undo(_)) {
-                // Keep the restored playback position available for watching.
+            if matches!(target, JumpTarget::Start(_) | JumpTarget::Undo(_)) {
+                // Let the user watch from the requested position.
                 stop_auto_skip(hwnd, state);
             }
             if state.seeking.is_some() {
@@ -781,14 +804,10 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             if i32::from(wp as u16) == SEGMENTS && (wp >> 16) as u16 == LBN_SELCHANGE as u16 =>
         {
             let selected = SendDlgItemMessageW(hwnd, SEGMENTS, LB_GETCURSEL, 0, 0);
-            EnableWindow(
-                GetDlgItem(hwnd, IDOK),
-                i32::from(
-                    selected >= 0
-                        && (*state).pending_manual.is_none()
-                        && matches!((*state).seeking, None | Some(JumpTarget::Automatic)),
-                ),
-            );
+            let enabled = selected >= 0
+                && (*state).pending_manual.is_none()
+                && matches!((*state).seeking, None | Some(JumpTarget::Automatic));
+            enable_selected_jumps(hwnd, enabled);
         }
         WM_COMMAND if i32::from(wp as u16) == IDCANCEL => {
             DestroyWindow(hwnd);
@@ -851,8 +870,14 @@ unsafe fn sync_automatic_controls(hwnd: HWND, state: &Panel) {
 }
 
 unsafe fn disable_jump_buttons(hwnd: HWND) {
-    for id in [IDOK, SKIP_CURRENT, UNDO_JUMP] {
+    for id in [IDOK, JUMP_START, SKIP_CURRENT, UNDO_JUMP] {
         EnableWindow(GetDlgItem(hwnd, id), 0);
+    }
+}
+
+unsafe fn enable_selected_jumps(hwnd: HWND, enabled: bool) {
+    for id in [IDOK, JUMP_START] {
+        EnableWindow(GetDlgItem(hwnd, id), i32::from(enabled));
     }
 }
 
@@ -867,6 +892,7 @@ unsafe fn start_seek(hwnd: HWND, state: &mut Panel, target: JumpTarget) {
     KillTimer(hwnd, AUTO_SKIP_TIMER);
     let status = match target {
         JumpTarget::Selected(_) => Some("Jumping to the segment end…"),
+        JumpTarget::Start(_) => Some("Jumping to the segment start…"),
         JumpTarget::Current => Some("Checking the current playback position…"),
         JumpTarget::Undo(_) => Some("Returning to the position before the last jump…"),
         JumpTarget::Automatic => None,
@@ -927,7 +953,8 @@ fn complete_seek(hwnd: HWND, token: usize, outcome: SeekOutcome) {
 }
 
 unsafe fn finish_seek(hwnd: HWND, state: &mut Panel, outcome: SeekOutcome) {
-    let automatic = matches!(state.seeking.take(), Some(JumpTarget::Automatic));
+    let target = state.seeking.take();
+    let automatic = matches!(target, Some(JumpTarget::Automatic));
     if automatic && !state.automatic {
         sync_automatic_controls(hwnd, state);
     }
@@ -939,7 +966,7 @@ unsafe fn finish_seek(hwnd: HWND, state: &mut Panel, outcome: SeekOutcome) {
             SeekOutcome::Jumped { .. } | SeekOutcome::PageChanged
         )
     {
-        show_seek_result(hwnd, state, outcome, automatic);
+        show_seek_result(hwnd, state, outcome, target);
     }
     if let Some(target) = state.pending_manual.take() {
         if !state.segments.is_empty() {
@@ -954,7 +981,12 @@ unsafe fn finish_seek(hwnd: HWND, state: &mut Panel, outcome: SeekOutcome) {
     schedule_auto_skip(hwnd, state);
 }
 
-unsafe fn show_seek_result(hwnd: HWND, state: &mut Panel, outcome: SeekOutcome, automatic: bool) {
+unsafe fn show_seek_result(
+    hwnd: HWND,
+    state: &mut Panel,
+    outcome: SeekOutcome,
+    target: Option<JumpTarget>,
+) {
     let status = match outcome {
         SeekOutcome::PageChanged => {
             SendDlgItemMessageW(hwnd, SEGMENTS, LB_RESETCONTENT, 0, 0);
@@ -969,6 +1001,9 @@ unsafe fn show_seek_result(hwnd: HWND, state: &mut Panel, outcome: SeekOutcome, 
             "The requested position does not match this version of the video."
         }
         SeekOutcome::OutsideSegment => "Playback is outside the listed SponsorBlock segments.",
+        SeekOutcome::AlreadyThere if matches!(target, Some(JumpTarget::Start(_))) => {
+            "Playback is already at the segment start."
+        }
         SeekOutcome::AlreadyThere => "Playback is already at the segment end.",
         SeekOutcome::Jumped { row, undo } => {
             state.undo = undo.filter(ResumePoint::is_valid);
@@ -976,10 +1011,13 @@ unsafe fn show_seek_result(hwnd: HWND, state: &mut Panel, outcome: SeekOutcome, 
                 SendDlgItemMessageW(hwnd, SEGMENTS, LB_SETCURSEL, row, 0);
             }
             match row {
-                Some(_) if automatic => {
+                Some(_) if matches!(target, Some(JumpTarget::Automatic)) => {
                     "Automatically skipped to the end of the highlighted segment."
                 }
                 Some(_) => "Skipped the highlighted segment.",
+                None if matches!(target, Some(JumpTarget::Start(_))) => {
+                    "Jumped to the segment start."
+                }
                 None => "Jumped to the segment end.",
             }
         }
@@ -990,7 +1028,7 @@ unsafe fn show_seek_result(hwnd: HWND, state: &mut Panel, outcome: SeekOutcome, 
         SeekOutcome::Unavailable => PLAYER_UNAVAILABLE,
     };
     let selected = SendDlgItemMessageW(hwnd, SEGMENTS, LB_GETCURSEL, 0, 0);
-    EnableWindow(GetDlgItem(hwnd, IDOK), i32::from(selected >= 0));
+    enable_selected_jumps(hwnd, selected >= 0);
     EnableWindow(
         GetDlgItem(hwnd, SKIP_CURRENT),
         i32::from(!state.segments.is_empty()),
@@ -1027,7 +1065,7 @@ unsafe fn finish_lookup(hwnd: HWND, state: &mut Panel) {
         }
         Ok(segments) => {
             state.segments = segments;
-            "Jump to a selected segment’s end or skip the segment at the current position."
+            "Choose a segment to jump to its start or end, or skip the current segment."
         }
         Err(reason) => reason,
     };

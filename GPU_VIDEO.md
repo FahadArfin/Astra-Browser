@@ -2,7 +2,7 @@
 
 **Keep hardware decoding automatic.** In four paired runs, Astra used 131.6 MiB of private resident RAM for AV1 with GPU decoding and 398.0 MiB with software decoding. The GPU path saved about 266 MiB of RAM and used about 158 MiB more dedicated VRAM. CPU use fell from 8.13% to 1.11% of this PC's total capacity. These short local measurements cover one video window.
 
-## WebRust2 MSE with Astra 0.1.18
+## WebRust2 MSE with Astra 0.1.19
 
 The current [short decoder comparison](benchmarks/D3D-DECODE.md) uses H.264 and AV1 at 1080p60. Direct D3D12 output reduced the cost of a D3D12 decoder feeding D3D11 textures. D3D11 still had the smallest private working set on the tested RX 9070 XT. See the separate [official player results](docs/RAM-AND-VIDEO.md#astra-0117-and-webrust2-mse) for the cost of JavaScript, media handling and rendering together.
 
@@ -25,6 +25,20 @@ Open **Tools → GPU and memory** with **Ctrl+Shift+G**. The first line gives th
 Astra skips the tab image when it detects a playing, seeking, protected or live-stream video in the top document. A hidden stream can still be paused by the site or runtime. Use a split view or a floating window to keep important playback visible.
 
 Astra stores tab thumbnails as padded 24-bit BGR rows. A 320 × 180 image takes 172,800 bytes, down from 230,400 bytes. Astra requests small compositor previews up to 320 × 192, reuses recently captured images for two seconds and skips capture for private windows and disabled previews. Astra limits preview payloads to 2 MiB by default, 1 MiB in Maximum Memory Savings, 512 KiB at elevated pressure and zero at critical pressure. These limits cover the shell cache and worker payloads. They exclude WebView2 memory, GPU surfaces, image decoder scratch space and an open native hover window.
+
+## Check video overlay promotion
+
+On a dedicated Windows test session with a local, connected display, run the synthetic fixture with Python 3.11 or newer, `websockets` 15 or newer and FFmpeg with libx264. Keep the disposable Astra window in the foreground for the measurement.
+
+```powershell
+python tests/video_overlay_live.py --exe <Astra.exe> --ffmpeg <ffmpeg.exe> --out out/video-overlay --visible-display
+```
+
+The runner creates a fresh profile and Windows Job Object. It first traces the blank fixture, then plays a single silent, generated 1080p60 H.264 clip from loopback. It uses WebView2's own DevTools endpoint and counts only events from the job's verified WebView2 GPU process. It writes aggregate counts and fixture metadata to `results.json`. Omitting `--visible-display` keeps the fixture on a private Win32 desktop for a diagnostic smoke run with an inconclusive physical presentation result.
+
+`overlay_observed` requires advancing video with a stable D3D11 platform decoder, a clean blank control, and at least two paired overlay-mode readings from the video swap-chain presenter. Chromium emits those readings from `IDXGISwapChainMedia::GetFrameStatisticsMedia` after presenting and uses the same event in its overlay integration test. [Chromium presenter](https://chromium.googlesource.com/chromium/src/+/refs/tags/146.0.7680.168/ui/gl/swap_chain_presenter.cc#1931), [Chromium test](https://chromium.googlesource.com/chromium/src/+/35a0879fa2f18e895be895380f8e9de1a4c4e0f8/content/test/gpu/gpu_tests/trace_integration_test.py#437), [DXGI presentation modes](https://learn.microsoft.com/windows/win32/api/dxgi1_3/ne-dxgi1_3-dxgi_frame_presentation_mode).
+
+The exit code is 0 for observed promotion, 1 for an incomplete run and 2 for composed samples or an inconclusive result. An inconclusive result can reflect unavailable trace instrumentation, display conditions or insufficient evidence. The observation covers the fixture during the measured interval and is specific to the Astra WebView2 path.
 
 ## Read your current decoder
 

@@ -16,7 +16,15 @@ NATIVE_BUFFER_COUNTERS = (
     "failedTransfers", "failedRegistrations", "failedUnlocks", "sameFrameHits",
 )
 ANGLE_COUNTERS = ("angleDirectUnlocks", "angleLocalCopies", "angleDirectFallbacks")
-NETWORK_BUFFER_COUNTERS = ("streamedResponses", "streamedBytes", "discardedOversizedReplays")
+ANGLE_CONVERTER_COUNTER = "angleConverterTextureUnlocks"
+ANGLE_CONVERTER_TRANSFERS = (
+    "producerCopies", "angleLocalCopies", "angleDirectFallbacks",
+    "surfaceReadbacks", "interopFallbacks", "failedTransfers", "failedRegistrations", "failedUnlocks",
+)
+NETWORK_BUFFER_COUNTERS = (
+    "streamedResponses", "streamedBytes", "discardedOversizedReplays",
+    "skippedMediaReplays", "skippedMediaReplayBytes",
+)
 SUSTAINED_BUFFER_OUTPUT = "sustained_buffer_output"
 HEAP_OPTIMIZATION_MIN_ELAPSED_MS = 8000
 
@@ -52,7 +60,8 @@ def normalize(row, gecko, observed):
         counters = counters if isinstance(counters, dict) else {}
         native_buffers = {key: count(counters.get(key)) for key in NATIVE_BUFFER_COUNTERS}
         native_buffers.update({
-            key: value for key in ANGLE_COUNTERS if (value := count(counters.get(key))) is not None
+            key: value for key in (*ANGLE_COUNTERS, ANGLE_CONVERTER_COUNTER, "producerCopies")
+            if (value := count(counters.get(key))) is not None
         })
         network = row.get("networkBuffers")
         if isinstance(network, dict):
@@ -134,11 +143,18 @@ def gpu_evidence(windows):
                for key in ("surfaceReadbacks", "interopFallbacks", "failedTransfers",
                            "failedRegistrations", "failedUnlocks")):
             continue
-        evidence = buffer_evidence([window], (*D3D11_DECODER_COUNTERS, D3D11_CONVERT_COUNTER, "d3d11Interop", "reusedTextures"))
+        evidence = buffer_evidence(
+            [window], (*D3D11_DECODER_COUNTERS, D3D11_CONVERT_COUNTER, "d3d11Interop", "reusedTextures")
+        )
         counters = evidence.get("buffers_per_interval", {})
-        if (D3D11_CONVERT_COUNTER in counters and "d3d11Interop" in counters and "reusedTextures" in counters
+        if (D3D11_CONVERT_COUNTER in counters and "d3d11Interop" in counters
                 and any(key in counters for key in D3D11_DECODER_COUNTERS)):
-            return evidence
+            if "reusedTextures" in counters:
+                return evidence
+            converter = angle_converter_evidence([window])
+            if converter["status"] == SUSTAINED_BUFFER_OUTPUT:
+                counters.update(converter["buffers_per_interval"])
+                return evidence
     return {"status": "gpu_presentation_unconfirmed"}
 
 
@@ -162,6 +178,28 @@ def angle_direct_evidence(windows, *, copied=False):
             continue
         evidence = buffer_evidence([window], (moving,))
         if evidence["status"] == SUSTAINED_BUFFER_OUTPUT:
+            return evidence
+    return {"status": status}
+
+
+def angle_converter_evidence(windows):
+    status = "no_qualified_playback_window" if not windows else "counters_unavailable"
+    for window in windows:
+        counters = [row["native_buffers"] for row in window]
+        advancing = (ANGLE_CONVERTER_COUNTER, "angleDirectUnlocks", "d3d11Interop")
+        if any(row.get(key) is None for row in counters for key in (*advancing, *ANGLE_CONVERTER_TRANSFERS)):
+            continue
+        status = "angle_converter_texture_unconfirmed"
+        if any(
+            before[key] != after[key]
+            for before, after in zip(counters, counters[1:])
+            for key in ANGLE_CONVERTER_TRANSFERS
+        ):
+            continue
+        evidence = buffer_evidence([window], advancing)
+        intervals = evidence.get("buffers_per_interval", {})
+        converter = intervals.get(ANGLE_CONVERTER_COUNTER)
+        if converter and all(intervals.get(key) == converter for key in advancing):
             return evidence
     return {"status": status}
 
@@ -329,12 +367,9 @@ class Probe:
                     if self.started or item.get("muted") is not True:
                         raise ValueError("Unexpected Servo startup report")
                     self.configuration = {key: flag(item.get(key)) for key in ("compactJs", "angleBuild")}
-                    if "compactCache" in item:
-                        self.configuration["compactCache"] = flag(item["compactCache"])
-                    if "startupGc" in item:
-                        self.configuration["startupGc"] = flag(item["startupGc"])
-                    if "streamUncached" in item:
-                        self.configuration["streamUncached"] = flag(item["streamUncached"])
+                    for key in ("compactCache", "compactMediaCache", "startupGc", "streamUncached"):
+                        if key in item:
+                            self.configuration[key] = flag(item[key])
                     self.started = True
                 elif event == "memory":
                     if self.memory is not None:
@@ -422,4 +457,6 @@ class Probe:
             ):
                 playback["native_d3d11"]["angle_direct"] = angle_direct_evidence(native_windows)
                 playback["native_d3d11"]["angle_copy"] = angle_direct_evidence(native_windows, copied=True)
+            if any(ANGLE_CONVERTER_COUNTER in row["native_buffers"] for row in self.rows):
+                playback["native_d3d11"]["angle_converter_texture"] = angle_converter_evidence(native_windows)
         return playback

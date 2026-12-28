@@ -8,24 +8,31 @@ pub(super) fn approved_url(engine: Engine, raw: &str) -> Option<String> {
         return None;
     }
     let url = navigation::storable_url(raw)?;
+    if engine == Engine::MseSandboxed && url.scheme() != "https" {
+        return None;
+    }
     match engine {
         Engine::Gecko => direct_media_url(&url),
-        Engine::Mse if url.host_str() == Some(player::HOST) => {
+        Engine::Mse | Engine::MseSandboxed if url.host_str() == Some(player::HOST) => {
             player::local(raw).map(|target| target.website())
         }
         // Common share links carry attribution that the official player does
         // not need. Never pass these identifiers to the native process.
-        Engine::Mse => {
+        Engine::Mse | Engine::MseSandboxed => {
             mse_host(&url, raw).then(|| player::focused_website(raw).unwrap_or_else(|| url.into()))
         }
     }
 }
 
 pub(super) fn lightweight_target(engine: Engine, url: &str) -> Option<String> {
-    if engine != Engine::Mse {
-        return None;
+    let website = player::focused_website(url)?;
+    match engine {
+        Engine::Mse => Some(website),
+        // Twitch's official lightweight wrapper requires a local HTTP
+        // connection. The AppContainer route opens its public page directly.
+        Engine::MseSandboxed if website.starts_with("https://www.youtube.com/") => Some(website),
+        Engine::MseSandboxed | Engine::Gecko => None,
     }
-    player::focused_website(url)
 }
 
 fn direct_media_url(url: &Url) -> Option<String> {

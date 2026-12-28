@@ -1,4 +1,4 @@
-((id, page, current, timings, undo, automatic = false) => {
+((id, page, current, timings, undo, automatic = false, toStart = false) => {
     const allowed = ['https://youtube.com', 'https://www.youtube.com'];
     const lightweight = page === 'lightweight';
     // The native frame dispatcher verifies the exact embed URL and its Astra
@@ -69,9 +69,10 @@
         if (end > video.duration || (submittedDuration !== null && submittedDuration > 0 &&
             Math.abs(submittedDuration - video.duration) > 2.5)) continue;
         matchingDuration = true;
-        const seekable = automatic ? automaticLimit !== null && end <= automaticLimit : canSeek(end);
-        if (end > destination && seekable) {
-            destination = end;
+        const position = toStart ? start : end;
+        const seekable = automatic ? automaticLimit !== null && position <= automaticLimit : canSeek(position);
+        if (position > destination && seekable) {
+            destination = position;
             row = i;
         }
     }

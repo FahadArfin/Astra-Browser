@@ -1,8 +1,9 @@
 """Run short Astra checks in individual, non-input Windows desktops.
 
 The parent owns a kill-on-close job per script. The child confirms its assigned
-desktop before importing the tests. Only named fixtures are accepted. The public TLS, download and installed
-browser cases require an explicit case selection.
+desktop before importing the tests. Only named fixtures are accepted. The public
+TLS, public estimate, download, vendor URL reputation and installed browser
+cases require an explicit selection.
 """
 
 import argparse
@@ -24,6 +25,10 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 CHECKS = {
     "d3d12_live": [],
+    "d3d12_residency": [
+        "--require-decoder-heap-estimates", "--require-heap-residency",
+        "--require-d3d11-rendering", "--require-unloaded-runtime",
+    ],
     "msaa_live": [],
     "tabs_live": [],
     "pip_live": [],
@@ -45,6 +50,7 @@ CHECKS = {
     "password_manager_action_live": [],
     "tracker_preset_live": [],
     "eme_live": [],
+    "eme_playback_live": [],
     "hevc_live": [],
     "site_isolation": [],
     "media_session_live": [],
@@ -59,6 +65,7 @@ CHECKS = {
     "secure_navigation_live": [],
     "video_link_live": [],
     "video_link_dislikes_live": [],
+    "video_link_dislikes_public": [],
     "address_ops_live": ["--search-only"],
     "copy_clean_eligibility_live": [],
     "spellcheck_live": ["--spellcheck-only"],
@@ -69,9 +76,11 @@ CHECKS = {
     "composition_resize_live": [],
     "download_continuity": ["--test-download-continuity", "--timeout", "7"],
     "download_close_race": ["--test-download-close-race", "--timeout", "10"],
+    "download_restart": [],
     "frame_dpi_live": ["--dpi-only"],
     "modal_dpi_live": [],
     "frame_effects_live": [],
+    "frame_motion_live": [],
     "reduced_motion_live": [],
     "web_motion_live": [],
     "web_motion_reduced": ["--require-reduced"],
@@ -94,6 +103,7 @@ CHECKS = {
     "scroll_gpu_live": [],
     "security_updates_live": [],
     "smartscreen_live": [],
+    "smartscreen_demo_live": ["--vendor-url-demos"],
 }
 
 
@@ -123,6 +133,7 @@ def child(options, case):
     os.chdir(ROOT)
     name = {
         "appearance_contrast": "appearance_live",
+        "d3d12_residency": "d3d12_live",
         "download_continuity": "transfers",
         "download_close_race": "transfers",
         "media_session_keys": "media_session_live",
@@ -135,6 +146,7 @@ def child(options, case):
         "reddit_link_live": "video_link_live",
         "roundtrip_chrome": "roundtrip",
         "roundtrip_edge": "roundtrip",
+        "smartscreen_demo_live": "smartscreen_live",
         "spellcheck_live": "address_ops_live",
         "web_motion_reduced": "web_motion_live",
     }.get(case, case)

@@ -9,7 +9,10 @@ param(
 
     [Parameter(Mandatory)]
     [ValidatePattern('^[0-9a-fA-F]{64}$')]
-    [string]$PublisherCertificateSha256
+    [string]$PublisherCertificateSha256,
+
+    [ValidateNotNullOrEmpty()]
+    [string]$FileName
 )
 
 $ErrorActionPreference = 'Stop'
@@ -17,5 +20,10 @@ Set-StrictMode -Version Latest
 
 . (Join-Path $PSScriptRoot 'release-manifest.ps1')
 $distribution = (Resolve-Path -LiteralPath $DistDir).ProviderPath
-Confirm-SignedReleaseDistribution $distribution $Version $PublisherCertificateSha256
-Write-Host "Verified Astra $Version release files and publisher signature in $distribution"
+Confirm-SignedReleaseDistribution $distribution $Version $PublisherCertificateSha256 $FileName
+if ($FileName) {
+    Write-Host "Verified Astra $Version file $FileName and publisher signature in $distribution"
+}
+else {
+    Write-Host "Verified Astra $Version release files and publisher signature in $distribution"
+}

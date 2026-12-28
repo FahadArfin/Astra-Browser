@@ -5,6 +5,7 @@
 Requires Windows and a D3D12 video adapter. Use --require-d3d11-rendering
 and --require-unloaded-runtime on a machine configured for both checks.
 Use --require-decoder-heap-estimates to observe a driver heap estimate.
+Use --require-heap-residency to verify a native residency and eviction attempt.
 """
 
 import argparse
@@ -54,6 +55,34 @@ def decoder_heap_estimates(lines, matrix, ordinal, required):
     return estimates
 
 
+def heap_residency(lines, ordinal):
+    prefix = "D3D12 heap residency • node 0 • 64 KiB • "
+    usage_prefix = "DXGI local usage for Astra host (bytes) • "
+    rows = [line for line in lines if line.startswith("D3D12 heap residency")]
+    usage = [line[len(usage_prefix):] for line in lines if line.startswith(usage_prefix)]
+    if len(rows) != 1 or not rows[0].startswith(prefix):
+        raise SmokeFailure(f"Missing or invalid D3D12 heap residency on adapter {ordinal}")
+    status = rows[0][len(prefix):]
+    if status != "passed":
+        if usage or not re.fullmatch(r"(?:skipped|unavailable) • .+", status):
+            raise SmokeFailure(f"Invalid D3D12 heap residency status on adapter {ordinal}")
+        return {"status": status}
+    count = r"[0-9]{1,20}"
+    match = len(usage) == 1 and re.fullmatch(
+        rf"before ({count}) • resident ({count}|unavailable) • released ({count}|unavailable)",
+        usage[0],
+    )
+    if not match or any(value.isdecimal() and int(value) >= 2**64 for value in match.groups()):
+        raise SmokeFailure(f"Invalid D3D12 heap DXGI samples on adapter {ordinal}")
+    return {
+        "status": status,
+        **{
+            key: int(value) if value.isdecimal() else None
+            for key, value in zip(("before_bytes", "resident_bytes", "released_bytes"), match.groups())
+        },
+    }
+
+
 def adapters(report, require_decoder_heap_estimates=False):
     section = report.partition("Graphics adapter (DXGI)\n")[2]
     found = {}
@@ -82,6 +111,7 @@ def adapters(report, require_decoder_heap_estimates=False):
             ):
                 raise SmokeFailure(f"Missing or invalid D3D12 memory architecture on adapter {ordinal}")
             item["memory_architecture"] = architecture[0]
+            item["heap_residency"] = heap_residency(lines, ordinal)
         if "D3D12 hardware decode • node 0 • playback unverified" not in lines:
             continue
         if "memory_architecture" not in item:
@@ -183,7 +213,7 @@ def verify(run, evidence):
                 raise SmokeFailure(f"No cached D3D12 probe for adapter {key}")
             if any(
                 item.get(k) != first[key][k]
-                for k in ("name", "status", "memory_architecture", "decode")
+                for k in ("name", "status", "memory_architecture", "heap_residency", "decode")
             ):
                 raise SmokeFailure(f"D3D12 capability changed during reuse for adapter {key}")
             if item.get("decoder_heap_estimates") != first[key].get("decoder_heap_estimates"):
@@ -195,6 +225,13 @@ def verify(run, evidence):
             for estimate in first[key].get("decoder_heap_estimates", {}).values()
         ):
             raise SmokeFailure("No D3D12 decoder heap estimate from a verified adapter")
+        if run.args.require_heap_residency and not any(
+            first[key]["heap_residency"]["status"] == "passed"
+            and first[key]["heap_residency"]["resident_bytes"] is not None
+            and first[key]["heap_residency"]["released_bytes"] is not None
+            for key in candidates
+        ):
+            raise SmokeFailure("No verified adapter passed D3D12 heap residency with full DXGI samples")
         if run.args.require_d3d11_rendering and not all(
             item.get("d3d11_webgl2_readback") for item in (initial, refresh)
         ):
@@ -213,6 +250,10 @@ def main():
     parser.add_argument(
         "--require-decoder-heap-estimates", action="store_true",
         help="require complete AV1/H.264 NV12 heap rows and a driver byte estimate",
+    )
+    parser.add_argument(
+        "--require-heap-residency", action="store_true",
+        help="require native heap residency and eviction with three DXGI host usage samples",
     )
     parser.add_argument(
         "--require-d3d11-rendering", action="store_true",

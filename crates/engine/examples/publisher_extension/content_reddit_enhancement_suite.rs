@@ -187,7 +187,7 @@ fn verify_selection(
     Ok(())
 }
 
-fn send_key(view: &View, key: char, deadline: Instant) -> Result<(), String> {
+pub(in super::super) fn send_key(view: &View, key: char, deadline: Instant) -> Result<(), String> {
     let upper = key.to_ascii_uppercase();
     for kind in ["keyDown", "keyUp"] {
         let mut args = json!({
@@ -206,7 +206,7 @@ fn send_key(view: &View, key: char, deadline: Instant) -> Result<(), String> {
                 let _ = tx.send(status);
                 Ok(())
             }));
-        // SAFETY: This worker alone owns the hidden fixture controller.
+        // SAFETY: This worker alone owns the hidden diagnostic controller.
         unsafe {
             view.core.CallDevToolsProtocolMethod(
                 w!("Input.dispatchKeyEvent"),
@@ -214,9 +214,9 @@ fn send_key(view: &View, key: char, deadline: Instant) -> Result<(), String> {
                 &completed,
             )
         }
-        .map_err(|error| format!("Send the local RES fixture key: {error}"))?;
-        super::super::wait(&rx, deadline, "deliver the local RES fixture key")?
-            .map_err(|error| format!("Deliver the local RES fixture key: {error}"))?;
+        .map_err(|error| format!("Send the RES diagnostic key: {error}"))?;
+        super::super::wait(&rx, deadline, "deliver the RES diagnostic key")?
+            .map_err(|error| format!("Deliver the RES diagnostic key: {error}"))?;
     }
     Ok(())
 }

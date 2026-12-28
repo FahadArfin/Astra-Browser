@@ -667,6 +667,9 @@ impl App {
     }
 }
 fn main() {
+    if let Some(status) = actions::update_check_command() {
+        std::process::exit(status);
+    }
     // These standalone hosts need no Astra profile, UI thread or WebView2 runtime.
     if let Some(result) = webrust2_routes::direct() {
         if let Err(error) = result {
@@ -674,6 +677,10 @@ fn main() {
             std::process::exit(1);
         }
         return;
+    }
+    if let Err(error) = engine::harden_browser_process() {
+        dialog::info(null_mut(), "Astra Browser", &error.message());
+        std::process::exit(1);
     }
     unsafe {
         // OLE supplies the STA for WebView2 and the native drop targets.

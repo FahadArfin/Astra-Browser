@@ -1,0 +1,432 @@
+"""Use the installed Microsoft Japanese IME on the opt-in hosted Windows VM."""
+
+import argparse
+from collections import Counter
+import ctypes
+from ctypes import wintypes as w
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
+
+from features import FeatureRun, powershell
+from hosted_clipboard import require_hosted_candidate
+from ime_live import EM_SETSEL, INITIAL_TITLE, SUGGESTIONS_CLASS, TARGET_TITLE, input_layout_inventory
+from keyboard_nav import GuiThreadInfo, VK_SPACE
+from permissions_live import HostedPermissionInput
+from smoke import FixtureHandler, SmokeFailure, VK_RETURN, WM_SETTEXT, bind, loopback_fixture, win_error
+from wheel_live import Input, MouseInput, WheelInput
+from wizard import assert_equal, disposable_workspace
+
+
+JAPANESE = re.compile(r"[\u3005\u3040-\u30ff\u3400-\u9fff]+")
+KANJI = re.compile(r"[\u3400-\u9fff]")
+ROMAJI = "kanji"
+WEB_EVENTS = {"pointerdown", "compositionstart", "compositionupdate", "compositionend", "input"}
+VK_DOWN = 0x28
+VK_LWIN = 0x5B
+VK_LCONTROL = 0xA2
+VK_LALT = 0xA4
+VK_OEM_3 = 0xC0
+VK_BACKSPACE = 0x08
+INPUT_KEYBOARD = 1
+KEYEVENTF_EXTENDEDKEY = 0x01
+KEYEVENTF_KEYUP = 0x02
+KEYEVENTF_SCANCODE = 0x08
+UOI_IO = 6
+
+
+class ImePage(FixtureHandler):
+    def do_GET(self):
+        request = urlsplit(self.path)
+        if request.path == "/smoke/two" and not request.netloc:
+            values = tuple(parse_qs(request.query).get("ime", []))
+            with self.server.lock:
+                self.server.ime_queries[values] += 1
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(self.server.ime_html)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(self.server.ime_html)
+        elif request.path in {"/smoke/one", "/smoke/ready/one", "/smoke/ready/two"} and not request.netloc:
+            super().do_GET()
+        else:
+            self.send_error(403)
+
+    def do_CONNECT(self):
+        self.send_error(403)
+
+    def do_POST(self):
+        length = self.headers.get("Content-Length", "")
+        if self.path != "/smoke/ime-observation" or not re.fullmatch(r"[1-9][0-9]{0,2}", length):
+            self.send_error(403)
+            return
+        try:
+            observation = json.loads(self.rfile.read(int(length)))
+            if (
+                not isinstance(observation, dict)
+                or set(observation) != {"sequence", "type", "data", "value", "composing"}
+                or type(observation["sequence"]) is not int
+                or not 1 <= observation["sequence"] <= 100
+                or not isinstance(observation["type"], str)
+                or observation["type"] not in WEB_EVENTS
+                or not all(isinstance(observation[key], str) and len(observation[key]) <= 40
+                           for key in ("data", "value"))
+                or type(observation["composing"]) is not bool
+            ):
+                raise ValueError("Unexpected IME observation")
+        except (UnicodeError, ValueError):
+            self.send_error(400)
+            return
+        with self.server.lock:
+            self.server.ime_events[observation["sequence"]] = observation
+        self.send_response(204)
+        self.end_headers()
+
+
+class KeyboardInput(ctypes.Structure):
+    _fields_ = [
+        ("vk", w.WORD), ("scan", w.WORD), ("flags", w.DWORD),
+        ("time", w.DWORD), ("extra", ctypes.c_size_t),
+    ]
+
+
+class InputData(ctypes.Union):
+    _fields_ = [("mouse", MouseInput), ("keyboard", KeyboardInput)]
+
+
+class KeyInput(ctypes.Structure):
+    _fields_ = [("kind", w.DWORD), ("data", InputData)]
+
+
+class HostedInput:
+    def __init__(self):
+        self.native = WheelInput()
+        self.webview = HostedPermissionInput()
+        user = self.webview.user
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        thread_id = bind(kernel, "GetCurrentThreadId", w.DWORD)
+        thread_desktop = bind(user, "GetThreadDesktop", w.HANDLE, w.DWORD)
+        desktop_info = bind(user, "GetUserObjectInformationW", w.BOOL, w.HANDLE,
+                            ctypes.c_int, w.LPVOID, w.DWORD, ctypes.POINTER(w.DWORD))
+        receives_input = w.BOOL()
+        desktop = thread_desktop(thread_id())
+        if not desktop or not desktop_info(desktop, UOI_IO, ctypes.byref(receives_input),
+                                           ctypes.sizeof(receives_input), None) or not receives_input.value:
+            raise SmokeFailure("The hosted VM has no active input desktop for this process")
+        self.get_layout = bind(user, "GetKeyboardLayout", w.HANDLE, w.DWORD)
+        self.get_thread = bind(user, "GetWindowThreadProcessId", w.DWORD, w.HWND, ctypes.POINTER(w.DWORD))
+        self.map_key = bind(user, "MapVirtualKeyW", w.UINT, w.UINT, w.UINT)
+        self.send_keys = bind(user, "SendInput", w.UINT, w.UINT, ctypes.POINTER(KeyInput), ctypes.c_int)
+
+    def focus(self, frame):
+        info = GuiThreadInfo(size=ctypes.sizeof(GuiThreadInfo))
+        if (
+            self.native.foreground() != frame or not self.native.gui(0, ctypes.byref(info))
+            or info.active != frame or not info.focus or self.native.root(info.focus, 2) != frame
+            or info.menu_owner or info.capture or info.move_size
+        ):
+            return None
+        return info.focus
+
+    def locale(self, focus):
+        thread = self.get_thread(focus, None)
+        return (self.get_layout(thread) or 0) & 0xFFFF if thread else 0
+
+    def send(self, frame, focus, keys):
+        if self.focus(frame) != focus:
+            raise SmokeFailure("Astra lost the fixture's keyboard focus before SendInput")
+        events = []
+        for vk, up in keys:
+            scan = self.map_key(vk, 4)  # MAPVK_VK_TO_VSC_EX
+            if not scan:
+                raise SmokeFailure(f"No scan code was available for key {vk:#x}")
+            flags = KEYEVENTF_SCANCODE
+            if scan >> 8 == 0xE0:
+                flags |= KEYEVENTF_EXTENDEDKEY
+            if up:
+                flags |= KEYEVENTF_KEYUP
+            events.append(KeyInput(INPUT_KEYBOARD, InputData(keyboard=KeyboardInput(0, scan & 0xFF, flags, 0, 0))))
+        batch = (KeyInput * len(events))(*events)
+        if self.send_keys(len(batch), batch, ctypes.sizeof(KeyInput)) != len(batch):
+            raise win_error("SendInput keyboard scan codes")
+
+    def key(self, frame, focus, key, *modifiers):
+        chord = (*modifiers, key)
+        self.send(frame, focus, [(vk, False) for vk in chord] + [(vk, True) for vk in reversed(chord)])
+
+    def type_romaji(self, frame, focus):
+        self.send(frame, focus, [(ord(key), up) for key in ROMAJI.upper() for up in (False, True)])
+
+    def click_fixture(self, run):
+        _, point = run.wait("an owned WebView2 renderer", lambda: self.webview.target(run.browser, run.frame))
+        if self.native.foreground() != run.frame or not self.native.move(point.x, point.y):
+            raise SmokeFailure("Could not place the hosted VM pointer in the WebView2 fixture")
+        if self.native.root(self.native.hit(point), 2) != run.frame:
+            raise SmokeFailure("A different window covers the WebView2 fixture")
+        clicks = (Input * 2)(Input(0, MouseInput(0, 0, 0, 0x0002, 0, 0)),
+                             Input(0, MouseInput(0, 0, 0, 0x0004, 0, 0)))
+        if self.native.send(len(clicks), clicks, ctypes.sizeof(Input)) != len(clicks):
+            raise win_error("SendInput WebView2 fixture click")
+
+
+CANDIDATE_QUERY = r"""
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, WindowsBase
+$root = [Windows.Automation.AutomationElement]::RootElement
+$id = [Windows.Automation.PropertyCondition]::new(
+    [Windows.Automation.AutomationElement]::AutomationIdProperty, 'IME_Candidate_Window')
+$visible = [Windows.Automation.PropertyCondition]::new(
+    [Windows.Automation.AutomationElement]::IsOffscreenProperty, $false)
+$condition = [Windows.Automation.AndCondition]::new($id, $visible)
+$bounds = [Windows.Rect]::new(__X__, __Y__, __WIDTH__, __HEIGHT__)
+$selected = [Windows.Automation.PropertyCondition]::new(
+    [Windows.Automation.SelectionItemPattern]::IsSelectedProperty, $true)
+foreach ($list in $root.FindAll([Windows.Automation.TreeScope]::Descendants, $condition)) {
+    try {
+        if (-not $list.Current.BoundingRectangle.IntersectsWith($bounds)) { continue }
+        $choice = $list.FindFirst([Windows.Automation.TreeScope]::Descendants, $selected)
+        if ($choice -and -not $choice.Current.IsOffscreen) {
+            [pscustomobject]@{ automation_id = $list.Current.AutomationId; selected = $choice.Current.Name } |
+                ConvertTo-Json -Compress
+            break
+        }
+    } catch [Windows.Automation.ElementNotAvailableException] {}
+}
+"""
+
+
+class HostedIme(FeatureRun):
+    def __init__(self, args, fixture, profile, inputs):
+        super().__init__(args, fixture, profile)
+        self.inputs = inputs
+
+    def suggestions(self):
+        return any(self.class_name(hwnd) == SUGGESTIONS_CLASS for hwnd in self.windows())
+
+    def queries(self):
+        with self.fixture.lock:
+            return dict(self.fixture.ime_queries)
+
+    def events(self):
+        with self.fixture.lock:
+            return [event for _, event in sorted(self.fixture.ime_events.items())]
+
+    def candidate(self, focus):
+        if self.inputs.focus(self.frame) != focus:
+            raise SmokeFailure("Astra lost focus while Windows was displaying a candidate")
+        bounds = w.RECT()
+        if not self.native.window_rect(self.frame, ctypes.byref(bounds)):
+            raise win_error("GetWindowRect Astra")
+        script = CANDIDATE_QUERY
+        for key, value in {
+            "X": bounds.left, "Y": bounds.top, "WIDTH": bounds.right - bounds.left,
+            "HEIGHT": bounds.bottom - bounds.top,
+        }.items():
+            script = script.replace(f"__{key}__", str(value))
+        output = powershell(script)
+        if self.inputs.focus(self.frame) != focus:
+            raise SmokeFailure("Astra lost focus during the Windows candidate readback")
+        if not output.strip():
+            return None
+        snapshot = json.loads(output)
+        if snapshot["automation_id"] == "IME_Candidate_Window" and JAPANESE.fullmatch(snapshot["selected"]):
+            return snapshot
+        return None
+
+    def select_candidate(self, focus, evidence):
+        self.inputs.key(self.frame, focus, VK_SPACE)
+        self.inputs.key(self.frame, focus, VK_SPACE)
+        before = self.wait("the Windows conversion candidate list and selected row", lambda: self.candidate(focus))
+        evidence["initial_candidate"] = before
+        self.inputs.key(self.frame, focus, VK_DOWN)
+
+        def changed_selection():
+            after = self.candidate(focus)
+            return after if after and after["selected"] != before["selected"] else None
+
+        after = self.wait("Windows to move the candidate selection by one row", changed_selection)
+        if not KANJI.search(after["selected"]):
+            raise SmokeFailure("The selected Windows candidate did not contain a Kanji character")
+        evidence["selected_candidate"] = after
+        return after["selected"]
+
+    def begin_composition(self, focus, classify, reset):
+        for attempt in range(2):
+            self.inputs.type_romaji(self.frame, focus)
+            mode = self.wait("Windows IME preedit or ASCII mode to appear", classify)
+            if mode == "preedit":
+                return
+            if attempt == 0:
+                reset()
+                self.inputs.key(self.frame, focus, VK_OEM_3, VK_LALT)
+        raise SmokeFailure("Microsoft Japanese IME stayed in ASCII mode after Alt+backquote")
+
+    def focus_japanese(self, focus):
+        for _ in range(4):
+            if self.inputs.locale(focus) == 0x0411:
+                return
+            self.inputs.key(self.frame, focus, VK_SPACE, VK_LWIN)
+            try:
+                self.wait("the Microsoft Japanese input locale on the fixture", lambda: (
+                    self.inputs.focus(self.frame) == focus and self.inputs.locale(focus) == 0x0411
+                ))
+                return
+            except SmokeFailure:
+                if self.inputs.focus(self.frame) != focus:
+                    raise
+        raise SmokeFailure("The foreground input locale did not switch to Japanese")
+
+    def exercise_address(self):
+        evidence = self.report.setdefault("address", {})
+        self.browser.require_owned(self.frame)
+        self.inputs.native.activate(self.frame)
+        focus = self.wait("the disposable Astra frame to own input focus", lambda: self.inputs.focus(self.frame))
+        self.inputs.key(self.frame, focus, ord("L"), VK_LCONTROL)
+        edit = self.browser.address(self.frame)
+        self.wait("native address focus", lambda: self.inputs.focus(self.frame) == edit)
+        self.focus_japanese(edit)
+        evidence["locale"] = "0411"
+        prefix = self.fixture.url("two") + "?ime="
+
+        def reset_prefix():
+            if not self.browser.send(edit, WM_SETTEXT, 0, ctypes.create_unicode_buffer(prefix)):
+                raise SmokeFailure("The native edit rejected the ASCII fixture URL prefix")
+            self.browser.post(edit, EM_SETSEL, len(prefix), len(prefix))
+            self.wait("address suggestions for the ASCII fixture prefix", self.suggestions)
+
+        def classify():
+            title, value = self.browser.state(self.frame)
+            assert_equal(title, INITIAL_TITLE, "Page title during address preedit")
+            if value == prefix + ROMAJI:
+                return "ascii"
+            if not self.suggestions():
+                return "preedit"
+            return None
+
+        reset_prefix()
+        self.begin_composition(edit, classify, reset_prefix)
+        evidence["suggestions_hidden_during_preedit"] = True
+        selected = self.select_candidate(edit, evidence)
+        assert_equal(self.suggestions(), False, "Astra suggestions while Windows candidates are open")
+        assert_equal(self.queries(), {}, "URL requests with an open candidate list")
+        self.inputs.key(self.frame, edit, VK_RETURN)
+        self.wait("candidate commit into the native address edit", lambda: (
+            self.browser.state(self.frame) == (INITIAL_TITLE, prefix + selected)
+            and self.inputs.focus(self.frame) == edit and self.suggestions()
+        ))
+        assert_equal(self.queries(), {}, "URL requests after the first Enter")
+        evidence.update(committed_text=selected, suggestions_restored=True, url_requests_before_submit=0)
+        self.inputs.key(self.frame, edit, VK_RETURN)
+        self.wait("navigation after a second Enter", lambda: (
+            self.fixture.beacons("two") and self.browser.state(self.frame)[0] == TARGET_TITLE
+        ))
+        assert_equal(self.queries(), {(selected,): 1}, "Separate navigation with the committed address text")
+        evidence["submitted_query"] = selected
+
+    def exercise_page(self):
+        evidence = self.report.setdefault("webview2", {})
+        self.inputs.click_fixture(self)
+        self.wait("trusted pointer input on the WebView2 textarea", lambda: any(
+            event["type"] == "pointerdown" for event in self.events()
+        ))
+        focus = self.wait("owned WebView2 keyboard focus", lambda: self.inputs.focus(self.frame))
+        if focus in {self.frame, self.browser.address(self.frame)}:
+            raise SmokeFailure("The address edit or frame kept focus after clicking the textarea")
+        self.focus_japanese(focus)
+        evidence["locale"] = "0411"
+
+        def classify():
+            events = self.events()
+            if any(event["type"] == "compositionupdate" and JAPANESE.fullmatch(event["data"]) for event in events):
+                return "preedit"
+            if any(event["type"] == "input" and event["value"] == ROMAJI for event in events):
+                return "ascii"
+            return None
+
+        def reset_ascii():
+            self.inputs.key(self.frame, focus, ord("A"), VK_LCONTROL)
+            self.inputs.key(self.frame, focus, VK_BACKSPACE)
+            self.wait("deletion of the ASCII mode check", lambda: (
+                (events := self.events()) and events[-1]["type"] == "input" and events[-1]["value"] == ""
+            ))
+            with self.fixture.lock:
+                self.fixture.ime_events.clear()
+
+        self.begin_composition(focus, classify, reset_ascii)
+        selected = self.select_candidate(focus, evidence)
+        requests_before = self.queries()
+        self.inputs.key(self.frame, focus, VK_RETURN)
+
+        def trusted_commit():
+            events = self.events()
+            starts = [event for event in events if event["type"] == "compositionstart"]
+            updates = [event for event in events if event["type"] == "compositionupdate"]
+            ends = [event for event in events if event["type"] == "compositionend"]
+            writes = [event for event in events if event["type"] == "input"]
+            if (len(starts) == len(ends) == 1 and updates and writes and ends[0]["data"] == selected
+                    and any(starts[0]["sequence"] < event["sequence"] < ends[0]["sequence"]
+                            and JAPANESE.fullmatch(event["data"]) for event in updates)
+                    and writes[-1]["value"] == selected):
+                return events
+            return None
+
+        events = self.wait("trusted WebView2 composition and committed textarea value", trusted_commit)
+        assert_equal(self.queries(), requests_before, "URL requests during WebView2 candidate commit")
+        assert_equal(self.browser.state(self.frame)[0], TARGET_TITLE, "Page after WebView2 candidate commit")
+        evidence.update(committed_text=selected, trusted_events=events)
+
+
+def main():
+    workspace = Path(__file__).resolve().parents[1]
+    args = argparse.Namespace(exe=workspace / "candidate/astra.exe", out=workspace / "out/desktop/ime", timeout=7)
+    powershell_path = require_hosted_candidate(args.exe, scope="ime")
+    args.out.mkdir(parents=True, exist_ok=False)
+    report = {"sha256": os.environ["ASTRA_BUILD_SHA256"], "status": "failed",
+              "scope": "Microsoft Japanese IME on the hosted input desktop", "stage": "active desktop"}
+    try:
+        inputs = HostedInput()
+        report["stage"] = "install Japanese Basic Typing and register the Microsoft IME"
+        setup = subprocess.run(
+            [str(powershell_path), "-NoProfile", "-NonInteractive", "-File",
+             str(Path(__file__).with_name("hosted_ime_setup.ps1"))],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=150, check=True,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        report["setup"] = json.loads(setup.stdout)
+        report["input_layout_inventory"] = input_layout_inventory()
+        report["stage"] = "launch a disposable Astra profile and loopback fixture"
+        with disposable_workspace() as profile, loopback_fixture() as fixture:
+            fixture.ime_queries = Counter()
+            fixture.ime_events = {}
+            fixture.ime_html = (Path(__file__).parent / "fixtures" / "ime.html").read_bytes()
+            fixture.RequestHandlerClass = ImePage
+            run = HostedIme(args, fixture, profile, inputs)
+            report["checks"] = run.report
+            env = {key: value for key, value in os.environ.items() if not key.upper().startswith("WEBVIEW2_")}
+            env["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = (
+                f"--disable-background-networking --proxy-server=http://127.0.0.1:{fixture.server_port}"
+            )
+            with patch.dict(os.environ, env, clear=True), run.session("candidate"):
+                report["stage"] = "native address candidate and navigation"
+                run.exercise_address()
+                report["stage"] = "WebView2 textarea candidate and trusted composition"
+                run.exercise_page()
+        del report["stage"]
+        report["status"] = "passed"
+    except subprocess.CalledProcessError as error:
+        report["failure"] = (error.stderr or f"PowerShell returned {error.returncode}").strip()[-1200:]
+    except (OSError, SmokeFailure, ValueError, subprocess.SubprocessError) as error:
+        report["failure"] = str(error)
+    (args.out / "results.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(report))
+    return int(report["status"] != "passed")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -15,7 +15,12 @@ use windows_sys::{
 
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 const MAX_ELAPSED: Duration = Duration::from_secs(15);
+const JSON_LIMIT: (usize, usize) = (8192, 65_536);
+// A 7TV channel can include hundreds of emotes with several image formats
+// and sizes each. Keep the response size and depth limits for that catalog.
+const LARGE_CATALOG_LIMIT: (usize, usize) = (24_576, 131_072);
 const BAD_DATA: &str = "The provider returned an invalid emote list.";
+const NOT_FOUND: &str = "The provider could not find this emote list.";
 const TIMED_OUT: &str = "The emote list request timed out.";
 
 struct InternetHandle(NonNull<c_void>);
@@ -49,12 +54,39 @@ pub(super) fn get_json<T>(
     closed: &AtomicBool,
     decode: impl FnOnce(&[u8]) -> serde_json::Result<T>,
 ) -> Result<T, &'static str> {
-    let response = get_body(endpoint, closed)?;
-    limit_json_structure(&response)?;
-    decode(&response).map_err(|_| BAD_DATA)
+    get_optional_json(endpoint, closed, decode)?.ok_or(NOT_FOUND)
 }
 
-fn get_body(endpoint: &str, closed: &AtomicBool) -> Result<Vec<u8>, &'static str> {
+pub(super) fn get_optional_json<T>(
+    endpoint: &str,
+    closed: &AtomicBool,
+    decode: impl FnOnce(&[u8]) -> serde_json::Result<T>,
+) -> Result<Option<T>, &'static str> {
+    get_optional_bounded_json(endpoint, closed, JSON_LIMIT, decode)
+}
+
+pub(super) fn get_optional_large_catalog<T>(
+    endpoint: &str,
+    closed: &AtomicBool,
+    decode: impl FnOnce(&[u8]) -> serde_json::Result<T>,
+) -> Result<Option<T>, &'static str> {
+    get_optional_bounded_json(endpoint, closed, LARGE_CATALOG_LIMIT, decode)
+}
+
+fn get_optional_bounded_json<T>(
+    endpoint: &str,
+    closed: &AtomicBool,
+    limits: (usize, usize),
+    decode: impl FnOnce(&[u8]) -> serde_json::Result<T>,
+) -> Result<Option<T>, &'static str> {
+    let Some(response) = get_body(endpoint, closed)? else {
+        return Ok(None);
+    };
+    limit_json_structure(&response, limits)?;
+    decode(&response).map(Some).map_err(|_| BAD_DATA)
+}
+
+fn get_body(endpoint: &str, closed: &AtomicBool) -> Result<Option<Vec<u8>>, &'static str> {
     let started = Instant::now();
     check_budget(started, closed)?;
     let url = Url::parse(endpoint).map_err(|_| BAD_DATA)?;
@@ -131,7 +163,7 @@ fn get_body(endpoint: &str, closed: &AtomicBool) -> Result<Vec<u8>, &'static str
     }
     match status(&request)? {
         200 => {}
-        404 => return Err("The provider could not find this emote list."),
+        404 => return Ok(None),
         407 => return Err("The network proxy requires authentication."),
         429 => return Err("The emote provider is rate limiting requests. Try again later."),
         300..=399 => return Err("The emote provider redirected the request."),
@@ -164,12 +196,15 @@ fn get_body(endpoint: &str, closed: &AtomicBool) -> Result<Vec<u8>, &'static str
         response.extend_from_slice(&chunk[..len as usize]);
     }
     check_budget(started, closed)?;
-    Ok(response)
+    Ok(Some(response))
 }
 
 // Limit structural work before a provider decodes selected fields. The
 // provider decoder still validates JSON syntax and the expected response shape.
-fn limit_json_structure(bytes: &[u8]) -> Result<(), &'static str> {
+fn limit_json_structure(
+    bytes: &[u8],
+    (max_containers, max_separators): (usize, usize),
+) -> Result<(), &'static str> {
     let mut containers = 0;
     let mut separators = 0;
     let mut depth = 0usize;
@@ -189,7 +224,7 @@ fn limit_json_structure(bytes: &[u8]) -> Result<(), &'static str> {
             b',' if !quoted => separators += 1,
             _ => continue,
         }
-        if containers > 8192 || separators > 65_536 || depth > 128 {
+        if containers > max_containers || separators > max_separators || depth > 128 {
             return Err("The provider's emote list exceeded the complexity limit.");
         }
     }

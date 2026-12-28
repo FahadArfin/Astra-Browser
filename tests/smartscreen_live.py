@@ -1,8 +1,9 @@
 """Read Astra's SmartScreen requirement using real WebView2 controllers.
 
-Run with tests/isolated_checks.py on a disposable desktop. The browser only
-navigates to loopback fixtures. Its SmartScreen setting is read through the
-native Site information dialog with normal Windows policy in effect.
+Run with tests/isolated_checks.py on a disposable desktop. The default case
+uses loopback fixtures and reads the native Site information dialog. The
+separate opt-in case also observes two benign Microsoft URL reputation demos.
+Both cases use normal Windows policy.
 """
 
 import argparse
@@ -16,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 from features import LB_SETCURSEL, WM_COMMAND
 from isolated_checks import check_desktop
@@ -23,6 +25,7 @@ from msaa_live import ROLE_PUSH_BUTTON, client_for, require
 from origin_live import IDCANCEL, OriginRun
 from private import ProfileBrowser
 from smoke import SmokeFailure, VK_CONTROL, loopback_fixture
+from websites import accessibility
 
 
 SITE = "Site information"
@@ -35,6 +38,10 @@ VERDICT = "Astra cannot confirm whether SmartScreen checked this page or whether
 DISCLOSURE = "It sends information about sites and downloads it checks to Microsoft."
 NAVIGATION_TITLE = "Astra SmartScreen navigation fixture"
 SITE_CHANGED = "The site changed. Open Site information again."
+VENDOR_DEMOS = {
+    "phishing": ("https://nav.smartscreen.msft.net/phishingdemo.html", "phishing threats"),
+    "malware": ("https://nav.smartscreen.msft.net/other/malware.html", "harmful programs"),
+}
 
 
 class NavigationHandler(BaseHTTPRequestHandler):
@@ -193,11 +200,66 @@ class SmartScreenRun(OriginRun):
                 self.browser.cleanup()
         require(self.browser.process.returncode == 0, "Astra did not close cleanly")
 
+    def observe_demo(self, name, url, reason):
+        # Start each allowlisted Microsoft demo in a fresh controller and
+        # observe the document without activating any page controls.
+        self.profile.mkdir()
+        self.browser = ProfileBrowser(self.native, self.args.exe, self.profile, "Default", False, None)
+        try:
+            self.frame = self.wait("Astra main frame", self.first_frame)
+            self.wait("a fresh browser window", lambda:
+                      self.browser.state(self.frame) == ("New tab — Astra", ""))
+            self.browser.navigate(self.frame, url)
+            observation = self.wait_for_demo(name, url, reason)
+        finally:
+            self.browser.cleanup()
+        require(self.browser.process.returncode == 0, "Astra did not close the demo cleanly")
+        return {"url": url, "observation": observation}
+
+    def wait_for_demo(self, name, url, reason):
+        deadline = time.monotonic() + 12
+        observation = "warning_not_observed"
+        while time.monotonic() < deadline:
+            self.browser.ensure_running()
+            state = self.browser.state(self.frame)
+            if state and state[1] == url:
+                view = accessibility(self.frame, self.browser.process.pid, timeout=2)
+                if self.browser.state(self.frame) == state:
+                    result = classify_demo(name, reason, state[0], view)
+                    if result == "warning_observed":
+                        return result
+                    if result == "demo_content_observed":
+                        observation = result
+            time.sleep(0.2)
+        return observation
+
+
+def classify_demo(name, reason, caption, view):
+    titles = view.get("titles", [])
+    if len(titles) != 1:
+        return "warning_not_observed"
+    title = titles[0].casefold()
+    nodes = view["nodes"]
+    names = {node["name"].casefold() for node in nodes}
+    if title == f"demonstration {name} website" and f"this is a demonstration {name} website" in names:
+        return "demo_content_observed"
+
+    captions_match = (caption.casefold().startswith("reported unsafe site")
+                      and title.startswith("reported unsafe site"))
+    heading = bool(names & {"this site has been reported as unsafe", "this website has been reported as unsafe"})
+    safe_action = any(node["type"] == "ControlType.Button"
+                      and node["name"].casefold() in {"go back", "back to safety"} for node in nodes)
+    if captions_match and heading and safe_action and any(reason in text for text in names):
+        return "warning_observed"
+    return "warning_not_observed"
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--vendor-url-demos", action="store_true",
+                        help="visit two benign Microsoft SmartScreen URL reputation demos")
     args = parser.parse_args()
     args.exe, args.out = args.exe.resolve(), args.out.resolve()
     if (sys.platform != "win32" or ctypes.sizeof(ctypes.c_void_p) != 8 or not args.exe.is_file()
@@ -223,7 +285,17 @@ def main():
         ):
             SmartScreenRun(args, first, Path(root) / "regular").run(second, private=False, checks=checks["regular"])
             SmartScreenRun(args, first, Path(root) / "private").run(second, private=True, checks=checks["private"])
-        report["status"] = "passed"
+            report["status"] = "passed"
+            if args.vendor_url_demos:
+                checks["cloud_verdict"] = "not_attested"
+                demos = checks["vendor_url_demos"] = {}
+                for name, (url, reason) in VENDOR_DEMOS.items():
+                    run = SmartScreenRun(args, first, Path(root) / f"vendor-{name}")
+                    demos[name] = run.observe_demo(name, url, reason)
+                if any(
+                    result["observation"] != "warning_observed" for result in demos.values()
+                ):
+                    report["status"] = "unverified"
     except (OSError, SmokeFailure, subprocess.SubprocessError, Unsupported) as error:
         report.update(status="failed", failure=str(error))
     rendered = json.dumps(report, indent=2)

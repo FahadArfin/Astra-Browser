@@ -165,6 +165,12 @@ const SHORTCUTS: &[Shortcut] = &[
         label: "Open extension action",
         chords: &[],
     },
+    Shortcut {
+        id: "OpenPasswordManagerExtension",
+        action: Action::OpenPasswordManagerExtension,
+        label: "Open password manager extension",
+        chords: &[],
+    },
     shortcut!(ClearData, "Clear browsing data", "Ctrl+Shift+Delete"),
     shortcut!(Menu, "Browser menu", "Alt+F", "Alt+E"),
     shortcut!(Help, "Keyboard shortcuts", "F1"),
@@ -717,6 +723,28 @@ mod tests {
             .shortcuts
             .insert("PasteGo".into(), "Disabled".into());
         assert_eq!(lookup(u32::from(b'L'), true, true, false, &settings), None);
+    }
+
+    #[test]
+    fn password_manager_picker_can_use_the_remapped_translate_chord() {
+        let mut settings = Settings::default();
+        let picker = "OpenPasswordManagerExtension";
+        assert_eq!(effective(picker, &settings).as_deref(), Some("Unassigned"));
+        assert_eq!(
+            conflict(picker, "Ctrl+Shift+Y", &settings).as_deref(),
+            Some("Translate text")
+        );
+        settings
+            .shortcuts
+            .insert("Translate".into(), "Disabled".into());
+        assert_eq!(conflict(picker, "Ctrl+Shift+Y", &settings), None);
+        settings
+            .shortcuts
+            .insert(picker.into(), "Ctrl+Shift+Y".into());
+        assert_eq!(
+            lookup(u32::from(b'Y'), true, true, false, &settings),
+            Some(Action::OpenPasswordManagerExtension)
+        );
     }
 
     #[test]

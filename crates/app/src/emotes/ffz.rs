@@ -53,7 +53,7 @@ pub(super) fn channel_endpoint(input: &str) -> Option<String> {
     valid_login(login).then(|| login_endpoint(login))
 }
 
-fn valid_login(login: &str) -> bool {
+pub(super) fn valid_login(login: &str) -> bool {
     !login.is_empty()
         && login.len() <= 25
         && login

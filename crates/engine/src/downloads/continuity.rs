@@ -67,7 +67,7 @@ impl Drop for Registration {
     }
 }
 
-fn transfer_owner(core: &ICoreWebView2) -> Option<Rc<Transfers<Observer>>> {
+pub(super) fn transfer_owner(core: &ICoreWebView2) -> Option<Rc<Transfers<Observer>>> {
     CONTROLLERS.with(|controllers| {
         controllers
             .borrow()

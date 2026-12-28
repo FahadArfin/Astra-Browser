@@ -1,4 +1,4 @@
-# Astra Browser 0.1.18
+# Astra Browser 0.1.19
 
 Astra is a local Windows x64 browser built in Rust. Its frame, address field, tabs, start page, menus, preferences, import wizard and task manager use Win32. Microsoft Edge WebView2 Evergreen renders websites. A new empty window starts without a web renderer.
 
@@ -12,9 +12,9 @@ Astra is a local Windows x64 browser built in Rust. Its frame, address field, ta
 
 ## Play a public stream without WebView2
 
-**Experimental, for public test videos only.** WebRust2 MSE runs official YouTube and Twitch embeds in a separate player built with Servo and GStreamer. It has no browser security sandbox. Avoid private URLs, sign-ins and credentials. Your URL appears in process arguments.
+**Experimental, for public test videos only.** WebRust2 MSE runs official YouTube and Twitch embeds in a separate player built with Servo and GStreamer. The standard launch uses the current Windows user token with process and image controls. Avoid private URLs, sign-ins and credentials. Your URL appears in process arguments.
 
-1. Extract the portable Astra 0.1.18 ZIP into a fresh user-writable directory on a local drive. This version requires WebRust2 MSE 0.1.5 for optional native playback. Keep older installations separate.
+1. Extract the portable Astra 0.1.19 ZIP into a fresh user-writable directory on a local drive. This version requires WebRust2 MSE 0.1.5 for optional native playback. Keep older installations separate.
 2. Verify the MSE ZIP and use the installer from x64 PowerShell 7.3 or later. Pass `-AstraDirectory` with the folder containing astra.exe. The installer checks the required GStreamer packages and puts the private runtime under `WebRust2\mse`. [MSE 0.1.5 download and checksum](https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.5) · [Verification and setup](https://github.com/FahadArfin/WebRust2/blob/mse-v0.1.5/mse/package/INSTALL.md)
 3. From the folder containing astra.exe, run one of these commands.
 
@@ -33,6 +33,16 @@ Astra requests one shrinking JavaScript garbage collection per eligible runtime 
 - **On a supported YouTube or Twitch link**, right-click and choose **Open video in WebRust2**. Review the public address and confirm. This option is unavailable in a private window.
 - **From an open video page**, check that the separate player works. Then choose **Tools → Unload this video tab** in Astra to release the original page. This stops playback and chat in that tab, clears its back history and retains the link. Select the tab to load the site again.
 - **In the Servo player**, press **F8** to display private system RAM, private commit, dedicated VRAM and shared GPU memory for its process. The first reading can take a few seconds. Press F8 again to switch it off. See [earlier memory and graphics measurements](docs/RAM-AND-VIDEO.md).
+
+### Experimental AppContainer launch
+
+Use the matching pinned Servo MSE bundle and run the following from the Astra installation directory.
+
+~~~powershell
+./astra.exe --webrust2-mse-sandboxed 'https://www.youtube.com/watch?v=8aGhZQkoFbQ'
+~~~
+
+Windows restricts the full Servo player in a disposable AppContainer. Astra copies the verified runtime to a session directory that the player can read and execute, then checks the sandbox token and process restrictions before starting Servo. Use public HTTPS links. Direct YouTube links use the lightweight player. Twitch opens its public site because the lightweight Twitch wrapper uses loopback. The AppContainer route requires compatible Windows desktop, audio and graphics drivers, and playback depends on the provider and device.
 
 **Another option** is the [Gecko launcher](https://github.com/FahadArfin/WebRust2/releases/tag/gecko-v0.1.0). Put the verified executable at `WebRust2\gecko\webrust2-gecko.exe` relative to astra.exe. It needs the standard Windows installation of Firefox. Select **Tools → WebRust2 · Firefox Gecko** or use --webrust2-gecko with a public video URL. Both optional launchers require the matching pinned versions. They never silently switch to WebView2.
 
@@ -95,7 +105,16 @@ Turn on **Tools → Lean streaming** and reload a YouTube watch page or Twitch c
 
 Lean streaming also defers extra launch URLs until you select them, lowers the native preview budget and allows quiet hidden pages to request lower memory after 15 seconds. Activity checks, sleep delays and exclusions still apply. **Tools → Free memory now** checks for idle tabs it can unload. Disable Lean streaming and reload to restore artwork. The launch option `--lean-streaming` turns it on for the selected profile. Use `--lazy` for a single launch with deferred background URLs only.
 
-## New in 0.1.18
+## New in 0.1.19
+
+- On a Twitch popout chat, use **Media controls → Streaming tools → Show emote images in Twitch chat** to opt in to still BetterTTV or 7TV images. The dialog explains which channel information each service receives. Turn the feature off in the same menu.
+- In the SponsorBlock panel, jump back to the start of a segment and watch it with automatic skipping disabled. **Undo** returns to the previous position.
+- Assign a shortcut to open the password manager picker. The sites and identities Windows can authenticate still depend on the installed WebView2 runtime.
+- When closing with eligible downloads in progress, wait for completion or save a reference to a source tab for up to seven days. **Downloads** can reopen that page after session restoration. Start a new download from the site. Partial bytes do not transfer to the new request.
+- Run `astra.exe --check-for-updates` with redirected output or use **About** to compare this version with GitHub's latest stable Windows packages. The check displays published file digests and signature availability. Installation remains manual.
+- **Ctrl+Shift+G** now includes an on-demand D3D12 heap residency check and the current desktop color signal. Video playback stays on D3D11.
+
+## Introduced in 0.1.18
 
 - Launch the optional WebRust2 MSE 0.1.5 player with stricter Windows process controls and direct sampling of shared D3D11 textures on supported hardware.
 - View network response activity by tab. Check the list of duplicate tabs before closing them.
@@ -131,7 +150,7 @@ Use Windows 11 x64 with the [WebView2 Evergreen Runtime](https://developer.micro
 
 - Run **astra.exe** to use regular storage in `%LOCALAPPDATA%\Astra`. A first-run dialog offers import or a fresh start.
 - For portable use, extract the entire ZIP to a writable directory and open **Launch Astra Portable.cmd**. This launcher keeps the data root in the adjacent `profile` folder. Opening the EXE directly uses regular local storage. Keep portable profiles private. Website sessions protected by Windows may not transfer between computers.
-- For a per-user installation, run **Astra-Browser-0.1.18-win-x64-Setup.exe**. Remove Astra from Windows **Settings → Apps → Installed apps**. The uninstaller leaves browsing data intact. Setup does not change the default browser.
+- For a per-user installation, run **Astra-Browser-0.1.19-win-x64-Setup.exe**. Remove Astra from Windows **Settings → Apps → Installed apps**. The uninstaller leaves browsing data intact. Setup does not change the default browser.
 
 For an isolated trial from a PowerShell prompt in the extracted folder, run
 

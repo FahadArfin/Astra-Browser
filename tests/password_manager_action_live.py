@@ -1,8 +1,11 @@
-"""Verify the password manager picker with disposable, reviewed local MV3 fixtures."""
+"""Verify the password manager picker with reviewed local MV3 folders."""
 
 import argparse
+import ctypes
+from ctypes import wintypes as w
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -12,8 +15,10 @@ import sys
 from extension_panel_live import (
     EMPTY, INSTALL, INSTALL_TITLE, MANAGER, PanelBrowser, enable_extensions,
 )
+from features import powershell
 from isolated_checks import check_desktop
-from smoke import SmokeFailure, loopback_fixture
+from smoke import SmokeFailure, VK_CONTROL, VK_SHIFT, loopback_fixture
+from wheel_live import IsolatedWheel
 from wizard import WM_CHAR, WM_CONTEXTMENU, disposable_workspace
 
 
@@ -23,6 +28,10 @@ PROFILE_TOOLS = "Passwords and autofill"
 ACTION = "Open password manager extension…"
 PICKER = "Open password manager extension"
 NO_ACTIONS = "No password manager actions available"
+PUBLISHER_NAME = "Bitwarden Password Manager"
+PUBLISHER_VERSION = "2026.11.2"
+PUBLISHER_MANIFEST = "27d71178a66500c3727bfb0d6f37bd6e150ca202f57c6b6a446d46ddd68a6630"
+PICKER_SHORTCUTS = {"Translate": "Disabled", "OpenPasswordManagerExtension": "Ctrl+Shift+Y"}
 
 
 def fixture(folder, name):
@@ -53,11 +62,11 @@ def open_picker(browser, frame, expected=PICKER):
     return browser.owned_dialog(frame, expected)
 
 
-def install(browser, frame, folder, name, existing):
+def install(browser, frame, folder, name, existing, version="1.0"):
     listing = browser.open_manager(frame, MANAGER if existing else EMPTY)
     browser.choose(listing, INSTALL)
     browser.choose_folder(frame, folder)
-    browser.confirm(frame, INSTALL_TITLE, (str(folder), name, "Version 1.0 (Manifest V3)"))
+    browser.confirm(frame, INSTALL_TITLE, (str(folder), name, f"Version {version} (Manifest V3)"))
     browser.close_dialog(browser.owned_dialog(frame, f"Manage {name} · Enabled"))
     browser.close_dialog(browser.owned_dialog(frame, MANAGER))
 
@@ -82,8 +91,8 @@ def verify_panel_id(browser, frame, selected, excluded):
         raise SmokeFailure("An excluded fixture produced an extension frame")
 
 
-def ready_panel(browser, frame):
-    title = f"Extension action · \u2068{PASSWORD_NAME}\u2069 · Astra"
+def ready_panel(browser, frame, name=PASSWORD_NAME):
+    title = f"Extension action · \u2068{name}\u2069 · Astra"
     panels = browser.panels(frame)
     if len(panels) > 1:
         raise SmokeFailure("The selection opened extra panels")
@@ -99,6 +108,11 @@ def ready_panel(browser, frame):
             if not status:
                 return panel
     return None
+
+
+def shortcut_picker(browser, frame):
+    browser.key(frame, ord("Y"), VK_CONTROL, VK_SHIFT)
+    return browser.owned_dialog(frame, PICKER)
 
 
 def verify(browser, frame, folders, url, checks):
@@ -122,12 +136,12 @@ def verify(browser, frame, folders, url, checks):
         raise SmokeFailure("The general action picker lost an enabled reviewed fixture")
 
     start = browser.state(frame)
-    browser.choose(open_picker(browser, frame), expected[0])
+    browser.choose(shortcut_picker(browser, frame), expected[0])
     panel = browser.wait("password manager opened from Start", lambda: ready_panel(browser, frame))
     if browser.state(frame) != start:
         raise SmokeFailure("Opening the action from Start changed the current tab")
     browser.close_dialog(panel)
-    checks.append("The reviewed action opened from Start while preserving the browser tab.")
+    checks.append("The configured password manager shortcut opened the reviewed action from Start and preserved the tab.")
 
     browser.navigate(frame, url)
     source = ("Astra Fixture One — Astra", url)
@@ -158,18 +172,148 @@ def verify(browser, frame, folders, url, checks):
     checks.append("The disabled password manager no longer appeared and the other candidate remained available.")
 
 
-def run(exe, out, checks):
+def signed_out_control(browser, panel):
+    browser.require_owned(panel)
+    isolated = IsolatedWheel()
+    bounds, origin = w.RECT(), w.POINT()
+    if not (isolated.client_rect(panel, ctypes.byref(bounds))
+            and isolated.to_screen(panel, ctypes.byref(origin))):
+        raise SmokeFailure("Could not get the Bitwarden panel's client bounds")
+    right, bottom = origin.x + bounds.right, origin.y + bounds.bottom
+    roots = [(panel, "panel")]
+    root_classes = {"Chrome_WidgetWin_0", "Chrome_RenderWidgetHostHWND",
+                    "WebView2ContentIntAccessibleWindowClass"}
+
+    @browser.native.enumerator
+    def locate(hwnd, _):
+        name = ctypes.create_unicode_buffer(64)
+        if (browser.native.visible(hwnd) and browser.native.class_name(hwnd, name, len(name))
+                and name.value in root_classes):
+            roots.append((hwnd, name.value))
+        return len(roots) < 8
+
+    browser.enum_children(panel, locate, 0)
+    for hwnd, _ in roots:
+        isolated.window_thread(browser, hwnd)
+    candidates = ",".join(f"@{{handle={hwnd}; class='{kind}'}}" for hwnd, kind in roots)
+    try:
+        result = json.loads(powershell(rf"""
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+$roots = @({candidates})
+$scope = [Windows.Automation.TreeScope]::Descendants
+$kind = [Windows.Automation.AutomationElement]::ControlTypeProperty
+$name = [Windows.Automation.AutomationElement]::NameProperty
+$controls = [Windows.Automation.OrCondition]::new(
+    [Windows.Automation.PropertyCondition]::new($kind, [Windows.Automation.ControlType]::Button),
+    [Windows.Automation.PropertyCondition]::new($kind, [Windows.Automation.ControlType]::Hyperlink))
+$documents = [Windows.Automation.PropertyCondition]::new($kind, [Windows.Automation.ControlType]::Document)
+$defaultPrompt = [Windows.Automation.OrCondition]::new(
+    [Windows.Automation.PropertyCondition]::new($name, "Make Bitwarden your browser's default password manager"),
+    [Windows.Automation.PropertyCondition]::new($name, 'Make Bitwarden your default password manager'))
+$entryLabels = @('Log in', 'Create account', 'Skip', 'Skip for now')
+$deadline = [Diagnostics.Stopwatch]::StartNew()
+do {{
+    $diagnostics = @()
+    foreach ($candidate in $roots) {{
+        $sample = @{{ class=$candidate.class; documents=0; controls=0; entry=@() }}
+        try {{
+            $root = [Windows.Automation.AutomationElement]::FromHandle([IntPtr]$candidate.handle)
+            $sample.documents = $root.FindAll($scope, $documents).Count
+            if ($root.Current.ControlType -eq [Windows.Automation.ControlType]::Document) {{
+                $sample.documents++
+            }}
+            $nodes = $root.FindAll($scope, $controls)
+            $sample.controls = $nodes.Count
+            foreach ($node in $nodes) {{
+                $current = $node.Current
+                $label = ([string]$current.Name).Trim()
+                if ($entryLabels -notcontains $label) {{ continue }}
+                $rect = $current.BoundingRectangle
+                # A non-input desktop can report a laid-out WebView as offscreen.
+                $laidOut = $rect.Width -gt 0 -and $rect.Height -gt 0 -and
+                    $rect.Left -lt {right} -and $rect.Right -gt {origin.x} -and
+                    $rect.Top -lt {bottom} -and $rect.Bottom -gt {origin.y}
+                $sample.entry += @{{ label=$label; enabled=$current.IsEnabled; in_panel=$laidOut }}
+                if (!$current.IsEnabled -or !$laidOut) {{ continue }}
+                if ($label -like 'Skip*' -and !$root.FindFirst($scope, $defaultPrompt)) {{ continue }}
+                ConvertTo-Json -Compress -InputObject @{{ control=$label; root=$candidate.class }}
+                exit
+            }}
+        }} catch [Windows.Automation.ElementNotAvailableException] {{ $sample.unavailable = $true }}
+        $diagnostics += $sample
+    }}
+    Start-Sleep -Milliseconds 100
+}} while ($deadline.ElapsedMilliseconds -lt 4000)
+ConvertTo-Json -Depth 5 -Compress -InputObject @{{ roots=$diagnostics }}
+"""))
+    except subprocess.CalledProcessError as error:
+        raise SmokeFailure(f"The Bitwarden UI Automation check exited with code {error.returncode}") from error
+    except json.JSONDecodeError as error:
+        raise SmokeFailure("The Bitwarden UI Automation check returned an invalid observation") from error
+    if "control" not in result:
+        raise SmokeFailure(f"No laid-out Bitwarden signed-out entry was exposed to UI Automation. {result['roots']}")
+    return result
+
+
+def verify_publisher(browser, frame, folder, url, checks):
+    with (folder / "manifest.json").open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != PUBLISHER_MANIFEST:
+            raise SmokeFailure("Select the staged Bitwarden 2026.11.2 publisher package")
+    browser.wait("browser address control", lambda: browser.address(frame))
+    install(browser, frame, folder, PUBLISHER_NAME, existing=False, version=PUBLISHER_VERSION)
+    installed = extension_ids(browser, frame, PUBLISHER_NAME)
+    if len(installed) != 1:
+        raise SmokeFailure("The disposable profile did not list exactly one Bitwarden extension")
+    extension_id = installed[0]
+    start = browser.state(frame)
+    picker = shortcut_picker(browser, frame)
+    choice = f"{PUBLISHER_NAME}  ·  {extension_id}"
+    if browser.rows(picker)[1] != [choice]:
+        raise SmokeFailure("The shortcut picker did not identify the installed Bitwarden extension")
+    browser.choose(picker, choice)
+    panel = browser.wait("Bitwarden action panel", lambda: ready_panel(browser, frame, PUBLISHER_NAME))
+    if browser.state(frame) != start:
+        raise SmokeFailure("The Bitwarden popup launch changed the browser tab")
+    checks.append(f"The shortcut opened the reviewed Bitwarden {PUBLISHER_VERSION} panel "
+                  "from Start and preserved the tab.")
+    browser.close_dialog(panel)
+    # Task Manager discovers extension frames through a live page controller.
+    # The native Start page only borrows a controller until the popup starts.
+    browser.navigate(frame, url)
+    source = ("Astra Fixture One — Astra", url)
+    browser.wait("loopback fixture tab", lambda: browser.state(frame) == source)
+    browser.choose(shortcut_picker(browser, frame), choice)
+    panel = browser.wait("Bitwarden action panel on the fixture tab",
+                         lambda: ready_panel(browser, frame, PUBLISHER_NAME))
+    if browser.state(frame) != source:
+        raise SmokeFailure("Reopening Bitwarden changed the loopback fixture tab")
+    verify_panel_id(browser, frame, extension_id, [])
+    checks.append("Task Manager matched the reopened panel's renderer to the exact installed extension ID.")
+    control = signed_out_control(browser, panel)
+    browser.close_dialog(panel)
+    checks.append(f"The publisher's signed-out {control['control']} control was enabled and laid out "
+                  f"according to Windows UI Automation ({control['root']}).")
+
+
+def run(exe, out, checks, publisher_folder):
     with disposable_workspace() as workspace, loopback_fixture() as server:
-        folders = [workspace / suffix for suffix in ("unrelated", "first", "second")]
-        for folder, name in zip(folders, [OTHER_NAME, PASSWORD_NAME, PASSWORD_NAME], strict=True):
-            fixture(folder, name)
+        if publisher_folder is None:
+            folders = [workspace / suffix for suffix in ("unrelated", "first", "second")]
+            for folder, name in zip(folders, [OTHER_NAME, PASSWORD_NAME, PASSWORD_NAME], strict=True):
+                fixture(folder, name)
         profile = workspace / "data"
         setup = out / "setup"
         setup.mkdir()
-        enable_extensions(exe, profile, setup, server.server_port)
+        enable_extensions(exe, profile, setup, server.server_port, shortcuts=PICKER_SHORTCUTS)
         browser = PanelBrowser(exe, profile, out, server.server_port)
         try:
-            verify(browser, browser.first_frame(), folders, server.url("one"), checks)
+            frame = browser.first_frame()
+            if publisher_folder is None:
+                verify(browser, frame, folders, server.url("one"), checks)
+            else:
+                verify_publisher(browser, frame, publisher_folder, server.url("one"), checks)
         finally:
             browser.cleanup()
 
@@ -187,8 +331,12 @@ def main():
     out.mkdir(parents=True, exist_ok=False)
     with exe.open("rb") as stream:
         report = {"sha256": hashlib.file_digest(stream, "sha256").hexdigest(), "checks": []}
+    publisher = os.environ.get("ASTRA_TEST_BITWARDEN_FOLDER")
+    publisher_folder = Path(publisher).resolve() if publisher else None
+    if publisher_folder is not None:
+        report["expected_publisher_manifest_sha256"] = PUBLISHER_MANIFEST
     try:
-        run(exe, out, report["checks"])
+        run(exe, out, report["checks"], publisher_folder)
         report["status"] = "passed"
     except (OSError, SmokeFailure, sqlite3.Error, subprocess.SubprocessError) as error:
         report.update(status="failed", failure=str(error))

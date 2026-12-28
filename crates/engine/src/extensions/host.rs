@@ -377,10 +377,10 @@ fn configure(
     unsafe {
         controller.SetIsVisible(false)?;
         let core = controller.CoreWebView2()?;
+        crate::launch_policy::check_broker(&core)?;
         if profile_identity(&core)? != *identity || !extension_enabled(&extension)? {
             return Err(E_ACCESSDENIED.into());
         }
-        crate::launch_policy::check_broker(&core)?;
 
         let settings = crate::security::reputation::settings(&core)?;
         settings.SetAreHostObjectsAllowed(false)?;

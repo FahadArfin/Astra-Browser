@@ -275,6 +275,7 @@ pub enum Action {
     Import,
     Extensions,
     OpenExtensionAction,
+    OpenPasswordManagerExtension,
     PasswordManagers,
     ClearData,
     Split,

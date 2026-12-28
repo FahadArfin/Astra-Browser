@@ -48,9 +48,11 @@ pub(super) fn pin(
             let name = name
                 .to_str()
                 .filter(|name| {
-                    name.bytes().all(|byte| {
-                        byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')
-                    })
+                    name.trim() == *name
+                        && name.bytes().all(|byte| {
+                            byte.is_ascii_alphanumeric()
+                                || matches!(byte, b'.' | b'_' | b'-' | b' ')
+                        })
                 })
                 .ok_or_else(|| io::Error::other("Package entry has an unexpected name."))?;
             let relative = format!("{prefix}{name}");

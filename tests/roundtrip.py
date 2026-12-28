@@ -9,7 +9,7 @@ Both browsers use disposable profiles and synthetic loopback pages. This check
 covers windows, tabs, groups, and opt-in search engine, home page, and default zoom.
 The source stays open and makes loopback requests during Astra's preview and
 after the import, before either browser closes. The test also checks the source
-windows after export and the exported file after import.
+windows after export and after import, and the exported file after import.
 Use --source-browser chrome or --source-browser edge through isolated_checks.py
 to exercise the corresponding installed browser and its built-in extension loader.
 For Edge, use a disposable, unjoined Windows guest with a local test account,
@@ -271,8 +271,12 @@ def export_from_running_source(profile, destination, fixture_urls, home_url, por
                 if not re.fullmatch(rf"astra-{export_source}-[\dTZ-]+\.json", download.suggested_filename):
                     raise SmokeFailure("The companion provided an unexpected download name")
                 download.save_as(destination)
-                if source_workspace_state(dialog, fixture_window_ids) != original_workspace:
-                    raise SmokeFailure("Export changed the source fixture's window, tab, or group state")
+
+                def verify_source_workspace():
+                    if source_workspace_state(dialog, fixture_window_ids) != original_workspace:
+                        raise SmokeFailure("The source fixture's window, tab, or group state changed")
+
+                verify_source_workspace()
                 metadata = {
                     "source_browser": browser,
                     "installed_browser_version": installed_version,
@@ -285,7 +289,7 @@ def export_from_running_source(profile, destination, fixture_urls, home_url, por
                     "source_workspace_unchanged_after_export": True,
                     **({"native_edge_source_address": native_address} if native_address else {}),
                 }
-                yield metadata, page
+                yield metadata, page, verify_source_workspace
     except PlaywrightError as error:
         raise SmokeFailure(f"{browser} companion round trip failed: {error}") from error
 
@@ -393,7 +397,7 @@ def run(exe, out, timeout, observe, browser="chromium"):
         home_url = server.url(HOME_PATH)
         secondary_url = server.url(UNSELECTED_WINDOW_PATH) if installed else None
         export = out / "companion-export.json"
-        source, source_page = source_lifetime.enter_context(export_from_running_source(
+        source, source_page, verify_source_workspace = source_lifetime.enter_context(export_from_running_source(
             workspace / browser, export, urls, home_url, server.server_port, timeout,
             browser, secondary_url, installed, set_zoom,
         ))
@@ -475,6 +479,7 @@ def run(exe, out, timeout, observe, browser="chromium"):
                 assert_equal(imported_default_zoom, initial_settings["default_zoom"], "Unselected Astra zoom")
             time.sleep(observe)
             request_from_source(source_page, server, urls[-1], SOURCE_IMPORTED_PATH, timeout)
+            verify_source_workspace()
             astra.ensure_running()
             source_visits.update((SOURCE_PREVIEW_PATH, SOURCE_IMPORTED_PATH))
             astra_visits = Counter(server.counts()) - source_visits
@@ -494,6 +499,7 @@ def run(exe, out, timeout, observe, browser="chromium"):
             **source,
             "export": export.name,
             "export_sha256": original_export_sha256,
+            "source_workspace_unchanged_after_import": True,
             "source_export_bytes_unchanged_after_import": True,
             "tabs": tab_count,
             **({"native_edge_tab_transferred": True} if browser == "edge" else {}),

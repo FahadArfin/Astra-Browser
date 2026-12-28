@@ -199,6 +199,7 @@ enum StreamingTool {
     Segments,
     Dislikes(crate::dislikes::VideoId),
     Emotes,
+    TwitchChatEmotes,
     TwitchChat,
 }
 
@@ -758,7 +759,7 @@ impl App {
             .session
             .window_for_tab(target.id)
             .zip(twitch_chat_url(&tab.url));
-        let mut choices = Vec::with_capacity(4);
+        let mut choices = Vec::with_capacity(5);
         if crate::segments::available(core) {
             choices.push(("SponsorBlock segments…", StreamingTool::Segments));
         }
@@ -769,6 +770,12 @@ impl App {
             ));
         }
         choices.push(("Chat emote codes…", StreamingTool::Emotes));
+        if crate::emotes::twitch_chat::available(&tab.url) {
+            choices.push((
+                "Show emote images in Twitch chat…",
+                StreamingTool::TwitchChatEmotes,
+            ));
+        }
         if twitch_chat.is_some() {
             choices.push(("Open Twitch chat in a new tab", StreamingTool::TwitchChat));
         }
@@ -799,6 +806,9 @@ impl App {
                 }
             }
             StreamingTool::Emotes => crate::emotes::open(hwnd, &tab.url),
+            StreamingTool::TwitchChatEmotes => {
+                crate::emotes::twitch_chat::open(hwnd, core, &target.document, &tab.url);
+            }
             StreamingTool::TwitchChat => {
                 let (window, url) = twitch_chat?;
                 // Media controls can target a tab in another window.

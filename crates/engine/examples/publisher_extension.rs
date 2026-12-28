@@ -1,10 +1,12 @@
 //! Review a staged publisher package or opt in to a disposable WebView2 check.
-//! cargo run -p engine --release --example publisher_extension -- <absolute folder> <manifest SHA-256> [--install-reviewed [--verify-content | --verify-sponsorblock-options]]
+//! See the usage message for disposable verification modes.
 
 #[path = "publisher_extension/content.rs"]
 mod content;
 #[path = "publisher_extension/permission_review_619.rs"]
 mod permission_review_619;
+#[path = "publisher_extension/reddit_public_l570.rs"]
+mod reddit_public;
 #[path = "publisher_extension/sponsorblock_options_l564.rs"]
 mod sponsorblock_options;
 
@@ -50,7 +52,8 @@ use windows_sys::Win32::{
 };
 
 const USAGE: &str =
-    "Usage: publisher_extension <absolute folder> <manifest SHA-256> [--install-reviewed [--verify-content | --verify-sponsorblock-options]]";
+    "Usage: publisher_extension <absolute folder> <manifest SHA-256> [--install-reviewed [--verify-content | --verify-sponsorblock-options | --verify-res-public | --verify-ryd-public-estimate]]\n\
+     The public estimate check sends one documented YouTube video ID and your network IP to Return YouTube Dislike.";
 const PROFILE_PREFIX: &str = "astra-publisher-extension-";
 const PROXY_ENV: &str = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS";
 const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
@@ -65,31 +68,38 @@ type Completion<T> = Box<dyn FnOnce(Result<T, String>)>;
 #[derive(Clone, Copy)]
 enum Verification {
     Content(Probe),
+    RedditPublic,
     SponsorBlockOptions,
+    ReturnYouTubeDislikePublic,
 }
 
 impl Verification {
     fn flag(self) -> &'static str {
         match self {
             Self::Content(_) => "--verify-content",
+            Self::RedditPublic => "--verify-res-public",
             Self::SponsorBlockOptions => "--verify-sponsorblock-options",
+            Self::ReturnYouTubeDislikePublic => "--verify-ryd-public-estimate",
         }
     }
 
     fn content_probe(self) -> Option<Probe> {
         match self {
             Self::Content(probe) => Some(probe),
+            Self::RedditPublic => Some(Probe::RedditEnhancementSuite),
             Self::SponsorBlockOptions => None,
+            Self::ReturnYouTubeDislikePublic => Some(Probe::ReturnYouTubeDislike),
         }
     }
 
     fn deadline(mode: Option<Self>, start: Instant, budget: Duration) -> Instant {
-        // RES adds a second options controller and two fresh documents.
-        if matches!(mode, Some(Self::Content(Probe::RedditEnhancementSuite))) {
-            start + budget + Duration::from_secs(6)
-        } else {
-            start + budget
-        }
+        let extra = match mode {
+            Some(Self::Content(Probe::RedditEnhancementSuite)) => 6,
+            Some(Self::RedditPublic) => 29,
+            Some(Self::ReturnYouTubeDislikePublic) => 14,
+            _ => 0,
+        };
+        start + budget + Duration::from_secs(extra)
     }
 }
 
@@ -336,10 +346,28 @@ fn verification_option(options: &[OsString], digest: &str) -> Result<Option<Veri
         [flag] if flag == "--verify-content" => {
             Probe::from_manifest_digest(digest).map(|probe| Some(Verification::Content(probe)))
         }
+        [flag] if flag == "--verify-res-public" => {
+            if !matches!(
+                Probe::from_manifest_digest(digest),
+                Ok(Probe::RedditEnhancementSuite)
+            ) {
+                return Err("The public Reddit check requires the reviewed RES manifest.".into());
+            }
+            Ok(Some(Verification::RedditPublic))
+        }
         [flag] if flag == "--verify-sponsorblock-options" => {
             sponsorblock_options::validate_manifest(digest)?;
             Ok(Some(Verification::SponsorBlockOptions))
         }
+        [flag] if flag == "--verify-ryd-public-estimate" => match Probe::from_manifest_digest(
+            digest,
+        )? {
+            Probe::ReturnYouTubeDislike => Ok(Some(Verification::ReturnYouTubeDislikePublic)),
+            _ => Err(
+                "The public estimate check requires the recognized Return YouTube Dislike package."
+                    .into(),
+            ),
+        },
         _ => Err(USAGE.into()),
     }
 }
@@ -427,8 +455,9 @@ fn launch_worker(
             .spawn()
             .map_err(|error| format!("Start extension worker: {error}"))?;
         let probe = verification.and_then(Verification::content_probe);
+        let public_reddit = matches!(verification, Some(Verification::RedditPublic));
         let result = start_job_worker(&job, &mut worker)
-            .and_then(|()| wait_for_worker(&mut worker, &proxy, probe, deadline));
+            .and_then(|()| wait_for_worker(&mut worker, &proxy, probe, public_reddit, deadline));
         // Only the parent owns a handle to this job. Closing it after the
         // worker has returned its status also stops any lingering descendants.
         drop(job);
@@ -504,8 +533,10 @@ fn wait_for_worker(
     worker: &mut Child,
     proxy: &TcpListener,
     probe: Option<Probe>,
+    public_reddit: bool,
     deadline: Instant,
 ) -> Result<ExitStatus, String> {
+    let mut tunnels = reddit_public::PublicTunnels::default();
     loop {
         if let Some(status) = worker.try_wait().map_err(|error| error.to_string())? {
             return Ok(status);
@@ -513,8 +544,8 @@ fn wait_for_worker(
         if Instant::now() >= deadline {
             return Err("The extension worker exceeded its time limit.".into());
         }
-        // The proxy never forwards a connection or logs headers. Only the
-        // explicit content check can answer its fixed local fixture URLs.
+        // Keep the fixture modes offline. Public RES explicitly opts in to
+        // one TLS destination. The proxy never logs headers.
         match proxy.accept() {
             Ok((mut stream, _)) => {
                 let timeout = Some(Duration::from_millis(15));
@@ -528,10 +559,22 @@ fn wait_for_worker(
                     .set_write_timeout(timeout)
                     .map_err(|error| error.to_string())?;
                 let mut request = [0; 2048];
-                if let (Some(probe), Ok(n)) = (probe, stream.read(&mut request)) {
-                    match probe.write_response(&request[..n], &mut stream) {
-                        Ok(false) => {}
-                        Ok(true) | Err(_) => continue,
+                let received = if public_reddit {
+                    reddit_public::PublicTunnels::read_request(&mut stream, &mut request)
+                } else {
+                    stream.read(&mut request)
+                };
+                if let Ok(n) = received {
+                    let request = &request[..n];
+                    if public_reddit && reddit_public::PublicTunnels::permits(request) {
+                        tunnels.open(stream);
+                        continue;
+                    }
+                    if let Some(probe) = probe {
+                        match probe.write_response(request, &mut stream) {
+                            Ok(false) => {}
+                            Ok(true) | Err(_) => continue,
+                        }
                     }
                 }
                 let _ = stream.write_all(PROXY_RESPONSE);
@@ -615,7 +658,11 @@ fn run_worker(
     if let Some(version) = extensions::runtime_version(&view.core) {
         println!("WebView2 runtime {version}");
     }
-    println!("Using a fresh Default profile and loopback deny proxy.");
+    if matches!(verification, Some(Verification::RedditPublic)) {
+        println!("Using a fresh Default profile with HTTPS access to Old Reddit.");
+    } else {
+        println!("Using a fresh Default profile and loopback deny proxy.");
+    }
     if matches!(probe, Some(Probe::UBlockOriginLite)) {
         permission_review_619::check(root, &view, &approved, deadline)?;
     }
@@ -728,7 +775,10 @@ fn lifecycle(
     if initial.iter().any(|item| !item.is_runtime_component()) {
         return Err("The fresh profile unexpectedly contains a user extension.".into());
     }
-    if let Some(probe) = probe {
+    if matches!(verification, Some(Verification::RedditPublic)) {
+        reddit_public::prepare(view)?;
+        reddit_public::check(view, Visit::Baseline, None, deadline)?;
+    } else if let Some(probe) = probe {
         // Establish a successful fixture load through the proxy before any
         // publisher code runs in the disposable profile.
         probe.check(view, Visit::Baseline, deadline)?;
@@ -744,7 +794,14 @@ fn lifecycle(
     let installed = inventory(view, deadline, &id, true)?;
     println!("Installed and enabled {id}.");
 
-    let mut all_content_verified = verify_visit(probe, view, Visit::Installed, deadline);
+    let verify_content = |visit| verify_visit(verification, view, visit, &id, deadline);
+    let mut all_content_verified = verify_content(Visit::Installed);
+    let public_estimate_result = match verification {
+        Some(Verification::ReturnYouTubeDislikePublic) => {
+            content::return_youtube_dislike::public::check(view, deadline)
+        }
+        _ => Ok(()),
+    };
     let mut all_pages_loaded = true;
     let mut options_result = Ok(());
     for (kind, label, declared) in [
@@ -804,11 +861,11 @@ fn lifecycle(
     await_result(deadline, "disable", |done| installed.enable(false, done))?;
     let disabled = inventory(view, deadline, &id, false)?;
     println!("Disabled {id}.");
-    all_content_verified &= verify_visit(probe, view, Visit::Disabled, deadline);
+    all_content_verified &= verify_content(Visit::Disabled);
     await_result(deadline, "re-enable", |done| disabled.enable(true, done))?;
     let reenabled = inventory(view, deadline, &id, true)?;
     println!("Re-enabled {id}.");
-    all_content_verified &= verify_visit(probe, view, Visit::Reenabled, deadline);
+    all_content_verified &= verify_content(Visit::Reenabled);
     await_result(deadline, "remove", |done| reenabled.remove(done))?;
     let remaining = await_result(deadline, "extension inventory after removal", |done| {
         extensions::list(&view.core, done);
@@ -820,20 +877,36 @@ fn lifecycle(
         return Err("The final profile inventory still contains a user extension.".into());
     }
     println!("Removed {id}. The final inventory contains no user extensions.");
-    all_content_verified &= verify_visit(probe, view, Visit::Removed, deadline);
+    all_content_verified &= verify_content(Visit::Removed);
     let existing_result = match (all_pages_loaded, all_content_verified) {
         (true, true) => Ok(()),
         (false, true) => Err("One or more declared extension documents did not load.".into()),
-        (true, false) => Err("One or more local extension content checks failed.".into()),
-        (false, false) => {
-            Err("Declared extension documents and local content checks failed.".into())
-        }
+        (true, false) => Err("One or more extension content checks failed.".into()),
+        (false, false) => Err("Declared extension documents and content checks failed.".into()),
     };
-    existing_result.and(options_result)
+    public_estimate_result
+        .and(existing_result)
+        .and(options_result)
 }
 
-fn verify_visit(probe: Option<Probe>, view: &View, visit: Visit, deadline: Instant) -> bool {
-    match probe.map(|probe| probe.check(view, visit, deadline)) {
+fn verify_visit(
+    verification: Option<Verification>,
+    view: &View,
+    visit: Visit,
+    id: &str,
+    deadline: Instant,
+) -> bool {
+    let result = match verification {
+        Some(Verification::RedditPublic) => {
+            Some(reddit_public::check(view, visit, Some(id), deadline))
+        }
+        Some(Verification::Content(probe)) => Some(probe.check(view, visit, deadline)),
+        Some(Verification::ReturnYouTubeDislikePublic) => {
+            Some(Probe::ReturnYouTubeDislike.check(view, visit, deadline))
+        }
+        _ => None,
+    };
+    match result {
         Some(Err(error)) => {
             eprintln!("{error}");
             false

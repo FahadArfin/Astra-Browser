@@ -90,6 +90,15 @@ pub fn clear_saved_passwords(core: &ICoreWebView2, cb: impl FnOnce(bool) + 'stat
         if private.as_bool() {
             return Err(E_ACCESSDENIED.into());
         }
+        // Astra profiles use separate, verified WebView2 data directories. In
+        // the supplied environment only the regular controller's runtime store
+        // is eligible, even if another named profile is also regular.
+        let name = unsafe {
+            crate::read_page_text(|out| profile.ProfileName(out), String::from_utf16_lossy)?
+        };
+        if name != crate::REGULAR_PROFILE_NAME {
+            return Err(E_ACCESSDENIED.into());
+        }
         let profile = profile.cast::<ICoreWebView2Profile2>()?;
         let handler = ClearBrowsingDataCompletedHandler::create(done);
         unsafe {

@@ -881,11 +881,13 @@ impl IAccessible_Impl for Client_Impl {
     }
 
     fn accDoDefaultAction(&self, child: &VARIANT) -> Result<()> {
-        if let Some((_, view, control)) = self.painted(child)? {
+        if let Some((host, view, control)) = self.painted(child)? {
             if unsafe { IsWindowEnabled(self.hwnd) } == 0 {
                 return Err(E_FAIL.into());
             }
-            activate(&view, control);
+            let retain_focus =
+                unsafe { host.keyboard.focused_target(self.hwnd) } == Some(control.target);
+            activate(&view, control, retain_focus);
             return Ok(());
         }
         unsafe { self.native.accDoDefaultAction(child) }

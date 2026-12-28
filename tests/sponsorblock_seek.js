@@ -65,6 +65,19 @@ assert.equal(selected.undo.position, 12.125);
 assert.equal(video.currentTime, 30);
 assert.equal(seek(id, 'watch', false, [[25, 30, 60]], null).result, 'already_there');
 
+const jumpStart = () => seek(id, 'watch', false, [[25, 30, 60]], null, false, true);
+ranges = [[27, 60]];
+assert.equal(jumpStart().result, 'unavailable');
+assert.equal(video.currentTime, 30);
+ranges = [[0, 60]];
+const start = jumpStart();
+assert.equal(start.result, 'jumped');
+assert.equal(start.row, null);
+assert.equal(video.currentTime, 25);
+assert.equal(jumpStart().result, 'already_there');
+assert.equal(seek(id, 'watch', false, [], start.undo).result, 'restored');
+assert.equal(video.currentTime, 30);
+
 // The native automatic request keeps the approved row numbers and omits
 // timings for unchecked categories.
 const auto = () => seek(id, 'watch', true, [null, [12, 20, 60], [35, 40, 60]], null, true);

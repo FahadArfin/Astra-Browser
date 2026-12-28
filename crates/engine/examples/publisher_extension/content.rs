@@ -11,11 +11,13 @@ mod payload;
 #[path = "content_reddit_enhancement_suite.rs"]
 mod reddit_enhancement_suite;
 #[path = "content/return_youtube_dislike.rs"]
-mod return_youtube_dislike;
+pub(super) mod return_youtube_dislike;
 #[path = "seventv.rs"]
 mod seventv;
 
-pub(super) use reddit_enhancement_suite::check_options as check_reddit_options;
+pub(super) use reddit_enhancement_suite::{
+    check_options as check_reddit_options, send_key as send_reddit_key,
+};
 
 use engine::View;
 use std::{
@@ -86,7 +88,7 @@ impl Visit {
         Self::Removed,
     ];
 
-    fn label(self) -> &'static str {
+    pub(super) fn label(self) -> &'static str {
         match self {
             Self::Baseline => "before installation",
             Self::Installed => "after installation",
@@ -106,7 +108,7 @@ impl Visit {
         }
     }
 
-    fn active(self) -> bool {
+    pub(super) fn active(self) -> bool {
         matches!(self, Self::Installed | Self::Reenabled)
     }
 }
@@ -142,6 +144,7 @@ impl Probe {
         match self {
             Self::BetterTtv => betterttv::pin_package(folder),
             Self::RedditEnhancementSuite => reddit_enhancement_suite::pin_package(folder),
+            Self::ReturnYouTubeDislike => return_youtube_dislike::pin_package(folder),
             _ => Ok(Vec::new()),
         }
     }
@@ -318,10 +321,10 @@ fn fixture_path(request: &[u8]) -> Option<&str> {
 
 /// Serve the selected fixture from memory in this disposable controller.
 /// The loopback deny proxy stays in place for all other requests.
-fn install_https_fixture(
+fn install_https_fixture<T: AsRef<[u8]>>(
     view: &View,
     filter: &str,
-    document: impl Fn(&str) -> Option<&'static str> + 'static,
+    document: impl Fn(&str) -> Option<T> + 'static,
 ) -> windows::core::Result<()> {
     let core = &view.core;
     // SAFETY: The environment is read on the same STA as the view.
@@ -355,7 +358,7 @@ fn install_https_fixture(
             if take_pwstr(raw_method) != "GET" {
                 return Ok(());
             }
-            let stream = SHCreateMemStream(Some(body.as_bytes())).ok_or(E_OUTOFMEMORY)?;
+            let stream = SHCreateMemStream(Some(body.as_ref())).ok_or(E_OUTOFMEMORY)?;
             let response = env.CreateWebResourceResponse(&stream, 200, w!("OK"), &headers)?;
             args.SetResponse(&response)
         }

@@ -14,11 +14,15 @@ from hosted_clipboard import HOSTED_CLIPBOARD
 
 PROBES = {
     "foreground": (
-        ("notification", "permissions_live", ("--hosted-foreground",), 60),
+        ("frame_motion", "frame_motion_live", ("--hosted-foreground",), 35),
+        ("notification", "permissions_live", ("--hosted-foreground",), 95),
         ("protocol", "permissions_live", ("--hosted-protocol",), 60),
         ("floating", "auto_float", (), 75),
     ),
     "clipboard": (
+        ("native-address-clipboard", "native_address_clipboard_live", (), 55),
+        ("clean-address", "address_ops_live", ("--hosted-clipboard", "--copy-clean-only"), 55),
+        ("paste-go", "paste_go_live", (), 65),
         ("address", "address_ops_live", ("--hosted-clipboard",), 55),
         ("link", "video_link_live", ("--clipboard", "--hosted-clipboard"), 55),
     ),
@@ -41,26 +45,90 @@ def matches_copy_clean(check):
             and draft["clipboard_address"] == origin + "/smoke/one?keep=x%2Fy#draft")
 
 
+def matches_notification(decision, choice, expected):
+    prompt = decision["native_prompt"]
+    document = decision["fixture_document"]
+    origin = re.fullmatch(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})", decision["origin"])
+    return (decision["status"] == "passed" and decision["mode"] == "hosted-foreground"
+            and document["document_get"] == document["ready"] == 1
+            and document["unsupported"] == document["insecure"] == 0
+            and decision["initial_web_permission"] == "default"
+            and decision["owner_foreground_before_activation"] is True
+            and decision["trusted_activation"] is True
+            and origin is not None and int(origin.group(1)) <= 65535
+            and prompt == {"title": "Notification permission", "origin": decision["origin"], "button": choice}
+            and decision["web_outcome"] == decision["fresh_document_permission"] == expected
+            and decision["restarted_document_permission"] == expected
+            and decision["saved_site_permission"] == choice)
+
+
 def matches_scope(name, report):
+    if name == "frame_motion":
+        motion = report["motion"]
+        if (report["scope"] != "hosted-foreground" or report["cursor_restored"] is not True
+                or motion["status"] != "verified" or motion["mode"] != "animated"
+                or motion["high_contrast"] is not False or motion["os_client_animation"] is not True):
+            return False
+        for control_name in ("menu_hover", "address_focus"):
+            control = motion[control_name]
+            if control["status"] != "verified" or control["capture_source"] != "foreground screen pixels":
+                return False
+            attempt = control["attempts"][control["verified_attempt"]]
+            result = attempt["classifications"][control["verified_strip"]]
+            if (result["repeatable"] is not True
+                    or attempt["enter"]["active_before"] is not False
+                    or attempt["enter"]["active_after"] is not True
+                    or attempt["leave"]["active_before"] is not True
+                    or attempt["leave"]["active_after"] is not False
+                    or any(len(result[direction]["intermediate_samples"]) < 2 for direction in ("enter", "leave"))):
+                return False
+        return True
+    if name == "native-address-clipboard":
+        check = report["checks"]["L232"]
+        expected_text = {
+            "edit_copy": "\u03a9 \u6c34 \U0001f680",
+            "edit_cut": "e\u0301 \u2603 \U0001f642",
+            "menu_copy": "\u00df \u6c34 \U0001f9ea",
+            "menu_cut": "\u03bb a\u0308 \U0001f4a7",
+        }
+        prefix, suffix = "\U0001f9ed [start]", "[end]"
+        start = len(prefix.encode("utf-16-le")) // 2
+        if report["clipboard_scope"] != HOSTED_CLIPBOARD or check["initial_address"] != "":
+            return False
+        for operation, text in expected_text.items():
+            case = check[operation]
+            end = start + len(text.encode("utf-16-le")) // 2
+            copied = operation.endswith("_copy")
+            if (case["clipboard_text"] != text
+                    or case["address_after_copy_or_cut"] != prefix + (text if copied else "") + suffix
+                    or case["selection_after_copy_or_cut_utf16"] != [start, end if copied else start]
+                    or case["address_after_paste"] != prefix + text + suffix
+                    or case["caret_after_paste_utf16"] != end
+                    or case["clipboard_sequence_changed"] is not True
+                    or case["paste_preserved_clipboard_sequence"] is not True):
+                return False
+        return True
+    if name == "paste-go":
+        from paste_go_live import matches_paste_go
+        return matches_paste_go(report)
+    if name == "clean-address":
+        check = report["checks"]["L218"]
+        return (report["clipboard_scope"] == HOSTED_CLIPBOARD
+                and report["isolated_clipboard"] is False
+                and matches_copy_clean(check)
+                and check["page_menu"]["unsubmitted_draft"] == check["draft_address_menu"]["draft"]
+                and check["draft_address_menu"]["selection_preserved"] is True
+                and check["restored_tab_address"] == check["page_menu"]["current_address"]
+                and check["unexpected_destination_requests"] == 0)
     if name == "notification":
         check = report["checks"]["ASTRA-0609"]
         notification = check["notification"]
-        prompt = notification["native_prompt"]
-        document = notification["fixture_document"]
-        origin = re.fullmatch(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})", notification["origin"])
+        decisions = notification["decisions"]
         return (check["status"] == notification["status"] == "passed"
                 and notification["mode"] == "hosted-foreground"
-                and document["document_get"] > 0 and document["ready"] > 0
-                and document["unsupported"] == document["insecure"] == 0
-                and notification["initial_web_permission"] == "default"
-                and notification["owner_foreground_before_activation"] is True
-                and notification["trusted_activation"] is True
-                and origin is not None and int(origin.group(1)) <= 65535
-                and prompt["title"] == "Notification permission"
-                and prompt["origin"] == notification["origin"]
-                and prompt["button"] == "Block"
-                and notification["web_outcome"] == notification["fresh_document_permission"] == "denied"
-                and notification["saved_site_permission"] == "Block")
+                and matches_notification(decisions["Block"], "Block", "denied")
+                and matches_notification(decisions["Allow"], "Allow", "granted")
+                and decisions["Block"]["origin"] != decisions["Allow"]["origin"])
     if name == "protocol":
         check = report["checks"]["ASTRA-0618"]
         notice = check["native_notice"]
@@ -101,10 +169,15 @@ def matches_scope(name, report):
                         for operation in ("copy_paste", "cut_paste")))
     if name == "link":
         port = report["fixture_port"]
+        document = report["fixture_document"]
         return (type(port) is int and 1 <= port <= 65535
                 and report["clipboard_scope"] == HOSTED_CLIPBOARD
                 and report["isolated_exact_clipboard"] is False
                 and report["exact_clipboard"] is True
+                and document["get"] == document["ready"] == 1
+                and document["trusted_contexts"] == {key: 1 for key in ("video", "ordinary", "signed", "sensitive")}
+                and report["source_tab_preserved"] is True
+                and report["destination_requests"] == {"loopback": 0, "youtube": 0}
                 and report["copied_video_url"] == "https://www.youtube.com/watch?v=8aGhZQkoFbQ"
                 and report["copied_url"] == f"http://127.0.0.1:{port}/unvisited?q=%2F%20&flag&q=a+b&si=record-value#part"
                 and all(report[f"{key}_clipboard_unchanged"] is True for key in ("signed", "sensitive")))
@@ -147,7 +220,7 @@ def main():
             ok = (run.returncode == 0 and report["status"] == "passed" and report["sha256"] == digest
                   and matches_scope(name, report))
             print(json.dumps(report, ensure_ascii=True), flush=True)
-        except (OSError, KeyError, TypeError, ValueError, subprocess.TimeoutExpired) as error:
+        except (OSError, KeyError, TypeError, ValueError, IndexError, subprocess.TimeoutExpired) as error:
             print(f"{name} failed to produce complete evidence. {error}", flush=True)
             ok = False
         results[name] = bool(ok)

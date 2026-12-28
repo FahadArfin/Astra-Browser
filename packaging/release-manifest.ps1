@@ -102,7 +102,8 @@ function Confirm-ReleaseManifestSignature(
 function Confirm-SignedReleaseDistribution(
     [string]$DistDir,
     [string]$Version,
-    [string]$PublisherCertificateSha256
+    [string]$PublisherCertificateSha256,
+    [string]$FileName
 ) {
     $manifest = Read-ReleaseMetadata (Join-Path $DistDir 'SHA256SUMS') 2048
     $signature = Read-ReleaseMetadata (Join-Path $DistDir 'SHA256SUMS.p7s') 65536
@@ -129,7 +130,11 @@ function Confirm-SignedReleaseDistribution(
     if ($hashes.Count -ne $expected.Count) {
         throw 'The signed release manifest does not include every required release file.'
     }
-    foreach ($name in $expected) {
+    if ($FileName -and $FileName -cnotin $expected) {
+        throw 'Use an exact release file name from the signed manifest.'
+    }
+    $files = if ($FileName) { @($FileName) } else { $expected }
+    foreach ($name in $files) {
         $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $DistDir $name)).Hash
         if ($actual -ine $hashes[$name]) {
             throw "Signed SHA-256 verification failed for $name."

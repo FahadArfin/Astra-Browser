@@ -191,7 +191,7 @@ class PanelBrowser(SettingsBrowser):
         return self.wait(f"ready {prefix.lower()} panel", ready)
 
 
-def enable_extensions(exe, profile, out, port):
+def enable_extensions(exe, profile, out, port, *, shortcuts=None):
     browser = PanelBrowser(exe, profile, out, port)
     try:
         setup = browser.dialog("Astra setup")
@@ -211,7 +211,10 @@ def enable_extensions(exe, profile, out, port):
         if settings.get("extensions") is not False:
             raise SmokeFailure("Expected the fresh profile's extension opt-in to be off")
         settings["extensions"] = True
-        settings.setdefault("shortcuts", {})["OpenExtensionAction"] = "Ctrl+Shift+F7"
+        bindings = settings.setdefault("shortcuts", {})
+        bindings["OpenExtensionAction"] = "Ctrl+Shift+F7"
+        if shortcuts:
+            bindings.update(shortcuts)
         db.execute(f"UPDATE session_rows SET payload=? {SETTINGS_KEY}", (json.dumps(settings),))
 
 

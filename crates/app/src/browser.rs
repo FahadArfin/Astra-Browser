@@ -1387,6 +1387,9 @@ impl App {
                 if !ok {
                     return Err("WebView2 could not clear all selected data.".into());
                 }
+                if let Some(store) = &self.store {
+                    store.clear_download_sources()?;
+                }
                 self.state.history.clear();
                 self.state.session.closed.clear();
                 self.state.session.closed_windows.clear();

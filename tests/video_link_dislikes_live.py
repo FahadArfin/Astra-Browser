@@ -12,11 +12,15 @@ from video_link_live import (
 
 PROMPT = "Return YouTube Dislike"
 VIDEO_ID = "8aGhZQkoFbQ"
-CONSENT = (
-    f"Send the YouTube video ID {VIDEO_ID} to Return YouTube Dislike (returnyoutubedislikeapi.com) "
-    "to look up its estimated dislike count? The service receives the video ID and your network "
-    "IP address. This lookup is read-only. The result will appear in this window after the lookup."
-)
+IDOK = 1
+
+
+def consent_text(video_id):
+    return (
+        f"Send the YouTube video ID {video_id} to Return YouTube Dislike (returnyoutubedislikeapi.com) "
+        "to look up its estimated dislike count? The service receives the video ID and your network "
+        "IP address. This lookup is read-only. The result will appear in this window after the lookup."
+    )
 
 
 class DislikeLinkCheck(LinkCheck):
@@ -34,32 +38,43 @@ class DislikeLinkCheck(LinkCheck):
                 raise SmokeFailure("The YouTube dislike link action did not support Invoke")
         return menu
 
-    def decline_consent(self, frame):
-        def find_prompt():
-            return next((hwnd for hwnd, name in self.windows({self.browser.process.pid}).items()
-                         if name == "#32770" and self.owner(hwnd, GW_OWNER) == frame
-                         and self.caption(hwnd) == PROMPT), None)
+    def dislike_dialog(self, frame):
+        return next((hwnd for hwnd, name in self.windows({self.browser.process.pid}).items()
+                     if name == "#32770" and self.owner(hwnd, GW_OWNER) == frame
+                     and self.caption(hwnd) == PROMPT), None)
 
-        dialog = self.wait("the owner-modal Return YouTube Dislike consent prompt", find_prompt)
+    def dialog_text(self, dialog):
+        edit = self.control(dialog, EDIT_ID)
+        self.browser.require_owned(edit)
+        if not self.native.visible(edit):
+            raise SmokeFailure("The Return YouTube Dislike dialog text was hidden")
+        text = ctypes.create_unicode_buffer(2048)
+        self.browser.send(edit, WM_GETTEXT, len(text), text)
+        return text.value
+
+    def consent(self, frame, video_id, *, approve=False):
+        dialog = self.wait("the owner-modal Return YouTube Dislike consent prompt",
+                           lambda: self.dislike_dialog(frame))
         self.isolated.window_thread(self.browser, dialog)
         decline = self.control(dialog, IDCANCEL)
         self.browser.require_owned(decline)
         if self.caption(decline) != "No":
             raise SmokeFailure("The Return YouTube Dislike prompt did not expose the No button")
 
+        button = decline
         try:
-            edit = self.control(dialog, EDIT_ID)
-            self.browser.require_owned(edit)
-            if not self.native.visible(edit):
-                raise SmokeFailure("The Return YouTube Dislike prompt text was hidden")
-            text = ctypes.create_unicode_buffer(1024)
-            self.browser.send(edit, WM_GETTEXT, len(text), text)
-            if " ".join(text.value.split()) != CONSENT:
-                raise SmokeFailure(f"Unexpected Return YouTube Dislike consent text: {text.value!r}")
+            text = self.dialog_text(dialog)
+            if " ".join(text.split()) != consent_text(video_id):
+                raise SmokeFailure(f"Unexpected Return YouTube Dislike consent text: {text!r}")
+            if approve:
+                confirm = self.control(dialog, IDOK)
+                self.browser.require_owned(confirm)
+                if self.caption(confirm) != "Yes":
+                    raise SmokeFailure("The Return YouTube Dislike prompt did not expose the Yes button")
+                button = confirm
         finally:
-            self.browser.post(decline, BM_CLICK)
-            self.wait("the denied Return YouTube Dislike prompt to close", lambda: not self.browser.owns(dialog))
-        return {"video_id": VIDEO_ID, "declined": True}
+            self.browser.post(button, BM_CLICK)
+            self.wait("the Return YouTube Dislike consent prompt to close", lambda: not self.browser.owns(dialog))
 
     def run(self, report, clipboard):
         if clipboard:
@@ -85,7 +100,8 @@ class DislikeLinkCheck(LinkCheck):
 
             source = self.load(frame, "/video")
             report["video_link_menu"] = self.choose(frame, "/video", invoke=DISLIKES_MENU)
-            report["consent"] = self.decline_consent(frame)
+            self.consent(frame, VIDEO_ID)
+            report["consent"] = {"video_id": VIDEO_ID, "declined": True}
             self.assert_source(frame, source)
 
         if self.fixture.beacons("video_connects"):

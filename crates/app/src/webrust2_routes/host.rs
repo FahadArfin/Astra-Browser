@@ -1,3 +1,5 @@
+#[path = "app_container.rs"]
+mod app_container;
 #[path = "runtime.rs"]
 mod runtime;
 #[path = "servo_process.rs"]
@@ -44,6 +46,7 @@ pub(super) struct HostProcess {
     child: Player,
     // Servo can load verified libraries and plugins after CreateProcess returns.
     _runtime_locks: Vec<File>,
+    _sandbox: Option<app_container::Session>,
 }
 
 enum Player {
@@ -62,13 +65,13 @@ impl HostProcess {
 
 pub(super) fn launch(engine: Engine, url: &str) -> Result<HostProcess, String> {
     let (label, subfolder, executable, pin) = match engine {
-        Engine::Mse => ("Servo MSE", "mse", "webrust2-mse.exe", MSE_SHA256),
+        Engine::Mse | Engine::MseSandboxed => ("Servo MSE", "mse", "webrust2-mse.exe", MSE_SHA256),
         Engine::Gecko => ("Gecko", "gecko", "webrust2-gecko.exe", GECKO_SHA256),
     };
     let unverified = || format!("This Astra build has no verified WebRust2 {label} host.");
     let pin = pin.ok_or_else(unverified)?;
     let inventory = match engine {
-        Engine::Mse => Some(MSE_RUNTIME.ok_or_else(unverified)?),
+        Engine::Mse | Engine::MseSandboxed => Some(MSE_RUNTIME.ok_or_else(unverified)?),
         Engine::Gecko => None,
     };
     let setup = || {
@@ -102,10 +105,25 @@ pub(super) fn launch(engine: Engine, url: &str) -> Result<HostProcess, String> {
         ));
     }
 
-    let mut command = Command::new(&binary);
+    let sandbox = (engine == Engine::MseSandboxed)
+        .then(app_container::Session::create)
+        .transpose()
+        .map_err(|err| format!("Could not set up the Servo AppContainer. {err}"))?;
+    let stage = sandbox.as_ref().map(app_container::Session::stage);
+    let program = stage.map_or_else(|| binary.clone(), |stage| stage.join(executable));
+    let mut command = Command::new(&program);
     if let Some(inventory) = inventory {
-        runtime::configure_command(&mut command, &folder)
-            .and_then(|()| runtime::verify(&folder, executable, inventory, &mut runtime_locks))
+        runtime::configure_command(&mut command, stage.unwrap_or(&folder))
+            .and_then(|()| {
+                runtime::verify(&folder, executable, inventory, &mut runtime_locks, stage)
+            })
+            .and_then(|()| {
+                if let Some(sandbox) = &sandbox {
+                    runtime::copy_verified(&mut file, &program)?;
+                    sandbox.configure(&mut command);
+                }
+                Ok(())
+            })
             .map_err(|err| {
                 format!(
                     "Could not verify the WebRust2 {label} runtime. {err} {}",
@@ -123,15 +141,15 @@ pub(super) fn launch(engine: Engine, url: &str) -> Result<HostProcess, String> {
         // The verified Servo host staggers one shrinking collection per
         // eligible JS runtime after playback starts. Forward no arbitrary
         // environment values to the isolated player.
-        if matches!(engine, Engine::Mse)
-            && env::var_os("WEBRUST2_STARTUP_GC").as_deref() != Some(std::ffi::OsStr::new("0"))
-        {
+        if env::var_os("WEBRUST2_STARTUP_GC").as_deref() != Some(std::ffi::OsStr::new("0")) {
             command.env("WEBRUST2_STARTUP_GC", "1");
         }
     }
     command.arg(player.as_deref().unwrap_or(url));
     let child = match engine {
-        Engine::Mse => servo_process::Process::spawn(&command).map(Player::Servo),
+        Engine::Mse | Engine::MseSandboxed => {
+            servo_process::Process::spawn(&command, sandbox.as_ref()).map(Player::Servo)
+        }
         Engine::Gecko => command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -153,6 +171,7 @@ pub(super) fn launch(engine: Engine, url: &str) -> Result<HostProcess, String> {
         _metrics: metrics,
         child,
         _runtime_locks: runtime_locks,
+        _sandbox: sandbox,
     })
 }
 

@@ -29,9 +29,19 @@ const PROBE: &str = r#"(async () => {
     if (typeof PublicKeyCredential !== "function" ||
         typeof navigator.credentials?.create !== "function" ||
         typeof navigator.credentials?.get !== "function") return "unsupported";
-    if (typeof PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable !== "function")
-        return "unknown";
-    return await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable();
+    async function capability(method) {
+        if (typeof PublicKeyCredential[method] !== "function") return "unknown";
+        try {
+            return await PublicKeyCredential[method]();
+        } catch {
+            return "failed";
+        }
+    }
+    const [platform, autofill] = await Promise.all([
+        capability("isUserVerifyingPlatformAuthenticatorAvailable"),
+        capability("isConditionalMediationAvailable"),
+    ]);
+    return {platform, autofill};
 })()"#;
 
 #[derive(Clone)]
@@ -93,14 +103,14 @@ impl Check {
             if let Some(value) = result {
                 next(self, value);
             } else {
-                display(&self, Status::Failed);
+                display(&self, Status::Failed, None);
             }
         }
     }
 
     fn isolate(self, tree: Value) {
         let Some(frame) = tree["frameTree"]["frame"]["id"].as_str() else {
-            return display(&self, Status::Failed);
+            return display(&self, Status::Failed, None);
         };
         // A page can replace WebAuthn in its own JS world. Use a separate
         // top-level world without universal access or any host objects.
@@ -113,7 +123,7 @@ impl Check {
 
     fn evaluate(self, world: Value) {
         let Some(context) = world["executionContextId"].as_u64() else {
-            return display(&self, Status::Failed);
+            return display(&self, Status::Failed, None);
         };
         self.call(
             w!("Runtime.evaluate"),
@@ -122,7 +132,10 @@ impl Check {
                 "awaitPromise": true, "returnByValue": true, "silent": true,
                 "userGesture": false, "timeout": 5000
             }),
-            |check, reply| display(&check, classify(&reply)),
+            |check, reply| {
+                let (status, autofill) = classify(&reply);
+                display(&check, status, autofill);
+            },
         );
     }
 }
@@ -137,21 +150,26 @@ enum Status {
     Failed,
 }
 
-fn classify(reply: &Value) -> Status {
+fn classify(reply: &Value) -> (Status, Option<bool>) {
     if reply.get("exceptionDetails").is_some() {
-        return Status::Failed;
+        return (Status::Failed, None);
     }
-    match &reply["result"]["value"] {
+    let value = &reply["result"]["value"];
+    match value.as_str() {
+        Some("insecure") => return (Status::Insecure, None),
+        Some("unsupported") => return (Status::Unsupported, None),
+        _ => {}
+    }
+    let platform = match &value["platform"] {
         Value::Bool(true) => Status::Available,
         Value::Bool(false) => Status::NoPlatform,
-        Value::String(s) if s == "insecure" => Status::Insecure,
-        Value::String(s) if s == "unsupported" => Status::Unsupported,
         Value::String(s) if s == "unknown" => Status::Unknown,
         _ => Status::Failed,
-    }
+    };
+    (platform, value["autofill"].as_bool())
 }
 
-fn display(check: &Check, status: Status) {
+fn display(check: &Check, status: Status, autofill: Option<bool>) {
     let site = &check.site;
     let detail = match status {
         Status::Insecure => "Passkeys require a secure context. Try opening the HTTPS version of this page.",
@@ -162,12 +180,17 @@ fn display(check: &Check, status: Status) {
         Status::Failed => "Could not check WebAuthn availability in this page's WebView2 context.",
     };
     let windows = windows_authenticator_status();
+    let autofill = match autofill {
+        Some(true) => "Passkey autofill\nAvailable on compatible sign-in forms.\n\n",
+        Some(false) => "Passkey autofill\nUnavailable on this page. You can still try the website's passkey sign-in option.\n\n",
+        None => "",
+    };
     let offer_settings = settings_supported();
     if !check.ensure_current() {
         return;
     }
     let message = format!(
-        "{}\n\nBrowser capability\n{detail}\n\nWindows capability\n{windows}\n\n\
+        "{}\n\nBrowser capability\n{detail}\n\nWindows capability\n{windows}\n\n{autofill}\
          Website sign-in\nCheck the website's sign-in options to see whether it accepts passkeys. \
          This check does not look for saved passkeys.",
         site.origin
@@ -285,19 +308,38 @@ mod tests {
     #[test]
     fn distinguishes_platform_availability_from_webauthn_support() {
         for (value, expected) in [
-            (json!(true), Status::Available),
-            (json!(false), Status::NoPlatform),
-            (json!("insecure"), Status::Insecure),
-            (json!("unsupported"), Status::Unsupported),
-            (json!("unknown"), Status::Unknown),
-            (json!("true"), Status::Failed),
-            (Value::Null, Status::Failed),
+            (
+                json!({"platform": true, "autofill": false}),
+                (Status::Available, Some(false)),
+            ),
+            (
+                json!({"platform": false, "autofill": true}),
+                (Status::NoPlatform, Some(true)),
+            ),
+            (json!("insecure"), (Status::Insecure, None)),
+            (json!("unsupported"), (Status::Unsupported, None)),
+            (
+                json!({"platform": "unknown", "autofill": true}),
+                (Status::Unknown, Some(true)),
+            ),
+            (
+                json!({"platform": "failed", "autofill": true}),
+                (Status::Failed, Some(true)),
+            ),
+            (
+                json!({"platform": true, "autofill": "failed"}),
+                (Status::Available, None),
+            ),
+            (json!("true"), (Status::Failed, None)),
+            (Value::Null, (Status::Failed, None)),
         ] {
             assert_eq!(classify(&json!({"result":{"value":value}})), expected);
         }
         assert_eq!(
-            classify(&json!({"exceptionDetails": {}, "result":{"value":true}})),
-            Status::Failed
+            classify(
+                &json!({"exceptionDetails": {}, "result":{"value":{"platform":true,"autofill":true}}})
+            ),
+            (Status::Failed, None)
         );
     }
 

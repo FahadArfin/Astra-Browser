@@ -2,8 +2,8 @@
 use super::*;
 use windows_sys::Win32::UI::Input::Ime::{
     CS_INSERTCHAR, GCS_COMPATTR, GCS_COMPCLAUSE, GCS_COMPREADATTR, GCS_COMPREADCLAUSE,
-    GCS_COMPREADSTR, GCS_COMPSTR, GCS_CURSORPOS, GCS_DELTASTART, IMN_CLOSECANDIDATE,
-    IMN_OPENCANDIDATE,
+    GCS_COMPREADSTR, GCS_COMPSTR, GCS_CURSORPOS, GCS_DELTASTART, IMN_CHANGECANDIDATE,
+    IMN_CLOSECANDIDATE, IMN_OPENCANDIDATE,
 };
 
 #[derive(Clone, Copy, Default)]
@@ -53,12 +53,13 @@ impl ImeEvent {
             WM_IME_COMPOSITION if lp as u32 & PREEDIT != 0 => Some(Self::Start),
             WM_IME_COMPOSITION if lp == 0 => Some(Self::End),
             WM_IME_ENDCOMPOSITION => Some(Self::End),
-            WM_IME_NOTIFY if wp == IMN_OPENCANDIDATE as usize => {
-                Some(Self::OpenCandidates(lp as u32))
-            }
-            WM_IME_NOTIFY if wp == IMN_CLOSECANDIDATE as usize => {
-                Some(Self::CloseCandidates(lp as u32))
-            }
+            WM_IME_NOTIFY => match wp as u32 {
+                // A change also identifies an active list when the EDIT did
+                // not observe its opening notification.
+                IMN_OPENCANDIDATE | IMN_CHANGECANDIDATE => Some(Self::OpenCandidates(lp as u32)),
+                IMN_CLOSECANDIDATE => Some(Self::CloseCandidates(lp as u32)),
+                _ => None,
+            },
             WM_IME_SETCONTEXT if wp == 0 => Some(Self::Reset),
             WM_INPUTLANGCHANGE | WM_KILLFOCUS => Some(Self::Reset),
             _ => None,
@@ -74,10 +75,10 @@ impl ImeEvent {
             let mut current = previous;
             current.apply(self);
             state.input_method.set(current);
-            if !previous.composing && current.composing {
-                state.address.set(Address::Typing);
-            }
             if previous.active() != current.active() {
+                if current.active() {
+                    state.address.set(Address::Typing);
+                }
                 InvalidateRect(hwnd, null(), 1);
                 if msg != WM_KILLFOCUS && GetFocus() == hwnd {
                     if let Some(view) = state.view.borrow().as_ref() {
@@ -334,7 +335,7 @@ impl Navigation {
         match key {
             VK_RETURN | VK_SPACE => {
                 if !repeated {
-                    activate(view, current);
+                    activate(view, current, true);
                 }
             }
             VK_ESCAPE if view.geometry.3 => {
@@ -483,10 +484,14 @@ impl Navigation {
     }
 }
 
-pub(super) fn activate(view: &Snapshot, control: Control) {
+pub(super) fn activate(view: &Snapshot, control: Control, retain_focus: bool) {
     let id = view.window.id;
     let action = control.target.action;
-    if action == Action::Menu {
+    if let Some(tab) = control.target.tab().filter(|_| retain_focus) {
+        // Keep the tab strip focused after keyboard or assistive activation.
+        // F6 then moves into the selected tab's document when requested.
+        queue(Msg::AccessibilitySelect(id, tab));
+    } else if action == Action::Menu {
         let bounds = control.bounds;
         queue(Msg::At(id, action, bounds.left, bounds.bottom));
     } else {
@@ -556,6 +561,16 @@ mod tests {
         ime.apply(ImeEvent::OpenCandidates(0b11));
         ime.apply(ImeEvent::End);
         ime.apply(ImeEvent::CloseCandidates(0b01));
+        assert!(ime.active());
+        ime.apply(ImeEvent::CloseCandidates(0b10));
+        assert!(!ime.active());
+    }
+
+    #[test]
+    fn a_candidate_change_protects_the_edit_until_the_list_closes() {
+        let mut ime = InputMethod::default();
+        let change = ImeEvent::from_message(WM_IME_NOTIFY, IMN_CHANGECANDIDATE as WPARAM, 0b10);
+        ime.apply(change.unwrap());
         assert!(ime.active());
         ime.apply(ImeEvent::CloseCandidates(0b10));
         assert!(!ime.active());

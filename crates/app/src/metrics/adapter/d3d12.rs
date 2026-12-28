@@ -1,5 +1,7 @@
 //! Query hardware only when the user opens the GPU report. WebView2 selects
 //! its own renderer and video decoder in a separate process.
+mod residency;
+
 use std::{
     collections::VecDeque,
     ffi::c_void,
@@ -21,7 +23,7 @@ use windows::Win32::Graphics::{
         D3D12_FEATURE_DATA_ARCHITECTURE, D3D12_FEATURE_DATA_ARCHITECTURE1,
         D3D12_FEATURE_DATA_FEATURE_LEVELS, D3D12_FEATURE_FEATURE_LEVELS,
     },
-    Dxgi::{Common::*, IDXGIAdapter1, DXGI_QUERY_VIDEO_MEMORY_INFO},
+    Dxgi::{Common::*, IDXGIAdapter1, IDXGIAdapter3, DXGI_QUERY_VIDEO_MEMORY_INFO},
 };
 use windows::Win32::Media::MediaFoundation::*;
 use windows_sys::{
@@ -99,8 +101,8 @@ fn nv12_heap_slots(profile: GUID, format: DXGI_FORMAT) -> Option<u32> {
     }
 }
 
-// Reopening the report refreshes live counters, but need not wake the driver
-// again for static decode capabilities. Never retain COM interfaces or HRESULTs.
+// Reopening the report refreshes live counters and can reuse the last D3D12
+// probe. Never retain COM interfaces or HRESULTs.
 #[derive(Clone, Copy)]
 struct Entry {
     luid: LUID,
@@ -113,6 +115,7 @@ struct Capabilities {
     level: Option<&'static str>,
     node_count: u32,
     memory: Option<MemoryArchitecture>,
+    residency: residency::Outcome,
     matrix: Option<DecodeMatrix>,
 }
 
@@ -152,6 +155,7 @@ static RECENT: Mutex<VecDeque<Entry>> = Mutex::new(VecDeque::new());
 
 pub(super) fn capability(
     adapter: &IDXGIAdapter1,
+    budget_adapter: Option<&IDXGIAdapter3>,
     luid: LUID,
     budgets: [Option<DXGI_QUERY_VIDEO_MEMORY_INFO>; 2],
 ) -> String {
@@ -183,7 +187,7 @@ pub(super) fn capability(
     }
     // Throttle failed runtime loads and device creation as well. Pressure
     // deferrals above are not attempts and can retry as soon as memory frees.
-    let result = probe(adapter);
+    let result = probe(adapter, budget_adapter);
     remember(Entry {
         luid,
         sampled: Instant::now(),
@@ -213,7 +217,7 @@ impl Drop for Runtime {
 
 // Avoid a load-time import of d3d12.dll solely for this diagnostic. Acquire a
 // system DLL reference on a cache miss and release it after both interfaces.
-fn probe(adapter: &IDXGIAdapter1) -> Option<Capabilities> {
+fn probe(adapter: &IDXGIAdapter1, budget_adapter: Option<&IDXGIAdapter3>) -> Option<Capabilities> {
     let handle = unsafe {
         LoadLibraryExW(
             w!("d3d12.dll"),
@@ -256,6 +260,7 @@ fn probe(adapter: &IDXGIAdapter1) -> Option<Capabilities> {
     } else {
         None
     };
+    let residency = residency::check(&device, budget_adapter, node_count);
     let video = device.cast::<ID3D12VideoDevice>().ok();
     drop(device);
     let matrix = video.map(|video| {
@@ -280,6 +285,7 @@ fn probe(adapter: &IDXGIAdapter1) -> Option<Capabilities> {
         level,
         node_count,
         memory,
+        residency,
         matrix,
     })
 }
@@ -367,6 +373,7 @@ fn describe(result: Option<Capabilities>) -> String {
         None => "unavailable",
     };
     let _ = write!(text, " • {architecture}");
+    entry.residency.append(&mut text);
     let Some(matrix) = entry.matrix else {
         text.push_str("\r\n    D3D12 video decode queries unavailable");
         return text;
@@ -603,6 +610,7 @@ mod tests {
                 level: Some("12_2"),
                 node_count: 2,
                 memory: MemoryArchitecture::from_flags(uma, coherent),
+                residency: residency::Outcome::Skipped("DXGI local budget unavailable"),
                 matrix: None,
             }));
             let line = format!("D3D12 memory architecture • node 0 • 2 total • {description}");

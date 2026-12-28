@@ -20,6 +20,7 @@ from appearance_live import (
 from chrome_icon_probe import verify_chrome_icons
 from frame_motion_samples import classify_transition, solid_color
 from isolated_checks import check_desktop
+from keyboard_nav import GuiThreadInfo
 from monitor_dpi_live import PER_MONITOR_V2, read_viewport, reference_dpis
 from monitor_window_states import SC_MAXIMIZE, check_window_states
 from msaa_live import ROLE_MENU_BUTTON, client_for
@@ -410,6 +411,11 @@ class FrameProbe:
             phase = "after sizing" if settled else "during sizing"
             return self.smoke.wait(f"frame and EDIT at Windows reference DPI {expected_dpi} {phase}", observe)
 
+        if check_viewport:
+            result["initial_layout"] = sample(origin, result, settled=True)
+            with measure_address_dpi(self) as read_font:
+                result["initial_layout"]["address_font"] = read_font()
+
         def move_and_read(monitor, row, bounds):
             nonlocal previous_viewport
             previous_dpi = self.title.dpi
@@ -471,15 +477,19 @@ class FrameProbe:
             if check_secondary:
                 transition["chrome_icons"] = {"status": "unverified", "reason": transition["reason"]}
 
-    def motion(self):
+    def motion(self, *, pointer=None):
         user = self.isolated.user
         prefs = windows_appearance(user)
         query = bind(user, "SystemParametersInfoW", w.BOOL, w.UINT, w.UINT, w.LPVOID, w.UINT)
         enabled = w.BOOL()
         observed = query(SPI_GETCLIENTAREAANIMATION, 0, ctypes.byref(enabled), 0)
-        result = self.report["motion"] = {"status": "unverified", "high_contrast": prefs["contrast"],
-                                         "os_client_animation": bool(enabled.value) if observed else None,
-                                         "input": "Owned-window messages on a non-input desktop"}
+        result = self.report["motion"] = {
+            "status": "unverified",
+            "high_contrast": prefs["contrast"],
+            "os_client_animation": bool(enabled.value) if observed else None,
+            "input": "Windows pointer movement on hosted foreground frame" if pointer else
+                     "Owned-window messages on a non-input desktop",
+        }
         if not observed:
             result["reason"] = "Windows did not report the client-area animation preference"
             return
@@ -488,56 +498,94 @@ class FrameProbe:
 
         title = self.title
         px = title.px
-        client_x, client_y = title.screen_point(0, 0)
-        window_x, window_y, _, _ = title.bounds(self.frame)
-        offset_x, offset_y = client_x - window_x, client_y - window_y
         state = self.smoke.wait("stable native frame and address geometry", self.state)
+        client_x, client_y = title.screen_point(0, 0)
+        offset_x, offset_y = state["client_origin_in_capture"]
         edit = state["address_edit_in_client"]
         address_x = edit["left"] + edit["width"] // 2
         address_y = edit["top"] + edit["height"] // 2
         edit_point = packed_point(address_x, address_y)
-        drag_gap = title.caption_gap()[0]
-        unfocus_point = packed_point(drag_gap[0] - client_x, drag_gap[1] - client_y)
+        address_screen = title.screen_point(address_x, address_y)
+        gap_x, gap_y = state["caption_gap_in_capture"]
+        unfocus_point = packed_point(gap_x - offset_x, gap_y - offset_y)
 
-        def focus_address():
-            self.command(WM_LBUTTONDOWN, 1, edit_point)
-            self.command(WM_LBUTTONUP, 0, edit_point)
+        def click(point):
+            self.command(WM_LBUTTONDOWN, 1, point)
+            self.command(WM_LBUTTONUP, 0, point)
+
+        def focus_target():
+            info = GuiThreadInfo(size=ctypes.sizeof(GuiThreadInfo))
+            if not self.isolated.gui(self.thread, ctypes.byref(info)):
+                raise win_error("GetGUIThreadInfo for owned Astra frame")
+            return None if info.capture or info.menu_owner or info.move_size else info.focus
 
         def focused():
-            return self.isolated.active_edit(self.thread, self.frame, self.edit)
+            target = focus_target()
+            if target not in (self.frame, self.edit):
+                raise SmokeFailure("Native focus is outside the expected chrome targets")
+            return target == self.edit
 
-        def focus_reset():
-            self.command(WM_LBUTTONDOWN, 1, unfocus_point)
-            self.command(WM_LBUTTONUP, 0, unfocus_point)
-
-        def leave_menu():
-            self.command(WM_MOUSELEAVE)
-
-        toolbar_button_height = px(34)  # The fresh regular-density profile.
+        # Use the menu's accessible bounds to locate its painted background
+        # and the toolbar's top edge at the current DPI.
+        border_y = address_y - px(34) // 2 - px(1)
+        live_sample = (lambda points: pointer.sample_colors(self, points)) if pointer else None
         try:
             with client_for(self.smoke, self.frame) as client:
                 menu = client.find(client.children(), "Astra menu", ROLE_MENU_BUTTON, prefix=True)
                 left, top, width, height = client.location(menu)
             if height not in (px(30), px(34)) or width < px(20):
-                raise SmokeFailure(f"Unexpected menu bounds {width} × {height} pixels")
-            toolbar_button_height = height
+                raise SmokeFailure(f"Unexpected menu bounds {width} by {height} pixels")
+            border_y = top - client_y - (px(1) if height == px(34) else 0)
             hover_x, hover_y = left + width // 2, top + height // 2
-            title.expect_hit("Astra menu client target", (hover_x, hover_y), HTCLIENT)
+            hover_screen = (hover_x, hover_y)
+            title.expect_hit("Astra menu client target", hover_screen, HTCLIENT)
             hover_point = packed_point(hover_x - client_x, hover_y - client_y)
-            # The middle of the left edge clears the rounded corners and the glyph.
-            menu_strip = [(left + px(5) - client_x, hover_y + px(i) - client_y) for i in range(-2, 3)]
-            self.measure_motion(result, "menu_hover", menu_strip,
-                                lambda: self.command(WM_MOUSEMOVE, 0, hover_point), leave_menu,
-                                (offset_x, offset_y), reduced)
+            # The middle of either side clears the rounded corners and glyph.
+            menu_strips = [
+                [(column - client_x, hover_y + px(i) - client_y) for i in range(-2, 3)]
+                for column in (left + width // 6, left + width - 1 - width // 6)
+            ]
+
+            def enter_menu():
+                if pointer:
+                    pointer.move_over(self, hover_screen, self.frame)
+                else:
+                    self.command(WM_MOUSEMOVE, 0, hover_point)
+
+            def leave_menu():
+                if pointer:
+                    pointer.move_over(self, address_screen, self.edit)
+                else:
+                    self.command(WM_MOUSELEAVE)
+
+            def over_menu():
+                point = pointer.target_point(self)
+                if point not in (hover_screen, address_screen):
+                    raise SmokeFailure("The Windows pointer left the two owned chrome targets")
+                return point == hover_screen
+
+            try:
+                self.measure_motion(result, "menu_hover", menu_strips, enter_menu, leave_menu,
+                                    (offset_x, offset_y), reduced,
+                                    active=over_menu if pointer else None, live_sample=live_sample)
+            finally:
+                leave_menu()
         except (OSError, SmokeFailure) as error:
-            result["menu_hover"] = {"status": "unverified", "reason": str(error)}
-        finally:
-            leave_menu()
-        pad = px(1) if toolbar_button_height == px(34) else 0
-        border_y = address_y - toolbar_button_height // 2 - pad
-        address_strip = [(address_x + px(i), border_y) for i in range(-2, 3)]
-        self.measure_motion(result, "address_focus", address_strip, focus_address, focus_reset,
-                            (offset_x, offset_y), reduced, active=focused)
+            result.setdefault("menu_hover", {"status": "unverified"}).update(
+                status="unverified", reason=str(error),
+            )
+
+        # Account for fractional-scale rounding and address stroke alignment.
+        # Every row is verified independently across the complete in/out cycle.
+        address_strips = [
+            [(address_x + px(i), y) for i in range(-2, 3)]
+            for y in range(border_y - 2, border_y + 3)
+        ]
+        click(edit_point)
+        self.smoke.wait("native address focus before timing", lambda: focus_target() == self.edit)
+        self.measure_motion(result, "address_focus", address_strips,
+                            lambda: click(edit_point), lambda: click(unfocus_point),
+                            (offset_x, offset_y), reduced, active=focused, live_sample=live_sample)
         after = w.BOOL()
         stable = (
             query(SPI_GETCLIENTAREAANIMATION, 0, ctypes.byref(after), 0)
@@ -549,18 +597,28 @@ class FrameProbe:
         elif all(result[name]["status"] == "verified" for name in ("menu_hover", "address_focus")):
             result["status"] = "verified"
 
-    def measure_motion(self, result, name, strip, enter, leave, offset, reduced, *, active=None):
-        points = [(x + offset[0], y + offset[1]) for x, y in strip]
-        entry = result[name] = {"status": "unverified", "capture_points_px": points, "attempts": []}
-        for flags in (PW_RENDERFULLCONTENT, 0):
+    def measure_motion(self, result, name, strips, enter, leave, offset, reduced, *, active=None, live_sample=None):
+        points = [[(x + offset[0], y + offset[1]) for x, y in strip] for strip in strips]
+        capture_height = 1 + max(y for strip in points for _, y in strip)
+        entry = result[name] = {
+            "status": "unverified",
+            "capture_source": "foreground screen pixels" if live_sample else "owned PrintWindow",
+            "capture_strips_px": points,
+            "attempts": [],
+        }
+        capture_flags = (None, None, None) if live_sample else (PW_RENDERFULLCONTENT, 0, PW_RENDERFULLCONTENT)
+        for flags in capture_flags:
             attempt = {"flags": flags}
             entry["attempts"].append(attempt)
 
             def sample():
-                image = self.browser.capture(self.frame, flags, top_height=1 + max(y for _, y in points))
-                if not all(0 <= x < image.width and 0 <= y < image.height for x, y in points):
-                    raise SmokeFailure(f"{name} sampling strip fell outside the frame capture")
-                return solid_color([pixel(image, x, y) for x, y in points])
+                if live_sample:
+                    return live_sample(points)
+                image = self.browser.capture(self.frame, flags, top_height=capture_height)
+                if not all(0 <= x < image.width and 0 <= y < image.height
+                           for strip in points for x, y in strip):
+                    raise SmokeFailure(f"{name} sampling strips fell outside the frame capture")
+                return [solid_color([pixel(image, x, y) for x, y in strip]) for strip in points]
 
             def trace(action, expected_active):
                 started_active = bool(active()) if active is not None else None
@@ -568,16 +626,21 @@ class FrameProbe:
                 began = time.perf_counter()
                 action()
                 samples = []
-                while len(samples) < 12 and time.perf_counter() - began < 0.12:
-                    rgb = sample()
-                    samples.append([round(1000 * (time.perf_counter() - began), 2), rgb])
-                    time.sleep(0.008)
-                time.sleep(0.15)
+                # Astra's chrome fade lasts 100 ms. Poll through the endpoint
+                # with enough slack to tolerate one delayed capture.
+                while len(samples) < 30:
+                    colors = sample()
+                    elapsed = 1000 * (time.perf_counter() - began)
+                    samples.append([round(elapsed, 2), colors])
+                    if elapsed >= 150:
+                        break
+                    time.sleep(0.006)
                 endpoints = [sample(), sample()]
-                evidence = classify_transition(baselines, samples, endpoints, reduced=reduced)
-                if active is not None and (started_active == expected_active or bool(active()) != expected_active):
-                    evidence["reason"] = "The native address edit did not change to the requested focus state"
-                return {"baselines": baselines, "samples": samples, "endpoints": endpoints, **evidence}
+                ended_active = bool(active()) if active is not None else None
+                if active is not None and (started_active == expected_active or ended_active != expected_active):
+                    raise SmokeFailure(f"{name} did not change to the requested native input state")
+                return {"baselines": baselines, "samples": samples, "endpoints": endpoints,
+                        "active_before": started_active, "active_after": ended_active}
 
             try:
                 leave()
@@ -587,12 +650,29 @@ class FrameProbe:
             except (OSError, SmokeFailure) as error:
                 attempt["error"] = str(error)
                 continue
+
+            def classify(row, index):
+                baselines = [colors[index] for colors in row["baselines"]]
+                samples = [(stamp, colors[index]) for stamp, colors in row["samples"]]
+                endpoints = [colors[index] for colors in row["endpoints"]]
+                observation = classify_transition(baselines, samples, endpoints, reduced=reduced)
+                if "reason" not in observation and samples[-1][1] != endpoints[0]:
+                    return {"reason": "The sampled paint did not reach its settled endpoint"}
+                return observation
+
             gain, loss = attempt["enter"], attempt["leave"]
-            if "reason" not in gain and "reason" not in loss:
-                if gain["baselines"] == loss["endpoints"] and gain["endpoints"] == loss["baselines"]:
-                    entry["status"] = "verified"
+            classifications = attempt["classifications"] = []
+            for index in range(len(points)):
+                enters = classify(gain, index)
+                leaves = classify(loss, index)
+                repeatable = (
+                    gain["baselines"][0][index] == loss["endpoints"][0][index]
+                    and gain["endpoints"][0][index] == loss["baselines"][0][index]
+                )
+                classifications.append({"enter": enters, "leave": leaves, "repeatable": repeatable})
+                if repeatable and "reason" not in enters and "reason" not in leaves:
+                    entry.update(status="verified", verified_strip=index, verified_attempt=len(entry["attempts"]) - 1)
                     return
-                attempt["error"] = "Entry and exit did not return to the same two settled colors"
 
 
 def exercise(smoke, isolated, report, *, dpi_only):

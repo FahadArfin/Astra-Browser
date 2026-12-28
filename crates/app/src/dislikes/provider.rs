@@ -78,6 +78,7 @@ pub(super) fn fetch(video: VideoId) -> Reply {
         return Err(network_error().into());
     }
     session.set_option(WINHTTP_OPTION_CONNECT_RETRIES, 1)?;
+    session.set_option(WINHTTP_OPTION_MAX_RESPONSE_HEADER_SIZE, 16 * 1024)?;
     session.set_option(
         WINHTTP_OPTION_DISABLE_PROXY_AUTH_SCHEMES,
         WINHTTP_PROXY_DISABLE_SCHEME_BASIC
@@ -116,8 +117,6 @@ pub(super) fn fetch(video: VideoId) -> Reply {
         WINHTTP_OPTION_AUTOLOGON_POLICY,
         WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH,
     )?;
-    request.set_option(WINHTTP_OPTION_MAX_RESPONSE_HEADER_SIZE, 16 * 1024)?;
-
     if started.elapsed() >= REQUEST_BUDGET {
         return Err(TIMED_OUT.into());
     }
@@ -136,6 +135,9 @@ pub(super) fn fetch(video: VideoId) -> Reply {
     match status_code(&request)? {
         200 => read_estimate(&request, video, started),
         204 | 404 | 410 => Ok(EstimateOutcome::NoEstimate),
+        407 => {
+            Err("The network proxy requires authentication to reach Return YouTube Dislike.".into())
+        }
         429 => Err(Failure::RetryAfter(
             retry_delay(&request)
                 .unwrap_or_default()

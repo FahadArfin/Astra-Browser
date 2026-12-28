@@ -1,6 +1,6 @@
 [package]
 name = "astra"
-version = "0.1.18"
+version = "0.1.19"
 edition = "2021"
 
 [dependencies]
@@ -8,7 +8,7 @@ serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 url.workspace = true
 model.workspace = true
-windows-sys = { workspace = true, features = ["Win32_System_Time"] }
+windows-sys = { workspace = true, features = ["Win32_Security_Authorization", "Win32_Security_Isolation", "Win32_System_Time"] }
 windows = {workspace = true, features = ["Win32_Graphics_Direct2D", "Win32_Graphics_Direct2D_Common", "Win32_Graphics_DirectWrite"]}
 windows-core = "=0.61.2"
 webview2-com.workspace = true

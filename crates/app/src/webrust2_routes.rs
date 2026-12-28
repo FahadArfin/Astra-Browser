@@ -10,6 +10,7 @@ use std::ffi::{OsStr, OsString};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Engine {
     Mse,
+    MseSandboxed,
     Gecko,
 }
 
@@ -17,6 +18,7 @@ impl Engine {
     fn from_flag(flag: &OsStr) -> Option<Self> {
         match flag.to_str()? {
             "--webrust2-mse" => Some(Self::Mse),
+            "--webrust2-mse-sandboxed" => Some(Self::MseSandboxed),
             "--webrust2-gecko" => Some(Self::Gecko),
             _ => None,
         }
@@ -25,6 +27,7 @@ impl Engine {
     fn title(self) -> &'static str {
         match self {
             Self::Mse => "WebRust2 · Servo MSE",
+            Self::MseSandboxed => "WebRust2 · Servo MSE in AppContainer",
             Self::Gecko => "WebRust2 · Firefox Gecko",
         }
     }
@@ -32,6 +35,7 @@ impl Engine {
     fn guidance(self) -> &'static str {
         match self {
             Self::Mse => "Paste a public YouTube or Twitch link to play without loading a browser tab. Other public HTTPS pages open directly in Servo.",
+            Self::MseSandboxed => "Use a public HTTPS page or a direct public YouTube video link.",
             Self::Gecko => "Use a direct YouTube video, Twitch channel or Twitch video URL without extra parameters.",
         }
     }
@@ -78,7 +82,7 @@ impl Request {
     }
 }
 
-const USAGE: &str = "Use --webrust2-mse URL or --webrust2-gecko URL with no other options.";
+const USAGE: &str = "Use --webrust2-mse URL, --webrust2-mse-sandboxed URL, or --webrust2-gecko URL with no other options.";
 
 fn parse(mut args: impl Iterator<Item = OsString>) -> Option<Result<Request, String>> {
     let first = args.next()?;

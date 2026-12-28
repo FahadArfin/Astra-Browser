@@ -27,7 +27,8 @@ DC_HASDEFID = 0x534B
 CREDENTIAL_STORAGE = "Password storage and Windows Credential Manager"
 PASSWORD_TOOLS = "Passwords and autofill"
 PASSWORD_STATUS = "Built-in password and autofill status"
-PASSWORD_OFF = "Built-in password saving and general autofill are off for this profile."
+PASSWORD_OFF = "WebView2 password autosave and general autofill are off for this profile."
+EXISTING_PASSWORDS = "WebView2 can still autofill previously saved passwords when password autosave is off."
 QUERY = "fixture-query="
 FRAGMENT = "#fixture-fragment"
 PROBES = {
@@ -279,6 +280,8 @@ class OriginRun(FeatureRun):
         dialog = self.dialog(PASSWORD_STATUS)
         content = self.detail(dialog)
         require(content.startswith(expected_status)
+                and EXISTING_PASSWORDS in content
+                and "Select Remove saved WebView2 passwords in Passwords and autofill" in content
                 and "no built-in password vault" in content
                 and "depending on WebView2 compatibility" in content,
                 "Profile password status overstated credential storage or autofill support")
@@ -293,6 +296,7 @@ class OriginRun(FeatureRun):
         require(bool(lines) and lines[0] == PASSWORD_OFF,
                 "The credential manager handoff did not confirm the WebView2 preferences are off")
         require("Windows account across apps and profiles" in " ".join(lines)
+                and EXISTING_PASSWORDS in lines
                 and lines[-1] == "Open Windows Credential Manager?",
                 "The handoff prompt did not identify the Windows account scope")
         require(self.scalar(dialog, DM_GETDEFID) == ((DC_HASDEFID << 16) | IDCANCEL),

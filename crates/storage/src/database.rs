@@ -7,6 +7,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
+mod download_sources;
+pub use download_sources::{DownloadSource, MAX_DOWNLOAD_SOURCES};
+
 pub(crate) type Published = Arc<Mutex<Weak<Snapshot>>>;
 
 pub(crate) const LIVE_FILE: &str = "session.sqlite3";

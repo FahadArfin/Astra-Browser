@@ -1,0 +1,299 @@
+"""Exercise Astra with portable NVDA on the opt-in Windows desktop job."""
+
+from contextlib import contextmanager
+import ctypes
+from ctypes import wintypes as w
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sys
+import tempfile
+import time
+from types import SimpleNamespace
+from urllib.request import urlopen
+
+from address_ops_live import job_exit_code, launch_desktop_job
+from keyboard_nav import GuiThreadInfo, VK_F6, VK_HOME, VK_SPACE, VK_TAB
+from smoke import (
+    Smoke, SmokeFailure, VK_CONTROL, VK_RETURN, VK_SHIFT, bind, loopback_fixture, win_error,
+)
+from wheel_live import MouseInput
+
+
+REPOSITORY = "FahadArfin/Astra-Browser"
+WORKFLOW_REF = f"{REPOSITORY}/.github/workflows/windows-desktop.yml@refs/heads/main"
+NVDA_VERSION = "2026.3.3"
+# https://www.nvaccess.org/post/nvda-2026-3-3/
+NVDA_DIGEST = "30825468ff67afa161c7be0ba28560faa5a93a16a99f7e374a0f966612aeeb8e"
+NVDA_URL = f"https://download.nvaccess.org/releases/{NVDA_VERSION}/nvda_{NVDA_VERSION}.exe"
+NVDA_CONFIG = """schemaVersion = 25
+[general]
+saveConfigurationOnExit = False
+showWelcomeDialogAtStartup = False
+preventDisplayTurningOff = False
+[speech]
+synth = silence
+[mouse]
+enableMouseTracking = False
+[keyboard]
+NVDAModifierKeys = 4
+speakTypedCharacters = 0
+[virtualBuffers]
+autoSayAllOnPageLoad = False
+[update]
+autoCheck = False
+startupNotification = False
+askedAllowUsageStats = True
+allowUsageStats = False
+"""
+SPEECH = re.compile(r"^Speaking (\[.*\])$", re.MULTILINE)
+INPUT_KEYBOARD = 1
+KEYEVENTF_EXTENDEDKEY = 1
+KEYEVENTF_KEYUP = 2
+VK_INSERT = 0x2D
+
+
+def candidate():
+    env = os.environ
+    expected = {
+        "ASTRA_DESKTOP_SCOPE": "screen-reader",
+        "GITHUB_ACTIONS": "true",
+        "GITHUB_EVENT_NAME": "workflow_dispatch",
+        "GITHUB_JOB": "desktop",
+        "GITHUB_REF": "refs/heads/main",
+        "GITHUB_REPOSITORY": REPOSITORY,
+        "GITHUB_WORKFLOW_REF": WORKFLOW_REF,
+        "RUNNER_ENVIRONMENT": "github-hosted",
+        "RUNNER_OS": "Windows",
+        "RUNNER_ARCH": "X64",
+        "ImageOS": "win22",
+    }
+    root = Path(__file__).resolve().parents[1]
+    if (os.name != "nt" or ctypes.sizeof(ctypes.c_void_p) != 8
+            or any(env.get(key) != value for key, value in expected.items())
+            or not re.fullmatch(r"[1-9][0-9]{0,17}", env.get("GITHUB_RUN_ID", ""))
+            or not re.fullmatch(r"[0-9a-f]{40}", env.get("GITHUB_SHA", ""))
+            or env.get("GITHUB_WORKFLOW_SHA") != env["GITHUB_SHA"]
+            or any(key in env for key in ("ASTRA_DIAGNOSTIC_DESKTOP", "ASTRA_ADDRESS_TEST_STATION",
+                                          "ASTRA_ADDRESS_TEST_PROFILE"))
+            or not env.get("GITHUB_WORKSPACE") or root != Path.cwd().resolve()
+            or root != Path(env["GITHUB_WORKSPACE"]).resolve()):
+        raise SystemExit("Screen-reader verification requires the opt-in GitHub-hosted Windows job")
+    version = sys.getwindowsversion()
+    if version.platform_version[2] != 20348 or version.product_type != 3:
+        raise SystemExit("Screen-reader verification requires the Windows Server 2022 image")
+    exe = root / "candidate/astra.exe"
+    if not exe.is_file() or exe.resolve() != exe:
+        raise SystemExit("Screen-reader verification requires the extracted exact candidate")
+    with exe.open("rb") as binary:
+        digest = hashlib.file_digest(binary, "sha256").hexdigest()
+    if digest != env.get("ASTRA_BUILD_SHA256"):
+        raise SystemExit("The candidate changed after artifact verification")
+    return exe, digest
+
+
+class KeyInput(ctypes.Structure):
+    _fields_ = [("key", w.WORD), ("scan", w.WORD), ("flags", w.DWORD),
+                ("time", w.DWORD), ("extra", ctypes.c_size_t)]
+
+
+class InputData(ctypes.Union):
+    _fields_ = [("key", KeyInput), ("mouse", MouseInput)]
+
+
+class Input(ctypes.Structure):
+    _fields_ = [("kind", w.DWORD), ("data", InputData)]
+
+
+def key_event(key, flags=0):
+    if key in (VK_HOME, VK_INSERT):
+        flags |= KEYEVENTF_EXTENDEDKEY
+    return Input(INPUT_KEYBOARD, InputData(key=KeyInput(key, 0, flags)))
+
+
+class Keyboard:
+    def __init__(self, smoke, frame, user):
+        self.browser = smoke.browser
+        self.frame = frame
+        self.foreground = bind(user, "GetForegroundWindow", w.HWND)
+        self.activate = bind(user, "SetForegroundWindow", w.BOOL, w.HWND)
+        self.gui_info = bind(user, "GetGUIThreadInfo", w.BOOL, w.DWORD, ctypes.POINTER(GuiThreadInfo))
+        self.is_child = bind(user, "IsChild", w.BOOL, w.HWND, w.HWND)
+        self.send = bind(user, "SendInput", w.UINT, w.UINT, ctypes.POINTER(Input), ctypes.c_int)
+
+    def focus(self):
+        info = GuiThreadInfo(size=ctypes.sizeof(GuiThreadInfo))
+        if not self.gui_info(0, ctypes.byref(info)):
+            raise win_error("GetGUIThreadInfo")
+        return info.focus if info.active == self.frame else None
+
+    def key(self, key, *modifiers):
+        self.browser.require_owned(self.frame)
+        if self.foreground() != self.frame:
+            raise SmokeFailure("Astra lost the foreground before a screen-reader keystroke")
+        keys = (*modifiers, key)
+        presses = [key_event(vk) for vk in keys]
+        releases = [key_event(vk, KEYEVENTF_KEYUP) for vk in reversed(keys)]
+        events = (Input * (len(presses) + len(releases)))(*presses, *releases)
+        if self.send(len(events), events, ctypes.sizeof(Input)) != len(events):
+            raise win_error("SendInput keyboard")
+
+
+def read_log(path):
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except FileNotFoundError:
+        return ""
+
+
+@contextmanager
+def nvda(directory, user):
+    import winreg
+
+    find_window = bind(user, "FindWindowW", w.HWND, w.LPCWSTR, w.LPCWSTR)
+    if find_window("wxWindowClassNR", "NVDA"):
+        raise SmokeFailure("The hosted desktop already has NVDA running")
+    # Registered NVDA can notify Ease of Access via a per-user registry write.
+    registry_key = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Accessibility\ATs\nvda_nvda_v1"
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, registry_key, 0,
+                           winreg.KEY_READ | winreg.KEY_WOW64_64KEY):
+            raise SmokeFailure("The hosted desktop already has NVDA registered with Windows")
+    except FileNotFoundError:
+        pass
+    launcher = directory / "nvda-launcher.exe"
+    with urlopen(NVDA_URL, timeout=30) as response, launcher.open("wb") as download:
+        shutil.copyfileobj(response, download)
+    with launcher.open("rb") as binary:
+        if hashlib.file_digest(binary, "sha256").hexdigest() != NVDA_DIGEST:
+            raise SmokeFailure("The NV Access launcher checksum did not match")
+
+    portable = directory / "nvda"
+    config = directory / "nvda-config"
+    config.mkdir()
+    (config / "nvda.ini").write_text(NVDA_CONFIG, encoding="utf-8")
+    env = {**os.environ, "TEMP": str(directory), "TMP": str(directory)}
+    shared = ["--minimal", "--no-sr-flag", "--disable-addons", "--lang=en", "-c", str(config)]
+    setup = [str(launcher), *shared, "--create-portable-silent", "--portable-path", str(portable),
+             "-f", str(directory / "nvda-setup.log")]
+    with launch_desktop_job(setup, env, None) as process:
+        result = job_exit_code(process, 60000)
+        if result != 0 or not (portable / "nvda.exe").is_file():
+            raise SmokeFailure(f"Portable NVDA setup failed or timed out (exit {result})")
+    log = directory / "nvda.log"
+    command = [str(portable / "nvda.exe"), *shared, "-l", "12", "-f", str(log)]
+    with launch_desktop_job(command, env, None) as process:
+        yield process, log
+
+
+def exercise(smoke, process, log, user, evidence):
+    smoke.start(restore=False)
+    frame, = smoke.wait("one Astra window", lambda: smoke.window_count(1))
+    smoke.blank_tab(frame)
+
+    def initialized():
+        if job_exit_code(process, 0) is not None:
+            raise SmokeFailure("Portable NVDA exited during startup")
+        transcript = read_log(log)
+        return ("NVDA initialized" in transcript and f"Starting NVDA version {NVDA_VERSION}" in transcript
+                and "Loaded synthDriver silence" in transcript)
+
+    smoke.wait(f"NVDA {NVDA_VERSION} to initialize", initialized)
+    keyboard = Keyboard(smoke, frame, user)
+    if keyboard.foreground() != frame:
+        keyboard.activate(frame)
+    smoke.wait("Astra to own foreground input", lambda: keyboard.foreground() == frame)
+    address = smoke.browser.address(frame)
+
+    def matching_speech(mark, words):
+        if job_exit_code(process, 0) is not None:
+            raise SmokeFailure("NVDA exited before the screen-reader checks completed")
+        required = tuple(repr(word).casefold() for word in words)
+        return next((line for line in SPEECH.findall(read_log(log)[mark:])
+                     if all(word in line.casefold() for word in required)), None)
+
+    def speech_since(mark, label, *words):
+        evidence[label] = smoke.wait(f"NVDA to announce {' / '.join(words)} after {label}",
+                                     lambda: matching_speech(mark, words))
+
+    def announce(label, key, *modifiers, words):
+        mark = len(read_log(log))
+        keyboard.key(key, *modifiers)
+        speech_since(mark, label, *words)
+
+    # Set up the fixture in the owned address edit without using the system clipboard.
+    smoke.navigate(frame, "one")
+    announce("address_edit", ord("L"), VK_CONTROL, words=("Address and search bar", "edit"))
+    smoke.wait("keyboard focus in the native address edit", lambda: keyboard.focus() == address)
+    announce("site_information", VK_TAB, VK_SHIFT, words=("Site information", "button"))
+    announce("return_to_address", VK_TAB, words=("Address and search bar", "edit"))
+    announce("first_painted_tab", VK_F6, words=("Astra Fixture One", "tab"))
+
+    announce("new_tab_address", ord("T"), VK_CONTROL, words=("Address and search bar", "edit"))
+    smoke.blank_tab(frame)
+    smoke.navigate(frame, "two")
+    keyboard.key(ord("L"), VK_CONTROL)
+    smoke.wait("address focus in the second tab", lambda: keyboard.focus() == address)
+    announce("second_painted_tab", VK_F6, words=("Astra Fixture Two", "tab"))
+    announce("focus_first_without_switching", VK_HOME, words=("Astra Fixture One", "tab"))
+    if not smoke.has_page(frame, "two"):
+        raise SmokeFailure("Moving tab focus unexpectedly changed the selected document")
+
+    keyboard.key(VK_SPACE)
+    smoke.page(frame, "one")
+    if keyboard.focus() != frame:
+        raise SmokeFailure("Selecting a focused tab moved keyboard focus out of the tab strip")
+    # Extended Insert+Tab asks NVDA itself to report its current focus object.
+    announce("focus_after_tab_activation", VK_TAB, VK_INSERT, words=("Astra Fixture One", "tab"))
+
+    mark = len(read_log(log))
+    keyboard.key(VK_F6)
+    smoke.wait("keyboard focus to enter the selected WebView",
+               lambda: (focused := keyboard.focus()) != address and keyboard.is_child(frame, focused))
+    # Some WebView2 versions report the first focusable target at entry.
+    link = ("Open fixture two", "link")
+    deadline = time.monotonic() + 0.75
+    while time.monotonic() < deadline and not matching_speech(mark, link):
+        time.sleep(0.05)
+    if not matching_speech(mark, link):
+        keyboard.key(VK_TAB)
+    speech_since(mark, "webview_link", *link)
+    before = smoke.server.beacons("two")
+    keyboard.key(VK_RETURN)
+    smoke.page(frame, "two", before)
+
+
+def main():
+    exe, digest = candidate()
+    output = Path("out/desktop/screen-reader").resolve()
+    output.mkdir(parents=True, exist_ok=False)
+    user = ctypes.WinDLL("user32.dll", use_last_error=True)
+    report = {
+        "sha256": digest, "commit": os.environ["GITHUB_SHA"], "scope": "hosted-nvda",
+        "nvda_version": NVDA_VERSION, "nvda_launcher_sha256": NVDA_DIGEST,
+        "status": "failed", "speech": {},
+    }
+    try:
+        with tempfile.TemporaryDirectory(prefix="astra-nvda-") as directory, loopback_fixture() as server:
+            temp = Path(directory).resolve()
+            smoke = Smoke(SimpleNamespace(exe=exe, out=temp, timeout=12), temp / "astra-profile", server)
+            with nvda(temp, user) as (process, log):
+                try:
+                    exercise(smoke, process, log, user, report["speech"])
+                finally:
+                    if smoke.browser:
+                        smoke.browser.cleanup()
+        report.update(status="passed", link_navigation=True, retained_tab_focus=True)
+    except (OSError, RuntimeError, ValueError) as error:
+        report["failure"] = str(error)
+    finally:
+        (output / "results.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        print(json.dumps(report), flush=True)
+    return int(report["status"] != "passed")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

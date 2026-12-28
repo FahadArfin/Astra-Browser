@@ -1,4 +1,7 @@
+mod frankerfacez_chat;
 mod window;
+
+pub(crate) use frankerfacez_chat::Chat as FrankerFaceZChat;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -624,10 +627,15 @@ pub(crate) enum ActionScope {
     PasswordManagers,
 }
 
+pub(crate) struct Context<'a> {
+    pub(crate) core: &'a ICoreWebView2,
+    pub(crate) frankerfacez_chat: Option<FrankerFaceZChat>,
+}
+
 pub(crate) fn show(
     hwnd: HWND,
     entry: EntryPoint,
-    core: &ICoreWebView2,
+    context: Context<'_>,
     inventory: &[String],
     post: Post,
     open_url: OpenUrl,
@@ -649,7 +657,8 @@ pub(crate) fn show(
     });
     let manager = Rc::new(Manager {
         hwnd,
-        core: core.clone(),
+        core: context.core.clone(),
+        frankerfacez_chat: context.frankerfacez_chat,
         inventory: inventory.to_vec(),
         post: post.clone(),
         open_url,
@@ -703,6 +712,7 @@ fn reviewed_pages(item: &Item) -> Option<Pages> {
 struct Manager {
     hwnd: HWND,
     core: ICoreWebView2,
+    frankerfacez_chat: Option<FrankerFaceZChat>,
     inventory: Vec<String>,
     post: Post,
     open_url: OpenUrl,
@@ -1022,6 +1032,12 @@ impl Manager {
         if control_center.is_some() {
             choices.push("Open Control Center on Twitch…".into());
         }
+        let copy_chat_emote = self
+            .can_copy_frankerfacez_chat(item)
+            .then_some(choices.len());
+        if copy_chat_emote.is_some() {
+            choices.push(frankerfacez_chat::CHOICE.into());
+        }
         let first_page = choices.len();
         let mut kinds = Vec::with_capacity(2);
         if let Some(pages) = pages {
@@ -1090,6 +1106,10 @@ impl Manager {
                     if self.open_frankerfacez_control_center(&item.id) {
                         return true;
                     }
+                }
+                index if copy_chat_emote == Some(index) => {
+                    self.copy_frankerfacez_chat(item.id.clone());
+                    return true;
                 }
                 index if index >= first_page => {
                     let Some(kind) = kinds.get(index - first_page) else { break };

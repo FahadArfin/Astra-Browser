@@ -6,6 +6,9 @@
     python tests/address_ops_live.py --exe target/release/astra.exe --out out/copy-clean --copy-clean-only
     python tests/address_ops_live.py --exe target/release/astra.exe --out out/spellcheck --spellcheck-only
     python tests/isolated_checks.py --exe target/release/astra.exe --out out/spellcheck spellcheck_live
+
+On the admitted disposable Windows workflow, use --copy-clean-only with
+--hosted-clipboard to verify both native copy commands independently.
 """
 
 import argparse
@@ -23,6 +26,7 @@ import subprocess
 import sys
 import tempfile
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
 from features import FeatureRun, VK_ESCAPE
 from hosted_clipboard import HOSTED_CLIPBOARD, require_hosted_candidate
@@ -207,13 +211,13 @@ class StationProcess:
 
 
 class StationBrowser(Browser):
-    def __init__(self, native, exe, profile, env, isolated, *, hosted=False):
+    def __init__(self, native, exe, profile, env, isolated, *, hosted=False, launch_args=()):
         self.native = native
         self.isolated = isolated
         self.hosted_clipboard = hosted
         station = self.require_clipboard_station()
         command = [str(exe), "--data-dir", str(profile), "--no-first-run",
-                   "--size", "1280x800", "--no-restore"]
+                   "--size", "1280x800", "--no-restore", *launch_args]
         # Set STARTUPINFO.lpDesktop explicitly for Astra too. This avoids
         # relying on inherited desktop handles when a station is named.
         self.process = StationProcess(command, env, f"{station}\\{isolated.desktop}")
@@ -264,7 +268,7 @@ class AddressRun(FeatureRun):
         self.browser.require_owned(child)
         return child
 
-    def menu(self, key, submenu=None, *, owner=None):
+    def menu(self, key, submenu=None, *, owner=None, item=None):
         owner = self.frame if owner is None else owner
         self.browser.post(owner, WM_CONTEXTMENU, owner, -1)
         main = self.wait("owned Astra context menu", self.popup_window)
@@ -272,6 +276,14 @@ class AddressRun(FeatureRun):
         if submenu:
             self.browser.post(main, WM_CHAR, ord(submenu), 1)
             menu = self.wait("Astra Page submenu", lambda: self.popup_window(exclude=main))
+        if item is not None:
+            self.isolated.window_thread(self.browser, menu)
+            handle, labels = self.address_menu_items(menu)
+            assert_equal(labels.count(item), 1, f"Native menu occurrences of {item!r}")
+            item_state = bind(self.isolated.user, "GetMenuState", w.UINT, w.HMENU, w.UINT, w.UINT)
+            state = item_state(handle, labels.index(item), MF_BYPOSITION)
+            if state == 0xFFFFFFFF or state & MF_UNAVAILABLE:
+                raise SmokeFailure(f"The native {item!r} command was unavailable")
         self.browser.post(menu, WM_CHAR, ord(key), 1)
         self.wait("Astra menu to close", lambda: not self.popup_window())
 
@@ -632,37 +644,67 @@ class AddressRun(FeatureRun):
 
     def check_clean_copy_only(self):
         dirty, clean = self.tracked_addresses()
-        before = self.fixture.beacons("two")
-        self.browser.navigate(self.frame, dirty)
-        self.wait("the tracked loopback address to render",
-                  lambda: self.tracked_page_ready(dirty, before))
-        self.check_clean_copy(dirty, clean)
+        # The launch address belongs to the active tab before WebView2 is ready.
+        # The native copy commands only use that tab's URL and the address edit.
+        try:
+            self.wait("the startup tab's tracked loopback URL", lambda: self.address_text() == dirty)
+            self.check_clean_copy(dirty, clean)
+        finally:
+            with self.fixture.lock:
+                self.report.setdefault("L218", {})["startup_fixture"] = {
+                    "document_requests": self.fixture.documents["two"],
+                    "ready_beacons": self.fixture.ready["two"],
+                }
 
     def check_clean_copy(self, dirty, clean):
-        before = self.fixture.beacons("two")
-        title = self.title(self.frame)
+        assert_equal(self.address_text(), dirty, "Tracked URL in the current tab")
+        draft = self.fixture.url("one") + "?utm_medium=fixture&keep=x%2Fy#draft"
+        self.press(ord("L"), VK_CONTROL)
+        thread = self.isolated.window_thread(self.browser, self.frame)
+        self.wait("address edit focus for the unsubmitted draft",
+                  lambda: self.isolated.active_edit(thread, self.frame, self.edit))
+        self.edit_text(draft)
+        assert_equal(self.address_text(), draft, "Address draft before Page menu copy")
         previous_clipboard = self.clipboard_sequence()
-        self.menu("c", submenu="p")  # &Page > Copy &clean link
+        self.menu("c", submenu="p", item="Copy &clean link")
         self.wait(
             "the Page menu to copy a clean link",
             lambda: self.clipboard_sequence() not in (0, previous_clipboard),
         )
-        page_after_copy = self.browser.state(self.frame)
-        assert_equal(page_after_copy, (title, dirty), "Page after Copy clean link")
         self.edit_text("")
         self.clipboard_message(WM_PASTE)
         copied = self.address_text()
         assert_equal(copied, clean, "Native Copy clean link clipboard contents")
-        assert_equal(self.fixture.beacons("two"), before, "Ready beacons after copying the page link")
-        self.report["L218"] = {"page_menu": {"current_address": page_after_copy[1], "clipboard_address": copied}}
-        self.check_copy_clean_draft()
+        evidence = self.report["L218"] = {
+            "page_menu": {"current_address": dirty, "unsubmitted_draft": draft, "clipboard_address": copied},
+        }
+        self.check_copy_clean_draft(draft)
 
-    def check_copy_clean_draft(self):
-        target = self.fixture.url("one")
-        draft = target + "?utm_medium=fixture&keep=x%2Fy#draft"
-        clean = target + "?keep=x%2Fy#draft"
-        title = self.title(self.frame)
-        before = self.fixture.beacons("one")
+        # Escape restores the actual active-tab URL from the browser model.
+        # This also catches a copy command that replaces the tab's URL with the draft or cleaned URL.
+        self.press(ord("L"), VK_CONTROL)
+        self.wait("address edit focus before restoring the tab URL",
+                  lambda: self.isolated.active_edit(thread, self.frame, self.edit))
+        self.browser.key(self.edit, VK_ESCAPE)
+        self.wait("the unchanged active-tab URL after both copies", lambda: self.address_text() == dirty)
+
+        def request_target(url):
+            parsed = urlsplit(url)
+            return parsed.path, parsed.query
+
+        unexpected_targets = {request_target(url) for url in (
+            draft, clean, evidence["draft_address_menu"]["clipboard_address"],
+        )}
+        with self.fixture.lock:
+            unexpected_requests = sum(
+                count for path, count in self.fixture.gets.items() if request_target(path) in unexpected_targets
+            )
+        assert_equal(unexpected_requests, 0, "Requests for the draft or cleaned destination")
+        evidence["restored_tab_address"] = self.address_text()
+        evidence["unexpected_destination_requests"] = unexpected_requests
+
+    def check_copy_clean_draft(self, draft):
+        clean = self.fixture.url("one") + "?keep=x%2Fy#draft"
         self.press(ord("L"), VK_CONTROL)
         thread = self.isolated.window_thread(self.browser, self.frame)
         self.wait(
@@ -674,7 +716,7 @@ class AddressRun(FeatureRun):
         selection = self.scalar(self.edit, EM_GETSEL)
         assert_equal(selection, (5 << 16) | 1, "Selected substring before copying the full address")
         previous_clipboard = self.clipboard_sequence()
-        self.menu("l", owner=self.edit)  # Copy clean &link in the native address edit
+        self.menu("l", owner=self.edit, item="Copy clean &link")
         self.wait(
             "the address menu to copy a clean draft",
             lambda: self.clipboard_sequence() not in (0, previous_clipboard),
@@ -682,13 +724,13 @@ class AddressRun(FeatureRun):
         draft_after_copy = self.address_text()
         assert_equal(draft_after_copy, draft, "Address draft after Copy clean link")
         assert_equal(self.scalar(self.edit, EM_GETSEL), selection, "Address selection after Copy clean link")
-        assert_equal(self.title(self.frame), title, "Page title after Copy clean link")
-        assert_equal(self.fixture.beacons("one"), before, "Ready beacons for the unsubmitted address")
         self.edit_text("")
         self.clipboard_message(WM_PASTE)
         copied = self.address_text()
         assert_equal(copied, clean, "Native Copy clean link clipboard contents for the draft")
-        self.report["L218"]["draft_address_menu"] = {"draft": draft_after_copy, "clipboard_address": copied}
+        self.report["L218"]["draft_address_menu"] = {
+            "draft": draft_after_copy, "clipboard_address": copied, "selection_preserved": True,
+        }
 
     def check_provider(self):
         self.menu("s")  # &Settings
@@ -743,8 +785,14 @@ class AddressRun(FeatureRun):
             f"--proxy-server=http://127.0.0.1:{self.fixture.server_port} --proxy-bypass-list=127.0.0.1"
         )
         if self.args.clipboard_ops:
+            launch_args = ()
+            if self.args.copy_clean_only:
+                launch_args = (self.tracked_addresses()[0],)
+            elif self.args.hosted_clipboard:
+                launch_args = (self.fixture.url("one"),)
             self.browser = StationBrowser(
                 self.native, self.args.exe, self.profile, env, self.isolated, hosted=self.args.hosted_clipboard,
+                launch_args=launch_args,
             )
         else:
             launch_args = ("--no-address-menu-clipboard",) if self.args.spellcheck_only else ()
@@ -759,7 +807,11 @@ class AddressRun(FeatureRun):
             assert_equal(self.class_name(self.edit), "Edit", "Native address control class")
             if self.args.clipboard_ops:
                 self.authorize_clipboard()
-            self.browser.navigate(self.frame, self.fixture.url("one"))
+            if self.args.copy_clean_only:
+                self.check_clean_copy_only()
+                return
+            if not self.args.hosted_clipboard:
+                self.browser.navigate(self.frame, self.fixture.url("one"))
             try:
                 self.wait("the initial loopback page", lambda: self.fixture.beacons("one"))
             except SmokeFailure:
@@ -783,9 +835,6 @@ class AddressRun(FeatureRun):
             if self.args.paste_go_only:
                 self.check_paste_and_go()
                 self.report["L217"]["page_menu"] = self.check_page_paste_and_go()
-                return
-            if self.args.copy_clean_only:
-                self.check_clean_copy_only()
                 return
             if self.args.clipboard_ops:
                 self.check_clipboard()
@@ -889,8 +938,8 @@ def main():
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     args.clipboard_ops = not (args.search_only or args.spellcheck_only)
-    if args.hosted_clipboard and (not args.clipboard_ops or args.paste_go_only or args.copy_clean_only):
-        parser.error("Hosted clipboard requires the complete address fixture or the web clipboard fixture")
+    if args.hosted_clipboard and (not args.clipboard_ops or args.paste_go_only):
+        parser.error("Hosted clipboard requires the full address, clean copy, or web clipboard fixture")
     args.exe, args.out = args.exe.resolve(), args.out.resolve()
     args.timeout = 6
     if sys.platform != "win32" or not args.exe.is_file() or args.exe.name.lower() != "astra.exe":

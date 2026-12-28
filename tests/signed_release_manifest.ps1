@@ -26,7 +26,7 @@ function Expect-Rejection([scriptblock]$Action, [string]$ExpectedMessage) {
 $root = (Resolve-Path -LiteralPath $OutputRoot).ProviderPath
 $dist = Join-Path $root ("signed-release-" + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $dist | Out-Null
-$version = '0.1.18'
+$version = '0.1.19'
 $manifest = Join-Path $dist 'SHA256SUMS'
 $signature = Join-Path $dist 'SHA256SUMS.p7s'
 $rows = foreach ($name in Get-ReleaseFileNames $version) {
@@ -50,6 +50,22 @@ try {
         $pin = Get-ReleaseCertificateFingerprint $certificate
         Write-ReleaseManifestSignature $manifest $signature $certificate
         & $verify -DistDir $dist -Version $version -PublisherCertificateSha256 $pin
+
+        $single = Join-Path $dist 'single-package'
+        New-Item -ItemType Directory -Path $single | Out-Null
+        $portable = "Astra-Browser-$version-win-x64-portable.zip"
+        Copy-Item -LiteralPath @($manifest, $signature, (Join-Path $dist $portable)) -Destination $single
+        & $verify -DistDir $single -Version $version -PublisherCertificateSha256 $pin -FileName $portable
+        Expect-Rejection {
+            & $verify $single $version $pin -FileName "..\$portable"
+        } 'exact release file name'
+        Expect-Rejection {
+            & $verify $single $version ('0' * 64) -FileName $portable
+        } 'trusted publisher fingerprint'
+        [IO.File]::AppendAllText((Join-Path $single $portable), 'Changed')
+        Expect-Rejection {
+            & $verify $single $version $pin -FileName $portable
+        } 'Signed SHA-256 verification failed'
 
         Expect-Rejection { & $verify $dist $version ('0' * 64) } 'trusted publisher fingerprint'
         Expect-Rejection { & $verify $dist '0.1.17' $pin } 'Unexpected or repeated release file'

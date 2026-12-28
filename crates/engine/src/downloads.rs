@@ -1,6 +1,8 @@
 mod continuity;
+mod recovery;
 
 pub use continuity::{controls, refresh, wait_disposition, Control};
+pub use recovery::{has_retry_source, retry_source_url};
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::btree_map::Entry;
@@ -13,7 +15,10 @@ use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
     DownloadStartingEventHandler, NavigationCompletedEventHandler, StateChangedEventHandler,
 };
-use windows::core::{Interface, Result, BOOL};
+use windows::{
+    core::{Error, Interface, Result, BOOL},
+    Win32::Foundation::{E_ACCESSDENIED, E_POINTER},
+};
 
 // Count guards separately across admission and controller lifetimes.
 // The tree releases storage as tabs leave, even after a large burst of downloads.
@@ -98,7 +103,7 @@ impl Warning {
             Self::CancellationFailed => {
                 "Reputation settings unavailable. Cancellation failed. Do not open the file."
             }
-            Self::Malicious => "WebView2 flagged a malicious file. Do not open it.",
+            Self::Malicious => "SmartScreen detected a malicious file. Do not open it.",
             Self::PolicyBlocked => "A security policy blocked the download.",
             Self::SecurityCheckFailed => "The file security check failed. Do not open the file.",
             Self::CertificateProblem => "Download interrupted by a server certificate problem.",
@@ -122,9 +127,15 @@ impl Warning {
     }
 }
 
-pub fn install(core: &ICoreWebView2, id: u64, send: crate::SendEvent) -> Result<()> {
+pub(crate) fn install(
+    core: &ICoreWebView2,
+    id: u64,
+    private: bool,
+    send: crate::SendEvent,
+) -> Result<()> {
     let key = core.as_raw() as usize;
     let registration = OnceCell::new();
+    let retiring = Cell::new(false);
     let core = core.cast::<ICoreWebView2_4>()?;
     let handler = DownloadStartingEventHandler::create(Box::new(move |sender, args| {
         // Native calls below can dispatch callbacks. Protect this admission
@@ -134,13 +145,24 @@ pub fn install(core: &ICoreWebView2, id: u64, send: crate::SendEvent) -> Result<
         // and register the navigation fallback only when tracking is needed.
         let get_registration =
             || registration.get_or_init(|| continuity::Registration::new(key, id));
+        let retire_view = || {
+            // Stop the tab and let the shell retire this controller after the
+            // callback. Later admissions must refuse while retirement is queued.
+            if !retiring.replace(true) {
+                if let Some(view) = sender.as_ref() {
+                    let _ = unsafe { view.Stop() };
+                }
+                send(crate::Event::Failed(id));
+            }
+        };
         let Some(args) = args else {
             let _ = get_registration().transfers().track(admission, None);
             send(crate::Event::DownloadWarning(
                 id,
                 Warning::ControlsUnavailable,
             ));
-            return Err(windows::Win32::Foundation::E_POINTER.into());
+            retire_view();
+            return Err(E_POINTER.into());
         };
         let mut canceled = BOOL::default();
         if unsafe { args.Cancel(&mut canceled) }.is_ok() && canceled.as_bool() {
@@ -151,11 +173,12 @@ pub fn install(core: &ICoreWebView2, id: u64, send: crate::SendEvent) -> Result<
         // Never hide the runtime's UI or change a verdict or destination.
         let required = sender
             .as_ref()
-            .and_then(|core| crate::reputation_checks_required(core).ok());
+            .and_then(|core| crate::reputation_checks_required(core).ok())
+            .filter(|_| !retiring.get());
         let mut unresolved = None;
         let (download, mode, outcome) = if let Some((warning, canceled)) = cancel_without_reputation(
             required,
-            || unsafe { args.SetCancel(true) },
+            || confirm_start_canceled(&args),
             || {
                 let download = unsafe { args.DownloadOperation()? };
                 let canceled = unsafe { download.Cancel() };
@@ -183,7 +206,11 @@ pub fn install(core: &ICoreWebView2, id: u64, send: crate::SendEvent) -> Result<
         let transfers = registration.transfers();
         let observer = download.map(|download| {
             transfers.refresh_at_capacity();
-            Observer::new(download, id, send.clone(), mode)
+            let source = sender
+                .as_ref()
+                .filter(|_| !private && mode.allows_controls())
+                .and_then(|sender| recovery::source_at_start(sender, &download));
+            Observer::new(download, id, send.clone(), mode, source)
         });
         if let Some(operation) = transfers.track(admission, observer) {
             transfers.observe(&operation);
@@ -193,10 +220,25 @@ pub fn install(core: &ICoreWebView2, id: u64, send: crate::SendEvent) -> Result<
         }
 
         // WebView2 handles the destination, reputation checks, and progress UI.
-        outcome
+        outcome.inspect_err(|_| retire_view())
     }));
     let mut token = 0;
     unsafe { core.add_DownloadStarting(&handler, &mut token) }
+}
+
+fn confirm_start_canceled(args: &ICoreWebView2DownloadStartingEventArgs) -> Result<()> {
+    let mut canceled = BOOL::default();
+    unsafe {
+        args.SetCancel(true)?;
+        args.Cancel(&mut canceled)?;
+    }
+    if !canceled.as_bool() {
+        return Err(Error::new(
+            E_ACCESSDENIED,
+            "WebView2 did not retain download cancellation",
+        ));
+    }
+    Ok(())
 }
 
 fn cancel_without_reputation(
@@ -388,6 +430,8 @@ struct Observer {
     send: crate::SendEvent,
     warning: Cell<Option<COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON>>,
     mode: ObservationMode,
+    retry_source: Option<url::Url>,
+    retry_blocked: Cell<bool>,
 }
 
 impl Observer {
@@ -396,6 +440,7 @@ impl Observer {
         id: u64,
         send: crate::SendEvent,
         mode: ObservationMode,
+        retry_source: Option<url::Url>,
     ) -> Self {
         Self {
             download,
@@ -404,6 +449,8 @@ impl Observer {
             send,
             warning: Cell::new(None),
             mode,
+            retry_source,
+            retry_blocked: Cell::new(false),
         }
     }
 }
@@ -492,6 +539,7 @@ impl Observer {
         unsafe { self.download.InterruptReason(&mut reason)? };
         if self.warning.replace(Some(reason)) != Some(reason) {
             if let Some(warning) = security_warning(reason) {
+                self.retry_blocked.set(true);
                 (self.send)(crate::Event::DownloadWarning(self.id, warning));
             }
         }

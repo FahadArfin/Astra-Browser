@@ -2,6 +2,7 @@
 //! documents asynchronously and give the user a chance to keep possible edits.
 use super::*;
 use engine::downloads::CloseReview;
+use storage::DownloadSource;
 pub(super) enum Operation {
     Tab(u64),
     Neighbors(u64, bool),
@@ -16,6 +17,7 @@ pub(crate) enum DownloadDecision {
     Stay,
     CheckAgain,
     Close,
+    SaveSources(Vec<DownloadSource>),
 }
 
 fn downloads_allow_close(hwnd: HWND, reviewed: &CloseReview<'_>) -> bool {
@@ -217,8 +219,11 @@ impl App {
             }
         }
         let reviewed = CloseReview::capture(&affected);
+        let mut retry_sources = None;
         if reviewed.has_pending() {
-            match self.review_closing_downloads(wid, hwnd, &affected)? {
+            let closes_app = matches!(p.op, Operation::Exit | Operation::RestartForUpdate)
+                || (matches!(p.op, Operation::Window) && self.frames.len() == 1);
+            match self.review_closing_downloads(wid, hwnd, &affected, closes_app)? {
                 DownloadDecision::Stay => return Ok(()),
                 DownloadDecision::CheckAgain => {
                     // The modal transfer UI can outlive an entire page load.
@@ -229,6 +234,7 @@ impl App {
                     return self.request_close(wid, p.op);
                 }
                 DownloadDecision::Close => {}
+                DownloadDecision::SaveSources(sources) => retry_sources = Some(sources),
             }
         }
         // The modal warning can deliver a new DownloadStarting event. The
@@ -266,7 +272,7 @@ impl App {
                     return Ok(());
                 }
                 self.apply_exit_scrolls(&p);
-                self.exit_checked(hwnd, restart.is_some(), &reviewed)?;
+                self.exit_checked(hwnd, restart.is_some(), &reviewed, retry_sources)?;
                 if !self.running {
                     self.restart = restart;
                 }
@@ -275,7 +281,7 @@ impl App {
             Operation::Window => {
                 if self.frames.len() == 1 {
                     self.apply_exit_scrolls(&p);
-                    return self.exit_checked(hwnd, false, &reviewed);
+                    return self.exit_checked(hwnd, false, &reviewed, retry_sources);
                 }
                 if let Some(w) = self.state.session.window_mut(wid) {
                     w.bounds = f.bounds().or(w.bounds);
@@ -315,7 +321,7 @@ impl App {
                         let previous = self.state.session.clone();
                         self.apply_exit_scrolls(&p);
                         self.state.session.close_tab(id);
-                        self.exit_checked(hwnd, false, &reviewed)?;
+                        self.exit_checked(hwnd, false, &reviewed, None)?;
                         if self.running {
                             self.state.session = previous;
                             self.dirty = true;
@@ -367,19 +373,53 @@ impl App {
         hwnd: HWND,
         restarting: bool,
         reviewed: &CloseReview<'_>,
+        retry_sources: Option<Vec<DownloadSource>>,
     ) -> Result<(), String> {
+        let preserving_sources = retry_sources.is_some();
+        if let Some(sources) = &retry_sources {
+            if !self.retry_sources_are_current(sources) {
+                dialog::info(
+                    hwnd,
+                    "Download activity changed",
+                    "A saved source is no longer available for a pending download. Review Downloads before trying to close again.",
+                );
+                return Ok(());
+            }
+            if !downloads_allow_close(hwnd, reviewed) {
+                return Ok(());
+            }
+        }
         self.dirty = true;
-        let saved = self.save().and_then(|_| match &self.store {
-            Some(store) if restarting => store.close(),
-            Some(store) => store.flush(),
-            None if restarting => Err("The profile session store is unavailable.".into()),
-            None => Ok(()),
+        let saved = self.save().and_then(|_| {
+            let Some(store) = &self.store else {
+                return if restarting || preserving_sources {
+                    Err("The profile session store is unavailable.".into())
+                } else {
+                    Ok(())
+                };
+            };
+            if let Some(sources) = retry_sources {
+                store.flush()?;
+                store.remember_download_sources(sources)?;
+            }
+            if restarting {
+                store.close()
+            } else if preserving_sources {
+                Ok(())
+            } else {
+                store.flush()
+            }
         });
         if let Err(e) = saved {
             self.dirty = true;
             if restarting {
                 return Err(format!(
                     "Could not save and close this session before restarting.\n\n{e}"
+                ));
+            }
+            if preserving_sources {
+                return Err(format!(
+                    "Could not keep the selected download sources.\n\n{e}"
                 ));
             }
             if !dialog::confirm(

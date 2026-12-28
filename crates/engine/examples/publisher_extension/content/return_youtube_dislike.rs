@@ -1,13 +1,17 @@
-//! Exercise the publisher's unavailable-count UI with network access denied.
+//! Exercise the reviewed publisher extension in a disposable controller.
+
+#[path = "return_youtube_dislike_public.rs"]
+pub(crate) mod public;
 
 use super::{install_https_fixture, Visit};
 use engine::View;
-use std::time::Duration;
+use std::{fs::File, path::Path, time::Duration};
 use windows::Win32::Foundation::RECT;
 
 pub(super) const MANIFEST_DIGEST: &str =
     "77143561a4f3fd014b092aea97ca73867db1af279567d19e4448c5b03198baf5";
 pub(super) const VISIT_TIMEOUT: Duration = Duration::from_secs(3);
+const PAYLOAD_DIGEST: &str = "57d52b8812be88d9101c4d50d8bcf159648818466441c38595d6d4bbfd4a7ced";
 
 const URL_PREFIX: &str = "https://www.youtube.com/watch?v=AstRaTest01&astra-ryd-fixture=";
 
@@ -36,7 +40,7 @@ pub(super) fn url(visit: Visit) -> String {
     format!("{URL_PREFIX}{}", visit.route())
 }
 
-pub(super) fn prepare(view: &View) -> Result<(), String> {
+fn size_fixture(view: &View) -> Result<(), String> {
     // The extension verifies that the reaction controls have a rendered box.
     // Give the disposable controller a viewport without showing its host.
     unsafe {
@@ -47,7 +51,11 @@ pub(super) fn prepare(view: &View) -> Result<(), String> {
             bottom: 400,
         })
     }
-    .map_err(|error| format!("Size the Return YouTube Dislike fixture: {error}"))?;
+    .map_err(|error| format!("Size the Return YouTube Dislike fixture: {error}"))
+}
+
+pub(super) fn prepare(view: &View) -> Result<(), String> {
+    size_fixture(view)?;
     install_https_fixture(view, &format!("{URL_PREFIX}*"), |uri| {
         let stage = uri.strip_prefix(URL_PREFIX)?;
         Visit::ALL
@@ -56,6 +64,11 @@ pub(super) fn prepare(view: &View) -> Result<(), String> {
             .then_some(WATCH)
     })
     .map_err(|error| format!("Register the Return YouTube Dislike fixture: {error}"))
+}
+
+pub(super) fn pin_package(folder: &Path) -> Result<Vec<File>, String> {
+    super::payload::pin(folder, PAYLOAD_DIGEST, 8 * 1024 * 1024, 256)
+        .map_err(|error| format!("Review Return YouTube Dislike 4.1.7 payload: {error}"))
 }
 
 pub(super) fn check(visit: Visit) -> &'static str {

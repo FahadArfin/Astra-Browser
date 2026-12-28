@@ -130,6 +130,10 @@ def run(exe, url, desktop, report, firefox_diagnostics=False, lightweight=False)
         child_environment = environment(profile)
         if report.get("compact_cache") is not None and not probe.gecko:
             child_environment["WEBRUST2_COMPACT_CACHE"] = "1" if report["compact_cache"] else "0"
+        if report.get("compact_media_cache") is not None and not probe.gecko:
+            child_environment["WEBRUST2_COMPACT_MEDIA_CACHE"] = (
+                "1" if report["compact_media_cache"] else "0"
+            )
         if report.get("startup_gc") is not None and not probe.gecko:
             child_environment["WEBRUST2_STARTUP_GC"] = "1" if report["startup_gc"] else "0"
         if report.get("stream_uncached") is not None and not probe.gecko:
@@ -194,6 +198,10 @@ def assess(report, require_d3d11_decode=False):
         checks["compact_cache_setting"] = (
             report.get("configuration", {}).get("compactCache") is report["compact_cache"]
         )
+    if report.get("compact_media_cache") is not None:
+        checks["compact_media_cache_setting"] = (
+            report.get("configuration", {}).get("compactMediaCache") is report["compact_media_cache"]
+        )
     if report.get("startup_gc") is not None:
         checks["startup_gc_setting"] = (
             report.get("configuration", {}).get("startupGc") is report["startup_gc"]
@@ -238,13 +246,15 @@ def assess(report, require_d3d11_decode=False):
 def session(exe, url, firefox_diagnostics=False, lightweight=False,
             d3d11_convert=False, require_d3d11_decode=False, memory=False, interop=False,
             compact_js=None, all_plugins=False, cpu_handoff=False, stream_uncached=None, startup_gc=None,
-            compact_cache=None, angle_direct=False, optimize_heap=False, angle_copy=False):
+            compact_cache=None, angle_direct=False, optimize_heap=False, angle_copy=False,
+            compact_media_cache=None):
     executable = exe.name.lower()
     report = {
         "started_utc": runner.timestamp(), "executable": executable,
         "timeout": False, "status": "incomplete",
         "memory_requested": memory,
         "compact_cache": compact_cache if executable == SERVO else None,
+        "compact_media_cache": compact_media_cache if executable == SERVO else None,
         "startup_gc": startup_gc if lightweight and executable == SERVO else None,
         "stream_uncached": stream_uncached if executable == SERVO else None,
         "compact_js": compact_js if lightweight and executable == SERVO else None,
@@ -308,6 +318,8 @@ def main():
     js.add_argument("--full-jit", action="store_false", dest="compact_js", help="enable optimizing JS and WebAssembly compilers")
     parser.add_argument("--compact-cache", action=argparse.BooleanOptionalAction, default=None,
                         help="require bounded HTTP cache admission or its full-cache control")
+    parser.add_argument("--compact-media-cache", action=argparse.BooleanOptionalAction, default=None,
+                        help="compare skipping encoded media replays in the focused Servo player")
     parser.add_argument("--startup-gc", action=argparse.BooleanOptionalAction, default=None,
                         help="compare the post-startup shrinking collection in compact Servo playback")
     parser.add_argument("--stream-uncached", action=argparse.BooleanOptionalAction, default=None,
@@ -354,6 +366,8 @@ def main():
     if all(p.name.lower() != SERVO for p in args.exe):
         if args.compact_cache is not None:
             parser.error("--[no-]compact-cache requires the Servo host")
+        if args.compact_media_cache is not None:
+            parser.error("--[no-]compact-media-cache requires the Servo host")
         if args.stream_uncached is not None:
             parser.error("--[no-]stream-uncached requires the Servo host")
         for option in (
@@ -377,6 +391,7 @@ def main():
             compact_js=args.compact_js, all_plugins=args.all_plugins, cpu_handoff=args.cpu_handoff,
             memory=args.memory, interop=args.d3d11_interop, stream_uncached=args.stream_uncached,
             startup_gc=args.startup_gc, compact_cache=args.compact_cache,
+            compact_media_cache=args.compact_media_cache,
             angle_direct=args.angle_direct, angle_copy=args.angle_copy, optimize_heap=args.optimize_heap,
             d3d11_convert=args.d3d11_convert or args.d3d11_interop,
             require_d3d11_decode=args.require_d3d11_decode or args.d3d11_interop,

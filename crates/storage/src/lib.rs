@@ -3,6 +3,7 @@ mod privacy;
 mod rows;
 
 use database::{Database, Published};
+pub use database::{DownloadSource, MAX_DOWNLOAD_SOURCES};
 use model::State;
 use rows::Snapshot;
 use std::fs::{self, OpenOptions};
@@ -19,6 +20,9 @@ enum Command {
     Rollback(Reply<State>),
     Flush(Reply<()>),
     ClearBackups(Reply<()>),
+    ReadDownloadSources(Reply<Vec<DownloadSource>>),
+    SaveDownloadSources(Vec<DownloadSource>, Reply<()>),
+    ClearDownloadSources(Reply<()>),
     Close(Reply<()>),
 }
 
@@ -147,6 +151,18 @@ impl Store {
         self.request(Command::ClearBackups)
     }
 
+    pub fn download_sources(&self) -> Result<Vec<DownloadSource>, String> {
+        self.request(Command::ReadDownloadSources)
+    }
+
+    pub fn remember_download_sources(&self, sources: Vec<DownloadSource>) -> Result<(), String> {
+        self.request(|reply| Command::SaveDownloadSources(sources, reply))
+    }
+
+    pub fn clear_download_sources(&self) -> Result<(), String> {
+        self.request(Command::ClearDownloadSources)
+    }
+
     /// Drains saves, marks a clean exit, and releases the profile lock on success.
     /// A failed close leaves the worker available to retry outstanding writes.
     pub fn close(&self) -> Result<(), String> {
@@ -250,6 +266,15 @@ fn run(mut database: Database, receiver: mpsc::Receiver<Command>, errors: &Mutex
                 let outcome =
                     commit(&mut database, &mut pending).and_then(|()| database.clear_backups());
                 let _ = reply.send(outcome);
+            }
+            Command::ReadDownloadSources(reply) => {
+                let _ = reply.send(database.download_sources());
+            }
+            Command::SaveDownloadSources(sources, reply) => {
+                let _ = reply.send(database.remember_download_sources(sources));
+            }
+            Command::ClearDownloadSources(reply) => {
+                let _ = reply.send(database.clear_download_sources());
             }
             Command::Close(reply) => {
                 let outcome = commit(&mut database, &mut pending)

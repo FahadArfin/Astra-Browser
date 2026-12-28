@@ -29,6 +29,28 @@ $verification = $null
 $stage = 'output directory validation'
 $cleanupFailed = $false
 $savedEnvironment = @{}
+$firewallError = $null
+
+function ConvertTo-CanonicalFirewallSubnet([string]$Value) {
+    $address, $mask = $Value -split '/', 2
+    $ip = [System.Net.IPAddress]::Parse($address)
+    if ($null -eq $mask) {
+        # The provider may return a one-address subnet as a bare address.
+        $prefix = $ip.GetAddressBytes().Length * 8
+    } elseif ($mask.Contains('.')) {
+        # ActiveStore can return an IPv4 netmask in dotted form.
+        $bits = ($mask.Split('.') | ForEach-Object {
+            [Convert]::ToString([byte]$_, 2).PadLeft(8, '0')
+        }) -join ''
+        if ($bits -cnotmatch '^1{1,32}0*$' -or $bits.Length -ne 32) {
+            throw 'The Edge outbound rule returned an invalid netmask.'
+        }
+        $prefix = $bits.TrimEnd('0').Length
+    } else {
+        $prefix = [int]$mask
+    }
+    "$ip/$prefix"
+}
 
 try {
     if (Test-Path -LiteralPath $Out) { throw 'Use a fresh result directory.' }
@@ -153,8 +175,19 @@ try {
         })) {
         throw 'Windows Firewall must enforce local rules on every profile.'
     }
-    # Only the IPv4 loopback address used by the fixture is outside these ranges.
-    $remote = '0.0.0.0-127.0.0.0', '127.0.0.2-255.255.255.255', '::/0'
+    # Cover every IPv4 address except 127.0.0.1, and every IPv6 address.
+    # Use nonzero prefix lengths and avoid the unspecified and broadcast range endpoints.
+    $remote = @(
+        '128.0.0.0/1', '0.0.0.0/2', '64.0.0.0/3', '96.0.0.0/4',
+        '112.0.0.0/5', '120.0.0.0/6', '124.0.0.0/7', '126.0.0.0/8',
+        '127.128.0.0/9', '127.64.0.0/10', '127.32.0.0/11', '127.16.0.0/12',
+        '127.8.0.0/13', '127.4.0.0/14', '127.2.0.0/15', '127.1.0.0/16',
+        '127.0.128.0/17', '127.0.64.0/18', '127.0.32.0/19', '127.0.16.0/20',
+        '127.0.8.0/21', '127.0.4.0/22', '127.0.2.0/23', '127.0.1.0/24',
+        '127.0.0.128/25', '127.0.0.64/26', '127.0.0.32/27', '127.0.0.16/28',
+        '127.0.0.8/29', '127.0.0.4/30', '127.0.0.2/31', '127.0.0.0/32',
+        '::/1', '8000::/1'
+    )
     foreach ($program in $edgePrograms) {
         $ruleName = "AstraHostedEdge-$nonce-$($rules.Count)"
         $stage = 'creating an outbound block for a hosted Edge executable'
@@ -163,13 +196,16 @@ try {
             -Program $program.FullName -RemoteAddress $remote | Out-Null
         $rules.Add($ruleName)
         $stage = 'reading back the effective outbound Edge block'
-        $rule = Get-NetFirewallRule -Name $ruleName -PolicyStore ActiveStore
+        $effective = @(Get-NetFirewallRule -Name $ruleName -PolicyStore ActiveStore)
+        if ($effective.Count -ne 1) { throw 'An Edge outbound rule was not unique.' }
+        $rule = $effective[0]
         $application = $rule | Get-NetFirewallApplicationFilter
         $address = $rule | Get-NetFirewallAddressFilter
+        $effectiveRemote = @($address.RemoteAddress | ForEach-Object { ConvertTo-CanonicalFirewallSubnet $_ })
         if ($rule.Enabled -ne 'True' -or $rule.Direction -ne 'Outbound' -or
             $rule.Action -ne 'Block' -or $rule.Profile -ne 'Any' -or
-            $application.Program -ne $program.FullName -or
-            (Compare-Object $remote @($address.RemoteAddress))) {
+            [Environment]::ExpandEnvironmentVariables($application.Program) -ne $program.FullName -or
+            $effectiveRemote.Count -ne $remote.Count -or (Compare-Object $remote $effectiveRemote)) {
             throw 'An Edge outbound rule was not effective.'
         }
     }
@@ -217,6 +253,12 @@ try {
         'Microsoft Edge' -cnotin $result.source_user_agent_brands -or
         $result.companion_install_type -cne 'development' -or $result.offered_source_windows -ne 2 -or
         $result.selected_source_windows -ne 1 -or $result.tabs -ne 4 -or $result.session_verified -ne $true -or
+        $result.source_workspace_unchanged_after_export -ne $true -or
+        $result.source_workspace_unchanged_after_import -ne $true -or
+        $result.source_export_bytes_unchanged_after_import -ne $true -or
+        $result.imported_search_engine -cne 'DuckDuckGo' -or
+        @($result.imported_preference_categories).Count -ne 2 -or
+        (Compare-Object @('search engine', 'home page') @($result.imported_preference_categories)) -or
         $result.native_edge_source_address -cnotin @('edge://newtab', 'edge://newtab/') -or
         $result.native_edge_tab_transferred -ne $true -or
         $result.source_remained_open_during_import -ne $true -or
@@ -242,6 +284,9 @@ try {
         tabs = $result.tabs
         native_edge_tab_transferred = $true
         session_verified = $true
+        source_workspace_unchanged = $true
+        source_export_bytes_unchanged_after_import = $true
+        imported_preference_categories = $result.imported_preference_categories
         source_remained_open_during_import = $true
         source_request_during_preview = $result.source_request_during_preview
         source_request_after_import = $result.source_request_after_import
@@ -249,6 +294,15 @@ try {
         signed_in = $false
     }
 } catch {
+    if ($stage -like '*outbound*') {
+        $errorId = [regex]::Match($_.FullyQualifiedErrorId, '^HRESULT (0x[0-9a-fA-F]{8})(?:,|$)')
+        $firewallError = [ordered]@{
+            category = $_.CategoryInfo.Category.ToString()
+            exception_type = $_.Exception.GetType().Name
+            hresult = '0x{0:X8}' -f $_.Exception.HResult
+        }
+        if ($errorId.Success) { $firewallError['provider_hresult'] = $errorId.Groups[1].Value }
+    }
     Write-Host "FAIL  hosted Edge verification stopped at $stage"
 } finally {
     foreach ($name in $savedEnvironment.Keys) {
@@ -284,6 +338,7 @@ if ($cleanupFailed) {
 }
 if ($null -ne $output) {
     $report = if ($null -ne $verification) { $verification } else { @{ status = 'failed'; stage = $stage } }
+    if ($null -ne $firewallError) { $report['firewall_error'] = $firewallError }
     $report | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $output 'hosted-edge-result.json') -Encoding utf8
 }
 if ($null -eq $verification) { exit 1 }

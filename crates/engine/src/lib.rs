@@ -23,6 +23,7 @@ pub mod transport;
 pub mod video_info;
 pub mod video_link;
 
+pub use launch_policy::harden_browser_process;
 pub use security::reputation::reputation_checks_required;
 
 use model::{shortcuts, Action, PageTheme, Settings};
@@ -42,7 +43,7 @@ use webview2_com::{
     NavigationStartingEventHandler, ProcessFailedEventHandler, SourceChangedEventHandler,
 };
 use windows::{
-    core::{w, Error, Interface, Result, BOOL, HSTRING, PCWSTR, PWSTR},
+    core::{Error, Interface, Result, BOOL, HSTRING, PCWSTR, PWSTR},
     Win32::{
         Foundation::{E_ACCESSDENIED, E_INVALIDARG, E_POINTER, HWND},
         UI::Input::KeyboardAndMouse::{
@@ -54,6 +55,8 @@ use windows::{
 /// Must enqueue and return. Avoid re-entering the shell, especially during
 /// AcceleratorKeyPressed, while the browser is waiting for a synchronous reply.
 pub type SendEvent = Rc<dyn Fn(Event)>;
+
+const REGULAR_PROFILE_NAME: &str = "Default";
 
 pub enum Event {
     Ready(Environment),
@@ -335,11 +338,12 @@ impl Environment {
         unsafe {
             let env = self.raw.cast::<ICoreWebView2Environment10>()?;
             let options = env.CreateCoreWebView2ControllerOptions()?;
-            options.SetProfileName(if private {
-                w!("AstraPrivate")
+            let name = HSTRING::from(if private {
+                "AstraPrivate"
             } else {
-                w!("Default")
-            })?;
+                REGULAR_PROFILE_NAME
+            });
+            options.SetProfileName(&name)?;
             options.SetIsInPrivateModeEnabled(private)?;
             env.CreateCoreWebView2ControllerWithOptions(HWND(hwnd as *mut _), &options, &completed)
         }
@@ -428,7 +432,6 @@ impl View {
         // any order and must never restore an earlier snapshot.
         let preferences = ControllerPreferences::new(preferences);
         let settings = preferences.applied.borrow().clone();
-        sleep_guard::install(&core);
         let mut view = Self {
             core,
             controller,
@@ -452,6 +455,7 @@ impl View {
             }
             profile
         };
+        sleep_guard::install(&view.core);
         // Appearance is optional. A runtime failure here must not stop navigation.
         let _ = set_page_theme(&profile, &settings);
         // Register policy first so our navigation listener sees cancellations.
@@ -462,7 +466,7 @@ impl View {
             send.clone(),
         )?;
         privacy::set_tracking(&view.core, &settings.tracking)?;
-        downloads::install(&view.core, id, send.clone())?;
+        downloads::install(&view.core, id, private, send.clone())?;
         // WebView2 does not display a built-in notification permission prompt.
         // Offer our prompt only when the host can display the resulting notices.
         if notification::install(&view.core, id, send.clone()).is_ok() && !private {

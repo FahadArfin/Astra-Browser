@@ -57,6 +57,9 @@ EDIT_ID, IDCANCEL = 100, 2
 VK_F9 = 0x78
 WM_PASTE = 0x0302
 CF_UNICODETEXT = 13
+HOSTED_LINK_PATH = "/clipboard-links"
+HOSTED_LINK_TITLE = "Astra link clipboard fixture"
+HOSTED_LINK_CASES = ("/video", "/signed", "/ordinary", "/sensitive")
 
 PAGES = {
     "/video": ("Astra fixture public video", SHARED),
@@ -86,14 +89,14 @@ PAGES = {
 class VideoFixture(FixtureHandler):
     def do_GET(self):
         path = self.path
+        if path == HOSTED_LINK_PATH:
+            return self.send_document(path, hosted_link_document())
         if path not in PAGES:
             if path.partition("?")[0] == "/unvisited":
                 with self.server.lock:
                     self.server.ready["/unvisited"] += 1
             return self.send_error(404)
         title, href = PAGES[path]
-        with self.server.lock:
-            self.server.ready[path + "/document"] += 1
         page = f"""<!doctype html><meta charset="utf-8"><title>{title}</title>
 <style>a {{ position: fixed; inset: 12%; display: grid; place-items: center; }}</style>
 <link rel="icon" href="data:,">
@@ -107,9 +110,15 @@ link.addEventListener('contextmenu', (e) => {{
 }});
 addEventListener('load', () => mark('ready'));
 </script>""".encode("utf-8")
+        self.send_document(path, page)
+
+    def send_document(self, path, page):
+        with self.server.lock:
+            self.server.ready[path + "/document"] += 1
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(page)))
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; "
                          "style-src 'unsafe-inline'; img-src data:; connect-src 'self'")
         self.end_headers()
@@ -118,7 +127,11 @@ addEventListener('load', () => mark('ready'));
     def do_POST(self):
         path, _, event = self.path.rpartition("/")
         origin = f"http://127.0.0.1:{self.server.server_port}"
-        if path not in PAGES or event not in ("ready", "context") or self.headers.get("Origin") != origin:
+        hosted_case = path.removeprefix(HOSTED_LINK_PATH)
+        allowed = ((path in PAGES and event in ("ready", "context"))
+                   or (path == HOSTED_LINK_PATH and event == "ready")
+                   or (path != hosted_case and hosted_case in HOSTED_LINK_CASES and event == "context"))
+        if not allowed or self.headers.get("Origin") != origin:
             return self.send_error(404)
         with self.server.lock:
             self.server.ready[self.path] += 1
@@ -134,6 +147,30 @@ addEventListener('load', () => mark('ready'));
             if authority in REDDIT_AUTHORITIES:
                 self.server.ready[authority] += 1
         self.send_error(403)
+
+
+def hosted_link_document():
+    links = []
+    for path in HOSTED_LINK_CASES:
+        title, href = PAGES[path]
+        links.append(f'<a data-case="{path}" href="{escape(href, quote=True)}">{title}</a>')
+    return f"""<!doctype html><meta charset="utf-8"><title>{HOSTED_LINK_TITLE}</title>
+<link rel="icon" href="data:,">
+<style>
+main {{ position: fixed; inset: 0; display: grid; grid-template: repeat(2, 1fr) / repeat(2, 1fr); }}
+a {{ display: grid; place-items: center; }}
+</style>
+<main>{''.join(links)}</main>
+<script>
+for (const link of document.links) {{
+    link.addEventListener('contextmenu', (event) => {{
+        if (event.isTrusted && event.button === 2) {{
+            navigator.sendBeacon(location.pathname + link.dataset.case + '/context');
+        }}
+    }});
+}}
+addEventListener('load', () => navigator.sendBeacon(location.pathname + '/ready'), {{once: true}});
+</script>""".encode("utf-8")
 
 
 def inspect_link_menu(windows, invoke, require_clipboard_access):
@@ -230,30 +267,28 @@ class LinkCheck:
         title, _ = PAGES[path]
         state = (f"{title} — Astra", f"http://127.0.0.1:{self.fixture.server_port}{path}")
         self.browser.navigate(frame, state[1])
-        try:
-            self.wait("the loopback link page", lambda: (
-                self.fixture.beacons(path + "/ready") and self.browser.state(frame) == state
-            ))
-        except SmokeFailure:
-            if getattr(self.browser, "hosted_clipboard", False):
-                title_now, address_now = self.browser.state(frame)
-                print(f"Link fixture GET={self.fixture.beacons(path + '/document')} "
-                      f"ready={self.fixture.beacons(path + '/ready')} "
-                      f"title={title_now == state[0]} address={address_now == state[1]}", flush=True)
-            raise
+        self.wait("the loopback link page", lambda: (
+            self.fixture.beacons(path + "/ready") and self.browser.state(frame) == state
+        ))
         return state
+
+    def link_target(self, frame, _path):
+        return self.isolated.target(self.browser, frame)
+
+    def context_count(self, path):
+        return self.fixture.beacons(path + "/context")
 
     def choose(self, frame, path, *, invoke=None):
         if invoke == CLEAN_COPY:
             self.require_clipboard_station(frame)
             sequence = bind(self.isolated.user, "GetClipboardSequenceNumber", w.DWORD)
             clipboard_before = sequence()
-        target, point = self.wait("the owned WebView2 render widget", lambda: self.isolated.target(self.browser, frame))
+        target, point = self.wait("the owned WebView2 render widget", lambda: self.link_target(frame, path))
         pids = {self.browser.process.pid, self.native.pid(target)} - {None}
         existing = self.windows(pids)
-        before = self.fixture.beacons(path + "/context")
+        before = self.context_count(path)
         self.right_click(target, point)
-        self.wait("trusted right-click on the fixture link", lambda: self.fixture.beacons(path + "/context") > before)
+        self.wait("trusted right-click on the fixture link", lambda: self.context_count(path) > before)
 
         def menu_windows():
             return [hwnd for hwnd, name in self.windows(pids).items()
@@ -383,25 +418,30 @@ class LinkCheck:
             if not pointer:
                 raise win_error("GlobalLock(isolated clipboard text)")
             try:
-                if ctypes.string_at(pointer, len(expected_bytes)) != expected_bytes:
+                actual = ctypes.string_at(pointer, len(expected_bytes))
+                if actual != expected_bytes:
                     raise SmokeFailure(f"The isolated clipboard contains unexpected Unicode text for {path}")
+                return actual[:-2].decode("utf-16-le")
             finally:
                 unlock(memory)
         finally:
             if not close_clipboard():
                 raise win_error("CloseClipboard(isolated readback)")
 
-    def check_copied_link(self, frame, source, path, expected):
-        edit = self.browser.address(frame)
-        self.require_clipboard_station(frame, edit)
+    def copy_link_exact(self, frame, source, path, expected):
+        self.require_clipboard_station(frame)
         sequence = bind(self.isolated.user, "GetClipboardSequenceNumber", w.DWORD)
         before = sequence()
         menu = self.choose(frame, path, invoke=CLEAN_COPY)
-        self.wait("new clipboard contents on the private station", lambda: sequence() != before)
-        self.require_exact_clipboard(frame, expected, path)
+        self.wait("new clipboard contents on the fixture station", lambda: sequence() not in (0, before))
+        copied = self.require_exact_clipboard(frame, expected, path)
         if self.browser.frames() != [frame] or self.browser.state(frame) != source:
             raise SmokeFailure(f"Copying the link from {path} changed the source view")
+        return menu, copied
 
+    def check_copied_link(self, frame, source, path, expected):
+        menu, copied = self.copy_link_exact(frame, source, path, expected)
+        edit = self.browser.address(frame)
         self.require_clipboard_station(frame, edit)
         if not self.browser.send(edit, WM_SETTEXT, 0, ctypes.create_unicode_buffer("")):
             raise SmokeFailure("Could not prepare the address field for the clipboard readback")
@@ -410,7 +450,7 @@ class LinkCheck:
         observed = self.wait("the clean link in the native address field", lambda: (
             state[1] if (state := self.browser.state(frame)) and state[1] else None
         ))
-        if observed != expected:
+        if observed != copied:
             raise SmokeFailure(f"Copy clean link returned the wrong fixture URL for {path}")
         if not self.browser.send(edit, WM_SETTEXT, 0, ctypes.create_unicode_buffer(source[1])):
             raise SmokeFailure("Could not restore the loopback address text")
@@ -514,6 +554,77 @@ class LinkCheck:
             raise SmokeFailure("The WebView2 test attempted to connect to the video site")
 
 
+class HostedLinkCheck(LinkCheck):
+    def __init__(self, browser, isolated, fixture):
+        super().__init__(browser, isolated, fixture)
+        self.origin = f"http://127.0.0.1:{fixture.server_port}"
+        self.source = (f"{HOSTED_LINK_TITLE} — Astra", self.origin + HOSTED_LINK_PATH)
+
+    def load(self, frame, _path):
+        self.wait("the startup link fixture document", lambda: (
+            self.fixture.beacons(HOSTED_LINK_PATH + "/ready") and self.browser.state(frame) == self.source
+        ))
+        return self.source
+
+    def context_count(self, path):
+        return super().context_count(HOSTED_LINK_PATH + path)
+
+    def link_target(self, frame, path):
+        current = super().link_target(frame, path)
+        if not current:
+            return None
+        target, _ = current
+        bounds = w.RECT()
+        if not self.isolated.client_rect(target, ctypes.byref(bounds)):
+            raise win_error("GetClientRect(WebView2 render widget)")
+        row, column = divmod(HOSTED_LINK_CASES.index(path), 2)
+        width, height = bounds.right - bounds.left, bounds.bottom - bounds.top
+        if width < 4 or height < 4:
+            return None
+        point = w.POINT(bounds.left + width * (2 * column + 1) // 4, bounds.top + height * (2 * row + 1) // 4)
+        if not self.isolated.to_screen(target, ctypes.byref(point)):
+            raise win_error("ClientToScreen(WebView2 link fixture)")
+        return target, point
+
+    def run(self, report, clipboard):
+        if not clipboard or not self.browser.hosted_clipboard:
+            raise SmokeFailure("The startup link fixture requires the admitted hosted clipboard worker")
+        frame = self.wait("the isolated Astra frame", lambda: next(iter(self.browser.frames()), None))
+        self.isolated.window_thread(self.browser, frame)
+        try:
+            source = self.load(frame, HOSTED_LINK_PATH)
+            report["video_copy_menu"], report["copied_video_url"] = self.copy_link_exact(frame, source, "/video", CLEAN)
+            self.check_suppressed_link(frame, report, "/signed", clipboard)
+            self.require_exact_clipboard(frame, CLEAN, "/signed")
+            ordinary = self.origin + ORDINARY_CLEAN
+            report["ordinary_menu"], report["copied_url"] = self.copy_link_exact(
+                frame, source, "/ordinary", ordinary,
+            )
+            self.check_suppressed_link(frame, report, "/sensitive", clipboard)
+            self.require_exact_clipboard(frame, ordinary, "/sensitive")
+        finally:
+            report["fixture_document"] = {
+                "get": self.fixture.beacons(HOSTED_LINK_PATH + "/document"),
+                "ready": self.fixture.beacons(HOSTED_LINK_PATH + "/ready"),
+                "trusted_contexts": {path[1:]: self.context_count(path) for path in HOSTED_LINK_CASES},
+            }
+            report["destination_requests"] = {
+                "loopback": self.fixture.beacons("/unvisited"), "youtube": self.fixture.beacons("video_connects"),
+            }
+        document = report["fixture_document"]
+        if (document["get"] != 1 or document["ready"] != 1
+                or any(count != 1 for count in document["trusted_contexts"].values())):
+            raise SmokeFailure("The hosted fixture did not retain one document and one trusted click per link")
+        if any(report["destination_requests"].values()):
+            raise SmokeFailure("The hosted copy check attempted to follow a fixture link")
+        if self.tab_count(frame) != 1 or self.browser.state(frame) != source:
+            raise SmokeFailure("The hosted link commands changed the fixture tab")
+        report.update(
+            exact_clipboard=True, isolated_exact_clipboard=False, clipboard_scope=HOSTED_CLIPBOARD,
+            fixture_port=self.fixture.server_port, source_tab_preserved=True,
+        )
+
+
 def launch_clipboard_worker(args):
     from address_ops_live import STATION_ENV, job_exit_code, launch_desktop_job, private_station
 
@@ -588,14 +699,20 @@ def main(check_class=LinkCheck):
             if args.clipboard_worker:
                 from address_ops_live import StationBrowser
 
+                launch_args = ()
+                if args.hosted_clipboard:
+                    # Let Astra initialize WebView2 with a pending document on the non-input desktop.
+                    launch_args = (f"http://127.0.0.1:{fixture.server_port}{HOSTED_LINK_PATH}",)
                 browser = StationBrowser(
-                    isolated.native(), executable, root / "profile", env, isolated, hosted=args.hosted_clipboard,
+                    isolated.native(), executable, root / "profile", env, isolated,
+                    hosted=args.hosted_clipboard, launch_args=launch_args,
                 )
             else:
                 with patch.dict(os.environ, env, clear=True):
                     browser = Browser(isolated.native(), executable, root / "profile", args.out, restore=False)
             try:
-                check = check_class(browser, isolated, fixture)
+                selected_check = HostedLinkCheck if args.hosted_clipboard else check_class
+                check = selected_check(browser, isolated, fixture)
                 if args.reddit:
                     check.run_reddit(report)
                 else:

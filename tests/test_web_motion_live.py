@@ -2,7 +2,9 @@
 
 import unittest
 
-from web_motion_live import SmokeFailure, verify_observation
+from hosted_display import matches_case
+from web_motion_live import HOSTED_INPUT_DESKTOP, ISOLATED_DESKTOP, SmokeFailure, verify_observation
+from wheel_live import WEBVIEW_RENDER_CLASS
 
 
 REDUCED = {
@@ -57,6 +59,41 @@ class WebMotionEvidenceTests(unittest.TestCase):
             verify_observation({**REDUCED, "reduce": 1}, reduced=True)
         with self.assertRaisesRegex(SmokeFailure, "no_preference"):
             verify_observation({"reduce": True}, reduced=True)
+
+    def test_hosted_proof_requires_input_desktop_and_complete_renderer_evidence(self):
+        digest = "a" * 64
+        preference = {"animation_effects": False, "high_contrast": False}
+        report = {
+            "status": "passed",
+            "sha256": digest,
+            "desktop": HOSTED_INPUT_DESKTOP,
+            "stage": "complete",
+            "mode": "reduced",
+            "require_reduced": True,
+            "webview_profile_policy_checked": True,
+            "renderer_window_class": WEBVIEW_RENDER_CLASS,
+            "document_requests": 1,
+            "observation_posts": 1,
+            "astra_exit": 0,
+            "page_observations": [REDUCED],
+            "preference_before": preference,
+            "preference_before_navigation": preference,
+            "preference_after_observation": preference,
+            "preference_after_exit": preference,
+        }
+        self.assertTrue(matches_case("web_motion_reduced", report, digest))
+        for field, bad in (
+            ("sha256", "b" * 64),
+            ("desktop", ISOLATED_DESKTOP),
+            ("stage", "navigation"),
+            ("webview_profile_policy_checked", False),
+            ("renderer_window_class", ""),
+            ("document_requests", 0),
+            ("observation_posts", 2),
+            ("astra_exit", 1),
+        ):
+            with self.subTest(field=field):
+                self.assertFalse(matches_case("web_motion_reduced", {**report, field: bad}, digest))
 
 
 if __name__ == "__main__":

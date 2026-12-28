@@ -81,7 +81,7 @@ pub(super) struct Emote {
 pub(super) struct EmoteId([u8; MAX_ID_BYTES]);
 
 impl EmoteId {
-    fn parse(value: &RawValue) -> Option<Self> {
+    pub(super) fn parse(value: &RawValue) -> Option<Self> {
         let token = value.get();
         if token.len() > MAX_ID_BYTES * 6 + 2 {
             return None;
@@ -101,13 +101,16 @@ impl EmoteId {
     }
 
     pub(super) fn page_url(self) -> String {
+        format!("{EMOTE_PAGE}{}", self.as_str())
+    }
+
+    pub(super) fn as_str(&self) -> &str {
         let len = if self.0[LEGACY_ID_BYTES] == 0 {
             LEGACY_ID_BYTES
         } else {
             MAX_ID_BYTES
         };
-        let id = std::str::from_utf8(&self.0[..len]).expect("validated ASCII emote ID");
-        format!("{EMOTE_PAGE}{id}")
+        std::str::from_utf8(&self.0[..len]).expect("validated ASCII emote ID")
     }
 }
 
@@ -352,7 +355,7 @@ impl<'de> Visitor<'de> for ActiveEmoteVisitor {
     }
 }
 
-fn active_code(name: &RawValue) -> Option<String> {
+pub(super) fn active_code(name: &RawValue) -> Option<String> {
     let name = name.get();
     if name.len() > MAX_ALIAS_TOKEN_BYTES {
         return None;

@@ -14,6 +14,7 @@ const YOUTUBE_CHANNEL_API: &str = "https://api.betterttv.net/3/cached/users/yout
 const MAX_RECORDS: usize = 10_000;
 const ID_HEX_LEN: usize = 24;
 const EMOTE_PAGE: &str = "https://betterttv.com/emotes/";
+const EMOTE_IMAGE: &str = "https://cdn.betterttv.net/emote/";
 
 pub(super) struct Emote {
     pub(super) code: String,
@@ -40,10 +41,22 @@ impl EmoteId {
     pub(super) fn page_url(self) -> String {
         let mut url = String::with_capacity(EMOTE_PAGE.len() + ID_HEX_LEN);
         url.push_str(EMOTE_PAGE);
+        self.write_hex(&mut url);
+        url
+    }
+
+    pub(super) fn image_url(self) -> String {
+        let mut url = String::with_capacity(EMOTE_IMAGE.len() + ID_HEX_LEN + 3);
+        url.push_str(EMOTE_IMAGE);
+        self.write_hex(&mut url);
+        url.push_str("/1x");
+        url
+    }
+
+    fn write_hex(self, url: &mut String) {
         for byte in self.0 {
             let _ = write!(url, "{byte:02x}");
         }
-        url
     }
 }
 
@@ -86,8 +99,16 @@ fn valid_youtube_id(id: &str) -> bool {
 }
 
 pub(super) fn emotes(response: &[u8]) -> serde_json::Result<Vec<Emote>> {
+    global_emotes(response, Motion::Any)
+}
+
+pub(super) fn render_global_emotes(response: &[u8]) -> serde_json::Result<Vec<Emote>> {
+    global_emotes(response, Motion::RenderStill)
+}
+
+fn global_emotes(response: &[u8], motion: Motion) -> serde_json::Result<Vec<Emote>> {
     let mut emotes = Vec::new();
-    read_list(response, &mut emotes, MAX_RECORDS, Motion::Any)?;
+    read_list(response, &mut emotes, MAX_RECORDS, motion)?;
     Ok(emotes)
 }
 
@@ -107,6 +128,10 @@ pub(super) fn still_channel_emotes(response: &[u8]) -> serde_json::Result<Vec<Em
     read_channel(response, Scope::Both, Motion::Still)
 }
 
+pub(super) fn render_channel_emotes(response: &[u8]) -> serde_json::Result<Vec<Emote>> {
+    read_channel(response, Scope::Both, Motion::RenderStill)
+}
+
 enum Scope {
     Both,
     Owned,
@@ -117,6 +142,7 @@ enum Scope {
 enum Motion {
     Any,
     Still,
+    RenderStill,
 }
 
 fn read_channel(response: &[u8], scope: Scope, motion: Motion) -> serde_json::Result<Vec<Emote>> {
@@ -283,6 +309,7 @@ enum EmoteField {
     Code,
     Id,
     Animated,
+    Modifier,
     #[serde(other)]
     Other,
 }
@@ -308,14 +335,18 @@ impl<'de> Visitor<'de> for EmoteVisitor {
         let mut code: Option<&RawValue> = None;
         let mut id: Option<&RawValue> = None;
         let mut still = false;
+        let mut modifier = false;
         while let Some(field) = map.next_key()? {
             match field {
                 EmoteField::Code => code = map.next_value()?,
                 EmoteField::Id => id = map.next_value()?,
-                EmoteField::Animated if matches!(self.0, Motion::Still) => {
+                EmoteField::Animated if !matches!(self.0, Motion::Any) => {
                     still = map.next_value::<&RawValue>()?.get() == "false";
                 }
-                EmoteField::Animated | EmoteField::Other => {
+                EmoteField::Modifier if matches!(self.0, Motion::RenderStill) => {
+                    modifier = map.next_value::<&RawValue>()?.get() != "false";
+                }
+                EmoteField::Animated | EmoteField::Modifier | EmoteField::Other => {
                     map.next_value::<IgnoredAny>()?;
                 }
             }
@@ -326,9 +357,14 @@ impl<'de> Visitor<'de> for EmoteVisitor {
         let Some(code) = code.and_then(|raw| bounded_text(raw, super::MAX_CODE_BYTES)) else {
             return Ok(None);
         };
-        let id = id
-            .and_then(|raw| bounded_text(raw, ID_HEX_LEN))
-            .and_then(|text| EmoteId::parse(&text));
+        // Preserve the code when the renderer cannot show its image. An
+        // unsupported channel emote can still shadow a global of the same name.
+        let id = if matches!(self.0, Motion::RenderStill) && (!still || modifier) {
+            None
+        } else {
+            id.and_then(|raw| bounded_text(raw, ID_HEX_LEN))
+                .and_then(|text| EmoteId::parse(&text))
+        };
         Ok(Some(Emote {
             code: code.into_owned(),
             id,
@@ -383,6 +419,23 @@ fn bounded_text(raw: &RawValue, max: usize) -> Option<Cow<'_, str>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rendering_uses_validated_still_nonmodifier_images() {
+        let rows = br#"[
+            {"code":"Still", "id":"56e9f494fff3cc5c35e5287e", "animated":false},
+            {"code":"Moving", "id":"56e9f494fff3cc5c35e5287e", "animated":true},
+            {"code":"Modifier", "id":"56e9f494fff3cc5c35e5287e", "animated":false, "modifier":true},
+            {"code":"InvalidId", "id":"https://evil.example/1x", "animated":false}
+        ]"#;
+        let emotes = render_global_emotes(rows).unwrap();
+        assert_eq!(emotes.len(), 4);
+        assert_eq!(
+            emotes[0].id.unwrap().image_url(),
+            "https://cdn.betterttv.net/emote/56e9f494fff3cc5c35e5287e/1x"
+        );
+        assert!(emotes[1..].iter().all(|emote| emote.id.is_none()));
+    }
 
     fn codes(emotes: Vec<Emote>) -> Vec<String> {
         emotes.into_iter().map(|emote| emote.code).collect()

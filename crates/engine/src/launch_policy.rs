@@ -1,23 +1,26 @@
 //! Harden the native host and screen inherited options before starting the WebView2 broker.
 //! Never rewrite the environment or WebView2's managed policies.
+mod process_boundary;
+
 use super::{Error, ICoreWebView2, Result, E_ACCESSDENIED};
 use std::{env, path::Path};
 use windows::core::Owned;
-use windows::Win32::System::{
-    LibraryLoader::{SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS},
-    SystemServices::{PROCESS_MITIGATION_IMAGE_LOAD_POLICY, SE_TOKEN_USER, SID_REVISION},
-    Threading::{
-        GetCurrentProcess, GetCurrentProcessId, GetProcessMitigationPolicy, OpenProcess,
-        OpenProcessToken, ProcessImageLoadPolicy, SetProcessMitigationPolicy, WaitForSingleObject,
-        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-    },
-};
 use windows::Win32::{
     Foundation::{HANDLE, WAIT_TIMEOUT},
     Security::{
         EqualSid, GetTokenInformation, TokenElevation, TokenIntegrityLevel, TokenSessionId,
         TokenUIAccess, TokenUser, SECURITY_MANDATORY_LABEL_AUTHORITY, SID, TOKEN_MANDATORY_LABEL,
         TOKEN_QUERY,
+    },
+    System::{
+        LibraryLoader::{SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS},
+        SystemServices::{SE_TOKEN_USER, SID_REVISION},
+        Threading::{
+            GetCurrentProcess, GetCurrentProcessId, GetProcessMitigationPolicy, OpenProcess,
+            OpenProcessToken, ProcessExtensionPointDisablePolicy, ProcessImageLoadPolicy,
+            SetProcessMitigationPolicy, WaitForSingleObject, PROCESS_MITIGATION_POLICY,
+            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        },
     },
 };
 
@@ -174,44 +177,66 @@ fn token_integrity(token: HANDLE) -> Result<u32> {
     Ok(label.sid.SubAuthority[0])
 }
 
-// Applies to subsequent module loads in Astra itself. The WebView2 broker
-// and renderers retain their own runtime-managed process policies.
-fn harden_host_loader() -> Result<()> {
-    // PROCESS_MITIGATION_IMAGE_LOAD_POLICY bitfields in winnt.h.
-    const NO_REMOTE_IMAGES: u32 = 1;
-    const NO_LOW_MANDATORY_LABEL_IMAGES: u32 = 1 << 1;
-    const PREFER_SYSTEM32_IMAGES: u32 = 1 << 2;
-    const REQUIRED: u32 = NO_REMOTE_IMAGES | NO_LOW_MANDATORY_LABEL_IMAGES | PREFER_SYSTEM32_IMAGES;
-
-    let mut policy = PROCESS_MITIGATION_IMAGE_LOAD_POLICY::default();
-    let size = std::mem::size_of_val(&policy);
-    // SAFETY: The pseudo-handle needs no cleanup. Both calls use the matching
-    // SDK structure and size, and Flags is read only after a successful query.
-    unsafe {
-        // Remove the working directory and PATH from default DLL searches.
-        SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)?;
-        GetProcessMitigationPolicy(
-            GetCurrentProcess(),
-            ProcessImageLoadPolicy,
-            (&raw mut policy).cast(),
-            size,
-        )?;
-        // Preserve existing protections and audit flags on every initialization.
-        if policy.Anonymous.Flags & REQUIRED != REQUIRED {
-            policy.Anonymous.Flags |= REQUIRED;
-            SetProcessMitigationPolicy(ProcessImageLoadPolicy, (&raw const policy).cast(), size)?;
-        }
-    }
-    Ok(())
-}
-
-pub(super) fn check_inherited_options(dir: &Path) -> Result<()> {
+/// Protect Astra's process and primary-token objects from lower-integrity
+/// callers and constrain subsequent native module loading.
+pub fn harden_browser_process() -> Result<()> {
+    process_boundary::harden().map_err(|err| {
+        Error::new(
+            err.code(),
+            format!("Astra could not protect the native process and token ({err})"),
+        )
+    })?;
     harden_host_loader().map_err(|err| {
         Error::new(
             err.code(),
             format!("Astra could not secure native module loading ({err})"),
         )
-    })?;
+    })
+}
+
+fn harden_host_loader() -> Result<()> {
+    // PROCESS_MITIGATION_IMAGE_LOAD_POLICY bitfields in winnt.h.
+    const NO_REMOTE_IMAGES: u32 = 1;
+    const NO_LOW_MANDATORY_LABEL_IMAGES: u32 = 1 << 1;
+    const PREFER_SYSTEM32_IMAGES: u32 = 1 << 2;
+    const IMAGE_FLAGS: u32 =
+        NO_REMOTE_IMAGES | NO_LOW_MANDATORY_LABEL_IMAGES | PREFER_SYSTEM32_IMAGES;
+    // PROCESS_MITIGATION_EXTENSION_POINT_DISABLE_POLICY.DisableExtensionPoints.
+    const DISABLE_EXTENSION_POINTS: u32 = 1;
+
+    // SAFETY: The flag limits subsequent default DLL searches in this process.
+    unsafe {
+        SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)?;
+    }
+    require_host_mitigation(ProcessImageLoadPolicy, IMAGE_FLAGS)?;
+    require_host_mitigation(ProcessExtensionPointDisablePolicy, DISABLE_EXTENSION_POINTS)
+}
+
+fn require_host_mitigation(policy: PROCESS_MITIGATION_POLICY, required: u32) -> Result<()> {
+    // The two caller policies contain a single DWORD Flags union in winnt.h.
+    let mut flags = 0u32;
+    let size = std::mem::size_of_val(&flags);
+    // SAFETY: The pseudo-handle needs no cleanup. The pointer and size
+    // describe the aligned DWORD required by both caller policies.
+    unsafe {
+        GetProcessMitigationPolicy(GetCurrentProcess(), policy, (&raw mut flags).cast(), size)?;
+        if flags & required != required {
+            let requested = flags | required;
+            SetProcessMitigationPolicy(policy, (&raw const requested).cast(), size)?;
+            GetProcessMitigationPolicy(GetCurrentProcess(), policy, (&raw mut flags).cast(), size)?;
+        }
+    }
+    if flags & required != required {
+        return Err(Error::new(
+            E_ACCESSDENIED,
+            "Windows did not enforce the required process mitigation",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn check_inherited_options(dir: &Path) -> Result<()> {
+    harden_browser_process()?;
     // The host requests stable Evergreen without a fixed executable path.
     // Do not let a parent process substitute a different broker before the
     // first environment exists. Leave administrator policy to the loader.

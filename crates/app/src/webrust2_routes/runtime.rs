@@ -3,7 +3,7 @@ use std::{
     collections::{HashMap, HashSet},
     ffi::OsString,
     fs::{self, File},
-    io,
+    io::{self, Seek},
     os::windows::{ffi::OsStringExt, fs::MetadataExt},
     path::{Component, Path, PathBuf, Prefix},
     process::Command,
@@ -136,7 +136,7 @@ fn system_path(get: unsafe extern "system" fn(*mut u16, u32) -> u32) -> io::Resu
     Ok(path)
 }
 
-fn local_temp() -> Option<PathBuf> {
+pub(super) fn local_temp() -> Option<PathBuf> {
     let mut value = null_mut();
     // SAFETY: the default token selects the current user's shell-known folder.
     // The output pointer is writable and initialized to null for error handling.
@@ -163,6 +163,7 @@ pub(super) fn verify(
     executable: &str,
     inventory: &str,
     locks: &mut Vec<File>,
+    stage: Option<&Path>,
 ) -> io::Result<()> {
     let inventory = Inventory::parse(inventory)?;
     let gst = folder.join(GST);
@@ -172,8 +173,17 @@ pub(super) fn verify(
         locks.push(open_locked(directory, true)?);
     }
 
-    verify_libraries(folder, &inventory.binaries, locks)?;
-    verify_libraries(&plugins, &inventory.plugins, locks)?;
+    let stage_plugins = stage.map(|path| path.join(GST).join(LIB).join(PLUGINS));
+    if let Some(path) = &stage_plugins {
+        fs::create_dir_all(path)?;
+    }
+    verify_libraries(folder, &inventory.binaries, locks, stage)?;
+    verify_libraries(
+        &plugins,
+        &inventory.plugins,
+        locks,
+        stage_plugins.as_deref(),
+    )?;
 
     // Inspect the namespace after hashing to catch extra loadable files and
     // redirection paths. Directory handles pin the verified paths, so the
@@ -256,6 +266,7 @@ fn verify_libraries(
     folder: &Path,
     libraries: &Libraries<'_>,
     locks: &mut Vec<File>,
+    stage: Option<&Path>,
 ) -> io::Result<()> {
     for entry in libraries.values() {
         let mut file = open_locked(&folder.join(entry.name), false)?;
@@ -265,8 +276,19 @@ fn verify_libraries(
                 entry.name
             )));
         }
+        if let Some(path) = stage {
+            copy_verified(&mut file, &path.join(entry.name))?;
+        }
         locks.push(file);
     }
+    Ok(())
+}
+
+pub(super) fn copy_verified(file: &mut File, path: &Path) -> io::Result<()> {
+    // The original handle retains its deny-write/delete sharing from hashing.
+    // Do not reopen the input by name or copy its ACL or alternate data streams.
+    file.rewind()?;
+    io::copy(file, &mut File::create_new(path)?)?;
     Ok(())
 }
 
@@ -416,7 +438,7 @@ mod tests {
 
         let contents = inventory();
         let mut locks = Vec::new();
-        verify(folder, EXE, &contents, &mut locks).unwrap();
+        verify(folder, EXE, &contents, &mut locks, None).unwrap();
         assert!(fs::write(&dependency, b"changed while locked").is_err());
         drop(locks);
 
@@ -426,13 +448,13 @@ mod tests {
             plugins.join("unknown.dll"),
         ] {
             fs::write(&unexpected, b"extra").unwrap();
-            assert!(verify(folder, EXE, &contents, &mut Vec::new()).is_err());
+            assert!(verify(folder, EXE, &contents, &mut Vec::new(), None).is_err());
             fs::remove_file(unexpected).unwrap();
         }
 
         fs::remove_file(&plugin).unwrap();
-        assert!(verify(folder, EXE, &contents, &mut Vec::new()).is_err());
+        assert!(verify(folder, EXE, &contents, &mut Vec::new(), None).is_err());
         fs::write(&plugin, b"changed").unwrap();
-        assert!(verify(folder, EXE, &contents, &mut Vec::new()).is_err());
+        assert!(verify(folder, EXE, &contents, &mut Vec::new(), None).is_err());
     }
 }

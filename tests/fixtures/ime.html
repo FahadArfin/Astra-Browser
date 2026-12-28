@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Astra Fixture Two</title>
+<style>
+  body { margin: 0; }
+  textarea { position: fixed; inset: 15%; width: 70%; height: 70%; font-size: 24px; }
+</style>
+<textarea aria-label="IME fixture" spellcheck="false"></textarea>
+<script>
+  const editor = document.querySelector('textarea');
+  let sequence = 0;
+  for (const type of ['pointerdown', 'compositionstart', 'compositionupdate', 'compositionend', 'input']) {
+    editor.addEventListener(type, event => {
+      if (event.isTrusted) {
+        navigator.sendBeacon('/smoke/ime-observation', JSON.stringify({
+          sequence: ++sequence, type, data: event.data ?? '', value: editor.value,
+          composing: event.isComposing ?? false,
+        }));
+      }
+    });
+  }
+  fetch('/smoke/ready/two', {cache: 'no-store'});
+</script>
+</html>

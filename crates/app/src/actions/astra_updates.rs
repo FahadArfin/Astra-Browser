@@ -4,11 +4,12 @@ use std::{
     cell::Cell,
     cmp::Ordering,
     ffi::c_void,
+    io::{self, Write},
     mem::size_of,
     ptr::{null, null_mut, NonNull},
     sync::{
         atomic::{AtomicBool, Ordering as AtomicOrdering},
-        mpsc::{self, Receiver, TryRecvError},
+        mpsc::{self, Receiver, RecvTimeoutError, TryRecvError},
         Arc,
     },
     thread,
@@ -33,7 +34,11 @@ use windows_sys::{
 use crate::{dialog, platform};
 
 const TITLE: &str = "Astra updates";
+pub(super) const RELEASES_PAGE: &str = "https://github.com/FahadArfin/Astra-Browser/releases";
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+const CHECK_BUDGET: Duration = Duration::from_secs(12);
 const MAX_RESPONSE: usize = 256 * 1024;
+const TIMED_OUT: &str = "The Astra update check timed out.";
 const NETWORK_ERROR: &str =
     "Could not reach GitHub over HTTPS. Check your connection and try again.";
 const BAD_RESPONSE: &str = "GitHub did not return recognized Astra release metadata.";
@@ -49,33 +54,128 @@ struct ComparedRelease {
     version: Version,
     order: Ordering,
     tag: String,
+    packages: Vec<(String, String)>,
+    has_signature_asset: bool,
 }
 
-pub(super) fn check(owner: HWND, releases_page: &str) {
-    if CHECK_RUNNING.swap(true, AtomicOrdering::AcqRel) {
-        dialog::info(owner, TITLE, "An Astra update check is still finishing.");
-        return;
-    }
-    let (send, receive) = mpsc::channel();
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let stop = Arc::clone(&cancelled);
-    let worker = thread::Builder::new().name("astra-update-check".into());
-    if worker
-        .spawn(move || {
-            let reply = fetch_metadata(&stop)
-                .and_then(|body| compare_release(&body, env!("CARGO_PKG_VERSION")));
-            CHECK_RUNNING.store(false, AtomicOrdering::Release);
-            let _ = send.send(reply);
-        })
-        .is_err()
-    {
-        CHECK_RUNNING.store(false, AtomicOrdering::Release);
-        dialog::info(owner, TITLE, "Could not start the Astra update check.");
-        return;
+impl ComparedRelease {
+    fn page(&self) -> String {
+        format!("{RELEASES_PAGE}/tag/{}", self.tag)
     }
 
+    fn report(&self, current: &str) -> String {
+        let [major, minor, patch] = self.version;
+        let stable = format!("{major}.{minor}.{patch}");
+        let status = match self.order {
+            Ordering::Greater => format!("Astra {stable} is available. You are running {current}."),
+            Ordering::Equal => {
+                format!("You are running GitHub's latest stable Astra release ({current}).")
+            }
+            Ordering::Less => {
+                format!("Astra {current} is newer than GitHub's latest stable release ({stable}).")
+            }
+        };
+        let mut details = format!("{status}\n\nOfficial stable channel\n{}", self.page());
+        if self.packages.is_empty() {
+            details.push_str(
+                "\n\nGitHub did not list a complete Windows x64 package with a SHA-256 digest.",
+            );
+            return details;
+        }
+        details.push_str("\n\nWindows x64 SHA-256 digests from GitHub");
+        for (name, hash) in &self.packages {
+            details.push_str(&format!("\n{name}\n{hash}"));
+        }
+        details.push_str(
+            "\n\nUse Get-FileHash -Algorithm SHA256 in PowerShell to compare a manually \
+             downloaded file with its digest above. GitHub's digests provide file integrity only.",
+        );
+        details.push_str(if self.has_signature_asset {
+            "\nA publisher signature file is listed. Verify it with the Astra release verifier \
+             and an independently trusted publisher fingerprint before relying on it."
+        } else {
+            "\nThis release has no listed publisher signature for its checksums."
+        });
+        details
+    }
+}
+
+struct Check {
+    receive: Receiver<Reply>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Check {
+    fn start() -> Result<Self, &'static str> {
+        if CHECK_RUNNING.swap(true, AtomicOrdering::AcqRel) {
+            return Err("An Astra update check is still finishing.");
+        }
+        let (send, receive) = mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&cancelled);
+        let worker = thread::Builder::new().name("astra-update-check".into());
+        if worker
+            .spawn(move || {
+                let reply = fetch_metadata(&stop).and_then(|body| compare_release(&body, VERSION));
+                CHECK_RUNNING.store(false, AtomicOrdering::Release);
+                let _ = send.send(reply);
+            })
+            .is_err()
+        {
+            CHECK_RUNNING.store(false, AtomicOrdering::Release);
+            return Err("Could not start the Astra update check.");
+        }
+        Ok(Self { receive, cancelled })
+    }
+}
+
+impl Drop for Check {
+    fn drop(&mut self) {
+        self.cancelled.store(true, AtomicOrdering::Release);
+    }
+}
+
+/// The standalone command shares the About check and opens no browser or profile.
+pub(crate) fn command() -> Option<i32> {
+    let mut args = std::env::args_os().skip(1);
+    if args.next()? != "--check-for-updates" {
+        return None;
+    }
+    let result = if args.next().is_some() {
+        Err("Use --check-for-updates without other launch options.")
+    } else {
+        Check::start().and_then(|check| match check.receive.recv_timeout(CHECK_BUDGET) {
+            Ok(reply) => reply,
+            Err(RecvTimeoutError::Timeout) => Err(TIMED_OUT),
+            Err(RecvTimeoutError::Disconnected) => {
+                Err("The Astra update check stopped unexpectedly.")
+            }
+        })
+    };
+    match result {
+        Ok(release) => {
+            let mut stdout = io::stdout().lock();
+            let result =
+                writeln!(stdout, "{}", release.report(VERSION)).and_then(|()| stdout.flush());
+            Some(if result.is_ok() { 0 } else { 1 })
+        }
+        Err(message) => {
+            let _ = writeln!(io::stderr().lock(), "Astra: {message}");
+            Some(1)
+        }
+    }
+}
+
+pub(super) fn check(owner: HWND) {
+    let check = match Check::start() {
+        Ok(check) => check,
+        Err(message) => {
+            dialog::info(owner, TITLE, message);
+            return;
+        }
+    };
     let progress = Progress {
-        receive,
+        check,
         reply: Cell::new(None),
     };
     let config = TASKDIALOGCONFIG {
@@ -93,73 +193,64 @@ pub(super) fn check(owner: HWND, releases_page: &str) {
     };
     // The modal dialog and its callbacks return before `progress` is dropped.
     let status = unsafe { TaskDialogIndirect(&config, null_mut(), null_mut(), null_mut()) };
-    cancelled.store(true, AtomicOrdering::Release);
+    let reply = progress.reply.take();
+    drop(progress);
     if status < 0 {
         dialog::info(owner, TITLE, "Could not show the Astra update check.");
         return;
     }
-    let Some(reply) = progress.reply.take() else {
+    let Some(reply) = reply else {
         return;
     };
-    let ComparedRelease {
-        version: [major, minor, patch],
-        order,
-        tag,
-    } = match reply {
+    let release = match reply {
         Ok(result) => result,
         Err(message) => {
             dialog::info(owner, TITLE, message);
             return;
         }
     };
-    let current = env!("CARGO_PKG_VERSION");
-    match order {
-        Ordering::Greater => {
-            let release_page = format!("{releases_page}/tag/{tag}");
-            let message = format!(
-                "Astra {major}.{minor}.{patch} is available. You are running {current}.\n\n\
-                 Open this release in your default browser to update manually?"
+    let report = release.report(VERSION);
+    if release.order == Ordering::Greater {
+        let message = format!(
+            "Open the official GitHub release in your default browser to update manually?\n\n{report}"
+        );
+        if dialog::confirm(owner, TITLE, &message)
+            && !platform::open_external(owner, &release.page())
+        {
+            dialog::info(
+                owner,
+                TITLE,
+                &format!(
+                    "Windows could not open the default browser.\n\n{}",
+                    release.page()
+                ),
             );
-            if dialog::confirm(owner, TITLE, &message)
-                && !platform::open_external(owner, &release_page)
-            {
-                dialog::info(
-                    owner,
-                    TITLE,
-                    &format!("Windows could not open the default browser.\n\n{release_page}"),
-                );
-            }
         }
-        Ordering::Equal => dialog::info(
-            owner,
-            TITLE,
-            &format!("You are running GitHub's latest stable Astra release ({current})."),
-        ),
-        Ordering::Less => dialog::info(
-            owner,
-            TITLE,
-            &format!("Astra {current} is newer than GitHub's latest stable release ({major}.{minor}.{patch})."),
-        ),
+    } else {
+        dialog::report(owner, TITLE, &report);
     }
 }
 
 struct Progress {
-    receive: Receiver<Reply>,
+    check: Check,
     reply: Cell<Option<Reply>>,
 }
 
 unsafe extern "system" fn progress_callback(
     hwnd: HWND,
     message: u32,
-    _: usize,
+    elapsed_ms: usize,
     _: isize,
     data: isize,
 ) -> i32 {
     if message == TDN_TIMER as u32 {
         // `data` points to the caller's Progress for this modal dialog only.
         let progress = unsafe { &*(data as *const Progress) };
-        let reply = match progress.receive.try_recv() {
+        let reply = match progress.check.receive.try_recv() {
             Ok(reply) => reply,
+            Err(TryRecvError::Empty) if elapsed_ms as u128 >= CHECK_BUDGET.as_millis() => {
+                Err(TIMED_OUT)
+            }
             Err(TryRecvError::Empty) => return 0,
             Err(TryRecvError::Disconnected) => Err("The Astra update check stopped unexpectedly."),
         };
@@ -182,19 +273,40 @@ struct Release {
 struct Asset {
     name: String,
     size: u64,
+    #[serde(default)]
+    state: String,
+    digest: Option<String>,
 }
 
 impl Release {
-    fn has_windows_package(&self, [major, minor, patch]: Version) -> bool {
+    fn uploaded_asset(&self, name: &str) -> Option<&Asset> {
+        let mut matches = self.assets.iter().filter(|asset| asset.name == name);
+        let asset = matches.next()?;
+        (matches.next().is_none() && asset.size > 0 && asset.state == "uploaded").then_some(asset)
+    }
+
+    fn windows_packages(&self, [major, minor, patch]: Version) -> Vec<(String, String)> {
+        if self.uploaded_asset("SHA256SUMS").is_none() {
+            return Vec::new();
+        }
         let prefix = format!("Astra-Browser-{major}.{minor}.{patch}-win-x64");
-        let setup = format!("{prefix}-Setup.exe");
-        let portable = format!("{prefix}-portable.zip");
-        let has_asset = |name: &str| {
-            self.assets
-                .iter()
-                .any(|asset| asset.name == name && asset.size > 0)
-        };
-        has_asset("SHA256SUMS") && (has_asset(setup.as_str()) || has_asset(portable.as_str()))
+        [
+            format!("{prefix}-Setup.exe"),
+            format!("{prefix}-portable.zip"),
+        ]
+        .into_iter()
+        .filter_map(|name| {
+            let hash = self.uploaded_asset(&name)?.sha256()?;
+            Some((name, hash.to_ascii_lowercase()))
+        })
+        .collect()
+    }
+}
+
+impl Asset {
+    fn sha256(&self) -> Option<&str> {
+        let hash = self.digest.as_deref()?.strip_prefix("sha256:")?;
+        (hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(hash)
     }
 }
 
@@ -207,13 +319,17 @@ fn compare_release(bytes: &[u8], current: &str) -> Reply {
     let current =
         parse_version(current).ok_or("This Astra build has no comparable stable version.")?;
     let order = latest.cmp(&current);
-    if order == Ordering::Greater && !release.has_windows_package(latest) {
+    let packages = release.windows_packages(latest);
+    if order == Ordering::Greater && packages.is_empty() {
         return Err(INCOMPLETE_RELEASE);
     }
+    let has_signature_asset = release.uploaded_asset("SHA256SUMS.p7s").is_some();
     Ok(ComparedRelease {
         version: latest,
         order,
         tag: release.tag_name,
+        packages,
+        has_signature_asset,
     })
 }
 
@@ -281,8 +397,8 @@ fn fetch_metadata(cancelled: &AtomicBool) -> Result<Vec<u8>, &'static str> {
     let budget = || {
         if cancelled.load(AtomicOrdering::Acquire) {
             Err("Astra update check cancelled.")
-        } else if started.elapsed() >= Duration::from_secs(12) {
-            Err("The Astra update check timed out.")
+        } else if started.elapsed() >= CHECK_BUDGET {
+            Err(TIMED_OUT)
         } else {
             Ok(())
         }
@@ -340,6 +456,12 @@ fn fetch_metadata(cancelled: &AtomicBool) -> Result<Vec<u8>, &'static str> {
         WINHTTP_OPTION_AUTOLOGON_POLICY,
         WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH,
     )?;
+    // WINHTTP_NO_CLIENT_CERT_CONTEXT: this public API request never uses a user certificate.
+    if unsafe { WinHttpSetOption(request.raw(), WINHTTP_OPTION_CLIENT_CERT_CONTEXT, null(), 0) }
+        == 0
+    {
+        return Err(NETWORK_ERROR);
+    }
     request.set(WINHTTP_OPTION_MAX_RESPONSE_HEADER_SIZE, 16 * 1024)?;
     budget()?;
     if unsafe { WinHttpSendRequest(request.raw(), null(), 0, null(), 0, 0, 0) } == 0 {
@@ -389,56 +511,67 @@ fn fetch_metadata(cancelled: &AtomicBool) -> Result<Vec<u8>, &'static str> {
 mod tests {
     use super::*;
 
+    const HASH: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const SETUP: &str = "Astra-Browser-0.1.10-win-x64-Setup.exe";
+    const PORTABLE: &str = "Astra-Browser-0.1.10-win-x64-portable.zip";
+
+    fn metadata(assets: Vec<serde_json::Value>) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "tag_name": "v0.1.10", "draft": false, "prerelease": false, "assets": assets,
+            "html_url": "https://example.invalid/",
+        }))
+        .unwrap()
+    }
+
+    fn asset(name: &str, size: u64) -> serde_json::Value {
+        serde_json::json!({
+            "name": name, "state": "uploaded", "size": size, "digest": format!("sha256:{HASH}"),
+            "browser_download_url": "https://example.invalid/",
+        })
+    }
+
     #[test]
     fn compares_official_stable_tags_numerically() {
-        let body = br#"{
-            "tag_name": "v0.1.10",
-            "draft": false,
-            "prerelease": false,
-            "html_url": "https://example.invalid/",
-            "assets": [
-                {"name": "Astra-Browser-0.1.10-win-x64-Setup.exe", "size": 100},
-                {"name": "SHA256SUMS", "size": 100}
-            ]
-        }"#;
+        let body = metadata(vec![asset(SETUP, 100), asset("SHA256SUMS", 100)]);
         assert_eq!(
-            compare_release(body, "0.1.9"),
+            compare_release(&body, "0.1.9"),
             Ok(ComparedRelease {
                 version: [0, 1, 10],
                 order: Ordering::Greater,
                 tag: "v0.1.10".into(),
+                packages: vec![(SETUP.into(), HASH.into())],
+                has_signature_asset: false,
             })
         );
         assert_eq!(
-            compare_release(body, "0.1.10").unwrap().order,
+            compare_release(&body, "0.1.10").unwrap().order,
             Ordering::Equal
         );
         assert_eq!(
-            compare_release(body, "0.2.0").unwrap().order,
+            compare_release(&body, "0.2.0").unwrap().order,
             Ordering::Less
         );
     }
 
     #[test]
     fn requires_a_version_matched_package_and_checksum_for_a_newer_release() {
-        let portable = "Astra-Browser-0.1.10-win-x64-portable.zip";
         let checksum = ("SHA256SUMS", 20);
         let check = |assets: &[(&str, u64)]| {
-            let assets = assets
-                .iter()
-                .map(|(name, size)| serde_json::json!({"name": name, "size": size}))
-                .collect::<Vec<_>>();
-            let body = serde_json::json!({
-                "tag_name": "v0.1.10", "draft": false, "prerelease": false, "assets": assets,
-            });
-            compare_release(&serde_json::to_vec(&body).unwrap(), "0.1.9")
+            let body = metadata(
+                assets
+                    .iter()
+                    .map(|(name, size)| asset(name, *size))
+                    .collect(),
+            );
+            compare_release(&body, "0.1.9")
         };
         for assets in [
             &[][..],
             &[checksum][..],
-            &[(portable, 10)][..],
-            &[(portable, 0), checksum][..],
-            &[(portable, 10), ("SHA256SUMS", 0)][..],
+            &[(PORTABLE, 10)][..],
+            &[(PORTABLE, 0), checksum][..],
+            &[(PORTABLE, 10), ("SHA256SUMS", 0)][..],
+            &[(PORTABLE, 10), (PORTABLE, 12), checksum][..],
             &[("Astra-Browser-0.1.8-win-x64-Setup.exe", 10), checksum][..],
             &[("Astra-Browser-0.1.10-win-arm64-Setup.exe", 10), checksum][..],
         ] {
@@ -454,9 +587,59 @@ mod tests {
             Ordering::Equal
         );
         assert_eq!(
-            check(&[(portable, 10), checksum]).unwrap().order,
+            check(&[(PORTABLE, 10), checksum]).unwrap().order,
             Ordering::Greater
         );
+    }
+
+    #[test]
+    fn only_reports_uploaded_packages_with_a_valid_digest() {
+        for (key, value) in [
+            ("state", serde_json::json!("starter")),
+            ("digest", serde_json::Value::Null),
+            ("digest", serde_json::json!("md5:aa")),
+            ("digest", serde_json::json!("sha256:aa")),
+            (
+                "digest",
+                serde_json::json!(format!("sha256:{}", "x".repeat(64))),
+            ),
+        ] {
+            let mut candidate = asset(SETUP, 100);
+            candidate[key] = value;
+            let assets = vec![candidate.clone(), asset("SHA256SUMS", 100)];
+            assert_eq!(
+                compare_release(&metadata(assets), "0.1.9"),
+                Err(INCOMPLETE_RELEASE)
+            );
+            let assets = vec![candidate, asset(PORTABLE, 100), asset("SHA256SUMS", 100)];
+            let release = compare_release(&metadata(assets), "0.1.9").unwrap();
+            assert_eq!(
+                release.packages,
+                vec![(PORTABLE.to_owned(), HASH.to_owned())]
+            );
+        }
+    }
+
+    #[test]
+    fn release_report_uses_the_fixed_channel_and_separates_signer_trust() {
+        let body = metadata(vec![asset(SETUP, 100), asset("SHA256SUMS", 100)]);
+        let release = compare_release(&body, "0.1.9").unwrap();
+        let report = release.report("0.1.9");
+        assert_eq!(release.page(), format!("{RELEASES_PAGE}/tag/v0.1.10"));
+        assert!(report.contains(&format!("{SETUP}\n{HASH}")));
+        assert!(report.contains("file integrity only"));
+        assert!(report.contains("no listed publisher signature"));
+        assert!(!report.contains("example.invalid"));
+
+        let body = metadata(vec![
+            asset(SETUP, 100),
+            asset("SHA256SUMS", 100),
+            asset("SHA256SUMS.p7s", 500),
+        ]);
+        let release = compare_release(&body, "0.1.9").unwrap();
+        assert!(release
+            .report("0.1.9")
+            .contains("independently trusted publisher fingerprint"));
     }
 
     #[test]

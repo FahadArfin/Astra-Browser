@@ -1,6 +1,8 @@
 use super::*;
 use engine::downloads::{self, WaitDisposition};
+use storage::DownloadSource;
 
+mod recovery;
 mod waiting;
 use crate::closing::DownloadDecision;
 
@@ -9,11 +11,17 @@ const MAX_CHOICES: usize = 64;
 
 impl App {
     pub(super) fn open_downloads(
-        &self,
-        window: &model::Window,
+        &mut self,
+        wid: u64,
         hwnd: HWND,
         selected: u64,
     ) -> Result<(), String> {
+        if recovery::show(self, wid, hwnd)? {
+            return Ok(());
+        }
+        let Some(window) = self.state.session.window(wid) else {
+            return Ok(());
+        };
         let tabs = window.tabs.iter();
         let selected_first = tabs.clone().find(|tab| tab.id == selected);
         let ordered = selected_first
@@ -28,6 +36,7 @@ impl App {
         wid: u64,
         hwnd: HWND,
         affected: &[u64],
+        can_save_sources: bool,
     ) -> Result<DownloadDecision, String> {
         let mut options = vec![
             "Keep these pages open".to_owned(),
@@ -36,10 +45,26 @@ impl App {
         if self.download_wait_disposition(affected) == WaitDisposition::InProgress {
             options.push("Wait for downloads in progress, then review closing".to_owned());
         }
+        let sources = if can_save_sources {
+            recovery::pending(self, affected)
+        } else {
+            Vec::new()
+        };
+        let save_sources = (!sources.is_empty()).then_some(options.len());
+        if save_sources.is_some() {
+            options.push("Save download source pages and close".to_owned());
+        }
         let close = options.len();
         options.push("Close anyway. Pending downloads may be lost.".to_owned());
         match dialog::pick(hwnd, "Closing may interrupt downloads", &options) {
             Some(index) if index == close => return Ok(DownloadDecision::Close),
+            Some(index) if Some(index) == save_sources => {
+                if recovery::confirm_save(hwnd, &sources) {
+                    return Ok(DownloadDecision::SaveSources(
+                        sources.into_iter().map(|source| source.reference).collect(),
+                    ));
+                }
+            }
             Some(2) => {
                 self.refresh_downloads(affected);
                 match waiting::wait(
@@ -81,6 +106,14 @@ impl App {
             _ => {}
         }
         Ok(DownloadDecision::Stay)
+    }
+
+    pub(crate) fn retry_sources_are_current(&self, sources: &[DownloadSource]) -> bool {
+        let ids: Vec<_> = sources.iter().map(|source| source.tab_id).collect();
+        recovery::pending(self, &ids)
+            .iter()
+            .map(|source| source.reference)
+            .eq(sources.iter().copied())
     }
 
     fn pending_downloads(&self, affected: &[u64]) -> bool {

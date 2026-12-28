@@ -1,0 +1,263 @@
+"""Check DXGI presentation mode for a single synthetic video in Astra WebView2."""
+
+import argparse
+from collections import Counter, defaultdict
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import re
+import sys
+import tempfile
+import time
+
+import playback
+from compositing_live import browser_endpoint, owned_gpu_and_renderers, session
+from decoder import DiagnosticError, require_owned, target, update_player
+from isolated_desktop import run_on_desktop
+import runner
+
+
+CATEGORY = "disabled-by-default-gpu.service"
+SWAP_CHAIN_FORMATS = ("BGRA", "NV12", "P010", "RGB10A2", "YUY2")
+DXGI_MODES = {-1: "query_failed", 0: "composed", 1: "overlay", 2: "none", 3: "composition_failure"}
+DECODER = {"kVideoDecoderName": "D3D11VideoDecoder", "kIsPlatformVideoDecoder": True}
+PLAYBACK_SECONDS = 3.0
+
+PAGE = b"""<!doctype html><meta charset=utf-8><title>Astra video overlay fixture</title>
+<link rel="icon" href="data:,">
+<style>body {margin:0;background:#000} video {display:block;width:100vw;height:100vh}</style>
+<video muted playsinline preload="none"></video>
+<script>
+const video = document.querySelector('video');
+let frames = 0;
+video.requestVideoFrameCallback(function presented() {
+    ++frames;
+    video.requestVideoFrameCallback(presented);
+});
+async function playFixture() {
+    video.src = 'clip.mp4';
+    await video.play();
+    return !video.paused;
+}
+function sampleFixture() {
+    return {
+        visible: !document.hidden,
+        playing: !video.paused && !video.ended && !video.error && video.readyState >= 2,
+        size: [video.videoWidth, video.videoHeight],
+        frames,
+        seconds: video.currentTime,
+        dropped: video.getVideoPlaybackQuality().droppedVideoFrames,
+    };
+}
+</script>"""
+
+
+class PresentationTrace:
+    """Pair allowlisted events emitted together by Chromium's SwapChainPresenter."""
+
+    def __init__(self, gpu_pid):
+        self.gpu_pid = gpu_pid
+        self.pending = {}
+        self.present_calls = 0
+        self.unpaired_statistics = 0
+        self.modes_by_format = defaultdict(Counter)
+        self.data_loss = None
+
+    def observe(self, message):
+        if message.get("method") == "Tracing.tracingComplete":
+            self.data_loss = message.get("params", {}).get("dataLossOccurred") is not False
+        elif message.get("method") == "Tracing.dataCollected":
+            for event in message["params"]["value"]:
+                self.record(event)
+
+    def record(self, event):
+        if (event.get("pid") != self.gpu_pid or event.get("cat") != CATEGORY
+                or event.get("ph") not in ("I", "i")):
+            return
+        name = event.get("name")
+        thread, timestamp = event.get("tid"), event.get("ts")
+        if type(thread) is not int or type(timestamp) not in (int, float):
+            return
+        fields = event.get("args", {})
+        if name == "SwapChain::Present":
+            self.present_calls += 1
+            self.pending.pop(thread, None)
+            pixel_format = fields.get("PixelFormat")
+            if pixel_format in SWAP_CHAIN_FORMATS:
+                self.pending[thread] = (timestamp, pixel_format)
+        elif name == "GetFrameStatisticsMedia":
+            present = self.pending.pop(thread, None)
+            mode = fields.get("CompositionMode")
+            if (present is None or not 0 <= timestamp - present[0] <= 100_000
+                    or type(mode) is not int or mode not in DXGI_MODES):
+                self.unpaired_statistics += 1
+            else:
+                self.modes_by_format[present[1]][DXGI_MODES[mode]] += 1
+
+    def summary(self):
+        return {
+            "trace_data_loss": self.data_loss,
+            "swap_chain_present_events": self.present_calls,
+            "unpaired_statistics": self.unpaired_statistics,
+            "statistics_by_swap_chain_format": dict(self.modes_by_format),
+        }
+
+
+def trace_interval(browser, pid, sample_interval):
+    trace = PresentationTrace(pid)
+    browser.call("Tracing.start", {
+        "categories": f"-*,{CATEGORY}", "tracingBackend": "chrome", "transferMode": "ReportEvents",
+    })
+    try:
+        sample = sample_interval()
+    finally:
+        browser.call("Tracing.end", observe=trace.observe)
+        deadline = time.monotonic() + 7
+        while trace.data_loss is None:
+            trace.observe(browser.receive(deadline))
+    return trace.summary(), sample
+
+
+def observe_playback(job, hwnd, page, visible_display, observe_media):
+    def snapshot():
+        result = page.call("Runtime.evaluate", {
+            "expression": "sampleFixture()", "returnByValue": True,
+        }, observe=observe_media)
+        return result["result"]["value"]
+
+    foreground = not visible_display or job.api.foreground() == hwnd
+    start = snapshot()
+    deadline = time.monotonic() + PLAYBACK_SECONDS
+    while (remaining := deadline - time.monotonic()) > 0:
+        if visible_display and job.api.foreground() != hwnd:
+            foreground = False
+        time.sleep(min(0.1, remaining))
+    end = snapshot()
+    return {
+        "visible_playing_1080p": all(s["visible"] and s["playing"] and s["size"] == [1920, 1080]
+                                     for s in (start, end)),
+        "native_window_in_foreground": foreground and job.api.foreground() == hwnd if visible_display else None,
+        "frames_advanced": end["frames"] - start["frames"],
+        "media_seconds_advanced": end["seconds"] - start["seconds"],
+        "dropped_frames": end["dropped"] - start["dropped"],
+    }
+
+
+def exercise(job, port, url, report):
+    if not runner.wait_for(lambda: job.api.loopback_listener_owned(port, job.pids()), 10):
+        raise DiagnosticError("No job-owned IPv4 loopback debugging listener appeared")
+    endpoint = runner.wait_for(lambda: target(job, port, url), 5)
+    hwnd = job.main_window("Astra")
+    if not endpoint or not hwnd:
+        raise DiagnosticError("The disposable fixture page or its Astra window was unavailable")
+    visible_display = report["desktop"] == "visible_display"
+    if visible_display and not runner.wait_for(lambda: job.api.foreground() == hwnd, 5):
+        raise DiagnosticError("The disposable Astra fixture did not reach the foreground")
+
+    with session(job, port, browser_endpoint(job, port)) as browser, session(job, port, endpoint) as page:
+        version = browser.call("Browser.getVersion").get("product", "")
+        report["browser_product"] = version if re.fullmatch(r"[a-zA-Z0-9 /._-]{1,80}", version) else None
+        gpu_pid, _ = owned_gpu_and_renderers(browser, job)
+        if not runner.wait_for(lambda: page.evaluate("typeof playFixture === 'function'"), 3):
+            raise DiagnosticError("The local single-video fixture did not initialize")
+
+        report["blank"], _ = trace_interval(browser, gpu_pid, lambda: time.sleep(0.5))
+        players = {}
+
+        def observe_media(message):
+            update_player(players, message)
+
+        page.call("Media.enable", observe=observe_media)
+        started = page.call("Runtime.evaluate", {
+            "expression": "playFixture()", "awaitPromise": True, "returnByValue": True,
+        }, observe=observe_media)
+        if started.get("result", {}).get("value") is not True:
+            raise DiagnosticError("The synthetic video did not start")
+        time.sleep(0.6)
+        report["video"], report["playback"] = trace_interval(
+            browser, gpu_pid, lambda: observe_playback(job, hwnd, page, visible_display, observe_media),
+        )
+        page.call("Media.disable", observe=observe_media)
+        report["stable_d3d11_platform_decoder"] = list(players.values()) == [DECODER]
+        require_owned(job, port)
+        if owned_gpu_and_renderers(browser, job)[0] != gpu_pid:
+            raise DiagnosticError("The WebView2 GPU process changed during the trace")
+
+
+def run(exe, clip, desktop, report):
+    browser = runner.Browser("Astra", exe, report["exe_sha256"])
+    runner.verify_profile_policy(browser)
+    profile = runner.disposable_profile()
+    try:
+        with playback.fixture(clip, "autoplay", document=PAGE) as (url, _):
+            port = runner.debug_port()
+            command, env = runner.browser_command(browser, profile, [url], "fresh", port)
+            env["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] += " --remote-debugging-address=127.0.0.1"
+            if playback.digest(exe) != browser.version:
+                raise DiagnosticError("The Astra executable changed before launch")
+            with runner.Job(runner.Windows(), command, env, desktop=desktop) as job:
+                try:
+                    exercise(job, port, url, report)
+                finally:
+                    report["graceful_exit"] = job.graceful_exit("Astra")
+    finally:
+        report["profile_removed"] = runner.remove_profile(profile, seconds=3)
+
+
+def assess(report):
+    blank, video, playback = (report[key] for key in ("blank", "video", "playback"))
+    if not (report["graceful_exit"] and report["profile_removed"]):
+        return "incomplete"
+    if (blank["trace_data_loss"] or video["trace_data_loss"] or blank["swap_chain_present_events"]
+            or blank["unpaired_statistics"] or not report["stable_d3d11_platform_decoder"]
+            or not playback["visible_playing_1080p"] or playback["frames_advanced"] < 2
+            or playback["media_seconds_advanced"] < 2.5):
+        return "inconclusive"
+    if report["desktop"] != "visible_display" or playback["native_window_in_foreground"] is not True:
+        return "inconclusive"
+    modes = Counter()
+    for counts in video["statistics_by_swap_chain_format"].values():
+        modes.update(counts)
+    if modes["overlay"] >= 2:
+        return "overlay_observed"
+    if modes["composed"] >= 2 and not modes["overlay"] and not video["unpaired_statistics"]:
+        return "composed_samples_observed"
+    return "inconclusive"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--exe", required=True, type=Path)
+    parser.add_argument("--ffmpeg", default=playback.ffmpeg_path(), type=Path)
+    parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--visible-display", action="store_true",
+                        help="Run the fixture in the foreground on a dedicated test display/session")
+    args = parser.parse_args()
+    if sys.platform != "win32" or not args.exe.is_file() or args.exe.name.casefold() != "astra.exe":
+        parser.error("Use an existing Windows Astra.exe")
+    if not args.ffmpeg or not args.ffmpeg.is_file():
+        parser.error("Supply --ffmpeg pointing to FFmpeg with libx264")
+    args.out.mkdir(parents=True, exist_ok=True)
+    exe = args.exe.resolve()
+    report = {"utc": datetime.now(timezone.utc).isoformat(), "exe_sha256": playback.digest(exe),
+              "desktop": "visible_display" if args.visible_display else "private_desktop",
+              "status": "incomplete"}
+    try:
+        with tempfile.TemporaryDirectory(prefix="astra-overlay-media-") as folder:
+            clip, report["fixture"] = playback.generate(args.ffmpeg, 1080, Path(folder), "autoplay")
+            if args.visible_display:
+                run(exe, clip, None, report)
+            else:
+                run_on_desktop(lambda desktop: run(exe, clip, desktop, report))
+        report["status"] = assess(report)
+    except DiagnosticError as error:
+        report["error"] = str(error)
+    except Exception as error:
+        # Protocol and transport errors can include private endpoints.
+        report["error"] = type(error).__name__
+    (args.out / "results.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    return {"overlay_observed": 0, "incomplete": 1}.get(report["status"], 2)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

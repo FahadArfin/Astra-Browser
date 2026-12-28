@@ -7,8 +7,9 @@ Run on the isolated desktop:
 The permissions_origin_live case checks two same-host loopback origins in
 one disposable profile, including a read-only query after the first Block.
 
-On GitHub-hosted Windows, --hosted-foreground tests the notification prompt
-with foreground ownership, a disposable profile, and loopback traffic.
+On GitHub-hosted Windows, --hosted-foreground verifies native Block and Allow
+choices at separate loopback origins, then reads them back after an Astra
+restart in the same disposable profile.
 The --hosted-protocol case checks unregistered protocol cancellation.
 """
 
@@ -33,7 +34,7 @@ from features import FeatureRun, GW_OWNER, powershell
 from isolated_checks import check_desktop
 from msaa_live import ROLE_PAGE_TAB, ROLE_PUSH_BUTTON, require
 from origin_live import client_for
-from smoke import Browser, FixtureHandler, SmokeFailure, WM_GETTEXT, bind, loopback_fixture, win_error
+from smoke import Browser, FixtureHandler, SmokeFailure, WM_CLOSE, WM_GETTEXT, bind, loopback_fixture, win_error
 from tabflows import mouse_coordinates
 from wheel_live import IsolatedWheel, close
 from wizard import TDM_CLICK_BUTTON, disposable_workspace
@@ -48,15 +49,17 @@ GWL_EXSTYLE = -20
 WS_EX_NOACTIVATE = 0x08000000
 DENY_BUTTONS = ("Block", "Don't allow", "Deny")
 NOTIFICATION_DIALOG = "Notification permission"
-NOTIFICATION_BLOCK = 100
+NOTIFICATION_CHOICES = {"Block": (100, "denied"), "Allow": (101, "granted")}
+NOTIFICATION_STATES = ("default", "denied", "granted")
 EVENTS = {
     "protocol": {"ready", "trusted", "stayed"},
     "sharing": {"ready", "unsupported", "trusted", "denied", "unexpected"},
     "permission": {"ready", "unsupported", "trusted", "denied", "prompt", "unexpected",
                    "focused", "unfocused", "visible", "hidden"},
-    "notification": {"ready", "unsupported", "insecure", "trusted", "denied", "default", "unexpected",
-                     "focused", "unfocused", "visible", "hidden"},
-    "notification-readback": {"denied", "unexpected"},
+    "notification": {"ready", "unsupported", "insecure", "trusted", "unexpected",
+                     "focused", "unfocused", "visible", "hidden", *NOTIFICATION_STATES},
+    "notification-readback": {"unexpected", *NOTIFICATION_STATES},
+    "notification-restarted": {"unexpected", *NOTIFICATION_STATES},
     "permission-readback": {"denied", "prompt", "unexpected"},
 }
 
@@ -69,6 +72,7 @@ const mark = name => fetch(location.pathname + '/' + name, {
     method: 'POST', mode: 'same-origin', credentials: 'omit', cache: 'no-store', keepalive: true,
 }).catch(() => {});
 const test = '__TEST__';
+const notificationStates = ['default', 'denied', 'granted'];
 const probe = document.querySelector('#probe');
 addEventListener('load', async () => {
     if (location.hostname !== '127.0.0.1') return;
@@ -76,8 +80,9 @@ addEventListener('load', async () => {
         if (test === 'notification') mark('insecure');
         return;
     }
-    if (test === 'notification-readback') {
-        mark(globalThis.Notification?.permission === 'denied' ? 'denied' : 'unexpected');
+    if (test === 'notification-readback' || test === 'notification-restarted') {
+        const state = globalThis.Notification?.permission;
+        mark(notificationStates.includes(state) ? state : 'unexpected');
         return;
     }
     if (test === 'permission' || test === 'permission-readback') {
@@ -146,7 +151,7 @@ probe?.addEventListener('click', async event => {
         // Only request permission. Never create or display a notification.
         try {
             const state = await Notification.requestPermission();
-            mark(state === Notification.permission && (state === 'denied' || state === 'default')
+            mark(state === Notification.permission && notificationStates.includes(state)
                 ? state : 'unexpected');
         } catch {
             mark('unexpected');
@@ -210,7 +215,7 @@ class Handler(FixtureHandler):
             return self.send_error(404)
         if case == "protocol":
             control = f'<a id="probe" href="{self.server.scheme}:fixture">Run fixture</a>'
-        elif case in ("notification-readback", "permission-readback"):
+        elif case in ("notification-readback", "notification-restarted", "permission-readback"):
             control = ""
         else:
             control = '<button id="probe">Run fixture</button>'
@@ -384,13 +389,19 @@ class PermissionRun(FeatureRun):
     def event(self, case, key):
         return self.fixture.beacons((case, key))
 
-    def load(self, case):
-        self.url = self.fixture.origin + self.fixture.prefix + "/" + case
-        self.browser.navigate(self.frame, self.url)
+    def case_url(self, case):
+        return f"{self.fixture.origin}{self.fixture.prefix}/{case}"
 
+    def load(self, case):
+        self.url = self.case_url(case)
+        self.browser.navigate(self.frame, self.url)
+        return self.wait_for_fixture(case)
+
+    def wait_for_fixture(self, case):
         def fixture_loaded():
             require(not self.event(case, "insecure"), "The loopback page did not have a secure context")
-            return ((self.event(case, "ready") or self.event(case, "unsupported"))
+            return (self.event(case, "document_get")
+                    and (self.event(case, "ready") or self.event(case, "unsupported"))
                     and self.browser.state(self.frame) == (f"{TITLE} — Astra", self.url))
 
         try:
@@ -586,17 +597,35 @@ class PermissionRun(FeatureRun):
                 "permission": "idle-detection", "initial_web_permission": "prompt",
                 "trusted_activation": True, "web_outcome": state}
 
-    def notification_permission(self, evidence):
+    def foreground_notification_frame(self):
+        def is_foreground():
+            self.browser.require_owned(self.frame)
+            if self.input.foreground() != self.frame:
+                self.input.activate(self.frame)
+            return self.input.foreground() == self.frame
+
+        self.wait("the disposable Astra frame to become foreground", is_foreground)
+
+    def notification_navigation_complete(self):
+        with client_for(self, self.frame) as client:
+            return any(client.integer(13, "accRole", control) == ROLE_PUSH_BUTTON
+                       and client.name(control) == "Reload"
+                       for control in client.children())
+
+    def notification_permission(self, evidence, *, choice, launch_document):
         case = "notification"
-        require(self.load(case),
-                "Notifications did not start in their default permission state")
+        if launch_document:
+            ready = self.wait_for_fixture(case)
+        else:
+            ready = self.load(case)
+        require(ready, "Notifications did not start in their default permission state")
         evidence["initial_web_permission"] = "default"
         foreground = bind(self.input.user, "GetForegroundWindow", wintypes.HWND)
         if self.args.hosted_foreground:
-            self.browser.require_owned(self.frame)
-            if foreground() != self.frame:
-                self.input.activate(self.frame)
-            self.wait("the disposable Astra frame to become foreground", lambda: foreground() == self.frame)
+            # NotificationPermission requires a committed document. The page's
+            # load beacon can precede the host's NavigationCompleted event.
+            self.wait("the notification fixture navigation to complete", self.notification_navigation_complete)
+            self.foreground_notification_frame()
         before_foreground = foreground() == self.frame
         if not self.args.hosted_foreground:
             require(not before_foreground, "The isolated Astra frame unexpectedly held foreground ownership")
@@ -612,7 +641,8 @@ class PermissionRun(FeatureRun):
                 require(foreground() != self.frame, "The isolated Astra frame gained foreground ownership")
                 require(not (self.related_windows(pids) - before),
                         "A native window appeared for the background notification request")
-                require(not self.event(case, "unexpected"), "The background request returned an unexpected decision")
+                require(not (self.event(case, "granted") or self.event(case, "unexpected")),
+                        "The background notification request returned an unexpected decision")
                 return next((state for state in ("default", "denied") if self.event(case, state) == 1), None)
 
             evidence["web_outcome"] = self.wait("the safe background notification decision", background_decision)
@@ -621,8 +651,10 @@ class PermissionRun(FeatureRun):
             evidence["native_prompt_observed"] = False
             return
 
+        button_id, expected = NOTIFICATION_CHOICES[choice]
+
         def find_prompt():
-            early = [state for state in ("default", "denied", "unexpected") if self.event(case, state)]
+            early = [state for state in (*NOTIFICATION_STATES, "unexpected") if self.event(case, state)]
             if early:
                 evidence["web_outcome_before_prompt"] = early
                 raise SmokeFailure("The notification request settled before an Astra decision")
@@ -631,7 +663,7 @@ class PermissionRun(FeatureRun):
 
         dialog = self.wait("Astra's notification permission prompt", find_prompt)
         require(self.class_name(dialog) == "#32770" and self.get_window(dialog, GW_OWNER) == self.frame,
-                "The notification prompt did not belong to the isolated Astra frame")
+                "The notification prompt did not belong to the disposable Astra frame")
         self.input.window_thread(self.browser, dialog)
 
         controls = []
@@ -646,9 +678,11 @@ class PermissionRun(FeatureRun):
                              self.native.enumerator, wintypes.LPARAM)
         enum_children(dialog, visit, 0)
         labels = [self.control_text(control) for control in controls if self.class_name(control) == "Static"]
-        block = self.get_item(dialog, NOTIFICATION_BLOCK)
-        native_block = block and self.native.visible(block) and self.control_text(block) == "Block"
-        if self.fixture.origin not in labels or not native_block:
+        button = self.get_item(dialog, button_id)
+        enabled = bind(self.input.user, "IsWindowEnabled", wintypes.BOOL, wintypes.HWND)
+        native_button = (button and self.browser.owns(button) and self.native.visible(button)
+                         and enabled(button) and self.control_text(button).replace("&", "") == choice)
+        if self.fixture.origin not in labels or not native_button:
             # The themed TaskDialog can use DirectUI children with zero Win32
             # IDs. Inspect only the verified process and exact native dialog.
             self.browser.require_owned(dialog)
@@ -672,51 +706,52 @@ ConvertTo-Json -InputObject $result -Compress
                                              .replace("__OWNER__", str(self.browser.process.pid))))
             self.browser.require_owned(dialog)
             labels.extend(item["text"] for item in entries)
+            button_ids = (str(button_id), f"Button_{button_id}", f"CommandLink_{button_id}")
             matches = [item for item in entries if item["role"] == "ControlType.Button"
-                       and item["enabled"] and item["text"].replace("&", "") == "Block"
-                       and item["id"] in ("100", "Button_100", "CommandLink_100")]
-            native_block = native_block or len(matches) == 1
+                       and item["enabled"] and item["text"].replace("&", "") == choice
+                       and item["id"] in button_ids]
+            native_button = native_button or len(matches) == 1
         require(self.fixture.origin in labels, "The native notification prompt did not name the exact loopback origin")
-        require(native_block, "The notification prompt did not expose its Block button")
-        require(find_prompt() == dialog, "The notification prompt changed before the Block decision")
-        self.browser.post(dialog, TDM_CLICK_BUTTON, NOTIFICATION_BLOCK)
-        evidence["native_prompt"] = {"title": NOTIFICATION_DIALOG, "origin": self.fixture.origin, "button": "Block"}
+        require(native_button, f"The notification prompt did not expose its {choice} button")
+        require(find_prompt() == dialog and self.get_window(dialog, GW_OWNER) == self.frame,
+                f"The notification prompt changed before the {choice} decision")
+        self.browser.post(dialog, TDM_CLICK_BUTTON, button_id)
+        evidence["native_prompt"] = {"title": NOTIFICATION_DIALOG, "origin": self.fixture.origin, "button": choice}
 
-        def decision():
-            require(not (self.event(case, "default") or self.event(case, "unexpected")),
-                    "Blocking notifications did not return a matching denied permission state")
-            return self.event(case, "denied") == 1
-
-        self.wait("the denied notification permission from the loopback page", decision)
-        evidence["web_outcome"] = "denied"
+        self.wait(f"the {expected} notification outcome from the loopback page",
+                  lambda: self.notification_state(case, expected))
+        evidence["web_outcome"] = expected
         self.assert_same_tab()
         permissions = self.site_permissions()
-        require("Notifications · Block" in self.list_rows(permissions)[1],
-                "Site permissions did not confirm the saved notification Block")
+        require(f"Notifications · {choice}" in self.list_rows(permissions)[1],
+                f"Site permissions did not confirm the saved notification {choice}")
         self.close_dialog(permissions)
-        evidence["saved_site_permission"] = "Block"
+        evidence["saved_site_permission"] = choice
+        evidence["fresh_document_permission"] = self.notification_readback("notification-readback", expected)
 
-        # Read from a new same-origin document before any permission request.
-        readback = "notification-readback"
-        self.url = f"{self.fixture.origin}{self.fixture.prefix}/{readback}"
-        self.browser.navigate(self.frame, self.url)
+    def notification_state(self, case, expected):
+        outcomes = [state for state in (*NOTIFICATION_STATES, "unexpected") if self.event(case, state)]
+        require(not outcomes or outcomes == [expected],
+                f"The {case} document returned {outcomes!r}, expected {expected!r}")
+        return self.event(case, expected) == 1
 
-        def saved_in_document():
-            require(not self.event(readback, "unexpected"),
-                    "The fresh document did not start with notifications denied")
-            return (self.event(readback, "denied") == 1
-                    and self.browser.state(self.frame) == (f"{TITLE} — Astra", self.url))
-
-        self.wait("the denied permission in a fresh same-origin document", saved_in_document)
+    def notification_readback(self, case, expected, *, launch_document=False):
+        # These pages only read Notification.permission through a new document.
+        if not launch_document:
+            self.url = self.case_url(case)
+            self.browser.navigate(self.frame, self.url)
+        self.wait(f"the saved {expected} notification permission in {case}",
+                  lambda: (self.event(case, "document_get") and self.notification_state(case, expected)
+                           and self.browser.state(self.frame) == (f"{TITLE} — Astra", self.url)))
         self.assert_same_tab()
-        evidence["fresh_document_permission"] = "denied"
+        return expected
 
-    def notification_check(self):
+    def notification_check(self, *, choice=None, launch_document=False):
         notification = {"origin": self.fixture.origin, "mode": (
             "hosted-foreground" if self.args.hosted_foreground else "background_guard"
         )}
         try:
-            self.notification_permission(notification)
+            self.notification_permission(notification, choice=choice, launch_document=launch_document)
         except (OSError, SmokeFailure, subprocess.SubprocessError, ValueError) as error:
             notification.update(status="failed", reason=str(error))
             self.dismiss_dialogs()
@@ -762,15 +797,75 @@ ConvertTo-Json -InputObject $result -Compress
             finally:
                 self.fixture = first
 
-    def run(self, checks):
+    def launch_browser(self, *, case=None, output=None):
+        # Supplying the owned startup URL avoids sending address input while
+        # the native frame and its first WebView2 controller are still starting.
+        launch_args = ()
+        if case is not None:
+            self.url = self.case_url(case)
+            launch_args = (self.url,)
         env = {key: value for key, value in os.environ.items() if not key.upper().startswith("WEBVIEW2_")}
         env["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = (
             f"--disable-background-networking --proxy-server=http://127.0.0.1:{self.fixture.server_port}"
             " --proxy-bypass-list=127.0.0.1"
         )
         with patch.dict(os.environ, env, clear=True):
-            self.browser = Browser(self.native, self.args.exe, self.profile, self.args.out,
-                                   restore=False)
+            self.browser = Browser(self.native, self.args.exe, self.profile, output or self.args.out,
+                                   restore=False, launch_args=launch_args)
+
+    @contextmanager
+    def hosted_notification_session(self, case, *, output=None):
+        self.launch_browser(case=case, output=output)
+        try:
+            self.frame = self.wait("disposable Astra frame", self.first_frame)
+            self.input.window_thread(self.browser, self.frame)
+            self.foreground_notification_frame()
+            yield
+        finally:
+            self.browser.cleanup()
+
+    def hosted_notifications(self, checks):
+        decisions = {}
+        notification = {"status": "failed", "mode": "hosted-foreground", "decisions": decisions}
+        check = {"status": "failed", "notification": notification}
+        checks["ASTRA-0609"] = check
+        blocked = self.fixture
+        with fixture() as allowed:
+            require(blocked.origin != allowed.origin, "Expected distinct notification origins")
+            origins = (("Block", blocked), ("Allow", allowed))
+            try:
+                with self.hosted_notification_session("notification"):
+                    for choice, server in origins:
+                        self.fixture = server
+                        decision = self.notification_check(choice=choice, launch_document=server is blocked)
+                        decisions[choice] = decision
+                        if decision["status"] != "passed":
+                            return
+                    # Require a normal exit so the disposable profile has an
+                    # opportunity to flush its decisions before Astra restarts.
+                    self.browser.post(self.frame, WM_CLOSE)
+                    require(self.browser.process.wait(timeout=8) == 0,
+                            "Astra did not shut down normally after saving its notification decisions")
+
+                self.fixture = blocked
+                output = self.args.out / "restart"
+                output.mkdir()
+                with self.hosted_notification_session("notification-restarted", output=output):
+                    for choice, server in origins:
+                        self.fixture = server
+                        _, expected = NOTIFICATION_CHOICES[choice]
+                        decisions[choice]["restarted_document_permission"] = self.notification_readback(
+                            "notification-restarted", expected, launch_document=server is blocked,
+                        )
+            finally:
+                self.fixture = blocked
+        notification["status"] = check["status"] = "passed"
+
+    def run(self, checks):
+        if self.args.hosted_foreground and not self.args.hosted_protocol:
+            self.hosted_notifications(checks)
+            return
+        self.launch_browser()
         try:
             self.frame = self.wait("disposable Astra frame", self.first_frame)
             self.input.window_thread(self.browser, self.frame)
@@ -783,10 +878,6 @@ ConvertTo-Json -InputObject $result -Compress
                 return
             if self.args.hosted_protocol:
                 checks["ASTRA-0618"] = self.protocol()
-                return
-            if self.args.hosted_foreground:
-                notification = self.notification_check()
-                checks["ASTRA-0609"] = {"status": notification["status"], "notification": notification}
                 return
             for requirement, exercise in (
                 ("ASTRA-0618", self.protocol), ("ASTRA-0612", self.sharing), ("ASTRA-0609", self.permission),
@@ -840,7 +931,9 @@ def main():
         args.hosted_foreground = True
     else:
         check_desktop()
-    args.timeout = 8 if args.hosted_foreground else 4
+    args.timeout = 4
+    if args.hosted_foreground:
+        args.timeout = 8 if args.hosted_protocol else 15
     with args.exe.open("rb") as executable:
         report = {"sha256": hashlib.file_digest(executable, "sha256").hexdigest(), "checks": {}}
     if args.hosted_foreground and report["sha256"] != os.environ.get("ASTRA_BUILD_SHA256"):

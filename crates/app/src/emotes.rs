@@ -2,8 +2,10 @@
 mod bttv;
 mod ffz;
 mod seventv;
+mod seventv_chat;
 
 mod request;
+pub(crate) mod twitch_chat;
 
 use std::{
     cell::{Cell, OnceCell},
@@ -600,20 +602,7 @@ unsafe fn start(hwnd: HWND, state: &Dialog) -> Result<(), &'static str> {
 
 fn normalize(entries: impl Iterator<Item = (String, Option<EmoteLink>)>) -> Reply {
     let mut codes: Vec<_> = entries
-        .filter(|(code, _)| {
-            !code.is_empty()
-                && code.len() <= MAX_CODE_BYTES
-                && !code.starts_with(['/', '.'])
-                && !code.chars().any(|c| {
-                    c.is_control()
-                        || c.is_whitespace()
-                        || matches!(
-                            c,
-                            '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-                                | '\u{2066}'..='\u{2069}' | '\u{feff}'
-                        )
-                })
-        })
+        .filter(|(code, _)| valid_code(code))
         .map(|(text, link)| {
             let lowercase = (!text.is_ascii()
                 || text.bytes().any(|byte| byte.is_ascii_uppercase()))
@@ -632,6 +621,21 @@ fn normalize(entries: impl Iterator<Item = (String, Option<EmoteLink>)>) -> Repl
     codes.sort_by(|a, b| a.search_key().cmp(b.search_key()).then(a.text.cmp(&b.text)));
     codes.dedup_by(|a, b| a.text == b.text);
     Ok(codes)
+}
+
+fn valid_code(code: &str) -> bool {
+    !code.is_empty()
+        && code.len() <= MAX_CODE_BYTES
+        && !code.starts_with(['/', '.'])
+        && !code.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(
+                    c,
+                    '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                        | '\u{2066}'..='\u{2069}' | '\u{feff}'
+                )
+        })
 }
 
 fn wide(text: &str) -> Vec<u16> {

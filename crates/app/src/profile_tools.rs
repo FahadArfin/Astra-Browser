@@ -68,7 +68,14 @@ impl App {
             tool,
             generation: None,
         };
-        if let Some(live) = self.live.values().next() {
+        // Keep password removal alive independently of browser tabs. Closing
+        // the initiating WebView before completion can suppress its callback.
+        if let Some(live) = self
+            .live
+            .values()
+            .next()
+            .filter(|_| !matches!(tool, Tool::ClearSavedPasswords))
+        {
             self.run_profile_tool(request, &live.view.core, None);
             return Ok(());
         }
@@ -141,6 +148,19 @@ impl App {
                 });
             }
             Tool::Extensions(entry) => {
+                let frankerfacez_chat = self.state.session.window(wid).and_then(|window| {
+                    let tab = self.state.session.tab(window.active)?;
+                    let live = self.live.get(&tab.id)?;
+                    if tab.failed
+                        || tab.loading
+                        || tab.sleeping
+                        || tab.discarded
+                        || live.suspended_at.is_some()
+                    {
+                        return None;
+                    }
+                    extension_ui::FrankerFaceZChat::capture(&live.view, &tab.url)
+                });
                 // The manager retains its dispatch function across asynchronous operations.
                 let dispatch: Post = Rc::new(move |task| {
                     let _keep_alive = &temporary;
@@ -149,7 +169,10 @@ impl App {
                 extension_ui::show(
                     frame.hwnd,
                     entry,
-                    core,
+                    extension_ui::Context {
+                        core,
+                        frankerfacez_chat,
+                    },
                     &self.state.inventory,
                     dispatch,
                     open_in_profile_tab(wid),

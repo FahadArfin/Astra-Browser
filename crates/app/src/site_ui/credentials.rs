@@ -15,6 +15,8 @@ pub(super) const TITLE: &str = "Password storage and Windows Credential Manager"
 const PROFILE_TITLE: &str = "Passwords and autofill";
 const STATUS_TITLE: &str = "Built-in password and autofill status";
 const REMOVE_TITLE: &str = "Remove saved WebView2 passwords";
+const EXISTING_PASSWORDS: &str =
+    "WebView2 can still autofill previously saved passwords when password autosave is off.";
 
 pub(crate) enum PasswordManagerAction {
     ViewStatus,
@@ -29,23 +31,24 @@ fn profile_status(state: Option<BrowserAutofill>) -> &'static str {
         Some(BrowserAutofill {
             password_autosave: false,
             general_autofill: false,
-        }) => "Built-in password saving and general autofill are off for this profile.",
+        }) => "WebView2 password autosave and general autofill are off for this profile.",
         Some(BrowserAutofill {
             password_autosave: true,
             general_autofill: true,
-        }) => "Warning. Built-in password saving and general autofill are both on.",
+        }) => "Warning. WebView2 password autosave and general autofill are both on.",
         Some(BrowserAutofill {
             password_autosave: true,
             ..
-        }) => "Warning. Built-in password saving is on. General autofill is off.",
-        Some(_) => "Warning. General autofill is on. Built-in password saving is off.",
+        }) => "Warning. WebView2 password autosave is on. General autofill is off.",
+        Some(_) => "Warning. General autofill is on. WebView2 password autosave is off.",
     }
 }
 
 fn prompt(state: Option<BrowserAutofill>) -> String {
     let profile = profile_status(state);
     format!(
-        "{profile}\n\nWindows Credential Manager lets you add and manage credentials for your \
+        "{profile}\n\n{EXISTING_PASSWORDS}\n\n\
+         Windows Credential Manager lets you add and manage credentials for your \
          Windows account across apps and profiles. Astra does not read those entries or use \
          them to fill website forms.\n\nOpen Windows Credential Manager?"
     )
@@ -113,7 +116,8 @@ pub(crate) fn show_status(hwnd: HWND, core: &ICoreWebView2) {
 fn profile_report(state: Option<BrowserAutofill>) -> String {
     let profile = profile_status(state);
     format!(
-        "{profile}\n\nAstra has no built-in password vault. A trusted extension may provide its \
+        "{profile}\n\n{EXISTING_PASSWORDS} Select {REMOVE_TITLE} in {PROFILE_TITLE} to clear \
+         those entries.\n\nAstra has no built-in password vault. A trusted extension may provide its \
          own vault and website autofill, depending on WebView2 compatibility.\n\nWindows Credential \
          Manager stores entries for your Windows account across apps and profiles. Its entries \
          are not used for Astra website autofill."
@@ -163,6 +167,7 @@ mod tests {
             general_autofill: false,
         }));
         assert!(disabled.contains("are off"));
+        assert!(disabled.contains(EXISTING_PASSWORDS));
         assert!(disabled.contains("across apps and profiles"));
         assert!(disabled.contains("does not read"));
     }
@@ -182,6 +187,8 @@ mod tests {
     fn failed_preference_read_reports_unavailable_status_and_storage_scope() {
         let report = profile_report(None);
         assert!(report.starts_with("Astra could not verify"));
+        assert!(report.contains(EXISTING_PASSWORDS));
+        assert!(report.contains("Select Remove saved WebView2 passwords in Passwords and autofill"));
         assert!(report.contains("across apps and profiles"));
         assert!(report.contains("depending on WebView2 compatibility"));
         assert!(report.contains("are not used for Astra website autofill"));

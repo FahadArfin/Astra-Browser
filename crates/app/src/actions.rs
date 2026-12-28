@@ -2,6 +2,7 @@
 mod astra_updates;
 mod downloads;
 mod media_controls;
+pub(crate) use astra_updates::command as update_check_command;
 pub(crate) use media_controls::MediaControlsReady;
 
 use super::*;
@@ -41,7 +42,7 @@ fn about_astra(
 
     const TITLE: &str = "About Astra and updates";
     const WEBVIEW2_UPDATES: &str = "https://developer.microsoft.com/microsoft-edge/webview2/";
-    const ASTRA_RELEASES: &str = "https://github.com/FahadArfin/Astra-Browser/releases";
+    const ASTRA_RELEASES: &str = astra_updates::RELEASES_PAGE;
     const WEBRUST2_RELEASES: &str = "https://github.com/FahadArfin/WebRust2/releases";
     const OPEN_WEBVIEW2_UPDATES: i32 = 100;
     const OPEN_ASTRA_RELEASES: i32 = 101;
@@ -172,7 +173,7 @@ fn about_astra(
         OPEN_ASTRA_RELEASES => ASTRA_RELEASES,
         OPEN_WEBRUST2_RELEASES => WEBRUST2_RELEASES,
         CHECK_ASTRA_RELEASE if !private => {
-            astra_updates::check(hwnd, ASTRA_RELEASES);
+            astra_updates::check(hwnd);
             return AboutOutcome::Dismissed;
         }
         EXIT_FOR_WEBVIEW2_UPDATE if report.restart => return AboutOutcome::ExitRequested,
@@ -364,6 +365,7 @@ impl App {
                     | History
                     | Extensions
                     | OpenExtensionAction
+                    | OpenPasswordManagerExtension
                     | PasswordManagers
                     | Profiles
                     | Translate
@@ -922,11 +924,14 @@ impl App {
             Extensions => {
                 return self.request_profile_tool(wid, Tool::Extensions(EntryPoint::Manager))
             }
-            OpenExtensionAction => {
-                return self.request_profile_tool(
-                    wid,
-                    Tool::Extensions(EntryPoint::ActionPicker(ActionScope::All)),
-                )
+            OpenExtensionAction | OpenPasswordManagerExtension => {
+                let scope = if a == OpenPasswordManagerExtension {
+                    ActionScope::PasswordManagers
+                } else {
+                    ActionScope::All
+                };
+                return self
+                    .request_profile_tool(wid, Tool::Extensions(EntryPoint::ActionPicker(scope)));
             }
             PasswordManagers => {
                 use site_ui::PasswordManagerAction;
@@ -955,7 +960,7 @@ impl App {
                     None => return Ok(()),
                 }
             }
-            Downloads => self.open_downloads(w, hwnd, id)?,
+            Downloads => return self.open_downloads(wid, hwnd, id),
             Media => return self.media_controls(wid, hwnd, id),
             _ => {
                 if matches!(a, Reload | HardReload | DevTools) {

@@ -2302,6 +2302,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     place_window_rect(hwnd, bounds, NO_REORDER);
                 }
             }
+            // The monitor or desktop color mode can change without moving the
+            // frame or changing its bounds. Refresh the visible WebViews' host
+            // position so the runtime can reevaluate the output they occupy.
+            state.resize.request(wid, true);
             resize();
         }
         WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED | WM_DWMCOMPOSITIONCHANGED => {
@@ -2310,6 +2314,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
             if msg == WM_DWMCOMPOSITIONCHANGED {
                 state.resize.display_changed();
+                state.resize.request(wid, true);
             }
             state.transitions.invalidate_preferences(hwnd, layout);
             state.refresh_theme.set(true);

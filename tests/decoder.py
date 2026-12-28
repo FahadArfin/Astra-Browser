@@ -359,9 +359,10 @@ def diagnose(job, port, url, events, result, *, report_track_color=False):
     evidence(result)
 
 
-def trial(api, browser, clip, result, *, report_track_color=False):
+def trial(api, browser, clip, result, *, report_track_color=False, document=None,
+          prepare_window=None, sample_display=None):
     with tempfile.TemporaryDirectory(prefix="astra-decoder-") as profile:
-        with playback.fixture(clip, "autoplay") as (url, events):
+        with playback.fixture(clip, "autoplay", document=document) as (url, events):
             port = debug_port()
             argv, env = browser_command(browser, Path(profile), [url], "normal", port)
             env["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] += " --remote-debugging-address=127.0.0.1"
@@ -371,8 +372,13 @@ def trial(api, browser, clip, result, *, report_track_color=False):
                 raise DiagnosticError("Astra executable changed")
             with Job(api, argv, env) as job:
                 try:
+                    if prepare_window is not None:
+                        prepare_window(job)
                     diagnose(job, port, url, events, result,
                              report_track_color=report_track_color)
+                    if sample_display is not None:
+                        # The fixture continues playing after the measured interval.
+                        result["desktop_sample"] = sample_display(job)
                 finally:
                     result["graceful_exit"] = job.graceful_exit("Astra")
                 if not result["graceful_exit"]:

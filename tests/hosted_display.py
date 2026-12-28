@@ -2,6 +2,7 @@
 
 import ctypes
 from ctypes import wintypes as w
+from configparser import ConfigParser, Error as ConfigError
 from dataclasses import dataclass
 import hashlib
 import json
@@ -10,6 +11,10 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
+
+if os.name == "nt":
+    import winreg
 
 
 REPOSITORY = "FahadArfin/Astra-Browser"
@@ -26,15 +31,24 @@ SPIF_SENDCHANGE = 0x0002
 CONTRAST_CAPTURES = {
     "system_before", "light_regular", "dark_regular", "light_compact", "dark_compact", "system_compact",
 }
+THEMES_KEY = r"Software\Microsoft\Windows\CurrentVersion\Themes"
+CONTRAST_KEY = r"Control Panel\Accessibility\HighContrast"
+CONTRAST_SCHEME_VALUES = (
+    "High Contrast Scheme", "Previous High Contrast Scheme MUI Value", "Previous High Contrast Scheme MUI Ptr",
+)
+PALETTE = {
+    "window_rgb": (5, "Window"), "window_text_rgb": (8, "WindowText"),
+    "highlight_rgb": (13, "Hilight"), "highlight_text_rgb": (14, "HilightText"),
+}
 
 
 class Unavailable(RuntimeError):
     pass
 
 
-def hosted(environment):
+def hosted(environment, *, scope="display"):
     expected = {
-        "ASTRA_DESKTOP_SCOPE": "display",
+        "ASTRA_DESKTOP_SCOPE": scope,
         "GITHUB_ACTIONS": "true",
         "GITHUB_EVENT_NAME": "workflow_dispatch",
         "GITHUB_REF": "refs/heads/main",
@@ -88,6 +102,7 @@ class Preferences:
         if not desktop or not close_desktop(desktop):
             raise Unavailable("The desktop job cannot read its interactive desktop")
         self.query = bind(user, "SystemParametersInfoW", w.BOOL, w.UINT, w.UINT, w.LPVOID, w.UINT)
+        self.get_color = bind(user, "GetSysColor", w.DWORD, ctypes.c_int)
 
     def spi(self, name, action, size, value, flags=0):
         ctypes.set_last_error(0)
@@ -105,6 +120,13 @@ class Preferences:
         self.spi("SPI_GETCLIENTAREAANIMATION", SPI_GETCLIENTAREAANIMATION, 0, ctypes.byref(value))
         return bool(value.value)
 
+    def palette(self):
+        palette = {}
+        for role, (index, _) in PALETTE.items():
+            color = self.get_color(index)
+            palette[role] = [(color >> shift) & 255 for shift in (0, 8, 16)]
+        return palette
+
     def set_contrast(self, state):
         if not state.scheme:
             raise Unavailable("Windows supplied no named high-contrast scheme")
@@ -120,6 +142,134 @@ class Preferences:
                  ctypes.c_void_p(int(enabled)), SPIF_SENDCHANGE)
 
 
+def registered_theme():
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, THEMES_KEY) as key:
+        value, kind = winreg.QueryValueEx(key, "CurrentTheme")
+    if kind not in (winreg.REG_SZ, winreg.REG_EXPAND_SZ):
+        raise Unavailable("Windows did not provide a valid active theme path")
+    return Path(os.path.expandvars(value))
+
+
+def contrast_theme_palette(theme):
+    config = ConfigParser(interpolation=None)
+    try:
+        contents = theme.read_bytes()
+        encoding = "utf-16" if contents.startswith((b"\xff\xfe", b"\xfe\xff")) else "mbcs"
+        config.read_string(contents.decode(encoding))
+        if config.getint("VisualStyles", "HighContrast") <= 0:
+            raise ValueError("the visual style does not enable contrast")
+        colors = config[r"Control Panel\Colors"]
+        palette = {role: [int(channel) for channel in colors[name].split()] for role, (_, name) in PALETTE.items()}
+        if any(len(rgb) != 3 or any(not 0 <= channel <= 255 for channel in rgb) for rgb in palette.values()):
+            raise ValueError("the theme contains an invalid RGB color")
+    except (OSError, ConfigError, KeyError, ValueError) as error:
+        raise Unavailable(f"Cannot load the installed Windows contrast palette: {error}") from error
+    return palette
+
+
+def saved_contrast_schemes(key):
+    values = {}
+    for name in CONTRAST_SCHEME_VALUES:
+        try:
+            values[name] = winreg.QueryValueEx(key, name)
+        except FileNotFoundError:
+            values[name] = None
+    return values
+
+
+def restore_contrast_schemes(key, saved):
+    current = saved_contrast_schemes(key)
+    for name, value in saved.items():
+        if current[name] == value:
+            continue
+        if value is None:
+            winreg.DeleteValue(key, name)
+        else:
+            data, kind = value
+            winreg.SetValueEx(key, name, 0, kind, data)
+
+
+def apply_theme(windows, theme):
+    # Use the Windows .theme association's own handler and wait for that
+    # process. No external theme tool or synthetic app preference is involved.
+    system = windows / "System32"
+    command = [str(system / "rundll32.exe"), f"{system / 'themecpl.dll'},OpenThemeAction", str(theme)]
+    subprocess.run(command, timeout=10, check=True, creationflags=subprocess.CREATE_NO_WINDOW)
+
+
+def wait_for_appearance(read, expected, description):
+    deadline = time.monotonic() + 8
+    settled = 0
+    observed = None
+    while time.monotonic() < deadline:
+        observed = read()
+        settled = settled + 1 if observed == expected else 0
+        if settled == 3:
+            return
+        time.sleep(0.15)
+    raise Unavailable(f"Windows did not settle on {description}: {observed!r}")
+
+
+def verify_contrast_theme(settings, probe, result):
+    # The opt-in Windows Server 2022 image can start with an empty SPI scheme.
+    # Apply its built-in theme through Windows and keep the active theme as the
+    # restoration target. All preflight reads happen before the first mutation.
+    windows = Path(os.environ["SystemRoot"]).resolve(strict=True)
+    resources = windows / "Resources"
+    app_themes = (Path(os.environ["LOCALAPPDATA"]) / "Microsoft/Windows/Themes").resolve()
+    original = registered_theme().resolve(strict=True)
+    if (original.suffix.lower() != ".theme" or not original.is_file()
+            or not (original.is_relative_to(resources) or original.is_relative_to(app_themes))):
+        raise Unavailable("The active Windows theme cannot be safely reapplied")
+    contrast_theme = resources / "Ease of Access Themes/hcblack.theme"
+    if contrast_theme.resolve(strict=True) != contrast_theme:
+        raise Unavailable("The installed Windows contrast theme does not resolve inside Windows")
+    palette = contrast_theme_palette(contrast_theme)
+    before = settings.contrast(), settings.palette()
+    before_animation = settings.animation()
+    result["native_original"] = {"high_contrast": before[0].enabled, "palette": before[1],
+                                 "animation_effects": before_animation}
+    if before[0].enabled:
+        raise Unavailable("Windows changed contrast preferences before the probe started")
+    if palette == before[1]:
+        raise Unavailable("The installed contrast theme must differ from the runner's original palette")
+
+    def read_appearance():
+        return settings.contrast().enabled, settings.palette()
+
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, CONTRAST_KEY, 0, winreg.KEY_READ | winreg.KEY_SET_VALUE) as key:
+        schemes = saved_contrast_schemes(key)
+        try:
+            apply_theme(windows, contrast_theme)
+            wait_for_appearance(read_appearance, (True, palette), "the installed high contrast palette")
+            active = settings.contrast(), settings.animation(), settings.palette()
+            if not active[0].enabled or active[2] != palette:
+                raise Unavailable("Windows changed the high contrast palette before launching the probe")
+            result["native_before_probe"] = {"high_contrast": True, "palette": active[2],
+                                             "animation_effects": active[1], "theme": contrast_theme.name}
+            probe()
+            if (settings.contrast(), settings.animation(), settings.palette()) != active:
+                raise RuntimeError("The Windows high contrast theme changed during the probe")
+        finally:
+            result["restored"] = False
+            try:
+                try:
+                    apply_theme(windows, original)
+                    wait_for_appearance(read_appearance, (False, before[1]), "the original Windows palette")
+                finally:
+                    try:
+                        restore_contrast_schemes(key, schemes)
+                    finally:
+                        restore_if_changed(settings.animation, settings.set_animation, before_animation)
+                if (settings.contrast(), settings.palette()) != before or settings.animation() != before_animation:
+                    raise RuntimeError("Windows did not restore the original accessibility preferences")
+                if registered_theme().resolve(strict=True) != original or saved_contrast_schemes(key) != schemes:
+                    raise RuntimeError("Windows did not restore the original theme and remembered contrast scheme")
+            except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+                raise RuntimeError(f"Restoring the original Windows theme failed: {error}") from error
+            result["restored"] = True
+
+
 def restore_if_changed(read, write, saved):
     try:
         current = read()
@@ -131,6 +281,8 @@ def restore_if_changed(read, write, saved):
 
 def verify_preference_case(settings, contrast_on, probe, result):
     saved_contrast = settings.contrast()
+    if contrast_on and not saved_contrast.enabled and not (saved_contrast.scheme or "").strip():
+        return verify_contrast_theme(settings, probe, result)
     saved_animation = settings.animation()
     try:
         if saved_contrast.enabled != contrast_on:
@@ -144,9 +296,13 @@ def verify_preference_case(settings, contrast_on, probe, result):
         if current[0].enabled != contrast_on or not contrast_on and current[1]:
             raise Unavailable("Windows readback did not confirm the requested accessibility preferences")
         result["native_before_probe"] = {"high_contrast": current[0].enabled, "animation_effects": current[1]}
+        if contrast_on:
+            result["native_before_probe"]["palette"] = settings.palette()
         probe()
         if (settings.contrast(), settings.animation()) != current:
             raise RuntimeError("The Windows preferences changed during the probe")
+        if contrast_on and settings.palette() != result["native_before_probe"]["palette"]:
+            raise RuntimeError("The Windows contrast palette changed during the probe")
     finally:
         # Theme changes can alter the animation preference, so restore it after the theme.
         try:
@@ -171,15 +327,24 @@ def matches_case(case, report, digest):
             report["require_high_contrast"] is True
             and report["windows_appearance"]["contrast"] is True
             and report["contrast_address_hint"]["status"] == "verified"
+            and report["contrast_suggestions"]["status"] == "verified"
+            and all(report["contrast_suggestions"][state]["passed"] is True for state in ("unselected", "selected"))
             and set(captures) == CONTRAST_CAPTURES
             and all(capture["contrast_selected_tab"]["passed"] is True for capture in captures.values())
         )
     if case == "web_motion_reduced":
-        from web_motion_live import verify_observation
+        from web_motion_live import HOSTED_INPUT_DESKTOP, verify_observation
+        from wheel_live import WEBVIEW_RENDER_CLASS
 
         expected = {"animation_effects": False, "high_contrast": False}
         rows = report["page_observations"]
-        if report["mode"] != "reduced" or report["require_reduced"] is not True or len(rows) != 1:
+        if (report["mode"] != "reduced" or report["require_reduced"] is not True or len(rows) != 1
+                or report["desktop"] != HOSTED_INPUT_DESKTOP or report["stage"] != "complete"
+                or report["webview_profile_policy_checked"] is not True
+                or report["renderer_window_class"] != WEBVIEW_RENDER_CLASS
+                or type(report["document_requests"]) is not int or report["document_requests"] < 1
+                or type(report["observation_posts"]) is not int or report["observation_posts"] != 1
+                or type(report["astra_exit"]) is not int or report["astra_exit"] != 0):
             return False
         verify_observation(rows[0], reduced=True)
         return all(report[key] == expected for key in (
@@ -199,13 +364,20 @@ def matches_case(case, report, digest):
 
 
 def run_candidate(exe, digest, out, case):
-    command = [sys.executable, "-B", "tests/isolated_checks.py", "--exe", str(exe),
-               "--out", str(out), "--seconds", "55", case]
+    if case == "web_motion_reduced":
+        # WebView2 opened loopback documents on the Actions input desktop. A
+        # separate, non-input desktop previously failed before the first HTTP request.
+        command = [sys.executable, "-B", "tests/web_motion_live.py", "--exe", str(exe),
+                   "--out", str(out / case), "--require-reduced", "--hosted-display"]
+    else:
+        command = [sys.executable, "-B", "tests/isolated_checks.py", "--exe", str(exe),
+                   "--out", str(out), "--seconds", "55", case]
     process = subprocess.run(command, timeout=65, check=False)
     report = json.loads((out / case / "results.json").read_text(encoding="utf-8"))
     print(json.dumps({case: report}), flush=True)
     if process.returncode or not matches_case(case, report, digest):
         raise RuntimeError(f"{case} did not produce complete evidence for the exact candidate")
+    return report
 
 
 def main():
@@ -237,7 +409,11 @@ def main():
             record = results[case] = {"status": "failed"}
 
             def probe():
-                run_candidate(exe, digest, out / case, case)
+                report = run_candidate(exe, digest, out / case, case)
+                if contrast_on:
+                    expected = {"contrast": True, **record["native_before_probe"]["palette"]}
+                    if report["windows_appearance"] != expected:
+                        raise RuntimeError("The isolated Astra probe did not see the hosted Windows contrast palette")
 
             try:
                 verify_preference_case(settings, contrast_on, probe, record)

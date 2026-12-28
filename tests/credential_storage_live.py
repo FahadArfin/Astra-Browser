@@ -26,12 +26,14 @@ COMPLETED = "WebView2 reported that saved passwords were cleared for this profil
 
 
 class CredentialRun(OriginRun):
+    profile_name = PROFILE
+
     @contextmanager
-    def start(self, *, private=False):
-        label = "private" if private else "regular"
+    def start(self, *, private=False, label=None):
+        label = label or ("private" if private else "regular")
         output = self.args.out / label
         output.mkdir()
-        launch_args = ("--profile", PROFILE, "--no-address-menu-clipboard")
+        launch_args = ("--profile", self.profile_name, "--no-address-menu-clipboard")
         if private:
             launch_args += ("--private",)
         self.browser = Browser(self.native, self.args.exe, self.profile, output, restore=False,
@@ -53,7 +55,7 @@ class CredentialRun(OriginRun):
         self.select_row(self.open_password_tools(), ACTION)
         prompt = self.dialog(TITLE)
         content = self.detail(prompt)
-        require(content.startswith(f"Remove all saved WebView2 passwords from the Astra profile {PROFILE}?")
+        require(content.startswith(f"Remove all saved WebView2 passwords from the Astra profile {self.profile_name}?")
                 and "every website" in content and "cannot be undone" in content,
                 "The confirmation omitted the named profile, all-site scope, or permanence")
         require(all(text in content for text in (
@@ -129,7 +131,7 @@ class CredentialRun(OriginRun):
             "default_choice": "No",
             "blank_start": "WebView2 reported successful completion with the start page and tab count unchanged.",
             "live_tab": "Decline produced no completion dialog. Accept produced WebView2 success.",
-            "preference_status": "Native start and a live tab each reported both WebView2 preferences off.",
+            "preference_status": "Native start and a live tab reported both preferences off and explained existing-password autofill and removal.",
             "site_data": "Both loopback origins retained synthetic cookies and local storage after status, decline and accept.",
             "private_start": "Passwords and autofill was disabled in the native Tools menu.",
             "credential_data": "No credentials were seeded or inspected. The fixture did not measure deletion of an existing password.",
