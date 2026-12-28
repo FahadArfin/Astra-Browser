@@ -211,9 +211,10 @@ class WizardBrowser(Browser):
         self.is_enabled = bind(user32, "IsWindowEnabled", wintypes.BOOL, wintypes.HWND)
         flags = (
             "--disable-background-networking "
-            f"--proxy-server=http://127.0.0.1:{port}"
+            f"--proxy-server=http://127.0.0.1:{port} --proxy-bypass-list=127.0.0.1"
         )
-        env = {**os.environ, "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS": flags}
+        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("WEBVIEW2_")}
+        env["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = flags
         args = [str(exe), "--data-dir", str(profile)]
         with (out / "process.log").open("wb") as log:
             self.process = subprocess.Popen(

@@ -89,10 +89,9 @@ fn run() -> ProbeResult<Value> {
     if !unsafe { factory.IsCurrent() }.as_bool() || window_bounds(root, renderer, pid)? != bounds {
         return Err("Window geometry or desktop configuration changed while sampling".into());
     }
-    if unsafe { output.output.cast::<IDXGIOutput6>()?.GetDesc1()? }.ColorSpace
-        != output.desc.ColorSpace
-    {
-        return Err("Output color space changed while sampling".into());
+    let current = unsafe { output.output.cast::<IDXGIOutput6>()?.GetDesc1()? };
+    if current.ColorSpace != output.desc.ColorSpace || current.Rotation != output.desc.Rotation {
+        return Err("Output color space or rotation changed while sampling".into());
     }
     report["capture_format"] = json!(captured.0);
     report["samples"] = json!(captured.1);
@@ -173,6 +172,7 @@ impl Output {
             "output": String::from_utf16_lossy(&desc.DeviceName[..name_end]),
             "desktop_mode": mode,
             "desktop_color_space": desc.ColorSpace.0,
+            "rotation": desc.Rotation.0,
             "desktop_rect": [bounds.left, bounds.top, bounds.right, bounds.bottom],
             "bits_per_color": desc.BitsPerColor,
         })
@@ -192,8 +192,8 @@ impl Output {
         let formats = [format, DXGI_FORMAT_B8G8R8A8_UNORM];
         let available = &formats[..if hdr { 2 } else { 1 }];
         let duplication = unsafe { output.DuplicateOutput1(&device, 0, available)? };
-        if unsafe { duplication.GetDesc() }.Rotation != DXGI_MODE_ROTATION_IDENTITY {
-            return Err("Rotated outputs are unsupported by this pixel probe".into());
+        if unsafe { duplication.GetDesc() }.Rotation != self.desc.Rotation {
+            return Err("Desktop duplication rotation differs from the target output".into());
         }
         let (mut info, mut frame) = (DXGI_OUTDUPL_FRAME_INFO::default(), None);
         let started = Instant::now();
@@ -232,9 +232,17 @@ impl Output {
             return Err("Capture did not retain the requested desktop format".into());
         }
         let desktop = self.desc.DesktopCoordinates;
-        if desc.Width != desktop.right.abs_diff(desktop.left)
-            || desc.Height != desktop.bottom.abs_diff(desktop.top)
-        {
+        let desktop_size = [
+            desktop.right.abs_diff(desktop.left),
+            desktop.bottom.abs_diff(desktop.top),
+        ];
+        let texture_size = match self.desc.Rotation {
+            DXGI_MODE_ROTATION_ROTATE90 | DXGI_MODE_ROTATION_ROTATE270 => {
+                [desktop_size[1], desktop_size[0]]
+            }
+            _ => desktop_size,
+        };
+        if [desc.Width, desc.Height] != texture_size {
             return Err("Desktop texture dimensions differ from the target output".into());
         }
 
@@ -250,12 +258,40 @@ impl Output {
             if unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) } != root {
                 return Err("A fixture sample point is obscured".into());
             }
-            let left = (x - desktop.left) as u32 - PATCH_SIDE / 2;
-            let top = (y - desktop.top) as u32 - PATCH_SIDE / 2;
-            copy_patch(context, &frame, &staging, index, left, top);
+            let [x, y] = desktop_to_texture(
+                self.desc.Rotation,
+                desktop_size,
+                [(x - desktop.left) as u32, (y - desktop.top) as u32],
+            )
+            .ok_or("Fixture sample point could not be mapped to the desktop texture")?;
+            // Rotation leaves the square patch's RGB medians unchanged.
+            let radius = PATCH_SIDE / 2;
+            if x < radius || y < radius || x + radius >= desc.Width || y + radius >= desc.Height {
+                return Err("Fixture sample patch extends past the desktop texture".into());
+            }
+            copy_patch(context, &frame, &staging, index, x - radius, y - radius);
         }
 
         read_staged_patches(context, &staging, format)
+    }
+}
+
+// DXGI supplies a texture in the unrotated orientation. Undo the monitor's
+// clockwise rotation to locate a physical desktop pixel in that texture.
+fn desktop_to_texture(
+    rotation: DXGI_MODE_ROTATION,
+    [width, height]: [u32; 2],
+    [x, y]: [u32; 2],
+) -> Option<[u32; 2]> {
+    if x >= width || y >= height {
+        return None;
+    }
+    match rotation {
+        DXGI_MODE_ROTATION_IDENTITY => Some([x, y]),
+        DXGI_MODE_ROTATION_ROTATE90 => Some([y, width - 1 - x]),
+        DXGI_MODE_ROTATION_ROTATE180 => Some([width - 1 - x, height - 1 - y]),
+        DXGI_MODE_ROTATION_ROTATE270 => Some([height - 1 - y, x]),
+        _ => None,
     }
 }
 
@@ -482,5 +518,29 @@ fn half(bits: u16) -> f32 {
         31 if fraction == 0.0 => sign * f32::INFINITY,
         31 => f32::NAN,
         _ => sign * (1.0 + fraction) * 2.0_f32.powi(exponent - 15),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_rotated_desktop_patch_centers_to_unrotated_texture() {
+        let size = [768, 1024];
+        let point = [80, 160];
+        for (rotation, expected) in [
+            (DXGI_MODE_ROTATION_IDENTITY, [80, 160]),
+            (DXGI_MODE_ROTATION_ROTATE90, [160, 687]),
+            (DXGI_MODE_ROTATION_ROTATE180, [687, 863]),
+            (DXGI_MODE_ROTATION_ROTATE270, [863, 80]),
+        ] {
+            assert_eq!(desktop_to_texture(rotation, size, point), Some(expected));
+            assert_eq!(desktop_to_texture(rotation, size, [768, 160]), None);
+        }
+        assert_eq!(
+            desktop_to_texture(DXGI_MODE_ROTATION_UNSPECIFIED, size, point),
+            None
+        );
     }
 }

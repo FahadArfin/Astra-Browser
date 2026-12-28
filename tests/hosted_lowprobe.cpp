@@ -447,6 +447,9 @@ struct Server {
     std::string challenge;
     std::string origin;
     std::string route;
+    unsigned connections = 0;
+    unsigned requests = 0;
+    unsigned matching_requests = 0;
     bool served = false;
     Server(const std::wstring& id, const std::wstring& title_challenge)
         : listener(WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, nullptr, 0, WSA_FLAG_NO_HANDLE_INHERIT)),
@@ -473,6 +476,7 @@ struct Server {
         if (!pending) return;
         const Socket connection(accept(listener.value, nullptr, nullptr));
         if (connection.value == INVALID_SOCKET) return;
+        ++connections;
         const DWORD milliseconds = 200;
         const char* value = reinterpret_cast<const char*>(&milliseconds);
         if (setsockopt(connection.value, SOL_SOCKET, SO_RCVTIMEO, value, sizeof(milliseconds)) ||
@@ -487,9 +491,11 @@ struct Server {
             request.append(block, static_cast<size_t>(length));
         }
         if (request.size() > 8192 || request.find("\r\n\r\n") == std::string::npos) return;
+        ++requests;
         const std::string line = request.substr(0, request.find("\r\n"));
         const bool match = line == "GET " + route + " HTTP/1.1" ||
                            line == "GET " + origin + route + " HTTP/1.1";
+        if (match) ++matching_requests;
         const std::string body = match ?
             "<!doctype html><html><head><meta charset=utf-8><title>Fixture loading</title></head>"
             "<body><h1>Restricted Astra fixture</h1><script nonce='" + challenge + "'>"
@@ -573,6 +579,8 @@ struct WindowObservation {
     DWORD pid;
     std::wstring title;
     bool visible = false;
+    bool frame_seen = false;
+    bool dialog_seen = false;
     bool startup_error = false;
 };
 
@@ -582,15 +590,29 @@ BOOL CALLBACK inspect_window(HWND window, LPARAM data) {
     GetWindowThreadProcessId(window, &pid);
     if (pid != observation.pid || !IsWindowVisible(window)) return TRUE;
     wchar_t title[256]{}, window_class[64]{};
-    if (!GetWindowTextW(window, title, _countof(title)) ||
-        !GetClassNameW(window, window_class, _countof(window_class))) return TRUE;
+    if (!GetClassNameW(window, window_class, _countof(window_class))) return TRUE;
+    GetWindowTextW(window, title, _countof(title));
     if (std::wcscmp(window_class, L"AstraBrowserFrame") == 0) {
+        observation.frame_seen = true;
         observation.visible |= observation.title == title;
     } else if (std::wcscmp(window_class, L"#32770") == 0) {
+        observation.dialog_seen = true;
         observation.startup_error |= std::wcscmp(title, L"Astra Browser") == 0 ||
                                      std::wcscmp(title, L"Astra") == 0;
     }
     return TRUE;
+}
+
+void report_startup(const Job& job, const Server& server, const WindowObservation& window) {
+    std::wprintf(L"DIAG windows frame %u dialog %u\n", static_cast<unsigned>(window.frame_seen),
+                 static_cast<unsigned>(window.dialog_seen));
+    std::wprintf(L"DIAG loopback connections %u requests %u matching %u served %u\n",
+                 server.connections, server.requests, server.matching_requests, static_cast<unsigned>(server.served));
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info{};
+    if (QueryInformationJobObject(job.handle.value, JobObjectBasicAccountingInformation, &info, sizeof(info), nullptr)) {
+        std::wprintf(L"DIAG job active %lu total %lu\n", info.ActiveProcesses, info.TotalProcesses);
+    }
+    std::fflush(stdout);
 }
 
 std::set<DWORD> job_process_ids(HANDLE job) {
@@ -761,7 +783,8 @@ std::wstring env_block(const std::wstring& home, const std::wstring& windows,
         L"LOCALAPPDATA=" + home + L"\\Local", L"PATH=" + windows + L"\\System32;" + windows,
         L"SystemDrive=" + windows.substr(0, 2), L"SystemRoot=" + windows,
         L"TEMP=" + home + L"\\Temp", L"TMP=" + home + L"\\Temp", L"USERPROFILE=" + home,
-        L"WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--disable-background-networking --proxy-server=" + origin
+        L"WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--disable-background-networking --proxy-server=" + origin +
+            L" --proxy-bypass-list=127.0.0.1"
     };
     for (const auto& value : values) {
         result += value;
@@ -935,6 +958,7 @@ void run(PCWSTR executable, PCWSTR scratch) {
         if (state == WAIT_OBJECT_0) {
             DWORD status = 0;
             require(GetExitCodeProcess(process.value, &status), L"read Astra startup exit code");
+            report_startup(job, server, window);
             throw Failure{L"Astra exited before live evidence", status};
         }
         require(state == WAIT_TIMEOUT, L"check Astra liveness while observing fixture");
@@ -943,7 +967,10 @@ void run(PCWSTR executable, PCWSTR scratch) {
         SetLastError(ERROR_SUCCESS);
         const BOOL enumerated = EnumDesktopWindows(desktop.value, inspect_window, reinterpret_cast<LPARAM>(&window));
         require(enumerated || GetLastError() == ERROR_SUCCESS, L"enumerate only the disposable desktop");
-        check(!window.startup_error, L"Astra displayed a startup or runtime error on the private desktop");
+        if (window.startup_error) {
+            report_startup(job, server, window);
+            throw Failure{L"Astra displayed a startup or runtime error on the private desktop", ERROR_INVALID_DATA};
+        }
         if (!server.served || !window.visible) continue;
         if (!script_observed) {
             progress(L"Observed the scripted Astra caption on the private desktop.");
@@ -956,6 +983,7 @@ void run(PCWSTR executable, PCWSTR scratch) {
             return;
         }
     }
+    report_startup(job, server, window);
     if (script_observed) throw Failure{L"wait for complete live runtime job and token evidence", WAIT_TIMEOUT};
     if (server.served) throw Failure{L"wait for the scripted Astra caption", WAIT_TIMEOUT};
     throw Failure{L"wait for first fixture HTTP request", WAIT_TIMEOUT};

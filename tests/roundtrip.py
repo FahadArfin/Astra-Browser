@@ -38,6 +38,7 @@ from urllib.parse import urlsplit
 from isolated_checks import check_desktop
 from roundtrip_installed import install_companion, verify_disposable_profile
 from smoke import SmokeFailure
+from web_motion_live import require_no_startup_error
 from wizard import (
     BM_CLICK,
     CHOOSE_FILE,
@@ -280,6 +281,8 @@ def export_from_running_source(profile, destination, fixture_urls, home_url, por
                     # Finish the pinned, muted and collapsed workspace after the native probe.
                     native_tab = source.open_native_tab(worker, window_id, len(fixture_urls), timeout_ms)
                     print(f"ASTRA_EDGE_NATIVE_STATUS {native_tab['status']}", flush=True)
+                    if default_status := native_tab.get("default_status"):
+                        print(f"ASTRA_EDGE_DEFAULT_NATIVE_STATUS {default_status}", flush=True)
                     if native_tab["status"] != "observed":
                         raise SmokeFailure("The stock Edge New Tab page was unavailable for transfer")
                     report_stage(browser, "native_tab_fixture_identity")
@@ -370,6 +373,7 @@ def export_from_running_source(profile, destination, fixture_urls, home_url, por
                     "source_workspace_unchanged_after_export": True,
                     **({
                         "native_edge_tab_status": native_tab["status"] if native_tab else "not_requested",
+                        "native_edge_default_tab_status": native_tab["default_status"] if native_tab else None,
                         "native_edge_source_address": native_tab["address"] if native_tab else None,
                         "native_edge_open_method": native_tab["method"] if native_tab else None,
                     } if browser == "edge" else {}),
@@ -574,10 +578,26 @@ def run(exe, out, timeout, observe, browser="chromium"):
             else:
                 assert_equal(imported_default_zoom, initial_settings["default_zoom"], "Unselected Astra zoom")
 
-            report_stage(browser, "astra_active_tab")
+            def imported_frame():
+                for frame in astra.frames():
+                    if (state := astra.state(frame)) and state[1] == urls[0]:
+                        return frame
+                return None
+
             active_path = urlsplit(urls[0]).path
-            astra.wait("Astra to fetch the imported active tab",
-                       lambda: server.counts().get(active_path, 0) > source_visits[active_path])
+            try:
+                report_stage(browser, "astra_active_frame")
+                astra.wait("the imported window to show its active tab's address", imported_frame)
+                report_stage(browser, "astra_active_tab")
+                astra.wait("Astra to fetch the imported active tab",
+                           lambda: server.counts().get(active_path, 0) > source_visits[active_path])
+            except SmokeFailure:
+                try:
+                    require_no_startup_error(astra)
+                except SmokeFailure:
+                    report_stage(browser, "astra_runtime_error")
+                    raise
+                raise
             time.sleep(observe)
             report_stage(browser, "source_after_import")
             request_from_source(source_page, server, urls[-1], SOURCE_IMPORTED_PATH, timeout)

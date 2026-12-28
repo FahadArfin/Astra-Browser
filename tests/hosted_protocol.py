@@ -378,16 +378,18 @@ class RegisteredProtocolRun(PermissionRun):
                 "child_get": self.event(case, "document_get"),
                 "child_loaded": self.event(case, "loaded"),
                 "child_ready": self.event(case, "ready"),
-                "native_title_matches": False,
-                "native_address_matches": False,
             }
             self.evidence["fixture_document"] = document
+            if not all(value == 1 for value in document.values()):
+                return False
             title, address = self.browser.state(self.frame) or ("", "")
             document["native_title_matches"] = title == f"{TITLE} — Astra"
             document["native_address_matches"] = address == self.url
             return all(value == 1 for value in document.values())
 
-        self.wait("the same-origin protocol child and its parent tab", fixture_ready)
+        # A fresh Windows guest initializes its first WebView before requesting
+        # either document. Keep the tighter deadline for every subsequent step.
+        self.wait("the same-origin protocol child and its parent tab", fixture_ready, timeout=22)
         self.assert_same_tab()
         target, pids, before = self.activate_link(case)
         self.evidence["trusted_activation"] = True

@@ -33,7 +33,7 @@ from site_efficiency import runner
 from smoke import SmokeFailure, VK_CONTROL, VK_SHIFT, WM_CLOSE, bind, loopback_fixture
 from twitch_chat_reclaim_live import owned_page
 from wheel_live import IsolatedWheel
-from wizard import IDOK, WM_CHAR, WM_CONTEXTMENU
+from wizard import BM_CLICK, IDOK, WM_CHAR, WM_CONTEXTMENU
 
 
 TITLE = "SponsorBlock segments"
@@ -45,6 +45,7 @@ LBN_SELCHANGE = 1
 GW_OWNER = 4
 MINIMUM_SPAN = 10
 TOLERANCE = 0.5
+AUTO_TOLERANCE = 2.0
 PLAYBACK_TIMEOUT = 25
 RUN_TIMEOUT = 44
 MAX_PRECONSENT_REBINDS = 2
@@ -311,7 +312,8 @@ class SponsorBrowser(MediaBrowser, MigrationBrowser):
         self.post(prompt, WM_COMMAND, button_id, button)
         self.wait("the lookup prompt to close", lambda: not self.owns(prompt))
 
-    def sponsor_row(self, panel, listing, count, current):
+    def sponsor_row(self, panel, listing, count, current, *, isolated=False):
+        sponsor_rows = []
         for index in range(count):
             buffer = ctypes.create_unicode_buffer(256)
             if self.send(listing, LB_GETTEXT, index, buffer) == ctypes.c_size_t(-1).value:
@@ -320,6 +322,13 @@ class SponsorBrowser(MediaBrowser, MigrationBrowser):
             if not match:
                 continue
             start, end = (seconds(value) for value in match.groups())
+            sponsor_rows.append((index, start, end))
+        for index, start, end in sponsor_rows:
+            if isolated and any(
+                index != other and lower <= end and start <= upper
+                for other, lower, upper in sponsor_rows
+            ):
+                continue
             if (end - start < MINIMUM_SPAN or end >= current["duration"] - TOLERANCE
                     or not all(any(lower <= point <= upper for lower, upper in current["seekable"])
                                for point in (start, end))):
@@ -441,7 +450,7 @@ def click_public_play(probe, point):
         })
 
 
-def exercise(browser, fixture, url, video_id, probe, attach, report, lookup_on_commit):
+def exercise(browser, fixture, url, video_id, probe, attach, report, lookup_on_commit, verify_auto):
     report["stage"] = "muted_tab"
     frame = browser.wait("the owned Astra frame", lambda: next(iter(browser.frames()), None))
     fixture_url = fixture.url("one")
@@ -691,13 +700,13 @@ def exercise(browser, fixture, url, video_id, probe, attach, report, lookup_on_c
 
     initial = browser.wait("the exact recording to pause", lambda: paused(request=True))
     report["duration_seconds"] = initial["duration"]
-    start, end = browser.sponsor_row(panel, listing, rows, initial)
+    start, end = browser.sponsor_row(panel, listing, rows, initial, isolated=verify_auto)
     report.update(sponsor_segment_seconds=[start, end], initial_position_seconds=initial["position"])
 
-    def position(name, target):
+    def position(name, target, tolerance=TOLERANCE):
         def reached():
             current = paused()
-            if current and abs(current["position"] - target) <= TOLERANCE:
+            if current and abs(current["position"] - target) <= tolerance:
                 return current
 
         current = browser.wait("the native action's final playback position", reached)
@@ -719,11 +728,43 @@ def exercise(browser, fixture, url, video_id, probe, attach, report, lookup_on_c
     report["stage"] = "undo"
     browser.jump(panel, report, UNDO, "Undo last jump", "Returned to the position before the last jump.")
     position("restored_position_seconds", report["start_position_seconds"])
+    if verify_auto:
+        report["stage"] = "automatic_skip"
+        play_point = browser.wait("the paused recording’s visible Play control", lambda: (
+            (paused() or {}).get("point")
+        ))
+        automatic = browser.control(panel, AUTO_SKIP)
+        browser.wait("automatic skipping to be available", lambda: browser.is_enabled(automatic))
+        browser.post(automatic, BM_CLICK)
+        browser.wait("native automatic skipping to be enabled", lambda: (
+            browser.scalar(automatic, BM_GETCHECK) == 1 and
+            browser.edit_text(status_field) ==
+            "Automatically skipping the checked categories while this panel is open."
+        ))
+        click_public_play(probe, play_point)
+        browser.wait("the native automatic skip result", lambda: (
+            browser.edit_text(status_field) ==
+            "Automatically skipped to the end of the highlighted segment."
+        ))
+        browser.wait("the recording to pause after automatic skipping", lambda: paused(request=True))
+        position("automatic_end_position_seconds", end, AUTO_TOLERANCE)
+        if report["automatic_end_position_seconds"] - report["start_position_seconds"] < (
+            MINIMUM_SPAN - AUTO_TOLERANCE
+        ):
+            raise SmokeFailure("The recording did not make a measurable automatic jump")
+
+        report["stage"] = "automatic_undo"
+        browser.jump(panel, report, UNDO, "Undo last jump",
+                     "Returned to the position before the last jump.")
+        position("automatic_restored_position_seconds", start, AUTO_TOLERANCE)
+        if browser.scalar(automatic, BM_GETCHECK) != 0:
+            raise SmokeFailure("Undo left native automatic skipping enabled")
+
     browser.post(panel, WM_CLOSE)
     browser.wait("the native panel to close", lambda: not browser.owns(panel))
 
 
-def run(desktop, executable, url, video_id, report, lookup_on_commit):
+def run(desktop, executable, url, video_id, report, lookup_on_commit, verify_auto):
     candidate = runner.Browser("Astra", executable, runner.browser_version(executable))
     report["astra_version"] = candidate.version
     runner.verify_profile_policy(candidate)
@@ -744,7 +785,7 @@ def run(desktop, executable, url, video_id, report, lookup_on_commit):
                             return streams.enter_context(owned_page(job, port, address))
 
                         exercise(browser, fixture, url, video_id, attach(fixture_url), attach,
-                                 report, lookup_on_commit)
+                                 report, lookup_on_commit, verify_auto)
                 finally:
                     browser.process.close(browser.process.handle)
     finally:
@@ -765,6 +806,8 @@ def main():
                       help="open the official lightweight page directly in a muted tab")
     parser.add_argument("--lookup-on-commit", action="store_true",
                         help="open the panel before waiting for the requested recording to play")
+    parser.add_argument("--verify-auto", action="store_true",
+                        help="also check the native auto-skip and Undo on an isolated Sponsor segment")
     parser.add_argument("--allow-public-lookup", action="store_true", required=True,
                         help="allow YouTube playback and SponsorBlock's prefix request")
     args = parser.parse_args()
@@ -783,10 +826,11 @@ def main():
         "public_video_id": args.video_id, "stage": "isolation", "status": "inconclusive",
         "route": "direct_lightweight" if args.direct_lightweight else "lightweight" if args.lightweight else "watch",
         "lookup_timing": "on_commit" if args.lookup_on_commit else "during_playback",
+        "automatic_check_requested": args.verify_auto,
     }
     try:
         run_on_desktop(lambda desktop: run(desktop, executable, url, args.video_id,
-                                           report, args.lookup_on_commit))
+                                           report, args.lookup_on_commit, args.verify_auto))
     except (OSError, RuntimeError) as error:
         # Native waits can include window titles. Keep only fixed diagnostic fields.
         report["error_type"] = type(error).__name__

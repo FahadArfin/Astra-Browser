@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
@@ -389,6 +390,44 @@ class HostedIme(FeatureRun):
         evidence.update(committed_text=selected, trusted_events=events)
 
 
+def provision_ime(powershell_path, report):
+    script = Path(__file__).with_name("hosted_ime_setup.ps1")
+    evidence = report["setup"] = {}
+    diagnostics = report["setup_diagnostics"] = {}
+    phases = (
+        ("LanguagePack", "Japanese language pack", 185),
+        ("BasicTyping", "Japanese Basic Typing", 185),
+        ("Register", "Microsoft Japanese IME registration", 25),
+    )
+    with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"], ignore_cleanup_errors=True) as temporary:
+        for stage, label, timeout in phases:
+            report["stage"] = label
+            print(f"Checking {label} ({timeout}-second limit).", file=sys.stderr, flush=True)
+            stderr_path = Path(temporary) / f"{stage}.stderr"
+            stdout_path = Path(temporary) / f"{stage}.stdout"
+            try:
+                # Files preserve the last checkpoint even if Windows is stuck in servicing.
+                with stdout_path.open("wb") as stdout, stderr_path.open("wb") as stderr:
+                    subprocess.run(
+                        [str(powershell_path), "-NoProfile", "-NonInteractive", "-File",
+                         str(script), "-Stage", stage],
+                        stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
+                        timeout=timeout, check=True, creationflags=subprocess.CREATE_NO_WINDOW,
+                    )
+            finally:
+                details = stderr_path.read_text(encoding="utf-8", errors="replace").strip()
+                if details:
+                    diagnostics[stage] = details[-4000:]
+            evidence.update(json.loads(stdout_path.read_text(encoding="utf-8")))
+
+
+def subprocess_diagnostics(error):
+    details = error.stderr or ""
+    if isinstance(details, bytes):
+        details = details.decode("utf-8", errors="replace")
+    return details.strip()[-1200:]
+
+
 def main():
     workspace = Path(__file__).resolve().parents[1]
     args = argparse.Namespace(exe=workspace / "candidate/astra.exe", out=workspace / "out/desktop/ime", timeout=7)
@@ -398,14 +437,7 @@ def main():
               "scope": "Microsoft Japanese IME on the hosted input desktop", "stage": "active desktop"}
     try:
         inputs = HostedInput()
-        report["stage"] = "install the Japanese language pack and Basic Typing, then register the Microsoft IME"
-        setup = subprocess.run(
-            [str(powershell_path), "-NoProfile", "-NonInteractive", "-File",
-             str(Path(__file__).with_name("hosted_ime_setup.ps1"))],
-            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=420, check=True,
-            creationflags=subprocess.CREATE_NO_WINDOW,
-        )
-        report["setup"] = json.loads(setup.stdout)
+        provision_ime(powershell_path, report)
         report["input_layout_inventory"] = input_layout_inventory()
         report["stage"] = "launch a disposable Astra profile and loopback fixture"
         with disposable_workspace() as profile, loopback_fixture() as fixture:
@@ -427,9 +459,9 @@ def main():
         del report["stage"]
         report["status"] = "passed"
     except subprocess.CalledProcessError as error:
-        report["failure"] = (error.stderr or f"PowerShell returned {error.returncode}").strip()[-1200:]
+        report["failure"] = subprocess_diagnostics(error) or f"PowerShell returned {error.returncode}"
     except subprocess.TimeoutExpired as error:
-        details = (error.stderr or b"").decode("utf-8", errors="replace").strip()[-1200:]
+        details = subprocess_diagnostics(error)
         report["failure"] = f"{error}: {details}" if details else str(error)
     except (OSError, SmokeFailure, ValueError, subprocess.SubprocessError) as error:
         report["failure"] = str(error)

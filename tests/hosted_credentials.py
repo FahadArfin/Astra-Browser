@@ -15,6 +15,7 @@ import sys
 import threading
 from types import SimpleNamespace
 import time
+import traceback
 from urllib.parse import urlencode, urlsplit
 
 from credential_storage_live import CredentialRun
@@ -23,11 +24,11 @@ from hosted_credential_prompt import save_prompt
 from hosted_display import Preferences, hosted
 from keyboard_nav import GuiThreadInfo
 from msaa_live import require
-from origin_live import DC_HASDEFID, DM_GETDEFID, IDCANCEL, PASSWORD_OFF, PASSWORD_TOOLS
+from origin_live import DC_HASDEFID, DM_GETDEFID, GW_OWNER, IDCANCEL, PASSWORD_OFF, PASSWORD_TOOLS
 from permissions_live import HostedPermissionInput
 from smoke import SmokeFailure, bind
 from wheel_live import GA_ROOT, Input as PointerInput, MouseInput, WheelInput
-from wizard import disposable_workspace
+from wizard import WM_CHAR, WM_CONTEXTMENU, disposable_workspace
 
 
 USERNAME = "astra-fixture@example.invalid"
@@ -300,6 +301,55 @@ class HostedRun(CredentialRun):
     profile_name = "Default"
     form_visits = 0
 
+    def find_surface(self, window_class, *, title=None, exclude=None):
+        name = ctypes.create_unicode_buffer(256)
+        caption = ctypes.create_unicode_buffer(512)
+        for hwnd in self.windows():
+            if hwnd == exclude or not self.browser.owns(hwnd):
+                continue
+            # A transient native popup can disappear after EnumWindows returns.
+            if not self.native.class_name(hwnd, name, len(name)) or name.value != window_class:
+                continue
+            if title is not None and (
+                not self.native.window_title(hwnd, caption, len(caption)) or caption.value != title
+            ):
+                continue
+            if self.browser.owns(hwnd) and self.native.visible(hwnd):
+                return hwnd
+        return None
+
+    def dialog(self, title):
+        def find_dialog():
+            hwnd = self.find_surface("#32770", title=title)
+            if not hwnd:
+                return None
+            owner = self.get_window(hwnd, GW_OWNER)
+            if not self.browser.owns(hwnd):
+                return None
+            require(owner == self.frame, f"{title!r} is not a native modal owned by the fixture window")
+            return hwnd
+
+        return self.wait(repr(title), find_dialog)
+
+    def open_password_tools(self):
+        def choose(mnemonic, exclude=None):
+            hwnd = self.find_surface("#32768", exclude=exclude)
+            if not hwnd:
+                return None
+            try:
+                self.browser.post(hwnd, WM_CHAR, ord(mnemonic), 1)
+            except (OSError, SmokeFailure):
+                self.browser.ensure_running()
+                if self.browser.owns(hwnd):
+                    raise
+                return None
+            return hwnd
+
+        self.browser.post(self.frame, WM_CONTEXTMENU, self.frame, -1)
+        main = self.wait("Astra's main menu", lambda: choose("o"))  # T&ools
+        self.wait("Astra's Tools submenu", lambda: choose("w", exclude=main))  # Pass&words and autofill
+        return self.dialog(PASSWORD_TOOLS)
+
     def set_password_saving(self, *, enabled, accept=True):
         verb = "Turn on" if enabled else "Turn off"
         before = self.browser.state(self.frame), self.tab_count()
@@ -446,6 +496,10 @@ def main():
         evidence.update(status="passed", stage="complete")
     except (OSError, RuntimeError, SmokeFailure, ValueError, subprocess.SubprocessError) as error:
         evidence["reason"] = str(error)
+        evidence["failure_location"] = [
+            f"{Path(frame.filename).name}:{frame.lineno} in {frame.name}"
+            for frame in traceback.extract_tb(error.__traceback__)
+        ]
     finally:
         report = json.dumps(evidence, indent=2)
         (out / "results.json").write_text(report + "\n", encoding="utf-8")

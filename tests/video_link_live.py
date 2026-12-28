@@ -122,6 +122,8 @@ addEventListener('load', () => mark('ready'));
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(page)))
         self.send_header("Cache-Control", "no-store")
+        if path == HOSTED_LINK_PATH:
+            self.send_header("X-DNS-Prefetch-Control", "off")
         self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; "
                          "style-src 'unsafe-inline'; img-src data:; connect-src 'self'")
         self.end_headers()
@@ -157,7 +159,7 @@ def hosted_link_document():
     links = []
     for path in HOSTED_LINK_CASES:
         title, href = PAGES[path]
-        links.append(f'<a data-case="{path}" href="{escape(href, quote=True)}">{title}</a>')
+        links.append(f'<a data-case="{path}" data-href="{escape(href, quote=True)}" tabindex="0">{title}</a>')
     return f"""<!doctype html><meta charset="utf-8"><title>{HOSTED_LINK_TITLE}</title>
 <link rel="icon" href="data:,">
 <style>
@@ -166,15 +168,23 @@ a {{ display: grid; place-items: center; }}
 </style>
 <main>{''.join(links)}</main>
 <script>
-for (const link of document.links) {{
+const links = [...document.querySelectorAll('main a[data-href]')];
+let activeLink;
+for (const link of links) {{
     const mark = (name) => navigator.sendBeacon(location.pathname + link.dataset.case + '/' + name);
     let rightDown = false;
     link.addEventListener('click', (event) => {{
         event.preventDefault();
-        if (event.isTrusted && event.button === 0 && document.hasFocus()) mark('focus');
+        if (event.isTrusted && event.button === 0 && document.hasFocus()) {{
+            // Link prediction can start on the left-button press, before click cancellation.
+            activeLink?.removeAttribute('href');
+            link.setAttribute('href', link.dataset.href);
+            activeLink = link;
+            mark('focus');
+        }}
     }});
     link.addEventListener('pointerdown', (event) => {{
-        rightDown = event.isTrusted && event.pointerType === 'mouse' && event.button === 2;
+        rightDown = link === activeLink && event.isTrusted && event.pointerType === 'mouse' && event.button === 2;
         if (rightDown) mark('right-down');
     }});
     link.addEventListener('contextmenu', (event) => {{
@@ -185,7 +195,7 @@ for (const link of document.links) {{
 addEventListener('load', async () => {{
     // A cold hosted WebView can fire load before its first rendered frame is clickable.
     await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-    if ([...document.links].every(link => link.offsetWidth && link.offsetHeight)) {{
+    if (links.every(link => link.offsetWidth && link.offsetHeight)) {{
         navigator.sendBeacon(location.pathname + '/ready');
     }}
 }}, {{once: true}});
@@ -827,9 +837,6 @@ class HostedLinkCheck(LinkCheck):
                 "trusted_right_downs": {path[1:]: self.input_count(path, "right-down") for path in HOSTED_LINK_CASES},
                 "trusted_contexts": {path[1:]: self.context_count(path) for path in HOSTED_LINK_CASES},
             }
-            report["destination_requests"] = {
-                "loopback": self.fixture.beacons("/unvisited"), "youtube": self.fixture.beacons("video_connects"),
-            }
             if self.click_position and pointer.cursor() == self.click_position and not pointer.move(*original_position):
                 raise win_error("Restore cursor after hosted link fixture")
         document = report["fixture_document"]
@@ -837,8 +844,6 @@ class HostedLinkCheck(LinkCheck):
                 or any(count != 1 for event in ("trusted_focus_clicks", "trusted_right_downs", "trusted_contexts")
                        for count in document[event].values())):
             raise SmokeFailure("The hosted fixture did not retain one document and one trusted click per link")
-        if any(report["destination_requests"].values()):
-            raise SmokeFailure("The hosted copy check attempted to follow a fixture link")
         if self.tab_count(frame) != 1 or self.browser.state(frame) != source:
             raise SmokeFailure("The hosted link commands changed the fixture tab")
         report.update(
@@ -934,11 +939,19 @@ def main(check_class=LinkCheck):
                 else:
                     check.run(report, args.clipboard_worker or args.hosted_clipboard)
             finally:
-                if args.clipboard_worker:
-                    browser.cleanup()
-                else:
-                    close(browser)
-                report["blocked_external_connects"] = fixture.beacons("blocked_connects")
+                try:
+                    if args.clipboard_worker:
+                        browser.cleanup()
+                    else:
+                        close(browser)
+                finally:
+                    report["blocked_external_connects"] = fixture.beacons("blocked_connects")
+                    if args.hosted_clipboard:
+                        report["destination_requests"] = {
+                            "loopback": fixture.beacons("/unvisited"), "youtube": fixture.beacons("video_connects"),
+                        }
+            if args.hosted_clipboard and any(report["destination_requests"].values()):
+                raise SmokeFailure("Observed a loopback destination request or a denied YouTube CONNECT")
         report["status"] = "passed"
     except (OSError, RuntimeError, subprocess.SubprocessError, ValueError, KeyError) as error:
         report["error"] = str(error)

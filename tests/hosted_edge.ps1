@@ -32,6 +32,7 @@ $cleanupFailed = $false
 $savedEnvironment = @{}
 $firewallError = $null
 $nativeStatus = if ($VerifyNativeNewTab) { 'not_run' } else { 'not_requested' }
+$defaultNativeStatus = $null
 
 function ConvertTo-CanonicalFirewallSubnet([string]$Value) {
     $address, $mask = $Value -split '/', 2
@@ -234,7 +235,8 @@ try {
         if ($VerifyNativeNewTab) {
             $nativeCodes = @(
                 'observed', 'closed', 'different_layout', 'not_committed',
-                'different_internal_address', 'different_address', 'query_tabs_failed',
+                'different_internal_address', 'different_address', 'different_https_origin',
+                'msn_new_tab_origin', 'navigation_error', 'query_tabs_failed',
                 'no_active_fixture_tab', 'create_tab_failed', 'invalid_probe_tab_id',
                 'read_probe_failed', 'navigate_internal_failed', 'read_internal_failed',
                 'restore_selection_failed', 'read_retained_tab_failed',
@@ -244,6 +246,11 @@ try {
             if ($nativeMarkers.Count -gt 0) {
                 $key = $nativeMarkers[$nativeMarkers.Count - 1].Groups[1].Value
                 if ($key -cin $nativeCodes) { $nativeStatus = $key }
+            }
+            $defaultMarkers = [regex]::Matches($log, '(?m)^ASTRA_EDGE_DEFAULT_NATIVE_STATUS ([a-z_]+)\r?$')
+            if ($defaultMarkers.Count -gt 0) {
+                $key = $defaultMarkers[$defaultMarkers.Count - 1].Groups[1].Value
+                if ($key -cin $nativeCodes) { $defaultNativeStatus = $key }
             }
         }
         # The raw browser log remains in scratch.
@@ -270,7 +277,9 @@ try {
             astra_restore = 'confirming the Edge import in Astra'
             astra_report = 'verifying the Astra transfer report'
             astra_session = 'verifying the committed Astra session'
+            astra_active_frame = 'waiting for the imported Astra window and address'
             astra_active_tab = 'waiting for Astra to load the imported active tab'
+            astra_runtime_error = 'checking an Astra runtime error after committing the import'
             source_after_import = 'verifying Edge can request a fixture page after the import'
             workspace_after_import = 'verifying the source workspace after import'
             source_shutdown = 'closing the source and releasing its profile'
@@ -299,10 +308,15 @@ try {
     $nativeTabEvidence = if ($VerifyNativeNewTab) {
         $nativeTabTransferred -eq $true -and $result.native_edge_tab_status -ceq 'observed' -and
             $result.native_edge_source_address -cin @('edge://newtab', 'edge://newtab/') -and
-            $result.native_edge_open_method -cin @('default_new_tab', 'internal_address')
+            (($result.native_edge_open_method -ceq 'default_new_tab' -and
+              $result.native_edge_default_tab_status -ceq 'observed') -or
+             ($result.native_edge_open_method -ceq 'internal_address' -and
+              $result.native_edge_default_tab_status -cin @('different_internal_address',
+                  'different_address', 'different_https_origin', 'msn_new_tab_origin',
+                  'navigation_error', 'not_committed')))
     } else {
         $nativeTabTransferred -eq $false -and $null -eq $result.native_edge_source_address -and
-            $null -eq $result.native_edge_open_method -and
+            $null -eq $result.native_edge_open_method -and $null -eq $result.native_edge_default_tab_status -and
             $result.native_edge_tab_status -ceq 'not_requested'
     }
     if ($case.exit -ne 0 -or $summary.sha256 -cne $candidateHash -or $result.sha256 -cne $candidateHash -or
@@ -341,6 +355,7 @@ try {
         tabs = $result.tabs
         native_edge_tab_transferred = $nativeTabTransferred
         native_edge_tab_status = $result.native_edge_tab_status
+        native_edge_default_tab_status = $result.native_edge_default_tab_status
         native_edge_open_method = $result.native_edge_open_method
         session_verified = $true
         source_workspace_unchanged = $true
@@ -402,6 +417,7 @@ if ($null -ne $output) {
             stage = $stage
             native_edge_tab_transferred = $false
             native_edge_tab_status = $nativeStatus
+            native_edge_default_tab_status = $defaultNativeStatus
         }
     }
     if ($null -ne $firewallError) { $report['firewall_error'] = $firewallError }

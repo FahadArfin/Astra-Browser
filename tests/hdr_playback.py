@@ -157,7 +157,7 @@ def sample_levels(sample, target):
     if sample.get("status") != "sampled" or any(
         sample.get(field) != target[field] for field in
         ("output", "desktop_rect", "desktop_mode", "desktop_color_space")
-    ):
+    ) or sample.get("rotation") != target.get("rotation"):
         return None
     expected = "scRGB-fp16" if target["desktop_mode"] == "hdr" else "sRGB-bgra8"
     values = sample.get("samples", [])

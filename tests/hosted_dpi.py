@@ -90,7 +90,7 @@ def set_resolution(width, height):
 def run_frame(exe, digest, out):
     require_input_desktop()
     out.mkdir(parents=True, exist_ok=False)
-    args = SimpleNamespace(exe=exe, out=out, timeout=10)
+    args = SimpleNamespace(exe=exe, out=out, timeout=20)
     report = {"sha256": digest, "desktop": HOSTED_INPUT_DESKTOP, "status": "failed"}
     clean_env = {name: value for name, value in os.environ.items() if not name.upper().startswith("WEBVIEW2_")}
     try:

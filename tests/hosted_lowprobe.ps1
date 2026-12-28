@@ -183,6 +183,17 @@ try {
     }
     $lines = @(Get-Content -LiteralPath $capture)
     if ($result -ne 0) {
+        $diagnostics = @(
+            $standard
+            'Suspended Astra host token, object labels and job verified.'
+            'Observed the scripted Astra caption on the private desktop.'
+        )
+        foreach ($line in $lines) {
+            if ($line -cin $diagnostics -or
+                $line -cmatch '^DIAG (windows frame [01] dialog [01]|loopback connections [0-9]{1,10} requests [0-9]{1,10} matching [0-9]{1,10} served [01]|job active [0-9]{1,10} total [0-9]{1,10})$') {
+                Write-Host "Fixture $line"
+            }
+        }
         $failure = $lines | Where-Object { $_ -cmatch '^[a-zA-Z][a-zA-Z0-9 ._-]{1,95} \([0-9]{1,10}\)$' } |
             Select-Object -Last 1
         if ($failure) {

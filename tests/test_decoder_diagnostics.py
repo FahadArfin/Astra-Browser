@@ -170,7 +170,7 @@ class HDRTests(unittest.TestCase):
 
     def test_desktop_hdr_requires_visible_headroom_and_valid_paired_capture(self):
         target = {"output": "display", "desktop_rect": [0, 0, 1920, 1080],
-                  "desktop_mode": "hdr", "desktop_color_space": 12}
+                  "desktop_mode": "hdr", "desktop_color_space": 12, "rotation": 3}
 
         def capture(middle, bright, white, **overrides):
             return {**target, "status": "sampled", "capture_format": "scRGB-fp16",
@@ -185,6 +185,7 @@ class HDRTests(unittest.TestCase):
             (capture(.6, 3.125, 2.5), True, "hdr_headroom_unconfirmed"),
             ({**hdr, "capture_format": "sRGB-bgra8"}, True, "inconclusive"),
             ({**hdr, "output": "different-display"}, True, "inconclusive"),
+            ({**hdr, "rotation": 1}, True, "inconclusive"),
             (capture(1.25, 7.5, 3.0), True, "inconclusive"),
             (hdr, False, "inconclusive"),
         ):

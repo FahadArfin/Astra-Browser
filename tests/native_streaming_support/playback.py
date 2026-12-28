@@ -26,6 +26,7 @@ NETWORK_BUFFER_COUNTERS = (
     "skippedMediaReplays", "skippedMediaReplayBytes",
 )
 APPEND_MEMORY_COUNTERS = ("retainedBytes", "peakRetainedBytes", "limitBytes", "rejectedAppends")
+BLOCKED_REASONS = ("ad", "consent", "error", "gate", "dialog")
 SUSTAINED_BUFFER_OUTPUT = "sustained_buffer_output"
 HEAP_OPTIMIZATION_MIN_ELAPSED_MS = 8000
 
@@ -42,6 +43,11 @@ def count(value):
 
 def flag(value):
     return value if type(value) is bool else None
+
+
+def blocked_reason(row):
+    reason = row.get("blockedReason")
+    return reason if row.get("blocked") is True and reason in BLOCKED_REASONS else None
 
 
 def normalize(row, gecko, observed):
@@ -110,6 +116,8 @@ def normalize(row, gecko, observed):
         "totalVideoFrames": count(video.get("total_frames" if gecko else "totalVideoFrames")),
         "droppedVideoFrames": count(video.get("dropped_frames" if gecko else "droppedVideoFrames")),
     }
+    if not gecko and (reason := blocked_reason(row)) is not None:
+        result["blocked_reason"] = reason
     if network_buffers:
         result["network_buffers"] = network_buffers
     append = row.get("appendMemory") if not gecko else None
@@ -425,7 +433,17 @@ class Probe:
         playback = None
         time_only = None
         native_windows = []
+        blocked_counts = Counter()
+        last_blocked = -1
+        if not self.gecko:
+            for index, row in enumerate(self.rows):
+                if row["blocked"] is True:
+                    blocked_counts[row.get("blocked_reason", "unknown")] += 1
+                    last_blocked = index
         for index in range(3, len(self.rows)):
+            # A recent window cannot prove playback through a subsequent blocker.
+            if index <= last_blocked:
+                continue
             window = self.rows[index - 3:index + 1]
             if any(
                 not row["playing"] or any(row[key] is None for key in (
@@ -470,9 +488,14 @@ class Probe:
             "reason": "No four consecutive observations proved sustained time and presented frames",
         }
         if not self.gecko:
+            playback["diagnostic_samples"] = self.rows
+            if blocked_counts:
+                playback["blocked_sample_counts"] = dict(blocked_counts)
+            if self.rows and last_blocked == len(self.rows) - 1:
+                playback["reason"] = "Playback was blocked at the final observation"
+                playback["terminal_blocked_reason"] = self.rows[-1].get("blocked_reason")
             # These GStreamer pad counters are process-wide. Other video in the
             # Servo process can contribute, and presented frame counts are separate.
-            playback["diagnostic_samples"] = self.rows
             playback["native_d3d11"] = {
                 "scope": "servo_process",
                 "decode": buffer_evidence(native_windows, D3D11_DECODER_COUNTERS),

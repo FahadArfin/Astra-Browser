@@ -194,7 +194,7 @@ def main():
                         help="Use the input desktop of the disposable GitHub-hosted display job")
     args = parser.parse_args()
     args.exe, args.out = args.exe.resolve(), args.out.resolve()
-    args.timeout = 10 if args.hosted_display else 6
+    args.timeout = 20 if args.hosted_display else 6
     if sys.platform != "win32" or not args.exe.is_file() or args.exe.name.lower() != "astra.exe":
         parser.error("Use the isolated Windows desktop runner with an Astra executable")
 

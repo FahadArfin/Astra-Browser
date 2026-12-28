@@ -102,9 +102,14 @@ def open_native_tab(worker, window_id, index, timeout_ms):
                         tab.pinned || tab.groupId !== -1) return 'different_layout';
                     if (tab.pendingUrl || !tab.url || tab.url === 'about:blank') return 'not_committed';
                     if (tab.url === 'edge://newtab' || tab.url === 'edge://newtab/') return 'observed';
+                    const address = new URL(tab.url);
+                    if (address.protocol === 'chrome-error:') return 'navigation_error';
+                    if (address.origin === 'https://ntp.msn.com') return 'msn_new_tab_origin';
+                    if (address.protocol === 'https:') return 'different_https_origin';
                     return /^(edge|chrome):/.test(tab.url) ? 'different_internal_address' : 'different_address';
                 };
                 let phase = 'query_tabs_failed';
+                let defaultStatus;
                 try {
                     const original = await chrome.tabs.query({windowId});
                     const selected = original.find(tab => tab.active);
@@ -128,8 +133,9 @@ def open_native_tab(worker, window_id, index, timeout_ms):
                         return status;
                     };
                     let method = 'default_new_tab';
-                    let status = await observe(true, timeout);
-                    if (['different_address', 'different_internal_address', 'not_committed'].includes(status)) {
+                    defaultStatus = await observe(true, timeout);
+                    let status = defaultStatus;
+                    if (status !== 'observed' && status !== 'closed' && status !== 'different_layout') {
                         // Some releases navigate a new tab directly to a web page. Try the
                         // stock internal route and still require the extension to observe it.
                         method = 'internal_address';
@@ -138,20 +144,20 @@ def open_native_tab(worker, window_id, index, timeout_ms):
                         phase = 'read_internal_failed';
                         status = await observe(true, timeout);
                     }
-                    if (status !== 'observed') return {status};
+                    if (status !== 'observed') return {status, default_status: defaultStatus};
 
                     phase = 'restore_selection_failed';
                     await chrome.tabs.update(selected.id, {active: true});
                     phase = 'read_retained_tab_failed';
                     status = await observe(false, Math.min(1000, timeout));
-                    if (status !== 'observed') return {status};
+                    if (status !== 'observed') return {status, default_status: defaultStatus};
                     const retained = await findProbe();
                     status = classify(retained, false);
-                    if (status !== 'observed') return {status};
-                    return {status, address: retained.url, tab_id: id, method};
+                    if (status !== 'observed') return {status, default_status: defaultStatus};
+                    return {status, default_status: defaultStatus, address: retained.url, tab_id: id, method};
                 } catch {
                     // A diagnostic failure closes this entire disposable browser context.
-                    return {status: phase};
+                    return {status: phase, default_status: defaultStatus};
                 }
             }""",
             {"windowId": window_id, "index": index, "timeout": min(timeout_ms, 4_000)},

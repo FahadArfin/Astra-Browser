@@ -198,8 +198,8 @@ class FeatureRun:
                 return frame
         return None
 
-    def wait(self, description, predicate):
-        deadline = time.monotonic() + self.args.timeout
+    def wait(self, description, predicate, *, timeout=None):
+        deadline = time.monotonic() + (self.args.timeout if timeout is None else timeout)
         last_error = None
         while time.monotonic() < deadline:
             self.browser.ensure_running()

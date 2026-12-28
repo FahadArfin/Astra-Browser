@@ -315,14 +315,26 @@ class AddressRun(FeatureRun):
         main = self.wait("owned Astra context menu", self.popup_window)
         menu = main
         if submenu:
-            self.browser.post(main, WM_CHAR, ord(submenu), 1)
-            menu = self.wait("Astra Page submenu", lambda: self.popup_window(exclude=main))
+            self.isolated.window_thread(self.browser, main)
+            root, labels = self.address_menu_items(main, max_items=64)
+            assert_equal(labels.count(submenu), 1, f"Native submenu occurrences of {submenu!r}")
+            get_submenu = bind(self.isolated.user, "GetSubMenu", w.HMENU, w.HMENU, ctypes.c_int)
+            expected_submenu = get_submenu(root, labels.index(submenu))
+            if not expected_submenu:
+                raise SmokeFailure(f"The native {submenu!r} submenu was unavailable")
+            mnemonic = submenu[submenu.index("&") + 1].lower()
+            self.browser.post(main, WM_CHAR, ord(mnemonic), 1)
+            menu = self.wait(f"Astra {submenu!r} submenu", lambda: self.popup_window(exclude=main))
         if item is not None:
             self.isolated.window_thread(self.browser, menu)
             handle, labels = self.address_menu_items(menu)
-            assert_equal(labels.count(item), 1, f"Native menu occurrences of {item!r}")
+            if submenu:
+                assert_equal(handle, expected_submenu, f"Native popup handle for {submenu!r}")
+            # The frame menu appends the configured shortcut after a tab.
+            captions = [label.partition("\t")[0] for label in labels]
+            assert_equal(captions.count(item), 1, f"Native menu occurrences of {item!r} in {labels!r}")
             item_state = bind(self.isolated.user, "GetMenuState", w.UINT, w.HMENU, w.UINT, w.UINT)
-            state = item_state(handle, labels.index(item), MF_BYPOSITION)
+            state = item_state(handle, captions.index(item), MF_BYPOSITION)
             if state == 0xFFFFFFFF or state & MF_UNAVAILABLE:
                 raise SmokeFailure(f"The native {item!r} command was unavailable")
         self.browser.post(menu, WM_CHAR, ord(key), 1)
@@ -384,7 +396,7 @@ class AddressRun(FeatureRun):
                 self.browser.stroke(popup, VK_ESCAPE, True)
                 self.wait("address context menu dismissal", lambda: not self.popup_window())
 
-    def address_menu_items(self, popup):
+    def address_menu_items(self, popup, *, max_items=20):
         user = self.isolated.user
         bar_info = bind(user, "GetMenuBarInfo", w.BOOL, w.HWND, w.LONG, w.LONG, ctypes.POINTER(MenuBarInfo))
         item_count = bind(user, "GetMenuItemCount", ctypes.c_int, w.HMENU)
@@ -394,8 +406,8 @@ class AddressRun(FeatureRun):
         if not bar_info(popup, OBJID_CLIENT, 0, ctypes.byref(info)) or not info.menu:
             raise win_error("GetMenuBarInfo for the owned popup")
         count = item_count(info.menu)
-        if not 1 <= count <= 20:
-            raise SmokeFailure(f"Unexpected address menu item count {count}")
+        if not 1 <= count <= max_items:
+            raise SmokeFailure(f"Unexpected native menu item count {count}")
         labels = []
         for index in range(count):
             label = ctypes.create_unicode_buffer(300)
@@ -657,7 +669,7 @@ class AddressRun(FeatureRun):
             assert_equal(self.address_text(), draft, "Unsubmitted draft before Paste and go")
             clipboard = self.clipboard_sequence()
             self.authorize_clipboard(reading=True)
-            self.menu("g", submenu="p", item="Paste and &go")
+            self.menu("g", submenu="&Page", item="Paste and &go")
             return clipboard
 
         with self.fixture.lock:
@@ -729,7 +741,7 @@ class AddressRun(FeatureRun):
         self.edit_text(draft)
         assert_equal(self.address_text(), draft, "Address draft before Page menu copy")
         previous_clipboard = self.clipboard_sequence()
-        self.menu("c", submenu="p", item="Copy &clean link")
+        self.menu("c", submenu="&Page", item="Copy &clean link")
         self.wait(
             "the Page menu to copy a clean link",
             lambda: self.clipboard_sequence() not in (0, previous_clipboard),
