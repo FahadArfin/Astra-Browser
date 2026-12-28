@@ -8,6 +8,7 @@ use std::{
     fmt::Write,
     hash::{BuildHasher, Hash},
     mem::{offset_of, size_of},
+    num::NonZeroU32,
     ptr::null_mut,
     time::{Duration, Instant},
 };
@@ -252,7 +253,7 @@ impl TcpFamily {
 pub(super) struct Snapshot {
     ipv4: TcpFamily,
     ipv6: TcpFamily,
-    udp: Counts,
+    udp: UdpSnapshot,
 }
 
 impl Snapshot {
@@ -374,6 +375,74 @@ impl Counts {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct UdpFamily {
+    // Encode availability and the count in four bytes. An available table's
+    // row count is bounded by the scratch limit, well below u32::MAX.
+    count_plus_one: Option<NonZeroU32>,
+    fingerprint: u32,
+}
+
+impl UdpFamily {
+    fn count(self) -> Option<u32> {
+        self.count_plus_one.map(|count| count.get() - 1)
+    }
+
+    fn observe(&mut self, binding: impl Hash) {
+        let count = self.count().unwrap_or_default() + 1;
+        self.count_plus_one = NonZeroU32::new(count + 1);
+        let binding = CONNECTION_KEYS.with(|keys| keys.hash_one(binding) as u32);
+        // Sum opaque keys so IP Helper row order has no effect and repeated
+        // bindings remain part of the comparison. Retain no endpoint tuples.
+        self.fingerprint = self.fingerprint.wrapping_add(binding);
+    }
+
+    fn finish(&mut self, available: bool) {
+        if available {
+            self.count_plus_one.get_or_insert(NonZeroU32::MIN);
+        } else {
+            *self = Self::default();
+        }
+    }
+
+    fn changed_at_same_count(self, old: Self) -> bool {
+        self.count_plus_one == old.count_plus_one
+            && self.count().is_some_and(|count| count > 0)
+            && self.fingerprint != old.fingerprint
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct UdpSnapshot {
+    ipv4: UdpFamily,
+    ipv6: UdpFamily,
+}
+
+impl UdpSnapshot {
+    fn counts(self) -> Counts {
+        Counts {
+            ipv4: self.ipv4.count(),
+            ipv6: self.ipv6.count(),
+        }
+    }
+
+    fn append_binding_changes(self, detail: &mut String, old: Self) {
+        let families = match (
+            self.ipv4.changed_at_same_count(old.ipv4),
+            self.ipv6.changed_at_same_count(old.ipv6),
+        ) {
+            (true, true) => "IPv4 and IPv6",
+            (true, false) => "IPv4",
+            (false, true) => "IPv6",
+            (false, false) => return,
+        };
+        let _ = write!(
+            detail,
+            "\r\nUDP bindings changed at the same count · {families}"
+        );
+    }
+}
+
 pub(super) fn collect(
     current: &mut HashMap<u32, Sample>,
     old: &HashMap<u32, Sample>,
@@ -402,18 +471,18 @@ pub(super) fn collect(
             ipv4: now.tcp.ipv4.count(),
             ipv6: now.tcp.ipv6.count(),
         };
-        let udp = Counts {
-            ipv4: udp_ipv4.then_some(now.tcp.udp.ipv4.unwrap_or_default()),
-            ipv6: udp_ipv6.then_some(now.tcp.udp.ipv6.unwrap_or_default()),
-        };
-        now.tcp.udp = udp;
+        now.tcp.udp.ipv4.finish(udp_ipv4);
+        now.tcp.udp.ipv6.finish(udp_ipv6);
+        let udp = now.tcp.udp.counts();
         let previous = old
             .get(&row.pid)
             .filter(|previous| previous.start == now.start);
+        let comparable = previous.filter(|previous| sample_interval(now.at, previous.at).is_some());
         let had_tcp =
-            previous.is_some_and(|sample| sample.tcp.ipv4.count > 0 || sample.tcp.ipv6.count > 0);
-        let had_udp = previous.is_some_and(|sample| sample.tcp.udp.is_nonzero());
-        // Share a single creation-time check across all four tables for active PIDs.
+            comparable.is_some_and(|sample| sample.tcp.ipv4.count > 0 || sample.tcp.ipv6.count > 0);
+        let had_udp = comparable.is_some_and(|sample| sample.tcp.udp.counts().is_nonzero());
+        // Share one creation-time check across the four tables when there are
+        // endpoints to attribute or a recent nonempty snapshot to compare.
         if (tcp.is_nonzero() || udp.is_nonzero() || had_tcp || had_udp)
             && !Process::open(row.pid)
                 .and_then(|process| process.times())
@@ -424,13 +493,17 @@ pub(super) fn collect(
             continue;
         }
         row.tcp_connections = tcp.total();
-        let comparable = previous.filter(|previous| sample_interval(now.at, previous.at).is_some());
         tcp.append_to(&mut row.detail, "TCP established", None);
         udp.append_to(
             &mut row.detail,
             "UDP endpoints",
-            comparable.map(|sample| sample.tcp.udp),
+            comparable.map(|sample| sample.tcp.udp.counts()),
         );
+        if let Some(previous) = comparable {
+            now.tcp
+                .udp
+                .append_binding_changes(&mut row.detail, previous.tcp.udp);
+        }
         if udp.is_nonzero() {
             row.detail
                 .push_str("\r\nUDP and QUIC transfer rates unavailable");
@@ -614,7 +687,8 @@ fn scan_udp_ipv4(current: &mut HashMap<u32, Sample>, table: &mut Table) -> Optio
     };
     for row in rows {
         if let Some(sample) = current.get_mut(&row.dwOwningPid) {
-            *sample.tcp.udp.ipv4.get_or_insert(0) += 1;
+            let port = row.dwLocalPort & u32::from(u16::MAX);
+            sample.tcp.udp.ipv4.observe((row.dwLocalAddr, port));
         }
     }
     Some(())
@@ -627,7 +701,12 @@ fn scan_udp_ipv6(current: &mut HashMap<u32, Sample>, table: &mut Table) -> Optio
     };
     for row in rows {
         if let Some(sample) = current.get_mut(&row.dwOwningPid) {
-            *sample.tcp.udp.ipv6.get_or_insert(0) += 1;
+            let port = row.dwLocalPort & u32::from(u16::MAX);
+            sample
+                .tcp
+                .udp
+                .ipv6
+                .observe((row.ucLocalAddr, row.dwLocalScopeId, port));
         }
     }
     Some(())

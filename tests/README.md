@@ -48,6 +48,16 @@ foreach ($case in 'reload_stop','scroll_restore','session_layout','feed_render',
 
 Use `--sweep` on `modern_memory.py` to recheck activity after one 15-second maintenance interval. The shorter default checks immediately after cleanup.
 
+## Experimental Servo checks
+
+Install [WebRust2 0.1.0](https://github.com/FahadArfin/WebRust2/releases/tag/v0.1.0) next to the exact astra.exe you are testing. Follow the setup in README.md. Use an unused output directory and one public HTTPS URL accepted by the public media harness or a numeric loopback page.
+
+~~~powershell
+python -B tests/webrust2.py --exe dist/astra.exe --url 'https://www.twitch.tv/crittervision' --out out/servo-twitch
+~~~
+
+The harness uses a separate Windows desktop. It verifies the job membership and direct parent chain, waits for an owned Servo window, samples all three processes and attempts a screenshot. A working window or a lower RAM reading does not establish playback. Read the report and inspect the capture before interpreting the numbers.
+
 ## Optional public media sampling
 
 For an off-screen Astra run on Windows, use --isolated-desktop. A worker thread creates a temporary desktop, starts its own benchmark job there and restores its original desktop during cleanup. It never switches the interactive desktop. Use the same mode for each side of a comparison. The controlled clip test requires FFmpeg with av1_amf and ffprobe. The optional separate headless Edge smoke check uses Playwright and installed Edge.

@@ -37,6 +37,41 @@ function sensitiveName(name) {
   return SENSITIVE_PARAMETERS.has(name.toLowerCase().replace(/[^a-z0-9]/g, ''));
 }
 
+function sensitiveKey(name) {
+  return sensitiveName(name) ||
+    ((name.includes('[') || name.includes('.')) && name.split(/[\[\].]/).some(sensitiveName));
+}
+
+// Inspect duplicate and nested JSON keys without constructing a second copy
+// of an entire redirect payload. Decode only escaped member names.
+function sensitiveJsonKeys(input) {
+  const text = input.trimStart();
+  if ((text[0] !== '{' && text[0] !== '[') || !text.includes(':')) return false;
+  let cursor = 0;
+  while (cursor < text.length) {
+    const start = text.indexOf('"', cursor);
+    if (start === -1) break;
+    let end = start + 1;
+    while (end < text.length && text[end] !== '"') {
+      end += text[end] === '\\' ? 2 : 1;
+    }
+    if (end >= text.length) break;
+    cursor = end + 1;
+    while (cursor < text.length && /\s/.test(text[cursor])) cursor += 1;
+    if (text[cursor] !== ':') continue;
+    let key = text.slice(start + 1, end);
+    if (key.includes('\\')) {
+      try {
+        key = JSON.parse(text.slice(start, end + 1));
+      } catch {
+        continue;
+      }
+    }
+    if (sensitiveKey(key)) return true;
+  }
+  return false;
+}
+
 // Check just the compact token envelope. A direct-encryption JWE can omit
 // the encrypted key, leaving an empty second component.
 function compactToken(value) {
@@ -55,7 +90,7 @@ function routeSegments(path) {
     if (!part) continue;
     const separator = part.indexOf(';');
     const segment = separator === -1 ? part : part.slice(0, separator);
-    if (payloadFollows || compactToken(segment) ||
+    if (payloadFollows || compactToken(segment) || sensitiveJsonKeys(segment) ||
         ((segment.startsWith('(S(') || segment.startsWith('(F(')) && segment.endsWith('))'))) {
       return true;
     }
@@ -70,7 +105,7 @@ function routeSegments(path) {
 
 function encodedRoute(path) {
   return routeSegments(path) || path.split(';').slice(1)
-    .some((field) => sensitiveName(field.split(/[=/&]/, 1)[0]));
+    .some((field) => sensitiveKey(field.split(/[=/&]/, 1)[0]));
 }
 
 function credentialRoute(path) {
@@ -90,6 +125,8 @@ function sensitiveNested(value, depth) {
       ((/=|%[0-9a-f]{2}/i.test(value)) &&
         (depth === 0 || sensitiveFields(value, depth - 1)));
   }
+  const assignment = value.indexOf('=');
+  if (assignment !== -1 && sensitiveKey(value.slice(0, assignment))) return true;
   // Resolve relative callbacks without visiting them.
   try {
     const nested = new URL(value, 'https://redirect.invalid/');
@@ -102,8 +139,8 @@ function sensitiveNested(value, depth) {
 function sensitiveFields(fields, depth) {
   if (!fields) return false;
   for (const [key, value] of new URLSearchParams(fields.replaceAll(';', '&'))) {
-    if (compactToken(key) || compactToken(value) || sensitiveName(key) ||
-        ((key.includes('[') || key.includes('.')) && key.split(/[\[\].]/).some(sensitiveName))) {
+    if (compactToken(key) || compactToken(value) || sensitiveJsonKeys(key) ||
+        sensitiveJsonKeys(value) || sensitiveKey(key)) {
       return true;
     }
     if (sensitiveNested(key, depth) || sensitiveNested(value, depth)) return true;

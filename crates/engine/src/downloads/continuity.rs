@@ -103,6 +103,13 @@ impl Control {
             Command::ResumeInterrupted(COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_NO_SPACE) => {
                 "Resume · Destination drive out of space"
             }
+            Command::ResumeInterrupted(COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_NO_RANGE) => {
+                "Resume · Transfer may restart"
+            }
+            Command::ResumeInterrupted(
+                COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_TOO_SHORT
+                | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_CONTENT_LENGTH_MISMATCH,
+            ) => "Resume · Incomplete response",
             Command::ResumeInterrupted(_) => "Resume interrupted",
             Command::ReviewInterrupted(COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED) => {
                 "Paused · Resume unavailable"
@@ -151,6 +158,9 @@ impl Control {
             Command::ResumeInterrupted(COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_NO_SPACE) => {
                 Some("Free space on the destination drive first. WebView2 may transfer some or all of the file again. Resume this download?")
             }
+            Command::ResumeInterrupted(COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_NO_RANGE) => {
+                Some("The server did not accept resuming from the previous position. WebView2 may start the transfer over. Resume this download?")
+            }
             Command::ResumeInterrupted(_) => Some(
                 "WebView2 may transfer some or all of the file again. Resume this download?",
             ),
@@ -161,6 +171,9 @@ impl Control {
     pub fn apply(&self, core: &ICoreWebView2) -> std::result::Result<(), &'static str> {
         let owner = transfer_owner(core).ok_or(STALE)?;
         let transfer = self.current(&owner)?;
+        if !self.matches_command(&transfer) {
+            return Err(STALE);
+        }
         if let Command::ReviewInterrupted(reason) = self.command {
             return Err(
                 if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_NO_SPACE {
@@ -177,7 +190,7 @@ impl Control {
                 return Err("WebView2 could not confirm the reputation check setting.");
             }
             ensure_destination_available(&self.path)?;
-            if !self.matches(&transfer) {
+            if !self.matches_path(&transfer) || !self.matches_command(&transfer) {
                 return Err(STALE);
             }
             unsafe { transfer.download.Resume() }
@@ -189,6 +202,11 @@ impl Control {
     pub fn cancel(&self, core: &ICoreWebView2) -> std::result::Result<(), &'static str> {
         let owner = transfer_owner(core).ok_or(STALE)?;
         let transfer = self.current(&owner)?;
+        // Availability can change during confirmation. The same operation can
+        // still be canceled as long as it remains manageable in Downloads.
+        if command(&transfer.download).ok().flatten().is_none() {
+            return Err(STALE);
+        }
         // The runtime owns partial files and their cleanup.
         let result = unsafe { transfer.download.Cancel() };
         owner.check(&transfer);
@@ -205,15 +223,18 @@ impl Control {
             .borrow()
             .iter()
             .any(|(entry, _)| Rc::ptr_eq(entry, &transfer));
-        if !is_current || !self.matches(&transfer) {
+        if !is_current || !self.matches_path(&transfer) {
             return Err(STALE);
         }
         Ok(transfer)
     }
 
-    fn matches(&self, transfer: &Observer) -> bool {
+    fn matches_path(&self, transfer: &Observer) -> bool {
         result_path(&transfer.download).as_ref() == Some(&self.path)
-            && command(&transfer.download).ok().flatten() == Some(self.command)
+    }
+
+    fn matches_command(&self, transfer: &Observer) -> bool {
+        command(&transfer.download).ok().flatten() == Some(self.command)
     }
 }
 

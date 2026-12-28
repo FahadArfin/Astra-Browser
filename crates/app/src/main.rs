@@ -36,6 +36,7 @@ mod suggestions;
 mod tab_commands;
 mod task_ui;
 mod translation;
+mod webrust2;
 mod wizard;
 use engine::{media, Environment, Event, View};
 use frame::Frame;
@@ -587,6 +588,13 @@ fn main() {
                 "io.github.fahadarfin.astrabrowser"
             ))
             .map_err(|_| "Unable to set the Astra application identity.")?;
+            if std::env::args_os()
+                .nth(1)
+                .is_some_and(|arg| arg == "--webrust2")
+            {
+                // No profile, WebView2 environment, or session restore on this path.
+                return webrust2::direct();
+            }
             frame::register()?;
             let mut app = App::new(Args::parse()?)?;
             app.run()

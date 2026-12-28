@@ -51,8 +51,28 @@ const PROBE: &str = r#"(async () => {
     };
     const capabilities = navigator.mediaCapabilities;
     const canEstimate = typeof capabilities?.decodingInfo === "function";
+    const mediaSourceTypeChecks = new Map();
     const results = {state: "checked"};
     const streaming = {};
+
+    function rejectsMediaSourceType(contentType) {
+        if (!mediaSourceTypeChecks.has(contentType)) {
+            let rejected = false;
+            // Only an explicit rejection rules out an MSE estimate.
+            try {
+                rejected = globalThis.MediaSource?.isTypeSupported?.(contentType) === false;
+            } catch {}
+            mediaSourceTypeChecks.set(contentType, rejected);
+        }
+        return mediaSourceTypeChecks.get(contentType);
+    }
+
+    function initialEstimateStatus(video, audio) {
+        if (!canEstimate) return "absent";
+        if (rejectsMediaSourceType(video.contentType)) return "mse-video-unavailable";
+        if (audio && rejectsMediaSourceType(audio.contentType)) return "mse-audio-unavailable";
+        return "queued";
+    }
 
     function matchesTrack(capabilities, contentType, encryptionScheme) {
         if (contentType === undefined) return (capabilities?.length ?? 0) === 0;
@@ -139,15 +159,15 @@ const PROBE: &str = r#"(async () => {
         }, 3000);
     });
     const checks = Object.entries(systems).map(async ([name, system]) => {
-        for (const [key] of profiles[name]) {
-            streaming[key] = {status: canEstimate ? "queued" : "absent"};
+        for (const [key, video, , audio] of profiles[name]) {
+            streaming[key] = {status: initialEstimateStatus(video, audio)};
         }
         results[name] = "timeout";
         const baselineStatus = await baseline(system);
         if (expired) return;
         results[name] = baselineStatus;
-        if (!canEstimate) return;
         for (const [key, video, encryptionScheme, audio] of profiles[name]) {
+            if (streaming[key].status !== "queued") continue;
             streaming[key] = {status: "timeout"};
             const outcome = await estimate(system, video, encryptionScheme, audio);
             if (expired) return;
@@ -165,6 +185,8 @@ fn configuration_status(value: &Value) -> &'static str {
         Some("unsupported") => "Configuration unavailable",
         Some("denied") => "Access denied",
         Some("absent") => "Decoding estimates unavailable",
+        Some("mse-video-unavailable") => "Video type unsupported in Media Source",
+        Some("mse-audio-unavailable") => "Audio type unsupported in Media Source",
         Some("queued") => "Time limit reached before check started",
         Some("timeout") => "Timed out",
         _ => "Unknown",

@@ -173,7 +173,7 @@ fn encoded_route(path: &str) -> bool {
     route_segments(path)
         || path.split(';').skip(1).any(|field| {
             let name = field.split(['=', '/', '&']).next().unwrap_or_default();
-            secret_name(&normalized(name))
+            secret_key(name)
         })
 }
 
@@ -182,7 +182,7 @@ fn route_segments(path: &str) -> bool {
     let mut payload_follows = false;
     for part in path.split('/').filter(|part| !part.is_empty()) {
         let segment = part.split_once(';').map_or(part, |(base, _)| base);
-        if payload_follows || compact_token(segment) {
+        if payload_follows || compact_token(segment) || secret_json_keys(segment) {
             return true;
         }
         // ASP.NET cookieless sessions and forms authentication.
@@ -247,19 +247,61 @@ fn secret_query(query: &str, depth: usize) -> bool {
 
 fn secret_field(field: &str, depth: usize) -> bool {
     form_fields(field).any(|(name, value)| {
-        // Frameworks commonly serialize controls as user[password] or
-        // credentials.access_token. Inspect each component as well as the
-        // full normalized name (for example, access.token).
         compact_token(&name)
             || compact_token(&value)
-            || secret_name(&normalized(&name))
-            || (name.contains(['[', '.'])
-                && name
-                    .split(['[', ']', '.'])
-                    .any(|part| secret_name(&normalized(part))))
+            || secret_json_keys(&name)
+            || secret_json_keys(&value)
+            || secret_key(&name)
             || secret_nested_url(&name, depth)
             || secret_nested_url(&value, depth)
     })
+}
+
+fn secret_key(name: &str) -> bool {
+    // Frameworks commonly serialize controls as user[password] or
+    // credentials.access_token. Also check the full key for access.token.
+    secret_name(&normalized(name))
+        || (name.contains(['[', '.'])
+            && name
+                .split(['[', ']', '.'])
+                .any(|part| secret_name(&normalized(part))))
+}
+
+// Redirects can carry JSON objects or arrays in a single form field. Inspect
+// keys at every level without building an object tree or losing duplicate keys.
+fn secret_json_keys(text: &str) -> bool {
+    let text = text.trim_start();
+    if !text.starts_with(['{', '[']) || !text.contains(':') {
+        return false;
+    }
+    let mut quotes = text.match_indices('"');
+    while let Some((start, _)) = quotes.next() {
+        let Some((end, _)) = quotes.find(|&(index, _)| {
+            text.as_bytes()[..index]
+                .iter()
+                .rev()
+                .take_while(|&&byte| byte == b'\\')
+                .count()
+                .is_multiple_of(2)
+        }) else {
+            break;
+        };
+        if !text[end + 1..].trim_start().starts_with(':') {
+            continue;
+        }
+        let key = &text[start + 1..end];
+        if key.contains('\\') {
+            // Only escaped member names need decoding. Never parse the values.
+            if serde_json::from_str::<String>(&text[start..=end])
+                .is_ok_and(|name| secret_key(&name))
+            {
+                return true;
+            }
+        } else if secret_key(key) {
+            return true;
+        }
+    }
+    false
 }
 
 fn redirect_metadata(field: &str) -> bool {
@@ -295,6 +337,14 @@ fn secret_nested_url(value: &str, depth: usize) -> bool {
     if !value.contains(['@', '?', '#', ';']) {
         return (value.contains('/') && credential_route(value))
             || (value.contains(['%', '=']) && secret_encoded_fields(value, depth));
+    }
+    // An embedded form value containing @ or # may be interpreted as a path
+    // by a URL parser, hiding a leading password or token assignment.
+    if value
+        .split_once('=')
+        .is_some_and(|(key, _)| secret_key(key))
+    {
+        return true;
     }
     // Resolve bare relative callbacks as well as absolute and scheme-relative
     // links. The fixed base is only used by the parser.

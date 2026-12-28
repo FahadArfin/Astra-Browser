@@ -112,6 +112,75 @@ fn move_outside(l: &mut Live) -> bool {
     true
 }
 
+// A native dialog or resize can stall dispatch while a feed keeps updating
+// history. Compact only the uninterrupted tail, after queue() has replaced
+// any stale title. Never discard the last distinct hop (A -> B -> A must
+// still invalidate the old preview, scroll offset and sleep request).
+fn compact_feed_tail(messages: &mut VecDeque<Msg>, token: u64, id: u64) {
+    let title = matches!(messages.back(), Some(Msg::Engine(k, Event::Title(tab, _)))
+        if *k == token && *tab == id);
+    let end = messages.len() - usize::from(title);
+    if end < 2 {
+        return;
+    }
+    let tail = &*messages;
+    let source = |index: usize| match &tail[index] {
+        Msg::Engine(
+            k,
+            Event::Source {
+                id: tab,
+                url,
+                new_document: false,
+            },
+        ) if *k == token && *tab == id => Some(url.as_str()),
+        _ => None,
+    };
+    let (Some(previous), Some(latest)) = (source(end - 2), source(end - 1)) else {
+        return;
+    };
+    if previous == latest {
+        messages.remove(end - 2);
+        return;
+    }
+    if end < 3 {
+        return;
+    }
+    let Some(oldest) = source(end - 3) else {
+        return;
+    };
+    // Only group simple serialized addresses with exactly the same authority.
+    // The two retained events still go through the normal web_url policy.
+    let Some(parsed) = navigation::web_url(latest) else {
+        return;
+    };
+    let origin = &parsed[..url::Position::BeforePath];
+    let matches_origin = |url: &str| {
+        url.strip_prefix(origin).is_some_and(|path| {
+            path.starts_with('/') && path.bytes().all(|byte| byte.is_ascii_graphic())
+        })
+    };
+    if matches_origin(previous) && matches_origin(oldest) {
+        messages.remove(end - 3);
+    }
+}
+
+fn page_events(token: u64, id: u64) -> engine::SendEvent {
+    Rc::new(move |event| {
+        let feed = matches!(
+            event,
+            Event::Title(..)
+                | Event::Source {
+                    new_document: false,
+                    ..
+                }
+        );
+        queue(Msg::Engine(token, event));
+        if feed {
+            QUEUE.with(|queue| compact_feed_tail(&mut queue.borrow_mut(), token, id));
+        }
+    })
+}
+
 impl App {
     // Once Chromium has requested pixels, a delayed readback can complete
     // after the renderer is hidden. Stop presenting the controller promptly,
@@ -365,7 +434,7 @@ impl App {
                             engine::tools::tab_thumbnail(
                                 &l.view.core,
                                 lease,
-                                ui::previews::reduced_budget(),
+                                ui::previews::begin_capture(),
                                 move |b| queue(Msg::Thumbnail(id, epoch, capture, b)),
                             );
                             l.hidden = Some(Instant::now());
@@ -470,7 +539,7 @@ impl App {
                     id,
                     self.profile.private,
                     &self.state.settings,
-                    send(token),
+                    page_events(token, id),
                 ) {
                     queue(Msg::Engine(
                         token,
@@ -1172,6 +1241,66 @@ impl App {
             }
         }
         self.sync()
+    }
+}
+
+#[cfg(test)]
+mod feed_tests {
+    use super::{compact_feed_tail, Event, Msg, VecDeque};
+
+    fn source(token: u64, url: &str, new_document: bool) -> Msg {
+        Msg::Engine(
+            token,
+            Event::Source {
+                id: 1,
+                url: url.into(),
+                new_document,
+            },
+        )
+    }
+
+    #[test]
+    fn backlogged_feed_keeps_a_return_hop_and_the_latest_title() {
+        let mut messages = VecDeque::new();
+        for n in 0..101 {
+            let url = if n % 2 == 0 {
+                "https://feed.test/a"
+            } else {
+                "https://feed.test/b"
+            };
+            messages.push_back(source(7, url, false));
+            compact_feed_tail(&mut messages, 7, 1);
+        }
+        messages.push_back(source(7, "https://feed.test/a", false));
+        messages.push_back(Msg::Engine(7, Event::Title(1, "Latest".into())));
+        compact_feed_tail(&mut messages, 7, 1);
+        assert_eq!(messages.len(), 3);
+        assert!(matches!(
+            &messages[0], Msg::Engine(_, Event::Source { url, .. }) if url.ends_with("/b")
+        ));
+        assert!(matches!(
+            &messages[1], Msg::Engine(_, Event::Source { url, .. }) if url.ends_with("/a")
+        ));
+        assert!(matches!(&messages[2], Msg::Engine(_, Event::Title(1, _))));
+    }
+
+    #[test]
+    fn feed_compaction_respects_navigation_and_controller_boundaries() {
+        for middle in [
+            source(7, "https://feed.test/b", true),
+            source(8, "https://feed.test/b", false),
+            source(7, "https://feed.test.evil/b", false),
+            source(7, "https://feed.test@other.test/b", false),
+            Msg::Engine(7, Event::Loading(1, true)),
+        ] {
+            let mut messages = VecDeque::from([
+                source(7, "https://feed.test/a", false),
+                middle,
+                source(7, "https://feed.test/c", false),
+            ]);
+            compact_feed_tail(&mut messages, 7, 1);
+            assert_eq!(messages.len(), 3);
+        }
     }
 }
 

@@ -59,6 +59,7 @@ thread_local! {
 struct BucketEntry {
     #[serde(rename = "videoID")]
     video_id: String,
+    #[serde(deserialize_with = "bounded_segments")]
     segments: Vec<Segment>,
 }
 
@@ -69,6 +70,69 @@ struct Segment {
     category: Category,
     action_type: SegmentAction,
     video_duration: Option<f64>,
+}
+
+impl Segment {
+    fn is_displayable(&self) -> bool {
+        let [start, end] = self.segment;
+        self.category.label().is_some()
+            && matches!(self.action_type, SegmentAction::Skip)
+            && start.is_finite()
+            && end.is_finite()
+            && start >= 0.0
+            && end > start
+            && end <= 7.0 * 24.0 * 60.0 * 60.0
+            && self.video_duration.is_none_or(f64::is_finite)
+    }
+
+    fn timeline_order(&self, other: &Self) -> std::cmp::Ordering {
+        self.segment
+            .partial_cmp(&other.segment)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| self.category.cmp(&other.category))
+            .then_with(|| {
+                self.video_duration
+                    .partial_cmp(&other.video_duration)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    }
+}
+
+fn bounded_segments<'de, D: Deserializer<'de>>(decoder: D) -> Result<Vec<Segment>, D::Error> {
+    struct SegmentList;
+
+    impl<'de> Visitor<'de> for SegmentList {
+        type Value = Vec<Segment>;
+
+        fn expecting(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            out.write_str("a list of SponsorBlock segments")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut entries: A) -> Result<Self::Value, A::Error> {
+            let mut segments: Vec<Segment> = Vec::new();
+            while let Some(segment) = entries.next_element::<Segment>()? {
+                if !segment.is_displayable() {
+                    continue;
+                }
+                // Keep the earliest unique rows without allocating for an
+                // entire remote list, including on unrelated prefix matches.
+                let Err(index) = segments.binary_search_by(|row| row.timeline_order(&segment))
+                else {
+                    continue;
+                };
+                if index == MAX_SEGMENTS {
+                    continue;
+                }
+                if segments.len() == MAX_SEGMENTS {
+                    segments.pop();
+                }
+                segments.insert(index, segment);
+            }
+            Ok(segments)
+        }
+    }
+
+    decoder.deserialize_seq(SegmentList)
 }
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -823,31 +887,6 @@ fn parse_segments(id: &str, body: impl Read) -> Reply {
         .deserialize_seq(MatchingVideo(id))
         .map_err(|_| BROKEN_RESPONSE)?;
     decoder.end().map_err(|_| BROKEN_RESPONSE)?;
-    segments.retain(|s| {
-        let [start, end] = s.segment;
-        s.category.label().is_some()
-            && matches!(s.action_type, SegmentAction::Skip)
-            && start.is_finite()
-            && end.is_finite()
-            && start >= 0.0
-            && end > start
-            && end <= 7.0 * 24.0 * 60.0 * 60.0
-    });
-    segments.sort_unstable_by(|a, b| {
-        a.segment[0]
-            .total_cmp(&b.segment[0])
-            .then_with(|| a.segment[1].total_cmp(&b.segment[1]))
-            .then_with(|| a.category.cmp(&b.category))
-            .then_with(|| {
-                a.video_duration
-                    .partial_cmp(&b.video_duration)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
-    });
-    segments.dedup_by(|a, b| {
-        a.segment == b.segment && a.category == b.category && a.video_duration == b.video_duration
-    });
-    segments.truncate(MAX_SEGMENTS);
     segments.shrink_to_fit();
     Ok(segments)
 }

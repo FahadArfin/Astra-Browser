@@ -1,4 +1,4 @@
-//! Import the domain-only subset of ABP and uBlock static filter lists.
+//! Import domain lists, sinkhole HOSTS entries, and simple ABP and uBlock rules.
 
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -41,6 +41,23 @@ fn block_host(rule: &str) -> Option<Cow<'_, str>> {
         None => rule,
     };
     domain_host(host)
+}
+
+fn sinkhole_aliases(line: &str) -> Option<impl Iterator<Item = &str>> {
+    let (address, aliases) = line.split_once(|character: char| character.is_ascii_whitespace())?;
+    if !matches!(address, "0.0.0.0" | "127.0.0.1" | "::" | "::1") {
+        return None;
+    }
+    let aliases = aliases
+        .split_once('#')
+        .map_or(aliases, |(aliases, _)| aliases);
+    Some(aliases.split_ascii_whitespace())
+}
+
+fn sinkhole_domain(alias: &str) -> Option<Cow<'_, str>> {
+    let host = domain_host(alias)?;
+    // Standard loopback aliases can be present in the headers of blocking lists.
+    (host != "localhost.localdomain" && !host.ends_with(".localhost")).then_some(host)
 }
 
 fn domain_host(host: &str) -> Option<Cow<'_, str>> {
@@ -226,27 +243,42 @@ fn preview(input: &str, existing: &[String], limit: usize) -> Result<Preview, St
     existing.sort_unstable();
     let mut accepted: HashMap<Cow<'_, str>, usize> = HashMap::new();
     for (_, line) in list_lines(input) {
-        let Some(host) = block_host(line) else {
-            if !line.starts_with("@@") && disabled_host(line).is_none() {
-                preview.unsupported += 1;
-            }
+        if line.starts_with("@@") {
             continue;
-        };
-        let already_listed =
-            |domain: &str| existing.binary_search(&domain).is_ok() || accepted.contains_key(domain);
-        if protections.protects(&host) {
-            preview.protected += 1;
-        } else if already_listed(&host) {
-            preview.duplicates += 1;
-        } else if host
-            .match_indices('.')
-            .any(|(dot, _)| already_listed(&host[dot + 1..]))
-        {
-            preview.covered += 1;
-        } else if accepted.len() == capacity {
-            preview.over_limit += 1;
-        } else {
-            accepted.insert(host, accepted.len());
+        }
+        let mut aliases = sinkhole_aliases(line).map(Iterator::peekable);
+        let from_hosts = aliases
+            .as_mut()
+            .is_some_and(|aliases| aliases.peek().is_some());
+        let candidates = (!from_hosts)
+            .then_some(line)
+            .into_iter()
+            .map(block_host)
+            .chain(aliases.into_iter().flatten().map(sinkhole_domain));
+        for host in candidates {
+            let Some(host) = host else {
+                if from_hosts || disabled_host(line).is_none() {
+                    preview.unsupported += 1;
+                }
+                continue;
+            };
+            let already_listed = |domain: &str| {
+                existing.binary_search(&domain).is_ok() || accepted.contains_key(domain)
+            };
+            if protections.protects(&host) {
+                preview.protected += 1;
+            } else if already_listed(&host) {
+                preview.duplicates += 1;
+            } else if host
+                .match_indices('.')
+                .any(|(dot, _)| already_listed(&host[dot + 1..]))
+            {
+                preview.covered += 1;
+            } else if accepted.len() == capacity {
+                preview.over_limit += 1;
+            } else {
+                accepted.insert(host, accepted.len());
+            }
         }
     }
     drop(protections);
@@ -289,12 +321,14 @@ pub(crate) fn choose(hwnd: HWND, mut existing: Vec<String>, limit: usize) -> Opt
         );
         return None;
     }
-    let path = dialog::open(hwnd, "Open a domain, ABP or uBlock filter list")?;
+    let path = dialog::open(hwnd, "Open a domain, HOSTS, ABP or uBlock filter list")?;
     let result = read_file(&path).and_then(|bytes| {
         let input = std::str::from_utf8(&bytes)
             .ok()
             .filter(|text| !text.contains('\0'))
-            .ok_or("Choose a UTF-8 text file with plain domains or ABP or uBlock rules.")?;
+            .ok_or(
+                "Choose a UTF-8 text file with domains, sinkhole HOSTS entries, or ABP or uBlock rules.",
+            )?;
         preview(input, &existing, limit)
     });
     let preview = match result {
@@ -305,14 +339,14 @@ pub(crate) fn choose(hwnd: HWND, mut existing: Vec<String>, limit: usize) -> Opt
         }
     };
     let details = format!(
-        "{} rule lines already listed\n{} rule lines covered by listed parent domains\n{} rule lines skipped for this file's allow or disabling rules\n{} unsupported rule lines\n{} eligible rule lines beyond the host limit",
+        "{} entries already listed\n{} entries covered by listed parent domains\n{} entries skipped for this file's allow or disabling rules\n{} unsupported entries\n{} eligible entries beyond the host limit",
         preview.duplicates, preview.covered, preview.protected, preview.unsupported, preview.over_limit,
     );
     if preview.hosts.is_empty() {
         dialog::info(
             hwnd,
             title,
-            &format!("No new domain blocks were found. Astra imports plain domains such as example.com and rules such as ||example.com^.\n\n{details}"),
+            &format!("No new domain blocks were found. Astra imports plain domains such as example.com, sinkhole entries such as 0.0.0.0 example.com, and rules such as ||example.com^.\n\n{details}"),
         );
         return None;
     }
@@ -357,6 +391,21 @@ mod tests {
         let result = preview(list, &[], 10).unwrap();
         assert_eq!(result.hosts, ["badad.example.com", "keep.other.test"]);
         assert_eq!(result.protected, 4);
+    }
+
+    #[test]
+    fn imports_sinkhole_aliases_but_skips_standard_local_names_and_routed_entries() {
+        let list = "127.0.0.1 localhost localhost.localdomain\n\
+            0.0.0.0 Ads.example ads2.example # ignored.example\n\
+            ::1 blocked.example final.example\n\
+            192.0.2.10 routed.example\n@@||blocked.example^";
+        let result = preview(list, &[], 10).unwrap();
+        assert_eq!(
+            result.hosts,
+            ["ads.example", "ads2.example", "final.example"]
+        );
+        assert_eq!(result.protected, 1);
+        assert_eq!(result.unsupported, 3);
     }
 
     #[test]

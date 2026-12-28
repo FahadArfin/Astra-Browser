@@ -21,9 +21,13 @@ struct Target {
 
 impl Target {
     fn core<'a>(&self, app: &'a App) -> Option<&'a ICoreWebView2> {
+        self.current(app).map(|(_, live)| &live.view.core)
+    }
+
+    fn current<'a>(&self, app: &'a App) -> Option<(&'a model::Tab, &'a Live)> {
         let live = app.live.get(&self.id)?;
         let tab = app.state.session.tab(self.id)?;
-        self.is_current(tab, live).then_some(&live.view.core)
+        self.is_current(tab, live).then_some((tab, live))
     }
 
     fn is_current(&self, tab: &model::Tab, live: &Live) -> bool {
@@ -33,6 +37,10 @@ impl Target {
             && !tab.discarded
             && !tab.failed
             && live.suspended_at.is_none()
+    }
+
+    fn detected_playback(&self, tab: &model::Tab) -> bool {
+        tab.audio || self.player >= Player::Quiet
     }
 }
 
@@ -156,9 +164,16 @@ fn probe_player(core: &ICoreWebView2, complete: impl FnOnce(Player) + 'static) {
 
 #[derive(Clone, Copy)]
 enum GlobalControl {
-    Pause,
+    Pause(PauseScope),
     MuteAudible,
     ClearMute,
+}
+
+#[derive(Clone, Copy)]
+enum PauseScope {
+    Detected,
+    All,
+    Except(u64),
 }
 
 #[derive(Clone, Copy)]
@@ -381,9 +396,21 @@ impl App {
                 format!("{prefix}{title}")
             }
         };
-        let mut global = Vec::with_capacity(3);
+        let mut global = Vec::with_capacity(4);
         if targets.len() > 1 {
-            global.push(("Pause playback in all loaded tabs", GlobalControl::Pause));
+            if targets
+                .iter()
+                .any(|target| target.detected_playback(loaded[&target.id].1))
+            {
+                global.push((
+                    "Pause detected playback",
+                    GlobalControl::Pause(PauseScope::Detected),
+                ));
+            }
+            global.push((
+                "Pause playback in all loaded tabs",
+                GlobalControl::Pause(PauseScope::All),
+            ));
             if targets.iter().any(|target| target.audio) {
                 global.push(("Mute loaded tabs with audio", GlobalControl::MuteAudible));
             }
@@ -427,7 +454,7 @@ impl App {
             return Ok(());
         }
         match global.get(action).map(|(_, control)| control) {
-            Some(GlobalControl::Pause) => self.pause_tabs(hwnd, &targets, None),
+            Some(GlobalControl::Pause(scope)) => self.pause_tabs(hwnd, &targets, *scope),
             Some(GlobalControl::MuteAudible) => {
                 return self.mute_media_tabs(&targets, true, |target, core| {
                     target.audio && media::playing_audio(core).unwrap_or(true)
@@ -541,8 +568,12 @@ impl App {
                     return self.action(dest, Action::Select(target.id), Some(target.id), None);
                 }
             }
-            Control::PauseOtherTabs => self.pause_tabs(hwnd, targets, Some(target.id)),
-            Control::PauseTab => self.pause_tabs(hwnd, std::slice::from_ref(target), None),
+            Control::PauseOtherTabs => {
+                self.pause_tabs(hwnd, targets, PauseScope::Except(target.id));
+            }
+            Control::PauseTab => {
+                self.pause_tabs(hwnd, std::slice::from_ref(target), PauseScope::All);
+            }
             Control::SetTabMute(mute) => {
                 return self.mute_media_tabs(std::slice::from_ref(target), mute, |_, _| true);
             }
@@ -560,25 +591,35 @@ impl App {
         Ok(())
     }
 
-    fn pause_tabs(&self, hwnd: HWND, targets: &[Target], except: Option<u64>) {
+    fn pause_tabs(&self, hwnd: HWND, targets: &[Target], scope: PauseScope) {
         let players: Vec<_> = targets
             .iter()
-            .filter(|target| Some(target.id) != except)
-            .filter_map(|target| target.core(self).map(|core| (target, core)))
+            .filter(|target| !matches!(scope, PauseScope::Except(id) if target.id == id))
+            .filter_map(|target| {
+                let (tab, live) = target.current(self)?;
+                if matches!(scope, PauseScope::Detected) && !target.detected_playback(tab) {
+                    return None;
+                }
+                Some((target, &live.view.core, tab.audio))
+            })
             .collect();
         if players.is_empty() {
             dialog::info(
                 hwnd,
                 TITLE,
-                "No loaded pages are ready for this pause action.",
+                if matches!(scope, PauseScope::Detected) {
+                    "No detected players are ready to pause."
+                } else {
+                    "No loaded pages are ready for this pause action."
+                },
             );
             return;
         }
 
         let remaining = Rc::new(Cell::new((players.len(), false, 0)));
-        for (target, core) in players {
+        for (target, core, audio) in players {
             let remaining = remaining.clone();
-            let audio = media::playing_audio(core).unwrap_or(target.audio);
+            let audio = media::playing_audio(core).unwrap_or(audio);
             let document = target.document.clone();
             let complete = move |paused: bool| {
                 let (pending, any_paused, unavailable) = remaining.get();

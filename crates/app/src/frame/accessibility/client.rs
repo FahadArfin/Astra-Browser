@@ -6,14 +6,18 @@ use super::super::{
     label, page_title, tooltip_text, Host, Snapshot,
 };
 use model::{shortcuts, Action, Group, Tab};
-use std::{ptr::null_mut, rc::Rc};
+use std::{cell::OnceCell, ptr::null_mut, rc::Rc};
 use ui::TabDormancy;
 use windows::{
-    core::{implement, Interface, Result, BSTR, GUID, PCWSTR},
+    core::{implement, IUnknownImpl, Interface, Result, BOOL, BSTR, GUID, PCWSTR},
     Win32::{
-        Foundation::{E_FAIL, E_INVALIDARG, E_NOTIMPL, HWND, S_FALSE},
+        Foundation::{
+            DISP_E_BADINDEX, DISP_E_UNKNOWNINTERFACE, E_FAIL, E_INVALIDARG, E_NOTIMPL, E_POINTER,
+            HWND, MAX_PATH, S_FALSE,
+        },
         System::{
             Com::{IDispatch, IDispatch_Impl, ITypeInfo, DISPATCH_FLAGS, DISPPARAMS, EXCEPINFO},
+            Ole::{DispInvoke, IOleWindow, IOleWindow_Impl, LoadTypeLibEx, REGKIND_NONE},
             Variant::VARIANT,
         },
         UI::Accessibility::{
@@ -28,6 +32,7 @@ use windows::{
 use windows_sys::Win32::{
     Foundation::{HWND as RawHwnd, LRESULT, POINT, WPARAM},
     Graphics::Gdi::{ClientToScreen, ScreenToClient},
+    System::SystemInformation::GetSystemDirectoryW,
     UI::{
         Accessibility::{IsWinEventHookInstalled, NotifyWinEvent},
         Controls::{STATE_SYSTEM_FOCUSABLE, STATE_SYSTEM_PRESSED, STATE_SYSTEM_UNAVAILABLE},
@@ -122,6 +127,7 @@ pub(in crate::frame) unsafe fn object(
         hwnd,
         host: Rc::downgrade(state),
         native: standard(hwnd).ok()?,
+        type_info: OnceCell::new(),
     }
     .into();
     Some(
@@ -302,11 +308,12 @@ pub(in crate::frame) unsafe fn properties_changed(
     }
 }
 
-#[implement(IAccessible, Agile = false)]
+#[implement(IAccessible, IOleWindow, Agile = false)]
 struct Client {
     hwnd: RawHwnd,
     host: std::rc::Weak<Host>,
     native: IAccessible,
+    type_info: OnceCell<ITypeInfo>,
 }
 
 type PaintedChild = (Rc<Host>, Rc<Snapshot>, Control);
@@ -341,6 +348,29 @@ impl Client {
     fn id(&self, index: usize) -> Result<VARIANT> {
         Ok((unsafe { self.native.accChildCount()? } + index as i32 + 1).into())
     }
+
+    fn dispatch_type(&self) -> Result<ITypeInfo> {
+        if let Some(info) = self.type_info.get() {
+            return Ok(info.clone());
+        }
+        // Resolve the inbox MSAA type library without a DLL search or registration writes.
+        const MODULE: &[u8] = b"\\oleacc.dll\0";
+        let mut path = [0; MAX_PATH as usize];
+        let len = unsafe { GetSystemDirectoryW(path.as_mut_ptr(), path.len() as u32) } as usize;
+        if len == 0 {
+            return Err(windows::core::Error::from_win32());
+        }
+        let suffix = path
+            .get_mut(len..len.saturating_add(MODULE.len()))
+            .ok_or(E_FAIL)?;
+        for (slot, byte) in suffix.iter_mut().zip(MODULE) {
+            *slot = u16::from(*byte);
+        }
+        let library = unsafe { LoadTypeLibEx(PCWSTR(path.as_ptr()), REGKIND_NONE)? };
+        let info = unsafe { library.GetTypeInfoOfGuid(&IAccessible::IID)? };
+        let _ = self.type_info.set(info.clone());
+        Ok(info)
+    }
 }
 
 fn name(view: &Snapshot, target: Target) -> String {
@@ -371,32 +401,75 @@ fn name(view: &Snapshot, target: Target) -> String {
 
 impl IDispatch_Impl for Client_Impl {
     fn GetTypeInfoCount(&self) -> Result<u32> {
-        Ok(0)
+        Ok(u32::from(self.dispatch_type().is_ok()))
     }
-    fn GetTypeInfo(&self, _: u32, _: u32) -> Result<ITypeInfo> {
-        Err(E_NOTIMPL.into())
+
+    fn GetTypeInfo(&self, index: u32, _: u32) -> Result<ITypeInfo> {
+        if index != 0 {
+            return Err(DISP_E_BADINDEX.into());
+        }
+        self.dispatch_type()
     }
+
     fn GetIDsOfNames(
         &self,
-        _: *const GUID,
-        _: *const PCWSTR,
+        interface: *const GUID,
+        names: *const PCWSTR,
+        count: u32,
         _: u32,
-        _: u32,
-        _: *mut i32,
+        ids: *mut i32,
     ) -> Result<()> {
-        Err(E_NOTIMPL.into())
+        if *unsafe { interface.as_ref() }.ok_or(E_POINTER)? != GUID::zeroed() {
+            return Err(DISP_E_UNKNOWNINTERFACE.into());
+        }
+        if names.is_null() || ids.is_null() {
+            return Err(E_POINTER.into());
+        }
+        if count == 0 {
+            return Err(E_INVALIDARG.into());
+        }
+        unsafe { self.dispatch_type()?.GetIDsOfNames(names, count, ids) }
     }
+
     fn Invoke(
         &self,
-        _: i32,
-        _: *const GUID,
+        member: i32,
+        interface: *const GUID,
         _: u32,
-        _: DISPATCH_FLAGS,
-        _: *const DISPPARAMS,
-        _: *mut VARIANT,
-        _: *mut EXCEPINFO,
-        _: *mut u32,
+        flags: DISPATCH_FLAGS,
+        parameters: *const DISPPARAMS,
+        result: *mut VARIANT,
+        exception: *mut EXCEPINFO,
+        argument_error: *mut u32,
     ) -> Result<()> {
+        if *unsafe { interface.as_ref() }.ok_or(E_POINTER)? != GUID::zeroed() {
+            return Err(DISP_E_UNKNOWNINTERFACE.into());
+        }
+        let mut parameters = *unsafe { parameters.as_ref() }.ok_or(E_POINTER)?;
+        let target = self.as_interface::<IAccessible>();
+        // Invoke against the real client vtable so late-bound calls can reach painted children.
+        unsafe {
+            DispInvoke(
+                target.as_raw(),
+                &self.dispatch_type()?,
+                member,
+                flags.0,
+                &mut parameters,
+                result,
+                exception,
+                argument_error,
+            )
+        }
+    }
+}
+
+impl IOleWindow_Impl for Client_Impl {
+    fn GetWindow(&self) -> Result<HWND> {
+        self.live()?;
+        Ok(HWND(self.hwnd))
+    }
+
+    fn ContextSensitiveHelp(&self, _: BOOL) -> Result<()> {
         Err(E_NOTIMPL.into())
     }
 }

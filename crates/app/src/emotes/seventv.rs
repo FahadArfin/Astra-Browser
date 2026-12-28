@@ -10,6 +10,7 @@ use super::MAX_CODE_BYTES;
 
 pub(super) const API: &str = "https://7tv.io/v3/emote-sets/global";
 const CHANNEL_API: &str = "https://7tv.io/v3/users/twitch/";
+const SET_API: &str = "https://7tv.io/v3/emote-sets/";
 const MAX_RECORDS: usize = 10_000;
 // A JSON escape can use six bytes per decoded byte, plus the enclosing quotes.
 const MAX_ALIAS_TOKEN_BYTES: usize = MAX_CODE_BYTES * 6 + 2;
@@ -20,6 +21,20 @@ pub(super) fn channel_endpoint(input: &str) -> Option<String> {
     }
     let channel_id = input.parse::<std::num::NonZeroU64>().ok()?;
     Some(format!("{CHANNEL_API}{channel_id}"))
+}
+
+pub(super) fn set_endpoint(input: &str) -> Option<String> {
+    let valid = match input.len() {
+        24 => input.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        26 => input.bytes().all(|byte| {
+            matches!(
+                byte.to_ascii_uppercase(),
+                b'0'..=b'9' | b'A'..=b'H' | b'J'..=b'K' | b'M'..=b'N' | b'P'..=b'T' | b'V'..=b'Z'
+            )
+        }),
+        _ => false,
+    };
+    valid.then(|| format!("{SET_API}{input}"))
 }
 
 pub(super) fn channel_codes(response: &[u8]) -> serde_json::Result<Vec<String>> {
@@ -183,6 +198,20 @@ fn active_code(name: &RawValue) -> Option<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn builds_public_set_endpoint_from_ids_only() {
+        assert_eq!(
+            set_endpoint("60a115d3ae3bdf669d182b30").as_deref(),
+            Some("https://7tv.io/v3/emote-sets/60a115d3ae3bdf669d182b30")
+        );
+        assert_eq!(
+            set_endpoint("01ARZ3NDEKTSV4RRFFQ69G5FAV").as_deref(),
+            Some("https://7tv.io/v3/emote-sets/01ARZ3NDEKTSV4RRFFQ69G5FAV")
+        );
+        assert!(set_endpoint("60a115d3ae3bdf669d18/230").is_none());
+        assert!(set_endpoint("01ARZ3NDEKTSV4RRFFQ69G5FA?").is_none());
+    }
 
     #[test]
     fn uses_the_active_alias_even_when_two_entries_share_an_id() {

@@ -6,6 +6,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     rc::Weak,
+    sync::Mutex,
     time::{Duration, Instant},
 };
 use webview2_com::{
@@ -25,6 +26,35 @@ const MAX_BYTES: usize = 256 * 1024;
 // Never start a new GPU readback once the shell's offscreen grace period
 // has elapsed, even if the message pump has delayed its hide timer.
 const DISPATCH_LIMIT: Duration = Duration::from_millis(180);
+const REPLY_LIMIT: Duration = Duration::from_millis(2200);
+
+// A switch-back revokes the shell's lease but cannot retract a dispatched
+// Page.captureScreenshot. Keep its slot until WebView2 replies or releases
+// the callback. A hung renderer must not block previews indefinitely.
+static READBACK: Mutex<Option<Instant>> = Mutex::new(None);
+
+struct Readback(Instant);
+
+impl Readback {
+    fn acquire() -> Option<Self> {
+        let mut active = READBACK.try_lock().ok()?;
+        if active.is_some_and(|start| start.elapsed() < REPLY_LIMIT) {
+            return None;
+        }
+        let now = Instant::now();
+        *active = Some(now);
+        Some(Self(now))
+    }
+}
+
+impl Drop for Readback {
+    fn drop(&mut self) {
+        let mut active = READBACK.lock().unwrap_or_else(|err| err.into_inner());
+        if *active == Some(self.0) {
+            *active = None;
+        }
+    }
+}
 
 // A rejected dispatch, invalid reply or released COM handler must also free
 // the shell's single pending-capture slot.
@@ -220,14 +250,18 @@ fn capture<F: FnOnce(Option<Vec<u8>>) + 'static>(
             if !still_current(&view, &source, &on_metrics) || started.elapsed() >= DISPATCH_LIMIT {
                 return Ok(());
             }
+            let Some(readback) = Readback::acquire() else {
+                return Ok(());
+            };
             let captured = view.clone();
             let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
                 move |status, data| {
+                    drop(readback);
                     if status.is_ok()
-                        && started.elapsed() < Duration::from_millis(2200)
+                        && started.elapsed() < REPLY_LIMIT
                         && still_current(&captured, &source, &on_metrics)
                     {
-                        pending.finish(read_thumbnail(&data));
+                        pending.finish(read_thumbnail(&data, reduced));
                     }
                     Ok(())
                 },
@@ -317,17 +351,24 @@ fn capture_params_for(data: &str, max_width: u32, max_height: u32) -> Option<Val
     }))
 }
 
-fn read_thumbnail(data: &str) -> Option<Vec<u8>> {
+fn read_thumbnail(data: &str, reduced: bool) -> Option<Vec<u8>> {
     #[derive(Deserialize)]
     struct Reply<'a> {
         data: &'a str,
     }
-    const MAX_ENCODED: usize = MAX_BYTES.div_ceil(3) * 4;
-    if data.len() > MAX_ENCODED + 64 {
+    // Enforce the requested bounds on the reply too. A larger surface can
+    // still compress well, so check dimensions before decoding the body.
+    let (width, height, bytes) = if reduced {
+        (SMALL_WIDTH, SMALL_HEIGHT, 112 * 1024)
+    } else {
+        (WIDTH, HEIGHT, MAX_BYTES)
+    };
+    let encoded = bytes.div_ceil(3) * 4;
+    if data.len() > encoded + 64 {
         return None;
     }
     let reply: Reply<'_> = serde_json::from_str(data).ok()?;
-    if reply.data.len() > MAX_ENCODED {
+    if reply.data.len() > encoded {
         return None;
     }
     // Check IHDR on the stack before allocating the decoded payload. Even
@@ -342,11 +383,11 @@ fn read_thumbnail(data: &str) -> Option<Vec<u8>> {
     }
     let w = u32::from_be_bytes(header[16..20].try_into().ok()?);
     let h = u32::from_be_bytes(header[20..24].try_into().ok()?);
-    if !(1..=WIDTH).contains(&w) || !(1..=HEIGHT).contains(&h) {
+    if !(1..=width).contains(&w) || !(1..=height).contains(&h) {
         return None;
     }
     let png = STANDARD.decode(reply.data).ok()?;
-    ((33..=MAX_BYTES).contains(&png.len()) && png[28] == 0).then_some(png)
+    ((33..=bytes).contains(&png.len()) && png[28] == 0).then_some(png)
 }
 
 #[cfg(test)]
@@ -396,15 +437,21 @@ mod tests {
     fn reject_invalid_or_oversized_replies_before_queueing() {
         let png = STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=").unwrap();
         let reply = |bytes: &[u8]| json!({"data": STANDARD.encode(bytes)}).to_string();
-        assert_eq!(read_thumbnail(&reply(&png)).as_ref(), Some(&png));
+        assert_eq!(read_thumbnail(&reply(&png), false).as_ref(), Some(&png));
+        assert_eq!(read_thumbnail(&reply(&png), true).as_ref(), Some(&png));
+        for (offset, size) in [(16, SMALL_WIDTH + 1), (20, SMALL_HEIGHT + 1)] {
+            let mut larger = png.clone();
+            larger[offset..offset + 4].copy_from_slice(&size.to_be_bytes());
+            assert!(read_thumbnail(&reply(&larger), true).is_none());
+        }
         for (offset, size) in [(16, WIDTH + 1), (20, HEIGHT + 1), (16, 0)] {
             let mut invalid = png.clone();
             invalid[offset..offset + 4].copy_from_slice(&size.to_be_bytes());
-            assert!(read_thumbnail(&reply(&invalid)).is_none());
+            assert!(read_thumbnail(&reply(&invalid), false).is_none());
         }
-        assert!(read_thumbnail(&reply(&png[..24])).is_none());
-        assert!(read_thumbnail(r#"{"data":"!"}"#).is_none());
-        assert!(read_thumbnail(&reply(&vec![0; MAX_BYTES + 3])).is_none());
+        assert!(read_thumbnail(&reply(&png[..24]), false).is_none());
+        assert!(read_thumbnail(r#"{"data":"!"}"#, false).is_none());
+        assert!(read_thumbnail(&reply(&vec![0; MAX_BYTES + 3]), false).is_none());
     }
 
     #[test]

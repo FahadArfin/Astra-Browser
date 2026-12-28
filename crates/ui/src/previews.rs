@@ -84,6 +84,7 @@ impl Cached {
 struct State {
     budget: usize,
     worker_active: bool,
+    last_attempt: Option<Instant>,
     pending: Option<Job>,
     running: Option<Running>,
     recent: VecDeque<Cached>,
@@ -94,25 +95,29 @@ impl State {
         Self {
             budget: DEFAULT_BUDGET,
             worker_active: false,
+            last_attempt: None,
             pending: None,
             running: None,
             recent: VecDeque::new(),
         }
     }
 
-    fn can_capture(&self) -> bool {
-        let interval = if self.budget < DEFAULT_BUDGET {
+    fn capture_interval(&self) -> Duration {
+        if self.budget < DEFAULT_BUDGET {
             REDUCED_CAPTURE_INTERVAL
         } else {
             CAPTURE_INTERVAL
-        };
+        }
+    }
+
+    fn can_capture(&self) -> bool {
         self.budget != 0
             && self.pending.is_none()
             && self.running.is_none()
             && self
                 .recent
                 .back()
-                .is_none_or(|entry| entry.cached_at.elapsed() >= interval)
+                .is_none_or(|entry| entry.cached_at.elapsed() >= self.capture_interval())
     }
 
     fn cached_bytes(&self) -> usize {
@@ -245,6 +250,7 @@ impl State {
         if max_bytes < previous {
             self.cancel_work();
             if max_bytes == 0 {
+                self.last_attempt = None;
                 self.recent = VecDeque::new();
             } else {
                 self.trim_unseen();
@@ -255,6 +261,7 @@ impl State {
 
     fn clear_all(&mut self) {
         self.cancel_work();
+        self.last_attempt = None;
         self.recent = VecDeque::new();
     }
 
@@ -288,7 +295,14 @@ impl State {
     }
 
     fn should_capture(&self, id: u64) -> bool {
-        if !self.can_capture() {
+        // An early switch-back can revoke a capture after WebView2 has
+        // already started reading the surface. Throttle attempts even if
+        // no image made it to the cache. Completion must still be allowed.
+        if !self.can_capture()
+            || self
+                .last_attempt
+                .is_some_and(|at| at.elapsed() < self.capture_interval())
+        {
             return false;
         }
         let Some(entry) = self.get(id) else {
@@ -352,11 +366,14 @@ pub fn should_capture(id: u64) -> bool {
     STATE.try_lock().is_ok_and(|state| state.should_capture(id))
 }
 
-/// Prefer a smaller compositor request if the worker is busy or RAM is tight.
-pub fn reduced_budget() -> bool {
-    !STATE
-        .try_lock()
-        .is_ok_and(|state| state.budget >= DEFAULT_BUDGET)
+/// Record an actual dispatch and return whether to request a smaller surface.
+/// Eligibility probes in the auto-float path must not consume this interval.
+pub fn begin_capture() -> bool {
+    let Ok(mut state) = STATE.try_lock() else {
+        return true;
+    };
+    state.last_attempt = Some(Instant::now());
+    state.budget < DEFAULT_BUDGET
 }
 
 /// Whether a successful capture is still cached and was stored within two seconds.
@@ -810,6 +827,18 @@ mod tests {
         state.finish(None);
         assert_eq!(state.bytes(), 0);
         assert!(!state.can_capture());
+    }
+
+    #[test]
+    fn attempted_capture_throttles_new_requests_but_allows_completion() {
+        let mut state = State::new();
+        assert!(state.should_capture(1));
+        state.last_attempt = Some(Instant::now());
+        state.clear(1);
+        assert!(!state.should_capture(2));
+        assert!(state.can_capture());
+        state.clear_all();
+        assert!(state.should_capture(2));
     }
 
     #[test]

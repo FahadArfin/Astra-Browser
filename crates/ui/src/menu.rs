@@ -269,6 +269,7 @@ pub fn main_menu(
                     LightweightPlayer,
                     player || model::player::from_site(address).is_some(),
                 );
+                tools.when("Open in WebRust2 (experimental)…", WebRust2, !private);
                 tools.toggle("Lean streaming", LeanStreaming, s.lean_streaming);
                 tools.toggle(
                     "Compact JavaScript (experimental)",

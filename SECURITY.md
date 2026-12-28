@@ -2,6 +2,12 @@
 
 **Treat this build as a local evaluation build.** Use a disposable Astra profile and public or synthetic data while evaluating it. The protections below describe the source and the intended behavior of the installed WebView2 Runtime. They have not been independently audited. A successful build alone establishes neither isolation nor safe handling of sensitive accounts.
 
+## WebRust2 boundary
+
+Astra accepts one reviewed address for an explicit experimental launch. The command allows HTTPS and numeric HTTP loopback addresses. It rejects detected credential URLs and maps the app-only lightweight player origin to an ordinary provider page. URL filtering is heuristic. The URL is visible to local processes. The Tools action is disabled in private windows.
+
+Astra checks the SHA-256 digest of the pinned 0.1.0 Windows host beside astra.exe. Its setup helper verifies the upstream Servo archive. These checks do not authenticate every installed DLL or prevent later changes. Keep this directory in a trusted location. The host creates a fresh Servo configuration and a Windows job for child cleanup. This provides no WebView2 sandbox, WebView2 permissions, profile sharing or security update guarantees. Servo governs subsequent navigation and page requests. Use only public test content. Clean up the optional runtime separately when uninstalling Astra.
+
 ## Compact JavaScript experiment
 
 An opt-in preference or --compact-js requests one fixed V8 setting through WebView2 environment options. It accepts no arbitrary values and starts no debug server. Inherited js-flags switches are rejected unless the entire argument string matches the size experiment. Runtime and administrator policies can affect the result. [Microsoft advises against relying on flags in production](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/webview-features-flags).

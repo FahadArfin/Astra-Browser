@@ -1,19 +1,31 @@
 //! Per-output overlay capabilities. WebView2 and Windows select the actual presentation path.
+mod planes;
+
 use std::{
     cell::OnceCell,
+    ffi::c_void,
     fmt::Write,
+    ptr,
     sync::Mutex,
     time::{Duration, Instant},
 };
-use windows::Win32::Foundation::{LUID, RECT};
+use windows::Win32::Foundation::{HMODULE, LUID, RECT};
 use windows::{
-    core::Interface,
+    core::{Interface, HRESULT},
     Win32::Graphics::{
-        Direct3D::D3D_DRIVER_TYPE_UNKNOWN,
+        Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL},
         Direct3D11::{
-            D3D11CreateDevice, ID3D11Device, D3D11_CREATE_DEVICE_SINGLETHREADED, D3D11_SDK_VERSION,
+            ID3D11Device, D3D11_CREATE_DEVICE_FLAG, D3D11_CREATE_DEVICE_SINGLETHREADED,
+            D3D11_SDK_VERSION,
         },
         Dxgi::{Common::*, *},
+    },
+};
+use windows_sys::{
+    core::{s, w},
+    Win32::{
+        Foundation::FreeLibrary,
+        System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32},
     },
 };
 
@@ -27,6 +39,7 @@ struct OutputKey {
     rotation: DXGI_MODE_ROTATION,
     bits: u32,
     space: DXGI_COLOR_SPACE_TYPE,
+    planes: Option<planes::Limits>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -65,11 +78,25 @@ fn remember(sample: Sample) {
     }
 }
 
+struct Runtime(windows_sys::Win32::Foundation::HMODULE);
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        unsafe { FreeLibrary(self.0) };
+    }
+}
+
+// Field order releases the COM interface before the loader reference.
+struct Device {
+    interface: ID3D11Device,
+    _runtime: Runtime,
+}
+
 // Cache even a failed creation for this adapter's output loop. Only outputs
 // that report overlay support and expose per-format queries need a device.
 pub(super) struct Probe<'a> {
     adapter: &'a IDXGIAdapter1,
-    device: OnceCell<Option<ID3D11Device>>,
+    device: OnceCell<Option<Device>>,
 }
 
 impl<'a> Probe<'a> {
@@ -80,25 +107,60 @@ impl<'a> Probe<'a> {
         }
     }
 
-    fn create_device(&self) -> Option<ID3D11Device> {
-        let mut device = None;
-        // An explicit adapter requires UNKNOWN. All calls and the final release
-        // run on the snapshot thread. No swap chain, textures or context requested.
-        unsafe {
-            D3D11CreateDevice(
-                self.adapter,
+    fn create_device(&self) -> Option<Device> {
+        // Keep the diagnostic from importing D3D11 at host startup. WebView2
+        // owns its own device and is unaffected by this loader reference.
+        let handle = unsafe {
+            LoadLibraryExW(
+                w!("d3d11.dll"),
+                ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        };
+        if handle.is_null() {
+            return None;
+        }
+        let runtime = Runtime(handle);
+        // Raw ABI of D3D11CreateDevice in d3d11.h. An explicit adapter
+        // requires UNKNOWN. No context, swap chain or textures requested.
+        type Create = unsafe extern "system" fn(
+            *mut c_void,
+            D3D_DRIVER_TYPE,
+            HMODULE,
+            D3D11_CREATE_DEVICE_FLAG,
+            *const D3D_FEATURE_LEVEL,
+            u32,
+            u32,
+            *mut *mut c_void,
+            *mut D3D_FEATURE_LEVEL,
+            *mut *mut c_void,
+        ) -> HRESULT;
+        let interface = unsafe {
+            let export = GetProcAddress(handle, s!("D3D11CreateDevice"))?;
+            let create =
+                std::mem::transmute::<unsafe extern "system" fn() -> isize, Create>(export);
+            let mut raw = ptr::null_mut();
+            let status = create(
+                self.adapter.as_raw(),
                 D3D_DRIVER_TYPE_UNKNOWN,
                 Default::default(),
                 D3D11_CREATE_DEVICE_SINGLETHREADED,
-                None,
+                ptr::null(),
+                0,
                 D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                None,
-            )
-        }
-        .ok()?;
-        device
+                &mut raw,
+                ptr::null_mut(),
+                ptr::null_mut(),
+            );
+            if status.is_err() || raw.is_null() {
+                return None;
+            }
+            ID3D11Device::from_raw(raw)
+        };
+        Some(Device {
+            interface,
+            _runtime: runtime,
+        })
     }
 
     pub(super) fn append(
@@ -111,17 +173,7 @@ impl<'a> Probe<'a> {
         // The desktop signal query already acquired Output6 on modern systems.
         // Its inherited interfaces cover all three overlay queries.
         if let Some(o) = extended {
-            let key = signal.and_then(|(adapter, desc)| {
-                (!desc.Monitor.0.is_null()).then_some(OutputKey {
-                    adapter,
-                    monitor: desc.Monitor.0 as usize,
-                    bounds: desc.DesktopCoordinates,
-                    rotation: desc.Rotation,
-                    bits: desc.BitsPerColor,
-                    space: desc.ColorSpace,
-                })
-            });
-            self.append_formats(o, Some(o), key, line);
+            self.append_formats(o, Some(o), signal, line);
         } else if let Ok(o) = output.cast::<IDXGIOutput4>() {
             self.append_formats(&o, Some(&o), None, line);
         } else if let Ok(o) = output.cast::<IDXGIOutput3>() {
@@ -143,18 +195,39 @@ impl<'a> Probe<'a> {
         &self,
         output: &IDXGIOutput3,
         color_output: Option<&IDXGIOutput4>,
-        key: Option<OutputKey>,
+        signal: Option<(LUID, &DXGI_OUTPUT_DESC1)>,
         line: &mut String,
     ) {
         let supported = unsafe { output.SupportsOverlays() }.as_bool();
+        let key = signal.and_then(|(adapter, desc)| {
+            (!desc.Monitor.0.is_null()).then(|| OutputKey {
+                adapter,
+                monitor: desc.Monitor.0 as usize,
+                bounds: desc.DesktopCoordinates,
+                rotation: desc.Rotation,
+                bits: desc.BitsPerColor,
+                space: desc.ColorSpace,
+                planes: if supported {
+                    planes::limits(adapter, &desc.DeviceName)
+                } else {
+                    None
+                },
+            })
+        });
         let cached = key.and_then(|key| recent(key, supported));
         if !supported {
             line.push_str("\r\n    Overlay support no");
             return;
         }
-        line.push_str(
-            "\r\n    Overlay support yes\r\n    Video overlay capability • actual use unknown",
-        );
+        line.push_str("\r\n    Overlay support yes");
+        if let Some(limits) = key.and_then(|key| key.planes) {
+            limits.append(line);
+            if limits.total == 0 {
+                line.push_str("\r\n    Format probes skipped • no planes currently reported");
+                return;
+            }
+        }
+        line.push_str("\r\n    Video overlay capability • actual use unknown");
         let limited = (
             "SDR BT.709 limited",
             DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
@@ -189,6 +262,7 @@ impl<'a> Probe<'a> {
                 line.push_str(" • D3D11 device unavailable");
                 return;
             };
+            let device = &device.interface;
             let mut complete = true;
             let results = formats.map(|(_, format, spaces)| {
                 let modes = unsafe { output.CheckOverlaySupport(format, device) }.ok();

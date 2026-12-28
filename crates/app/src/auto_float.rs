@@ -3,6 +3,8 @@
 
 use super::{media, navigation, queue, App, Frame, Live, Msg};
 use engine::DocumentStamp;
+use std::cell::Cell;
+use std::ptr::null_mut;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 use webview2_com::ExecuteScriptCompletedHandler;
@@ -12,6 +14,10 @@ use windows_sys::Win32::{Foundation::HWND, UI::WindowsAndMessaging::*};
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(1);
 static PLAYBACK_SCRIPT: LazyLock<HSTRING> = LazyLock::new(media::auto_float_script);
+
+thread_local! {
+    static PLAYBACK_DEADLINE: Cell<Option<(usize, Check)>> = const { Cell::new(None) };
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Check {
@@ -28,6 +34,45 @@ impl Check {
     }
 }
 
+struct PlaybackDeadline(usize);
+
+impl PlaybackDeadline {
+    fn arm(check: Check) -> Self {
+        // Use the existing maintenance deadline if timer registration fails.
+        let remaining = CHECK_TIMEOUT.saturating_sub(check.issued.elapsed());
+        let delay = remaining.as_millis() as u32 + 1;
+        let timer = unsafe { SetTimer(null_mut(), 0, delay, Some(playback_deadline)) };
+        if timer != 0 {
+            PLAYBACK_DEADLINE.set(Some((timer, check)));
+        }
+        Self(timer)
+    }
+}
+
+impl Drop for PlaybackDeadline {
+    fn drop(&mut self) {
+        if PLAYBACK_DEADLINE
+            .get()
+            .is_some_and(|(timer, _)| timer == self.0)
+        {
+            PLAYBACK_DEADLINE.set(None);
+            unsafe { KillTimer(null_mut(), self.0) };
+        }
+    }
+}
+
+unsafe extern "system" fn playback_deadline(_: HWND, _: u32, timer: usize, _: u32) {
+    let Some((_, check)) = PLAYBACK_DEADLINE
+        .get()
+        .filter(|(active, check)| *active == timer && !check.is_fresh(Instant::now()))
+    else {
+        return;
+    };
+    PLAYBACK_DEADLINE.set(None);
+    unsafe { KillTimer(null_mut(), timer) };
+    queue(Msg::AutoFloat(check, false));
+}
+
 struct Floating {
     window: u64,
     source: u64,
@@ -42,6 +87,7 @@ struct Flight {
     started: Instant,
     generation: u64,
     document: DocumentStamp,
+    _deadline: PlaybackDeadline,
 }
 
 #[derive(Default)]
@@ -171,6 +217,7 @@ impl App {
                 started: now,
                 generation,
                 document,
+                _deadline: PlaybackDeadline::arm(check),
             });
         } else {
             self.auto_float.pending = None;
@@ -186,13 +233,13 @@ impl App {
         {
             return Ok(());
         }
-        let flight = self.auto_float.in_flight.take().unwrap();
+        let document = self.auto_float.in_flight.take().unwrap().document;
         if self.auto_float.pending != Some(check) {
             return self.expire_auto_float();
         }
         self.auto_float.pending = None;
         if playing
-            && flight.document.is_current()
+            && document.is_current()
             && self
                 .current_auto_float_check(check, Instant::now())
                 .is_some()
@@ -369,17 +416,30 @@ impl App {
 
     /// Closing a standalone automatic float sends its tab back to the browser.
     pub(super) fn return_auto_float(&mut self, wid: u64) -> Result<bool, String> {
-        let Some(floating) = self
+        let Some(id) = self
             .auto_float
             .floating
             .as_ref()
             .filter(|float| float.window == wid)
+            .map(|float| float.video)
+        else {
+            return Ok(false);
+        };
+        self.return_auto_float_tab(wid, id)
+    }
+
+    pub(super) fn return_auto_float_tab(&mut self, wid: u64, id: u64) -> Result<bool, String> {
+        let Some(floating) = self
+            .auto_float
+            .floating
+            .as_ref()
+            .filter(|float| float.window == wid && float.video == id)
         else {
             return Ok(false);
         };
         let session = &mut self.state.session;
         let Some(index) = session.windows.iter().position(|window| {
-            window.id == wid && window.tabs.len() == 1 && window.tabs[0].id == floating.video
+            window.id == wid && window.tabs.len() == 1 && window.tabs[0].id == id
         }) else {
             return Ok(false);
         };
@@ -394,7 +454,7 @@ impl App {
             return Ok(false);
         }
 
-        let id = floating.video;
+        let was_foreground = unsafe { GetForegroundWindow() == floating_hwnd };
         // Reparent before removing the floating frame. On failure it still owns
         // the controller and the window can remain open for another attempt.
         if let Some(live) = self.live.get_mut(&id) {
@@ -427,15 +487,19 @@ impl App {
         };
         window.tabs.insert(index, tab);
 
-        // Only hand focus back when the floating window itself held it.
-        let was_foreground = unsafe { GetForegroundWindow() == floating_hwnd };
+        // Activation can change during the controller call. Respect any new
+        // foreground window and only select the returned tab if focus came back.
         if was_foreground {
-            session.select(id);
             unsafe {
-                if IsIconic(parent) != 0 {
-                    ShowWindow(parent, SW_RESTORE);
+                if GetForegroundWindow() == floating_hwnd {
+                    if IsIconic(parent) != 0 {
+                        ShowWindow(parent, SW_RESTORE);
+                    }
+                    SetForegroundWindow(parent);
                 }
-                SetForegroundWindow(parent);
+            }
+            if unsafe { GetForegroundWindow() == parent } {
+                session.select(id);
             }
         }
         self.dirty = true;

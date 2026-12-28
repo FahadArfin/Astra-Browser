@@ -1,5 +1,7 @@
 //! Windows owns the message pump during a sizing drag. Keep a small, transient
 //! layout for that loop and let the normal app sync reconcile the full tab list.
+mod compositor;
+
 use super::*;
 use std::time::{Duration, Instant};
 use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller;
@@ -58,6 +60,8 @@ pub(super) struct Resize {
     armed: Cell<bool>,
     next: Cell<Option<Instant>>,
     interval: Cell<Duration>,
+    clock: Cell<Option<compositor::Clock>>,
+    submitted: Cell<Option<(u64, Instant)>>,
     geometry: Cell<Option<(i32, i32, u32)>>,
     pub(super) layout: RefCell<Option<(Rc<ui::Layout>, u32)>>,
     panes: [Cell<Option<Pane>>; 2],
@@ -131,6 +135,7 @@ impl Resize {
         self.active.set(true);
         self.next.set(None);
         self.geometry.set(None);
+        self.submitted.set(None);
     }
 
     unsafe fn disarm(&self, hwnd: HWND) {
@@ -142,6 +147,7 @@ impl Resize {
     pub(super) unsafe fn shutdown(&self, hwnd: HWND) {
         self.active.set(false);
         self.disarm(hwnd);
+        self.clock.set(None);
         self.layout.take();
         for pane in &self.panes {
             pane.set(None);
@@ -151,6 +157,7 @@ impl Resize {
     pub(super) unsafe fn end(&self, hwnd: HWND, wid: u64) {
         self.active.set(false);
         self.disarm(hwnd);
+        self.clock.set(None);
         if self.geometry.take().is_some() {
             self.request(wid, false);
         }
@@ -235,6 +242,26 @@ impl Resize {
             }
         } else {
             self.interval.set(preview_interval());
+            if self.interval.get() < SLOWEST
+                && (view.window.split.is_some()
+                    || view.window.active_tab().is_some_and(|t| !t.url.is_empty()))
+            {
+                self.clock.set(compositor::Clock::open());
+            }
+        }
+        // Sample only when a changed rectangle is due. A second SetBounds
+        // before another desktop frame completes can replace an unpublished
+        // surface. Coalesce it on the existing timer without waiting on DWM.
+        let clock = self.clock.take();
+        let completed = clock.as_ref().and_then(compositor::Clock::completed);
+        if completed.is_some() {
+            self.clock.set(clock);
+        }
+        if let Some(deadline) = compositor::defer_until(self.submitted.get(), completed, now) {
+            if self.schedule(hwnd, deadline - now) {
+                self.next.set(Some(deadline));
+                return;
+            }
         }
         self.disarm(hwnd);
         self.busy.set(true);
@@ -313,6 +340,11 @@ impl Resize {
         let finished = Instant::now();
         let desktop = self.interval.get();
         let interval = desktop.max(surface_interval(resized_pixels));
+        self.submitted.set(
+            completed
+                .filter(|_| resized_pixels != 0 && interval < SLOWEST)
+                .map(|id| (id, now)),
+        );
         let next = (now + interval).max(finished + desktop / 2);
         self.next.set(Some(next));
         if self.pending.take() && self.active.get() {

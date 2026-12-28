@@ -245,25 +245,34 @@ impl App {
 }
 
 fn media_session_probe_script(lightweight: bool, allow_resume: bool) -> HSTRING {
-    // In a dedicated provider frame a single ready video is unambiguous.
-    // Skip the general player ranking and its layout queries in this case.
-    const SINGLE_PLAYER: &str = r#"
-        const players = document.querySelectorAll('video,audio');
-        const video = players.length === 1 ? players[0] : null;
-        if (video instanceof HTMLVideoElement && !video.ended && !video.error
-            && video.videoWidth > 0 && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA
-            && !(video.loop && (video.muted || video.volume === 0))) {
-            if (!video.paused) return 1;
-            if (allowResume) return 2;
+    // A single ready player can be identified without a layout query.
+    // Prior playback distinguishes a resumable player from untouched media.
+    const QUICK_PROBE: &str = r#"
+        const videos = document.getElementsByTagName('video');
+        const audios = document.getElementsByTagName('audio');
+        const video = videos.item(0);
+        const audio = audios.item(0);
+        let only = null;
+        if (video && !audio && !videos.item(1)) only = video;
+        if (audio && !video && !audios.item(1)) only = audio;
+        const pip = document.pictureInPictureElement;
+        const ready = only instanceof HTMLMediaElement && (!pip || pip === only)
+            && !only.ended && !only.error
+            && only.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA
+            && !(only.loop && (only.muted || only.volume === 0));
+        if (ready) {
+            if (!only.paused) return 1;
+            if (allowResume && ((lightweight && only instanceof HTMLVideoElement
+                && only.videoWidth > 0) || only.played.length > 0)) return 2;
         }
     "#;
-    let quick_probe = if lightweight { SINGLE_PLAYER } else { "" };
     let playing = media::hardware_probe_script();
     HSTRING::from(format!(
         "(() => {{
+            const lightweight = {lightweight};
             const allowResume = {allow_resume};
-            {quick_probe}
-            if ({playing}) return 1;
+            {QUICK_PROBE}
+            if (!ready && (video || audio || pip) && ({playing})) return 1;
             const session = navigator.mediaSession;
             return session?.playbackState === 'paused' && !!session.metadata ? 2 : 0;
         }})()"

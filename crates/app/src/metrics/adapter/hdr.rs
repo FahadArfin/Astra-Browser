@@ -26,6 +26,7 @@ const GET_ADVANCED_COLOR_INFO_2: DISPLAYCONFIG_DEVICE_INFO_TYPE =
 const HDR_SUPPORTED: u32 = 1 << 4;
 const HDR_USER_ENABLED: u32 = 1 << 5;
 const LIMITED_BY_POLICY: u32 = 1 << 3;
+const LEGACY_WIDE_COLOR_ENABLED: u32 = 1 << 2;
 const ACTIVE_MODE_HDR: i32 = 2;
 
 #[repr(C)]
@@ -114,19 +115,32 @@ impl Displays {
 
     pub(super) fn append(&self, adapter: LUID, name: &[u16], line: &mut String) {
         let name = without_nul(name);
-        let mut matches = self
+        let named_targets = self
             .0
             .iter()
-            .filter(|target| {
-                !name.is_empty()
-                    && target.source_adapter == adapter
-                    && without_nul(&target.source_name) == name
-            })
-            .peekable();
-        let Some(target) = matches.next() else {
+            .filter(|target| !name.is_empty() && without_nul(&target.source_name) == name);
+        // Prefer the desktop source. If DXGI identifies the physical target adapter,
+        // recover the source only when those paths agree on the source adapter.
+        let source = named_targets
+            .clone()
+            .find(|target| target.source_adapter == adapter)
+            .or_else(|| {
+                let mut physical_matches = named_targets
+                    .clone()
+                    .filter(|target| target.adapter == adapter && target.available);
+                let first = physical_matches.next()?;
+                physical_matches
+                    .all(|target| target.source_adapter == first.source_adapter)
+                    .then_some(first)
+            });
+        let Some(source) = source else {
             line.push_str("\r\n    Windows HDR state unavailable");
             return;
         };
+        let mut matches = named_targets
+            .filter(|target| target.source_adapter == source.source_adapter)
+            .peekable();
+        let target = matches.next().unwrap_or(source);
         if matches.peek().is_none() {
             line.push_str("\r\n    ");
             target.append_color_info(line);
@@ -244,15 +258,18 @@ impl Target {
         if unsafe { DisplayConfigGetDeviceInfo(std::ptr::from_mut(&mut info).cast()) } != 0 {
             return false;
         }
-        let support = if info.flags & HDR_SUPPORTED != 0 {
+        let hdr_supported = info.flags & HDR_SUPPORTED != 0;
+        let support = if hdr_supported {
             "supported"
         } else {
             "unsupported"
         };
         let setting = if info.flags & HDR_USER_ENABLED != 0 {
             "on"
-        } else {
+        } else if hdr_supported {
             "off"
+        } else {
+            "unavailable"
         };
         let mode = match info.active_color_mode {
             0 => "SDR",
@@ -315,6 +332,9 @@ impl Target {
             "Windows Advanced Color • {advanced} • HDR-specific status unavailable"
         );
         append_target_encoding(legacy.colorEncoding, legacy.bitsPerColorChannel, line);
+        if flags & LEGACY_WIDE_COLOR_ENABLED != 0 {
+            line.push_str(" • wide color gamut enabled");
+        }
         if flags & LIMITED_BY_POLICY != 0 {
             line.push_str(" • advanced color disabled by policy");
         }

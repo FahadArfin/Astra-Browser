@@ -8,22 +8,24 @@ use std::{
     ptr::{addr_of_mut, null_mut},
 };
 use windows_sys::Win32::{
-    Foundation::{CompareObjectHandles, HANDLE},
+    Foundation::{CompareObjectHandles, HANDLE, STILL_ACTIVE},
     Security::{
         GetTokenInformation, TokenElevation, TokenHasRestrictions, TokenIntegrityLevel,
-        TokenIsAppContainer, TokenMandatoryPolicy, TokenUIAccess,
-        SECURITY_MANDATORY_LABEL_AUTHORITY, SID, TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL,
-        TOKEN_MANDATORY_POLICY_NO_WRITE_UP, TOKEN_QUERY,
+        TokenIsAppContainer, TokenIsLessPrivilegedAppContainer, TokenIsRestricted,
+        TokenMandatoryPolicy, TokenUIAccess, SECURITY_MANDATORY_LABEL_AUTHORITY, SID,
+        TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_MANDATORY_POLICY_NO_WRITE_UP,
+        TOKEN_QUERY,
     },
     System::{
+        JobObjects::IsProcessInJob,
         SystemServices::{
             SECURITY_MANDATORY_HIGH_RID, SECURITY_MANDATORY_LOW_RID, SECURITY_MANDATORY_MEDIUM_RID,
             SECURITY_MANDATORY_PROTECTED_PROCESS_RID, SECURITY_MANDATORY_SYSTEM_RID,
             SECURITY_MANDATORY_UNTRUSTED_RID, SID_REVISION,
         },
         Threading::{
-            GetProcessId, GetProcessMitigationPolicy, OpenProcess, OpenProcessToken,
-            ProcessChildProcessPolicy, ProcessControlFlowGuardPolicy,
+            GetExitCodeProcess, GetProcessId, GetProcessMitigationPolicy, OpenProcess,
+            OpenProcessToken, ProcessChildProcessPolicy, ProcessControlFlowGuardPolicy,
             ProcessExtensionPointDisablePolicy, ProcessSystemCallDisablePolicy,
             PROCESS_MITIGATION_POLICY, PROCESS_QUERY_INFORMATION,
         },
@@ -33,7 +35,8 @@ use windows_sys::Win32::{
 pub(super) fn observation(process: &Process) -> Option<String> {
     let token = renderer_token(process);
     let query = mitigation_process(process);
-    if token.is_none() && query.is_none() {
+    let job = job_membership(query.as_ref().unwrap_or(process));
+    if token.is_none() && query.is_none() && job.is_none() {
         return None;
     }
     let mut detail = token.unwrap_or_else(|| "Renderer token unavailable".to_owned());
@@ -45,14 +48,34 @@ pub(super) fn observation(process: &Process) -> Option<String> {
     };
     let cfg = enabled(flags(ProcessControlFlowGuardPolicy));
     let extensions = enabled(flags(ProcessExtensionPointDisablePolicy));
+    // The renderer can exit during inspection, leaving a readable token
+    // behind. Suppress the snapshot if the process is no longer live.
+    let mut exit = 0;
+    if unsafe { GetExitCodeProcess(process.0, &mut exit) } == 0 || exit != STILL_ACTIVE as u32 {
+        return None;
+    }
+    let job = match job {
+        Some(true) => "yes (limits unknown)",
+        Some(false) => "no (review renderer isolation)",
+        None => "unavailable",
+    };
     write!(
         detail,
-        "\r\nWin32k lockdown {win32k} · Child process restriction {children}\r\n\
+        "\r\nWindows job membership {job}\r\n\
+         Win32k lockdown {win32k} · Child process restriction {children}\r\n\
          Control Flow Guard {cfg} · Legacy extension point blocking {extensions}\r\n\
          These observations alone cannot confirm sandbox enforcement."
     )
     .ok()?;
     Some(detail)
+}
+
+// A null job asks about membership in any job. The launcher may have assigned
+// its own job, so a positive result does not identify a WebView2 sandbox job.
+fn job_membership(process: &Process) -> Option<bool> {
+    let mut member = 0;
+    let ok = unsafe { IsProcessInJob(process.0, null_mut(), &mut member) };
+    (ok != 0).then_some(member != 0)
 }
 
 // The normal sampler uses limited query access. Request full query access
@@ -110,9 +133,18 @@ fn renderer_token(process: &Process) -> Option<String> {
     let rid = integrity_rid(token.as_raw_handle());
     let level = rid.map(integrity_level).unwrap_or("unavailable");
     let read = |class| token_dword(token.as_raw_handle(), class);
-    let container = yes_no(read(TokenIsAppContainer));
+    let container = read(TokenIsAppContainer);
+    let container_label = match container {
+        Some(1..) => match read(TokenIsLessPrivilegedAppContainer) {
+            Some(1..) => "yes (less privileged)",
+            Some(0) => "yes (standard)",
+            None => "yes (type unavailable)",
+        },
+        value => yes_no(value),
+    };
     // TokenHasRestrictions records filtering history, not current sandbox status.
     let filtered = yes_no(read(TokenHasRestrictions));
+    let restricted = read(TokenIsRestricted);
     let elevated = read(TokenElevation);
     let ui_access = read(TokenUIAccess);
     let no_write_up =
@@ -122,8 +154,10 @@ fn renderer_token(process: &Process) -> Option<String> {
     let mut detail = String::with_capacity(512);
     write!(
         detail,
-        "Renderer token · integrity {level} · AppContainer {container} · filtered {filtered}\r\n\
+        "Renderer token · integrity {level} · AppContainer {container_label}\r\n\
+         Filtered {filtered} · Restricted token {} · \
          Elevated {} · UIAccess {} · No-write-up {}",
+        yes_no(restricted),
         yes_no(elevated),
         yes_no(ui_access),
         enabled(no_write_up),
@@ -138,6 +172,10 @@ fn renderer_token(process: &Process) -> Option<String> {
         (elevated.is_some_and(|v| v != 0), "elevated token"),
         (ui_access.is_some_and(|v| v != 0), "UIAccess enabled"),
         (no_write_up == Some(0), "no-write-up disabled"),
+        (
+            container == Some(0) && restricted == Some(0),
+            "neither AppContainer nor restricted token",
+        ),
     ] {
         if observed {
             detail.push_str(separator);

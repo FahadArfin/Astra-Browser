@@ -15,7 +15,7 @@ use webview2_com::{
     WebResourceRequestedEventHandler,
 };
 use windows::{
-    core::{w, Interface, Result, PWSTR},
+    core::{w, Interface, Result, BOOL, PWSTR},
     Win32::Foundation::{E_NOINTERFACE, E_POINTER, E_UNEXPECTED},
 };
 
@@ -257,8 +257,8 @@ fn document_url(uri: CoTaskMemPWSTR<'_>) -> Option<Url> {
 }
 
 /// Shared and service workers are routed through a profile owner and cannot
-/// inherit that view's exceptions. Confirm document attribution with the
-/// browser-provided referrer as well as the view's exact top-level origin.
+/// inherit that view's exceptions. Confirm document attribution with a
+/// browser-provided request origin and the view's exact top-level origin.
 fn document_has_tracker_exception(
     view: &ICoreWebView2,
     args: &ICoreWebView2WebResourceRequestedEventArgs,
@@ -275,13 +275,36 @@ fn document_has_tracker_exception(
         if kind != COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_DOCUMENT {
             return None;
         }
+        let headers = request.Headers().ok()?;
         let mut raw = PWSTR::null();
-        let read = request.Headers().ok()?.GetHeader(w!("Referer"), &mut raw);
+        let read = headers.GetHeader(w!("Referer"), &mut raw);
         let referer = CoTaskMemPWSTR::from(raw);
-        read.ok()?;
-        let referer = document_url(referer)?;
-        // A validated HTTP(S) URL has no credentials and omits default ports.
-        let origin = &referer[..Position::BeforePath];
+        let referer_url;
+        let mut origin_scratch = [0u8; 512];
+        let origin = if read.is_ok() {
+            referer_url = document_url(referer)?;
+            &referer_url[..Position::BeforePath]
+        } else {
+            // Referrer policy can suppress Referer while a CORS request still
+            // carries Origin. Never override a present but unreadable Referer.
+            let mut has_referer = BOOL::default();
+            headers.Contains(w!("Referer"), &mut has_referer).ok()?;
+            if has_referer.as_bool() {
+                return None;
+            }
+            let mut raw = PWSTR::null();
+            let read = headers.GetHeader(w!("Origin"), &mut raw);
+            let origin = CoTaskMemPWSTR::from(raw);
+            read.ok()?;
+            let raw = origin.as_ref();
+            let raw = raw.as_pcwstr();
+            if raw.is_null() {
+                return None;
+            }
+            // The final top-level origin comparison also rejects opaque,
+            // noncanonical and multiple serialized origins in this header.
+            ascii_url(raw.as_wide(), &mut origin_scratch)?
+        };
         let rules = settings.tracker_site_exceptions.get(origin)?;
         if !host_suffixes(host).any(|suffix| !suffix.is_empty() && rules.contains(suffix)) {
             return Some(false);

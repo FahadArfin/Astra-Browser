@@ -9,4 +9,5 @@ serde_json.workspace = true
 url.workspace = true
 model.workspace = true
 windows-sys.workspace = true
+windows = {workspace = true, features = ["Win32_Graphics_Direct2D","Win32_Graphics_Direct2D_Common"]}
 png = "0.18.1"

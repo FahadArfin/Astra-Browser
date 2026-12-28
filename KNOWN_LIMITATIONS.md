@@ -1,6 +1,10 @@
-# Astra 0.1.11 evaluation limits
+# Astra 0.1.12 evaluation limits
 
 Astra can browse the web and recover local workspaces. Keep your primary browser and an independent copy of any session export. This build is unsigned, has no automatic application updater, and has not passed a production security or accessibility review. See the [security model](SECURITY.md).
+
+## Experimental WebRust2
+
+The optional 0.1.0 host uses a separate Servo shell window. WebView2 tabs, cookies, filters, privacy controls, downloads, credentials and extensions stay separate. There is no automatic fallback to another engine. Direct launch uses a fresh configuration. An abnormal exit might leave temporary files. No support for protected streams, hardware decode, D3D11 or reliable media playback is claimed in Servo. Use the normal Astra browser for those workflows.
 
 ## Compact JavaScript
 

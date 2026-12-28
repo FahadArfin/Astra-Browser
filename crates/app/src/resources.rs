@@ -57,7 +57,10 @@ impl App {
         let s = &self.state.settings;
         let (preview, icon) = budgets(
             self.pressure,
-            s.lean_streaming || s.mode.trim().to_ascii_lowercase().starts_with("maximum"),
+            s.lean_streaming
+                || self.compact_once
+                || self.compact_requested.unwrap_or(s.compact_javascript)
+                || s.mode.trim().to_ascii_lowercase().starts_with("maximum"),
             s.tab_previews && !self.profile.private,
         );
         if preview == 0 {

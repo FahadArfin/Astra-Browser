@@ -30,21 +30,12 @@ impl ActivePlayers {
     }
 
     fn accept(&mut self, json: &str) -> Result<Option<bool>, ()> {
-        #[derive(Deserialize)]
-        struct PlayerEvent {
-            #[serde(rename = "value", deserialize_with = "deserialize_transition")]
-            playing: Option<bool>,
-        }
-
         let (id, events) = batch::parse(json, "events", 256)?;
-        let mut transition = None;
-        batch::visit(events, |record| {
-            let item: PlayerEvent = serde_json::from_str(record).map_err(|_| ())?;
-            if item.playing.is_some() {
-                transition = item.playing;
-            }
-            Ok(())
-        })?;
+        // Deserialize the whole sequence with one decoder so escaped values
+        // in a replay share a scratch buffer across records.
+        let mut input = serde_json::Deserializer::from_str(events.get());
+        let transition = input.deserialize_seq(LastTransition).map_err(|_| ())?;
+        input.end().map_err(|_| ())?;
 
         // Each batch describes one player. Apply its final transition once,
         // including when the initial replay contains both starts and stops.
@@ -68,6 +59,32 @@ impl ActivePlayers {
             _ => {}
         }
         self.seen = true;
+        Ok(transition)
+    }
+}
+
+#[derive(Deserialize)]
+struct PlayerEvent {
+    #[serde(rename = "value", deserialize_with = "deserialize_transition")]
+    playing: Option<bool>,
+}
+
+struct LastTransition;
+
+impl<'de> de::Visitor<'de> for LastTransition {
+    type Value = Option<bool>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("an array of Media events")
+    }
+
+    fn visit_seq<A: de::SeqAccess<'de>>(self, mut events: A) -> Result<Self::Value, A::Error> {
+        let mut transition = None;
+        while let Some(event) = events.next_element::<PlayerEvent>()? {
+            if event.playing.is_some() {
+                transition = event.playing;
+            }
+        }
         Ok(transition)
     }
 }
@@ -315,7 +332,14 @@ impl PlaybackWatch {
         // Seed the document and reconcile native lifecycle transitions. No timer
         // requests a new scan while the same observation remains current.
         static SCRIPT: std::sync::LazyLock<HSTRING> = std::sync::LazyLock::new(|| {
-            HSTRING::from("(()=>{let remaining=64,incomplete=false;for(const tag of ['video','audio']){const media=document.getElementsByTagName(tag);let i=0;for(;i<media.length&&remaining>0;i++,remaining--){const el=media[i];if(!el.paused&&!el.ended)return true;}incomplete||=i<media.length;}return incomplete?null:false;})()")
+            // Indexed reads can stop at the first playing element without
+            // asking for the full size of either live HTMLCollection.
+            HSTRING::from(
+                "(()=>{let remaining=64;for(const tag of ['video','audio']){\
+                 const media=document.getElementsByTagName(tag);for(let i=0;;i++){\
+                 const el=media.item(i);if(el===null)break;if(remaining--===0)return null;\
+                 if(!el.paused&&!el.ended)return true;}}return false;})()",
+            )
         });
         let session = &self.session;
         let document = session.document.get();

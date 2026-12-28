@@ -156,14 +156,24 @@ const PROBE: &str = r#"(async () => {
         hev1Main10: "hev1.2.4"
     };
     const fourK60 = {width: 3840, height: 2160, framerate: 60, bitrate: 18000000};
-    const results = {};
-    async function estimate(row, key, contentType, type, video = fourK60) {
+    const fullHd30 = {width: 1920, height: 1080, framerate: 30, bitrate: 3000000};
+    const results = {renderer: rendererProbe()};
+    const playbackActive = results.renderer?.deferredForVideo === true;
+    let acceptFallbacks = !playbackActive;
+    async function estimate(row, key, contentType, type, video = fourK60, fallbackType) {
         try {
             const {supported, smooth, powerEfficient} = await caps.decodingInfo({
                 type,
                 video: {contentType, ...video}
             });
             row[key] = {supported, smooth, powerEfficient};
+            if (acceptFallbacks && fallbackType &&
+                (supported === false || (supported === true && smooth === false)) &&
+                performance.now() < deadline) {
+                const fallbackKey = `${key}30`;
+                row[fallbackKey] = null;
+                checks.push([row, fallbackKey, fallbackType, type, fullHd30]);
+            }
         } catch {}
     }
     const checks = Object.entries(formats).map(([key, contentType]) =>
@@ -180,6 +190,8 @@ const PROBE: &str = r#"(async () => {
         results[resolution] = profiles;
         for (const [key, profile] of Object.entries(hevcProfiles)) {
             const contentType = `video/mp4; codecs="${profile}.L${level}.B0"`;
+            const fallbackType = resolution === "hevc1080p60" && !playbackActive
+                ? `video/mp4; codecs="${profile}.L120.B0"` : undefined;
             const row = {};
             profiles[key] = row;
             // An explicit MSE type rejection makes a decode estimate unnecessary.
@@ -188,19 +200,18 @@ const PROBE: &str = r#"(async () => {
                 row.mseTypeSupported = globalThis.MediaSource?.isTypeSupported?.(contentType);
             } catch {}
             if (row.mseTypeSupported !== false) {
-                checks.push([row, "mse", contentType, "media-source", video]);
+                checks.push([row, "mse", contentType, "media-source", video, fallbackType]);
             }
             try {
                 row.fileTypeRejected = fileTypeProbe.canPlayType?.(contentType) === "";
             } catch {}
             if (!row.fileTypeRejected) {
-                fileChecks.push([row, "file", contentType, "file", video]);
+                fileChecks.push([row, "file", contentType, "file", video, fallbackType]);
             }
         }
         checks.push(...fileChecks);
     }
     fileTypeProbe = null;
-    results.renderer = rendererProbe();
     if (typeof caps?.decodingInfo !== "function") return results;
     // Bound outstanding driver/runtime queries. Keep configurations that have
     // settled if a query stalls, and stop dispatching when the budget expires.
@@ -213,9 +224,11 @@ const PROBE: &str = r#"(async () => {
     }
     let timer;
     const timeout = new Promise(resolve => { timer = setTimeout(resolve, 3000); });
-    const workers = Array.from({length: Math.min(4, checks.length)}, () => worker());
+    const concurrency = playbackActive ? 1 : 4;
+    const workers = Array.from({length: Math.min(concurrency, checks.length)}, () => worker());
     await Promise.race([Promise.all(workers), timeout]);
     clearTimeout(timer);
+    acceptFallbacks = false;
     checks.length = 0;
     return results;
 })()"#;
@@ -341,6 +354,14 @@ fn report(reply: &Value) -> String {
                 text.push_str("\n  Media Source (MSE)    MP4 codec type unsupported");
             } else {
                 append_estimate(&mut text, "  Media Source (MSE)", &row["mse"]);
+            }
+            for (key, label) in [
+                ("file30", "  File · 1080p30, 3 Mb/s, level 4.0"),
+                ("mse30", "  Media Source (MSE) · 1080p30, 3 Mb/s, level 4.0"),
+            ] {
+                if let Some(fallback) = row.get(key) {
+                    append_estimate(&mut text, label, fallback);
+                }
             }
         }
     }

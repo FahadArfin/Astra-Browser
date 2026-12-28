@@ -1,0 +1,46 @@
+name: Build and test Astra
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths-ignore: ["docs/**", "*.md"]
+  pull_request:
+    paths-ignore: ["docs/**", "*.md"]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    env:
+      CARGO_TARGET_DIR: D:\astra-target
+      CARGO_BUILD_JOBS: 3
+      CARGO_INCREMENTAL: 0
+      RUSTFLAGS: --remap-path-prefix=D:\a=/source --remap-path-prefix=C:\Users\runneradmin=/build --remap-path-prefix=D:\astra-target=/target
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.101.0 --profile minimal --component clippy,rustfmt
+      - uses: actions/cache@3edfce9056124e459a23f683a21433670d47daca
+        with:
+          path: |
+            ~/.cargo/registry
+            D:\astra-target
+          key: win64-1.101-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}-${{ github.sha }}
+          restore-keys: win64-1.101-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}-
+      - name: Compile Windows executable
+        run: cargo build --release --locked --bin astra
+      - name: Confirm Rust formatting
+        run: cargo fmt --all -- --check
+      - name: Check Windows targets
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Workspace tests
+        run: cargo test --locked --workspace --all-targets
+      - name: Migration companion tests
+        run: npm test --prefix extensions/companion
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Astra-windows-x64
+          path: D:\astra-target\release\astra.exe
+          if-no-files-found: error

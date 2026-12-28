@@ -123,6 +123,17 @@ fn read_version(read: impl FnOnce(&mut PWSTR) -> Result<()>) -> Option<String> {
 }
 
 fn installed_version() -> Option<String> {
+    // About can run before launch validation. The loader also honors these
+    // inherited overrides during a version query, including executable paths.
+    if [
+        "WEBVIEW2_BROWSER_EXECUTABLE_FOLDER",
+        "WEBVIEW2_RELEASE_CHANNELS",
+    ]
+    .into_iter()
+    .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+    {
+        return None;
+    }
     // Match initialize's stable channel, with no explicit browser folder.
     read_version(|version| unsafe {
         let options = CoreWebView2EnvironmentOptions::default();

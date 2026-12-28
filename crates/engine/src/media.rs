@@ -30,6 +30,7 @@ const RESTORE_SCROLL: &str = r#"
         if (document[restoreKey]) return;
         let expectedY = 0;
         let lastReached = -1;
+        let settleUntil = 0;
         function availableY() {
             const root = document.scrollingElement;
             return root ? Math.max(0, root.scrollHeight - root.clientHeight) : null;
@@ -43,6 +44,7 @@ const RESTORE_SCROLL: &str = r#"
                 || Math.abs(currentY - available) > 1) return false;
             expectedY = currentY;
             lastReached = -1;
+            settleUntil = 0;
             return true;
         }
         function advance() {
@@ -82,16 +84,24 @@ const RESTORE_SCROLL: &str = r#"
             }
 
             const previousY = expectedY;
-            if (advance()) {
-                stop();
-                return;
-            }
+            const reached = advance();
             if (expectedY > previousY) {
                 lastProgress = now;
                 delay = 160;
-            } else {
+            } else if (!reached) {
                 delay = Math.min(delay * 2, 1000);
             }
+            if (reached) {
+                // A lazy feed can briefly reach the target before its placeholders collapse.
+                settleUntil ||= now + 320;
+                if (now >= settleUntil) {
+                    stop();
+                    return;
+                }
+                timer = setTimeout(retry, settleUntil - now);
+                return;
+            }
+            settleUntil = 0;
             timer = setTimeout(retry, delay);
         }
         function visibilityChanged() {
@@ -105,6 +115,7 @@ const RESTORE_SCROLL: &str = r#"
                 const hiddenFor = now - pausedAt;
                 started += hiddenFor;
                 lastProgress += hiddenFor;
+                if (settleUntil) settleUntil += hiddenFor;
                 pausedAt = null;
             }
             retry();
@@ -113,7 +124,9 @@ const RESTORE_SCROLL: &str = r#"
         for (const type of ['wheel', 'pointerdown', 'touchstart', 'keydown']) {
             window.addEventListener(type, event => { if (event.isTrusted) stop(); }, options);
         }
-        document.addEventListener('scroll', () => { if (!positionMatches()) stop(); }, {
+        document.addEventListener('scroll', event => {
+            if (event.isTrusted && event.target === document && !positionMatches()) stop();
+        }, {
             passive: true, signal: listeners.signal,
         });
         window.addEventListener('pagehide', stop, options);
@@ -168,21 +181,15 @@ const SLEEP_PROBE: PCWSTR = w!(r#"
     const session = navigator.mediaSession;
     if (session?.metadata || session?.playbackState !== 'none') return null;
 
-    // Classify the route once and detect mounted inline chat during the
-    // bounded scan below. A paused player can still have an active chat.
+    // Detect mounted chat during the bounded scan even if the site's SPA
+    // changed routes while leaving its chat panel connected.
     let youtubeChat = false, youtubeWatch = false, twitchChat = false;
     const page = window.location;
     if (page?.protocol === 'https:' && !page.port) {
         const host = page.hostname.replace(/\.$/, '');
-        const path = page.pathname.replace(/\/$/, '');
-        const youtube = ['www.youtube.com', 'm.youtube.com', 'youtube.com'].includes(host);
-        youtubeWatch = youtube && path === '/watch';
-        youtubeChat = youtubeWatch || (youtube && /^\/live\/[A-Za-z0-9_-]+$/.test(path));
-        const twitchChannel = ['www.twitch.tv', 'm.twitch.tv', 'twitch.tv'].includes(host)
-            && /^\/(?:moderator\/)?[A-Za-z0-9_]+$/.test(path);
-        const twitchManager = host === 'dashboard.twitch.tv'
-            && /^\/u\/[A-Za-z0-9_]+\/stream-manager$/.test(path);
-        twitchChat = twitchChannel || twitchManager;
+        youtubeChat = ['www.youtube.com', 'm.youtube.com', 'youtube.com'].includes(host);
+        youtubeWatch = youtubeChat && (page.pathname === '/watch' || page.pathname === '/watch/');
+        twitchChat = ['www.twitch.tv', 'm.twitch.tv', 'twitch.tv', 'dashboard.twitch.tv'].includes(host);
     }
 
     // Only use the additional hint cases if the document-start edit watch
@@ -436,6 +443,7 @@ const PROBE: &str = r#"
     const playing = player ? isPlaying(player) : sessionState === 'playing';
     const pip = !!(document.pictureInPictureElement || window.documentPictureInPicture?.window);
     const quality = video?.getVideoPlaybackQuality?.();
+    const frames = quality ? [quality.droppedVideoFrames, quality.totalVideoFrames] : null;
     const volume = Number.isFinite(player?.volume)
         ? { percent: Math.round(player.volume * 100), muted: player.muted } : null;
     // A live MSE player can expose a finite duration. Use the first-party
@@ -450,18 +458,19 @@ const PROBE: &str = r#"
     if (player) {
         const ranges = player.buffered;
         const t = player.currentTime;
-        const contiguous = contiguousAhead(ranges, t);
-        ahead = contiguous === null ? null : seconds(contiguous);
-        bufferSample = aheadSample(ranges, t, contiguous);
         if (ranges.length && Number.isFinite(t)) {
             let total = 0;
             let behind = 0;
+            let contiguous = null;
             for (let i = 0; i < ranges.length; i++) {
                 const start = ranges.start(i);
                 const end = ranges.end(i);
                 total += end - start;
                 behind += Math.max(0, Math.min(t, end) - start);
+                if (t >= start && t <= end) contiguous = end - t;
             }
+            ahead = contiguous === null ? null : seconds(contiguous);
+            bufferSample = aheadSample(ranges, t, contiguous);
             const total_tenths = seconds(total * 10);
             const behind_tenths = seconds(behind * 10);
             if (total_tenths !== null && behind_tenths !== null) {
@@ -481,8 +490,8 @@ const PROBE: &str = r#"
         }
     }
     let adaptation = null;
-    try { adaptation = observeAdaptation(video, bufferSample); } catch { /* Keep basic diagnostics available. */ }
-    const test = video || document.createElement('video');
+    try { adaptation = observeAdaptation(video, bufferSample, frames); } catch { /* Keep basic diagnostics available. */ }
+    const test = player || document.createElement('video');
     const codecs = [
         'video/mp4; codecs="av01.0.05M.08"', 'video/webm; codecs="vp9"',
         'video/mp4; codecs="avc1.42E01E"',
@@ -510,7 +519,7 @@ const PROBE: &str = r#"
         behind_live,
         volume,
         resolution: video ? [video.videoWidth, video.videoHeight] : null,
-        frames: quality ? [quality.droppedVideoFrames, quality.totalVideoFrames] : null
+        frames
     };
 "#;
 
@@ -555,8 +564,14 @@ const PLAYBACK_WINDOW: &str = r#"
     function sampleBuffer(state, sample) {
         if (sample !== null) state.minAhead = Math.min(state.minAhead ?? sample, sample);
     }
-    function report(state, at) {
+    function report(state, at, frames) {
         const pending = at - (state.waitingSince ?? at);
+        let frame_delta = null;
+        if (frames && state.startFrames) {
+            const dropped = frames[0] - state.startFrames[0];
+            const total = frames[1] - state.startFrames[1];
+            if (dropped >= 0 && total > 0 && dropped <= total) frame_delta = [dropped, total];
+        }
         return {
             elapsed_ms: Math.floor(at - state.start),
             changes: state.changes, increases: state.increases, reductions: state.reductions,
@@ -564,7 +579,8 @@ const PLAYBACK_WINDOW: &str = r#"
             end_resolution: [state.width, state.height],
             waits: state.waits, wait_ms: Math.floor(state.waited + pending),
             longest_ms: Math.floor(Math.max(state.longest, pending)),
-            min_ahead_tenths: state.minAhead
+            min_ahead_tenths: state.minAhead,
+            frame_delta
         };
     }
     function stopObservation(state) {
@@ -587,7 +603,12 @@ const PLAYBACK_WINDOW: &str = r#"
         if (!m.seeking && (type === 'resize' || type === 'playing' || type === 'seeked')) {
             sampleResolution(state, m);
         }
-        if (type === 'resize' || type === 'seeked' || type === 'ratechange') return;
+        if (type === 'seeked') {
+            // A seek inside buffered data can resume without another playing event.
+            state.running = !m.seeking && m.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA;
+            return;
+        }
+        if (type === 'resize' || type === 'ratechange') return;
         if (!m.seeking && (type === 'waiting' || type === 'playing')) {
             const ranges = m.buffered;
             const time = m.currentTime;
@@ -611,7 +632,7 @@ const PLAYBACK_WINDOW: &str = r#"
         }
         state.running = !m.seeking && type === 'playing';
     }
-    function observeAdaptation(target, bufferSample) {
+    function observeAdaptation(target, bufferSample, frames) {
         const now = performance.now();
         const activeVideo = document.visibilityState === 'visible' && target?.isConnected
             && !target.paused && !target.error && !target.ended && target.readyState
@@ -628,7 +649,7 @@ const PLAYBACK_WINDOW: &str = r#"
                     sampleResolution(prior, target);
                     sampleBuffer(prior, bufferSample);
                 }
-                return report(prior, now);
+                return report(prior, now, frames);
             }
         }
         if (!activeVideo || target.seeking || !target.videoWidth || !target.videoHeight) return null;
@@ -644,7 +665,8 @@ const PLAYBACK_WINDOW: &str = r#"
             running: target.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA && target.played.length > 0,
             changes: 0, increases: 0, reductions: 0,
             waits: 0, waitingSince: null, waited: 0, longest: 0,
-            minAhead: bufferSample
+            minAhead: bufferSample,
+            startFrames: frames
         };
         try {
             Object.defineProperty(document, key, { value: state, configurable: true });
@@ -739,6 +761,7 @@ struct Adaptation {
     wait_ms: u32,
     longest_ms: u32,
     min_ahead_tenths: Option<u32>,
+    frame_delta: Option<[u32; 2]>,
 }
 
 #[derive(Deserialize)]
@@ -870,6 +893,9 @@ fn snapshot(json: &str, audio: Option<bool>, tab_muted: Option<bool>) -> Option<
             || [start_width, start_height, end_width, end_height].contains(&0)
             || (sample.changes == 0 && sample.start_resolution != sample.end_resolution)
             || (sample.waits == 0 && sample.wait_ms != 0)
+            || sample
+                .frame_delta
+                .is_some_and(|[dropped, total]| total == 0 || dropped > total)
         {
             return None;
         }
@@ -897,6 +923,11 @@ fn snapshot(json: &str, audio: Option<bool>, tab_muted: Option<bool>) -> Option<
                 "Rebuffers {} ({} ms total, {} ms longest)",
                 sample.waits, sample.wait_ms, sample.longest_ms,
             ));
+            if let Some([dropped, total]) = sample.frame_delta {
+                parts.push(format!(
+                    "Dropped {dropped}/{total} frames during observation"
+                ));
+            }
             if let Some(min_ahead) = sample.min_ahead_tenths {
                 parts.push(format!(
                     "Lowest sampled buffer ahead {:.1} s",

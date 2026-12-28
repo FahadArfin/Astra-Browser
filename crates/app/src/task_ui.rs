@@ -301,6 +301,12 @@ struct ExtensionLookup {
     process_births: HashMap<u32, u64>,
 }
 
+struct ExtensionSnapshot {
+    inventory: Result<extension_ui::TaskInventory, String>,
+    samples: HashMap<u32, ExtensionProcessSample>,
+    unmatched: Vec<u32>,
+}
+
 struct ExtensionProcessSample {
     started_at: u64,
     cpu: Option<f64>,
@@ -532,16 +538,22 @@ unsafe extern "system" fn dialog_proc(
             manager.refresh_processes(true);
             manager.refresh_playback();
             if IsWindowEnabled(dialog) != 0 {
-                if let Some((inventory, samples)) = manager.take_extension_lookup() {
+                if let Some(ExtensionSnapshot {
+                    inventory,
+                    samples,
+                    unmatched,
+                }) = manager.take_extension_lookup()
+                {
                     manager.extension_inventory_open = true;
                     // The inventory owns its snapshot. Release live observation work
                     // while the Task Manager lists are behind the modal dialog.
                     manager.renderer_sampler = Sampler::default();
                     manager.playback_watches = Default::default();
                     drop(manager);
-                    let action = extension_ui::show_task_inventory(dialog, inventory, |pid| {
-                        samples.get(&pid).map(|sample| sample.detail(pid))
-                    });
+                    let action =
+                        extension_ui::show_task_inventory(dialog, inventory, &unmatched, |pid| {
+                            samples.get(&pid).map(|sample| sample.detail(pid))
+                        });
                     if IsWindow(dialog) == 0 {
                         return 0;
                     }
@@ -1191,12 +1203,7 @@ impl Manager {
         true
     }
 
-    unsafe fn take_extension_lookup(
-        &mut self,
-    ) -> Option<(
-        Result<extension_ui::TaskInventory, String>,
-        HashMap<u32, ExtensionProcessSample>,
-    )> {
+    unsafe fn take_extension_lookup(&mut self) -> Option<ExtensionSnapshot> {
         let inventory = self.extension_lookup.as_ref()?.inventory.take_ready()?;
         let lookup = self.extension_lookup.take()?;
         SetWindowTextW(self.controls.extensions, w!("E&xtensions"));
@@ -1205,16 +1212,22 @@ impl Manager {
             .into_iter()
             .flat_map(|inventory| inventory.frame_pids())
             .collect::<HashSet<_>>();
+        let mut unmatched = Vec::new();
         // Match PID and creation time on both sides of the frame query.
         let samples = self
             .processes
             .iter()
             .filter_map(|row| {
                 let started_at = row.started_at?;
-                if !pids.contains(&row.pid)
+                let has_frames = pids.contains(&row.pid);
+                let classified = row.role == "Extension renderer";
+                if (!has_frames && !classified)
                     || lookup.process_births.get(&row.pid).copied()? != started_at
                 {
                     return None;
+                }
+                if !has_frames {
+                    unmatched.push(row.pid);
                 }
                 Some((
                     row.pid,
@@ -1230,7 +1243,11 @@ impl Manager {
                 ))
             })
             .collect();
-        Some((inventory, samples))
+        Some(ExtensionSnapshot {
+            inventory,
+            samples,
+            unmatched,
+        })
     }
 
     fn extension_renderer_scope(&self) -> String {
@@ -1437,10 +1454,10 @@ fn renderer_scope(pid: u32, tabs: &[TabRow]) -> String {
         .iter()
         .filter(|tab| tab.usage.pids.contains(&pid))
         .inspect(|tab| {
-            let sample = tab.usage.placement;
-            separate += sample.separate;
-            together += sample.together;
-            unknown += sample.unknown;
+            let sample = tab.usage.placement_for(pid);
+            separate += usize::from(sample.separate);
+            together += usize::from(sample.together);
+            unknown += usize::from(sample.unknown);
         });
     let Some(first) = matching.next() else {
         return "\r\n\r\nThe latest renderer sample could not associate this process with a listed tab.".into();
@@ -1461,7 +1478,7 @@ fn renderer_scope(pid: u32, tabs: &[TabRow]) -> String {
     }
     scope.push_str("\r\nThe working set includes the entire renderer process.");
     scope.push_str(&format!(
-        "\r\n\r\nCross-site frames across the mapped tabs, by HTTP(S) address\r\nDifferent renderer from parent {separate} · Same renderer {together}\r\nUnclassified frame pairs {unknown} · WebView2 manages site isolation.\r\nThis sample cannot verify enforcement."
+        "\r\n\r\nEmbedded frames hosted by this renderer in the listed tabs, by HTTP(S) address\r\nCross-site pairs on different renderers {separate} · Same renderer {together}\r\nUnclassified frame pairs {unknown} · WebView2 manages site isolation.\r\nThis sample cannot verify enforcement."
     ));
     scope
 }

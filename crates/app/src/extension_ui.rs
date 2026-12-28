@@ -20,6 +20,9 @@ use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::IsWindow;
 
 type Post = Rc<dyn Fn(Box<dyn FnOnce()>)>;
+type OpenUrl = Rc<dyn Fn(&'static str)>;
+
+const BITWARDEN_VAULT_CHOICE: &str = "Open Bitwarden cloud web vault…";
 
 thread_local! {
     static OPEN_MANAGERS: RefCell<HashSet<HWND>> = RefCell::new(HashSet::new());
@@ -221,6 +224,7 @@ pub(crate) enum TaskInventoryAction {
 pub(crate) fn show_task_inventory(
     hwnd: HWND,
     inventory: Result<TaskInventory, String>,
+    unmatched: &[u32],
     process_sample: impl Fn(u32) -> Option<String>,
 ) -> Option<TaskInventoryAction> {
     const TITLE: &str = "Task Manager · Profile extensions";
@@ -228,10 +232,10 @@ pub(crate) fn show_task_inventory(
         Ok(inventory) => inventory,
         Err(error) => {
             dialog::info(hwnd, TITLE, &error);
-            return None;
+            return show_unmatched_renderers(hwnd, unmatched, &process_sample);
         }
     };
-    if items.is_empty() {
+    if items.is_empty() && unmatched.is_empty() {
         dialog::info(
             hwnd,
             TITLE,
@@ -264,8 +268,20 @@ pub(crate) fn show_task_inventory(
             )
         })
         .collect::<Vec<_>>();
+    if !unmatched.is_empty() {
+        choices.push(format!(
+            "Classified extension renderers without inventory matches · {}",
+            unmatched.len()
+        ));
+    }
     choices.push("Refresh extension snapshot".into());
     while let Some(index) = dialog::pick(hwnd, TITLE, &choices) {
+        if index == items.len() && !unmatched.is_empty() {
+            if let Some(action) = show_unmatched_renderers(hwnd, unmatched, &process_sample) {
+                return Some(action);
+            }
+            continue;
+        }
         let Some(item) = items.get(index) else {
             return Some(TaskInventoryAction::Refresh);
         };
@@ -299,6 +315,42 @@ pub(crate) fn show_task_inventory(
                 display(&item.name), status(item), display(&item.id)
             ),
         );
+    }
+    None
+}
+
+fn show_unmatched_renderers(
+    hwnd: HWND,
+    pids: &[u32],
+    process_sample: &impl Fn(u32) -> Option<String>,
+) -> Option<TaskInventoryAction> {
+    const TITLE: &str = "Classified extension renderers without inventory matches";
+    if pids.is_empty() {
+        return None;
+    }
+    let mut choices = vec!["View process counters".into()];
+    choices.extend(
+        pids.iter()
+            .map(|pid| format!("Find PID {pid} in Task Manager")),
+    );
+    while let Some(index) = dialog::pick(hwnd, TITLE, &choices) {
+        if index > 0 {
+            return pids
+                .get(index - 1)
+                .copied()
+                .map(TaskInventoryAction::FindProcess);
+        }
+        let mut report = String::from(
+            "WebView2 process flags identify these as extension renderers. This snapshot has no \
+             matching frame for an extension in the profile inventory. Counters cover each \
+             entire renderer process.",
+        );
+        for &pid in pids {
+            if let Some(sample) = process_sample(pid) {
+                let _ = write!(report, "\n\n{sample}");
+            }
+        }
+        dialog::report(hwnd, TITLE, &report);
     }
     None
 }
@@ -368,7 +420,7 @@ fn frame_report(
     (report, sampled_pids)
 }
 
-pub fn disabled(hwnd: HWND, inventory: &[String], post: Post) {
+pub fn disabled(hwnd: HWND, inventory: &[String], post: Post, open_url: OpenUrl) {
     let inventory = inventory.to_vec();
     post(Box::new(move || {
         if unsafe { IsWindow(hwnd) } == 0 {
@@ -379,11 +431,12 @@ pub fn disabled(hwnd: HWND, inventory: &[String], post: Post) {
             &inventory,
             "Extensions are turned off",
             "Enable extension support in Settings and restart Astra to load unpacked extensions.",
+            open_url.as_ref(),
         );
     }));
 }
 
-pub fn show(hwnd: HWND, core: &ICoreWebView2, inventory: &[String], post: Post) {
+pub fn show(hwnd: HWND, core: &ICoreWebView2, inventory: &[String], post: Post, open_url: OpenUrl) {
     if !OPEN_MANAGERS.with(|open| open.borrow_mut().insert(hwnd)) {
         return;
     }
@@ -393,6 +446,7 @@ pub fn show(hwnd: HWND, core: &ICoreWebView2, inventory: &[String], post: Post) 
         core: core.clone(),
         inventory: inventory.to_vec(),
         post: post.clone(),
+        open_url,
     });
     post(Box::new(move || {
         if unsafe { IsWindow(hwnd) } != 0 {
@@ -406,6 +460,7 @@ struct Manager {
     core: ICoreWebView2,
     inventory: Vec<String>,
     post: Post,
+    open_url: OpenUrl,
 }
 
 impl Drop for Manager {
@@ -435,6 +490,7 @@ impl Manager {
                     &self.inventory,
                     "Could not list extensions",
                     &error,
+                    self.open_url.as_ref(),
                 );
                 return;
             }
@@ -467,6 +523,7 @@ impl Manager {
             "Review folder permissions and compatibility…".into(),
             "WebView2 status and installation help".into(),
             "Refresh extension list".into(),
+            BITWARDEN_VAULT_CHOICE.into(),
         ];
         let inventory_index = choices.len();
         if !self.inventory.is_empty() {
@@ -509,6 +566,7 @@ impl Manager {
                     self.clone().refresh();
                     return;
                 }
+                4 => open_bitwarden_vault(self.hwnd, self.open_url.as_ref()),
                 index if index == inventory_index && index < first_item => {
                     show_inventory(self.hwnd, &self.inventory);
                     false
@@ -713,10 +771,17 @@ impl Manager {
     }
 }
 
-fn review_only(hwnd: HWND, inventory: &[String], title: &str, reason: &str) {
+fn review_only(
+    hwnd: HWND,
+    inventory: &[String],
+    title: &str,
+    reason: &str,
+    open_url: &dyn Fn(&'static str),
+) {
     let mut choices = vec![
         "Review a local folder without installing…".into(),
         "Why is installation unavailable?".into(),
+        BITWARDEN_VAULT_CHOICE.into(),
     ];
     if !inventory.is_empty() {
         choices.push(format!(
@@ -728,10 +793,38 @@ fn review_only(hwnd: HWND, inventory: &[String], title: &str, reason: &str) {
         match index {
             0 => review_folder(hwnd),
             1 => dialog::info(hwnd, title, reason),
-            2 => show_inventory(hwnd, inventory),
+            2 => {
+                if open_bitwarden_vault(hwnd, open_url) {
+                    return;
+                }
+            }
+            3 => show_inventory(hwnd, inventory),
             _ => break,
         }
     }
+}
+
+fn open_bitwarden_vault(hwnd: HWND, open_url: &dyn Fn(&'static str)) -> bool {
+    // These fixed origins are independent of installed extension names and manifests.
+    // https://bitwarden.com/help/getting-started-webvault/
+    const VAULTS: [(&str, &str); 2] = [
+        (
+            "United States · vault.bitwarden.com",
+            "https://vault.bitwarden.com/",
+        ),
+        (
+            "European Union · vault.bitwarden.eu",
+            "https://vault.bitwarden.eu/",
+        ),
+    ];
+    let labels = VAULTS.map(|(label, _)| label.to_owned());
+    let Some((_, url)) = dialog::pick(hwnd, "Open Bitwarden cloud vault in a tab", &labels)
+        .and_then(|index| VAULTS.get(index).copied())
+    else {
+        return false;
+    };
+    open_url(url);
+    true
 }
 
 fn review_folder(hwnd: HWND) {

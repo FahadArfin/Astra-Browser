@@ -30,6 +30,7 @@ const PROJECT: &str = "https://www.returnyoutubedislike.com/";
 const MAX_BODY: usize = 8 * 1024;
 const REQUEST_BUDGET: Duration = Duration::from_secs(15);
 const ESTIMATE_LIFETIME: Duration = Duration::from_secs(120);
+const NO_ESTIMATE_LIFETIME: Duration = Duration::from_secs(30);
 const START_FAILED: &str = "Astra could not start the dislike lookup.";
 const BAD_RESPONSE: &str = "Return YouTube Dislike sent an invalid response.";
 const TIMED_OUT: &str = "The dislike lookup timed out. Try again later.";
@@ -120,11 +121,17 @@ struct Counts {
     likes: Option<u64>,
 }
 
-type Reply = Result<Counts, Failure>;
+#[derive(Clone, Copy)]
+enum EstimateOutcome {
+    Available(Counts),
+    NoEstimate,
+}
+
+type Reply = Result<EstimateOutcome, Failure>;
 
 enum PendingResult {
     Request(Receiver<Reply>),
-    Cached(Counts),
+    Cached(EstimateOutcome),
 }
 
 struct Pending {
@@ -135,11 +142,11 @@ struct Pending {
 }
 
 #[derive(Clone, Copy)]
-struct RecentEstimate {
+struct RecentLookup {
     owner: HWND,
     window: u64,
     video: VideoId,
-    counts: Counts,
+    outcome: EstimateOutcome,
     recorded: Instant,
 }
 
@@ -147,7 +154,7 @@ struct Lookup {
     confirming: bool,
     pending: Option<Pending>,
     retry_at: Option<Instant>,
-    recent: Option<RecentEstimate>,
+    recent: Option<RecentLookup>,
 }
 
 thread_local! {
@@ -181,21 +188,24 @@ pub(super) fn open(owner: HWND, window: u64, url: &str) {
         if lookup.confirming {
             return Err("A dislike lookup is waiting for confirmation.".into());
         }
-        if lookup
-            .recent
-            .is_some_and(|estimate| estimate.recorded.elapsed() >= ESTIMATE_LIFETIME)
-        {
+        if lookup.recent.is_some_and(|recent| {
+            let lifetime = match recent.outcome {
+                EstimateOutcome::Available(_) => ESTIMATE_LIFETIME,
+                EstimateOutcome::NoEstimate => NO_ESTIMATE_LIFETIME,
+            };
+            recent.recorded.elapsed() >= lifetime
+        }) {
             lookup.recent = None;
         }
-        // Reuse the last successful lookup only within its requesting window.
-        if let Some(estimate) = lookup.recent.filter(|estimate| {
-            estimate.window == window && estimate.owner == owner && estimate.video == video
+        // Reuse the last known result only within its requesting window.
+        if let Some(recent) = lookup.recent.filter(|recent| {
+            recent.window == window && recent.owner == owner && recent.video == video
         }) {
             lookup.pending = Some(Pending {
                 owner,
                 window,
                 video,
-                result: PendingResult::Cached(estimate.counts),
+                result: PendingResult::Cached(recent.outcome),
             });
             return Ok(false);
         }
@@ -256,7 +266,7 @@ impl App {
         let completed = LOOKUP.with(|lookup| {
             let mut lookup = lookup.borrow_mut();
             let (reply, from_cache) = match &lookup.pending.as_ref()?.result {
-                PendingResult::Cached(counts) => (Ok(*counts), true),
+                PendingResult::Cached(outcome) => (Ok(*outcome), true),
                 PendingResult::Request(result) => {
                     let reply = match result.try_recv() {
                         Ok(reply) => reply,
@@ -284,13 +294,13 @@ impl App {
         {
             return;
         }
-        if let (false, Ok(counts)) = (from_cache, &reply) {
+        if let (false, Ok(outcome)) = (from_cache, &reply) {
             LOOKUP.with(|lookup| {
-                lookup.borrow_mut().recent = Some(RecentEstimate {
+                lookup.borrow_mut().recent = Some(RecentLookup {
                     owner: request.owner,
                     window: request.window,
                     video: request.video,
-                    counts: *counts,
+                    outcome: *outcome,
                     recorded: Instant::now(),
                 });
             });
@@ -324,7 +334,16 @@ fn wide(value: &str) -> Vec<u16> {
 // Only an explicit visit action opens the project page.
 fn show_result(owner: HWND, video: &str, reply: Reply, from_cache: bool) -> bool {
     let counts = match reply {
-        Ok(counts) => counts,
+        Ok(EstimateOutcome::Available(counts)) => counts,
+        Ok(EstimateOutcome::NoEstimate) => {
+            let message = if from_cache {
+                "A recent lookup in this window found no estimate for this video."
+            } else {
+                NO_ESTIMATE
+            };
+            dialog::info(owner, TITLE, message);
+            return false;
+        }
         Err(Failure::Unavailable(message)) => {
             dialog::info(owner, TITLE, message);
             return false;
@@ -503,7 +522,7 @@ fn fetch(video: VideoId) -> Reply {
     }
     match status_code(&request)? {
         200 => read_estimate(&request, video, started),
-        204 | 404 | 410 => Err(NO_ESTIMATE.into()),
+        204 | 404 | 410 => Ok(EstimateOutcome::NoEstimate),
         429 => Err(Failure::RateLimited(retry_delay(&request))),
         500..=599 => {
             Err("Return YouTube Dislike is temporarily unavailable. Try again later.".into())
@@ -592,10 +611,10 @@ fn read_estimate(request: &Handle, video: &str, started: Instant) -> Reply {
         return Err(BAD_RESPONSE.into());
     }
     if estimate.deleted {
-        return Err(NO_ESTIMATE.into());
+        return Ok(EstimateOutcome::NoEstimate);
     }
-    Ok(Counts {
+    Ok(EstimateOutcome::Available(Counts {
         dislikes: estimate.dislikes.ok_or(BAD_RESPONSE)?,
         likes: estimate.likes,
-    })
+    }))
 }

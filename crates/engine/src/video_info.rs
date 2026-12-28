@@ -211,7 +211,9 @@ impl PlayerTotals {
 
 #[derive(Default)]
 struct Snapshot {
-    players: BTreeMap<Box<str>, Player>,
+    // A dedicated player usually contributes a single entry. Avoid allocating
+    // a tree node with spare slots for the entire decoder state of each player.
+    players: Vec<(Box<str>, Player)>,
     incomplete: bool,
     bytes: usize,
 }
@@ -241,10 +243,54 @@ struct Player {
     unidentified_format: bool,
 }
 
-#[derive(Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct CodedSize {
+    width: u16,
+    height: u16,
+}
+
+impl CodedSize {
+    fn parse(raw: &RawValue) -> Option<Self> {
+        fn dimension(value: &str) -> Option<u16> {
+            if value.len() > 5 || !value.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            value.parse().ok().filter(|v| (1..=16_384).contains(v))
+        }
+        let size = unpack(raw)?;
+        let (width, height) = size.split_once('x')?;
+        Some(Self {
+            width: dimension(width)?,
+            height: dimension(height)?,
+        })
+    }
+
+    // Bytes of image data only. Pitch, GPU tiling, reference surfaces and
+    // the number of copies are not exposed by the Media protocol.
+    fn packed_bytes(self, format: &str) -> Option<u64> {
+        let pixels = u64::from(self.width) * u64::from(self.height);
+        match format {
+            "NV12" | "P010LE" if (self.width | self.height) & 1 == 0 => {
+                // 4:2:0 has one interleaved U/V pair per 2x2 block. P010
+                // stores each 10-bit component in a 16-bit word.
+                let samples = pixels + pixels / 2;
+                Some(if format == "NV12" {
+                    samples
+                } else {
+                    samples * 2
+                })
+            }
+            "ARGB" | "XB30" => Some(pixels * 4),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Default)]
 struct Tracks {
     codecs: Labels,
     unidentified: bool,
+    size: Option<CodedSize>,
 }
 
 impl Tracks {
@@ -253,6 +299,8 @@ impl Tracks {
         struct Track<'a> {
             #[serde(borrow, default)]
             codec: Cow<'a, str>,
+            #[serde(borrow, rename = "coded size", alias = "coded_size")]
+            size: Option<&'a RawValue>,
         }
         let mut tracks = Self::default();
         batch::visit_array(json, |entry| {
@@ -260,6 +308,14 @@ impl Tracks {
                 return Err(());
             }
             let track: Track<'_> = serde_json::from_str(entry).map_err(|_| ())?;
+            // Multiple candidate tracks can share a codec yet have different
+            // dimensions. Never pick a size based on array order.
+            let size = track.size.and_then(CodedSize::parse);
+            if tracks.codecs.is_empty() && !tracks.unidentified {
+                tracks.size = size;
+            } else if tracks.size != size {
+                tracks.size = None;
+            }
             tracks.unidentified |= !tracks.codecs.record(CODECS, &track.codec);
             Ok(())
         })?;
@@ -295,16 +351,24 @@ impl Snapshot {
             return;
         };
         // Never evict an older player to make a replay look unambiguous.
-        let player = if let Some(player) = self.players.get_mut(id.as_ref()) {
-            player
+        let index = if let Some(index) = self
+            .players
+            .iter()
+            .position(|(key, _)| key.as_ref() == id.as_ref())
+        {
+            index
         } else if self.players.len() < MAX_PLAYERS {
+            if self.players.is_empty() {
+                self.players.reserve_exact(1);
+            }
             self.players
-                .entry(id.into_owned().into_boxed_str())
-                .or_default()
+                .push((id.into_owned().into_boxed_str(), Player::default()));
+            self.players.len() - 1
         } else {
             self.incomplete = true;
             return;
         };
+        let player = &mut self.players[index].1;
         self.incomplete = batch::visit(items, |record| {
             if player.playback == Playback::Destroyed {
                 return Ok(());
@@ -378,7 +442,8 @@ impl Snapshot {
         // Do not guess based on event order, dimensions, or the decoder name.
         // An unknown second player could be the video the user is watching.
         let multiple = self.players.len() > 1;
-        let mut candidates = self.players.values().filter(|player| {
+        let players = self.players.iter().map(|(_, player)| player);
+        let mut candidates = players.clone().filter(|player| {
             !player.no_video
                 && match player.playback {
                     Playback::Suspended | Playback::Ended | Playback::Destroyed => false,
@@ -398,7 +463,7 @@ impl Snapshot {
             // page's selected DOM video has no matching Media player ID.
             let mut playing = PlayerTotals::default();
             let mut uncertain = PlayerTotals::default();
-            for candidate in self.players.values().filter(|p| !p.no_video) {
+            for candidate in players.filter(|p| !p.no_video) {
                 match candidate.playback {
                     Playback::Play => playing.add(candidate),
                     Playback::Unknown => uncertain.add(candidate),
@@ -478,7 +543,9 @@ impl Player {
                 };
                 // A resolution change within a codec does not identify a
                 // new decoder. A codec switch can invalidate every old tag.
-                self.changed |= self.tracks_seen && self.tracks != tracks;
+                self.changed |= self.tracks_seen
+                    && (self.tracks.codecs != tracks.codecs
+                        || self.tracks.unidentified != tracks.unidentified);
                 self.no_video = tracks.codecs.is_empty() && !tracks.unidentified;
                 self.tracks_seen |= !self.no_video;
                 self.tracks = tracks;
@@ -608,6 +675,17 @@ impl Player {
                         text,
                         "\nSame player reported    {codec} track / {format} output"
                     );
+                    if let Some(size) = self.tracks.size {
+                        if let Some(bytes) = size.packed_bytes(format) {
+                            let _ = write!(
+                                text,
+                                "\nOne packed {format} picture    {}×{} · {:.2} MiB before padding\nAllocation size and copy traffic are unmeasured.",
+                                size.width,
+                                size.height,
+                                bytes as f64 / 1_048_576.0
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -766,15 +844,16 @@ fn source_key(units: &[u16]) -> Result<Box<[u16]>> {
     Ok(units.into())
 }
 
-fn source(core: &ICoreWebView2) -> Result<Box<[u16]>> {
+fn with_source<T>(core: &ICoreWebView2, read: impl FnOnce(&[u16]) -> Result<T>) -> Result<T> {
     let mut raw = PWSTR::null();
-    unsafe { core.Source(&mut raw)? };
+    let result = unsafe { core.Source(&mut raw) };
+    let _owner = CoTaskMemPWSTR::from(raw);
+    result?;
     if raw.is_null() {
         return Err(E_FAIL.into());
     }
-    let _owner = CoTaskMemPWSTR::from(raw);
     // SAFETY: Source returns a terminated COM allocation owned until return.
-    source_key(unsafe { raw.as_wide() })
+    read(unsafe { raw.as_wide() })
 }
 
 /// Dispatch on the WebView2 STA. A synchronous failure returns Err without
@@ -782,7 +861,7 @@ fn source(core: &ICoreWebView2) -> Result<Box<[u16]>> {
 pub fn inspect(core: &ICoreWebView2, cb: impl FnOnce(String) + 'static) -> Result<()> {
     let request = Request::reserve(core.as_raw() as usize)
         .ok_or_else(|| Error::new(E_FAIL, "Decoder information is already loading."))?;
-    let before = source(core)?;
+    let before = with_source(core, source_key)?;
     let Some(document) = crate::player_frame::Inspection::begin(core)? else {
         return replay(core, request, before, None, cb);
     };
@@ -959,7 +1038,9 @@ fn replay(
                     "Decoder unavailable. WebView2 could not confirm that monitoring stopped."
                         .into(),
                 );
-            } else if !current || source(&active).ok().as_deref() != Some(before.as_ref()) {
+            } else if !current
+                || !with_source(&active, |url| Ok(url == before.as_ref())).unwrap_or(false)
+            {
                 cb("Decoder unavailable. The page changed during inspection.".into());
             } else {
                 cb(reply);
@@ -1190,9 +1271,11 @@ mod tests {
         lifecycle(&mut state, "a", "kLoad");
         assert!(state.describe().contains("changed"));
         assert!(!state.describe().contains("D3D11"));
-        assert!(state.players["a"].decoder.is_none());
-        assert!(state.players["a"].platform.is_none());
-        assert!(state.players["a"].markers.is_empty());
+        let (id, player) = &state.players[0];
+        assert_eq!(id.as_ref(), "a");
+        assert!(player.decoder.is_none());
+        assert!(player.platform.is_none());
+        assert!(player.markers.is_empty());
         let mut destroyed = Snapshot::default();
         lifecycle(&mut destroyed, "a", "kWebMediaPlayerDestroyed");
         properties(&mut destroyed, "a", "D3D11VideoDecoder", json!(true));
@@ -1215,6 +1298,60 @@ mod tests {
         );
         assert!(state.describe().contains("changed"));
         assert!(!state.describe().contains("D3D11"));
+    }
+
+    #[test]
+    fn packed_picture_requires_an_unambiguous_d3d_report_and_follows_size_changes() {
+        let mut state = Snapshot::default();
+        state.accept(
+            r#"{"playerId":"a","properties":[{"name":"kVideoDecoderName","value":"D3D11VideoDecoder"},{"name":"kIsPlatformVideoDecoder","value":true},{"name":"kVideoTracks","value":[{"codec":"av1","coded size":"1920x1080"}]}]}"#,
+            "properties",
+        );
+        state.accept(
+            r#"{"playerId":"a","messages":[{"message":"D3DVideoDecoder: Selected NV12"}]}"#,
+            "messages",
+        );
+        assert!(!state.describe().contains("MiB"));
+        state.accept(
+            r#"{"playerId":"a","messages":[{"message":"D3DVideoDecoder is binding textures"}]}"#,
+            "messages",
+        );
+        assert!(state
+            .describe()
+            .contains("1920×1080 · 2.97 MiB before padding"));
+        state.accept(
+            r#"{"playerId":"a","properties":[{"name":"kVideoTracks","value":[{"codec":"av1","coded_size":"1280x720"}]}]}"#,
+            "properties",
+        );
+        assert!(state
+            .describe()
+            .contains("1280×720 · 1.32 MiB before padding"));
+        state.accept(
+            r#"{"playerId":"a","properties":[{"name":"kVideoTracks","value":[{"codec":"av1","coded size":"1920x1080"},{"codec":"av1","coded size":"1280x720"}]}]}"#,
+            "properties",
+        );
+        assert!(state.describe().contains("direct texture binding"));
+        assert!(!state.describe().contains("MiB"));
+    }
+
+    #[test]
+    fn packed_bytes_reject_unknown_formats_and_invalid_planar_sizes() {
+        let size = CodedSize {
+            width: 1920,
+            height: 1080,
+        };
+        assert_eq!(size.packed_bytes("NV12"), Some(3_110_400));
+        assert_eq!(size.packed_bytes("P010LE"), Some(6_220_800));
+        assert_eq!(size.packed_bytes("XB30"), Some(8_294_400));
+        assert_eq!(size.packed_bytes("unknown"), None);
+        assert_eq!(
+            CodedSize {
+                width: 1919,
+                ..size
+            }
+            .packed_bytes("NV12"),
+            None
+        );
     }
 
     #[test]

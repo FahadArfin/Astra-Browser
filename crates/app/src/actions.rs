@@ -389,6 +389,9 @@ impl App {
             }
             CloseTab | Close(_) => {
                 let tab = if let Close(t) = a { t } else { id };
+                if self.return_auto_float_tab(wid, tab)? {
+                    return Ok(());
+                }
                 return self.request_close(wid, Operation::Tab(tab));
             }
             FocusControls | FocusControlsBack => {
@@ -545,6 +548,11 @@ impl App {
                 "Astra keyboard shortcuts",
                 &model::shortcuts::help_for(&self.state.settings),
             ),
+            WebRust2 => {
+                if !private {
+                    return webrust2::offer(hwnd, &url);
+                }
+            }
             LightweightPlayer => {
                 if id == w.active {
                     return self.toggle_player(hwnd, id, &url);
@@ -576,6 +584,7 @@ impl App {
                 };
                 if dialog::confirm(hwnd, TITLE, &format!("{question}\n\n{timing}")) {
                     self.state.settings.compact_javascript = enable;
+                    self.cache_policy();
                     self.dirty = true;
                     self.save()?;
                 }

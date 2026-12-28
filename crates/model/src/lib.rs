@@ -225,6 +225,7 @@ pub enum Action {
     DevTools,
     TaskManager,
     LightweightPlayer,
+    WebRust2,
     LeanStreaming,
     CompactJavascript,
     FreeMemory,

@@ -66,10 +66,18 @@ const PROFILES: [(&str, GUID, DXGI_FORMAT); 7] = [
         DXGI_FORMAT_P010,
     ),
 ];
-type DecodeMatrix = [[Option<bool>; PROFILES.len()]; STREAMS.len()];
+#[derive(Clone, Copy)]
+enum Decode {
+    Unsupported,
+    Supported {
+        reference_only: bool,
+        align_height: bool,
+    },
+}
+type DecodeMatrix = [[Option<Decode>; PROFILES.len()]; STREAMS.len()];
 
 // Reopening the report refreshes live counters, but need not wake the driver
-// again for static decode capabilities. Never retain COM interfaces or errors.
+// again for static decode capabilities. Never retain COM interfaces or HRESULTs.
 #[derive(Clone, Copy)]
 struct Entry {
     luid: LUID,
@@ -78,14 +86,27 @@ struct Entry {
     matrix: Option<DecodeMatrix>,
 }
 
-const REUSE: Duration = Duration::from_secs(60);
+impl Entry {
+    fn reusable(&self) -> bool {
+        // Drivers can decline individual formats or the video interface. Avoid
+        // creating another device on every quick refresh, but retry unknowns
+        // sooner than a fully answered matrix. Never turn errors into "no".
+        let complete = self.level.is_some()
+            && self
+                .matrix
+                .as_ref()
+                .is_some_and(|rows| rows.iter().flatten().all(Option::is_some));
+        self.sampled.elapsed() < Duration::from_secs(if complete { 60 } else { 10 })
+    }
+}
+
 static RECENT: Mutex<VecDeque<Entry>> = Mutex::new(VecDeque::new());
 
 pub(super) fn capability(adapter: &IDXGIAdapter1, luid: LUID) -> String {
     let cached = RECENT.lock().ok().and_then(|entries| {
         entries
             .iter()
-            .find(|entry| entry.luid == luid && entry.sampled.elapsed() < REUSE)
+            .find(|entry| entry.luid == luid && entry.reusable())
             .copied()
     });
     if let Some(entry) = cached {
@@ -107,17 +128,10 @@ pub(super) fn capability(adapter: &IDXGIAdapter1, luid: LUID) -> String {
 }
 
 fn remember(entry: Entry) {
-    if entry.level.is_none()
-        || !entry
-            .matrix
-            .is_some_and(|rows| rows.iter().flatten().all(Option::is_some))
-    {
-        return;
-    }
     let Ok(mut entries) = RECENT.lock() else {
         return;
     };
-    entries.retain(|old| old.luid != entry.luid && old.sampled.elapsed() < REUSE);
+    entries.retain(|old| old.luid != entry.luid && old.reusable());
     if entries.len() == 8 {
         entries.pop_front();
     }
@@ -216,8 +230,8 @@ fn feature_level(device: &ID3D12Device) -> Option<&'static str> {
 fn describe(entry: Entry) -> String {
     // Successful creation confirms 11_0 even if the feature list was rejected.
     let level = entry.level.unwrap_or("11_0");
-    // Size for the four decode rows and optional timestamp in one allocation.
-    let mut text = String::with_capacity(if entry.matrix.is_some() { 640 } else { 128 });
+    // Reserve for the common four-row report and optional timestamp.
+    let mut text = String::with_capacity(if entry.matrix.is_some() { 768 } else { 160 });
     let _ = write!(
         text,
         "Direct3D 12 • feature level {level} supported • capability only"
@@ -227,6 +241,8 @@ fn describe(entry: Entry) -> String {
         return text;
     };
     text.push_str("\r\n    D3D12 hardware decode • node 0 • playback unverified");
+    let mut has_reference_only = false;
+    let mut has_alignment = false;
     for ((_, height, mbps), row) in STREAMS.into_iter().zip(matrix) {
         let mut previous = None;
         for ((codec, _, format), result) in PROFILES.into_iter().zip(row) {
@@ -239,13 +255,32 @@ fn describe(entry: Entry) -> String {
                 };
                 let _ = write!(text, "\r\n    {height}p60 at {mbps} Mbps • {label}");
             }
-            let status = match result {
-                Some(true) => "yes",
-                Some(false) => "no",
-                None => "unknown",
-            };
-            let _ = write!(text, " • {codec} {status}");
+            let _ = write!(text, " • {codec} ");
+            match result {
+                Some(Decode::Supported {
+                    reference_only,
+                    align_height,
+                }) => {
+                    text.push_str("yes");
+                    if reference_only {
+                        has_reference_only = true;
+                        text.push_str(" [R]");
+                    }
+                    if align_height {
+                        has_alignment = true;
+                        let _ = write!(text, " [{} rows]", height.next_multiple_of(32));
+                    }
+                }
+                Some(Decode::Unsupported) => text.push_str("no"),
+                None => text.push_str("unknown"),
+            }
         }
+    }
+    if has_reference_only {
+        text.push_str("\r\n    [R] Driver requires separate reference-only allocations.");
+    }
+    if has_alignment {
+        text.push_str("\r\n    Rows show the minimum surface height after 32-row alignment.");
     }
     text
 }
@@ -257,7 +292,7 @@ fn decode(
     width: u32,
     height: u32,
     bitrate: u32,
-) -> Option<bool> {
+) -> Option<Decode> {
     let mut query = D3D12_FEATURE_DATA_VIDEO_DECODE_SUPPORT {
         Configuration: D3D12_VIDEO_DECODE_CONFIGURATION {
             DecodeProfile: profile,
@@ -287,10 +322,20 @@ fn decode(
         .SupportFlags
         .contains(D3D12_VIDEO_DECODE_SUPPORT_FLAG_SUPPORTED)
     {
-        Some(false)
+        Some(Decode::Unsupported)
     } else if query.DecodeTier == D3D12_VIDEO_DECODE_TIER_NOT_SUPPORTED {
         None
     } else {
-        Some(true)
+        // Retain the allocation constraints returned by the same query.
+        // No test surfaces, picture buffers or decoder heaps are created.
+        let flags = query.ConfigurationFlags;
+        Some(Decode::Supported {
+            reference_only: flags.contains(
+                D3D12_VIDEO_DECODE_CONFIGURATION_FLAG_REFERENCE_ONLY_ALLOCATIONS_REQUIRED,
+            ),
+            align_height: flags.contains(
+                D3D12_VIDEO_DECODE_CONFIGURATION_FLAG_HEIGHT_ALIGNMENT_MULTIPLE_32_REQUIRED,
+            ),
+        })
     }
 }

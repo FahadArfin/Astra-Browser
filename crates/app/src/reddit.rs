@@ -38,6 +38,10 @@ enum Page<'a> {
     Search {
         subreddit: Option<&'a str>,
     },
+    Profile {
+        user: &'a str,
+        section: Option<&'a str>,
+    },
     Thread {
         subreddit: Option<&'a str>,
         id: &'a str,
@@ -131,6 +135,13 @@ fn subreddit_name(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
+fn user_name(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
 fn post_id(value: &str) -> bool {
     !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_alphanumeric())
 }
@@ -201,6 +212,16 @@ fn page(url: &Url) -> Option<Page<'_>> {
         }
         "comments" => thread(segments, None),
         "search" if segments.next().is_none() => Some(Page::Search { subreddit: None }),
+        "u" | "user" => {
+            let user = segments.next().filter(|name| user_name(name))?;
+            let section = segments.next();
+            if !matches!(section, None | Some("overview" | "submitted" | "comments"))
+                || segments.next().is_some()
+            {
+                return None;
+            }
+            Some(Page::Profile { user, section })
+        }
         sort if feed_sort(sort) && segments.next().is_none() => Some(Page::Feed {
             subreddit: None,
             sort: Some(sort),
@@ -287,13 +308,18 @@ pub(super) fn destination(raw: &str, command: RedditCommand) -> Option<Url> {
         set_thread_path(&mut destination, subreddit, id);
     }
     match command {
-        RedditCommand::Classic | RedditCommand::Modern => {
-            if matches!(page, Page::Search { .. }) {
-                copy_search_options(&source, &mut destination);
-            } else {
+        RedditCommand::Classic | RedditCommand::Modern => match page {
+            Page::Search { .. } => copy_search_options(&source, &mut destination),
+            Page::Profile { user, section } => {
+                let path = match section {
+                    Some(section) => format!("/user/{user}/{section}/"),
+                    None => format!("/user/{user}/"),
+                };
+                destination.set_path(&path);
                 copy_view_options(&source, &mut destination, None, false);
             }
-        }
+            _ => copy_view_options(&source, &mut destination, None, false),
+        },
         RedditCommand::Community => {
             destination.set_path(&format!("/r/{}/", page.parent_community()?));
             destination.set_query(None);

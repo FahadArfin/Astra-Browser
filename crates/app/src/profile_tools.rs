@@ -9,6 +9,10 @@ pub(super) struct Request {
     pub(super) generation: Option<u64>,
 }
 
+fn open_in_profile_tab(window: u64) -> Rc<dyn Fn(&'static str)> {
+    Rc::new(move |url| queue(Msg::DroppedLink(window, url.into())))
+}
+
 impl App {
     pub(super) fn request_profile_tool(
         &mut self,
@@ -17,7 +21,12 @@ impl App {
     ) -> Result<(), String> {
         let hwnd = self.frames[&window].hwnd;
         if action == Action::Extensions && !self.extensions {
-            extension_ui::disabled(hwnd, &self.state.inventory, post());
+            extension_ui::disabled(
+                hwnd,
+                &self.state.inventory,
+                post(),
+                open_in_profile_tab(window),
+            );
             return Ok(());
         }
         if self.profile_tool.is_some() {
@@ -108,7 +117,13 @@ impl App {
                 let _keep_alive = &temporary;
                 queue(Msg::Exec(task));
             });
-            extension_ui::show(frame.hwnd, core, &self.state.inventory, dispatch);
+            extension_ui::show(
+                frame.hwnd,
+                core,
+                &self.state.inventory,
+                dispatch,
+                open_in_profile_tab(wid),
+            );
         }
     }
 }

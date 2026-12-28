@@ -5,9 +5,11 @@ use engine::DocumentStamp;
 use model::PageTheme;
 use ui::dialog;
 use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2;
-use webview2_com::{CallDevToolsProtocolMethodCompletedHandler, NavigationStartingEventHandler};
+use webview2_com::{
+    take_pwstr, CallDevToolsProtocolMethodCompletedHandler, NavigationStartingEventHandler,
+};
 use windows::core::BOOL;
-use windows::core::{w, PCWSTR};
+use windows::core::{w, PCWSTR, PWSTR};
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::IsWindow;
 
@@ -55,10 +57,18 @@ pub(super) struct Override(Rc<State>);
 
 struct State {
     listener: RefCell<Option<NavigationListener>>,
+    site: RefCell<Option<Rc<str>>>,
     applied: Cell<Scheme>,
     pending: Cell<bool>,
     reset: Cell<bool>,
     hwnd: Cell<HWND>,
+}
+
+#[derive(Clone)]
+struct Selection {
+    scheme: Scheme,
+    document: DocumentStamp,
+    site: Option<Rc<str>>,
 }
 
 struct NavigationListener {
@@ -76,6 +86,7 @@ impl Override {
     fn new(hwnd: HWND) -> Self {
         Self(Rc::new(State {
             listener: RefCell::new(None),
+            site: RefCell::new(None),
             applied: Cell::new(Scheme::Profile),
             pending: Cell::new(false),
             reset: Cell::new(false),
@@ -100,6 +111,16 @@ impl State {
             }
             let mut canceled = BOOL::default();
             if unsafe { args.Cancel(&mut canceled) }.is_ok() && !canceled.as_bool() {
+                if !state.pending.get()
+                    && state.site.borrow().as_deref().is_some_and(|site| {
+                        let mut uri = PWSTR::null();
+                        let read = unsafe { args.Uri(&mut uri) };
+                        let uri = take_pwstr(uri);
+                        read.is_ok() && model::navigation::origin(&uri) == site
+                    })
+                {
+                    return Ok(());
+                }
                 state.reset.set(true);
                 if !state.pending.get() {
                     state.queue_reset();
@@ -124,13 +145,14 @@ impl State {
                     && state.reset.replace(false)
                     && state.applied.get() != Scheme::Profile
                 {
-                    state.apply(Scheme::Profile, None);
+                    drop(state.site.take());
+                    state.apply(None);
                 }
             }
         })));
     }
 
-    fn apply(self: &Rc<Self>, choice: Scheme, document: Option<DocumentStamp>) {
+    fn apply(self: &Rc<Self>, selection: Option<Selection>) {
         let Some(core) = self
             .listener
             .borrow()
@@ -139,6 +161,9 @@ impl State {
         else {
             return;
         };
+        let choice = selection
+            .as_ref()
+            .map_or(Scheme::Profile, |selection| selection.scheme);
         let current = self.applied.get();
         // Clear the existing override before switching between independent
         // CDP controls. Each completed step leaves a known appearance.
@@ -150,7 +175,7 @@ impl State {
         let (method, parameters) = scheme.command(current);
         self.pending.set(true);
         let weak = Rc::downgrade(self);
-        let stamp = document.clone();
+        let requested = selection.clone();
         let completed =
             CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |status, body| {
                 if let Some(state) = weak.upgrade() {
@@ -160,14 +185,14 @@ impl State {
                                 .as_object()
                                 .is_some_and(|result| !result.contains_key("error"))
                         });
-                    state.finish(scheme, choice, success, stamp);
+                    state.finish(scheme, choice, success, requested);
                 }
                 Ok(())
             }));
         // WebView2 CDP calls can complete out of order. Start a reset only
         // after the user's in-flight selection completes.
         if unsafe { core.CallDevToolsProtocolMethod(method, parameters, &completed) }.is_err() {
-            self.finish(scheme, choice, false, document);
+            self.finish(scheme, choice, false, selection);
         }
     }
 
@@ -176,29 +201,37 @@ impl State {
         scheme: Scheme,
         choice: Scheme,
         success: bool,
-        document: Option<DocumentStamp>,
+        selection: Option<Selection>,
     ) {
         self.pending.set(false);
         if success {
             self.applied.set(scheme);
-            if scheme != choice
-                && !self.reset.get()
-                && document.as_ref().is_some_and(DocumentStamp::is_current)
-            {
-                self.apply(choice, document);
-                return;
+            if scheme == choice {
+                *self.site.borrow_mut() = selection.and_then(|selection| selection.site);
+            } else {
+                drop(self.site.take());
+                if !self.reset.get()
+                    && selection
+                        .as_ref()
+                        .is_some_and(|selection| selection.document.is_current())
+                {
+                    self.apply(selection);
+                    return;
+                }
             }
         } else {
             let weak = Rc::downgrade(self);
             queue(Msg::Exec(Box::new(move || {
                 if let Some(state) = weak.upgrade() {
                     let hwnd = state.hwnd.get();
-                    if document.as_ref().is_none_or(DocumentStamp::is_current)
+                    if selection
+                        .as_ref()
+                        .is_none_or(|selection| selection.document.is_current())
                         && unsafe { IsWindow(hwnd) } != 0
                     {
                         let text = if scheme == Scheme::AutoDark {
                             "WebView2 could not enable automatic darkening. The profile appearance is active."
-                        } else if document.is_some() {
+                        } else if selection.is_some() {
                             "WebView2 could not apply the selected appearance."
                         } else {
                             "WebView2 could not restore the profile appearance. Choose Use profile default or close the tab to clear the override."
@@ -234,21 +267,25 @@ impl App {
             if existing.0.pending.get() || existing.0.reset.get() {
                 return;
             }
-            existing.0.applied.get()
+            (existing.0.applied.get(), existing.0.site.borrow().is_some())
         } else {
-            Scheme::Profile
+            (Scheme::Profile, false)
         };
         let choices = [
-            ("Use profile default", Scheme::Profile),
-            ("Prefer light on this page", Scheme::Light),
-            ("Prefer dark on this page", Scheme::Dark),
+            ("Use profile default", (Scheme::Profile, false)),
+            ("Prefer light on this page", (Scheme::Light, false)),
+            ("Prefer dark on this page", (Scheme::Dark, false)),
             (
                 "Automatically darken this page (experimental)",
-                Scheme::AutoDark,
+                (Scheme::AutoDark, false),
+            ),
+            (
+                "Automatically darken this site in this tab (experimental)",
+                (Scheme::AutoDark, true),
             ),
         ];
-        let labels = choices.map(|(label, scheme)| {
-            if scheme == current {
+        let labels = choices.map(|(label, choice)| {
+            if choice == current {
                 format!("{label} (current)")
             } else {
                 label.to_owned()
@@ -257,8 +294,8 @@ impl App {
         let Some(index) = dialog::pick(hwnd, TITLE, &labels) else {
             return;
         };
-        let choice = choices[index].1;
-        if choice == current {
+        let (scheme, keep_on_site) = choices[index].1;
+        if (scheme, keep_on_site) == current {
             return;
         }
         if !document.is_current() {
@@ -269,9 +306,25 @@ impl App {
             );
             return;
         }
+        let site = if keep_on_site {
+            let mut source = PWSTR::null();
+            let read = unsafe { live.view.core.Source(&mut source) };
+            let origin = model::navigation::origin(&take_pwstr(source));
+            if read.is_err() || origin.is_empty() {
+                dialog::info(hwnd, TITLE, "Astra could not identify the current website.");
+                return;
+            }
+            Some(Rc::from(origin))
+        } else {
+            None
+        };
         let appearance = live
             .page_appearance
             .get_or_insert_with(|| Override::new(hwnd));
+        if scheme == current.0 {
+            *appearance.0.site.borrow_mut() = site;
+            return;
+        }
         if appearance.0.watch_navigation(&live.view.core).is_err() {
             dialog::info(
                 hwnd,
@@ -281,7 +334,11 @@ impl App {
             return;
         }
         appearance.0.hwnd.set(hwnd);
-        appearance.0.apply(choice, Some(document));
+        appearance.0.apply(Some(Selection {
+            scheme,
+            document,
+            site,
+        }));
     }
 
     pub(super) fn update_page_theme(&self, hwnd: HWND) {

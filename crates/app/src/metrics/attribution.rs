@@ -3,7 +3,7 @@
 use super::Row;
 use std::{
     cell::Cell,
-    collections::{hash_map::Entry, BTreeSet, HashMap},
+    collections::{hash_map::Entry, BTreeMap, HashMap},
     num::NonZeroU32,
     rc::Rc,
     time::{Duration, Instant},
@@ -29,15 +29,29 @@ pub struct Usage {
     pub pids: Vec<u32>,
     pub shared: bool,
     pub working_set_bytes: Option<u64>,
-    pub placement: Placement,
+    pub(crate) placements: Vec<(u32, Placement)>,
 }
 
+impl Usage {
+    /// A cross-process pair belongs to the renderer hosting the child. A
+    /// tab's other renderers must not inherit the same observation.
+    pub fn placement_for(&self, pid: u32) -> Placement {
+        self.placements
+            .binary_search_by_key(&pid, |entry| entry.0)
+            .map(|index| self.placements[index].1)
+            .unwrap_or_default()
+    }
+}
+
+const FRAME_LIMIT: u16 = 16_384;
+
 /// Each embedded frame contributes once, relative to its immediate parent.
+/// All counters together are bounded by FRAME_LIMIT for the entire snapshot.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct Placement {
-    pub separate: usize,
-    pub together: usize,
-    pub unknown: usize,
+    pub separate: u16,
+    pub together: u16,
+    pub unknown: u16,
 }
 
 #[derive(Default)]
@@ -273,7 +287,7 @@ fn collect(infos: ICoreWebView2ProcessExtendedInfoCollection) -> Option<Frames> 
     let mut sites = HashMap::new();
     // Pages control frame counts. Reject partial snapshots on any error or
     // limit, since even one omitted child could conceal a shared renderer.
-    let mut remaining = 16_384usize;
+    let mut remaining = FRAME_LIMIT;
     unsafe {
         let mut count = 0;
         infos.Count(&mut count).ok()?;
@@ -346,33 +360,36 @@ fn collect(infos: ICoreWebView2ProcessExtendedInfoCollection) -> Option<Frames> 
 fn summarize(frames: Frames) -> Option<Summary> {
     // Resolve cross-process children by ID. Count every root, including
     // WebViews absent from the dialog, when determining whether a PID is shared.
-    // One ordered set deduplicates (PID, root) pairs without allocating a
-    // separate tree for each renderer. Adjacent pairs expose shared PIDs.
-    let mut owners = BTreeSet::new();
-    let mut result = HashMap::<u32, Usage>::new();
+    // Keep the counts on each distinct (PID, root) pair. The PID order also
+    // exposes shared renderers and keeps each tab's sparse counts sorted.
+    let mut owners = BTreeMap::<(u32, u32), Placement>::new();
     for (&id, frame) in &frames {
         let (root, _) = frame.resolve(id, &frames, 128)?;
-        owners.insert((frame.pid, root));
-        let usage = result.entry(root).or_default();
+        let placement = owners.entry((frame.pid, root)).or_default();
         if let Some(parent) = frame.parent {
             match frame.cross_site {
                 Some(true) if frames.get(&parent.get())?.pid != frame.pid => {
-                    usage.placement.separate += 1;
+                    placement.separate += 1;
                 }
-                Some(true) => usage.placement.together += 1,
+                Some(true) => placement.together += 1,
                 Some(false) => {}
-                None => usage.placement.unknown += 1,
+                None => placement.unknown += 1,
             }
         }
     }
 
     drop(frames);
+    let mut result = Summary::new();
     let mut owners = owners.into_iter().peekable();
     let mut previous = None;
-    while let Some((pid, root)) = owners.next() {
-        let usage = result.get_mut(&root)?;
+    while let Some(((pid, root), placement)) = owners.next() {
+        let usage = result.entry(root).or_default();
         usage.pids.push(pid);
-        usage.shared |= previous == Some(pid) || owners.peek().is_some_and(|next| next.0 == pid);
+        if placement != Placement::default() {
+            usage.placements.push((pid, placement));
+        }
+        usage.shared |=
+            previous == Some(pid) || owners.peek().is_some_and(|((next, _), _)| *next == pid);
         previous = Some(pid);
     }
     Some(result)
@@ -460,13 +477,21 @@ mod tests {
         }
         let usage = attribute(&frames, &counters(), &counters()).unwrap();
         assert_eq!(
-            usage[&1].placement,
+            usage[&1].placement_for(20),
             Placement {
                 separate: 1,
                 together: 1,
-                unknown: 1,
+                unknown: 0,
             }
         );
+        assert_eq!(
+            usage[&1].placement_for(10),
+            Placement {
+                unknown: 1,
+                ..Placement::default()
+            }
+        );
+        assert_eq!(usage[&1].placement_for(30), Placement::default());
         let mut recycled = counters();
         recycled.get_mut(&20).unwrap().start = 2;
         assert!(attribute(&frames, &counters(), &recycled)
@@ -494,12 +519,15 @@ mod tests {
     fn sharing_a_subframe_process_suppresses_both_totals() {
         let frames = Frames::from([
             (1, frame(20, None)),
-            (2, frame(10, Some(1))),
+            (2, Frame::new(10, Some(1), Some(true))),
             (3, frame(10, None)),
         ]);
         let usage = attribute(&frames, &counters(), &counters()).unwrap();
         assert_eq!(usage[&1].pids, [10, 20]);
         assert_eq!(usage[&3].pids, [10]);
+        assert_eq!(usage[&1].placement_for(10).separate, 1);
+        assert_eq!(usage[&1].placement_for(20), Placement::default());
+        assert_eq!(usage[&3].placement_for(10), Placement::default());
         for root in [1, 3] {
             assert!(usage[&root].shared);
             assert_eq!(usage[&root].working_set_bytes, None);

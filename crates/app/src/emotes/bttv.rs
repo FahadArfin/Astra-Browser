@@ -1,7 +1,7 @@
 use std::fmt;
 
 use serde::{
-    de::{IgnoredAny, MapAccess, SeqAccess, Visitor},
+    de::{DeserializeSeed, Error, IgnoredAny, MapAccess, SeqAccess, Visitor},
     Deserialize, Deserializer,
 };
 use serde_json::value::RawValue;
@@ -38,14 +38,6 @@ pub(super) fn shared_channel_codes(response: &[u8]) -> serde_json::Result<Vec<St
     read_channel(response, Scope::Shared)
 }
 
-#[derive(Deserialize)]
-struct Channel<'a> {
-    #[serde(borrow, rename = "channelEmotes")]
-    owned: Option<&'a RawValue>,
-    #[serde(borrow, rename = "sharedEmotes")]
-    shared: Option<&'a RawValue>,
-}
-
 enum Scope {
     Both,
     Owned,
@@ -53,25 +45,75 @@ enum Scope {
 }
 
 fn read_channel(response: &[u8], scope: Scope) -> serde_json::Result<Vec<String>> {
-    let Channel { owned, shared } = serde_json::from_slice(response)?;
-    // Borrow both lists to apply the combined record limit in owned-first order,
-    // even when the provider sends the shared list first.
-    let lists = match scope {
-        Scope::Both => [owned, shared],
-        Scope::Owned => [owned, None],
-        Scope::Shared => [shared, None],
-    };
-    let mut codes = Vec::new();
-    let mut remaining = MAX_RECORDS;
-    for list in lists.into_iter().flatten() {
-        if remaining == 0 {
-            break;
-        }
-        if list.get().starts_with('[') {
-            remaining = read_list(list.get().as_bytes(), &mut codes, remaining)?;
-        }
-    }
+    let mut json = serde_json::Deserializer::from_slice(response);
+    let codes = json.deserialize_map(ChannelList(scope))?;
+    json.end()?;
     Ok(codes)
+}
+
+#[derive(Deserialize)]
+#[serde(field_identifier, rename_all = "camelCase")]
+enum ChannelField {
+    ChannelEmotes,
+    SharedEmotes,
+    #[serde(other)]
+    Other,
+}
+
+struct ChannelList(Scope);
+
+impl<'de> Visitor<'de> for ChannelList {
+    type Value = Vec<String>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a BetterTTV channel response")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Vec<String>, A::Error> {
+        let mut codes = Vec::new();
+        let mut remaining = MAX_RECORDS;
+        let mut seen_owned = false;
+        let mut seen_shared = false;
+        let mut deferred_shared: Option<&RawValue> = None;
+
+        while let Some(field) = map.next_key()? {
+            let read_now = match field {
+                ChannelField::ChannelEmotes => {
+                    if std::mem::replace(&mut seen_owned, true) {
+                        return Err(A::Error::duplicate_field("channelEmotes"));
+                    }
+                    matches!(self.0, Scope::Owned | Scope::Both)
+                }
+                ChannelField::SharedEmotes => {
+                    if std::mem::replace(&mut seen_shared, true) {
+                        return Err(A::Error::duplicate_field("sharedEmotes"));
+                    }
+                    if matches!(self.0, Scope::Both) && !seen_owned {
+                        // The combined scope budgets records in owned-first order.
+                        deferred_shared = map.next_value()?;
+                        continue;
+                    }
+                    matches!(self.0, Scope::Shared | Scope::Both)
+                }
+                ChannelField::Other => false,
+            };
+            if read_now && remaining > 0 {
+                remaining = map.next_value_seed(CodeList {
+                    codes: &mut codes,
+                    remaining,
+                })?;
+            } else {
+                map.next_value::<IgnoredAny>()?;
+            }
+        }
+
+        if let Some(list) =
+            deferred_shared.filter(|list| remaining > 0 && list.get().starts_with('['))
+        {
+            read_list(list.get().as_bytes(), &mut codes, remaining).map_err(A::Error::custom)?;
+        }
+        Ok(codes)
+    }
 }
 
 fn read_list(
@@ -88,6 +130,14 @@ fn read_list(
 struct CodeList<'a> {
     codes: &'a mut Vec<String>,
     remaining: usize,
+}
+
+impl<'de> DeserializeSeed<'de> for CodeList<'_> {
+    type Value = usize;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<usize, D::Error> {
+        deserializer.deserialize_any(self)
+    }
 }
 
 impl<'de> Visitor<'de> for CodeList<'_> {
@@ -109,6 +159,35 @@ impl<'de> Visitor<'de> for CodeList<'_> {
         }
         while seq.next_element::<IgnoredAny>()?.is_some() {}
         Ok(0)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<usize, A::Error> {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(self.remaining)
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<usize, E> {
+        Ok(self.remaining)
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<usize, E> {
+        Ok(self.remaining)
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<usize, E> {
+        Ok(self.remaining)
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<usize, E> {
+        Ok(self.remaining)
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<usize, E> {
+        Ok(self.remaining)
+    }
+
+    fn visit_unit<E>(self) -> Result<usize, E> {
+        Ok(self.remaining)
     }
 }
 
@@ -192,4 +271,37 @@ fn read_code(raw: &RawValue) -> Option<String> {
     }
     let code: String = serde_json::from_str(encoded).ok()?;
     (!code.is_empty() && code.len() <= super::MAX_CODE_BYTES).then_some(code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selects_channel_scope_in_either_field_order() {
+        let owned_first =
+            br#"{"channelEmotes":[{"code":"Owned"}],"sharedEmotes":[{"code":"Shared"}]}"#;
+        let shared_first =
+            br#"{"sharedEmotes":[{"code":"Shared"}],"channelEmotes":[{"code":"Owned"}]}"#;
+
+        for response in [owned_first, shared_first] {
+            assert_eq!(channel_codes(response).unwrap(), ["Owned", "Shared"]);
+            assert_eq!(owned_channel_codes(response).unwrap(), ["Owned"]);
+            assert_eq!(shared_channel_codes(response).unwrap(), ["Shared"]);
+        }
+    }
+
+    #[test]
+    fn deferred_shared_list_obeys_remaining_record_budget() {
+        let response = format!(
+            r#"{{"sharedEmotes":[{{"code":"Shared"}}],"channelEmotes":[{}null]}}"#,
+            "null,".repeat(MAX_RECORDS - 1)
+        );
+
+        assert!(channel_codes(response.as_bytes()).unwrap().is_empty());
+        assert_eq!(
+            shared_channel_codes(response.as_bytes()).unwrap(),
+            ["Shared"]
+        );
+    }
 }

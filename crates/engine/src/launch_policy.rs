@@ -111,7 +111,7 @@ fn restricted(args: &str) -> bool {
         "websecurity",
         "certverifier",
         "crossorigin",
-        "renderercodeintegrity",
+        "codeintegrity",
         "appcontainer",
         "win32klockdown",
         "networkserviceinprocess",
@@ -140,7 +140,16 @@ fn restricted(args: &str) -> bool {
             | "service-sandbox-type"
             | "no-sandbox-and-elevated"
             | "allow-no-sandbox-job"
+            | "allow-sandbox-debugging"
+            | "sandbox-testing-path"
+            | "allow-third-party-modules"
             | "disable-renderer-code-integrity"
+            | "disable-kill-after-bad-ipc"
+            | "disable-ipc-flooding-protection"
+            // Only the runtime should supply child bootstrap channels.
+            | "mojo-platform-channel-handle"
+            | "mojo-named-platform-channel-pipe"
+            | "mojo-pipe-token"
             | "no-zygote"
             | "disable-web-security"
             | "disable-site-isolation-trials"
@@ -295,6 +304,25 @@ mod tests {
                 "--remote-debugging-port={value}"
             )));
         }
+    }
+
+    #[test]
+    fn runtime_controls_child_bootstrap_and_ipc_protections() {
+        for args in [
+            "--lang=en-US --allow-sandbox-debugging",
+            "/SANDBOX-TESTING-PATH=example",
+            "--allow-third-party-modules",
+            "--disable-kill-after-bad-ipc",
+            "--disable-ipc-flooding-protection",
+            "--mojo-platform-channel-handle=42",
+            "-mojo-named-platform-channel-pipe=example",
+            "--mojo-pipe-token=example",
+            "--disable-features=ExampleUI,BrowserCodeIntegrity",
+        ] {
+            assert!(restricted(args), "{args}");
+        }
+        assert!(!restricted(COMPACT_JS));
+        assert!(!restricted("--use-angle=d3d11"));
     }
 
     #[test]

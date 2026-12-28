@@ -273,6 +273,172 @@ struct ChromeState<'a> {
     focus_level: u32,
 }
 
+impl ChromeState<'_> {
+    fn outline(&self, p: Palette, dpi: u32) -> (u32, i32) {
+        let edge = blend(p.edge, p.sub, (self.hover_level)(Action::FocusAddress));
+        let width = if self.focused { px(2, dpi) } else { 1 };
+        (blend(edge, p.accent, self.focus_level), width)
+    }
+}
+
+// Paint the opaque toolbar and its curved address field in a single Direct2D
+// batch. The DC target copies only the bound strip back to the paint DC.
+// Never bind the full client or allocate a swap chain over the WebView.
+mod accelerated {
+    use super::{
+        inset, overlaps, pixels, px, rect, ChromeState, Layout, Palette, RectVisible, HDC, RECT,
+    };
+    use std::{cell::RefCell, time::Instant};
+    use windows::Win32::{
+        Foundation::RECT as Bounds,
+        Graphics::{
+            Direct2D::{Common::*, *},
+            Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+            Gdi::HDC as PaintDc,
+        },
+    };
+
+    struct Surface {
+        brush: ID2D1SolidColorBrush,
+        target: ID2D1DCRenderTarget,
+    }
+
+    enum Cache {
+        Cold,
+        Ready(Surface),
+        Failed(Instant),
+    }
+
+    thread_local! {
+        static CACHE: RefCell<Cache> = const { RefCell::new(Cache::Cold) };
+    }
+
+    pub(super) fn release() {
+        CACHE.with(|cache| {
+            if let Ok(mut slot) = cache.try_borrow_mut() {
+                *slot = Cache::Cold;
+            }
+        });
+    }
+
+    fn color(rgb: u32) -> D2D1_COLOR_F {
+        D2D1_COLOR_F {
+            r: ((rgb >> 16) & 255) as f32 / 255.0,
+            g: ((rgb >> 8) & 255) as f32 / 255.0,
+            b: (rgb & 255) as f32 / 255.0,
+            a: 1.0,
+        }
+    }
+
+    impl Surface {
+        unsafe fn new() -> windows::core::Result<Self> {
+            let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let target = factory.CreateDCRenderTarget(&D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_HARDWARE,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                },
+                // Layout coordinates are already in physical pixels.
+                dpiX: 96.0,
+                dpiY: 96.0,
+                ..Default::default()
+            })?;
+            let brush = target.CreateSolidColorBrush(&color(0), None)?;
+            Ok(Self { brush, target })
+        }
+    }
+
+    pub(super) unsafe fn toolbar(
+        dc: HDC,
+        dirty: RECT,
+        l: &Layout,
+        dpi: u32,
+        p: Palette,
+        state: &ChromeState<'_>,
+    ) -> bool {
+        let bar = l.toolbar;
+        let area = rect(
+            dirty.left.max(bar.left),
+            dirty.top.max(bar.top),
+            dirty.right.min(bar.right),
+            dirty.bottom.min(bar.bottom),
+        );
+        // Leave simple button hovers and oversized surfaces on the GDI path.
+        if area.left >= area.right
+            || area.top >= area.bottom
+            || l.omnibox.right - l.omnibox.left <= 2 * px(2, dpi)
+            || !overlaps(area, l.omnibox)
+            || pixels(area) > 512 * 512
+            || RectVisible(dc, &area) == 0
+        {
+            return false;
+        }
+        let bounds = Bounds {
+            left: area.left,
+            top: area.top,
+            right: area.right,
+            bottom: area.bottom,
+        };
+        let local = |r: RECT| D2D_RECT_F {
+            left: (r.left - area.left) as f32,
+            top: (r.top - area.top) as f32,
+            right: (r.right - area.left) as f32,
+            bottom: (r.bottom - area.top) as f32,
+        };
+        let (focus, width) = state.outline(p, dpi);
+        CACHE.with(|cache| {
+            let Ok(mut slot) = cache.try_borrow_mut() else {
+                return false;
+            };
+            if matches!(&*slot, Cache::Failed(t) if t.elapsed().as_secs() < 30) {
+                return false;
+            }
+            if !matches!(&*slot, Cache::Ready(_)) {
+                let Ok(surface) = Surface::new() else {
+                    *slot = Cache::Failed(Instant::now());
+                    return false;
+                };
+                *slot = Cache::Ready(surface);
+            }
+            let Cache::Ready(Surface { target, brush }) = &*slot else {
+                return false;
+            };
+            if target.BindDC(PaintDc(dc), &bounds).is_err() {
+                *slot = Cache::Failed(Instant::now());
+                return false;
+            }
+            target.BeginDraw();
+            target.Clear(Some(&color(p.surface)));
+            brush.SetColor(&color(p.edge));
+            target.FillRectangle(
+                &local(rect(bar.left, bar.bottom - 1, bar.right, bar.bottom)),
+                brush,
+            );
+            for (r, radius, ink) in [
+                (l.omnibox, 18, focus),
+                (inset(l.omnibox, width, width), 17, p.field),
+            ] {
+                let radius = px(radius, dpi) as f32;
+                brush.SetColor(&color(ink));
+                target.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: local(r),
+                        radiusX: radius,
+                        radiusY: radius,
+                    },
+                    brush,
+                );
+            }
+            if target.EndDraw(None, None).is_err() {
+                *slot = Cache::Failed(Instant::now());
+                return false;
+            }
+            true
+        })
+    }
+}
+
 enum Face {
     Body,
     Strong,
@@ -1002,9 +1168,8 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    fn chrome(&self, l: &Layout, state: &ChromeState<'_>, sparse: bool) {
+    fn chrome(&self, l: &Layout, state: &ChromeState<'_>, sparse: bool, toolbar_ready: bool) {
         let (w, hover, hover_level) = (state.window, state.hover, state.hover_level);
-        let (focused, focus_level) = (state.focused, state.focus_level);
         let p = self.colors;
         let bar = l.toolbar;
         let dirty = self.dirty;
@@ -1043,23 +1208,23 @@ impl<'a> Canvas<'a> {
         // between two independently invalidated controls.
         let visible =
             |r| overlaps(r, self.dirty) && (!sparse || unsafe { RectVisible(self.dc, &r) != 0 });
-        self.fill(bar, p.surface);
-        self.fill(
-            rect(bar.left, bar.bottom - 1, bar.right, bar.bottom),
-            p.edge,
-        );
+        if !toolbar_ready {
+            self.fill(bar, p.surface);
+            self.fill(
+                rect(bar.left, bar.bottom - 1, bar.right, bar.bottom),
+                p.edge,
+            );
+            if visible(l.omnibox) {
+                let (focus, outline) = state.outline(p, self.dpi);
+                self.rounded(l.omnibox, 18, focus);
+                self.rounded(inset(l.omnibox, outline, outline), 17, p.field);
+            }
+        }
         if bar.left > 0 {
             self.fill(
                 rect(bar.left - 1, bar.top, bar.left, l.content.bottom),
                 p.edge,
             );
-        }
-        if visible(l.omnibox) {
-            let edge = blend(p.edge, p.sub, hover_level(Action::FocusAddress));
-            let focus = blend(edge, p.accent, focus_level);
-            let outline = if focused { self.d(2) } else { 1 };
-            self.rounded(l.omnibox, 18, focus);
-            self.rounded(inset(l.omnibox, outline, outline), 17, p.field);
         }
         if let (Some(headers), Some(second)) = (l.headers, w.split) {
             for (bounds, id) in headers.into_iter().zip([w.active, second]) {
@@ -1327,6 +1492,16 @@ pub unsafe fn paint(
     let mut ps = PAINTSTRUCT::default();
     let target = BeginPaint(hwnd, &mut ps);
     let dirty = ps.rcPaint;
+    // A second hardware target for native controls is useful in Performance
+    // mode. Keep its device allocations out of the lightweight player.
+    let streaming = s.lean_streaming
+        || w.active_tab()
+            .is_some_and(|tab| tab.url.starts_with(model::player::ROOT));
+    let accelerate =
+        !streaming && l.chrome_count != 0 && s.mode.eq_ignore_ascii_case("Performance");
+    if !accelerate {
+        accelerated::release();
+    }
     if !target.is_null() && dirty.left < dirty.right && dirty.top < dirty.bottom {
         // WS_CLIPCHILDREN applies to the target, not to a memory DC. Skip
         // entirely occluded panes before resolving fonts, theme or tab state.
@@ -1340,7 +1515,7 @@ pub unsafe fn paint(
         }
         // rcPaint is only a bounding box. Check complexity once per
         // WM_PAINT, before any temporary region clips are installed.
-        let complex = (s.lean_streaming || pixels(dirty) > MAX_COMPLEX_BUFFER_PIXELS)
+        let complex = (streaming || pixels(dirty) > MAX_COMPLEX_BUFFER_PIXELS)
             && GetClipBox(target, &mut RECT::default()) == COMPLEXREGION;
         let buffer_limit = if complex {
             MAX_COMPLEX_BUFFER_PIXELS
@@ -1373,7 +1548,15 @@ pub unsafe fn paint(
             text: RefCell::new([0; 512]),
             buffer_dc: OnceCell::new(),
         };
-        let draw = |dc: HDC, dirty: RECT, layer: Layer| {
+        let chrome = ChromeState {
+            window: w,
+            hover,
+            hover_level: &hover_level,
+            private,
+            focused,
+            focus_level,
+        };
+        let draw = |dc: HDC, dirty: RECT, layer: Layer, toolbar_ready: bool| {
             let Some(canvas) = Canvas::new(dc, dpi, p, &resources, dirty) else {
                 return false;
             };
@@ -1384,18 +1567,7 @@ pub unsafe fn paint(
                 return false;
             }
             if let Layer::Chrome = layer {
-                canvas.chrome(
-                    l,
-                    &ChromeState {
-                        window: w,
-                        hover,
-                        hover_level: &hover_level,
-                        private,
-                        focused,
-                        focus_level,
-                    },
-                    complex && dc == target,
-                );
+                canvas.chrome(l, &chrome, complex && dc == target, toolbar_ready);
                 if l.chrome_count != 0 && l.controls.iter().any(|&(r, _)| overlaps(r, dirty)) {
                     canvas.caption_controls(l, caption_hover, caption_pressed, IsZoomed(hwnd) != 0);
                 }
@@ -1467,11 +1639,16 @@ pub unsafe fn paint(
             // Lean streaming uses the redirected window surface directly
             // for browser controls, including small hover animations. This
             // avoids a compatible DC, a scratch bitmap and the final blit.
-            if s.lean_streaming && matches!(part, Layer::Chrome) {
-                draw(target, region, part);
+            let controls = matches!(part, Layer::Chrome);
+            let toolbar_ready = controls
+                && accelerate
+                && !p.high
+                && accelerated::toolbar(target, region, l, dpi, p, &chrome);
+            if toolbar_ready || (streaming && controls) {
+                draw(target, region, part, toolbar_ready);
             } else {
                 present_region(target, region, &resources, buffer_limit, &|dc, r| {
-                    draw(dc, r, part)
+                    draw(dc, r, part, false)
                 });
             }
         }

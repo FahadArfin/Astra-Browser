@@ -45,6 +45,10 @@ enum Target {
         prompt: &'static str,
         build_url: fn(&str) -> Option<String>,
     },
+    PublicSet {
+        prompt: &'static str,
+        build_url: fn(&str) -> Option<String>,
+    },
 }
 
 struct Catalog {
@@ -81,6 +85,14 @@ static CATALOGS: &[Catalog] = &[
             build_url: seventv::channel_endpoint,
         },
         decode: seventv::channel_codes,
+    },
+    Catalog {
+        label: "7TV · Public emote set",
+        target: Target::PublicSet {
+            prompt: "Enter the public 7TV emote-set ID.",
+            build_url: seventv::set_endpoint,
+        },
+        decode: seventv::codes,
     },
     Catalog {
         label: "BetterTTV · Channel by Twitch ID",
@@ -133,7 +145,19 @@ pub(crate) fn open(owner: HWND) {
             (*endpoint).to_owned(),
             "The provider receives your network IP address.",
         ),
-        Target::Channel { prompt, build_url } => {
+        target @ (Target::Channel { prompt, build_url }
+        | Target::PublicSet { prompt, build_url }) => {
+            let (invalid, disclosure) = if matches!(target, Target::PublicSet { .. }) {
+                (
+                    "Invalid emote-set identifier",
+                    "The provider receives your network IP address and the requested emote-set identifier.",
+                )
+            } else {
+                (
+                    "Invalid channel identifier",
+                    "The provider receives your network IP address and the requested channel identifier.",
+                )
+            };
             let endpoint = loop {
                 let Some(input) = dialog::ask(owner, catalog.label, prompt, "") else {
                     return;
@@ -141,13 +165,13 @@ pub(crate) fn open(owner: HWND) {
                 if let Some(endpoint) = build_url(input.trim()) {
                     break endpoint;
                 }
-                dialog::info(owner, "Invalid channel identifier", prompt);
+                dialog::info(owner, invalid, prompt);
             };
             let identifier = endpoint.rsplit_once('/').map_or("", |(_, id)| id);
             (
                 format!("{} · {identifier}", catalog.label),
                 endpoint,
-                "The provider receives your network IP address and the requested channel identifier.",
+                disclosure,
             )
         }
     };

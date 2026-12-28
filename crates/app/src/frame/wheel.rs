@@ -68,6 +68,32 @@ impl Wheel {
     }
 }
 
+fn has_cycle_destination(view: &Snapshot) -> bool {
+    let active = view.window.active;
+    let mut tabs = view.tab_order.iter().filter(|tab| tab.in_workspace);
+    let Some(first) = tabs.next() else {
+        return false;
+    };
+    let Some(group) = first.group.filter(|id| {
+        view.window
+            .groups
+            .iter()
+            .any(|group| group.id == *id && group.collapsed)
+    }) else {
+        return first.id != active || tabs.next().is_some();
+    };
+    // A workspace containing only one collapsed group displays its active
+    // member. Cycling it would only sync the browser and refocus its WebView.
+    let mut active_is_member = first.id == active;
+    for tab in tabs {
+        if tab.group != Some(group) {
+            return true;
+        }
+        active_is_member |= tab.id == active;
+    }
+    !active_is_member
+}
+
 // A fast wheel can deliver several detents in one packet. Resolve just the
 // destination so that intermediate tabs never resume or acquire controllers.
 // Snapshot.window contains only the current page, so mirror Window::visible
@@ -193,8 +219,11 @@ pub(super) unsafe fn handle(
     let action = match steps {
         0 => None,
         _ if view.tab_order.len() < 2 => None,
-        1 => Some(Action::NextTab),
-        -1 => Some(Action::PrevTab),
+        1 | -1 => has_cycle_destination(view).then_some(if steps == 1 {
+            Action::NextTab
+        } else {
+            Action::PrevTab
+        }),
         _ => destination(view, steps).map(Action::Select),
     };
     if let Some(action) = action {
