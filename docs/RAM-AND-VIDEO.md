@@ -2,15 +2,19 @@
 
 Astra uses a native Rust window and WebView2 Evergreen for web content. An empty start page can avoid launching a renderer. Opening a site starts a [browser process group](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/process-model) with a browser broker, renderer processes, GPU services and utility processes. Site isolation can put frames from one page in different processes. One tab does not imply one renderer.
 
-## Astra 0.1.19 and WebRust2 MSE 0.1.8
+## Astra 0.1.20 and WebRust2 MSE 0.1.8
+
+With the [0.1.20 portable package](https://github.com/FahadArfin/Astra-Browser/releases/tag/v0.1.20), two small loopback pages used 99.1 MiB of private resident memory across the entire browser job. After unloading the first and putting the other to sleep, Astra and six WebView2 processes still used 88.7 MiB. Unloading that final page left the native shell at 3.4 MiB. Both links remained in the tab strip. Selecting either reloaded it once. This measures an idle tab cleanup, outside video playback.
+
+### Starting a separate player
 
 For the lowest overhead when opening a public video in Astra, start with a blank tab, press **Ctrl+Shift+F9** and enter the link. This path starts Servo directly. The separate-window command keeps a loaded browser page in memory until you unload or close it. The optional **Move video to WebRust2 and unload tab** command combines both steps after confirmation and a foreground player check. Keep it open if you need its chat or other controls. One isolated check saw all six WebView2 subprocesses exit after unloading the sole source page while the Servo player continued running.
 
-### Short playback samples on a Radeon RX 9070 XT
+### Short playback samples with the pinned 0.1.8 player on a Radeon RX 9070 XT
 
 These are medians over the measured playback window for the standalone player tree. Each row represents one short run. The Astra user interface and any other browser windows are outside these figures.
 
-| Public player | Stream | Private resident RAM | Private commit | Dedicated GPU | Shared GPU | Dropped frames |
+| Public player | Stream | Private resident RAM | Private commit | Dedicated GPU | Shared GPU | Sink drops |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | YouTube | 720p AV1 | 177.3 MiB | 475.2 MiB | 273.5 MiB | 6.8 MiB | 0 |
 | Twitch | 1080p H.264 | 297.2 MiB | 557.3 MiB | 247.5 MiB | 13.8 MiB | 0 |

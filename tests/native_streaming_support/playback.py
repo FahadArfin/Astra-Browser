@@ -26,6 +26,7 @@ NETWORK_BUFFER_COUNTERS = (
     "skippedMediaReplays", "skippedMediaReplayBytes",
 )
 APPEND_MEMORY_COUNTERS = ("retainedBytes", "peakRetainedBytes", "limitBytes", "rejectedAppends")
+NATIVE_FRAME_COUNTERS = ("published", "acquired", "repeated", "hostPaints")
 BLOCKED_REASONS = ("ad", "consent", "error", "gate", "dialog")
 SUSTAINED_BUFFER_OUTPUT = "sustained_buffer_output"
 HEAP_OPTIMIZATION_MIN_ELAPSED_MS = 8000
@@ -39,6 +40,15 @@ def number(value):
 
 def count(value):
     return number(value) if type(value) is int else None
+
+
+def native_frame_counts(counters):
+    if not isinstance(counters, dict):
+        return None
+    counts = {key: counters.get(key) for key in NATIVE_FRAME_COUNTERS}
+    if any(type(value) is not int or not 0 <= value < 2**64 for value in counts.values()):
+        return None
+    return counts
 
 
 def flag(value):
@@ -118,6 +128,9 @@ def normalize(row, gecko, observed):
     }
     if not gecko and (reason := blocked_reason(row)) is not None:
         result["blocked_reason"] = reason
+    if not gecko and "nativeFrames" in row:
+        # Keep a malformed observation distinguishable from a legacy probe.
+        result["native_frames"] = native_frame_counts(row["nativeFrames"])
     if network_buffers:
         result["network_buffers"] = network_buffers
     append = row.get("appendMemory") if not gecko else None
@@ -131,6 +144,44 @@ def normalize(row, gecko, observed):
                 append_memory["limitBytes"] = None
             result["append_memory"] = append_memory
     return result
+
+
+def native_frame_evidence(window):
+    """Report process counters over a qualified Servo playback window."""
+    observations = [row["native_frames"] for row in window if "native_frames" in row]
+    if not observations:
+        return None
+    evidence = {"scope": "servo_process"}
+    if None in observations:
+        return {**evidence, "status": "invalid_counters", "reason": "Malformed native frame observation"}
+    if len(observations) != len(window):
+        return {
+            **evidence, "status": "invalid_counters",
+            "reason": "Native frame counters were missing in part of the window",
+        }
+
+    intervals = []
+    for before, after in zip(window, window[1:]):
+        start, end = before["elapsed_ms"], after["elapsed_ms"]
+        if end <= start:
+            return {"scope": "servo_process", "status": "invalid_counters", "reason": "Invalid probe interval"}
+        deltas = {
+            key: after["native_frames"][key] - before["native_frames"][key]
+            for key in NATIVE_FRAME_COUNTERS
+        }
+        if any(delta < 0 for delta in deltas.values()):
+            return {**evidence, "status": "invalid_counters", "reason": "Native frame counters decreased"}
+        # Paints, first locks, and subsequent locks are independent events.
+        # Even a first lock of a published generation is upstream of display.
+        intervals.append({
+            "start_elapsed_ms": start,
+            "end_elapsed_ms": end,
+            "delta": deltas,
+            "observed_per_second": {
+                key: round(delta * 1000 / (end - start), 2) for key, delta in deltas.items()
+            },
+        })
+    return {**evidence, "status": "observed", "intervals": intervals}
 
 
 def buffer_evidence(windows, counters):
@@ -472,7 +523,7 @@ class Probe:
                 continue
             if any(row["droppedVideoFrames"] > row["totalVideoFrames"] for row in window):
                 continue
-            result = verify_playback(window)
+            result = verify_playback(window, servo=not self.gecko)
             if result["status"] == "video_progress_observed":
                 if self.gecko:
                     return {**result, "scope": scope}
@@ -485,17 +536,27 @@ class Probe:
                     native_windows = [window]
         playback = playback or time_only or {
             "status": "inconclusive", "scope": scope, "samples": self.rows,
-            "reason": "No four consecutive observations proved sustained time and presented frames",
+            "reason": (
+                "No four consecutive observations proved sustained time and presented frames" if self.gecko
+                else "No four consecutive observations proved sustained time and advancing sink frame counters"
+            ),
         }
         if not self.gecko:
             playback["diagnostic_samples"] = self.rows
+            if native_windows:
+                if (frame_evidence := native_frame_evidence(native_windows[0])) is not None:
+                    playback["native_frames"] = frame_evidence
+            elif any("native_frames" in row for row in self.rows):
+                playback["native_frames"] = {
+                    "scope": "servo_process", "status": "no_qualified_playback_window",
+                }
             if blocked_counts:
                 playback["blocked_sample_counts"] = dict(blocked_counts)
             if self.rows and last_blocked == len(self.rows) - 1:
                 playback["reason"] = "Playback was blocked at the final observation"
                 playback["terminal_blocked_reason"] = self.rows[-1].get("blocked_reason")
             # These GStreamer pad counters are process-wide. Other video in the
-            # Servo process can contribute, and presented frame counts are separate.
+            # Servo process can contribute. Sink counts and native frame events are separate.
             playback["native_d3d11"] = {
                 "scope": "servo_process",
                 "decode": buffer_evidence(native_windows, D3D11_DECODER_COUNTERS),

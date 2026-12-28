@@ -60,7 +60,7 @@ def runtime(kind="window", **overrides):
     }
 
 
-def playing_sample(index, counters):
+def playing_sample(index, counters, **probe_fields):
     return normalize({
         "event": "sample",
         "elapsedMs": index * 1000,
@@ -73,6 +73,7 @@ def playing_sample(index, counters):
             "readyState": 4, "width": 1280, "height": 720, "currentTime": index,
             "totalVideoFrames": index * 30, "droppedVideoFrames": 0,
         },
+        **probe_fields,
     }, False, index)
 
 
@@ -82,6 +83,9 @@ class PlaybackExperimentTests(unittest.TestCase):
         probe.rows = [playing_sample(index, {}) for index in range(1, 5)]
         result = probe.result()
         self.assertEqual(result["status"], "video_progress_observed")
+        self.assertEqual(result["servo_sink_non_dropped_frames_per_second"], 30)
+        self.assertNotIn("approx_presented_fps", result)
+        self.assertNotIn("native_frames", result)
         self.assertNotIn("angle_direct", result["native_d3d11"])
         probe.angle_direct = True
         self.assertEqual(probe.result()["native_d3d11"]["angle_direct"]["status"],
@@ -158,6 +162,89 @@ class PlaybackExperimentTests(unittest.TestCase):
             with self.subTest(changes=changes):
                 event = self.read_heap_optimization({**HEAP_OPTIMIZATION, **changes})
                 self.assertFalse(heap_optimization_observed(event))
+
+
+class NativeFrameCounterTests(unittest.TestCase):
+    def test_only_complete_u64_observations_are_normalized(self):
+        counters = {"published": 2**64 - 1, "acquired": 0, "repeated": 4, "hostPaints": 8}
+        row = {"event": "sample", "nativeFrames": {**counters, "url": "https://example.test/private"}}
+        self.assertEqual(normalize(row, False, 0)["native_frames"], counters)
+        self.assertNotIn("native_frames", normalize(row, True, 0))
+        self.assertNotIn("native_frames", normalize({"event": "sample"}, False, 0))
+        for invalid in (
+            None, [], {"published": 1, "acquired": 1, "repeated": 0},
+            {**counters, "published": 2**64}, {**counters, "acquired": True},
+            {**counters, "repeated": 0.0}, {**counters, "hostPaints": -1},
+        ):
+            with self.subTest(invalid=invalid):
+                self.assertIsNone(normalize({**row, "nativeFrames": invalid}, False, 0)["native_frames"])
+
+    def test_reports_independent_interval_rates_using_the_probe_clock(self):
+        probe = Probe(None, gecko=False)
+        # The malformed pre-roll falls outside the selected playback window.
+        probe.rows = [playing_sample(0, {}, nativeFrames=None)] + [
+            playing_sample(index, {}, elapsedMs=stamp, nativeFrames={
+                "published": published, "acquired": acquired, "repeated": repeated, "hostPaints": paints,
+            })
+            for index, (stamp, published, acquired, repeated, paints) in enumerate((
+                (1000, 100, 90, 3, 120), (1800, 124, 106, 3, 160),
+                (2800, 124, 106, 13, 210), (4300, 154, 130, 16, 270),
+            ), 1)
+        ]
+        result = probe.result()
+        self.assertEqual(result["status"], "video_progress_observed")
+        self.assertEqual(result["servo_sink_non_dropped_frames_per_second"], 27.27)
+        self.assertEqual(result["native_frames"], {
+            "scope": "servo_process", "status": "observed",
+            "intervals": [
+                {
+                    "start_elapsed_ms": 1000, "end_elapsed_ms": 1800,
+                    "delta": {"published": 24, "acquired": 16, "repeated": 0, "hostPaints": 40},
+                    "observed_per_second": {"published": 30, "acquired": 20, "repeated": 0, "hostPaints": 50},
+                },
+                {
+                    "start_elapsed_ms": 1800, "end_elapsed_ms": 2800,
+                    "delta": {"published": 0, "acquired": 0, "repeated": 10, "hostPaints": 50},
+                    "observed_per_second": {"published": 0, "acquired": 0, "repeated": 10, "hostPaints": 50},
+                },
+                {
+                    "start_elapsed_ms": 2800, "end_elapsed_ms": 4300,
+                    "delta": {"published": 30, "acquired": 24, "repeated": 3, "hostPaints": 60},
+                    "observed_per_second": {"published": 20, "acquired": 16, "repeated": 2, "hostPaints": 40},
+                },
+            ],
+        })
+
+    def test_rejects_missing_malformed_and_decreasing_counters_inside_the_window(self):
+        probe = Probe(None, gecko=False)
+        counters = {"published": 100, "acquired": 80, "repeated": 10, "hostPaints": 200}
+        for sample_fields in (
+            {}, {"nativeFrames": None},
+            *({"nativeFrames": {**counters, key: value - 1}} for key, value in counters.items()),
+        ):
+            with self.subTest(sample_fields=sample_fields):
+                probe.rows = [
+                    playing_sample(1, {}, nativeFrames=counters),
+                    playing_sample(2, {}, **sample_fields),
+                    playing_sample(3, {}, nativeFrames=counters),
+                    playing_sample(4, {}, nativeFrames=counters),
+                ]
+                result = probe.result()
+                self.assertEqual(result["status"], "video_progress_observed")
+                self.assertEqual(result["native_frames"]["status"], "invalid_counters")
+                self.assertNotIn("intervals", result["native_frames"])
+
+    def test_gecko_keeps_the_existing_rate(self):
+        probe = Probe(None, gecko=True)
+        probe.rows = [normalize({
+            "elapsed_ms": index * 1000, "width": 1280, "height": 720,
+            "playing": True, "expected_document": True, "has_video": True,
+            "media_time_seconds": index, "total_frames": index * 30, "dropped_frames": 0,
+        }, True, index) for index in range(1, 5)]
+        result = probe.result()
+        self.assertEqual(result["approx_presented_fps"], 30)
+        self.assertNotIn("servo_sink_non_dropped_frames_per_second", result)
+        self.assertNotIn("native_frames", result)
 
 
 class MemorySummaryTests(unittest.TestCase):

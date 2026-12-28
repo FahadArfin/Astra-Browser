@@ -584,6 +584,7 @@ struct WindowObservation {
     bool dialog_seen = false;
     bool frame_created = false;
     bool dialog_created = false;
+    HWND diagnostic_dialog = nullptr;
     HWND startup_error = nullptr;
 };
 
@@ -605,13 +606,13 @@ BOOL CALLBACK inspect_window(HWND window, LPARAM data) {
         }
     } else if (std::wcscmp(window_class, L"#32770") == 0) {
         observation.dialog_created = true;
+        wchar_t title[256]{};
+        GetWindowTextW(window, title, _countof(title));
+        const bool astra_title = std::wcscmp(title, L"Astra Browser") == 0 || std::wcscmp(title, L"Astra") == 0;
+        if (!observation.diagnostic_dialog || astra_title) observation.diagnostic_dialog = window;
         if (visible) {
-            wchar_t title[256]{};
-            GetWindowTextW(window, title, _countof(title));
             observation.dialog_seen = true;
-            if (std::wcscmp(title, L"Astra Browser") == 0 || std::wcscmp(title, L"Astra") == 0) {
-                observation.startup_error = window;
-            }
+            if (astra_title) observation.startup_error = window;
         }
     }
     return TRUE;
@@ -638,48 +639,86 @@ void report_profile_stage(const std::wstring& profile) {
                  static_cast<unsigned>(lock), static_cast<unsigned>(database));
 }
 
+PCWSTR startup_dialog_title(HWND dialog) {
+    wchar_t title[256]{};
+    if (!GetWindowTextW(dialog, title, _countof(title))) return L"unreadable";
+    if (std::wcscmp(title, L"Astra Browser") == 0 || std::wcscmp(title, L"Astra") == 0) return L"astra";
+    if (_wcsicmp(title, L"astra.exe - Application Error") == 0) return L"application-error";
+    if (_wcsicmp(title, L"astra.exe - System Error") == 0) return L"system-error";
+    if (_wcsicmp(title, L"astra.exe - Bad Image") == 0) return L"bad-image";
+    if (_wcsicmp(title, L"astra.exe - Entry Point Not Found") == 0) return L"entry-point-not-found";
+    if (_wcsicmp(title, L"Microsoft Visual C++ Runtime Library") == 0) return L"vc-runtime";
+    return L"other";
+}
+
+PCWSTR startup_dialog_message(HWND dialog, HWND control, DWORD expected_pid) {
+    if (!control || GetParent(control) != dialog) return nullptr;
+    DWORD control_pid = 0;
+    GetWindowThreadProcessId(control, &control_pid);
+    if (control_pid != expected_pid) return nullptr;
+    wchar_t text[512]{};
+    DWORD_PTR length = 0;
+    if (!SendMessageTimeoutW(control, WM_GETTEXT, _countof(text), reinterpret_cast<LPARAM>(text),
+                             SMTO_BLOCK | SMTO_ABORTIFHUNG, 125, &length) ||
+        length == 0 || length >= _countof(text)) return nullptr;
+    text[length] = L'\0';
+    CharLowerBuffW(text, static_cast<DWORD>(length));
+    static constexpr std::pair<PCWSTR, PCWSTR> categories[] = {
+        {L"astra could not protect the native process and token", L"host-object-policy"},
+        {L"astra could not secure native module loading", L"host-loader-policy"},
+        {L"astra could not verify its windows launch token", L"host-launch-token"},
+        {L"unable to set the astra application identity", L"app-identity"},
+        {L"could not register the browser frame", L"frame-registration"},
+        {L"cannot access the astra data folder", L"profile-access"},
+        {L"cannot open session lock", L"session-lock-open"},
+        {L"cannot lock profile session", L"session-lock-acquire"},
+        {L"could not open the browser window", L"frame-creation"},
+        {L"webview2 startup failed", L"webview2-startup"},
+        {L"webview2 tab setup failed", L"webview2-tab-setup"},
+        {L"0xc0000022", L"access-denied"},
+        {L"0xc000007b", L"invalid-image"},
+        {L"0xc0000135", L"missing-dependency"},
+        {L"0xc0000139", L"missing-entry-point"},
+        {L"0xc0000142", L"dll-initialization-failed"},
+        {L"0xc0150002", L"side-by-side-configuration"},
+        {L"vcruntime140.dll was not found", L"missing-vc-runtime"},
+        {L"vcruntime140_1.dll was not found", L"missing-vc-runtime"},
+        {L"msvcp140.dll was not found", L"missing-vc-runtime"},
+        {L".dll was not found", L"missing-dependency"},
+        {L"the code execution cannot proceed because", L"missing-dependency"},
+        {L"could not be located in the dynamic link library", L"missing-entry-point"},
+        {L"side-by-side configuration is incorrect", L"side-by-side-configuration"},
+        {L"the application was unable to start correctly", L"application-initialization"},
+    };
+    for (const auto& [phrase, category] : categories) {
+        if (std::wcsstr(text, phrase)) return category;
+    }
+    return L"other";
+}
+
 void report_startup_dialog(HWND dialog, DWORD expected_pid) {
-    // The reviewed Astra detail dialog uses an edit control numbered 100.
-    // Read the message with a bounded wait and log only a fixed category.
     DWORD dialog_pid = 0;
     GetWindowThreadProcessId(dialog, &dialog_pid);
     if (dialog_pid != expected_pid) return;
-    const HWND detail = GetDlgItem(dialog, 100);
-    DWORD detail_pid = 0;
-    if (!detail) {
-        progress(L"DIAG startup dialog unreadable");
-        return;
-    }
-    GetWindowThreadProcessId(detail, &detail_pid);
-    if (detail_pid != expected_pid || !IsChild(dialog, detail)) return;
-    wchar_t text[256]{};
-    DWORD_PTR length = 0;
-    if (!SendMessageTimeoutW(detail, WM_GETTEXT, _countof(text), reinterpret_cast<LPARAM>(text),
-                             SMTO_BLOCK | SMTO_ABORTIFHUNG, 200, &length) ||
-        length == 0 || length >= _countof(text)) {
-        progress(L"DIAG startup dialog unreadable");
-        return;
-    }
-    static constexpr std::pair<PCWSTR, PCWSTR> categories[] = {
-        {L"Astra could not protect the native process and token", L"host-object-policy"},
-        {L"Astra could not secure native module loading", L"host-loader-policy"},
-        {L"Astra could not verify its Windows launch token", L"host-launch-token"},
-        {L"Unable to set the Astra application identity", L"app-identity"},
-        {L"Could not register the browser frame", L"frame-registration"},
-        {L"Cannot access the Astra data folder", L"profile-access"},
-        {L"Cannot open session lock", L"session-lock-open"},
-        {L"Cannot lock profile session", L"session-lock-acquire"},
-        {L"Could not open the browser window", L"frame-creation"},
-        {L"WebView2 startup failed", L"webview2-startup"},
-        {L"WebView2 tab setup failed", L"webview2-tab-setup"},
-    };
-    for (const auto& [prefix, category] : categories) {
-        if (std::wcsncmp(text, prefix, std::wcslen(prefix)) == 0) {
-            std::wprintf(L"DIAG startup dialog %ls\n", category);
-            return;
+    // Astra's detail dialog uses Edit control 100. Windows message boxes use
+    // Static controls. Only inspect direct, same-process controls and publish
+    // fixed categories. Bound both the enumeration and the message time.
+    PCWSTR message = startup_dialog_message(dialog, GetDlgItem(dialog, 100), expected_pid);
+    const ULONGLONG deadline = GetTickCount64() + 500;
+    HWND control = GetWindow(dialog, GW_CHILD);
+    for (unsigned index = 0; control && index < 16 && GetTickCount64() < deadline &&
+         (!message || std::wcscmp(message, L"other") == 0); ++index, control = GetWindow(control, GW_HWNDNEXT)) {
+        wchar_t control_class[16]{};
+        if (!GetClassNameW(control, control_class, _countof(control_class)) ||
+            _wcsicmp(control_class, L"Static") != 0) continue;
+        const LONG_PTR type = GetWindowLongPtrW(control, GWL_STYLE) & SS_TYPEMASK;
+        if (type == SS_ICON || type == SS_BITMAP || type == SS_ENHMETAFILE) continue;
+        if (const PCWSTR category = startup_dialog_message(dialog, control, expected_pid)) {
+            message = category;
         }
     }
-    progress(L"DIAG startup dialog other");
+    std::wprintf(L"DIAG startup dialog title %ls message %ls\n",
+                 startup_dialog_title(dialog), message ? message : L"unreadable");
 }
 
 void report_primary_thread(HANDLE thread, DWORD thread_id, const WindowObservation& window) {
@@ -715,7 +754,8 @@ void report_primary_thread(HANDLE thread, DWORD thread_id, const WindowObservati
         std::wprintf(L"DIAG thread windows frame %u dialog %u\n",
                      static_cast<unsigned>(thread_windows.frame_created), static_cast<unsigned>(thread_windows.dialog_created));
     }
-    const HWND dialog = window.startup_error ? window.startup_error : thread_windows.startup_error;
+    const HWND desktop_dialog = window.startup_error ? window.startup_error : window.diagnostic_dialog;
+    const HWND dialog = desktop_dialog ? desktop_dialog : thread_windows.diagnostic_dialog;
     if (dialog) report_startup_dialog(dialog, window.pid);
 }
 
@@ -1113,6 +1153,9 @@ void run(PCWSTR executable, PCWSTR scratch) {
     report_startup(job, server, window, child, profile);
     if (script_observed) throw Failure{L"wait for complete live runtime job and token evidence", WAIT_TIMEOUT};
     if (server.served) throw Failure{L"wait for the scripted Astra caption", WAIT_TIMEOUT};
+    if (!window.frame_seen && window.dialog_created && !window.dialog_seen) {
+        throw Failure{L"wait for Astra startup with a hidden dialog on the fixture desktop", WAIT_TIMEOUT};
+    }
     if (!window.frame_seen) throw Failure{L"wait for a visible Astra frame on the fixture desktop", WAIT_TIMEOUT};
     throw Failure{L"wait for first fixture HTTP request", WAIT_TIMEOUT};
 }

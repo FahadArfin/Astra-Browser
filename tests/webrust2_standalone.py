@@ -51,7 +51,7 @@ def read_probe(path):
     return rows
 
 
-def verify_playback(samples):
+def verify_playback(samples, *, servo=False):
     result = {"status": "inconclusive", "samples": samples}
     if len(samples) < 2:
         return {**result, "reason": "Two playback observations were unavailable"}
@@ -68,7 +68,8 @@ def verify_playback(samples):
         frames = after["totalVideoFrames"] - before["totalVideoFrames"]
         dropped = after["droppedVideoFrames"] - before["droppedVideoFrames"]
         if elapsed <= 0 or not 0 <= dropped < frames:
-            return {**result, "reason": "Video time or presented frames stopped advancing"}
+            frames_label = "sink frame counters" if servo else "presented frames"
+            return {**result, "reason": f"Video time or {frames_label} stopped advancing"}
     total = last["totalVideoFrames"] - first["totalVideoFrames"]
     dropped = last["droppedVideoFrames"] - first["droppedVideoFrames"]
     playback = {
@@ -89,7 +90,8 @@ def verify_playback(samples):
     ):
         interval = (clock_ms[-1] - clock_ms[0]) / 1000
         playback["probe_interval_seconds"] = interval
-        playback["approx_presented_fps"] = round((total - dropped) / interval, 2)
+        rate_key = "servo_sink_non_dropped_frames_per_second" if servo else "approx_presented_fps"
+        playback[rate_key] = round((total - dropped) / interval, 2)
     return playback
 
 

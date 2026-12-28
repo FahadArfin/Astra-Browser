@@ -60,13 +60,30 @@ function Install-ImeCab {
         # local source only, including when DISM looks for dependencies.
         # https://learn.microsoft.com/windows-hardware/manufacture/desktop/dism-capabilities-package-servicing-command-line-options
         $arguments = "/Online /English /Add-Capability /CapabilityName:Language.Basic~~~ja-JP~0.0.1.0 /Source:`"$scratch`" /LimitAccess /NoRestart /LogPath:`"$log`" /LogLevel:2"
-        $dism = Start-Process -FilePath "$env:SystemRoot\System32\dism.exe" -ArgumentList $arguments `
-            -RedirectStandardOutput $output -RedirectStandardError $errors -WindowStyle Hidden -PassThru
+        # Windows PowerShell can lose the exit code of a redirected
+        # Start-Process child. Keep the original process handle until the
+        # code and both streams have been read. Drain both streams together.
+        $dism = New-Object System.Diagnostics.Process
+        $dism.StartInfo.FileName = "$env:SystemRoot\System32\dism.exe"
+        $dism.StartInfo.Arguments = $arguments
+        $dism.StartInfo.UseShellExecute = $false
+        $dism.StartInfo.CreateNoWindow = $true
+        $dism.StartInfo.WindowStyle = [Diagnostics.ProcessWindowStyle]::Hidden
+        $dism.StartInfo.RedirectStandardOutput = $true
+        $dism.StartInfo.RedirectStandardError = $true
         try {
+            if (-not $dism.Start()) { throw "Could not start servicing $Name." }
+            $readOutput = $dism.StandardOutput.ReadToEndAsync()
+            $readErrors = $dism.StandardError.ReadToEndAsync()
             if (-not $dism.WaitForExit([int]$serviceBudget)) {
                 if (-not $dism.HasExited) { $dism.Kill() }
                 throw "DISM timed out servicing $Name."
             }
+            if (-not ($readOutput.Wait(2000) -and $readErrors.Wait(2000))) {
+                throw "Timed out draining the servicing logs for $Name."
+            }
+            [IO.File]::WriteAllText($output, $readOutput.Result)
+            [IO.File]::WriteAllText($errors, $readErrors.Result)
             if ($dism.ExitCode -eq 3010) { throw "Installing $Name requires restarting the hosted VM." }
             if ($dism.ExitCode -ne 0) { throw "DISM failed servicing $Name (exit $($dism.ExitCode))." }
         } catch {

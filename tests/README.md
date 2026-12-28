@@ -117,6 +117,12 @@ To check playback while moving an Astra window between two extended Windows disp
 python -B tests/video_monitor_move.py --exe dist/astra.exe --out out/monitor-move
 ~~~
 
+To exercise a real WebGL2 game in a second Astra window while video plays, use a desktop at least 1400 × 700 pixels. The check uses the generated clip, the local Night Rail game and trusted arrow keys delivered only to the owned game WebView. It observes game input, score, frame progress and simultaneous D3D11 video decoding. It does not launch or measure a third-party game.
+
+~~~powershell
+python -B tests/video_game_live.py --exe dist/astra.exe --out out/video-game
+~~~
+
 ## WebRust2 video measurements
 
 Run on Windows in separate output directories, one player at a time. Use the regular lightweight control for comparison, then the equivalent --webrust2-player URL with default JavaScript, --compact-js or --memory-saver. The latter two request experimental V8 settings. Check renderer switch counts separately from frame and memory measurements. The standalone command requires the independent WebRust2 Player build, not the Servo launcher.
