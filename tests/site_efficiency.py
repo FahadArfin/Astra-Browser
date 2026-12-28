@@ -464,14 +464,21 @@ def observe_split(job, browser, args, report, fixtures, companion_url):
 
 def start_test_talk(job, frame, initial):
     """Activate only the center of the known paused JSConf test embed."""
-    import ctypes
-    from ctypes import wintypes
-
     if (not initial["requested_page"] or initial.get("state") != "Paused or ended"
             or "Tab muted" not in initial["dialog"].split(" · ")
             or "Philip Roberts" not in initial["dialog"]
             or not initial.get("width") or initial.get("position_seconds") != 0):
         raise RuntimeError("Expected muted test talk at the first frame")
+    click_owned_video(job, frame)
+
+
+def click_owned_video(job, frame):
+    """Post a center click to the one render widget within the owned window."""
+    import ctypes
+    from ctypes import wintypes
+
+    if job.api.pid(frame) != job.process.pid:
+        raise RuntimeError("Player window owner changed")
     enum = runner.define(ctypes.WinDLL("user32"), "EnumChildWindows",
                          [wintypes.HWND, job.api.callback, wintypes.LPARAM])
     widgets = []

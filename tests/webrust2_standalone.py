@@ -15,7 +15,7 @@ import sys
 import time
 
 from isolated_desktop import run_on_desktop
-from site_efficiency import measure, player_runtime, public_url, runner
+from site_efficiency import click_owned_video, measure, player_runtime, public_url, runner
 
 
 HOST = "webrust2-player.exe"
@@ -96,7 +96,7 @@ def owned_frame(job):
 def close_player(job, frame, report):
     if not frame or job.api.pid(frame) != job.process.pid or not job.post_owned(frame, 0x0010):
         return False
-    if not runner.wait_for(lambda: not job.pids(), 5):
+    if not runner.wait_for(lambda: not job.pids(), 12):
         return False
     exit_code = w.DWORD()
     get_exit = runner.define(
@@ -113,6 +113,33 @@ def observe(job, frame, args, probe, report):
     report["window"] = {"class": WINDOW_CLASS, "bounds": job.api.bounds(frame)}
     time.sleep(args.settle)
     before = read_probe(probe)
+    if args.test_talk:
+        def ready():
+            rows = read_probe(probe)
+            if rows and rows[-1]["playing"]:
+                return rows
+            if len(rows) >= 2 and all(
+                not row["playing"] and row["currentTime"] == 0 and row["width"] > 0 and row["totalVideoFrames"] > 0
+                for row in rows[-2:]
+            ):
+                return rows
+            return None
+
+        before = runner.wait_for(ready, 6)
+        if not before:
+            report["initial"] = read_probe(probe)[-2:]
+            raise RuntimeError("Expected a playing video or stationary first frame in the muted YouTube embed")
+    if args.test_talk and not before[-1]["playing"]:
+        click_owned_video(job, frame)
+        report["clicked_play"] = True
+
+        def advancing():
+            rows = read_probe(probe)
+            return rows if rows and rows[-1]["playing"] else None
+
+        before = runner.wait_for(advancing, 5)
+        if not before:
+            raise RuntimeError("The requested YouTube test video did not start")
     report["active"] = measure(job, frame, args.seconds, player_host=HOST)
     after = read_probe(probe)
     if after[:len(before)] != before:
@@ -156,6 +183,8 @@ def run(args, report, desktop):
         }
         probe = profile / "playback.jsonl"
         argv = [str(args.exe), "--muted", "--probe", "--report", str(probe), args.url]
+        if args.standard_js:
+            argv.insert(1, "--standard-js")
         with runner.Job(runner.Windows(), argv, env, desktop=desktop) as job:
             frame = None
             try:
@@ -176,7 +205,11 @@ def main():
     parser.add_argument("--out", type=Path, required=True, help="new evidence directory")
     parser.add_argument("--settle", type=int, default=8, help="seconds to wait after window startup")
     parser.add_argument("--seconds", type=int, default=3, help="seconds to sample the owned job")
+    parser.add_argument("--test-talk", action="store_true", help="Click the fixed JSConf embed if it awaits activation")
+    parser.add_argument("--standard-js", action="store_true", help="Control launch without compact JavaScript")
     args = parser.parse_args()
+    if args.test_talk and args.url != "https://www.youtube.com/watch?v=8aGhZQkoFbQ":
+        parser.error("--test-talk accepts the fixed JSConf URL only")
     args.exe = args.exe.resolve()
     if sys.platform != "win32" or args.exe.name.lower() != HOST or not args.exe.is_file():
         parser.error("use a built webrust2-player.exe on Windows")
@@ -191,6 +224,7 @@ def main():
         "sample_seconds": args.seconds,
         "isolated_desktop": True,
         "muted_requested": True,
+        "compact_js": not args.standard_js,
         "status": "incomplete",
     }
     try:

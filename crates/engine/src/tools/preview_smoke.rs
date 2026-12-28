@@ -45,6 +45,7 @@ fn capture(host: HWND, profile: &std::path::Path) -> Option<Vec<u8>> {
         profile,
         false,
         false,
+        false,
         Rc::new(move |event| {
             let _ = tx.send(event);
         }),
