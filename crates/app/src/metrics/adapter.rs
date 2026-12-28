@@ -72,6 +72,8 @@ pub(crate) fn report() -> String {
                 }
             }
         }
+        // Release the temporary D3D11 device before allocating the combined report.
+        drop(overlays);
         blocks.push(lines.join("\r\n"));
     }
     if blocks.is_empty() {
@@ -150,9 +152,9 @@ fn display(
 ) -> String {
     let extended = output.cast::<IDXGIOutput6>().ok();
     let mut attached = false;
-    let mut line = if let Some(desc) = extended.as_ref().and_then(|o| unsafe { o.GetDesc1() }.ok())
-    {
-        let mut line = display_color(&desc, index);
+    let signal = extended.as_ref().and_then(|o| unsafe { o.GetDesc1() }.ok());
+    let mut line = if let Some(desc) = signal.as_ref() {
+        let mut line = display_color(desc, index);
         attached = desc.AttachedToDesktop.as_bool();
         if attached {
             displays.append(adapter, &desc.DeviceName, &mut line);
@@ -172,7 +174,12 @@ fn display(
         format!("Output {index} • display state unavailable")
     };
     if attached {
-        overlays.append(output, extended.as_ref(), &mut line);
+        overlays.append(
+            output,
+            extended.as_ref(),
+            signal.as_ref().map(|desc| (adapter, desc)),
+            &mut line,
+        );
     } else {
         line.push_str("\r\n    Overlay support • skipped without a confirmed desktop output");
     }

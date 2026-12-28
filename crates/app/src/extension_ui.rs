@@ -550,7 +550,7 @@ impl Manager {
         let Some(folder) = dialog::folder(self.hwnd) else {
             return false;
         };
-        let Some(summary) = review(self.hwnd, &folder) else {
+        let Some(summary) = review(self.hwnd, &folder, None) else {
             return false;
         };
         let prompt = format!(
@@ -611,7 +611,7 @@ impl Manager {
             "View extension details".into(),
             if item.enabled { "Disable" } else { "Enable…" }.into(),
             if password_manager {
-                "Review password manager settings and permissions…"
+                "Compare and review a password manager folder…"
             } else {
                 "Review a local folder independently…"
             }
@@ -642,6 +642,7 @@ impl Manager {
                     );
                     return true;
                 }
+                2 if password_manager => review_folder_for(self.hwnd, Some(&item.id)),
                 2 => review_folder(self.hwnd),
                 3 => {
                     if dialog::confirm(
@@ -734,24 +735,32 @@ fn review_only(hwnd: HWND, inventory: &[String], title: &str, reason: &str) {
 }
 
 fn review_folder(hwnd: HWND) {
+    review_folder_for(hwnd, None);
+}
+
+fn review_folder_for(hwnd: HWND, installed_id: Option<&str>) {
     let Some(folder) = dialog::folder(hwnd) else {
         return;
     };
-    if let Some(summary) = review(hwnd, &folder) {
+    if let Some(summary) = review(hwnd, &folder, installed_id) {
         dialog::report(
             hwnd,
             "Declared permissions and compatibility",
             &format!(
                 "Folder\n{}\n\nThis review reads the selected manifest.json without installing anything. \
-                 It cannot verify that the folder matches an installed copy or report current site grants.\n\n{summary}",
+                 The report describes declared permissions and package metadata.\n\n{summary}",
                 display(&folder.to_string_lossy()),
             ),
         );
     }
 }
 
-fn review(hwnd: HWND, folder: &Path) -> Option<String> {
-    match extensions::review(folder) {
+fn review(hwnd: HWND, folder: &Path, installed_id: Option<&str>) -> Option<String> {
+    let result = match installed_id {
+        Some(id) => extensions::review_against_id(folder, id),
+        None => extensions::review(folder),
+    };
+    match result {
         Ok(summary) => Some(summary),
         Err(error) => {
             dialog::info(hwnd, "Could not review the extension", &error);

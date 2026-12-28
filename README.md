@@ -1,4 +1,4 @@
-# Astra Browser 0.1.10
+# Astra Browser 0.1.11
 
 Astra is a local Windows x64 browser built in Rust. Its frame, address field, tabs, start page, menus, preferences, import wizard and task manager use Win32. Microsoft Edge WebView2 Evergreen renders websites. A new empty window starts without a web renderer.
 
@@ -21,6 +21,18 @@ Open a YouTube video or a Twitch channel or recording, then choose **Tools → L
 
 Press **Ctrl+Shift+K** again to return to the full site. Use this if the provider blocks embedding, the stream requires login or you need chat. Some players require a click to play. The lightweight view uses a local HTTPS document and a normal provider iframe. The site controls ads, playback eligibility, quality and buffering. **Ctrl+Shift+U** opens playback diagnostics. Astra does not extract stream URLs.
 
+## Compact JavaScript
+
+Choose **Tools → Compact JavaScript (experimental)** before loading the first site. If a site is already open, close all windows for that profile and reopen Astra. The checkmark shows your saved choice. **Ctrl+Shift+G** shows what Astra requested for the current session. Turn the option off the same way.
+
+For one launch without changing the saved preference, start a separate profile or close the current one first.
+
+~~~powershell
+.\astra.exe --compact-js --lightweight-player "https://www.twitch.tv/crittervision"
+~~~
+
+This experiment applies to all sites in that WebView2 environment. It can increase CPU use or slow down scripts. It leaves the graphics backend and video quality selection unchanged. Microsoft may change or remove experimental flags. The option is off by default.
+
 ## Using less memory on video sites
 
 Turn on **Tools → Lean streaming** and reload a YouTube watch page or Twitch channel. This opt-in setting skips recommendation thumbnails and channel preview artwork on those pages. Some cards will look blank. It leaves player video, audio, captions, scripts and chat on their normal paths. **Ctrl+Shift+G** shows how many artwork requests the filter skipped across loaded tabs. Counts describe requests, not bytes saved.
@@ -33,7 +45,7 @@ Use Windows 11 x64 with the [WebView2 Evergreen Runtime](https://developer.micro
 
 - Run **astra.exe** to use regular storage in `%LOCALAPPDATA%\Astra`. A first-run dialog offers import or a fresh start.
 - For portable use, extract the entire ZIP to a writable directory and open **Launch Astra Portable.cmd**. This launcher keeps the data root in the adjacent `profile` folder. Opening the EXE directly uses regular local storage. Keep portable profiles private. Website sessions protected by Windows may not transfer between computers.
-- For a per-user installation, run **Astra-Browser-0.1.10-win-x64-Setup.exe**. Remove Astra from Windows **Settings → Apps → Installed apps**. The uninstaller leaves browsing data intact. Setup does not change the default browser.
+- For a per-user installation, run **Astra-Browser-0.1.11-win-x64-Setup.exe**. Remove Astra from Windows **Settings → Apps → Installed apps**. The uninstaller leaves browsing data intact. Setup does not change the default browser.
 
 For an isolated trial from a PowerShell prompt in the extracted folder, run
 

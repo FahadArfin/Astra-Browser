@@ -29,7 +29,7 @@ foreach ($argument in @('--data-dir', $testRoot, '--private', '--no-first-run', 
     $start.ArgumentList.Add($argument)
 }
 if (-not $Default) {
-    $start.Environment['WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS'] = '--js-flags=--optimize-for-size'
+    $start.ArgumentList.Add('--compact-js')
 }
 if ($PSCmdlet.ShouldProcess('Private Astra player', 'Launch local comparison')) {
     $process = [Diagnostics.Process]::Start($start)

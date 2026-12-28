@@ -1,6 +1,7 @@
 //! Local declarations only. Never dispatch a vault command or inspect form data.
 
-use super::{broad_site, extension_profile, Item, Manifest};
+use super::{broad_site, extension_profile, review_guard::sha256, Item, Manifest};
+use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::Deserialize;
 use std::fmt::Write;
 use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2;
@@ -112,6 +113,52 @@ fn password_manager_name(name: &str) -> bool {
 /// A runtime-reported display name suggests extra review without identifying a publisher.
 pub fn is_password_manager_candidate(item: &Item) -> bool {
     !item.is_runtime_component() && password_manager_name(&item.name)
+}
+
+pub(super) fn append_folder_identity(key: Option<&str>, installed_id: &str, out: &mut String) {
+    let _ = write!(
+        out,
+        "\n\nExtension ID comparison\nInstalled ID  {}",
+        installed_id.escape_debug(),
+    );
+    let Some(key) = key else {
+        out.push_str(
+            "\nThe selected manifest declares no key. A folder-derived ID cannot be compared here.",
+        );
+        return;
+    };
+    let Some(id) = declared_extension_id(key) else {
+        out.push_str("\nThe selected manifest key could not be used to derive an extension ID.");
+        return;
+    };
+    let result = if id == installed_id {
+        "matches the installed ID"
+    } else {
+        "differs from the installed ID"
+    };
+    let _ = write!(out, "\nDeclared key ID  {id} · {result}");
+    out.push_str("\nThe comparison verifies the ID only. A manifest public key can be copied.");
+}
+
+fn declared_extension_id(key: &str) -> Option<String> {
+    // The unpacked manifest's key uses base64-encoded public key bytes.
+    // Chromium represents the first 16 SHA-256 bytes with letters a through p.
+    if key.is_empty() || key.len() > 16 * 1024 {
+        return None;
+    }
+    let key = STANDARD.decode(key).ok()?;
+    let digest = sha256(&key)?;
+    Some(
+        digest[..16]
+            .iter()
+            .flat_map(|&byte| {
+                [
+                    char::from(b'a' + (byte >> 4)),
+                    char::from(b'a' + (byte & 15)),
+                ]
+            })
+            .collect(),
+    )
 }
 
 impl Command {

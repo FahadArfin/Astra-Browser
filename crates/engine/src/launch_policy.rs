@@ -12,6 +12,7 @@ use windows::Win32::System::{
 };
 
 const ARGUMENTS: &str = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS";
+pub(super) const COMPACT_JS: &str = "--js-flags=--optimize-for-size";
 
 // Applies to subsequent module loads in Astra itself. The WebView2 broker
 // and renderers retain their own runtime-managed process policies.
@@ -128,6 +129,10 @@ fn restricted(args: &str) -> bool {
         };
         let name = option.split(['=', ':']).next().unwrap_or_default();
         match name {
+            // V8 parses this value as another command line. Match the entire
+            // original input so quoting, duplicate switches and extra flags
+            // cannot extend the compact-memory experiment.
+            "js-flags" => args != COMPACT_JS,
             "no-sandbox"
             | "single-process"
             | "in-process-gpu"

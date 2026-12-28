@@ -95,6 +95,7 @@ pub struct Settings {
     pub tracker_exceptions: Vec<String>,
     pub tracker_site_exceptions: BTreeMap<String, BTreeSet<String>>,
     pub lean_streaming: bool,
+    pub compact_javascript: bool,
     pub auto_float_video: bool,
     pub tab_previews: bool,
     pub release_sleepers: bool,
@@ -160,6 +161,7 @@ impl Default for Settings {
             tracker_exceptions: Vec::new(),
             tracker_site_exceptions: BTreeMap::new(),
             lean_streaming: false,
+            compact_javascript: false,
             auto_float_video: false,
             tab_previews: true,
             release_sleepers: false,
@@ -224,6 +226,7 @@ pub enum Action {
     TaskManager,
     LightweightPlayer,
     LeanStreaming,
+    CompactJavascript,
     FreeMemory,
     GpuMemory,
     Back,
@@ -303,6 +306,21 @@ pub enum RedditCommand {
     TopPostsThisWeek,
     BestComments,
     AllComments,
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+
+    #[test]
+    fn existing_profiles_keep_default_js_until_explicit_opt_in() {
+        let mut settings: Settings = serde_json::from_str(r#"{"lean_streaming":true}"#).unwrap();
+        assert!(settings.lean_streaming && !settings.compact_javascript);
+        settings.compact_javascript = true;
+        let saved = serde_json::to_vec(&settings).unwrap();
+        let restored: Settings = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(settings, restored);
+    }
 }
 
 mod chat;

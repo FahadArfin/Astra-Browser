@@ -16,6 +16,10 @@ use windows::core::{w, Interface, Result, BOOL, HSTRING};
 
 const WIDTH: u32 = 320;
 const HEIGHT: u32 = 192;
+// Request fewer pixels from the compositor itself, before its PNG encode
+// and the base64/COM transfer to the browser process.
+const SMALL_WIDTH: u32 = 200;
+const SMALL_HEIGHT: u32 = 120;
 // Room for uncompressed RGBA scanlines and PNG overhead.
 const MAX_BYTES: usize = 256 * 1024;
 // Never start a new GPU readback once the shell's offscreen grace period
@@ -87,10 +91,25 @@ pub fn preview_player_route(source: &str) -> bool {
         | "youtube-nocookie.com"
         | "www.youtube-nocookie.com" => {
             let path = suffix.strip_prefix('/').unwrap_or_default();
+            // Home, search and channel feeds can start muted inline playback
+            // even if there's no video attached at the instant of the switch.
             matches!(
                 path.split(['/', '?', '#']).next(),
-                Some("watch" | "watch_popup" | "live" | "shorts" | "embed" | "clip" | "v")
-            )
+                Some(
+                    "" | "results"
+                        | "feed"
+                        | "channel"
+                        | "user"
+                        | "c"
+                        | "watch"
+                        | "watch_popup"
+                        | "live"
+                        | "shorts"
+                        | "embed"
+                        | "clip"
+                        | "v"
+                )
+            ) || path.starts_with('@')
         }
         _ => false,
     }
@@ -102,6 +121,16 @@ pub fn preview_player_route(source: &str) -> bool {
 pub fn thumbnail(
     core: &ICoreWebView2,
     valid: Weak<()>,
+    cb: impl FnOnce(Option<Vec<u8>>) + 'static,
+) {
+    tab_thumbnail(core, valid, false, cb);
+}
+
+/// Use a smaller capture when the thumbnail cache is under a reduced budget.
+pub fn tab_thumbnail(
+    core: &ICoreWebView2,
+    valid: Weak<()>,
+    reduced: bool,
     cb: impl FnOnce(Option<Vec<u8>>) + 'static,
 ) {
     let pending = Pending(Some(cb));
@@ -131,7 +160,7 @@ pub fn thumbnail(
             && started.elapsed() < DISPATCH_LIMIT
             && still_current(&view, &source, &valid)
         {
-            capture(&view, valid, source, pending, started);
+            capture(&view, valid, source, pending, started, reduced);
         }
         Ok(())
     }));
@@ -168,6 +197,7 @@ fn capture<F: FnOnce(Option<Vec<u8>>) + 'static>(
     source: String,
     mut pending: Pending<F>,
     started: Instant,
+    reduced: bool,
 ) {
     let view = core.clone();
     let on_metrics = valid.clone();
@@ -176,7 +206,15 @@ fn capture<F: FnOnce(Option<Vec<u8>>) + 'static>(
             if on_metrics.strong_count() == 0 || started.elapsed() >= DISPATCH_LIMIT {
                 return Ok(());
             }
-            let Some(params) = status.ok().and_then(|()| capture_params(&data)) else {
+            if status.is_err() {
+                return Ok(());
+            }
+            let params = if reduced {
+                capture_params_for(&data, SMALL_WIDTH, SMALL_HEIGHT)
+            } else {
+                capture_params(&data)
+            };
+            let Some(params) = params else {
                 return Ok(());
             };
             if !still_current(&view, &source, &on_metrics) || started.elapsed() >= DISPATCH_LIMIT {
@@ -211,6 +249,10 @@ fn capture<F: FnOnce(Option<Vec<u8>>) + 'static>(
 }
 
 fn capture_params(data: &str) -> Option<Value> {
+    capture_params_for(data, WIDTH, HEIGHT)
+}
+
+fn capture_params_for(data: &str, max_width: u32, max_height: u32) -> Option<Value> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Size {
@@ -264,8 +306,8 @@ fn capture_params(data: &str) -> Option<Value> {
     if !(0.5..=8.0).contains(&density) || (height * density - pixels_h).abs() > 1.0 {
         return None;
     }
-    let scale = (f64::from(WIDTH) / pixels_w)
-        .min(f64::from(HEIGHT) / pixels_h)
+    let scale = (f64::from(max_width) / pixels_w)
+        .min(f64::from(max_height) / pixels_h)
         .min(1.0);
     Some(json!({
         "format": "png",

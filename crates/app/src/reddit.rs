@@ -5,6 +5,7 @@ use url::Url;
 const CLASSIC: &str = "old.reddit.com";
 const MODERN: &str = "www.reddit.com";
 const SHORT: &str = "redd.it";
+const HOSTS: [&str; 4] = ["reddit.com", MODERN, CLASSIC, SHORT];
 
 const COMMANDS: [(&str, RedditCommand); 10] = [
     ("Open in Old Reddit", RedditCommand::Classic),
@@ -102,14 +103,25 @@ impl<'a> Page<'a> {
 }
 
 fn reddit_url(raw: &str) -> Option<Url> {
+    let (scheme, rest) = raw.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host = authority.split(':').next()?;
+    // Ordinary non-Reddit addresses need no URL allocation. Let the shared
+    // parser canonicalize encoded and international hostnames before checking them.
+    if host.is_ascii()
+        && !host.contains('%')
+        && !HOSTS
+            .iter()
+            .any(|allowed| host.eq_ignore_ascii_case(allowed))
+    {
+        return None;
+    }
     let url = navigation::web_url(raw)?;
-    (url.scheme() == "https"
-        && url.port().is_none()
-        && matches!(
-            url.host_str(),
-            Some("reddit.com" | MODERN | CLASSIC | SHORT)
-        ))
-    .then_some(url)
+    (url.scheme() == "https" && url.port().is_none() && HOSTS.contains(&url.host_str()?))
+        .then_some(url)
 }
 
 fn subreddit_name(value: &str) -> bool {

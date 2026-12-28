@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use engine::DocumentStamp;
@@ -54,45 +54,68 @@ impl Scheme {
 pub(super) struct Override(Rc<State>);
 
 struct State {
-    core: ICoreWebView2,
+    listener: RefCell<Option<NavigationListener>>,
     applied: Cell<Scheme>,
     pending: Cell<bool>,
     reset: Cell<bool>,
     hwnd: Cell<HWND>,
 }
 
+struct NavigationListener {
+    core: ICoreWebView2,
+    token: i64,
+}
+
+impl Drop for NavigationListener {
+    fn drop(&mut self) {
+        let _ = unsafe { self.core.remove_NavigationStarting(self.token) };
+    }
+}
+
 impl Override {
-    fn install(core: &ICoreWebView2, hwnd: HWND) -> windows::core::Result<Self> {
-        let state = Rc::new(State {
-            core: core.clone(),
+    fn new(hwnd: HWND) -> Self {
+        Self(Rc::new(State {
+            listener: RefCell::new(None),
             applied: Cell::new(Scheme::Profile),
             pending: Cell::new(false),
             reset: Cell::new(false),
             hwnd: Cell::new(hwnd),
-        });
-        let weak = Rc::downgrade(&state);
+        }))
+    }
+}
+
+impl State {
+    fn watch_navigation(self: &Rc<Self>, core: &ICoreWebView2) -> windows::core::Result<()> {
+        if self.listener.borrow().is_some() {
+            return Ok(());
+        }
+        let weak = Rc::downgrade(self);
         let listener = NavigationStartingEventHandler::create(Box::new(move |_, args| {
-            if let (Some(state), Some(args)) = (weak.upgrade(), args) {
-                let mut canceled = BOOL::default();
-                if unsafe { args.Cancel(&mut canceled) }.is_ok()
-                    && !canceled.as_bool()
-                    && (state.pending.get() || state.applied.get() != Scheme::Profile)
-                    && !state.reset.replace(true)
-                {
+            let (Some(state), Some(args)) = (weak.upgrade(), args) else {
+                return Ok(());
+            };
+            if state.reset.get() || (!state.pending.get() && state.applied.get() == Scheme::Profile)
+            {
+                return Ok(());
+            }
+            let mut canceled = BOOL::default();
+            if unsafe { args.Cancel(&mut canceled) }.is_ok() && !canceled.as_bool() {
+                state.reset.set(true);
+                if !state.pending.get() {
                     state.queue_reset();
                 }
             }
             Ok(())
         }));
-        // The controller releases the listener when it closes. Both callbacks
-        // hold weak references so they cannot retain a closed view.
         let mut token = 0;
         unsafe { core.add_NavigationStarting(&listener, &mut token)? };
-        Ok(Self(state))
+        *self.listener.borrow_mut() = Some(NavigationListener {
+            core: core.clone(),
+            token,
+        });
+        Ok(())
     }
-}
 
-impl State {
     fn queue_reset(self: &Rc<Self>) {
         let weak = Rc::downgrade(self);
         queue(Msg::Exec(Box::new(move || {
@@ -108,6 +131,14 @@ impl State {
     }
 
     fn apply(self: &Rc<Self>, choice: Scheme, document: Option<DocumentStamp>) {
+        let Some(core) = self
+            .listener
+            .borrow()
+            .as_ref()
+            .map(|listener| listener.core.clone())
+        else {
+            return;
+        };
         let current = self.applied.get();
         // Clear the existing override before switching between independent
         // CDP controls. Each completed step leaves a known appearance.
@@ -135,12 +166,7 @@ impl State {
             }));
         // WebView2 CDP calls can complete out of order. Start a reset only
         // after the user's in-flight selection completes.
-        if unsafe {
-            self.core
-                .CallDevToolsProtocolMethod(method, parameters, &completed)
-        }
-        .is_err()
-        {
+        if unsafe { core.CallDevToolsProtocolMethod(method, parameters, &completed) }.is_err() {
             self.finish(scheme, choice, false, document);
         }
     }
@@ -182,7 +208,10 @@ impl State {
                 }
             })));
         }
-        if self.reset.get() {
+        if self.applied.get() == Scheme::Profile {
+            self.reset.set(false);
+            drop(self.listener.take());
+        } else if self.reset.get() {
             self.queue_reset();
         }
     }
@@ -240,21 +269,19 @@ impl App {
             );
             return;
         }
-        if live.page_appearance.is_none() {
-            let Ok(appearance) = Override::install(&live.view.core, hwnd) else {
-                dialog::info(
-                    hwnd,
-                    TITLE,
-                    "WebView2 could not prepare the page appearance control.",
-                );
-                return;
-            };
-            live.page_appearance = Some(appearance);
+        let appearance = live
+            .page_appearance
+            .get_or_insert_with(|| Override::new(hwnd));
+        if appearance.0.watch_navigation(&live.view.core).is_err() {
+            dialog::info(
+                hwnd,
+                TITLE,
+                "WebView2 could not prepare the page appearance control.",
+            );
+            return;
         }
-        if let Some(appearance) = &live.page_appearance {
-            appearance.0.hwnd.set(hwnd);
-            appearance.0.apply(choice, Some(document));
-        }
+        appearance.0.hwnd.set(hwnd);
+        appearance.0.apply(choice, Some(document));
     }
 
     pub(super) fn update_page_theme(&self, hwnd: HWND) {

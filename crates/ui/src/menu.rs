@@ -270,6 +270,11 @@ pub fn main_menu(
                     player || model::player::from_site(address).is_some(),
                 );
                 tools.toggle("Lean streaming", LeanStreaming, s.lean_streaming);
+                tools.toggle(
+                    "Compact JavaScript (experimental)",
+                    CompactJavascript,
+                    s.compact_javascript,
+                );
                 tools.item("&GPU and memory…", GpuMemory);
             });
             menu.separator();

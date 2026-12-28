@@ -53,6 +53,12 @@ impl VideoId {
 }
 
 pub(super) fn video_id(raw: &str) -> Option<VideoId> {
+    if raw.starts_with(model::player::ROOT) {
+        let model::player::Target::YouTube(id) = model::player::local(raw)? else {
+            return None;
+        };
+        return VideoId::parse(&id);
+    }
     let url = Url::parse(raw).ok()?;
     if url.scheme() != "https"
         || url.port().is_some()

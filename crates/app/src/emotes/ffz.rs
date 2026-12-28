@@ -1,6 +1,9 @@
-use std::{borrow::Cow, collections::BTreeMap, num::NonZeroU64};
+use std::{collections::BTreeMap, fmt, num::NonZeroU64};
 
-use serde::Deserialize;
+use serde::{
+    de::{IgnoredAny, SeqAccess, Visitor},
+    Deserialize, Deserializer,
+};
 use serde_json::value::RawValue;
 use url::Url;
 
@@ -11,6 +14,8 @@ const ROOM_ID_API: &str = "https://api.frankerfacez.com/v1/room/id/";
 const MAX_DEFAULT_SETS: usize = 64;
 const MAX_EMOTE_RECORDS: usize = 10_000;
 const MAX_CODE_BYTES: usize = 128;
+// A JSON escape can use six bytes per decoded byte, plus the enclosing quotes.
+const MAX_ENCODED_CODE_BYTES: usize = MAX_CODE_BYTES * 6 + 2;
 const HIDDEN_MODIFIER: u64 = 1;
 
 pub(super) fn channel_endpoint(input: &str) -> Option<String> {
@@ -78,13 +83,13 @@ struct Room<'a> {
 #[derive(Deserialize)]
 struct Set<'a> {
     #[serde(borrow)]
-    emoticons: Vec<&'a RawValue>,
+    emoticons: Option<&'a RawValue>,
 }
 
 #[derive(Deserialize)]
 struct Emote<'a> {
     #[serde(borrow)]
-    name: Cow<'a, str>,
+    name: &'a RawValue,
     public: bool,
     hidden: bool,
     modifier_flags: Option<u64>,
@@ -97,7 +102,7 @@ pub(super) fn channel_codes(bytes: &[u8]) -> serde_json::Result<Vec<String>> {
         .room
         .and_then(object::<Room<'_>>)
         .and_then(|room| set_id(room.set));
-    Ok(collect_codes(catalog.sets, room_set))
+    collect_codes(catalog.sets, room_set)
 }
 
 pub(super) fn codes(bytes: &[u8]) -> serde_json::Result<Vec<String>> {
@@ -105,25 +110,22 @@ pub(super) fn codes(bytes: &[u8]) -> serde_json::Result<Vec<String>> {
     let catalog: Catalog<'_> = serde_json::from_slice(bytes)?;
     let Some(default_sets) = catalog
         .default_sets
-        .and_then(|raw| serde_json::from_str::<Vec<&RawValue>>(raw.get()).ok())
+        .filter(|raw| raw.get().starts_with('['))
     else {
         return Ok(Vec::new());
     };
-    let mut seen_sets = [0; MAX_DEFAULT_SETS];
-    let mut seen_count = 0;
-    let set_ids = default_sets
-        .into_iter()
-        .take(MAX_DEFAULT_SETS)
-        .filter_map(set_id)
-        .filter(|id| {
-            if seen_sets[..seen_count].contains(id) {
-                return false;
-            }
-            seen_sets[seen_count] = *id;
-            seen_count += 1;
-            true
-        });
-    Ok(collect_codes(catalog.sets, set_ids))
+    let mut ids = [0; MAX_DEFAULT_SETS];
+    let mut count = 0;
+    scan_array(default_sets, MAX_DEFAULT_SETS, |entry| {
+        let Some(id) = set_id(entry) else {
+            return;
+        };
+        if !ids[..count].contains(&id) {
+            ids[count] = id;
+            count += 1;
+        }
+    })?;
+    collect_codes(catalog.sets, ids[..count].iter().copied())
 }
 
 fn object<'a, T: Deserialize<'a>>(raw: &'a RawValue) -> Option<T> {
@@ -142,22 +144,76 @@ fn set_id(id: &RawValue) -> Option<u64> {
     json.parse().ok()
 }
 
-fn collect_codes(sets: Option<&RawValue>, ids: impl IntoIterator<Item = u64>) -> Vec<String> {
+fn collect_codes(
+    sets: Option<&RawValue>,
+    ids: impl IntoIterator<Item = u64>,
+) -> serde_json::Result<Vec<String>> {
     let mut ids = ids.into_iter().peekable();
     if ids.peek().is_none() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     // Keep only borrowed slices for the sets. Decode records from the declared
     // sets without allocating image URLs, owner data, or other unused fields.
     let Some(sets) = sets.and_then(object::<BTreeMap<String, &RawValue>>) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    ids.filter_map(|id| sets.get(&id.to_string()))
-        .filter_map(|set| object::<Set<'_>>(set))
-        .flat_map(|set| set.emoticons)
-        .take(MAX_EMOTE_RECORDS)
-        .filter_map(public_code)
-        .collect()
+    let mut codes = Vec::new();
+    let mut remaining = MAX_EMOTE_RECORDS;
+    for id in ids {
+        let Some(list) = sets
+            .get(&id.to_string())
+            .copied()
+            .and_then(object::<Set<'_>>)
+            .and_then(|set| set.emoticons)
+            .filter(|raw| raw.get().starts_with('['))
+        else {
+            continue;
+        };
+        remaining -= scan_array(list, remaining, |record| {
+            if let Some(code) = public_code(record) {
+                codes.push(code);
+            }
+        })?;
+        if remaining == 0 {
+            break;
+        }
+    }
+    Ok(codes)
+}
+
+fn scan_array<'de>(
+    raw: &'de RawValue,
+    limit: usize,
+    read_entry: impl FnMut(&'de RawValue),
+) -> serde_json::Result<usize> {
+    let mut json = serde_json::Deserializer::from_str(raw.get());
+    let count = json.deserialize_seq(ArrayScanner { limit, read_entry })?;
+    json.end()?;
+    Ok(count)
+}
+
+struct ArrayScanner<F> {
+    limit: usize,
+    read_entry: F,
+}
+
+impl<'de, F: FnMut(&'de RawValue)> Visitor<'de> for ArrayScanner<F> {
+    type Value = usize;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a FrankerFaceZ array")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(mut self, mut seq: A) -> Result<usize, A::Error> {
+        for index in 0..self.limit {
+            let Some(entry) = seq.next_element::<&RawValue>()? else {
+                return Ok(index);
+            };
+            (self.read_entry)(entry);
+        }
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(self.limit)
+    }
 }
 
 fn public_code(raw: &RawValue) -> Option<String> {
@@ -165,7 +221,12 @@ fn public_code(raw: &RawValue) -> Option<String> {
     if !emote.public || emote.hidden || emote.modifier_flags.unwrap_or(0) & HIDDEN_MODIFIER != 0 {
         return None;
     }
-    (!emote.name.is_empty() && emote.name.len() <= MAX_CODE_BYTES).then(|| emote.name.into_owned())
+    let encoded = emote.name.get();
+    if !encoded.starts_with('"') || encoded.len() > MAX_ENCODED_CODE_BYTES {
+        return None;
+    }
+    let code: String = serde_json::from_str(encoded).ok()?;
+    (!code.is_empty() && code.len() <= MAX_CODE_BYTES).then_some(code)
 }
 
 #[cfg(test)]

@@ -29,15 +29,15 @@ use windows_sys::Win32::{
     Foundation::{HWND as RawHwnd, LRESULT, POINT, WPARAM},
     Graphics::Gdi::{ClientToScreen, ScreenToClient},
     UI::{
-        Accessibility::NotifyWinEvent,
+        Accessibility::{IsWinEventHookInstalled, NotifyWinEvent},
         Controls::{STATE_SYSTEM_FOCUSABLE, STATE_SYSTEM_PRESSED, STATE_SYSTEM_UNAVAILABLE},
         Input::KeyboardAndMouse::{GetFocus, IsWindowEnabled},
         WindowsAndMessaging::{
-            EVENT_OBJECT_DESCRIPTIONCHANGE, EVENT_OBJECT_FOCUS, EVENT_OBJECT_NAMECHANGE,
-            EVENT_OBJECT_REORDER, EVENT_OBJECT_SELECTION, EVENT_OBJECT_SELECTIONWITHIN,
-            EVENT_OBJECT_STATECHANGE, OBJID_CLIENT, STATE_SYSTEM_BUSY, STATE_SYSTEM_COLLAPSED,
-            STATE_SYSTEM_EXPANDED, STATE_SYSTEM_FOCUSED, STATE_SYSTEM_SELECTABLE,
-            STATE_SYSTEM_SELECTED,
+            EVENT_OBJECT_DEFACTIONCHANGE, EVENT_OBJECT_DESCRIPTIONCHANGE, EVENT_OBJECT_FOCUS,
+            EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_REORDER, EVENT_OBJECT_SELECTION,
+            EVENT_OBJECT_SELECTIONWITHIN, EVENT_OBJECT_STATECHANGE, OBJID_CLIENT,
+            STATE_SYSTEM_BUSY, STATE_SYSTEM_COLLAPSED, STATE_SYSTEM_EXPANDED, STATE_SYSTEM_FOCUSED,
+            STATE_SYSTEM_SELECTABLE, STATE_SYSTEM_SELECTED,
         },
     },
 };
@@ -62,6 +62,20 @@ fn tab(view: &Snapshot, id: u64) -> Option<&Tab> {
 
 fn group(view: &Snapshot, id: u64) -> Option<&Group> {
     view.window.groups.iter().find(|group| group.id == id)
+}
+
+fn tab_status(tab: &Tab) -> [Option<&'static str>; 3] {
+    let lifecycle = if tab.failed {
+        Some("Page failed to load")
+    } else {
+        TabDormancy::of(tab).map(TabDormancy::description)
+    };
+    let audio = if tab.muted {
+        Some("Muted")
+    } else {
+        tab.audio.then_some("Audio playing")
+    };
+    [tab.pinned.then_some("Pinned"), lifecycle, audio]
 }
 
 fn spatial_neighbor(view: &Snapshot, from: Control, direction: u32) -> Option<usize> {
@@ -196,6 +210,16 @@ pub(in crate::frame) unsafe fn properties_changed(
     previous: &Snapshot,
     current: &Snapshot,
 ) {
+    let names = IsWinEventHookInstalled(EVENT_OBJECT_NAMECHANGE) != 0;
+    let states = IsWinEventHookInstalled(EVENT_OBJECT_STATECHANGE) != 0;
+    let descriptions = IsWinEventHookInstalled(EVENT_OBJECT_DESCRIPTIONCHANGE) != 0;
+    let split_changed = previous.window.split.is_some() != current.window.split.is_some();
+    let groups_changed = previous.window.groups != current.window.groups;
+    let default_actions = (split_changed || groups_changed)
+        && IsWinEventHookInstalled(EVENT_OBJECT_DEFACTIONCHANGE) != 0;
+    if !names && !states && !descriptions && !default_actions {
+        return;
+    }
     let mut native_count = None;
     let mut notify = |index, event| {
         let count = native_count.get_or_insert_with(|| {
@@ -207,7 +231,12 @@ pub(in crate::frame) unsafe fn properties_changed(
             NotifyWinEvent(event, hwnd, OBJID_CLIENT, count + index as i32 + 1);
         }
     };
-    for (index, new) in current.window.tabs.iter().enumerate() {
+    let tabs = if names || states || descriptions {
+        current.window.tabs.as_slice()
+    } else {
+        &[]
+    };
+    for (index, new) in tabs.iter().enumerate() {
         let old = previous
             .window
             .tabs
@@ -217,10 +246,11 @@ pub(in crate::frame) unsafe fn properties_changed(
         let Some(old) = old else {
             continue;
         };
-        let name_changed =
-            (old.title != new.title || old.url != new.url) && page_title(old) != page_title(new);
-        let busy_changed = old.loading != new.loading;
-        let description_changed = TabDormancy::of(old) != TabDormancy::of(new);
+        let name_changed = names
+            && (old.title != new.title || old.url != new.url)
+            && page_title(old) != page_title(new);
+        let busy_changed = states && old.loading != new.loading;
+        let description_changed = descriptions && tab_status(old) != tab_status(new);
         if !name_changed && !busy_changed && !description_changed {
             continue;
         }
@@ -240,17 +270,28 @@ pub(in crate::frame) unsafe fn properties_changed(
             }
         }
     }
-    let split_changed = previous.window.split.is_some() != current.window.split.is_some();
-    if previous.window.groups != current.window.groups || split_changed {
+    if groups_changed || split_changed {
         for (index, control) in controls(current).enumerate() {
             match control.target.action {
-                Action::Split if split_changed => notify(index, EVENT_OBJECT_STATECHANGE),
+                Action::Split if split_changed => {
+                    if states {
+                        notify(index, EVENT_OBJECT_STATECHANGE);
+                    }
+                    if default_actions {
+                        notify(index, EVENT_OBJECT_DEFACTIONCHANGE);
+                    }
+                }
                 Action::ToggleGroup(id) => {
                     if let Some((old, new)) = group(previous, id).zip(group(current, id)) {
                         if old.collapsed != new.collapsed {
-                            notify(index, EVENT_OBJECT_STATECHANGE);
+                            if states {
+                                notify(index, EVENT_OBJECT_STATECHANGE);
+                            }
+                            if default_actions {
+                                notify(index, EVENT_OBJECT_DEFACTIONCHANGE);
+                            }
                         }
-                        if old.name != new.name {
+                        if names && old.name != new.name {
                             notify(index, EVENT_OBJECT_NAMECHANGE);
                         }
                     }
@@ -454,13 +495,22 @@ impl IAccessible_Impl for Client_Impl {
     }
     fn get_accDescription(&self, child: &VARIANT) -> Result<BSTR> {
         if let Some((_, view, control)) = self.painted(child)? {
-            return control
+            let tab = control
                 .target
                 .tab()
                 .and_then(|id| tab(&view, id))
-                .and_then(TabDormancy::of)
-                .map(|status| BSTR::from(status.description()))
-                .ok_or_else(|| S_FALSE.into());
+                .ok_or(S_FALSE)?;
+            let mut statuses = tab_status(tab).into_iter().flatten();
+            let first = statuses.next().ok_or(S_FALSE)?;
+            let Some(second) = statuses.next() else {
+                return Ok(first.into());
+            };
+            let mut description = format!("{first}, {second}");
+            if let Some(third) = statuses.next() {
+                description.push_str(", ");
+                description.push_str(third);
+            }
+            return Ok(description.into());
         }
         unsafe { self.native.get_accDescription(child) }
     }

@@ -65,6 +65,11 @@ const PROBE: &str = r#"(async () => {
                 }`)) return;
             gl.linkProgram(program);
             if (!gl.getProgramParameter(program, gl.LINK_STATUS)) return;
+            for (const shader of shaders) {
+                gl.detachShader(program, shader);
+                gl.deleteShader(shader);
+            }
+            shaders.length = 0;
             gl.useProgram(program);
             gl.viewport(0, 0, 2, 1);
             gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, 2);
@@ -108,8 +113,14 @@ const PROBE: &str = r#"(async () => {
     // touch a site's canvases, change GPU selection or retain the context.
     function rendererProbe() {
         let gl;
+        let release;
         const result = {};
         try {
+            // Avoid competing for graphics resources on a playing or buffering page.
+            const videos = document.getElementsByTagName("video");
+            for (let i = 0; i < Math.min(videos.length, 16); i++) {
+                if (!videos[i].paused && !videos[i].ended) return {deferredForVideo: true};
+            }
             const canvas = document.createElement("canvas");
             canvas.width = 2;
             canvas.height = 1;
@@ -118,6 +129,7 @@ const PROBE: &str = r#"(async () => {
             const version = gl ? 2 : 1;
             gl ??= canvas.getContext("webgl", options);
             if (!gl || gl.isContextLost()) return null;
+            try { release = gl.getExtension("WEBGL_lose_context"); } catch {}
             result.version = version;
             try {
                 const info = gl.getExtension("WEBGL_debug_renderer_info");
@@ -128,7 +140,7 @@ const PROBE: &str = r#"(async () => {
         } catch {
             // A blocked context or extension must not suppress codec results.
         } finally {
-            try { gl?.getExtension("WEBGL_lose_context")?.loseContext(); } catch {}
+            try { release?.loseContext(); } catch {}
         }
         return result;
     }
@@ -161,6 +173,7 @@ const PROBE: &str = r#"(async () => {
         ["hevc720p60", 120, {width: 1280, height: 720, framerate: 60, bitrate: 3000000}],
         ["hevc", 153, fourK60]
     ];
+    let fileTypeProbe = document.createElement("video");
     for (const [resolution, level, video] of hevcConfigurations) {
         const profiles = {};
         const fileChecks = [];
@@ -177,10 +190,16 @@ const PROBE: &str = r#"(async () => {
             if (row.mseTypeSupported !== false) {
                 checks.push([row, "mse", contentType, "media-source", video]);
             }
-            fileChecks.push([row, "file", contentType, "file", video]);
+            try {
+                row.fileTypeRejected = fileTypeProbe.canPlayType?.(contentType) === "";
+            } catch {}
+            if (!row.fileTypeRejected) {
+                fileChecks.push([row, "file", contentType, "file", video]);
+            }
         }
         checks.push(...fileChecks);
     }
+    fileTypeProbe = null;
     results.renderer = rendererProbe();
     if (typeof caps?.decodingInfo !== "function") return results;
     // Bound outstanding driver/runtime queries. Keep configurations that have
@@ -197,6 +216,7 @@ const PROBE: &str = r#"(async () => {
     const workers = Array.from({length: Math.min(4, checks.length)}, () => worker());
     await Promise.race([Promise.all(workers), timeout]);
     clearTimeout(timer);
+    checks.length = 0;
     return results;
 })()"#;
 
@@ -221,6 +241,12 @@ fn flag(value: &Value) -> &'static str {
 // different path for compositing, video decoding and hardware overlays.
 fn append_renderer(text: &mut String, renderer_row: &Value) {
     text.push_str("\n\nPage graphics · WebView2\n");
+    if renderer_row["deferredForVideo"].as_bool() == Some(true) {
+        text.push_str(
+            "WebGL check deferred during video playback. Pause the video and reopen GPU and memory to check it.",
+        );
+        return;
+    }
     let Some(version @ (1 | 2)) = renderer_row["version"].as_u64() else {
         text.push_str("WebGL renderer unavailable. GPU compositing status unknown.");
         return;
@@ -306,7 +332,11 @@ fn report(reply: &Value) -> String {
             let row = &rows[resolution][key];
             text.push('\n');
             text.push_str(label);
-            append_estimate(&mut text, "  File", &row["file"]);
+            if row["fileTypeRejected"].as_bool() == Some(true) {
+                text.push_str("\n  File    MP4 codec type unsupported");
+            } else {
+                append_estimate(&mut text, "  File", &row["file"]);
+            }
             if row["mseTypeSupported"].as_bool() == Some(false) {
                 text.push_str("\n  Media Source (MSE)    MP4 codec type unsupported");
             } else {

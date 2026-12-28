@@ -114,7 +114,7 @@ enum Sample {
 
 #[derive(Clone, Copy)]
 enum Phase {
-    Enabling,
+    Enabling(Instant),
     Enabled,
     Closed,
 }
@@ -248,7 +248,7 @@ impl PlaybackWatch {
         unsafe { core.add_ProcessFailed(&failed, &mut token) }.ok()?;
         watch.failed = Some(token);
 
-        session.phase.set(Phase::Enabling);
+        session.phase.set(Phase::Enabling(Instant::now()));
         let enabling = session.clone();
         let enabled =
             CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |status, _| {
@@ -279,7 +279,7 @@ impl PlaybackWatch {
         if !self.session.players.borrow().ids.is_empty() {
             return Some(true);
         }
-        if matches!(self.session.sample.get(), Sample::Unrequested) {
+        if matches!(self.session.sample.get(), Sample::Unrequested) && !self.awaiting_replay() {
             self.read_document();
         }
         let players = self.session.players.borrow();
@@ -297,7 +297,14 @@ impl PlaybackWatch {
     }
 
     pub fn loading(&self) -> bool {
-        matches!(self.session.sample.get(), Sample::Pending(since) if since.elapsed().as_secs() < 3)
+        self.awaiting_replay()
+            || matches!(self.session.sample.get(), Sample::Pending(since) if since.elapsed().as_secs() < 3)
+    }
+
+    fn awaiting_replay(&self) -> bool {
+        // Give the initial Media replay a chance to answer before dispatching
+        // a script. A slow enable callback cannot hold the fallback forever.
+        matches!(self.session.phase.get(), Phase::Enabling(since) if since.elapsed().as_secs() < 1)
     }
 
     pub fn failed(&self) -> bool {

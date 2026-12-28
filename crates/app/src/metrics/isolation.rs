@@ -2,6 +2,7 @@
 //! Never ask for an identity, privileges, or access to modify the token.
 use super::Process;
 use std::{
+    fmt::Write,
     mem::size_of,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     ptr::{addr_of_mut, null_mut},
@@ -35,7 +36,7 @@ pub(super) fn observation(process: &Process) -> Option<String> {
     if token.is_none() && query.is_none() {
         return None;
     }
-    let token = token.as_deref().unwrap_or("Renderer token unavailable");
+    let mut detail = token.unwrap_or_else(|| "Renderer token unavailable".to_owned());
     let flags = |policy| mitigation_flags(query.as_ref()?, policy);
     let win32k = restriction(flags(ProcessSystemCallDisablePolicy));
     let children = match flags(ProcessChildProcessPolicy) {
@@ -44,11 +45,14 @@ pub(super) fn observation(process: &Process) -> Option<String> {
     };
     let cfg = enabled(flags(ProcessControlFlowGuardPolicy));
     let extensions = enabled(flags(ProcessExtensionPointDisablePolicy));
-    Some(format!(
-        "{token}\r\nWin32k lockdown {win32k} · Child process restriction {children}\r\n\
+    write!(
+        detail,
+        "\r\nWin32k lockdown {win32k} · Child process restriction {children}\r\n\
          Control Flow Guard {cfg} · Legacy extension point blocking {extensions}\r\n\
          These observations alone cannot confirm sandbox enforcement."
-    ))
+    )
+    .ok()?;
+    Some(detail)
 }
 
 // The normal sampler uses limited query access. Request full query access
@@ -103,7 +107,8 @@ fn renderer_token(process: &Process) -> Option<String> {
     }
     // OpenProcessToken returns a new handle owned by this call.
     let token = unsafe { OwnedHandle::from_raw_handle(raw) };
-    let level = integrity(token.as_raw_handle()).unwrap_or("unavailable");
+    let rid = integrity_rid(token.as_raw_handle());
+    let level = rid.map(integrity_level).unwrap_or("unavailable");
     let read = |class| token_dword(token.as_raw_handle(), class);
     let container = yes_no(read(TokenIsAppContainer));
     // TokenHasRestrictions records filtering history, not current sandbox status.
@@ -112,19 +117,35 @@ fn renderer_token(process: &Process) -> Option<String> {
     let ui_access = read(TokenUIAccess);
     let no_write_up =
         read(TokenMandatoryPolicy).map(|bits| bits & TOKEN_MANDATORY_POLICY_NO_WRITE_UP);
-    let warning = match (elevated, ui_access, no_write_up) {
-        (Some(1..), _, _) => "\r\nReview renderer isolation. The renderer token is elevated.",
-        (_, Some(1..), _) => "\r\nReview renderer isolation. UIAccess is enabled.",
-        (_, _, Some(0)) => "\r\nReview renderer isolation. No-write-up protection is off.",
-        _ => "",
-    };
-    let elevated = yes_no(elevated);
-    let ui_access = yes_no(ui_access);
-    let no_write_up = enabled(no_write_up);
-    Some(format!(
+    // Append mitigations to the same buffer. A renderer can have multiple
+    // concerns at once, including medium integrity without UAC elevation.
+    let mut detail = String::with_capacity(512);
+    write!(
+        detail,
         "Renderer token · integrity {level} · AppContainer {container} · filtered {filtered}\r\n\
-         Elevated {elevated} · UIAccess {ui_access} · No-write-up {no_write_up}{warning}"
-    ))
+         Elevated {} · UIAccess {} · No-write-up {}",
+        yes_no(elevated),
+        yes_no(ui_access),
+        enabled(no_write_up),
+    )
+    .ok()?;
+    let mut separator = "\r\nReview renderer isolation · ";
+    for (observed, concern) in [
+        (
+            rid.is_some_and(|v| v >= SECURITY_MANDATORY_MEDIUM_RID),
+            "medium or higher integrity",
+        ),
+        (elevated.is_some_and(|v| v != 0), "elevated token"),
+        (ui_access.is_some_and(|v| v != 0), "UIAccess enabled"),
+        (no_write_up == Some(0), "no-write-up disabled"),
+    ] {
+        if observed {
+            detail.push_str(separator);
+            detail.push_str(concern);
+            separator = " · ";
+        }
+    }
+    Some(detail)
 }
 
 fn yes_no(value: Option<u32>) -> &'static str {
@@ -161,7 +182,7 @@ struct Label {
     sid: SID,
 }
 
-fn integrity(token: HANDLE) -> Option<&'static str> {
+fn integrity_rid(token: HANDLE) -> Option<i32> {
     let mut label = Label::default();
     let mut bytes = 0;
     let ok = unsafe {
@@ -183,8 +204,11 @@ fn integrity(token: HANDLE) -> Option<&'static str> {
     {
         return None;
     }
-    let rid = i32::try_from(label.sid.SubAuthority[0]).ok()?;
-    Some(match rid {
+    i32::try_from(label.sid.SubAuthority[0]).ok()
+}
+
+fn integrity_level(rid: i32) -> &'static str {
+    match rid {
         SECURITY_MANDATORY_UNTRUSTED_RID..SECURITY_MANDATORY_LOW_RID => "untrusted",
         SECURITY_MANDATORY_LOW_RID..SECURITY_MANDATORY_MEDIUM_RID => "low",
         SECURITY_MANDATORY_MEDIUM_RID..SECURITY_MANDATORY_HIGH_RID => "medium",
@@ -192,5 +216,5 @@ fn integrity(token: HANDLE) -> Option<&'static str> {
         SECURITY_MANDATORY_SYSTEM_RID..SECURITY_MANDATORY_PROTECTED_PROCESS_RID => "system",
         SECURITY_MANDATORY_PROTECTED_PROCESS_RID => "protected process",
         _ => "other",
-    })
+    }
 }

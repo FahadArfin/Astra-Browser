@@ -2060,6 +2060,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         WM_DISPLAYCHANGE => resize(),
         WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED | WM_DWMCOMPOSITIONCHANGED => {
+            if msg == WM_SETTINGCHANGE {
+                state.wheel.invalidate_routing();
+            }
             state.transitions.clear(hwnd, layout);
             state.refresh_theme.set(true);
             resize();

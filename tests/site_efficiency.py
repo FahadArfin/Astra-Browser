@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 import secrets
 from statistics import median
+import subprocess
 import sys
 import time
 from urllib.parse import parse_qs, urlsplit
@@ -657,6 +658,36 @@ def observe(job, args, report, fixtures, companion_url):
         report["across_switch"] = progress(report["after"], report["returned"])
 
 
+def compact_renderers(job):
+    """Count switches in this disposable job only. Never export command lines."""
+    pids = set(job.pids())
+    predicate = " OR ".join(f"ProcessId={int(pid)}" for pid in pids)
+    if not predicate or job.process.pid not in pids:
+        return None
+    cmd = (
+        "$ErrorActionPreference='Stop'; "
+        f"$r=@(Get-CimInstance Win32_Process -Filter \"Name='msedgewebview2.exe' AND ({predicate})\" "
+        "-Property ProcessId,CommandLine | Where-Object { $_.CommandLine -match '--type=renderer\\b' }); "
+        "foreach ($row in $r) { Write-Output ($row.ProcessId.ToString() + ' ' + "
+        "[int]$row.CommandLine.Contains('--optimize-for-size')) }"
+    )
+    try:
+        result = subprocess.run(
+            [str(Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"),
+             "-NoProfile", "-NonInteractive", "-Command", cmd],
+            capture_output=True, timeout=5, creationflags=subprocess.CREATE_NO_WINDOW, check=True,
+        )
+        # A utility process can exit during the query. Require renderer
+        # membership before and after, without relying on unrelated helpers.
+        found = dict(tuple(map(int, row.split())) for row in result.stdout.splitlines())
+        stable = found.keys() & pids.intersection(job.pids())
+        if stable:
+            return {"readable": len(stable), "with_size_switch": sum(found[pid] for pid in stable)}
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    return None
+
+
 def run(args, report, desktop=None):
     browser = runner.Browser("Astra", args.exe, runner.browser_version(args.exe))
     with args.exe.open("rb") as stream:
@@ -690,6 +721,9 @@ def run(args, report, desktop=None):
             if args.player and not args.switch:
                 command.append("--lightweight-player")
             report["lightweight_player"] = args.player
+            if args.compact_js:
+                command.append("--compact-js")
+            report["compact_js"] = args.compact_js
             if args.lean:
                 command.append("--lean-streaming")
             report["lean_streaming"] = args.lean
@@ -698,6 +732,8 @@ def run(args, report, desktop=None):
             with runner.Job(api, command, env, desktop=desktop) as job:
                 try:
                     observe(job, args, report, fixtures, companion_url)
+                    if args.inspect_gpu:
+                        report["renderer_switches"] = compact_renderers(job)
                     if args.extra_tabs:
                         report["extra_tabs_loaded"] = len(fixtures.matching(urls, job.started))
                 finally:
@@ -745,6 +781,7 @@ def main():
     parser.add_argument("--click-play", action="store_true", help="Use the visible YouTube Play button via a disposable loopback inspection session")
     parser.add_argument("--switch", action="store_true", help="Confirm the owned native player switch both ways")
     parser.add_argument("--player", action="store_true", help="Launch the lightweight embedded player")
+    parser.add_argument("--compact-js", action="store_true", help="Use Astra's built-in V8 memory option")
     parser.add_argument("--lean", action="store_true", help="Enable Astra Lean streaming in this disposable profile")
     parser.add_argument("--settle", default=SETTLE, type=int, help="Initial load time in seconds (1-60)")
     parser.add_argument("--isolated-desktop", action="store_true",
@@ -761,6 +798,8 @@ def main():
                 or args.switch or args.extra_tabs or args.click_play or args.frame_decoder):
             parser.error("--test-talk requires the single JSConf fixture URL without debugger options")
         args.isolated_desktop = args.play = args.player = True
+    if args.compact_js and args.experiment != "default":
+        parser.error("measure built-in compact JavaScript separately from inherited switches")
     if args.experiment != "default" and (args.click_play or args.frame_decoder):
         parser.error("keep browser switch experiments separate from debugger profiles")
     args.play = args.play or args.click_play

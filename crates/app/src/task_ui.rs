@@ -200,11 +200,22 @@ impl Playback {
 struct PlaybackObservation {
     watch: Option<PlaybackWatch>,
     attempts: u8,
+    had_native_audio: bool,
 }
 
 impl PlaybackObservation {
-    fn refresh(&mut self, tab: &TabRow) -> Option<Playback> {
+    fn refresh(&mut self, tab: &TabRow, native_audio: bool) -> Option<Playback> {
         if !tab.can_inspect {
+            return None;
+        }
+        // Native audio already determines the row's label. Keep an existing
+        // watcher across a single audible sample to avoid replaying it on blips.
+        let had_native_audio = std::mem::replace(&mut self.had_native_audio, native_audio);
+        if native_audio {
+            if had_native_audio {
+                self.watch = None;
+            }
+            self.attempts = 0;
             return None;
         }
         if self.watch.as_ref().is_some_and(PlaybackWatch::failed) {
@@ -269,6 +280,7 @@ struct Manager {
     env: Option<ICoreWebView2Environment>,
     extension_core: Option<ICoreWebView2>,
     extension_lookup: Option<ExtensionLookup>,
+    extension_inventory_open: bool,
     tabs: Vec<TabRow>,
     playback_watches: [Option<(u64, PlaybackObservation)>; 3],
     extra_playback_tab: Option<u64>,
@@ -412,6 +424,7 @@ pub fn show(
             .or_else(|| details.values().find_map(|tab| tab.view))
             .cloned(),
         extension_lookup: None,
+        extension_inventory_open: false,
         tabs,
         playback_watches: Default::default(),
         extra_playback_tab: None,
@@ -513,21 +526,31 @@ unsafe extern "system" fn dialog_proc(
             return 1;
         }
         WM_TIMER if wparam == REFRESH_TIMER => {
+            if manager.extension_inventory_open {
+                return 1;
+            }
             manager.refresh_processes(true);
             manager.refresh_playback();
             if IsWindowEnabled(dialog) != 0 {
                 if let Some((inventory, samples)) = manager.take_extension_lookup() {
+                    manager.extension_inventory_open = true;
+                    // The inventory owns its snapshot. Release live observation work
+                    // while the Task Manager lists are behind the modal dialog.
+                    manager.renderer_sampler = Sampler::default();
+                    manager.playback_watches = Default::default();
                     drop(manager);
                     let action = extension_ui::show_task_inventory(dialog, inventory, |pid| {
                         samples.get(&pid).map(|sample| sample.detail(pid))
                     });
+                    if IsWindow(dialog) == 0 {
+                        return 0;
+                    }
+                    let Ok(mut manager) = state.try_borrow_mut() else {
+                        return 0;
+                    };
+                    manager.extension_inventory_open = false;
                     if let Some(action) = action {
-                        if IsWindow(dialog) == 0 {
-                            return 0;
-                        }
-                        let Ok(mut manager) = state.try_borrow_mut() else {
-                            return 0;
-                        };
+                        manager.refresh_processes(true);
                         match action {
                             TaskInventoryAction::Refresh => {
                                 manager.start_extension_lookup();
@@ -1060,10 +1083,10 @@ impl Manager {
                 .iter_mut()
                 .flatten()
                 .find(|(id, _)| *id == tab.id)
-                .and_then(|(_, observation)| observation.refresh(tab));
+                .and_then(|(_, observation)| observation.refresh(tab, audio == Some(true)));
             let playback = match observed {
-                Some(Playback::Checking | Playback::Unknown) if audio != Some(true) => observed,
-                Some(Playback::Inactive) if audio != Some(true) && muted != Some(true) => observed,
+                Some(Playback::Checking | Playback::Unknown) => observed,
+                Some(Playback::Inactive) if muted != Some(true) => observed,
                 _ => {
                     Playback::sample(audio, muted, observed == Some(Playback::Playing)).or(observed)
                 }

@@ -3,7 +3,8 @@
 use super::Row;
 use std::{
     cell::Cell,
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{hash_map::Entry, BTreeSet, HashMap},
+    num::NonZeroU32,
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -102,11 +103,7 @@ impl Sampler {
                     // Discard the full frame graph before returning to the
                     // message loop. Only root counts and unique PIDs need to
                     // survive until the next process sample.
-                    let summary = status
-                        .ok()
-                        .and(infos)
-                        .and_then(collect)
-                        .and_then(|frames| summarize(&frames));
+                    let summary = status.ok().and(infos).and_then(collect).and_then(summarize);
                     result.set(Some(summary.unwrap_or_default()));
                 }
                 Ok(())
@@ -129,14 +126,49 @@ impl Sampler {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Frame {
     pid: u32,
-    parent: Option<u32>,
+    parent: Option<NonZeroU32>,
+    root: Cell<Option<NonZeroU32>>,
+    depth: Cell<u8>,
     cross_site: Option<bool>,
 }
 
 type Frames = HashMap<u32, Frame>;
+
+impl Frame {
+    fn new(pid: u32, parent: Option<u32>, cross_site: Option<bool>) -> Self {
+        Self {
+            pid,
+            parent: parent.and_then(NonZeroU32::new),
+            root: Cell::new(None),
+            depth: Cell::new(0),
+            cross_site,
+        }
+    }
+
+    // Cache the resolved root inline, preserving the immediate parent for
+    // renderer comparisons. The cached depth still counts against the full
+    // path limit, regardless of the order in which frames are enumerated.
+    fn resolve(&self, id: u32, frames: &Frames, remaining: u8) -> Option<(u32, u8)> {
+        let Some(parent) = self.parent else {
+            return Some((id, 0));
+        };
+        if let Some(root) = self.root.get() {
+            let depth = self.depth.get();
+            return (depth <= remaining).then_some((root.get(), depth));
+        }
+        let parent = parent.get();
+        let (root, depth) =
+            frames
+                .get(&parent)?
+                .resolve(parent, frames, remaining.checked_sub(1)?)?;
+        self.root.set(NonZeroU32::new(root));
+        self.depth.set(depth + 1);
+        Some((root, depth + 1))
+    }
+}
 
 // These keys exist only inside the COM callback. Neither host names nor source
 // URLs travel with the sample or appear in diagnostics.
@@ -294,13 +326,15 @@ fn collect(infos: ICoreWebView2ProcessExtendedInfoCollection) -> Option<Frames> 
                     }
                     _ => return None,
                 };
-                let frame = Frame {
-                    pid: pid as u32,
-                    parent,
-                    cross_site,
-                };
-                if frames.insert(id, frame).is_some_and(|old| old != frame) {
-                    return None;
+                let frame = Frame::new(pid as u32, parent, cross_site);
+                match frames.entry(id) {
+                    Entry::Vacant(entry) => {
+                        entry.insert(frame);
+                    }
+                    Entry::Occupied(entry) if entry.get() != &frame => {
+                        return None;
+                    }
+                    _ => {}
                 }
                 iter.MoveNext(&mut more).ok()?;
             }
@@ -309,23 +343,20 @@ fn collect(infos: ICoreWebView2ProcessExtendedInfoCollection) -> Option<Frames> 
     Some(frames)
 }
 
-fn summarize(frames: &Frames) -> Option<Summary> {
+fn summarize(frames: Frames) -> Option<Summary> {
     // Resolve cross-process children by ID. Count every root, including
     // WebViews absent from the dialog, when determining whether a PID is shared.
-    let mut owners = BTreeMap::<u32, BTreeSet<u32>>::new();
+    // One ordered set deduplicates (PID, root) pairs without allocating a
+    // separate tree for each renderer. Adjacent pairs expose shared PIDs.
+    let mut owners = BTreeSet::new();
     let mut result = HashMap::<u32, Usage>::new();
-    for (&id, frame) in frames {
-        let mut root = id;
-        let mut depth = 128usize;
-        while let Some(parent) = frames.get(&root)?.parent {
-            depth = depth.checked_sub(1)?;
-            root = parent;
-        }
-        owners.entry(frame.pid).or_default().insert(root);
+    for (&id, frame) in &frames {
+        let (root, _) = frame.resolve(id, &frames, 128)?;
+        owners.insert((frame.pid, root));
         let usage = result.entry(root).or_default();
         if let Some(parent) = frame.parent {
             match frame.cross_site {
-                Some(true) if frames.get(&parent)?.pid != frame.pid => {
+                Some(true) if frames.get(&parent.get())?.pid != frame.pid => {
                     usage.placement.separate += 1;
                 }
                 Some(true) => usage.placement.together += 1,
@@ -335,13 +366,14 @@ fn summarize(frames: &Frames) -> Option<Summary> {
         }
     }
 
-    for (pid, roots) in owners {
-        let shared = roots.len() > 1;
-        for root in roots {
-            let usage = result.get_mut(&root)?;
-            usage.pids.push(pid);
-            usage.shared |= shared;
-        }
+    drop(frames);
+    let mut owners = owners.into_iter().peekable();
+    let mut previous = None;
+    while let Some((pid, root)) = owners.next() {
+        let usage = result.get_mut(&root)?;
+        usage.pids.push(pid);
+        usage.shared |= previous == Some(pid) || owners.peek().is_some_and(|next| next.0 == pid);
+        previous = Some(pid);
     }
     Some(result)
 }
@@ -371,7 +403,7 @@ fn account(mut summary: Summary, before: &Counters, after: &Counters) -> Summary
 
 #[cfg(test)]
 fn attribute(frames: &Frames, before: &Counters, after: &Counters) -> Option<Summary> {
-    Some(account(summarize(frames)?, before, after))
+    Some(account(summarize(frames.clone())?, before, after))
 }
 
 #[cfg(test)]
@@ -379,11 +411,7 @@ mod tests {
     use super::*;
 
     fn frame(pid: u32, parent: Option<u32>) -> Frame {
-        Frame {
-            pid,
-            parent,
-            cross_site: None,
-        }
+        Frame::new(pid, parent, None)
     }
 
     fn counters() -> Counters {

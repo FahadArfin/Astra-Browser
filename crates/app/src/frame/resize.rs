@@ -8,6 +8,20 @@ pub(super) const TIMER: usize = 0xA53B;
 const FASTEST: Duration = Duration::from_nanos(16_666_667);
 const SLOWEST: Duration = Duration::from_nanos(33_333_333);
 
+// A small edge movement can require a whole new WebView surface. Pace
+// intermediate size changes against the area of a 1080p pane at 60 Hz,
+// allowing at least 30 previews per second on larger displays. This is a
+// scheduling hint, not a measure of resident memory or a video frame cap.
+fn surface_interval(pixels: u64) -> Duration {
+    const PIXELS_PER_SECOND: u64 = 1920 * 1080 * 60;
+    Duration::from_nanos(
+        pixels
+            .saturating_mul(1_000_000_000)
+            .div_ceil(PIXELS_PER_SECOND),
+    )
+    .min(SLOWEST)
+}
+
 // Consult DWM once on the first real size change of a drag. Its desktop
 // rate is a pacing hint only. Never block the window thread on a present.
 fn preview_interval() -> Duration {
@@ -264,6 +278,7 @@ impl Resize {
         };
         // Take each handle out of its slot before calling COM. No application
         // borrow or RefCell guard may cross a reentrant window callback.
+        let mut resized_pixels = 0_u64;
         for (slot, (id, rect)) in self.panes.iter().zip([
             (Some(view.window.active), Some(layout.content)),
             (view.window.split, layout.second),
@@ -274,6 +289,15 @@ impl Resize {
             if let Some(r) = rect.filter(|_| id == Some(pane.id)) {
                 let bounds = [r.left, r.top, r.right, r.bottom];
                 if pane.bounds != bounds && crate::browser::set_bounds(&pane.controller, bounds) {
+                    // A split divider can translate one pane without resizing
+                    // it. Charge only changed dimensions across both panes.
+                    let [left, top, right, bottom] = pane.bounds;
+                    let width = r.right.abs_diff(r.left);
+                    let height = r.bottom.abs_diff(r.top);
+                    if width != right.abs_diff(left) || height != bottom.abs_diff(top) {
+                        let area = u64::from(width) * u64::from(height);
+                        resized_pixels = resized_pixels.saturating_add(area);
+                    }
                     pane.bounds = bounds;
                     pane.resized = true;
                 }
@@ -287,8 +311,9 @@ impl Resize {
         // Leave input and paint room when a slow bounds call consumes the
         // entire composition interval. Never run a burst of overdue previews.
         let finished = Instant::now();
-        let interval = self.interval.get();
-        let next = (now + interval).max(finished + interval / 2);
+        let desktop = self.interval.get();
+        let interval = desktop.max(surface_interval(resized_pixels));
+        let next = (now + interval).max(finished + desktop / 2);
         self.next.set(Some(next));
         if self.pending.take() && self.active.get() {
             self.schedule(hwnd, next - finished);

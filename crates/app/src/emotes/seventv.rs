@@ -1,7 +1,7 @@
 use std::fmt;
 
 use serde::{
-    de::{IgnoredAny, SeqAccess, Visitor},
+    de::{DeserializeOwned, IgnoredAny, MapAccess, SeqAccess, Visitor},
     Deserialize, Deserializer,
 };
 use serde_json::value::RawValue;
@@ -23,13 +23,19 @@ pub(super) fn channel_endpoint(input: &str) -> Option<String> {
 }
 
 pub(super) fn channel_codes(response: &[u8]) -> serde_json::Result<Vec<String>> {
-    let channel: Channel = serde_json::from_slice(response)?;
+    let channel: Channel = parse_catalog(response)?;
     Ok(channel.emote_set.unwrap_or_default().into_codes())
 }
 
 pub(super) fn codes(response: &[u8]) -> serde_json::Result<Vec<String>> {
-    let set: EmoteSet = serde_json::from_slice(response)?;
+    let set: EmoteSet = parse_catalog(response)?;
     Ok(set.into_codes())
+}
+
+fn parse_catalog<T: DeserializeOwned>(response: &[u8]) -> serde_json::Result<T> {
+    let json =
+        std::str::from_utf8(response).map_err(<serde_json::Error as serde::de::Error>::custom)?;
+    serde_json::from_str(json)
 }
 
 #[derive(Deserialize)]
@@ -68,10 +74,10 @@ impl<'de> Visitor<'de> for AliasList {
     fn visit_seq<A: SeqAccess<'de>>(self, mut entries: A) -> Result<Self::Value, A::Error> {
         let mut codes = Vec::new();
         for _ in 0..MAX_RECORDS {
-            let Some(entry) = entries.next_element::<&RawValue>()? else {
+            let Some(ActiveEmote(code)) = entries.next_element()? else {
                 return Ok(Aliases(codes));
             };
-            if let Some(code) = active_code(entry) {
+            if let Some(code) = code {
                 codes.push(code);
             }
         }
@@ -80,23 +86,94 @@ impl<'de> Visitor<'de> for AliasList {
     }
 }
 
-#[derive(Deserialize)]
-struct ActiveEmote<'a> {
-    #[serde(borrow)]
-    name: Option<&'a RawValue>,
+struct ActiveEmote(Option<String>);
+
+impl<'de> Deserialize<'de> for ActiveEmote {
+    fn deserialize<D: Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
+        decoder.deserialize_any(ActiveEmoteVisitor)
+    }
 }
 
-fn active_code(entry: &RawValue) -> Option<String> {
-    let raw = entry.get();
-    if !raw.starts_with('{') {
-        return None;
+#[derive(Deserialize)]
+#[serde(field_identifier, rename_all = "snake_case")]
+enum EmoteField {
+    Name,
+    #[serde(other)]
+    Other,
+}
+
+struct ActiveEmoteVisitor;
+
+impl<'de> Visitor<'de> for ActiveEmoteVisitor {
+    type Value = ActiveEmote;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("an active 7TV emote")
     }
-    // The active name is the alias that viewers type. Skip canonical names,
-    // image variants and all other metadata without allocating a JSON tree.
-    let emote: ActiveEmote<'_> = serde_json::from_str(raw).ok()?;
-    let name = emote.name?.get();
+
+    fn visit_map<A: MapAccess<'de>>(self, mut fields: A) -> Result<Self::Value, A::Error> {
+        // Decode only the active alias. Image and owner metadata stay in the
+        // input and are skipped once by the same response deserializer.
+        let mut name = None;
+        let mut duplicate_name = false;
+        while let Some(field) = fields.next_key()? {
+            match field {
+                EmoteField::Name if name.is_none() => name = Some(fields.next_value()?),
+                EmoteField::Name => {
+                    duplicate_name = true;
+                    fields.next_value::<IgnoredAny>()?;
+                }
+                EmoteField::Other => {
+                    fields.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        let code = if duplicate_name {
+            None
+        } else {
+            name.and_then(active_code)
+        };
+        Ok(ActiveEmote(code))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Self::Value, A::Error> {
+        while items.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(ActiveEmote(None))
+    }
+
+    fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(ActiveEmote(None))
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(ActiveEmote(None))
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(ActiveEmote(None))
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(ActiveEmote(None))
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(ActiveEmote(None))
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(ActiveEmote(None))
+    }
+}
+
+fn active_code(name: &RawValue) -> Option<String> {
+    let name = name.get();
     if name.len() > MAX_ALIAS_TOKEN_BYTES {
         return None;
+    }
+    let text = name.strip_prefix('"')?.strip_suffix('"')?;
+    if !text.contains('\\') {
+        return (!text.is_empty() && text.len() <= MAX_CODE_BYTES).then(|| text.to_owned());
     }
     let code: String = serde_json::from_str(name).ok()?;
     (!code.is_empty() && code.len() <= MAX_CODE_BYTES).then_some(code)

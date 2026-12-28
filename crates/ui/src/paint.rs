@@ -1005,16 +1005,44 @@ impl<'a> Canvas<'a> {
     fn chrome(&self, l: &Layout, state: &ChromeState<'_>, sparse: bool) {
         let (w, hover, hover_level) = (state.window, state.hover, state.hover_level);
         let (focused, focus_level) = (state.focused, state.focus_level);
+        let p = self.colors;
+        let bar = l.toolbar;
+        let dirty = self.dirty;
         if l.chrome_count == 0 {
+            self.fill(dirty, p.tray);
             return;
+        }
+        // The toolbar is opaque. Cover only the surrounding tray so a
+        // direct repaint never clears the toolbar to a different color.
+        if !overlaps(bar, dirty) {
+            self.fill(dirty, p.tray);
+        } else {
+            let RECT {
+                left,
+                top,
+                right,
+                bottom,
+            } = dirty;
+            let y0 = top.max(bar.top);
+            let y1 = bottom.min(bar.bottom);
+            if top < y0 {
+                self.fill(rect(left, top, right, y0), p.tray);
+            }
+            if y1 < bottom {
+                self.fill(rect(left, y1, right, bottom), p.tray);
+            }
+            if left < bar.left {
+                self.fill(rect(left, y0, bar.left, y1), p.tray);
+            }
+            if bar.right < right {
+                self.fill(rect(bar.right, y0, right, y1), p.tray);
+            }
         }
         // A direct paint retains the window's exact update region. Avoid
         // finding tabs, parsing addresses and drawing icons in the gap
         // between two independently invalidated controls.
         let visible =
             |r| overlaps(r, self.dirty) && (!sparse || unsafe { RectVisible(self.dc, &r) != 0 });
-        let p = self.colors;
-        let bar = l.toolbar;
         self.fill(bar, p.surface);
         self.fill(
             rect(bar.left, bar.bottom - 1, bar.right, bar.bottom),
@@ -1312,7 +1340,7 @@ pub unsafe fn paint(
         }
         // rcPaint is only a bounding box. Check complexity once per
         // WM_PAINT, before any temporary region clips are installed.
-        let complex = pixels(dirty) > MAX_COMPLEX_BUFFER_PIXELS
+        let complex = (s.lean_streaming || pixels(dirty) > MAX_COMPLEX_BUFFER_PIXELS)
             && GetClipBox(target, &mut RECT::default()) == COMPLEXREGION;
         let buffer_limit = if complex {
             MAX_COMPLEX_BUFFER_PIXELS
@@ -1356,7 +1384,6 @@ pub unsafe fn paint(
                 return false;
             }
             if let Layer::Chrome = layer {
-                canvas.fill(dirty, p.tray);
                 canvas.chrome(
                     l,
                     &ChromeState {
@@ -1437,9 +1464,16 @@ pub unsafe fn paint(
                     }
                 }
             }
-            present_region(target, region, &resources, buffer_limit, &|dc, r| {
-                draw(dc, r, part)
-            });
+            // Lean streaming uses the redirected window surface directly
+            // for browser controls, including small hover animations. This
+            // avoids a compatible DC, a scratch bitmap and the final blit.
+            if s.lean_streaming && matches!(part, Layer::Chrome) {
+                draw(target, region, part);
+            } else {
+                present_region(target, region, &resources, buffer_limit, &|dc, r| {
+                    draw(dc, r, part)
+                });
+            }
         }
     }
     EndPaint(hwnd, &ps);

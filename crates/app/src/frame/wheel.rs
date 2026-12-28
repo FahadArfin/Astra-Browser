@@ -29,11 +29,30 @@ impl Axis {
 #[derive(Default)]
 pub(super) struct Wheel {
     axes: Cell<[Axis; 2]>,
+    hover_routing: Cell<Option<bool>>,
 }
 
 impl Wheel {
     pub(super) fn reset(&self) {
         self.axes.set(Default::default());
+    }
+
+    pub(super) fn invalidate_routing(&self) {
+        self.hover_routing.set(None);
+    }
+
+    fn routes_to_hover(&self) -> bool {
+        if let Some(enabled) = self.hover_routing.get() {
+            return enabled;
+        }
+        let mut routing = MOUSEWHEEL_ROUTING_FOCUS;
+        // Hybrid mode follows focus for desktop windows. Defer to Windows
+        // when its routing preference is unavailable.
+        let enabled = unsafe {
+            SystemParametersInfoW(SPI_GETMOUSEWHEELROUTING, 0, (&raw mut routing).cast(), 0) != 0
+        } && routing == MOUSEWHEEL_ROUTING_MOUSE_POS;
+        self.hover_routing.set(Some(enabled));
+        enabled
     }
 
     fn steps(&self, msg: u32, wp: WPARAM, time: u32) -> i32 {
@@ -159,7 +178,7 @@ pub(super) unsafe fn handle(
     let inside = |r: RECT| pos.x >= r.left && pos.x < r.right && pos.y >= r.top && pos.y < r.bottom;
     if inside(layout.content) || layout.second.is_some_and(inside) {
         state.wheel.reset();
-        return handoff(hwnd, state.edit, screen, msg, wp, lp);
+        return state.wheel.routes_to_hover() && handoff(hwnd, state.edit, screen, msg, wp, lp);
     }
     if wp as u16 != 0
         || view.geometry.3

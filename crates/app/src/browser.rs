@@ -362,9 +362,12 @@ impl App {
                             let lease = Rc::downgrade(&pending.lease);
                             self.capture_pending = Some(pending);
                             let epoch = l.epoch;
-                            engine::tools::thumbnail(&l.view.core, lease, move |b| {
-                                queue(Msg::Thumbnail(id, epoch, capture, b))
-                            });
+                            engine::tools::tab_thumbnail(
+                                &l.view.core,
+                                lease,
+                                ui::previews::reduced_budget(),
+                                move |b| queue(Msg::Thumbnail(id, epoch, capture, b)),
+                            );
                             l.hidden = Some(Instant::now());
                             continue;
                         }
@@ -402,9 +405,14 @@ impl App {
             && !self.engine_failed
         {
             self.initializing = true;
-            if let Err(e) =
-                engine::initialize(&self.profile.dir.join("WebView2"), self.extensions, send(0))
-            {
+            let compact = self.compact_once || self.state.settings.compact_javascript;
+            self.compact_requested = Some(compact);
+            if let Err(e) = engine::initialize(
+                &self.profile.dir.join("WebView2"),
+                self.extensions,
+                compact,
+                send(0),
+            ) {
                 self.initializing = false;
                 self.engine_failed = true;
                 self.profile_tool = None;
@@ -647,13 +655,30 @@ impl App {
                         if !t.loading {
                             live.navigation_count = live.navigation_count.max(2);
                         }
+                        // A background feed can rewrite its history indefinitely.
+                        // Invalidate outstanding probes and memory hints, but
+                        // retain time hidden for the next fresh activity check.
+                        let hidden = live.hidden.filter(|_| {
+                            !new_document
+                                && same_origin
+                                && !live.shown
+                                && !live.inspecting
+                                && !t.loading
+                                && !t.sleeping
+                                && !t.audio
+                        });
                         live.cancel_sleep(t);
+                        if let Some(since) = hidden {
+                            live.hidden = Some(since);
+                        }
                         self.serial += 1;
                         live.epoch = self.serial;
                         t.scroll = 0;
                         t.url = url;
                     }
-                    if new_document || !same_origin || t.loading {
+                    // Loading edges reconcile controllers separately. History
+                    // edits during a long load still need only the local frame.
+                    if new_document || !same_origin {
                         self.dirty = true;
                         return self.sync();
                     }

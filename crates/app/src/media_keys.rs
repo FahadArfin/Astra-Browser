@@ -28,7 +28,7 @@ struct Pane {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Playback {
     Playing,
-    SessionPaused,
+    Paused,
     Inactive,
 }
 
@@ -176,10 +176,15 @@ impl App {
                 chosen = Some(pane.target);
                 break;
             }
-            if pane.playback == Some(Playback::SessionPaused) && paused.is_none() {
+            if pane.playback == Some(Playback::Paused) && paused.is_none() {
                 paused = Some(pane.target);
             }
             if ambiguous && pane.playback.is_none() {
+                let lightweight = model::player::local(&tab.url).is_some();
+                let allow_resume = matches!(
+                    request.command,
+                    media::Command::Play | media::Command::PlayPause
+                );
                 let core = live.view.core.clone();
                 let pending = Rc::new(Cell::new(Some(request)));
                 let complete = pending.clone();
@@ -187,14 +192,18 @@ impl App {
                     ExecuteScriptCompletedHandler::create(Box::new(move |status, json| {
                         let playback = match (status.is_ok(), json.as_str()) {
                             (true, "1") => Playback::Playing,
-                            (true, "2") => Playback::SessionPaused,
+                            (true, "2") => Playback::Paused,
                             _ => Playback::Inactive,
                         };
                         finish_probe(&complete, index, playback);
                         Ok(())
                     }));
-                if engine::player_frame::execute(&core, &media_session_probe_script(), &handler)
-                    .is_err()
+                if engine::player_frame::execute(
+                    &core,
+                    &media_session_probe_script(lightweight, allow_resume),
+                    &handler,
+                )
+                .is_err()
                 {
                     finish_probe(&pending, index, Playback::Inactive);
                 }
@@ -235,10 +244,25 @@ impl App {
     }
 }
 
-fn media_session_probe_script() -> HSTRING {
+fn media_session_probe_script(lightweight: bool, allow_resume: bool) -> HSTRING {
+    // In a dedicated provider frame a single ready video is unambiguous.
+    // Skip the general player ranking and its layout queries in this case.
+    const SINGLE_PLAYER: &str = r#"
+        const players = document.querySelectorAll('video,audio');
+        const video = players.length === 1 ? players[0] : null;
+        if (video instanceof HTMLVideoElement && !video.ended && !video.error
+            && video.videoWidth > 0 && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA
+            && !(video.loop && (video.muted || video.volume === 0))) {
+            if (!video.paused) return 1;
+            if (allowResume) return 2;
+        }
+    "#;
+    let quick_probe = if lightweight { SINGLE_PLAYER } else { "" };
     let playing = media::hardware_probe_script();
     HSTRING::from(format!(
         "(() => {{
+            const allowResume = {allow_resume};
+            {quick_probe}
             if ({playing}) return 1;
             const session = navigator.mediaSession;
             return session?.playbackState === 'paused' && !!session.metadata ? 2 : 0;

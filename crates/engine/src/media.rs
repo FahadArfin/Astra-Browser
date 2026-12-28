@@ -23,33 +23,38 @@ pub struct Snapshot {
 // Back off when progress stalls and spend the retry budget only while visible.
 const RESTORE_SCROLL: &str = r#"
     (url, target) => {
-        const root = document.scrollingElement;
-        if (!root || location.href !== url || window.scrollY !== 0
+        if (!document.scrollingElement || location.href !== url || window.scrollY !== 0
             || navigator.userActivation?.hasBeenActive) return;
 
         const restoreKey = Symbol.for('astra.scrollRestore');
         if (document[restoreKey]) return;
         let expectedY = 0;
-        let lastAvailable = -1;
-        const availableY = () => Math.max(0, root.scrollHeight - root.clientHeight);
+        let lastReached = -1;
+        function availableY() {
+            const root = document.scrollingElement;
+            return root ? Math.max(0, root.scrollHeight - root.clientHeight) : null;
+        }
         function positionMatches() {
             const currentY = window.scrollY;
             if (Math.abs(currentY - expectedY) <= 1) return true;
             const available = availableY();
             // Layout can shrink the document and clamp our last position.
-            if (available >= expectedY || Math.abs(currentY - available) > 1) return false;
+            if (available === null || available >= expectedY
+                || Math.abs(currentY - available) > 1) return false;
             expectedY = currentY;
-            lastAvailable = -1;
+            lastReached = -1;
             return true;
         }
         function advance() {
             const available = availableY();
+            if (available === null) return false;
             const next = Math.min(target, available);
-            if (available !== lastAvailable && next > expectedY) {
+            if (next !== lastReached && next > expectedY) {
                 window.scrollTo({ left: window.scrollX, top: next, behavior: 'instant' });
                 expectedY = window.scrollY;
+                // A startup overlay can block scrolling without changing document height.
+                lastReached = Math.abs(next - expectedY) <= 1 ? next : -1;
             }
-            lastAvailable = available;
             return Math.abs(target - expectedY) <= 1;
         }
 
@@ -71,7 +76,7 @@ const RESTORE_SCROLL: &str = r#"
             if (document.hidden) return;
             const now = performance.now();
             if (now - started >= 20000 || now - lastProgress >= 5000
-                || location.href !== url || document.scrollingElement !== root || !positionMatches()) {
+                || location.href !== url || !positionMatches()) {
                 stop();
                 return;
             }
@@ -108,7 +113,9 @@ const RESTORE_SCROLL: &str = r#"
         for (const type of ['wheel', 'pointerdown', 'touchstart', 'keydown']) {
             window.addEventListener(type, event => { if (event.isTrusted) stop(); }, options);
         }
-        window.addEventListener('scroll', () => { if (!positionMatches()) stop(); }, options);
+        document.addEventListener('scroll', () => { if (!positionMatches()) stop(); }, {
+            passive: true, signal: listeners.signal,
+        });
         window.addEventListener('pagehide', stop, options);
         window.addEventListener('popstate', stop, options);
         window.addEventListener('hashchange', stop, options);
@@ -156,20 +163,21 @@ const SLEEP_PROBE: PCWSTR = w!(r#"
     if (document.visibilityState !== 'hidden' || document.readyState !== 'complete'
         || document.designMode !== 'off' || !document.body || document.hasFocus()
         || window.onbeforeunload || window.__rustBrowserUnedited === false
-        || window.frames.length || document.pictureInPictureElement
+        || document.pictureInPictureElement
         || window.documentPictureInPicture?.window || document.fullscreenElement) return null;
     const session = navigator.mediaSession;
     if (session?.metadata || session?.playbackState !== 'none') return null;
 
     // Classify the route once and detect mounted inline chat during the
     // bounded scan below. A paused player can still have an active chat.
-    let youtubeChat = false, twitchChat = false;
+    let youtubeChat = false, youtubeWatch = false, twitchChat = false;
     const page = window.location;
     if (page?.protocol === 'https:' && !page.port) {
         const host = page.hostname.replace(/\.$/, '');
         const path = page.pathname.replace(/\/$/, '');
-        youtubeChat = ['www.youtube.com', 'm.youtube.com', 'youtube.com'].includes(host)
-            && (path === '/watch' || /^\/live\/[A-Za-z0-9_-]+$/.test(path));
+        const youtube = ['www.youtube.com', 'm.youtube.com', 'youtube.com'].includes(host);
+        youtubeWatch = youtube && path === '/watch';
+        youtubeChat = youtubeWatch || (youtube && /^\/live\/[A-Za-z0-9_-]+$/.test(path));
         const twitchChannel = ['www.twitch.tv', 'm.twitch.tv', 'twitch.tv'].includes(host)
             && /^\/(?:moderator\/)?[A-Za-z0-9_]+$/.test(path);
         const twitchManager = host === 'dashboard.twitch.tv'
@@ -183,6 +191,26 @@ const SLEEP_PROBE: PCWSTR = w!(r#"
     const unedited = window.__rustBrowserUnedited === true;
     const exitHandler = !!(window.onpagehide || window.onunload);
     if (exitHandler && !unedited) return null;
+
+    // A single same-origin YouTube replay frame may share a low memory
+    // target with its paused page. It must pass the same bounded scan.
+    const frames = window.frames.length;
+    if (frames && (frames !== 1 || !youtubeWatch || !unedited)) return null;
+    function replayDocument(frame) {
+        if (frame.hasAttribute('srcdoc')
+            || !frame.closest('ytd-live-chat-frame,ytm-live-chat-frame')) return null;
+        const child = frame.contentDocument;
+        const view = child?.defaultView;
+        if (!view || view.location.origin !== page.origin
+            || view.location.pathname !== '/live_chat_replay' || child.URL !== frame.src
+            || child.visibilityState !== 'hidden' || child.readyState !== 'complete'
+            || child.designMode !== 'off' || !child.body || child.hasFocus()
+            || view.frames.length || view.onbeforeunload || view.onpagehide || view.onunload
+            || child.pictureInPictureElement || view.documentPictureInPicture?.window
+            || child.fullscreenElement) return null;
+        const media = view.navigator.mediaSession;
+        return !media?.metadata && media?.playbackState === 'none' ? child : null;
+    }
 
     // A results page may mirror its committed query in the search box.
     // Compare locally, once per probe. No trust in the site for any other
@@ -228,16 +256,25 @@ const SLEEP_PROBE: PCWSTR = w!(r#"
     }
     const roots = [document];
     let remaining = 65536, elements = 0;
-    let canSleep = !exitHandler && window.__rustBrowserSleepClear === true;
+    let canSleep = !frames && !exitHandler && window.__rustBrowserSleepClear === true;
     let mountedChat = false, liveStream = false;
+    let replay = null;
     while (roots.length) {
         const root = roots.pop();
+        const inReplay = replay !== null && (root === replay || root.ownerDocument === replay);
+        const element = inReplay ? replay.defaultView.Element : Element;
         const walker = document.createTreeWalker(root);
         for (let el; (el = walker.nextNode());) {
             if (--remaining < 0) return null;
-            if (!(el instanceof Element)) continue;
+            if (!(el instanceof element)) continue;
             if (++elements > 32768) return null;
             const name = el.localName;
+            if (name === 'iframe' && frames && !replay) {
+                replay = replayDocument(el);
+                if (!replay) return null;
+                roots.push(replay);
+                continue;
+            }
             if (typeof name !== 'string' || el.matches(blockers)) return null;
             if (youtubeChat) {
                 if (name === 'ytd-live-chat-frame' || name === 'ytm-live-chat-frame') {
@@ -254,6 +291,12 @@ const SLEEP_PROBE: PCWSTR = w!(r#"
             if (shadow) {
                 canSleep = false;
                 roots.push(shadow);
+            }
+            if (inReplay) {
+                // Replay frames do not have the top document's edit watch.
+                if (el.matches('form,input,textarea,audio,video,[is],'
+                    + '[role~="textbox" i],[role~="searchbox" i],[role~="combobox" i]')) return null;
+                continue;
             }
             if (name === 'input') {
                 canSleep = false;
@@ -297,7 +340,7 @@ const SLEEP_PROBE: PCWSTR = w!(r#"
             }
         }
     }
-    if (!elements) return null;
+    if (!elements || (frames && (!replay || liveStream))) return null;
     if (!canSleep) return { target_only: true };
     return { sleep_scroll: Math.max(0, Math.round(window.scrollY)) };
 })()
@@ -400,20 +443,6 @@ const PROBE: &str = r#"
     const youtube = location.hostname === 'youtube.com' || location.hostname.endsWith('.youtube.com');
     const live = !!player && (player.duration === Infinity || (youtube && !!video
         && !!video.closest('#movie_player.ytp-live, ytd-watch-flexy[is-live] #movie_player')));
-    const seconds = value => Number.isFinite(value) && value >= 0 && value < 4294967295
-        ? Math.floor(value) : null;
-    // TimeRanges are ordered and disjoint. Later ranges cannot fill a gap at
-    // the playhead, and players such as WebRTC may expose no ranges at all.
-    function contiguousAhead(ranges, time) {
-        for (let i = 0; i < ranges.length; i++) {
-            if (time < ranges.start(i)) break;
-            const end = ranges.end(i);
-            if (time <= end) return end - time;
-        }
-        return null;
-    }
-    const aheadSample = (ranges, time, ahead) => ranges.length && Number.isFinite(time)
-        ? seconds((ahead ?? 0) * 10) : null;
     let ahead = null;
     let buffer_coverage = null;
     let bufferSample = null;
@@ -451,147 +480,8 @@ const PROBE: &str = r#"
             }
         }
     }
-    // Start only on inspection. One player per document, no polling or
-    // frame callbacks. Intrinsic size changes can include manual switches
-    // and cannot establish bitrate or the site's adaptation policy.
-    function observeAdaptation(target) {
-        const key = Symbol.for('astra.browser.playbackWindow.v1');
-        const now = performance.now();
-        const limit = 120000;
-        const activeVideo = document.visibilityState === 'visible' && target?.isConnected
-            && !target.paused && !target.error && !target.ended && target.readyState
-            && target.playbackRate > 0;
-        const sameSource = (state, media) => state.src === media.currentSrc
-            && (state.srcObject ? state.srcObject.deref() === media.srcObject : !media.srcObject);
-        const sampleResolution = (state, media) => {
-            const width = media.videoWidth;
-            const height = media.videoHeight;
-            if (!width || !height || (width === state.width && height === state.height)) return;
-            if (state.changes < 65535) {
-                const previousPixels = state.width * state.height;
-                const pixels = width * height;
-                state.changes++;
-                if (pixels > previousPixels) state.increases++;
-                if (pixels < previousPixels) state.reductions++;
-            }
-            state.width = width;
-            state.height = height;
-        };
-        const sampleBuffer = (state, sample) => {
-            if (sample !== null) state.minAhead = Math.min(state.minAhead ?? sample, sample);
-        };
-        const report = (state, at) => {
-            const pending = at - (state.waitingSince ?? at);
-            return {
-                elapsed_ms: Math.floor(at - state.start),
-                changes: state.changes, increases: state.increases, reductions: state.reductions,
-                start_resolution: state.startResolution,
-                end_resolution: [state.width, state.height],
-                waits: state.waits, wait_ms: Math.floor(state.waited + pending),
-                longest_ms: Math.floor(Math.max(state.longest, pending)),
-                min_ahead_tenths: state.minAhead
-            };
-        };
-        const prior = document[key];
-        if (prior) {
-            // Consume once. Reading a report must not start another observation.
-            prior.stop();
-            const elapsed = now - prior.start;
-            if (activeVideo && prior.ref.deref() === target && sameSource(prior, target)
-                && elapsed >= 0 && elapsed < limit) {
-                // The browser may have updated the dimensions before delivering resize.
-                if (!target.seeking) {
-                    sampleResolution(prior, target);
-                    sampleBuffer(prior, bufferSample);
-                }
-                return report(prior, now);
-            }
-        }
-        if (!activeVideo || target.seeking || !target.videoWidth || !target.videoHeight) return null;
-        {
-            const controller = new AbortController();
-            const options = { passive: true, signal: controller.signal };
-            let timer;
-            const stop = () => {
-                controller.abort();
-                clearTimeout(timer);
-                if (document[key] === state) delete document[key];
-            };
-            const stopOnMediaEvent = event => {
-                if (event.isTrusted) stop();
-            };
-            const state = {
-                ref: new WeakRef(target), start: now, stop,
-                src: target.currentSrc, srcObject: target.srcObject ? new WeakRef(target.srcObject) : null,
-                startResolution: [target.videoWidth, target.videoHeight],
-                width: target.videoWidth, height: target.videoHeight,
-                running: target.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA && target.played.length > 0,
-                changes: 0, increases: 0, reductions: 0,
-                waits: 0, waitingSince: null, waited: 0, longest: 0,
-                minAhead: bufferSample
-            };
-            const update = event => {
-                if (!event.isTrusted) return;
-                const t = performance.now();
-                const m = event.currentTarget;
-                if (t - state.start >= limit || !m.isConnected || m.error || m.ended
-                    || m.paused || m.playbackRate <= 0 || document.hidden
-                    || !sameSource(state, m)) return stop();
-                if (!m.seeking && (event.type === 'resize' || event.type === 'playing'
-                    || event.type === 'seeked')) {
-                    sampleResolution(state, m);
-                }
-                if (event.type === 'resize' || event.type === 'seeked' || event.type === 'ratechange') return;
-                if (!m.seeking && (event.type === 'waiting' || event.type === 'playing')) {
-                    const ranges = m.buffered;
-                    const time = m.currentTime;
-                    sampleBuffer(state, aheadSample(ranges, time, contiguousAhead(ranges, time)));
-                }
-                // Count one waiting episode per uninterrupted run of playback.
-                // Initial loads, seeks and paused time are excluded.
-                if (event.type === 'waiting' && !m.seeking) {
-                    if (state.running) {
-                        state.waitingSince = t;
-                        state.waits = Math.min(65535, state.waits + 1);
-                        state.running = false;
-                    }
-                    return;
-                }
-                if (state.waitingSince !== null) {
-                    const duration = t - state.waitingSince;
-                    state.waited += duration;
-                    state.longest = Math.max(state.longest, duration);
-                    state.waitingSince = null;
-                }
-                state.running = !m.seeking && event.type === 'playing';
-            };
-            try {
-                Object.defineProperty(document, key, { value: state, configurable: true });
-                timer = setTimeout(stop, limit);
-                window.addEventListener('pagehide', stop, options);
-                document.addEventListener('visibilitychange', stop, options);
-                // A single-page player can reuse its video node across titles.
-                if (window.navigation) {
-                    window.navigation.addEventListener('currententrychange', stop, options);
-                } else {
-                    window.addEventListener('popstate', stop, options);
-                    window.addEventListener('hashchange', stop, options);
-                }
-                for (const type of ['pause', 'ended', 'error', 'emptied', 'loadstart']) {
-                    target.addEventListener(type, stopOnMediaEvent, options);
-                }
-                for (const type of ['resize', 'waiting', 'playing', 'seeking', 'seeked', 'ratechange']) {
-                    target.addEventListener(type, update, options);
-                }
-            } catch {
-                stop();
-                return null;
-            }
-            return report(state, now);
-        }
-    }
     let adaptation = null;
-    try { adaptation = observeAdaptation(video); } catch { /* Keep basic diagnostics available. */ }
+    try { adaptation = observeAdaptation(video, bufferSample); } catch { /* Keep basic diagnostics available. */ }
     const test = video || document.createElement('video');
     const codecs = [
         'video/mp4; codecs="av01.0.05M.08"', 'video/webm; codecs="vp9"',
@@ -622,6 +512,162 @@ const PROBE: &str = r#"
         resolution: video ? [video.videoWidth, video.videoHeight] : null,
         frames: quality ? [quality.droppedVideoFrames, quality.totalVideoFrames] : null
     };
+"#;
+
+// Keep the observer outside the one-shot probe scope so its callbacks do not
+// capture the selected player, metadata, or other temporary diagnostics.
+const PLAYBACK_WINDOW: &str = r#"
+    const seconds = value => Number.isFinite(value) && value >= 0 && value < 4294967295
+        ? Math.floor(value) : null;
+    // TimeRanges are ordered and disjoint. Later ranges cannot fill a gap at
+    // the playhead, and players such as WebRTC may expose no ranges at all.
+    function contiguousAhead(ranges, time) {
+        for (let i = 0; i < ranges.length; i++) {
+            if (time < ranges.start(i)) break;
+            const end = ranges.end(i);
+            if (time <= end) return end - time;
+        }
+        return null;
+    }
+    const aheadSample = (ranges, time, ahead) => ranges.length && Number.isFinite(time)
+        ? seconds((ahead ?? 0) * 10) : null;
+    // Start only on inspection. One player per document, no polling or
+    // frame callbacks. Intrinsic size changes can include manual switches
+    // and cannot establish bitrate or the site's adaptation policy.
+    const key = Symbol.for('astra.browser.playbackWindow.v1');
+    const limit = 120000;
+    const sameSource = (state, media) => state.src === media.currentSrc
+        && (state.srcObject ? state.srcObject.deref() === media.srcObject : !media.srcObject);
+    function sampleResolution(state, media) {
+        const width = media.videoWidth;
+        const height = media.videoHeight;
+        if (!width || !height || (width === state.width && height === state.height)) return;
+        if (state.changes < 65535) {
+            const previousPixels = state.width * state.height;
+            const pixels = width * height;
+            state.changes++;
+            if (pixels > previousPixels) state.increases++;
+            if (pixels < previousPixels) state.reductions++;
+        }
+        state.width = width;
+        state.height = height;
+    }
+    function sampleBuffer(state, sample) {
+        if (sample !== null) state.minAhead = Math.min(state.minAhead ?? sample, sample);
+    }
+    function report(state, at) {
+        const pending = at - (state.waitingSince ?? at);
+        return {
+            elapsed_ms: Math.floor(at - state.start),
+            changes: state.changes, increases: state.increases, reductions: state.reductions,
+            start_resolution: state.startResolution,
+            end_resolution: [state.width, state.height],
+            waits: state.waits, wait_ms: Math.floor(state.waited + pending),
+            longest_ms: Math.floor(Math.max(state.longest, pending)),
+            min_ahead_tenths: state.minAhead
+        };
+    }
+    function stopObservation(state) {
+        clearTimeout(state.timer);
+        if (document[key] === state) delete document[key];
+        state.controller.abort();
+    }
+    function handleObservationEvent(event) {
+        const state = this;
+        const m = event.currentTarget;
+        if (m !== state.ref.deref()) return stopObservation(state);
+        if (!event.isTrusted) return;
+        const type = event.type;
+        if (type === 'pause' || type === 'ended' || type === 'error'
+            || type === 'emptied' || type === 'loadstart') return stopObservation(state);
+        const t = performance.now();
+        if (t - state.start >= limit || !m.isConnected || m.error || m.ended
+            || m.paused || m.playbackRate <= 0 || document.hidden
+            || !sameSource(state, m)) return stopObservation(state);
+        if (!m.seeking && (type === 'resize' || type === 'playing' || type === 'seeked')) {
+            sampleResolution(state, m);
+        }
+        if (type === 'resize' || type === 'seeked' || type === 'ratechange') return;
+        if (!m.seeking && (type === 'waiting' || type === 'playing')) {
+            const ranges = m.buffered;
+            const time = m.currentTime;
+            sampleBuffer(state, aheadSample(ranges, time, contiguousAhead(ranges, time)));
+        }
+        // Count one waiting episode per uninterrupted run of playback.
+        // Initial loads, seeks and paused time are excluded.
+        if (type === 'waiting' && !m.seeking) {
+            if (state.running) {
+                state.waitingSince = t;
+                state.waits = Math.min(65535, state.waits + 1);
+                state.running = false;
+            }
+            return;
+        }
+        if (state.waitingSince !== null) {
+            const duration = t - state.waitingSince;
+            state.waited += duration;
+            state.longest = Math.max(state.longest, duration);
+            state.waitingSince = null;
+        }
+        state.running = !m.seeking && type === 'playing';
+    }
+    function observeAdaptation(target, bufferSample) {
+        const now = performance.now();
+        const activeVideo = document.visibilityState === 'visible' && target?.isConnected
+            && !target.paused && !target.error && !target.ended && target.readyState
+            && target.playbackRate > 0;
+        const prior = document[key];
+        if (prior) {
+            // Consume once. Reading a report must not start another observation.
+            stopObservation(prior);
+            const elapsed = now - prior.start;
+            if (activeVideo && prior.ref.deref() === target && sameSource(prior, target)
+                && elapsed >= 0 && elapsed < limit) {
+                // The browser may have updated the dimensions before delivering resize.
+                if (!target.seeking) {
+                    sampleResolution(prior, target);
+                    sampleBuffer(prior, bufferSample);
+                }
+                return report(prior, now);
+            }
+        }
+        if (!activeVideo || target.seeking || !target.videoWidth || !target.videoHeight) return null;
+        const controller = new AbortController();
+        const options = { passive: true, signal: controller.signal };
+        const source = target.srcObject;
+        const state = {
+            ref: new WeakRef(target), start: now, controller, timer: 0,
+            handleEvent: handleObservationEvent,
+            src: target.currentSrc, srcObject: source ? new WeakRef(source) : null,
+            startResolution: [target.videoWidth, target.videoHeight],
+            width: target.videoWidth, height: target.videoHeight,
+            running: target.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA && target.played.length > 0,
+            changes: 0, increases: 0, reductions: 0,
+            waits: 0, waitingSince: null, waited: 0, longest: 0,
+            minAhead: bufferSample
+        };
+        try {
+            Object.defineProperty(document, key, { value: state, configurable: true });
+            state.timer = setTimeout(stopObservation, limit, state);
+            window.addEventListener('pagehide', state, options);
+            document.addEventListener('visibilitychange', state, options);
+            // A single-page player can reuse its video node across titles.
+            if (window.navigation) {
+                window.navigation.addEventListener('currententrychange', state, options);
+            } else {
+                window.addEventListener('popstate', state, options);
+                window.addEventListener('hashchange', state, options);
+            }
+            for (const type of ['pause', 'ended', 'error', 'emptied', 'loadstart',
+                'resize', 'waiting', 'playing', 'seeking', 'seeked', 'ratechange']) {
+                target.addEventListener(type, state, options);
+            }
+        } catch {
+            stopObservation(state);
+            return null;
+        }
+        return report(state, now);
+    }
 "#;
 
 // Only accept bounded, typed telemetry. Media Session text is labeled as site data.
@@ -948,7 +994,9 @@ fn execute_probe(
 
 /// Playback diagnostics only. Never use this result to put a page to sleep.
 pub fn probe(core: &ICoreWebView2, callback: impl FnOnce(Option<Snapshot>) + 'static) {
-    let script = HSTRING::from(format!("(() => {{ {PRIMARY_PLAYER} {PROBE} }})()"));
+    let script = HSTRING::from(format!(
+        "(() => {{ {PLAYBACK_WINDOW} return (() => {{ {PRIMARY_PLAYER} {PROBE} }})(); }})()"
+    ));
     execute_probe(
         core,
         |handler| crate::player_frame::execute(core, &script, handler),

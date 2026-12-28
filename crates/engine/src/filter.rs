@@ -123,14 +123,17 @@ fn strip_ascii_prefix<'a>(uri: &'a [u16], prefix: &str) -> Option<&'a [u16]> {
         .then_some(tail)
 }
 
+fn http_authority(uri: &[u16]) -> Option<&[u16]> {
+    strip_ascii_prefix(uri, "https://").or_else(|| strip_ascii_prefix(uri, "http://"))
+}
+
 /// Copy only the domain for the usual WebView2 URI. Let the WHATWG parser
 /// handle authorities that may require interpretation or further validation.
 fn ascii_domain<'a>(
     uri: &[u16],
     buffer: &'a mut [u8; MAX_DOMAIN_WITH_ROOT_DOT],
 ) -> Option<&'a str> {
-    let authority =
-        strip_ascii_prefix(uri, "https://").or_else(|| strip_ascii_prefix(uri, "http://"))?;
+    let authority = http_authority(uri)?;
     let mut length = 0;
     for &unit in authority {
         match u8::try_from(unit).ok()? {
@@ -161,6 +164,39 @@ fn ascii_domain<'a>(
         .then_some(host)
 }
 
+fn host_parse_prefix(uri: &[u16]) -> &[u16] {
+    let Some(authority) = http_authority(uri) else {
+        return uri;
+    };
+    let Some(end) = authority
+        .iter()
+        .position(|&unit| matches!(u8::try_from(unit), Ok(b'/' | b'\\' | b'?' | b'#')))
+    else {
+        return uri;
+    };
+    // WHATWG can skip extra slashes and ASCII tabs or newlines before the
+    // host. Leave those inputs intact so the parser can find the authority.
+    if authority[..end]
+        .iter()
+        .all(|&unit| matches!(u8::try_from(unit), Ok(b'\t' | b'\n' | b'\r')))
+    {
+        return uri;
+    }
+    // Retain the delimiter so authority whitespace is still validated.
+    &uri[..uri.len() - authority.len() + end + 1]
+}
+
+fn ascii_url<'a>(wide: &[u16], scratch: &'a mut [u8]) -> Option<&'a str> {
+    let bytes = scratch.get_mut(..wide.len())?;
+    for (byte, &unit) in bytes.iter_mut().zip(wide) {
+        let Ok(ascii @ 0..=127) = u8::try_from(unit) else {
+            return None;
+        };
+        *byte = ascii;
+    }
+    std::str::from_utf8(bytes).ok()
+}
+
 /// Rules are canonical ASCII host names or IP literals, with brackets for IPv6.
 /// The WebView2 glob covers the whole URI, so only the parsed host decides.
 fn with_http_host<T>(uri: &[u16], check: impl FnOnce(&str, bool) -> T) -> Option<T> {
@@ -168,7 +204,10 @@ fn with_http_host<T>(uri: &[u16], check: impl FnOnce(&str, bool) -> T) -> Option
     if let Some(host) = ascii_domain(uri, &mut buffer) {
         return Some(check(host, true));
     }
-    let url = Url::parse(&String::from_utf16_lossy(uri)).ok()?;
+    let prefix = host_parse_prefix(uri);
+    let url = ascii_url(prefix, &mut buffer)
+        .map_or_else(|| Url::parse(&String::from_utf16_lossy(prefix)), Url::parse)
+        .ok()?;
     if !matches!(url.scheme(), "http" | "https") {
         return None;
     }
@@ -211,16 +250,10 @@ fn document_url(uri: CoTaskMemPWSTR<'_>) -> Option<Url> {
     // The guard owns the NUL-terminated WebView2 result.
     let wide = unsafe { uri.as_wide() };
     let mut scratch = [0u8; 512];
-    if let Some(bytes) = scratch.get_mut(..wide.len()) {
-        for (byte, &unit) in bytes.iter_mut().zip(wide) {
-            let Ok(ascii @ 0..=127) = u8::try_from(unit) else {
-                return navigation::web_url(&String::from_utf16_lossy(wide));
-            };
-            *byte = ascii;
-        }
-        return navigation::web_url(std::str::from_utf8(bytes).ok()?);
-    }
-    navigation::web_url(&String::from_utf16_lossy(wide))
+    ascii_url(wide, &mut scratch).map_or_else(
+        || navigation::web_url(&String::from_utf16_lossy(wide)),
+        navigation::web_url,
+    )
 }
 
 /// Shared and service workers are routed through a profile owner and cannot
@@ -564,13 +597,12 @@ pub(super) fn install(
                 }
                 // WebView2 returned a NUL-terminated buffer owned by the guard.
                 let uri = uri.as_wide();
-                let lean = settings
-                    .try_borrow()
-                    .map_err(|_| E_UNEXPECTED)?
-                    .lean_streaming;
-                artwork = lean
-                    && context == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE
-                    && skip_artwork(sender.as_ref(), uri);
+                let lean = context == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE
+                    && settings
+                        .try_borrow()
+                        .map_err(|_| E_UNEXPECTED)?
+                        .lean_streaming;
+                artwork = lean && skip_artwork(sender.as_ref(), uri);
                 if !artwork {
                     let current = settings.try_borrow().map_err(|_| E_UNEXPECTED)?;
                     if !enabled(&current) {

@@ -550,6 +550,36 @@ impl App {
                     return self.toggle_player(hwnd, id, &url);
                 }
             }
+            CompactJavascript => {
+                const TITLE: &str = "Compact JavaScript (experimental)";
+                if self.profile.private && (self.compact_requested.is_some() || self.compact_once) {
+                    dialog::info(hwnd, TITLE, "Private preferences expire when this window closes. To change this setting, open a fresh private window and select it before loading the first site, or launch with --private --compact-js.");
+                    return Ok(());
+                }
+                let enable = !self.state.settings.compact_javascript;
+                let timing = if self.compact_once {
+                    "This launch uses --compact-js. The checkmark controls future launches without that option."
+                } else if self
+                    .compact_requested
+                    .is_some_and(|current| current != enable)
+                {
+                    "To apply the change, close all windows for this profile and reopen Astra. Current tabs will keep their settings."
+                } else if self.compact_requested.is_some() {
+                    "This restores the preference used at startup. No restart is needed."
+                } else {
+                    "This takes effect when you open the first site."
+                };
+                let question = if enable {
+                    "Ask JavaScript to use less memory on every site in this profile? This experimental WebView2 setting may increase CPU use or slow down pages. A runtime update may ignore it."
+                } else {
+                    "Return to the default JavaScript memory policy for this profile?"
+                };
+                if dialog::confirm(hwnd, TITLE, &format!("{question}\n\n{timing}")) {
+                    self.state.settings.compact_javascript = enable;
+                    self.dirty = true;
+                    self.save()?;
+                }
+            }
             LeanStreaming => {
                 let s = &mut self.state.settings;
                 if !s.lean_streaming && !dialog::confirm(hwnd,"Lean streaming",

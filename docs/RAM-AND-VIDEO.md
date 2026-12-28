@@ -2,7 +2,36 @@
 
 Astra uses a native Rust window and WebView2 Evergreen for web content. An empty start page can avoid launching a renderer. Opening a site starts a [browser process group](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/process-model) with a browser broker, renderer processes, GPU services and utility processes. Site isolation can put frames from one page in different processes. One tab does not imply one renderer.
 
-## Testing lower memory use on Astra 0.1.10
+## Astra 0.1.11 built-in Compact JavaScript
+
+Use **Tools → Compact JavaScript (experimental)** before opening a site, or restart the profile after changing the preference. For one launch use --compact-js. The GPU and memory report shows the requested state. The setting applies to the profile’s shared WebView2 environment. It leaves D3D11 and the provider’s quality controls alone.
+
+Each row shows default → compact in MiB. The first column of numbers is the median private working set across the entire job during three seconds. The remaining columns are one separate in-app snapshot per run, taken afterward. They cannot be added to reproduce the median. Other includes the WebView2 browser and helpers. The native Rust host was 3.0–3.1 MiB.
+
+| Lightweight player | Whole job | Website renderers | GPU process RAM | Other |
+|---|---:|---:|---:|---:|
+| Twitch 1080p, pair 1 | 354.9 → 311.6 | 230.6 → 171.5 | 66.2 → 75.1 | 53.1 → 52.9 |
+| Twitch 1080p, pair 2 | 354.5 → 304.2 | 225.2 → 172.6 | 69.1 → 64.4 | 52.8 → 52.5 |
+| YouTube 720p, pair 1 | 207.7 → 215.0 | 91.4 → 93.3 | 72.1 → 74.1 | 45.6 → 45.9 |
+| YouTube 720p, pair 2 | 210.9 → 201.0 | 93.0 → 84.0 | 75.2 → 70.0 | 45.4 → 47.1 |
+
+Twitch used 43.3 and 50.3 MiB less whole-job private RAM. Its largest difference was in the renderers. The second compact run used more CPU, rising from 0.88% to 1.27% of total logical CPU capacity. YouTube varied in both directions. Neither site showed a consistent reduction in GPU process RAM. Dedicated VRAM across all eight runs ranged from 190.9 to 204.7 MiB.
+
+These Windows 11 runs used fresh profiles on an isolated desktop, the same viewport, a Radeon RX 9070 XT and the provider players. The JSConf talk settled for six seconds, CritterVision for twelve. Each pair was repeated in reverse order. The video size matched at both endpoints. All eight intervals advanced by 84–123 frames with zero additional drops. Startup drops are excluded. The native playback report identified D3D11VideoDecoder with direct NV12 texture binding for AV1 on YouTube and H.264 on Twitch. This establishes decoder output only. It cannot establish zero copies during presentation.
+
+Both YouTube renderers carried the size switch in both compact runs. Twitch renderer enumeration was inconclusive in three post-sample checks. A separate compact Twitch launch confirmed the switch on both readable renderers. These observations do not predict sustained savings, behavior on other sites or the impact on eight loaded tabs. The flag is experimental and off by default.
+
+## Where additional savings can come from
+
+- **Renderers** hold page scripts, compiled code, layout, player state and some media buffers. Compact JavaScript targets V8. The lightweight mode avoids the surrounding site. Its outer document now skips draft listeners and mutation tracking while remaining ineligible for automatic unloading. The official iframe still runs its own player.
+- **GPU process** private RAM includes CPU-side graphics and driver work. Dedicated video memory is counted separately. Astra limits preview readback and spaces costly resize requests. Those changes address background work and resizing. There is no evidence they shrink steady-state decoder memory. A GPU process still needs system RAM when decoded textures stay on the GPU.
+- **Browser and helpers** include coordination, audio and network services. Reuse one profile when appropriate. Separate private sessions and separate profiles can start additional process groups. Disable unneeded extensions and defer unused tabs. Astra now defers download tracking and releases idle observers. A fixed memory ceiling here would require deeper runtime control.
+
+### Would a Rust engine help?
+
+A WebRust2 experiment could use [Servo’s embedding interface](https://book.servo.org/embedding/overview.html) behind a separate process with a disposable profile. Start with a native window and a controlled page. Compare the complete process group at the same dimensions, then test real sites. Require sandboxing, maintained security updates, accessibility, authentication and reliable media playback including encrypted streams where applicable. Compare dropped frames, CPU, private RAM and dedicated GPU use at matched quality. Running two engines side by side can duplicate services. Keep WebView2 as the shipping backend while the alternative is unproven. Rust alone supplies no memory target.
+
+## Earlier experiments on Astra 0.1.10
 
 The most useful experimental change on this PC was to keep D3D11 and ask V8 to favor smaller allocations. From a source checkout with the release executable in dist, try a private player in PowerShell 7.
 
@@ -11,7 +40,7 @@ The most useful experimental change on this PC was to keep D3D11 and ask V8 to f
 .\tests\try_compact_player.ps1 'https://www.twitch.tv/crittervision' -Default
 ```
 
-Use one window at a time and close it after the comparison. The script uses a fresh temporary data directory, a private window and a process-local setting. It leaves installed preferences alone. The normal executable has no experimental flags. [Microsoft limits browser flags to development and diagnostics](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/webview-features-flags). A future runtime may ignore or change these switches. [V8's optimize_for_size setting](https://chromium.googlesource.com/v8/v8/+/refs/heads/main/src/flags/flag-definitions.h) trades execution speed for memory. Check responsiveness, CPU and frame drops as well as RAM.
+Use one window at a time and close it after the comparison. The script uses a fresh temporary data directory, a private window and a process-local setting. It leaves installed preferences alone. The original 0.1.10 comparison supplied a child-only environment variable. The helper in 0.1.11 uses the integrated --compact-js launch option. [Microsoft limits browser flags to development and diagnostics](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/webview-features-flags). A future runtime may ignore or change these switches. [V8's optimize_for_size setting](https://chromium.googlesource.com/v8/v8/+/refs/heads/main/src/flags/flag-definitions.h) trades execution speed for memory. Check responsiveness, CPU and frame drops as well as RAM.
 
 ### Isolated Windows desktop comparisons
 

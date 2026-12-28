@@ -123,6 +123,7 @@ enum VideoPage {
     Shorts,
     Live,
     Embed,
+    Lightweight,
 }
 
 fn youtube_video(source: &str) -> Option<Video> {
@@ -166,7 +167,14 @@ fn current_video(core: &ICoreWebView2) -> Option<Video> {
     let mut raw = PWSTR::null();
     // SAFETY: Source writes the current top-level URL to a COM-owned string.
     unsafe { core.Source(&mut raw) }.ok()?;
-    youtube_video(&take_pwstr(raw))
+    let source = take_pwstr(raw);
+    if let Some(model::player::Target::YouTube(id)) = model::player::local(&source) {
+        return Some(Video {
+            id,
+            page: VideoPage::Lightweight,
+        });
+    }
+    youtube_video(&source)
 }
 
 pub(super) fn available(core: &ICoreWebView2) -> bool {
@@ -248,18 +256,26 @@ fn seek(
         })));
         Ok(())
     }));
-    if unsafe { core.ExecuteScript(&script, &callback) }.is_err() {
+    let result = if video.page == VideoPage::Lightweight {
+        engine::player_frame::execute(core, &script, &callback)
+    } else {
+        unsafe { core.ExecuteScript(&script, &callback) }
+    };
+    if result.is_err() {
         dialog::info(hwnd, TITLE, PLAYER_UNAVAILABLE);
     }
 }
 
 const SEEK_SCRIPT: &str = r#"(id, page, end, submittedDuration) => {
     const allowed = ['https://youtube.com', 'https://www.youtube.com'];
-    if (window !== window.top || !allowed.includes(location.origin)) return 2;
+    const lightweight = page === 'lightweight';
+    // The native frame dispatcher verifies the exact embed URL and its Astra
+    // parent. Reject a top-level execution if the frame route is unavailable.
+    if ((window !== window.top) !== lightweight || !allowed.includes(location.origin)) return 2;
     if (page === 'watch') {
         const ids = new URLSearchParams(location.search).getAll('v');
         if (location.pathname !== '/watch' || ids.length !== 1 || ids[0] !== id) return 2;
-    } else if (location.pathname !== `/${page}/${id}`) {
+    } else if (location.pathname !== `/${lightweight ? 'embed' : page}/${id}`) {
         return 2;
     }
     const shorts = page === 'shorts';

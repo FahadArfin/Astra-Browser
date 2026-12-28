@@ -69,6 +69,7 @@ struct Args {
     no_restore: bool,
     lazy: bool,
     lean: bool,
+    compact_js: bool,
     player: bool,
     size: Option<(i32, i32)>,
     urls: Vec<String>,
@@ -101,6 +102,7 @@ impl Args {
                 "--lazy" => a.lazy = true,
                 "--lightweight-player" => a.player = true,
                 "--lean-streaming" => a.lean = true,
+                "--compact-js" => a.compact_js = true,
                 "--size" => {
                     let size = args.next().ok_or("Expected width x height")?;
                     let (x, y) = size
@@ -240,6 +242,8 @@ struct App {
     initializing: bool,
     engine_failed: bool,
     extensions: bool,
+    compact_once: bool,
+    compact_requested: Option<bool>,
     popup: suggestions::Suggestions,
     frames: HashMap<u64, Frame>,
     state: State,
@@ -279,6 +283,11 @@ impl App {
         if unclean && !a.no_first && !state.session.windows.is_empty() {
             recovery::choose(&mut state.session)?;
         }
+        // Private settings never reach the persistent store. In a regular
+        // window the menu checkmark always reflects the saved preference.
+        if a.private && a.compact_js {
+            state.settings.compact_javascript = true;
+        }
         if a.lean {
             state.settings.lean_streaming = true;
         }
@@ -316,6 +325,8 @@ impl App {
             initializing: false,
             engine_failed: false,
             extensions,
+            compact_once: a.compact_js,
+            compact_requested: None,
             popup: Default::default(),
             frames: HashMap::new(),
             state,

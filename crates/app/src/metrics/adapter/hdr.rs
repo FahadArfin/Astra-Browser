@@ -11,8 +11,12 @@ use windows::Win32::{
         DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SDR_WHITE_LEVEL,
         DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
     },
-    Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, LUID},
-    Graphics::Gdi::DISPLAYCONFIG_COLOR_ENCODING,
+    Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, LUID, WIN32_ERROR},
+    Graphics::Gdi::{
+        DISPLAYCONFIG_COLOR_ENCODING, DISPLAYCONFIG_COLOR_ENCODING_INTENSITY,
+        DISPLAYCONFIG_COLOR_ENCODING_RGB, DISPLAYCONFIG_COLOR_ENCODING_YCBCR420,
+        DISPLAYCONFIG_COLOR_ENCODING_YCBCR422, DISPLAYCONFIG_COLOR_ENCODING_YCBCR444,
+    },
 };
 
 // The Windows SDK defines this packet in wingdi.h. windows 0.61.3 only
@@ -47,6 +51,15 @@ pub(super) struct Displays(Vec<Target>);
 
 impl Displays {
     pub(super) fn snapshot() -> Self {
+        // The common desktop fits in one query with no heap buffers for topology.
+        let mut inline_paths = [DISPLAYCONFIG_PATH_INFO::default(); 4];
+        let mut inline_modes = [DISPLAYCONFIG_MODE_INFO::default(); 8];
+        match active_paths(&mut inline_paths, &mut inline_modes) {
+            Ok(paths) => return Self::from_paths(paths),
+            Err(ERROR_INSUFFICIENT_BUFFER) => {}
+            Err(_) => return Self(Vec::new()),
+        }
+
         let flags = QDC_ONLY_ACTIVE_PATHS;
         // The topology can change between sizing the arrays and filling them.
         let (mut paths, mut modes) = (Vec::new(), Vec::new());
@@ -63,24 +76,11 @@ impl Displays {
                 mode_count.max(1) as usize,
                 DISPLAYCONFIG_MODE_INFO::default(),
             );
-            // Both buffers are writable for the supplied element counts.
-            let result = unsafe {
-                QueryDisplayConfig(
-                    flags,
-                    &mut path_count,
-                    paths.as_mut_ptr(),
-                    &mut mode_count,
-                    modes.as_mut_ptr(),
-                    None,
-                )
-            };
-            if result == ERROR_INSUFFICIENT_BUFFER {
-                continue;
+            match active_paths(&mut paths, &mut modes) {
+                Ok(paths) => return Self::from_paths(paths),
+                Err(ERROR_INSUFFICIENT_BUFFER) => continue,
+                Err(_) => break,
             }
-            if result == ERROR_SUCCESS {
-                return Self::from_paths(paths.get(..path_count as usize).unwrap_or_default());
-            }
-            break;
         }
         Self(Vec::new())
     }
@@ -137,6 +137,30 @@ impl Displays {
             target.append_name(line);
             target.append_color_info(line);
         }
+    }
+}
+
+fn active_paths<'a>(
+    paths: &'a mut [DISPLAYCONFIG_PATH_INFO],
+    modes: &mut [DISPLAYCONFIG_MODE_INFO],
+) -> Result<&'a [DISPLAYCONFIG_PATH_INFO], WIN32_ERROR> {
+    let mut path_count = paths.len() as u32;
+    let mut mode_count = modes.len() as u32;
+    // Both buffers are writable for the supplied element counts.
+    let result = unsafe {
+        QueryDisplayConfig(
+            QDC_ONLY_ACTIVE_PATHS,
+            &mut path_count,
+            paths.as_mut_ptr(),
+            &mut mode_count,
+            modes.as_mut_ptr(),
+            None,
+        )
+    };
+    if result == ERROR_SUCCESS {
+        Ok(paths.get(..path_count as usize).unwrap_or_default())
+    } else {
+        Err(result)
     }
 }
 
@@ -240,6 +264,7 @@ impl Target {
             line,
             "Windows HDR • {support} • setting {setting} • active mode {mode}"
         );
+        append_target_encoding(info.color_encoding, info.bits_per_color_channel, line);
         if info.flags & LIMITED_BY_POLICY != 0 {
             line.push_str(" • advanced color limited by policy");
         }
@@ -289,8 +314,24 @@ impl Target {
             line,
             "Windows Advanced Color • {advanced} • HDR-specific status unavailable"
         );
+        append_target_encoding(legacy.colorEncoding, legacy.bitsPerColorChannel, line);
         if flags & LIMITED_BY_POLICY != 0 {
             line.push_str(" • advanced color disabled by policy");
         }
     }
+}
+
+fn append_target_encoding(encoding: DISPLAYCONFIG_COLOR_ENCODING, bits: u32, line: &mut String) {
+    if bits == 0 {
+        return;
+    }
+    let encoding = match encoding {
+        DISPLAYCONFIG_COLOR_ENCODING_RGB => "RGB",
+        DISPLAYCONFIG_COLOR_ENCODING_YCBCR444 => "YCbCr 4:4:4",
+        DISPLAYCONFIG_COLOR_ENCODING_YCBCR422 => "YCbCr 4:2:2",
+        DISPLAYCONFIG_COLOR_ENCODING_YCBCR420 => "YCbCr 4:2:0",
+        DISPLAYCONFIG_COLOR_ENCODING_INTENSITY => "intensity",
+        _ => "unknown encoding",
+    };
+    let _ = write!(line, " • target {encoding}, {bits} bits per channel");
 }

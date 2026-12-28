@@ -75,6 +75,12 @@ struct Cached {
     last_used: Instant,
 }
 
+impl Cached {
+    fn unseen(&self) -> bool {
+        self.last_used == self.cached_at
+    }
+}
+
 struct State {
     budget: usize,
     worker_active: bool,
@@ -122,11 +128,34 @@ impl State {
     fn trim(&mut self, max_cached_bytes: usize) {
         let mut cached = self.cached_bytes();
         while cached > max_cached_bytes {
+            let oldest = self.recent.iter().position(Cached::unseen).unwrap_or(0);
             let entry = self
                 .recent
-                .pop_front()
+                .remove(oldest)
                 .expect("cached bytes require an image");
             cached -= entry.image.bytes();
+        }
+    }
+
+    // Scanning tabs without opening any cards shouldn't populate the entire
+    // cache. Keep a quarter of the payload budget available for unseen images,
+    // allowing at least one standard thumbnail when the total budget permits.
+    fn trim_unseen(&mut self) {
+        let limit = (self.budget / 4).max(stride(WIDTH) * HEIGHT);
+        let mut unseen: usize = self
+            .recent
+            .iter()
+            .filter(|entry| entry.unseen())
+            .map(|entry| entry.image.bytes())
+            .sum();
+        if unseen > limit {
+            self.recent.retain(|entry| {
+                if unseen > limit && entry.unseen() {
+                    unseen -= entry.image.bytes();
+                    return false;
+                }
+                true
+            });
         }
     }
 
@@ -142,11 +171,7 @@ impl State {
         // long viewing sessions without shortening retention after a hover.
         let mut next = None;
         self.recent.retain(|entry| {
-            let limit = if entry.last_used == entry.cached_at {
-                unseen
-            } else {
-                viewed
-            };
+            let limit = if entry.unseen() { unseen } else { viewed };
             let left = limit.saturating_sub(now.duration_since(entry.last_used));
             if left.is_zero() {
                 return false;
@@ -215,15 +240,17 @@ impl State {
     }
 
     fn set_budget(&mut self, max_bytes: usize) {
-        if max_bytes < self.budget {
+        let previous = self.budget;
+        self.budget = max_bytes;
+        if max_bytes < previous {
             self.cancel_work();
             if max_bytes == 0 {
                 self.recent = VecDeque::new();
             } else {
+                self.trim_unseen();
                 self.trim(max_bytes);
             }
         }
-        self.budget = max_bytes;
     }
 
     fn clear_all(&mut self) {
@@ -247,6 +274,7 @@ impl State {
                 cached_at: now,
                 last_used: now,
             });
+            self.trim_unseen();
         }
     }
 
@@ -268,7 +296,7 @@ impl State {
         };
         // Repeatedly switching between tabs rarely warrants a fresh readback
         // for a card nobody has opened. Navigation still clears it immediately.
-        let reuse = if entry.last_used != entry.cached_at {
+        let reuse = if !entry.unseen() {
             REUSE_WINDOW
         } else if self.budget < DEFAULT_BUDGET {
             REDUCED_UNSEEN_REUSE
@@ -322,6 +350,13 @@ pub fn can_capture() -> bool {
 /// Check capacity and per-tab reuse together before dispatching a capture.
 pub fn should_capture(id: u64) -> bool {
     STATE.try_lock().is_ok_and(|state| state.should_capture(id))
+}
+
+/// Prefer a smaller compositor request if the worker is busy or RAM is tight.
+pub fn reduced_budget() -> bool {
+    !STATE
+        .try_lock()
+        .is_ok_and(|state| state.budget >= DEFAULT_BUDGET)
 }
 
 /// Whether a successful capture is still cached and was stored within two seconds.

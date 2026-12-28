@@ -1,6 +1,10 @@
-# Astra 0.1.9 evaluation limits
+# Astra 0.1.11 evaluation limits
 
 Astra can browse the web and recover local workspaces. Keep your primary browser and an independent copy of any session export. This build is unsigned, has no automatic application updater, and has not passed a production security or accessibility review. See the [security model](SECURITY.md).
+
+## Compact JavaScript
+
+This experimental preference changes the next WebView2 startup for the entire profile. A private profile discards its preference on exit. Open a new private window and choose the setting before the first site, or use --private --compact-js. Higher CPU use, slower scripting and changes between WebView2 releases are possible. The GPU report shows a request, with no guarantee that V8 honored it.
 
 ## Lightweight player
 

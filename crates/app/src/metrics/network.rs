@@ -19,7 +19,7 @@ use windows_sys::Win32::{
 
 const MAX_READS_PER_FAMILY: usize = 32;
 const MAX_READS_PER_PID_AND_FAMILY: usize = 8;
-const MAX_IDENTITIES_PER_PID_AND_FAMILY: usize = 64;
+const MAX_IDENTITIES_PER_PID_AND_FAMILY: u32 = 64;
 const RATE_SMOOTHING_SECONDS: f64 = 4.0;
 const ESTABLISHED: u32 = MIB_TCP_STATE_ESTAB as u32;
 const UNKNOWN_PROCESS: &str =
@@ -116,10 +116,11 @@ struct TcpFamily {
 
 #[derive(Default)]
 struct TcpTracking {
-    reads: usize,
-    disabled: usize,
-    denied: usize,
-    failed: usize,
+    // Each counter is bounded by MAX_READS_PER_PID_AND_FAMILY per refresh.
+    reads: u8,
+    disabled: u8,
+    denied: u8,
+    failed: u8,
     // Both collections are small and bounded. Sorted vectors store the values
     // without hash table overhead and support a linear churn comparison.
     identities: Vec<u64>,
@@ -138,16 +139,33 @@ impl TcpFamily {
         read: impl FnOnce() -> Result<Counters, CounterError>,
     ) {
         self.count += 1;
-        if connection.created <= 0 {
+        let missing_identity = connection.created <= 0;
+        if self.count == MAX_IDENTITIES_PER_PID_AND_FAMILY + 1
+            || (missing_identity && self.missing_identity == 0)
+        {
+            // An incomplete identity set cannot support churn. Drop it while
+            // keeping any independently sampled byte counters for rates.
+            let previous_tracking = self.tracking.take();
+            if let Some(mut tracking) = previous_tracking.filter(|tracking| tracking.reads > 0) {
+                tracking.identities = Vec::new();
+                self.tracking = Some(tracking);
+            }
+        }
+        if missing_identity {
             self.missing_identity += 1;
             return;
         }
-        let tracking = self.tracking.get_or_insert_default();
-        let track_identity = tracking.identities.len() < MAX_IDENTITIES_PER_PID_AND_FAMILY;
-        let read_counters = *remaining > 0 && tracking.reads < MAX_READS_PER_PID_AND_FAMILY;
+        let track_identity =
+            self.missing_identity == 0 && self.count <= MAX_IDENTITIES_PER_PID_AND_FAMILY;
+        let read_counters = *remaining > 0
+            && self
+                .tracking
+                .as_ref()
+                .is_none_or(|tracking| usize::from(tracking.reads) < MAX_READS_PER_PID_AND_FAMILY);
         if !track_identity && !read_counters {
             return;
         }
+        let tracking = self.tracking.get_or_insert_default();
         // Endpoint addresses exist only while parsing the OS table. Keep opaque
         // identities in memory to compare snapshots without retaining addresses.
         let identity = CONNECTION_KEYS.with(|keys| keys.hash_one(connection));
@@ -273,9 +291,9 @@ impl Snapshot {
             .filter_map(|family| family.tracking.as_deref())
         {
             usable += tracking.counters.len();
-            disabled += tracking.disabled;
-            denied += tracking.denied;
-            failed += tracking.failed;
+            disabled += usize::from(tracking.disabled);
+            denied += usize::from(tracking.denied);
+            failed += usize::from(tracking.failed);
         }
         let missing_identity = families
             .iter()
@@ -293,7 +311,7 @@ impl Snapshot {
                 let reads = family
                     .tracking
                     .as_ref()
-                    .map_or(0, |tracking| tracking.reads);
+                    .map_or(0, |tracking| usize::from(tracking.reads));
                 (family.count - family.missing_identity) as usize - reads
             })
             .sum::<usize>();
@@ -670,13 +688,14 @@ impl Table {
     }
 
     fn read(&mut self, read: impl Fn(*mut c_void, &mut u32) -> u32) -> Option<()> {
+        const MAX_ATTEMPTS: usize = 3;
         const MAX_BYTES: u32 = 8 * 1024 * 1024;
         const WORD_BYTES: usize = size_of::<u64>();
         if self.storage.is_empty() {
             self.storage.resize(4096 / WORD_BYTES, 0);
         }
         self.bytes = 0;
-        for _ in 0..3 {
+        for attempt in 1..=MAX_ATTEMPTS {
             let capacity = (self.storage.len() * WORD_BYTES) as u32;
             let mut bytes = capacity;
             match read(self.storage.as_mut_ptr().cast(), &mut bytes) {
@@ -684,9 +703,14 @@ impl Table {
                     self.bytes = bytes as usize;
                     return Some(());
                 }
-                ERROR_INSUFFICIENT_BUFFER if bytes > capacity && bytes <= MAX_BYTES => {
+                ERROR_INSUFFICIENT_BUFFER
+                    if attempt < MAX_ATTEMPTS && bytes > capacity && bytes <= MAX_BYTES =>
+                {
+                    let words = (bytes as usize).div_ceil(WORD_BYTES);
                     self.storage
-                        .resize((bytes as usize).div_ceil(WORD_BYTES), 0);
+                        .try_reserve_exact(words - self.storage.len())
+                        .ok()?;
+                    self.storage.resize(words, 0);
                 }
                 _ => return None,
             }
@@ -792,10 +816,7 @@ mod tests {
                 || panic!("counter budget exhausted"),
             );
         }
-        assert_eq!(
-            now.tracking.as_ref().unwrap().identities.len(),
-            MAX_IDENTITIES_PER_PID_AND_FAMILY
-        );
+        assert!(now.tracking.is_none());
         assert_eq!(now.churn(&old), None);
         assert_eq!(old.churn(&now), None);
     }

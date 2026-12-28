@@ -36,6 +36,21 @@ const PROBE: &str = r#"(async () => {
         contentType: 'audio/mp4; codecs="mp4a.40.2"',
         channels: "2", samplerate: 48000, bitrate: 128000
     };
+    const profiles = {
+        widevine: [
+            ["widevineAvcAac", hdAvcVideo, "cenc", stereoAac],
+            ["widevineAv1", av1Video, "cenc"],
+            ["widevineHevc", hevcVideo, "cenc"]
+        ],
+        playready: [
+            ["playreadyAvcAac", hdAvcVideo, "cenc", stereoAac],
+            ["playreadyHevc", hevcVideo, "cenc"],
+            ["playreadyHevcCbcs", hevcVideo, "cbcs"]
+        ],
+        clearkey: []
+    };
+    const capabilities = navigator.mediaCapabilities;
+    const canEstimate = typeof capabilities?.decodingInfo === "function";
     const results = {state: "checked"};
     const streaming = {};
 
@@ -68,27 +83,20 @@ const PROBE: &str = r#"(async () => {
         }
     }
 
-    const checks = Object.entries(systems).map(async ([name, system]) => {
-        results[name] = "timeout";
+    async function baseline(system) {
         try {
             const access = await navigator.requestMediaKeySystemAccess(system, [{
                 ...restrictions,
                 initDataTypes: ["cenc"],
                 videoCapabilities: [{contentType: baselineVideo}]
             }]);
-            results[name] = wasSelected(access, system, baselineVideo) ? "accepted" : "unknown";
+            return wasSelected(access, system, baselineVideo) ? "accepted" : "unknown";
         } catch (error) {
-            results[name] = status(error);
+            return status(error);
         }
-    });
+    }
 
-    async function estimate(name, system, video, encryptionScheme, audio) {
-        const capabilities = navigator.mediaCapabilities;
-        if (typeof capabilities?.decodingInfo !== "function") {
-            streaming[name] = {status: "absent"};
-            return;
-        }
-        streaming[name] = {status: "timeout"};
+    async function estimate(system, video, encryptionScheme, audio) {
         try {
             const configuration = {
                 type: "media-source",
@@ -105,36 +113,50 @@ const PROBE: &str = r#"(async () => {
                 configuration.keySystemConfiguration.audio = {encryptionScheme};
             }
             const info = await capabilities.decodingInfo(configuration);
-            if (info.supported === false) {
-                streaming[name] = {status: "unsupported"};
-            } else if (info.supported === true &&
+            if (info.supported === false) return {status: "unsupported"};
+            if (info.supported === true &&
                 wasSelected(info.keySystemAccess, system, video.contentType, encryptionScheme, audio?.contentType)) {
-                streaming[name] = {
+                return {
                     status: "accepted",
                     smooth: typeof info.smooth === "boolean" ? info.smooth : null,
                     powerEfficient: typeof info.powerEfficient === "boolean" ? info.powerEfficient : null
                 };
-            } else {
-                streaming[name] = {status: "unknown"};
             }
+            return {status: "unknown"};
         } catch (error) {
-            streaming[name] = {status: status(error)};
+            return {status: status(error)};
         }
     }
 
-    checks.push(
-        estimate("widevineAvcAac", systems.widevine, hdAvcVideo, "cenc", stereoAac),
-        estimate("playreadyAvcAac", systems.playready, hdAvcVideo, "cenc", stereoAac),
-        estimate("widevineAv1", systems.widevine, av1Video, "cenc"),
-        estimate("widevineHevc", systems.widevine, hevcVideo, "cenc"),
-        estimate("playreadyHevc", systems.playready, hevcVideo, "cenc"),
-        estimate("playreadyHevcCbcs", systems.playready, hevcVideo, "cbcs")
-    );
+    // Allow one native capability request per key system. Stop scheduling
+    // queued profiles at the deadline because the browser APIs cannot abort.
+    let expired = false;
     let timer;
-    const timeout = new Promise(resolve => { timer = setTimeout(resolve, 3000); });
+    const timeout = new Promise(resolve => {
+        timer = setTimeout(() => {
+            expired = true;
+            resolve();
+        }, 3000);
+    });
+    const checks = Object.entries(systems).map(async ([name, system]) => {
+        for (const [key] of profiles[name]) {
+            streaming[key] = {status: canEstimate ? "queued" : "absent"};
+        }
+        results[name] = "timeout";
+        const baselineStatus = await baseline(system);
+        if (expired) return;
+        results[name] = baselineStatus;
+        if (!canEstimate) return;
+        for (const [key, video, encryptionScheme, audio] of profiles[name]) {
+            streaming[key] = {status: "timeout"};
+            const outcome = await estimate(system, video, encryptionScheme, audio);
+            if (expired) return;
+            streaming[key] = outcome;
+        }
+    });
     await Promise.race([Promise.all(checks), timeout]);
     clearTimeout(timer);
-    return {...results, streaming: {...streaming}};
+    return {...results, streaming};
 })()"#;
 
 fn configuration_status(value: &Value) -> &'static str {
@@ -143,6 +165,7 @@ fn configuration_status(value: &Value) -> &'static str {
         Some("unsupported") => "Configuration unavailable",
         Some("denied") => "Access denied",
         Some("absent") => "Decoding estimates unavailable",
+        Some("queued") => "Time limit reached before check started",
         Some("timeout") => "Timed out",
         _ => "Unknown",
     }

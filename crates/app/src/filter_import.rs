@@ -18,6 +18,7 @@ const MAX_HOST_BYTES: usize = 253;
 struct Preview {
     hosts: Vec<String>,
     duplicates: usize,
+    covered: usize,
     protected: usize,
     unsupported: usize,
     over_limit: usize,
@@ -43,19 +44,26 @@ fn block_host(rule: &str) -> Option<Cow<'_, str>> {
 }
 
 fn domain_host(host: &str) -> Option<Cow<'_, str>> {
-    if host.len() > MAX_HOST_BYTES
-        || !host.contains('.')
+    const IDNA_DOTS: [char; 3] = ['\u{3002}', '\u{ff0e}', '\u{ff61}'];
+    if host.len() > MAX_HOST_BYTES * 4 {
+        return None;
+    }
+    let ascii = host.is_ascii();
+    if (ascii && host.len() > MAX_HOST_BYTES)
+        || !(host.contains('.') || (!ascii && host.contains(IDNA_DOTS)))
         || host.ends_with('.')
-        || !host
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
+        || (!ascii && host.ends_with(IDNA_DOTS))
+        || host.bytes().any(|byte| {
+            byte.is_ascii() && !byte.is_ascii_alphanumeric() && !matches!(byte, b'.' | b'-')
+        })
     {
         return None;
     }
     // Borrow ordinary ASCII hosts. Leave IDNA and possible numeric IP forms
     // to the same parser used by Settings and the engine.
     let last_label = host.rsplit('.').next()?;
-    if last_label.as_bytes().first()?.is_ascii_alphabetic()
+    if ascii
+        && last_label.as_bytes().first()?.is_ascii_alphabetic()
         && host.split('.').all(|label| {
             !label.is_empty()
                 && label.len() <= 63
@@ -73,7 +81,7 @@ fn domain_host(host: &str) -> Option<Cow<'_, str>> {
         });
     }
     let host = crate::settings::canonical_filter_host(host)?;
-    host.parse::<IpAddr>().is_err().then_some(Cow::Owned(host))
+    (host.contains('.') && host.parse::<IpAddr>().is_err()).then_some(Cow::Owned(host))
 }
 
 fn disabled_host(rule: &str) -> Option<Cow<'_, str>> {
@@ -216,7 +224,7 @@ fn preview(input: &str, existing: &[String], limit: usize) -> Result<Preview, St
     let capacity = limit.saturating_sub(existing.len());
     let mut existing: Vec<&str> = existing.iter().map(String::as_str).collect();
     existing.sort_unstable();
-    let mut accepted = HashMap::new();
+    let mut accepted: HashMap<Cow<'_, str>, usize> = HashMap::new();
     for (_, line) in list_lines(input) {
         let Some(host) = block_host(line) else {
             if !line.starts_with("@@") && disabled_host(line).is_none() {
@@ -224,16 +232,25 @@ fn preview(input: &str, existing: &[String], limit: usize) -> Result<Preview, St
             }
             continue;
         };
+        let already_listed =
+            |domain: &str| existing.binary_search(&domain).is_ok() || accepted.contains_key(domain);
         if protections.protects(&host) {
             preview.protected += 1;
-        } else if existing.binary_search(&host.as_ref()).is_ok() || accepted.contains_key(&host) {
+        } else if already_listed(&host) {
             preview.duplicates += 1;
+        } else if host
+            .match_indices('.')
+            .any(|(dot, _)| already_listed(&host[dot + 1..]))
+        {
+            preview.covered += 1;
         } else if accepted.len() == capacity {
             preview.over_limit += 1;
         } else {
             accepted.insert(host, accepted.len());
         }
     }
+    drop(protections);
+    drop(existing);
     preview.hosts.resize_with(accepted.len(), String::new);
     for (host, position) in accepted {
         preview.hosts[position] = host.into_owned();
@@ -288,8 +305,8 @@ pub(crate) fn choose(hwnd: HWND, mut existing: Vec<String>, limit: usize) -> Opt
         }
     };
     let details = format!(
-        "{} rule lines already listed\n{} rule lines skipped for this file's allow or disabling rules\n{} unsupported rule lines\n{} eligible rule lines beyond the host limit",
-        preview.duplicates, preview.protected, preview.unsupported, preview.over_limit,
+        "{} rule lines already listed\n{} rule lines covered by listed parent domains\n{} rule lines skipped for this file's allow or disabling rules\n{} unsupported rule lines\n{} eligible rule lines beyond the host limit",
+        preview.duplicates, preview.covered, preview.protected, preview.unsupported, preview.over_limit,
     );
     if preview.hosts.is_empty() {
         dialog::info(

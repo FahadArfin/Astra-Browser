@@ -19,10 +19,14 @@ use std::{
 use webview2_com::{
     CallDevToolsProtocolMethodCompletedHandler, CoTaskMemPWSTR,
     DevToolsProtocolEventReceivedEventHandler,
-    Microsoft::Web::WebView2::Win32::{ICoreWebView2, ICoreWebView2DevToolsProtocolEventReceiver},
+    Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2, ICoreWebView2CallDevToolsProtocolMethodCompletedHandler,
+        ICoreWebView2DevToolsProtocolEventReceivedEventArgs2,
+        ICoreWebView2DevToolsProtocolEventReceiver, ICoreWebView2_11,
+    },
 };
 use windows::{
-    core::{w, Error, Interface, Result, PCWSTR, PWSTR},
+    core::{w, Error, Interface, Result, HSTRING, PCWSTR, PWSTR},
     Win32::Foundation::E_FAIL,
 };
 
@@ -646,6 +650,46 @@ struct Subscription {
     token: i64,
 }
 
+// A flattened session is local to this WebView and this inspection. Detach
+// even if subscribing or calling Media.enable fails synchronously.
+struct FrameSession {
+    view: ICoreWebView2_11,
+    id: HSTRING,
+    document: crate::player_frame::Inspection,
+}
+
+impl Drop for FrameSession {
+    fn drop(&mut self) {
+        let params =
+            HSTRING::from(serde_json::json!({"sessionId": self.id.to_string_lossy()}).to_string());
+        let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(())));
+        let _ = unsafe {
+            self.view
+                .CallDevToolsProtocolMethod(w!("Target.detachFromTarget"), &params, &done)
+        };
+    }
+}
+
+fn media_call(
+    core: &ICoreWebView2,
+    session: Option<&FrameSession>,
+    method: PCWSTR,
+    handler: &ICoreWebView2CallDevToolsProtocolMethodCompletedHandler,
+) -> Result<()> {
+    unsafe {
+        if let Some(session) = session {
+            session.view.CallDevToolsProtocolMethodForSession(
+                &session.id,
+                method,
+                w!("{}"),
+                handler,
+            )
+        } else {
+            core.CallDevToolsProtocolMethod(method, w!("{}"), handler)
+        }
+    }
+}
+
 impl Drop for Subscription {
     fn drop(&mut self) {
         let _ = unsafe {
@@ -660,14 +704,40 @@ fn subscribe(
     event: PCWSTR,
     field: &'static str,
     state: &Rc<RefCell<Snapshot>>,
+    session: Option<&FrameSession>,
 ) -> Result<Subscription> {
     let receiver = unsafe { core.GetDevToolsProtocolEventReceiver(event)? };
     let weak = Rc::downgrade(state);
+    let expected = session.map(|session| session.id.clone());
     let callback = DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, args| {
         let Some(state) = weak.upgrade() else {
             return Ok(());
         };
         if state.borrow().incomplete {
+            return Ok(());
+        }
+        // Never merge sessions even when their player IDs are identical.
+        if let Some(info) = args.as_ref().and_then(|a| {
+            a.cast::<ICoreWebView2DevToolsProtocolEventReceivedEventArgs2>()
+                .ok()
+        }) {
+            let mut raw = PWSTR::null();
+            let read = unsafe { info.SessionId(&mut raw) };
+            let _owner = CoTaskMemPWSTR::from(raw);
+            if read.is_err() {
+                state.borrow_mut().incomplete = true;
+                return Ok(());
+            }
+            let id = if raw.is_null() {
+                &[][..]
+            } else {
+                unsafe { raw.as_wide() }
+            };
+            if expected.as_deref().unwrap_or_default() != id {
+                return Ok(());
+            }
+        } else if expected.is_some() {
+            state.borrow_mut().incomplete = true;
             return Ok(());
         }
         let remaining = MAX_SNAPSHOT.saturating_sub(state.borrow().bytes);
@@ -713,6 +783,135 @@ pub fn inspect(core: &ICoreWebView2, cb: impl FnOnce(String) + 'static) -> Resul
     let request = Request::reserve(core.as_raw() as usize)
         .ok_or_else(|| Error::new(E_FAIL, "Decoder information is already loading."))?;
     let before = source(core)?;
+    let Some(document) = crate::player_frame::Inspection::begin(core)? else {
+        return replay(core, request, before, None, cb);
+    };
+    let view = core.cast::<ICoreWebView2_11>()?;
+    let pending = Rc::new(Cell::new(Some(cb)));
+    let finish = move |reply| {
+        if let Some(cb) = pending.take() {
+            cb(reply);
+        }
+    };
+    let unavailable = finish.clone();
+    let failed = move || {
+        unavailable("Decoder unavailable. WebView2 did not expose a separate player frame.".into())
+    };
+    // The local document has exactly one iframe in its body. Read only the
+    // shell, never enumerate browser targets or pierce the provider document.
+    let owner =
+        CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |status, body| {
+            // DOM.getDocument enables DOM notifications as a side effect.
+            let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(())));
+            let stopped =
+                unsafe { view.CallDevToolsProtocolMethod(w!("DOM.disable"), w!("{}"), &done) };
+            let Some(target) = status
+                .ok()
+                .and_then(|_| stopped.ok())
+                .and_then(|_| document.embed())
+                .and_then(|embed| frame_target(&body, &embed))
+            else {
+                failed();
+                return Ok(());
+            };
+            let params = HSTRING::from(format!(r#"{{"targetId":"{target}","flatten":true}}"#));
+            let active = view.clone();
+            let rejected = failed.clone();
+            let attached = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
+                move |status, body| {
+                    #[derive(Deserialize)]
+                    struct Attached<'a> {
+                        #[serde(rename = "sessionId")]
+                        id: &'a str,
+                    }
+                    let Some(reply) = status
+                        .ok()
+                        .filter(|_| body.len() <= 1024)
+                        .and_then(|_| serde_json::from_str::<Attached<'_>>(&body).ok())
+                        .filter(|s| !s.id.is_empty() && !s.id.contains('\0'))
+                    else {
+                        rejected();
+                        return Ok(());
+                    };
+                    let session = Rc::new(FrameSession {
+                        view: active.clone(),
+                        id: HSTRING::from(reply.id),
+                        document,
+                    });
+                    if !session.document.current()
+                        || replay(&active, request, before, Some(session), finish).is_err()
+                    {
+                        rejected();
+                    }
+                    Ok(())
+                },
+            ));
+            if unsafe {
+                view.CallDevToolsProtocolMethod(w!("Target.attachToTarget"), &params, &attached)
+            }
+            .is_err()
+            {
+                failed();
+            }
+            Ok(())
+        }));
+    unsafe {
+        core.CallDevToolsProtocolMethod(
+            w!("DOM.getDocument"),
+            w!(r#"{"depth":3,"pierce":false}"#),
+            &owner,
+        )
+    }
+}
+
+fn frame_target(body: &str, embed: &str) -> Option<String> {
+    if body.len() > 16 * 1024 {
+        return None;
+    }
+    #[derive(Deserialize)]
+    struct Tree<'a> {
+        #[serde(borrow)]
+        root: Node<'a>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Node<'a> {
+        node_name: &'a str,
+        #[serde(borrow)]
+        children: Option<&'a RawValue>,
+        #[serde(borrow)]
+        attributes: Option<&'a RawValue>,
+        frame_id: Option<&'a str>,
+    }
+    let mut node = serde_json::from_str::<Tree<'_>>(body).ok()?.root;
+    for name in ["HTML", "BODY", "IFRAME"] {
+        let children: Vec<Node<'_>> = serde_json::from_str(node.children?.get()).ok()?;
+        let mut matches = children.into_iter().filter(|n| n.node_name == name);
+        node = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+    }
+    let attrs: Vec<Cow<'_, str>> = serde_json::from_str(node.attributes?.get()).ok()?;
+    let (pairs, []) = attrs.as_chunks::<2>() else {
+        return None;
+    };
+    let has = |name: &str, value: &str| pairs.iter().any(|a| a[0] == name && a[1] == value);
+    let id = node.frame_id?;
+    (has("name", "astra-player")
+        && has("src", embed)
+        && !id.is_empty()
+        && id.bytes().all(|b| b.is_ascii_hexdigit()))
+    .then(|| id.to_owned())
+}
+
+fn replay(
+    core: &ICoreWebView2,
+    request: Request,
+    before: Box<[u16]>,
+    session: Option<Rc<FrameSession>>,
+    cb: impl FnOnce(String) + 'static,
+) -> Result<()> {
     let state = Rc::new(RefCell::new(Snapshot::default()));
     // The initial Media replay precedes the enable reply.
     let listeners = Rc::new(Cell::new(Some([
@@ -721,12 +920,26 @@ pub fn inspect(core: &ICoreWebView2, cb: impl FnOnce(String) + 'static) -> Resul
             w!("Media.playerPropertiesChanged"),
             "properties",
             &state,
+            session.as_deref(),
         )?,
-        subscribe(core, w!("Media.playerMessagesLogged"), "messages", &state)?,
-        subscribe(core, w!("Media.playerEventsAdded"), "events", &state)?,
+        subscribe(
+            core,
+            w!("Media.playerMessagesLogged"),
+            "messages",
+            &state,
+            session.as_deref(),
+        )?,
+        subscribe(
+            core,
+            w!("Media.playerEventsAdded"),
+            "events",
+            &state,
+            session.as_deref(),
+        )?,
     ])));
     let subscriptions = listeners.clone();
     let view = core.clone();
+    let scoped = session.clone();
     let enabled = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |status, _| {
         drop(subscriptions.take());
         let reply = if status.is_ok() {
@@ -736,14 +949,17 @@ pub fn inspect(core: &ICoreWebView2, cb: impl FnOnce(String) + 'static) -> Resul
         };
         drop(state);
         let active = view.clone();
+        let guard = scoped.clone();
         let finish = Rc::new(Cell::new(Some(move |disabled: bool| {
+            let current = guard.as_ref().is_none_or(|s| s.document.current());
+            drop(guard);
             drop(request);
             if !disabled {
                 cb(
                     "Decoder unavailable. WebView2 could not confirm that monitoring stopped."
                         .into(),
                 );
-            } else if source(&active).ok().as_deref() != Some(before.as_ref()) {
+            } else if !current || source(&active).ok().as_deref() != Some(before.as_ref()) {
                 cb("Decoder unavailable. The page changed during inspection.".into());
             } else {
                 cb(reply);
@@ -757,17 +973,14 @@ pub fn inspect(core: &ICoreWebView2, cb: impl FnOnce(String) + 'static) -> Resul
                 }
                 Ok(())
             }));
-        if unsafe { view.CallDevToolsProtocolMethod(w!("Media.disable"), w!("{}"), &disabled) }
-            .is_err()
-        {
+        if media_call(&view, scoped.as_deref(), w!("Media.disable"), &disabled).is_err() {
             if let Some(done) = finish.take() {
                 done(false);
             }
         }
         Ok(())
     }));
-    let started =
-        unsafe { core.CallDevToolsProtocolMethod(w!("Media.enable"), w!("{}"), &enabled) };
+    let started = media_call(core, session.as_deref(), w!("Media.enable"), &enabled);
     if started.is_err() {
         drop(listeners.take());
     }

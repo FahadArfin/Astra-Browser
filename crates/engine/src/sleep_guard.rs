@@ -12,6 +12,9 @@ use windows::core::{w, PCWSTR};
 const DOCUMENT_START: PCWSTR = w!(r#"
 (() => {
     if (window !== window.top || document.readyState !== 'loading') return;
+    // The script-free, app-owned shell only contains an isolated player.
+    // Leave both safety markers absent so it can never pass as idle.
+    if (document.URL?.startsWith('https://io.github.fahadarfin.astrabrowser/')) return;
     let clear = false;
     Object.defineProperty(window, '__rustBrowserSleepClear', { get: () => clear });
 

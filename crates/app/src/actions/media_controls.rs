@@ -15,6 +15,7 @@ struct Target {
     epoch: u64,
     document: DocumentStamp,
     audio: bool,
+    lightweight: bool,
     player: Player,
 }
 
@@ -164,13 +165,14 @@ enum GlobalControl {
 enum Control {
     Transport(media::Command),
     Pip,
+    Float,
     Statistics,
     SetVolume,
     ShowTab,
     PauseOtherTabs,
     EncryptedCapabilities,
     StreamingTools,
-    PauseAllTabs,
+    PauseTab,
     SetTabMute(bool),
     MuteOtherTabs,
 }
@@ -225,10 +227,14 @@ impl App {
             };
             // Browser audio-change events already maintain the native audio indicator.
             let audio = tab.audio && !tab.muted && !live.muted;
-            if !audio {
+            let lightweight = model::player::local(&tab.url).is_some();
+            let visible = active_pane && live.shown;
+            // A background lightweight route is already selectable. Sample its
+            // provider frame only when it is selected or visible.
+            if !audio && (!lightweight || visible || tab.id == id) {
                 let priority = if tab.id == id {
                     Some(0)
-                } else if tab.muted || live.muted || tab.audio {
+                } else if lightweight || tab.muted || live.muted || tab.audio {
                     Some(1)
                 } else if matches!(
                     live.origin.as_str(),
@@ -242,7 +248,7 @@ impl App {
                         | "https://www.kick.com"
                 ) {
                     Some(2)
-                } else if active_pane && live.shown {
+                } else if visible {
                     Some(3)
                 } else {
                     None
@@ -262,6 +268,7 @@ impl App {
                 epoch: live.epoch,
                 document,
                 audio,
+                lightweight,
                 player: Player::Unknown,
             });
         }
@@ -342,6 +349,7 @@ impl App {
                 !target.audio,
                 std::cmp::Reverse(target.player),
                 target.id != id,
+                !target.lightweight,
                 target.id,
             )
         });
@@ -390,7 +398,10 @@ impl App {
             1
         } else {
             targets.partition_point(|target| {
-                target.audio || target.player != Player::Unknown || target.id == id
+                target.audio
+                    || target.player != Player::Unknown
+                    || target.id == id
+                    || target.lightweight
             })
         };
         let (primary, other) = targets.split_at(primary);
@@ -440,7 +451,12 @@ impl App {
         use media::Command;
         let mut choices = vec![
             ("Play or pause", Control::Transport(Command::PlayPause)),
-            ("Picture in picture", Control::Pip),
+            ("Pause playback in this tab", Control::PauseTab),
+            if target.lightweight {
+                ("Float player above other windows", Control::Float)
+            } else {
+                ("Picture in picture", Control::Pip)
+            },
             ("Increase volume", Control::Transport(Command::VolumeUp)),
             ("Decrease volume", Control::Transport(Command::VolumeDown)),
             ("Playback statistics", Control::Statistics),
@@ -451,11 +467,13 @@ impl App {
             ),
             ("Set volume…", Control::SetVolume),
             ("Go to tab", Control::ShowTab),
-            (
+        ];
+        if !target.lightweight {
+            choices.push((
                 "Encrypted media capabilities…",
                 Control::EncryptedCapabilities,
-            ),
-        ];
+            ));
+        }
         if targets.len() > 1 {
             choices.push((
                 "Pause playback in other loaded tabs",
@@ -464,9 +482,6 @@ impl App {
         }
         if !self.profile.private {
             choices.push(("Streaming tools…", Control::StreamingTools));
-        }
-        if targets.len() == 1 {
-            choices.push(("Pause playback in all loaded tabs", Control::PauseAllTabs));
         }
         if let Some(tab) = self.state.session.tab(target.id) {
             choices.push(if tab.muted {
@@ -493,6 +508,11 @@ impl App {
         match control {
             Control::Transport(command) => media::command(core, command),
             Control::Pip => toggle_page_pip(hwnd, core),
+            Control::Float => {
+                if let Some(window) = self.state.session.window_for_tab(target.id) {
+                    return self.float_tab(window, target.id, false);
+                }
+            }
             Control::Statistics => playback_statistics(hwnd, core, target.document.clone()),
             Control::SetVolume => {
                 let Some(percent) = volume(hwnd) else {
@@ -522,7 +542,7 @@ impl App {
                 }
             }
             Control::PauseOtherTabs => self.pause_tabs(hwnd, targets, Some(target.id)),
-            Control::PauseAllTabs => self.pause_tabs(hwnd, targets, None),
+            Control::PauseTab => self.pause_tabs(hwnd, std::slice::from_ref(target), None),
             Control::SetTabMute(mute) => {
                 return self.mute_media_tabs(std::slice::from_ref(target), mute, |_, _| true);
             }
@@ -570,14 +590,10 @@ impl App {
                     note(
                         hwnd,
                         TITLE,
-                        "Astra could not pause a main-page player in some tabs that were reporting audio. Use the player's controls or mute the tab.".into(),
+                        "Astra could not pause playback in some tabs that were reporting audio. Use the player's controls or mute the tab.".into(),
                     );
                 } else if pending == 1 && !any_paused {
-                    note(
-                        hwnd,
-                        TITLE,
-                        "No active main-page players were paused.".into(),
-                    );
+                    note(hwnd, TITLE, "No active players were paused.".into());
                 }
             };
             if target.document.is_current() {

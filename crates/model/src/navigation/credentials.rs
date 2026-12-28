@@ -90,11 +90,20 @@ pub fn redact_url(value: &mut String) -> bool {
         .query()
         .filter(|value| changed || sensitive_hash || secret_query(value, MAX_REDIRECTS))
     {
-        let kept = query
-            .split('&')
-            .filter(|field| !secret_field(field, MAX_REDIRECTS) && !redirect_metadata(field))
-            .collect::<Vec<_>>()
-            .join("&");
+        // Preserve the original spelling and empty fields without a temporary
+        // vector of slices proportional to the number of query parameters.
+        let mut kept = String::new();
+        let mut first = true;
+        for field in query.split('&') {
+            if secret_field(field, MAX_REDIRECTS) || redirect_metadata(field) {
+                continue;
+            }
+            if !first {
+                kept.push('&');
+            }
+            kept.push_str(field);
+            first = false;
+        }
         parsed.set_query((!kept.is_empty()).then_some(kept.as_str()));
         changed = true;
     }
@@ -110,6 +119,43 @@ pub fn redact_url(value: &mut String) -> bool {
 
 fn has_userinfo(url: &Url) -> bool {
     !url.username().is_empty() || url.password().is_some()
+}
+
+// Recognize compact signed/encrypted tokens under arbitrary parameter names
+// or in route segments. Only inspect the envelope, never decode the contents.
+fn compact_token(value: &str) -> bool {
+    let value = if value
+        .get(..7)
+        .is_some_and(|s| s.eq_ignore_ascii_case("bearer "))
+    {
+        value[7..].trim_start()
+    } else {
+        value
+    };
+    if !value.starts_with("eyJ") {
+        return false;
+    }
+    let mut count = 0;
+    let mut empty_second = false;
+    for part in value.split('.') {
+        count += 1;
+        if count > 5 || (count == 1 && part.len() < 8) {
+            return false;
+        }
+        if part.is_empty() {
+            // Direct encryption omits the encrypted key.
+            if count != 2 {
+                return false;
+            }
+            empty_second = true;
+        } else if !part
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            return false;
+        }
+    }
+    count == 5 || (count == 3 && !empty_second)
 }
 
 // Recognize password recovery and single-use sign-in paths, including hash
@@ -134,8 +180,9 @@ fn encoded_route(path: &str) -> bool {
 fn route_segments(path: &str) -> bool {
     let mut previous = "";
     let mut payload_follows = false;
-    for segment in path.split('/').filter(|part| !part.is_empty()) {
-        if payload_follows {
+    for part in path.split('/').filter(|part| !part.is_empty()) {
+        let segment = part.split_once(';').map_or(part, |(base, _)| base);
+        if payload_follows || compact_token(segment) {
             return true;
         }
         // ASP.NET cookieless sessions and forms authentication.
@@ -203,7 +250,9 @@ fn secret_field(field: &str, depth: usize) -> bool {
         // Frameworks commonly serialize controls as user[password] or
         // credentials.access_token. Inspect each component as well as the
         // full normalized name (for example, access.token).
-        secret_name(&normalized(&name))
+        compact_token(&name)
+            || compact_token(&value)
+            || secret_name(&normalized(&name))
             || (name.contains(['[', '.'])
                 && name
                     .split(['[', ']', '.'])
@@ -277,7 +326,10 @@ fn secret_name(key: &str) -> bool {
         "accesstoken"
             | "apikey"
             | "apisecret"
+            | "apppassword"
+            | "assertion"
             | "auth"
+            | "authenticitytoken"
             | "authtoken"
             | "authcode"
             | "authorization"
@@ -288,27 +340,38 @@ fn secret_name(key: &str) -> bool {
             | "clientsecret"
             | "code"
             | "codeverifier"
+            | "confirmationtoken"
+            | "confirmpassword"
             | "credential"
             | "csrftoken"
+            | "currentpassword"
+            | "devicecode"
             | "devicetoken"
             | "idtoken"
             | "jsessionid"
             | "jwt"
             | "logintoken"
             | "magictoken"
+            | "newpassword"
             | "oauthcode"
+            | "oauthsignature"
             | "oauthtoken"
             | "oauthtokensecret"
             | "oauthverifier"
             | "oobcode"
+            | "oldpassword"
+            | "onetimepassword"
             | "otp"
             | "passwd"
             | "password"
+            | "passwordconfirmation"
             | "passwordresettoken"
             | "phpsessid"
             | "privatekey"
             | "pwd"
             | "refreshtoken"
+            | "remembertoken"
+            | "resetpasswordtoken"
             | "resettoken"
             | "samlrequest"
             | "samlresponse"
@@ -319,9 +382,11 @@ fn secret_name(key: &str) -> bool {
             | "sessiontoken"
             | "sig"
             | "signature"
+            | "signintoken"
             | "sso"
             | "token"
             | "tokenhash"
+            | "unlocktoken"
             | "verificationtoken"
             | "xapikey"
             | "xamzcredential"

@@ -19,6 +19,10 @@ const SENSITIVE_PARAMETERS = new Set([
   'authorizationcode', 'bearer', 'bearertoken', 'csrftoken', 'devicetoken', 'jsessionid',
   'logintoken', 'magictoken', 'oauthverifier', 'oobcode', 'passwordresettoken', 'phpsessid',
   'securitytoken', 'sessionkey', 'verificationtoken', 'xsrftoken',
+  'apppassword', 'assertion', 'authenticitytoken', 'confirmationtoken', 'confirmpassword',
+  'currentpassword', 'devicecode', 'newpassword', 'oauthsignature', 'oldpassword',
+  'onetimepassword', 'passwordconfirmation', 'remembertoken', 'resetpasswordtoken',
+  'signintoken', 'unlocktoken',
 ]);
 
 export function sourceBrowser(userAgent) {
@@ -33,12 +37,25 @@ function sensitiveName(name) {
   return SENSITIVE_PARAMETERS.has(name.toLowerCase().replace(/[^a-z0-9]/g, ''));
 }
 
+// Check just the compact token envelope. A direct-encryption JWE can omit
+// the encrypted key, leaving an empty second component.
+function compactToken(value) {
+  const token = /^bearer /i.test(value) ? value.slice(7).trimStart() : value;
+  if (!token.startsWith('eyJ')) return false;
+  const parts = token.split('.', 6);
+  if ((parts.length !== 3 && parts.length !== 5) || parts[0].length < 8) return false;
+  return parts.every((part, index) =>
+    (parts.length === 5 && index === 1 && !part) || /^[A-Za-z0-9_-]+$/.test(part));
+}
+
 function routeSegments(path) {
   let previous = '';
   let payloadFollows = false;
-  for (const segment of path.split('/')) {
-    if (!segment) continue;
-    if (payloadFollows ||
+  for (const part of path.split('/')) {
+    if (!part) continue;
+    const separator = part.indexOf(';');
+    const segment = separator === -1 ? part : part.slice(0, separator);
+    if (payloadFollows || compactToken(segment) ||
         ((segment.startsWith('(S(') || segment.startsWith('(F(')) && segment.endsWith('))'))) {
       return true;
     }
@@ -85,7 +102,7 @@ function sensitiveNested(value, depth) {
 function sensitiveFields(fields, depth) {
   if (!fields) return false;
   for (const [key, value] of new URLSearchParams(fields.replaceAll(';', '&'))) {
-    if (sensitiveName(key) ||
+    if (compactToken(key) || compactToken(value) || sensitiveName(key) ||
         ((key.includes('[') || key.includes('.')) && key.split(/[\[\].]/).some(sensitiveName))) {
       return true;
     }
@@ -110,7 +127,10 @@ function sensitiveUrl(url, depth) {
 }
 
 function portableUrl(value) {
-  if (typeof value !== 'string' || utf8.encode(value).length > MAX_URL_BYTES) {
+  // Avoid building a byte buffer for each ordinary history address. UTF-8
+  // takes at most three bytes per UTF-16 unit and at least one.
+  if (typeof value !== 'string' || value.length > MAX_URL_BYTES ||
+      (value.length * 3 > MAX_URL_BYTES && utf8.encode(value).length > MAX_URL_BYTES)) {
     return undefined;
   }
 

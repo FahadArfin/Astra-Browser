@@ -2,6 +2,12 @@
 
 **Treat this build as a local evaluation build.** Use a disposable Astra profile and public or synthetic data while evaluating it. The protections below describe the source and the intended behavior of the installed WebView2 Runtime. They have not been independently audited. A successful build alone establishes neither isolation nor safe handling of sensitive accounts.
 
+## Compact JavaScript experiment
+
+An opt-in preference or --compact-js requests one fixed V8 setting through WebView2 environment options. It accepts no arbitrary values and starts no debug server. Inherited js-flags switches are rejected unless the entire argument string matches the size experiment. Runtime and administrator policies can affect the result. [Microsoft advises against relying on flags in production](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/webview-features-flags).
+
+The on-demand playback report can temporarily attach to the identified provider iframe through WebView2’s local DevTools protocol. It does not open a network port. A missing frame target can leave the decoder unknown.
+
 ## Lightweight player privacy
 
 When you explicitly switch players, Astra serves one local document from memory at https://io.github.fahadarfin.astrabrowser/ under its Windows app identifier. Only a validated provider and media ID or Twitch login enter the local address. The official embedded player receives the app origin and requests media directly using WebView2's usual network, cookie and permission rules. The local document has a restrictive content security policy and no scripts. Provider scripts run in the provider frame. Native media actions check the parent, frame identity and expected URL. The local URL can appear in session history, including the selected channel or video identifier.

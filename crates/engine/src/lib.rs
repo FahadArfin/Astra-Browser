@@ -207,7 +207,7 @@ impl Drop for View {
 
 /// Start the shared environment for this application's user data directory.
 /// The caller initializes COM and runs the ordinary UI message loop.
-pub fn initialize(dir: &Path, extensions: bool, send: SendEvent) -> Result<()> {
+pub fn initialize(dir: &Path, extensions: bool, compact_js: bool, send: SendEvent) -> Result<()> {
     let folder = HSTRING::from(dir.as_os_str());
     if !dir.is_absolute() || folder.contains(&0) {
         return Err(E_INVALIDARG.into());
@@ -252,6 +252,12 @@ pub fn initialize(dir: &Path, extensions: bool, send: SendEvent) -> Result<()> {
         options.set_exclusive_user_data_folder_access(true);
         options.set_enable_tracking_prevention(true);
         options.set_are_browser_extensions_enabled(extensions);
+        // One fixed, opt-in V8 experiment per environment. Keep inherited
+        // options, GPU selection and the process environment under their
+        // usual policies. An Evergreen runtime may ignore this request.
+        if compact_js {
+            options.set_additional_browser_arguments(launch_policy::COMPACT_JS.to_owned());
+        }
         options.set_is_custom_crash_reporting_enabled(true);
         let options: ICoreWebView2EnvironmentOptions = options.into();
         CreateCoreWebView2EnvironmentWithOptions(PCWSTR::null(), &folder, &options, &completed)

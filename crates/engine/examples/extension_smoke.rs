@@ -110,7 +110,7 @@ fn start_view(profile: &Path, host: HWND) -> (View, Receiver<Event>) {
     let events: SendEvent = Rc::new(move |event| {
         let _ = tx.send(event);
     });
-    engine::initialize(profile, true, events.clone()).expect("initialize WebView2");
+    engine::initialize(profile, true, false, events.clone()).expect("initialize WebView2");
     let env = match wait(&rx) {
         Event::Ready(env) => env,
         Event::Error(_, error) => panic!("{error}"),

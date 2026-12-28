@@ -108,7 +108,12 @@ pub fn runtime_version(core: &ICoreWebView2) -> Option<String> {
 
 /// Summarize the permissions and site access declared by the local manifest.
 pub fn review(dir: &Path) -> Result<String, String> {
-    review_guard::open(dir).map(|review| review.summary)
+    review_guard::open(dir, None).map(|review| review.summary)
+}
+
+/// Compare an unpacked package's declared identity to a WebView2 inventory item.
+pub fn review_against_id(dir: &Path, installed_id: &str) -> Result<String, String> {
+    review_guard::open(dir, Some(installed_id)).map(|review| review.summary)
 }
 
 fn summary(manifest: &Manifest, name: &str) -> String {
@@ -287,7 +292,7 @@ pub fn add_reviewed_with_id(
         Ok(profile) => profile,
         Err(error) => return callback(Err(error)),
     };
-    let reviewed = match review_guard::open(dir) {
+    let reviewed = match review_guard::open(dir, None) {
         Ok(current) if current.summary != approved => {
             return callback(Err(
                 "The extension has changed. Review its permissions again.".into(),
@@ -385,6 +390,7 @@ struct Manifest {
     name: String,
     version: String,
     manifest_version: u32,
+    key: Option<String>,
     #[serde(flatten)]
     options: password_manager::OptionsPage,
     default_locale: Option<String>,

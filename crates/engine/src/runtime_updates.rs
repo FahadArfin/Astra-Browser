@@ -1,19 +1,25 @@
-//! One Evergreen listener per environment, with a local version comparison
-//! on first menu use and a fresh comparison when About opens.
+//! One Evergreen listener per environment, with on-demand local version
+//! checks from the main menu and About.
 use super::Environment;
-use std::{cell::Cell, rc::Rc};
+use std::{
+    cell::Cell,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 use webview2_com::{
     CoTaskMemPWSTR, CoreWebView2EnvironmentOptions, Microsoft::Web::WebView2::Win32::*,
     NewBrowserVersionAvailableEventHandler,
 };
 use windows::core::{Result, HSTRING, PCWSTR, PWSTR};
 
+const LOCAL_RETRY_INTERVAL: Duration = Duration::from_secs(300);
+
 pub(super) struct Watch {
     environment: ICoreWebView2Environment,
     token: Option<i64>,
     event_pending: Rc<Cell<bool>>,
-    local_pending: Cell<bool>,
-    local_checked: Cell<bool>,
+    local_pending: Cell<Option<bool>>,
+    last_local_check: Cell<Option<Instant>>,
 }
 
 impl Watch {
@@ -32,13 +38,30 @@ impl Watch {
             environment: environment.clone(),
             token: registered.ok().map(|()| token),
             event_pending,
-            local_pending: Cell::new(false),
-            local_checked: Cell::new(false),
+            local_pending: Cell::new(None),
+            last_local_check: Cell::new(None),
         }
     }
 
+    fn begin_menu_check(&self) -> bool {
+        if self.restart_pending() {
+            return false;
+        }
+        if let Some(previous) = self.last_local_check.get() {
+            // A working listener takes over after the first confirmed comparison.
+            if self.token.is_some() && self.local_pending.get().is_some() {
+                return false;
+            }
+            if previous.elapsed() < LOCAL_RETRY_INTERVAL {
+                return false;
+            }
+        }
+        // Record the attempt before invoking COM in case the STA is re-entered.
+        self.last_local_check.set(Some(Instant::now()));
+        true
+    }
+
     fn observe_local_versions(&self, running: Option<&str>, installed: Option<&str>) {
-        self.local_checked.set(true);
         let Some((current, next)) = running.zip(installed) else {
             return;
         };
@@ -49,12 +72,12 @@ impl Watch {
         // Keep the last confirmed comparison if the loader cannot compare the
         // versions. A later successful About check may revise this result.
         if compared.is_ok() {
-            self.local_pending.set(order < 0);
+            self.local_pending.set(Some(order < 0));
         }
     }
 
     fn restart_pending(&self) -> bool {
-        self.event_pending.get() || self.local_pending.get()
+        self.event_pending.get() || self.local_pending.get() == Some(true)
     }
 }
 
@@ -67,10 +90,10 @@ impl Drop for Watch {
 }
 
 impl Environment {
-    /// Once per environment, the menu can catch an update installed before
-    /// the WebView2 listener was attached or while registration was unavailable.
+    /// Check on first use and retry on later openings while an initial local
+    /// comparison or WebView2 event registration is unavailable.
     pub fn runtime_update_pending(&self) -> bool {
-        if !self.updates.event_pending.get() && !self.updates.local_checked.replace(true) {
+        if self.updates.begin_menu_check() {
             let running = running_version(self);
             let installed = installed_version();
             self.updates
@@ -116,7 +139,10 @@ fn running_version(environment: &Environment) -> Option<String> {
 /// Also cover a running browser process that predates event registration.
 /// Reading local version strings cannot establish the latest remote release.
 pub fn report(environment: Option<&Environment>) -> Report {
-    let running = environment.and_then(running_version);
+    let running = environment.and_then(|env| {
+        env.updates.last_local_check.set(Some(Instant::now()));
+        running_version(env)
+    });
     let installed = installed_version();
     if let Some(env) = environment {
         env.updates

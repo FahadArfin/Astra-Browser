@@ -2,7 +2,7 @@ mod continuity;
 
 pub use continuity::{controls, refresh, Control};
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -31,21 +31,16 @@ pub fn any_active() -> bool {
 }
 
 pub fn install(core: &ICoreWebView2, id: u64, send: crate::SendEvent) -> Result<()> {
-    let transfers = Rc::new(Transfers::new(id));
-    // A navigation can race a state callback or an unavailable state getter.
-    // Check again without resetting transfers when a new document takes over.
-    let check = continuity::Registration::new(core, Rc::clone(&transfers));
+    let key = core.as_raw() as usize;
+    let registration = OnceCell::new();
     let core = core.cast::<ICoreWebView2_4>()?;
-    let navigation = NavigationCompletedEventHandler::create(Box::new(move |_, _| {
-        check.refresh();
-        Ok(())
-    }));
-    let mut token = 0;
-    unsafe { core.add_NavigationCompleted(&navigation, &mut token)? };
-
     let handler = DownloadStartingEventHandler::create(Box::new(move |sender, args| {
+        // Most tabs never start a download. Allocate their observer registry
+        // and register the navigation fallback only when tracking is needed.
+        let get_registration =
+            || registration.get_or_init(|| continuity::Registration::new(key, id));
         let Some(args) = args else {
-            let _ = transfers.track(None);
+            let _ = get_registration().transfers().track(None);
             send(crate::Event::DownloadWarning(
                 id,
                 "Download controls unavailable. Do not open the file.",
@@ -68,7 +63,7 @@ pub fn install(core: &ICoreWebView2, id: u64, send: crate::SendEvent) -> Result<
                     .or_else(|_| args.DownloadOperation()?.Cancel())
             };
             if cancel.is_err() {
-                let _ = transfers.track(None);
+                let _ = get_registration().transfers().track(None);
                 send(crate::Event::DownloadWarning(
                     id,
                     "Reputation settings unavailable. Cancellation failed. Do not open the file.",
@@ -81,15 +76,21 @@ pub fn install(core: &ICoreWebView2, id: u64, send: crate::SendEvent) -> Result<
             }
             return cancel;
         }
+        let registration = get_registration();
+        let transfers = registration.transfers();
         let download = unsafe { args.DownloadOperation().ok() };
         let observer = download.map(|d| Observer::new(d, id, send.clone()));
         if let Some(operation) = transfers.track(observer) {
             transfers.observe(&operation);
+            if let Some(sender) = sender.as_ref() {
+                registration.watch_navigation(sender);
+            }
         }
 
         // WebView2 handles the destination, reputation checks, and progress UI.
         Ok(())
     }));
+    let mut token = 0;
     unsafe { core.add_DownloadStarting(&handler, &mut token) }
 }
 
@@ -145,7 +146,6 @@ impl<T> Transfers<T> {
             self.untracked.set(true);
             return None;
         };
-        let operation = Rc::new(operation);
         let mut operations = self.operations.borrow_mut();
         let evicted = if operations.len() == MAX_OBSERVERS {
             self.untracked.set(true);
@@ -154,6 +154,7 @@ impl<T> Transfers<T> {
         } else {
             None
         };
+        let operation = Rc::new(operation);
         operations.push((Rc::clone(&operation), true));
         drop(operations);
         drop(evicted);
@@ -167,8 +168,11 @@ impl<T> Transfers<T> {
         operations.retain(|(other, _)| !Rc::ptr_eq(operation, other));
         // An interrupted operation can become resumable while its controller
         // is alive. Keep the tab protected until its last operation is final.
-        if !self.untracked.get() && operations.is_empty() {
-            self.veto.borrow_mut().take();
+        if operations.is_empty() {
+            *operations = Vec::new();
+            if !self.untracked.get() {
+                self.veto.borrow_mut().take();
+            }
         }
     }
 
@@ -282,11 +286,13 @@ impl Observer {
                 (self.send)(crate::Event::DownloadWarning(self.id, text));
             }
         }
-        let mut can_resume = BOOL::default();
-        let can_resume = unsafe { self.download.CanResume(&mut can_resume) }
-            .ok()
-            .map(|()| can_resume.as_bool());
-        Ok(if !interruption_finished(reason, || can_resume) {
+        let finished = interruption_finished(reason, || {
+            let mut can_resume = BOOL::default();
+            unsafe { self.download.CanResume(&mut can_resume) }
+                .ok()
+                .map(|()| can_resume.as_bool())
+        });
+        Ok(if !finished {
             Observation::Busy
         } else if recoverable_interruption(reason) {
             // Keep the native handle in the bounded observer pool. CanResume

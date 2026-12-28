@@ -1,7 +1,7 @@
 //! Reopen a local package for each review. During installation, Windows
 //! sharing restrictions cover the interval until WebView2 calls back.
 
-use super::{summary, Manifest};
+use super::{password_manager, summary, Manifest};
 use std::fmt::Write;
 use std::fs::{File, OpenOptions};
 use std::io::Read;
@@ -43,6 +43,10 @@ impl Pins {
     }
 
     pub(super) fn read(&mut self, path: &Path) -> Result<Vec<u8>, String> {
+        self.read_with_prefix(path, Vec::new())
+    }
+
+    fn read_with_prefix(&mut self, path: &Path, mut bytes: Vec<u8>) -> Result<Vec<u8>, String> {
         const MAX_JSON_BYTES: u64 = 1024 * 1024;
         let file = OpenOptions::new()
             .read(true)
@@ -54,12 +58,12 @@ impl Pins {
         if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return Err("Review requires a regular local JSON file without links.".into());
         }
-        let mut bytes = Vec::new();
+        let prefix_len = bytes.len();
         (&file)
             .take(MAX_JSON_BYTES + 1)
             .read_to_end(&mut bytes)
             .map_err(|error| error.to_string())?;
-        if bytes.len() as u64 > MAX_JSON_BYTES {
+        if (bytes.len() - prefix_len) as u64 > MAX_JSON_BYTES {
             return Err("This JSON file exceeds the 1 MiB review limit.".into());
         }
         self.0.push(file);
@@ -72,7 +76,7 @@ pub(super) fn parse<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, S
     serde_json::from_slice(bytes).map_err(|error| error.to_string())
 }
 
-pub(super) fn open(dir: &Path) -> Result<Review, String> {
+pub(super) fn open(dir: &Path, installed_id: Option<&str>) -> Result<Review, String> {
     let folder = std::path::absolute(dir).map_err(|error| error.to_string())?;
     let drive = match folder.components().next() {
         Some(Component::Prefix(prefix)) => prefix.kind(),
@@ -101,11 +105,19 @@ pub(super) fn open(dir: &Path) -> Result<Review, String> {
     for path in parents.into_iter().rev() {
         pins.directory(path)?;
     }
+    // Keep the manifest directly after its path in the fingerprint buffer.
+    let prefix: Vec<u8> = folder
+        .as_os_str()
+        .encode_wide()
+        .chain([0])
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let prefix_len = prefix.len();
     let bytes = pins
-        .read(&folder.join("manifest.json"))
+        .read_with_prefix(&folder.join("manifest.json"), prefix)
         .map_err(|error| format!("Read manifest.json: {error}"))?;
     let manifest: Manifest =
-        parse(&bytes).map_err(|error| format!("Read manifest.json: {error}"))?;
+        parse(&bytes[prefix_len..]).map_err(|error| format!("Read manifest.json: {error}"))?;
     validate(&manifest)?;
     let name = manifest
         .localized_name(&folder, &mut pins)
@@ -114,30 +126,16 @@ pub(super) fn open(dir: &Path) -> Result<Review, String> {
         return Err("The extension display name is empty or too long to review.".into());
     }
     let mut summary = summary(&manifest, &name);
+    if let Some(installed_id) = installed_id {
+        password_manager::append_folder_identity(
+            manifest.key.as_deref(),
+            installed_id,
+            &mut summary,
+        );
+    }
     // A formatted summary alone loses unknown fields, ordering and duplicates.
     // Bind approval to the exact manifest and the selected Windows path.
-    let mut input: Vec<u8> = folder
-        .as_os_str()
-        .encode_wide()
-        .chain([0])
-        .flat_map(u16::to_le_bytes)
-        .collect();
-    input.extend_from_slice(&bytes);
-    let mut digest = [0u8; 32];
-    let status = unsafe {
-        BCryptHash(
-            BCRYPT_SHA256_ALG_HANDLE,
-            std::ptr::null(),
-            0,
-            input.as_ptr(),
-            input.len() as u32,
-            digest.as_mut_ptr(),
-            digest.len() as u32,
-        )
-    };
-    if status < 0 {
-        return Err("Windows could not fingerprint the extension manifest.".into());
-    }
+    let digest = sha256(&bytes).ok_or("Windows could not fingerprint the extension manifest.")?;
     summary.push_str("\n\nFolder path and manifest SHA-256\n");
     for byte in digest {
         let _ = write!(summary, "{byte:02x}");
@@ -148,6 +146,22 @@ pub(super) fn open(dir: &Path) -> Result<Review, String> {
         summary,
         _pins: pins,
     })
+}
+
+pub(super) fn sha256(input: &[u8]) -> Option<[u8; 32]> {
+    let mut digest = [0u8; 32];
+    let status = unsafe {
+        BCryptHash(
+            BCRYPT_SHA256_ALG_HANDLE,
+            std::ptr::null(),
+            0,
+            input.as_ptr(),
+            u32::try_from(input.len()).ok()?,
+            digest.as_mut_ptr(),
+            digest.len() as u32,
+        )
+    };
+    (status >= 0).then_some(digest)
 }
 
 fn validate(manifest: &Manifest) -> Result<(), String> {

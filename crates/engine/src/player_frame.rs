@@ -51,7 +51,7 @@ struct Child {
     parent: String,
     embed: String,
     pending: Cell<Option<u64>>,
-    ready: Cell<bool>,
+    ready: Cell<Option<u64>>,
 }
 
 // The live watcher holds ICoreWebView2_3. A cast to a different version
@@ -82,7 +82,7 @@ impl Child {
             let Some(child) = weak.upgrade() else {
                 return Ok(());
             };
-            child.ready.set(false);
+            child.ready.set(None);
             child.pending.set(None);
             if let Some(args) = args {
                 let mut raw = PWSTR::null();
@@ -112,7 +112,7 @@ impl Child {
                     child.pending.set(None);
                     args.IsErrorPage(&mut error).is_ok() && !error.as_bool()
                 });
-                child.ready.set(ready);
+                child.ready.set(ready.then_some(id));
             }
             Ok(())
         }));
@@ -122,7 +122,7 @@ impl Child {
         let owner = Rc::downgrade(route);
         let destroyed = FrameDestroyedEventHandler::create(Box::new(move |_, _| {
             if let (Some(route), Some(child)) = (owner.upgrade(), weak.upgrade()) {
-                child.ready.set(false);
+                child.ready.set(None);
                 if route
                     .child
                     .borrow()
@@ -181,7 +181,7 @@ pub fn install(core: &ICoreWebView2) -> Result<()> {
             parent,
             embed: target.embed(),
             pending: Cell::new(None),
-            ready: Cell::new(false),
+            ready: Cell::new(None),
         });
         child.observe(&route)?;
         route.child.replace(Some(child));
@@ -209,12 +209,7 @@ pub(crate) fn command(
     dispatch(core, script, None, expected)
 }
 
-fn dispatch(
-    core: &ICoreWebView2,
-    script: &HSTRING,
-    handler: Option<&ICoreWebView2ExecuteScriptCompletedHandler>,
-    expected: Option<&str>,
-) -> Result<()> {
+fn active(core: &ICoreWebView2, expected: Option<&str>) -> Result<Option<Rc<Child>>> {
     let route = if ROUTES.with(|routes| routes.borrow().is_empty()) {
         None
     } else {
@@ -225,14 +220,14 @@ fn dispatch(
         if expected.is_some_and(|url| model::player::local(url).is_some()) {
             return Err(E_ACCESSDENIED.into());
         }
-        return unsafe { core.ExecuteScript(script, handler) };
+        return Ok(None);
     };
     let parent = source(core)?;
     if !parent.starts_with(model::player::ROOT) {
         if expected.is_some_and(|url| url != parent) {
             return Err(E_ACCESSDENIED.into());
         }
-        return unsafe { core.ExecuteScript(script, handler) };
+        return Ok(None);
     }
     let child = route.child.borrow().clone().ok_or(E_ACCESSDENIED)?;
     let mut destroyed = BOOL::default();
@@ -241,10 +236,51 @@ fn dispatch(
         || destroyed.as_bool()
         || parent != child.parent
         || !named(&child.frame)
-        || !child.ready.get()
+        || child.ready.get().is_none()
     {
         return Err(E_ACCESSDENIED.into());
     }
+    Ok(Some(child))
+}
+
+// Pin the document identity without extending the frame's lifetime.
+pub(crate) struct Inspection {
+    child: Weak<Child>,
+    navigation: u64,
+}
+
+impl Inspection {
+    pub(crate) fn begin(core: &ICoreWebView2) -> Result<Option<Self>> {
+        let Some(child) = active(core, None)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            child: Rc::downgrade(&child),
+            navigation: child.ready.get().ok_or(E_ACCESSDENIED)?,
+        }))
+    }
+
+    pub(crate) fn embed(&self) -> Option<String> {
+        let child = self.child.upgrade()?;
+        (child.ready.get() == Some(self.navigation)).then(|| child.embed.clone())
+    }
+
+    pub(crate) fn current(&self) -> bool {
+        self.child
+            .upgrade()
+            .is_some_and(|child| child.ready.get() == Some(self.navigation) && named(&child.frame))
+    }
+}
+
+fn dispatch(
+    core: &ICoreWebView2,
+    script: &HSTRING,
+    handler: Option<&ICoreWebView2ExecuteScriptCompletedHandler>,
+    expected: Option<&str>,
+) -> Result<()> {
+    let Some(child) = active(core, expected)? else {
+        return unsafe { core.ExecuteScript(script, handler) };
+    };
     // Recheck in the renderer too. A same-document history change need not
     // raise NavigationStarting, and execution is asynchronous.
     let embed = serde_json::Value::from(child.embed.as_str());

@@ -1,7 +1,7 @@
 use std::fmt;
 
 use serde::{
-    de::{IgnoredAny, SeqAccess, Visitor},
+    de::{IgnoredAny, MapAccess, SeqAccess, Visitor},
     Deserialize, Deserializer,
 };
 use serde_json::value::RawValue;
@@ -99,11 +99,11 @@ impl<'de> Visitor<'de> for CodeList<'_> {
 
     fn visit_seq<A: SeqAccess<'de>>(mut self, mut seq: A) -> Result<usize, A::Error> {
         while self.remaining > 0 {
-            let Some(record) = seq.next_element::<&RawValue>()? else {
+            let Some(Emote(code)) = seq.next_element()? else {
                 return Ok(self.remaining);
             };
             self.remaining -= 1;
-            if let Some(code) = read_code(record) {
+            if let Some(code) = code {
                 self.codes.push(code);
             }
         }
@@ -112,21 +112,83 @@ impl<'de> Visitor<'de> for CodeList<'_> {
     }
 }
 
-#[derive(Deserialize)]
-struct Emote<'a> {
-    #[serde(borrow)]
-    code: Option<&'a RawValue>,
+struct Emote(Option<String>);
+
+impl<'de> Deserialize<'de> for Emote {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(EmoteVisitor)
+    }
 }
 
-fn read_code(record: &RawValue) -> Option<String> {
-    if !record.get().starts_with('{') {
+#[derive(Deserialize)]
+#[serde(field_identifier, rename_all = "lowercase")]
+enum EmoteField {
+    Code,
+    #[serde(other)]
+    Other,
+}
+
+struct EmoteVisitor;
+
+impl<'de> Visitor<'de> for EmoteVisitor {
+    type Value = Emote;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a BetterTTV emote record")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Emote, A::Error> {
+        let mut code: Option<&RawValue> = None;
+        while let Some(field) = map.next_key()? {
+            match field {
+                EmoteField::Code => code = map.next_value()?,
+                EmoteField::Other => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(Emote(code.and_then(read_code)))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Emote, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(Emote(None))
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Emote, E> {
+        Ok(Emote(None))
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Emote, E> {
+        Ok(Emote(None))
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Emote, E> {
+        Ok(Emote(None))
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Emote, E> {
+        Ok(Emote(None))
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<Emote, E> {
+        Ok(Emote(None))
+    }
+
+    fn visit_unit<E>(self) -> Result<Emote, E> {
+        Ok(Emote(None))
+    }
+}
+
+fn read_code(raw: &RawValue) -> Option<String> {
+    let encoded = raw.get();
+    // A JSON string can expand each byte into at most six encoded bytes.
+    if encoded.len() > MAX_ENCODED_CODE_BYTES {
         return None;
     }
-    let Emote { code } = serde_json::from_str(record.get()).ok()?;
-    let encoded = code?.get();
-    // A JSON string can expand each byte into at most six encoded bytes.
-    if !encoded.starts_with('"') || encoded.len() > MAX_ENCODED_CODE_BYTES {
-        return None;
+    let text = encoded.strip_prefix('"')?.strip_suffix('"')?;
+    if !text.contains('\\') {
+        return (!text.is_empty() && text.len() <= super::MAX_CODE_BYTES).then(|| text.to_owned());
     }
     let code: String = serde_json::from_str(encoded).ok()?;
     (!code.is_empty() && code.len() <= super::MAX_CODE_BYTES).then_some(code)

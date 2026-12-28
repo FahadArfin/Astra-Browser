@@ -101,8 +101,18 @@ impl App {
         } else {
             "Off"
         };
+        let preference = self.state.settings.compact_javascript;
+        let compact = match self.compact_requested {
+            _ if self.compact_once => "Requested by --compact-js for this launch",
+            None if preference => "Will request on first site",
+            None => "Off",
+            Some(true) if !preference => "Requested · off after restart",
+            Some(false) if preference => "Off · will request after restart",
+            Some(true) => "Requested for this profile",
+            Some(false) => "Off",
+        };
         let summary=format!(
-            "{resident}\nLean streaming    {lean} · {skipped} artwork requests skipped across loaded tabs\nBrowser private commit    {mb} MiB · system RAM in use {load}%\nPressure    {status:?} · {suspended} suspended · {unloaded} unloaded\n{}\n{}\n{}",
+            "{resident}\nCompact JavaScript    {compact}\nLean streaming    {lean} · {skipped} artwork requests skipped across loaded tabs\nBrowser private commit    {mb} MiB · system RAM in use {load}%\nPressure    {status:?} · {suspended} suspended · {unloaded} unloaded\n{}\n{}\n{}",
             cache("Previews",previews::stats()),cache("Icons",icons::stats()),self.reclaim.summary()
         );
         let codecs = Rc::new(Cell::new(None));

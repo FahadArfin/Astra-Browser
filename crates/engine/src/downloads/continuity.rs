@@ -15,19 +15,42 @@ thread_local! {
 pub(super) struct Registration {
     key: usize,
     owner: Rc<Transfers<Observer>>,
+    navigation_registered: Cell<bool>,
 }
 
 impl Registration {
-    pub(super) fn new(core: &ICoreWebView2, owner: Rc<Transfers<Observer>>) -> Self {
-        let key = core.as_raw() as usize;
+    pub(super) fn new(key: usize, id: u64) -> Self {
+        let owner = Rc::new(Transfers::new(id));
         CONTROLLERS.with(|controllers| {
             controllers.borrow_mut().insert(key, Rc::downgrade(&owner));
         });
-        Self { key, owner }
+        Self {
+            key,
+            owner,
+            navigation_registered: Cell::new(false),
+        }
     }
 
-    pub(super) fn refresh(&self) {
-        self.owner.refresh_states();
+    pub(super) fn transfers(&self) -> &Rc<Transfers<Observer>> {
+        &self.owner
+    }
+
+    pub(super) fn watch_navigation(&self, core: &ICoreWebView2) {
+        if self.navigation_registered.replace(true) {
+            return;
+        }
+        // Refresh after navigation if a state callback raced or was lost.
+        let owner = Rc::downgrade(&self.owner);
+        let navigation = NavigationCompletedEventHandler::create(Box::new(move |_, _| {
+            if let Some(owner) = owner.upgrade() {
+                owner.refresh_states();
+            }
+            Ok(())
+        }));
+        let mut token = 0;
+        if unsafe { core.add_NavigationCompleted(&navigation, &mut token) }.is_err() {
+            self.navigation_registered.set(false);
+        }
     }
 }
 

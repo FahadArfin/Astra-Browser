@@ -62,13 +62,13 @@ impl AutoFloat {
 
 impl App {
     pub(super) fn expire_auto_float(&mut self) -> Result<(), String> {
-        let had_candidate = self.auto_float.pending.is_some();
-        if !had_candidate && self.auto_float.in_flight.is_none() {
+        let candidate = self.auto_float.pending;
+        if candidate.is_none() && self.auto_float.in_flight.is_none() {
             return Ok(());
         }
         self.start_auto_float_check();
-        if had_candidate && self.auto_float.pending.is_none() {
-            self.sync()?;
+        if let Some(check) = candidate.filter(|_| self.auto_float.pending.is_none()) {
+            return self.release_auto_float_surface(check);
         }
         Ok(())
     }
@@ -199,8 +199,51 @@ impl App {
         {
             return self.float_tab(check.window, check.video, true);
         }
-        // Hide the offscreen controller as soon as a negative check returns.
-        self.sync()
+        self.release_auto_float_surface(check)
+    }
+
+    fn release_auto_float_surface(&mut self, check: Check) -> Result<(), String> {
+        let Some(live) = self.live.get_mut(&check.video).filter(|live| live.shown) else {
+            return Ok(());
+        };
+        let Some(frame) = self.frames.get(&check.window) else {
+            return self.sync();
+        };
+        let Some(tab) = self.state.session.window(check.window).and_then(|window| {
+            if window.active == check.video || window.split == Some(check.video) {
+                return None;
+            }
+            window.tabs.iter().find(|tab| tab.id == check.video)
+        }) else {
+            return self.sync();
+        };
+        if live.epoch != check.epoch || live.parent != frame.hwnd {
+            return self.sync();
+        }
+        if self
+            .capture_pending
+            .as_ref()
+            .is_some_and(|capture| capture.id == check.video && capture.timer != 0)
+        {
+            return Ok(());
+        }
+        // A preview still uses the ordinary transition. Otherwise this switch
+        // was already laid out and only the outgoing controller needs hiding.
+        if self.state.settings.tab_previews
+            && !self.profile.private
+            && !tab.audio
+            && !tab.keep_awake
+            && !tab.url.starts_with(model::player::ROOT)
+            && ui::previews::should_capture(tab.id)
+        {
+            return self.sync();
+        }
+        if unsafe { live.view.controller.SetIsVisible(false) }.is_err() {
+            return self.sync();
+        }
+        live.shown = false;
+        live.hidden.get_or_insert_with(Instant::now);
+        Ok(())
     }
 
     fn auto_float_source(&self, wid: u64, id: u64) -> Option<&Live> {

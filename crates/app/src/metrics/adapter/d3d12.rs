@@ -2,26 +2,31 @@
 //! its own renderer and video decoder in a separate process.
 use std::{
     collections::VecDeque,
+    ffi::c_void,
     fmt::Write,
     mem::size_of,
     ptr,
     sync::Mutex,
     time::{Duration, Instant},
 };
-use windows::core::{Interface, GUID};
+use windows::core::{Interface, GUID, HRESULT};
 use windows::Win32::Foundation::LUID;
 use windows::Win32::Graphics::{
     Direct3D::{
         D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_12_0,
         D3D_FEATURE_LEVEL_12_1, D3D_FEATURE_LEVEL_12_2,
     },
-    Direct3D12::{
-        D3D12CreateDevice, ID3D12Device, D3D12_FEATURE_DATA_FEATURE_LEVELS,
-        D3D12_FEATURE_FEATURE_LEVELS,
-    },
+    Direct3D12::{ID3D12Device, D3D12_FEATURE_DATA_FEATURE_LEVELS, D3D12_FEATURE_FEATURE_LEVELS},
     Dxgi::{Common::*, IDXGIAdapter1},
 };
 use windows::Win32::Media::MediaFoundation::*;
+use windows_sys::{
+    core::{s, w},
+    Win32::{
+        Foundation::{FreeLibrary, HMODULE},
+        System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32},
+    },
+};
 
 const LEVELS: [(D3D_FEATURE_LEVEL, &str); 5] = [
     (D3D_FEATURE_LEVEL_12_2, "12_2"),
@@ -89,6 +94,11 @@ pub(super) fn capability(adapter: &IDXGIAdapter1, luid: LUID) -> String {
         let _ = write!(text, "\r\n    D3D12 capabilities sampled {age} s ago");
         return text;
     }
+    // Match the critical physical RAM threshold in Pressure::from_usage.
+    // Leave live DXGI counters and D3D11 overlay diagnostics available.
+    if super::super::system_memory_load() >= 95 {
+        return "Direct3D 12 • probe deferred due to critical system memory pressure".into();
+    }
     let Some(entry) = probe(adapter, luid) else {
         return "Direct3D 12 • feature level unavailable".into();
     };
@@ -114,13 +124,51 @@ fn remember(entry: Entry) {
     entries.push_back(entry);
 }
 
-// One creation attempt at the D3D12 minimum. Release both interfaces before
-// taking the cache lock, formatting output or starting the D3D11 probe.
+struct Runtime(HMODULE);
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        unsafe { FreeLibrary(self.0) };
+    }
+}
+
+// Avoid a load-time import of d3d12.dll solely for this diagnostic. Acquire a
+// system DLL reference on a cache miss and release it after both interfaces.
 fn probe(adapter: &IDXGIAdapter1, luid: LUID) -> Option<Entry> {
-    let mut device = None;
-    unsafe { D3D12CreateDevice::<_, ID3D12Device>(adapter, D3D_FEATURE_LEVEL_11_0, &mut device) }
-        .ok()?;
-    let device = device?;
+    let handle = unsafe {
+        LoadLibraryExW(
+            w!("d3d12.dll"),
+            ptr::null_mut(),
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+    };
+    if handle.is_null() {
+        return None;
+    }
+    let runtime = Runtime(handle);
+    type Create = unsafe extern "system" fn(
+        *mut c_void,
+        D3D_FEATURE_LEVEL,
+        *const GUID,
+        *mut *mut c_void,
+    ) -> HRESULT;
+    // D3D12CreateDevice from d3d12.h. The adapter is borrowed and a successful
+    // query transfers one owned reference of the requested interface type.
+    let device = unsafe {
+        let export = GetProcAddress(runtime.0, s!("D3D12CreateDevice"))?;
+        let create = std::mem::transmute::<unsafe extern "system" fn() -> isize, Create>(export);
+        let mut raw = ptr::null_mut();
+        let status = create(
+            adapter.as_raw(),
+            D3D_FEATURE_LEVEL_11_0,
+            &ID3D12Device::IID,
+            &mut raw,
+        );
+        if status.is_err() || raw.is_null() {
+            return None;
+        }
+        ID3D12Device::from_raw(raw)
+    };
     let level = feature_level(&device);
     let video = device.cast::<ID3D12VideoDevice>().ok();
     drop(device);
@@ -168,7 +216,12 @@ fn feature_level(device: &ID3D12Device) -> Option<&'static str> {
 fn describe(entry: Entry) -> String {
     // Successful creation confirms 11_0 even if the feature list was rejected.
     let level = entry.level.unwrap_or("11_0");
-    let mut text = format!("Direct3D 12 • feature level {level} supported • capability only");
+    // Size for the four decode rows and optional timestamp in one allocation.
+    let mut text = String::with_capacity(if entry.matrix.is_some() { 640 } else { 128 });
+    let _ = write!(
+        text,
+        "Direct3D 12 • feature level {level} supported • capability only"
+    );
     let Some(matrix) = entry.matrix else {
         text.push_str("\r\n    D3D12 video decode queries unavailable");
         return text;
