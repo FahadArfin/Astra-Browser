@@ -49,6 +49,22 @@ impl Window {
             .find(|tab| tab.id == self.active && tab.workspace == self.workspace)
     }
 
+    /// Resolve the other web tab for a split drop in this workspace.
+    pub fn split_peer(&self, dragged: u64) -> Option<u64> {
+        let eligible = |tab: &Tab| tab.id != 0 && crate::navigation::allowed(&tab.url);
+        let active = self.active_tab().filter(|tab| eligible(tab))?;
+        let mut visible = self.visible_tabs();
+        if dragged != active.id {
+            return visible
+                .find(|tab| tab.id == dragged && eligible(tab))
+                .map(|_| active.id);
+        }
+        visible
+            .filter(|tab| tab.id != dragged && eligible(tab))
+            .max_by_key(|tab| (self.split == Some(tab.id), tab.id))
+            .map(|tab| tab.id)
+    }
+
     /// An explicit unload can release a background tab while preserving both split panes.
     pub fn can_unload_tab(&self, id: u64) -> bool {
         self.split
@@ -681,6 +697,26 @@ impl Session {
         }
     }
 
+    /// Place a same-window tab in the requested split pane, keeping the pair open.
+    pub fn split_drop(&mut self, wid: u64, dragged: u64, on_left: bool) -> bool {
+        let Some(window) = self.window_mut(wid) else {
+            return false;
+        };
+        let Some(peer) = window.split_peer(dragged) else {
+            return false;
+        };
+        let (left, right) = if on_left {
+            (dragged, peer)
+        } else {
+            (peer, dragged)
+        };
+        if window.active != left {
+            window.select_tab(left);
+        }
+        window.split = Some(right);
+        true
+    }
+
     pub fn search_tabs(&self, query: &str) -> Vec<(u64, &Tab)> {
         let query = query.to_lowercase();
         let terms: Vec<_> = query.split_whitespace().collect();
@@ -1013,6 +1049,83 @@ mod tests {
 
     fn tab_ids(window: &Window) -> Vec<u64> {
         window.tabs.iter().map(|tab| tab.id).collect()
+    }
+
+    #[test]
+    fn split_drop_places_the_dragged_tab_on_either_side_without_moving_it() {
+        let mut session = Session::default();
+        let wid = session.new_window("https://current.test/".into());
+        let current = session.window(wid).unwrap().active;
+        let dragged = session.new_tab(wid, "https://dragged.test/".into(), false);
+        session.toggle_pin(dragged);
+        session.create_group(dragged, "Sources".into(), "#395BD9".into());
+        let mut expected = session.window(wid).unwrap().clone();
+
+        expected.split = Some(dragged);
+        assert!(session.split_drop(wid, dragged, false));
+        assert!(session.split_drop(wid, dragged, false));
+        assert_eq!(session.window(wid), Some(&expected));
+
+        expected.active = dragged;
+        expected.split = Some(current);
+        assert!(session.split_drop(wid, dragged, true));
+        assert!(session.split_drop(wid, dragged, true));
+        assert_eq!(session.window(wid), Some(&expected));
+    }
+
+    #[test]
+    fn dragging_the_active_tab_prefers_its_split_then_the_newest_eligible_tab() {
+        let mut session = Session::default();
+        let wid = session.new_window("https://active.test/".into());
+        let active = session.window(wid).unwrap().active;
+        let previous = session.new_tab(wid, "https://previous.test/".into(), false);
+        let newest = session.new_tab(wid, "https://newest.test/".into(), false);
+        session.move_tab(newest, wid, 0);
+        session.new_tab(wid, String::new(), false);
+        let workspace = session.new_tab(wid, "https://other-workspace.test/".into(), false);
+        session.move_to_workspace(workspace, "Other".into());
+
+        assert_eq!(
+            session.window(wid).unwrap().split_peer(active),
+            Some(newest)
+        );
+        session.toggle_split(wid, previous);
+        assert_eq!(
+            session.window(wid).unwrap().split_peer(active),
+            Some(previous)
+        );
+        assert!(session.split_drop(wid, active, false));
+        let window = session.window(wid).unwrap();
+        assert_eq!((window.active, window.split), (previous, Some(active)));
+    }
+
+    #[test]
+    fn invalid_split_drop_does_not_change_the_session() {
+        let mut session = Session::default();
+        let wid = session.new_window("https://active.test/".into());
+        let active = session.window(wid).unwrap().active;
+        let hidden = session.new_tab(wid, "https://hidden.test/".into(), false);
+        let group = session.create_group(active, "Sources".into(), "#395BD9".into());
+        session.set_group(hidden, group);
+        session.toggle_group(wid, group.unwrap());
+        let blocked = session.new_tab(wid, "file:///local.html".into(), false);
+        let closed = session.new_tab(wid, "https://closed.test/".into(), false);
+        session.close_tab(closed);
+        let other = session.new_tab(wid, "https://other-workspace.test/".into(), false);
+        session.move_to_workspace(other, "Other".into());
+        let foreign_wid = session.new_window("https://other-window.test/".into());
+        let foreign = session.window(foreign_wid).unwrap().active;
+        let before = session.clone();
+        for id in [0, active, hidden, blocked, closed, other, foreign] {
+            assert!(!session.split_drop(wid, id, true));
+        }
+        assert!(!session.split_drop(0, active, true));
+        assert_eq!(session, before);
+
+        session.select(blocked);
+        let before = session.clone();
+        assert!(!session.split_drop(wid, active, false));
+        assert_eq!(session, before);
     }
 
     #[test]

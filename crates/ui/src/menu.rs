@@ -5,10 +5,14 @@ use std::ptr;
 use windows_sys::Win32::Foundation::{HWND, POINT};
 use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, GetWindowLongPtrW, TrackPopupMenuEx, GWL_EXSTYLE,
-    HMENU, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, TPM_LEFTALIGN, TPM_NONOTIFY,
-    TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_RIGHTBUTTON, WS_EX_TOPMOST,
+    AppendMenuW, CreatePopupMenu, DestroyMenu, GetWindowLongPtrW, GWL_EXSTYLE, HMENU, MF_CHECKED,
+    MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, TPM_LEFTALIGN, TPM_RIGHTALIGN, WS_EX_TOPMOST,
 };
+
+mod glyphs;
+mod render;
+
+pub use render::track_popup;
 
 struct Popup(HMENU);
 
@@ -34,25 +38,6 @@ impl Popup {
         std::mem::forget(child);
         true
     }
-
-    fn track(&self, hwnd: HWND, x: i32, y: i32, align: u32) -> Option<usize> {
-        let mut anchor = POINT { x, y };
-        if unsafe { ClientToScreen(hwnd, &mut anchor) } == 0 {
-            return None;
-        }
-        let selected = unsafe {
-            TrackPopupMenuEx(
-                self.0,
-                align | TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
-                anchor.x,
-                anchor.y,
-                hwnd,
-                ptr::null(),
-            )
-        };
-        // The native menu loop consumes Escape and returns zero on dismissal.
-        usize::try_from(selected).ok()?.checked_sub(1)
-    }
 }
 
 impl Drop for Popup {
@@ -63,8 +48,13 @@ impl Drop for Popup {
 
 struct Menu<'a, T> {
     popup: Popup,
-    commands: &'a mut Vec<Option<T>>,
+    commands: &'a mut Vec<Command<T>>,
     shortcut: &'a dyn Fn(T) -> Option<String>,
+}
+
+struct Command<T> {
+    value: T,
+    enabled: bool,
 }
 
 impl<T: Copy> Menu<'_, T> {
@@ -94,8 +84,10 @@ impl<T: Copy> Menu<'_, T> {
             .popup
             .append(flags, id, caption.as_deref().unwrap_or(label))
         {
-            self.commands
-                .push((flags & MF_GRAYED == 0).then_some(value));
+            self.commands.push(Command {
+                value,
+                enabled: flags & MF_GRAYED == 0,
+            });
         }
     }
 
@@ -123,6 +115,7 @@ fn show<T: Copy>(
     anchor: (i32, i32),
     align: u32,
     shortcut: impl Fn(T) -> Option<String>,
+    icon: impl Fn(T) -> Option<u16>,
     fill: impl FnOnce(&mut Menu<'_, T>),
 ) -> Option<T> {
     let mut commands = Vec::new();
@@ -135,8 +128,40 @@ fn show<T: Copy>(
     if menu.commands.is_empty() {
         return None;
     }
-    let selected = menu.popup.track(hwnd, anchor.0, anchor.1, align)?;
-    menu.commands.get(selected).copied().flatten()
+    let mut anchor = POINT {
+        x: anchor.0,
+        y: anchor.1,
+    };
+    if unsafe { ClientToScreen(hwnd, &mut anchor) } == 0 {
+        return None;
+    }
+    let selected = unsafe {
+        render::track(hwnd, menu.popup.0, anchor, align, |id, submenu, label| {
+            if submenu {
+                return glyphs::submenu(label);
+            }
+            id.checked_sub(1)
+                .and_then(|index| menu.commands.get(index as usize))
+                .and_then(|command| icon(command.value))
+        })
+    };
+    // USER32 consumes Escape and returns zero when the menu is dismissed.
+    let selected = selected.checked_sub(1)?;
+    let command = menu.commands.get(selected as usize)?;
+    command.enabled.then_some(command.value)
+}
+
+/// Whether the requested tab can enter or leave split view from a browser menu.
+pub fn can_split(window: &Window, tab: u64) -> bool {
+    if window.split.is_some() && (window.active == tab || window.split == Some(tab)) {
+        return true;
+    }
+    let eligible = window
+        .tabs
+        .iter()
+        .filter(|tab| tab.workspace == window.workspace && navigation::allowed(&tab.url));
+    (window.active == tab || eligible.clone().any(|item| item.id == tab))
+        && eligible.take(2).count() == 2
 }
 
 /// Open the toolbar menu with its right edge aligned to the button.
@@ -167,6 +192,7 @@ pub fn main_menu(
         anchor,
         TPM_RIGHTALIGN,
         |action| shortcuts::display(action, s),
+        glyphs::action,
         |menu| {
             menu.item("&New tab", NewTab);
             menu.item("New &window", NewWindow);
@@ -201,7 +227,12 @@ pub fn main_menu(
             });
             menu.submenu("&View", |view| {
                 view.item("&Full screen", Fullscreen);
-                view.toggle("&Split view", Split, w.split.is_some());
+                view.toggle_when(
+                    "&Split view",
+                    Split,
+                    w.split.is_some(),
+                    can_split(w, w.active),
+                );
                 view.toggle("&Vertical tabs", Vertical, s.vertical);
                 view.toggle_when(
                     "Collapse side&bar",
@@ -259,17 +290,15 @@ pub fn main_menu(
             menu.submenu("T&ools", |tools| {
                 tools.item("&Task manager", TaskManager);
                 tools.when("&Developer tools", DevTools, web_page);
+                tools.separator();
                 tools.item("&Media controls", Media);
                 tools.when("Play or p&ause video", PlayPause, web_page);
                 tools.when("Playback &statistics", PlaybackStats, web_page);
-                tools.when("&Float this tab above other windows", Float, web_page);
+                tools.when("&Float tab above other windows", Float, web_page);
                 tools.when("&Picture-in-picture", Pip, web_page);
-                tools.when("&Extensions", Extensions, !private);
-                tools.when("Open extension action…", OpenExtensionAction, !private);
-                tools.when("Pass&words and autofill…", PasswordManagers, !private);
-                tools.item("Free memory now", FreeMemory);
                 let address = active.map_or("", |t| t.url.as_str());
                 let player = model::player::local(address).is_some();
+                let supported_player = player || model::player::from_site(address).is_some();
                 tools.when(
                     if player {
                         "Return to full website"
@@ -277,9 +306,9 @@ pub fn main_menu(
                         "Lightweight player…"
                     },
                     LightweightPlayer,
-                    player || model::player::from_site(address).is_some(),
+                    supported_player,
                 );
-                if player || model::player::from_site(address).is_some() {
+                if supported_player {
                     tools.when(
                         "Move video to WebRust2 and &unload tab…",
                         MoveVideoToServo,
@@ -289,34 +318,33 @@ pub fn main_menu(
                             && active.is_some_and(Tab::can_unload),
                     );
                     tools.when(
-                        "Unload this video tab…",
+                        "Unload video tab…",
                         UnloadTab,
                         w.split.is_none() && active.is_some_and(Tab::can_unload),
                     );
                 }
-                tools.when("Open in WebRust2 (experimental)…", WebRust2, !private);
-                tools.when(
-                    "WebRust2 · Ser&vo MSE (separate window)…",
-                    WebRust2Mse,
-                    !private,
-                );
-                tools.when(
-                    "WebRust2 · Servo MSE in AppContainer (experimental)…",
-                    WebRust2MseSandboxed,
-                    !private,
-                );
-                tools.when(
-                    "WebRust2 · Firefo&x Gecko (separate window)…",
-                    WebRust2Gecko,
-                    !private,
-                );
+                tools.separator();
+                tools.when("&Extensions", Extensions, !private);
+                tools.when("Open extension action…", OpenExtensionAction, !private);
+                tools.when("Pass&words and autofill…", PasswordManagers, !private);
+                tools.separator();
+                tools.item("&GPU and memory…", GpuMemory);
+                tools.item("Free memory now", FreeMemory);
                 tools.toggle("Lean streaming", LeanStreaming, s.lean_streaming);
                 tools.toggle(
                     "Compact JavaScript (experimental)",
                     CompactJavascript,
                     s.compact_javascript,
                 );
-                tools.item("&GPU and memory…", GpuMemory);
+                tools.separator();
+                tools.when("Open in WebRust2 (experimental)…", WebRust2, !private);
+                tools.when("WebRust2 · Ser&vo MSE window…", WebRust2Mse, !private);
+                tools.when(
+                    "WebRust2 · MSE AppContainer (experimental)…",
+                    WebRust2MseSandboxed,
+                    !private,
+                );
+                tools.when("WebRust2 · Firefo&x Gecko window…", WebRust2Gecko, !private);
             });
             menu.separator();
             menu.item("&Settings", Settings);
@@ -352,7 +380,7 @@ pub fn tab_menu(
     use Action::*;
 
     let web_page = navigation::allowed(&tab.url);
-    let split = window.split == Some(tab.id);
+    let split = window.split.is_some() && (window.active == tab.id || window.split == Some(tab.id));
     let tab_group = tab
         .group
         .and_then(|id| window.groups.iter().find(|group| group.id == id));
@@ -361,6 +389,7 @@ pub fn tab_menu(
         (x, y),
         TPM_LEFTALIGN,
         |_| None,
+        glyphs::action,
         |menu| {
             menu.item("&New tab", NewTab);
             menu.when("&Reload tab", Reload, web_page);
@@ -368,7 +397,12 @@ pub fn tab_menu(
             menu.separator();
             menu.toggle("&Pin tab", Pin, tab.pinned);
             menu.toggle("&Mute tab", Mute, tab.muted);
-            menu.toggle("Show in &split view", Split, split);
+            menu.toggle_when(
+                "Show in &split view",
+                Split,
+                split,
+                can_split(window, tab.id),
+            );
             menu.submenu("Mo&ve tab", |move_tab| {
                 move_tab.item("Move &left", MoveLeft);
                 move_tab.item("Move &right", MoveRight);
@@ -432,6 +466,7 @@ pub fn choose(hwnd: HWND, x: i32, y: i32, items: &[String]) -> Option<usize> {
         (x, y),
         TPM_LEFTALIGN,
         |_| None,
+        |_| None,
         |menu| {
             for (index, item) in items.iter().enumerate() {
                 menu.item(&literal_label(item), index);
@@ -442,7 +477,8 @@ pub fn choose(hwnd: HWND, x: i32, y: i32, items: &[String]) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::literal_label;
+    use super::{can_split, literal_label};
+    use model::Session;
 
     #[test]
     fn dynamic_labels_cannot_supply_mnemonics_or_shortcuts() {
@@ -455,5 +491,26 @@ mod tests {
             literal_label(&"ä".repeat(97)),
             format!("{}…", "ä".repeat(96))
         );
+    }
+
+    #[test]
+    fn split_uses_two_web_pages_in_the_current_workspace() {
+        let mut session = Session::default();
+        let wid = session.new_window("https://one.invalid/".into());
+        let first = session.window(wid).unwrap().active;
+        let second = session.new_tab(wid, "https://two.invalid/".into(), false);
+        session.move_to_workspace(second, "Other".into());
+        let blank = session.new_tab(wid, String::new(), true);
+        assert!(!can_split(session.window(wid).unwrap(), blank));
+        assert!(!can_split(session.window(wid).unwrap(), second));
+
+        session.move_to_workspace(second, String::new());
+        assert!(can_split(session.window(wid).unwrap(), blank));
+        assert!(can_split(session.window(wid).unwrap(), first));
+        session.select(first);
+        session.toggle_split(wid, second);
+        session.tab_mut(second).unwrap().url.clear();
+        assert!(can_split(session.window(wid).unwrap(), first));
+        assert!(can_split(session.window(wid).unwrap(), second));
     }
 }

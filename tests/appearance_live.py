@@ -6,6 +6,7 @@ import ctypes
 from ctypes import wintypes
 from functools import partial
 import hashlib
+import itertools
 import json
 from pathlib import Path
 import sqlite3
@@ -134,9 +135,9 @@ class AppearanceBrowser(SettingsBrowser):
 
 
 def accent_pixels(capture, dark):
-    # The native new-tab mark uses the configured accent mixed with foreground ink.
-    ink = (242, 244, 251) if dark else (27, 36, 54)
-    rgb = [(77 * accent + 23 * base + 50) // 100 for accent, base in zip(ACCENT, ink)]
+    # Sample the actual tab indicator. The dark palette lifts the user accent
+    # 41% toward white, and light mode uses the chosen RGB value directly.
+    rgb = [(59 * accent + 41 * 255) // 100 for accent in ACCENT] if dark else ACCENT
     bgr = bytes(reversed(rgb))
     count = 0
     offset = capture.pixels.find(bgr)
@@ -217,25 +218,33 @@ def rounded_chrome_pixels(image, title, state, density):
         and near(*address["center_rgb"])
     )
 
-    # A flat row near the tab base locates the actual selected tab edges.
-    # The upper corners should expose the tray while the base joins the toolbar.
-    base_y = toolbar_top - px(2)
-    span = [x for x in range(state["client_width"]) if near(sample(x, base_y), surface)]
-    tab = {"tray_rgb": tray, "base_fill_width": len(span), "passed": False}
-    if span and len(span) >= px(80) and len(span) == span[-1] - span[0] + 1:
-        left, right = span[0], span[-1]
-        top_y = px(4 if compact else 6) + px(1)
+    # Find the uninterrupted tinted interior above the selected tab's lower
+    # border. Both rounded ends and the gap below should expose the tray.
+    base_y = toolbar_top - px(6)
+    runs = []
+    start = 0
+    for color, group in itertools.groupby(sample(x, base_y) for x in range(state["client_width"])):
+        end = start + sum(1 for _ in group)
+        if not near(color, tray):
+            runs.append((end - start, start, end - 1, color))
+        start = end
+    width, left, right, fill = max(runs, default=(0, 0, 0, None))
+    tab = {"tray_rgb": tray, "base_fill_width": width, "passed": False}
+    if width >= px(80):
+        top_y = px(4 if compact else 6)
+        center = (left + right) // 2
         tab.update(
             base_span_in_client=[left, right],
-            corner_rgb=[sample(left + px(1), top_y), sample(right - px(1), top_y)],
-            top_center_rgb=sample((left + right) // 2, top_y),
-            join_rgb=[sample(left, toolbar_top - 1), sample(right, toolbar_top - 1)],
+            fill_rgb=fill,
+            corner_rgb=[sample(left, top_y), sample(right, top_y)],
+            top_center_rgb=sample(center, top_y + px(2)),
+            gap_rgb=[sample(x, toolbar_top - 1) for x in (left, center, right)],
         )
         tab["passed"] = (
             not near(surface, tray)
             and all(near(rgb, tray) for rgb in tab["corner_rgb"])
-            and near(tab["top_center_rgb"], surface)
-            and all(near(rgb, surface) for rgb in tab["join_rgb"])
+            and near(tab["top_center_rgb"], fill)
+            and all(near(rgb, tray) for rgb in tab["gap_rgb"])
         )
     return {"address_field": address, "selected_tab": tab}
 

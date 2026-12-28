@@ -251,15 +251,15 @@ fn wait<T>(
         timeout,
         cancelable,
     };
-    let mut template = Template::new(TITLE, 252, if cancelable { 66 } else { 43 });
-    template.add(0x82, u16::MAX, 0, 0, [12, 12, 228, 18], status);
+    let mut template = Template::with_point_size(TITLE, 232, if cancelable { 60 } else { 39 }, 10);
+    template.add(0x82, u16::MAX, 0, 0, [12, 11, 208, 18], status);
     if cancelable {
         template.add(
             0x80,
             IDCANCEL as u16,
             WS_TABSTOP,
             0,
-            [185, 38, 55, 16],
+            [164, 32, 56, 18],
             "Cancel",
         );
     }
@@ -285,6 +285,7 @@ unsafe extern "system" fn wait_proc<T>(
 ) -> isize {
     if message == WM_INITDIALOG {
         SetWindowLongPtrW(window, DWLP_USER, lparam);
+        ui::controls::install(window);
         if SetTimer(window, TIMER, 100, None) == 0 {
             EndDialog(window, -1);
         }

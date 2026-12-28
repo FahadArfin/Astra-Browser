@@ -1,4 +1,8 @@
+mod layout;
+mod visual;
+
 use crate::page_theme;
+use layout::{layout, Placement, Resize, BASE_HEIGHT, BASE_WIDTH};
 use model::{navigation, shortcuts, Action, Settings};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -10,12 +14,12 @@ use url::{Host, Url};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::Dialogs::{
-    ChooseColorW, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW,
+    ChooseColorW, CC_ENABLEHOOK, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW,
 };
 use windows_sys::Win32::UI::Controls::{
-    CheckDlgButton, EnableThemeDialogTexture, InitCommonControlsEx, IsDlgButtonChecked,
-    EM_LIMITTEXT, EM_SCROLLCARET, EM_SETSEL, ICC_TAB_CLASSES, INITCOMMONCONTROLSEX, NMHDR,
-    TCIF_TEXT, TCITEMW, TCM_GETCURSEL, TCM_INSERTITEMW, TCM_SETCURSEL, TCN_SELCHANGE,
+    CheckDlgButton, InitCommonControlsEx, IsDlgButtonChecked, DRAWITEMSTRUCT, EM_LIMITTEXT,
+    EM_SCROLLCARET, EM_SETSEL, ICC_TAB_CLASSES, INITCOMMONCONTROLSEX, NMHDR, TCIF_TEXT, TCITEMW,
+    TCM_GETCURSEL, TCM_INSERTITEMW, TCM_SETCURFOCUS, TCM_SETCURSEL, TCN_SELCHANGE,
 };
 use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -29,10 +33,7 @@ pub const PRIVACY_NOTICE: &str = "Astra has no usage analytics or crash upload s
     https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/data-privacy\n\
     https://privacy.microsoft.com/privacystatement";
 
-const BASE_WIDTH: u16 = 370;
-const BASE_HEIGHT: u16 = 260;
 const RESIZE_AFTER_DPI: u32 = WM_APP + 1;
-
 const TABS: u16 = 100;
 const THEME: u16 = 110;
 const ACCENT: u16 = 111;
@@ -69,22 +70,12 @@ const BLOCK_KNOWN_TRACKERS: u16 = 162;
 const TRACKER_EXCEPTIONS: u16 = 163;
 const TRACKER_DETAILS: u16 = 164;
 
-const BUTTON: u16 = 0x80;
-const EDIT: u16 = 0x81;
-const STATIC: u16 = 0x82;
-const LIST: u16 = 0x83;
-const COMBO: u16 = 0x85;
-const GROUP: u32 = WS_TABSTOP | WS_GROUP;
-const CHECK: u32 = WS_TABSTOP | BS_AUTOCHECKBOX as u32;
-const DROPDOWN: u32 = GROUP | WS_VSCROLL | CBS_DROPDOWNLIST as u32;
-const ENTRY: u32 = GROUP | WS_BORDER | ES_AUTOHSCROLL as u32;
 const MAX_INPUT: usize = 8192;
 const MAX_BLOCKED_HOSTS: usize = 8192;
 const MAX_TRACKER_EXCEPTIONS: usize = 256;
 // Allow the full list of IDNA inputs, plus space to report an extra entry.
 const MAX_FILTER_INPUT: usize = (MAX_BLOCKED_HOSTS + 1) * 1024;
 const MAX_TRACKER_INPUT: usize = (MAX_TRACKER_EXCEPTIONS + 1) * 1024;
-const ETDT_ENABLETAB: u32 = 0x06;
 
 // Labels and persisted values share an ordering for native combo-box selection.
 const THEMES: &[(&str, &str)] = &[
@@ -124,352 +115,36 @@ enum Page {
 impl Page {
     const TABS: [(Self, &'static str); 6] = [
         (Self::Appearance, "Appearance"),
-        (Self::Startup, "Startup and search"),
+        (Self::Startup, "Startup"),
         (Self::Performance, "Performance"),
         (Self::Privacy, "Privacy"),
         (Self::Shortcuts, "Shortcuts"),
         (Self::Filters, "Filters"),
     ];
-}
 
-#[derive(Clone, Copy)]
-enum Resize {
-    Fixed,
-    Wider,
-    Larger,
-    Bottom,
-    BottomRight,
-}
-
-struct Placement {
-    page: Option<Page>,
-    id: u16,
-    bounds: [u16; 4],
-    resize: Resize,
-}
-
-impl Placement {
-    fn on_resize(&mut self, resize: Resize) {
-        self.resize = resize;
-    }
-}
-
-/// Standard in-memory Win32 dialog. Words document the resource encoding and
-/// the finished buffer is repacked to preserve DWORD alignment for User32.
-struct Template {
-    words: Vec<u16>,
-    count: u16,
-    page: Option<Page>,
-    controls: Vec<Placement>,
-}
-
-impl Template {
-    fn new() -> Self {
-        let mut template = Self {
-            words: Vec::new(),
-            count: 0,
-            page: None,
-            controls: Vec::new(),
-        };
-        template.dword(
-            WS_POPUP
-                | WS_CAPTION
-                | WS_SYSMENU
-                | WS_THICKFRAME
-                | DS_MODALFRAME as u32
-                | DS_CENTER as u32
-                | DS_SETFONT as u32,
-        );
-        template.dword(0);
-        template
-            .words
-            .extend([0, 0, 0, BASE_WIDTH, BASE_HEIGHT, 0, 0]);
-        template.string("Astra Browser Settings");
-        template.words.push(9);
-        template.string("Segoe UI");
-        template
-    }
-
-    fn dword(&mut self, word: u32) {
-        self.words.extend([word as u16, (word >> 16) as u16]);
-    }
-
-    fn string(&mut self, title: &str) {
-        self.words.extend(title.encode_utf16());
-        self.words.push(0);
-    }
-
-    fn control(
-        &mut self,
-        id: u16,
-        class: u16,
-        title: &str,
-        bounds: [u16; 4],
-        style: u32,
-    ) -> &mut Placement {
-        self.count += 1;
-        if !self.words.len().is_multiple_of(2) {
-            self.words.push(0);
+    fn title(self) -> &'static str {
+        match self {
+            Self::Appearance => "Appearance",
+            Self::Startup => "Startup and search",
+            Self::Performance => "Performance",
+            Self::Privacy => "Privacy and security",
+            Self::Shortcuts => "Keyboard shortcuts",
+            Self::Filters => "Content filters",
         }
-        let visible = if self.page.is_none() { WS_VISIBLE } else { 0 };
-        self.dword(WS_CHILD | visible | style);
-        self.dword(0);
-        self.words.extend(bounds);
-        self.words.push(id);
-        if id == TABS {
-            self.string("SysTabControl32");
-        } else {
-            self.words.extend([0xffff, class]);
-        }
-        self.string(title);
-        self.words.push(0);
-        self.controls.push(Placement {
-            page: self.page,
-            id,
-            bounds,
-            resize: Resize::Fixed,
-        });
-        self.controls.last_mut().unwrap()
-    }
-
-    fn label(&mut self, title: &str, bounds: [u16; 4]) -> &mut Placement {
-        self.control(200 + self.count, STATIC, title, bounds, 0)
-    }
-
-    fn button(&mut self, id: u16, title: &str, bounds: [u16; 4]) -> &mut Placement {
-        self.control(id, BUTTON, title, bounds, WS_TABSTOP)
-    }
-
-    fn checkbox(&mut self, id: u16, title: &str, y: u16) -> &mut Placement {
-        self.control(id, BUTTON, title, [23, y, 320, 12], CHECK)
-    }
-
-    fn template(&mut self) -> Vec<u32> {
-        self.words[4] = self.count;
-        self.words
-            .chunks(2)
-            .map(|words| u32::from(words[0]) | (u32::from(*words.get(1).unwrap_or(&0)) << 16))
-            .collect()
     }
 }
 
-fn layout() -> Template {
-    let mut form = Template::new();
-    form.control(TABS, 0, "", [8, 8, 354, 222], GROUP)
-        .on_resize(Resize::Larger);
-
-    form.page = Some(Page::Appearance);
-    form.label("Browser &theme", [23, 40, 107, 11]);
-    form.control(THEME, COMBO, "", [130, 38, 160, 80], DROPDOWN);
-    form.label("Accent color", [23, 61, 107, 11]);
-    form.button(ACCENT, "", [130, 57, 75, 17]);
-    form.checkbox(MICA, "Use Mica when available", 83);
-    form.checkbox(VERTICAL, "Show tabs vertically", 101);
-    form.checkbox(
-        COLLAPSED,
-        "Start with the vertical tab sidebar collapsed",
-        119,
-    );
-    form.checkbox(COMPACT, "Use compact controls", 137);
-    form.checkbox(
-        AUTO_FLOAT_VIDEO,
-        "Float playing videos when switching tabs",
-        155,
-    );
-
-    form.page = Some(Page::Startup);
-    form.checkbox(RESTORE, "Restore previous windows and tabs on startup", 39);
-    form.label("&Home page", [23, 62, 316, 10]);
-    form.control(HOME, EDIT, "", [23, 75, 324, 15], ENTRY)
-        .on_resize(Resize::Wider);
-    form.label(
-        "Leave the address blank to use the browser start page.",
-        [23, 94, 324, 18],
-    );
-    form.label("&Search engine", [23, 125, 107, 11]);
-    form.control(SEARCH, COMBO, "", [130, 123, 160, 95], DROPDOWN);
-
-    form.page = Some(Page::Performance);
-    form.label("Memory &mode", [23, 40, 135, 11]);
-    form.control(MODE, COMBO, "", [162, 38, 185, 80], DROPDOWN);
-    form.label("&Sleep delay in minutes", [23, 63, 135, 11]);
-    form.control(SLEEP, EDIT, "", [162, 60, 55, 15], ENTRY | ES_NUMBER as u32);
-    form.label("0 turns off automatic sleep.", [222, 63, 125, 11]);
-    form.label("Memory &target in MB", [23, 83, 135, 11]);
-    form.control(
-        MEMORY,
-        EDIT,
-        "",
-        [162, 80, 55, 15],
-        ENTRY | ES_NUMBER as u32,
-    );
-    form.label("0 uses system pressure only.", [222, 83, 125, 11]);
-    form.label("Sites that stay a&wake", [23, 103, 324, 11]);
-    form.control(
-        EXCLUSIONS,
-        EDIT,
-        "",
-        [23, 116, 324, 50],
-        GROUP | WS_BORDER | WS_VSCROLL | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32,
-    )
-    .on_resize(Resize::Larger);
-    form.label(
-        "Enter one hostname or web address per line. Subdomains are included.",
-        [23, 170, 324, 21],
-    )
-    .on_resize(Resize::Bottom);
-
-    form.page = Some(Page::Privacy);
-    form.label("&Tracking prevention", [23, 40, 115, 11]);
-    form.control(TRACKING, COMBO, "", [140, 38, 135, 80], DROPDOWN);
-    form.control(
-        POPUPS,
-        BUTTON,
-        "&Block unsolicited pop-up windows",
-        [23, 59, 181, 12],
-        CHECK,
-    );
-    form.button(POPUP_EXCEPTIONS, "Pop-up e&xceptions…", [212, 56, 135, 17]);
-    form.button(
-        CLEAR_DATA,
-        "Save and clear browsing data…",
-        [23, 78, 132, 18],
-    );
-    form.button(PRIVACY_DETAILS, "Privacy details…", [164, 78, 132, 18]);
-    form.checkbox(
-        EXTENSIONS,
-        "Enable browser extensions (restart required)",
-        103,
-    );
-    form.button(
-        MANAGE_EXTENSIONS,
-        "Save and manage extensions…",
-        [23, 119, 132, 18],
-    );
-    form.label(
-        "Install extensions from unpacked folders you trust.",
-        [164, 117, 183, 24],
-    );
-
-    form.page = Some(Page::Shortcuts);
-    form.label(
-        "Browser commands and their primary shortcuts",
-        [23, 38, 324, 10],
-    );
-    form.control(
-        COMMANDS,
-        LIST,
-        "",
-        [23, 51, 324, 115],
-        GROUP | WS_BORDER | WS_VSCROLL | (LBS_NOTIFY | LBS_NOINTEGRALHEIGHT) as u32,
-    )
-    .on_resize(Resize::Larger);
-    form.button(REBIND, "Change shortcut…", [23, 172, 88, 18])
-        .on_resize(Resize::Bottom);
-    form.button(DEFAULT_BINDING, "Restore default", [119, 172, 79, 18])
-        .on_resize(Resize::Bottom);
-
-    form.page = Some(Page::Filters);
-    form.label("&Blocked hosts", [23, 38, 324, 11]);
-    form.control(
-        BLOCKED_HOSTS,
-        EDIT,
-        "",
-        [23, 51, 324, 88],
-        GROUP | WS_BORDER | WS_VSCROLL | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32,
-    )
-    .on_resize(Resize::Larger);
-    form.label(
-        "Enter up to 8,192 hostnames or IP addresses, one per line. Use hosts such as example.com or [::1]. Omit schemes, ports, paths and wildcards.",
-        [23, 144, 324, 24],
-    )
-    .on_resize(Resize::Bottom);
-    form.label(
-        "Domains include subdomains. IP addresses match exactly. Filters block page resources such as scripts and images. Navigation still works. Clear the list to turn off custom rules.",
-        [23, 171, 324, 29],
-    )
-    .on_resize(Resize::Bottom);
-
-    // Append the controls so the existing generated label IDs stay stable.
-    form.page = Some(Page::Startup);
-    form.checkbox(HTTPS_ONLY, "Require HTTPS for &web pages", 151);
-    form.label(
-        "Upgrade addresses you enter to HTTPS. Block insecure page links and redirects. Localhost and loopback IPs can still use HTTP.",
-        [23, 167, 324, 25],
-    );
-
-    form.page = Some(Page::Appearance);
-    form.label("Default page &zoom", [23, 177, 107, 11]);
-    form.control(DEFAULT_ZOOM, EDIT, "", [130, 174, 74, 15], ENTRY);
-    form.label("25% to 500%", [210, 177, 135, 11]);
-
-    form.page = Some(Page::Performance);
-    form.checkbox(TAB_PREVIEWS, "Show tab previews", 193)
-        .on_resize(Resize::Bottom);
-    form.checkbox(
-        RELEASE_SLEEPERS,
-        "Release sleeping tabs under sustained memory pressure",
-        210,
-    )
-    .on_resize(Resize::Bottom);
-
-    form.page = Some(Page::Appearance);
-    form.label("&Website appearance", [23, 196, 107, 11]);
-    form.control(PAGE_THEME, COMBO, "", [130, 194, 160, 80], DROPDOWN);
-    form.label(
-        "Applies to this profile. Websites can choose how to respond.",
-        [23, 213, 324, 11],
-    );
-
-    form.page = Some(Page::Filters);
-    form.button(
-        IMPORT_FILTER_LIST,
-        "Import &filter list…",
-        [23, 203, 103, 18],
-    )
-    .on_resize(Resize::Bottom);
-    form.label("Simple ABP and uBlock domain rules", [134, 207, 213, 13])
-        .on_resize(Resize::Bottom);
-
-    form.page = Some(Page::Privacy);
-    form.control(
-        BLOCK_KNOWN_TRACKERS,
-        BUTTON,
-        "Block &known tracker hosts",
-        [23, 148, 170, 12],
-        CHECK,
-    );
-    form.button(TRACKER_DETAILS, "View tracker &hosts…", [204, 145, 102, 17]);
-    form.label(
-        "Tracker &exceptions for the built-in list (see View tracker hosts)",
-        [23, 168, 324, 11],
-    );
-    form.control(
-        TRACKER_EXCEPTIONS,
-        EDIT,
-        "",
-        [23, 181, 324, 42],
-        GROUP | WS_BORDER | WS_VSCROLL | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32,
-    )
-    .on_resize(Resize::Larger);
-
-    form.page = None;
-    form.control(
-        IDOK as u16,
-        BUTTON,
-        "Save",
-        [246, 237, 53, 16],
-        GROUP | BS_DEFPUSHBUTTON as u32,
-    )
-    .on_resize(Resize::BottomRight);
-    form.button(IDCANCEL as u16, "Cancel", [307, 237, 55, 16])
-        .on_resize(Resize::BottomRight);
-    form
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StartAt {
+    Appearance,
+    Extensions,
 }
 
 struct Editor {
+    start_at: StartAt,
     settings: Settings,
     controls: Rc<[Placement]>,
+    fonts: visual::Fonts,
     initial_extensions: bool,
     custom_colors: [u32; 16],
     follow_up: Option<Action>,
@@ -543,6 +218,7 @@ unsafe fn show_page(hwnd: HWND, controls: &[Placement], page: Page, focus: Optio
             .position(|(section, _)| *section == page)
             .unwrap_or(0);
         send(hwnd, TABS, TCM_SETCURSEL, index, 0);
+        send(hwnd, TABS, TCM_SETCURFOCUS, index, 0);
         focus_control(hwnd, id);
     }
 }
@@ -587,9 +263,11 @@ unsafe fn resize_controls(hwnd: HWND, controls: &[Placement]) {
         }
         let (move_x, move_y, grow_width, grow_height) = match control.resize {
             Resize::Fixed => continue,
+            Resize::Right => (extra_width, 0, 0, 0),
             Resize::Wider => (0, 0, extra_width, 0),
             Resize::Larger => (0, 0, extra_width, extra_height),
             Resize::Bottom => (0, extra_height, 0, 0),
+            Resize::BottomWide => (0, extra_height, extra_width, 0),
             Resize::BottomRight => (extra_width, extra_height, 0, 0),
         };
         let [x, y, width, height] = control.bounds.map(i32::from);
@@ -712,15 +390,22 @@ unsafe fn choose_accent(hwnd: HWND, state: &RefCell<Editor>) {
         let state = state.borrow();
         (state.settings.accent, state.custom_colors)
     };
+    unsafe extern "system" fn color_hook(hwnd: HWND, message: u32, _: WPARAM, _: LPARAM) -> usize {
+        if message == WM_INITDIALOG {
+            ui::controls::install(hwnd);
+        }
+        0
+    }
+
     let mut picker = CHOOSECOLORW {
         lStructSize: size_of::<CHOOSECOLORW>() as u32,
         hwndOwner: hwnd,
         hInstance: null_mut(),
         rgbResult: swap_red_blue(accent),
         lpCustColors: custom_colors.as_mut_ptr(),
-        Flags: CC_RGBINIT | CC_FULLOPEN,
+        Flags: CC_RGBINIT | CC_FULLOPEN | CC_ENABLEHOOK,
         lCustData: 0,
-        lpfnHook: None,
+        lpfnHook: Some(color_hook),
         lpTemplateName: null(),
     };
     if ChooseColorW(&mut picker) != 0 {
@@ -731,6 +416,7 @@ unsafe fn choose_accent(hwnd: HWND, state: &RefCell<Editor>) {
             state.custom_colors = custom_colors;
         }
         set_text(hwnd, ACCENT, &accent_caption(color));
+        visual::refresh_accent(hwnd);
     }
 }
 
@@ -1185,8 +871,16 @@ unsafe extern "system" fn dialog_proc(
 ) -> isize {
     if msg == WM_INITDIALOG {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, lparam);
-        EnableThemeDialogTexture(hwnd, ETDT_ENABLETAB);
-        populate(hwnd, &*(lparam as *const RefCell<Editor>));
+        let state = &*(lparam as *const RefCell<Editor>);
+        visual::refresh_fonts(hwnd, state);
+        populate(hwnd, state);
+        ui::controls::install(hwnd);
+        visual::install_navigation(hwnd);
+        if state.borrow().start_at == StartAt::Extensions {
+            let controls = state.borrow().controls.clone();
+            show_page(hwnd, &controls, Page::Privacy, Some(EXTENSIONS));
+            return 0;
+        }
         return 1;
     }
     let Some(state) = (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<Editor>).as_ref()
@@ -1206,9 +900,15 @@ unsafe extern "system" fn dialog_proc(
             PostMessageW(hwnd, RESIZE_AFTER_DPI, 0, 0);
         }
         RESIZE_AFTER_DPI => {
+            visual::refresh_fonts(hwnd, state);
             let controls = Rc::clone(&state.borrow().controls);
             resize_controls(hwnd, &controls);
             return 1;
+        }
+        WM_DRAWITEM => {
+            if let Some(item) = (lparam as *const DRAWITEMSTRUCT).as_ref() {
+                return visual::draw_item(hwnd, state, item) as isize;
+            }
         }
         WM_NOTIFY => {
             let Some(notification) = (lparam as *const NMHDR).as_ref() else {
@@ -1266,12 +966,14 @@ unsafe extern "system" fn dialog_proc(
 }
 
 /// Open the native modal preferences editor. Apply only after the user saves.
-pub fn edit(hwnd: HWND, settings: &mut Settings) -> Option<Action> {
+pub(crate) fn edit(hwnd: HWND, settings: &mut Settings, start_at: StartAt) -> Option<Action> {
     let mut template = layout();
     let words = template.template();
     let state = RefCell::new(Editor {
+        start_at,
         settings: settings.clone(),
         controls: template.controls.into(),
+        fonts: visual::Fonts::default(),
         initial_extensions: settings.extensions,
         custom_colors: [0x00ff_ffff; 16],
         follow_up: None,

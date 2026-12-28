@@ -503,7 +503,7 @@ fn name(view: &Snapshot, target: Target) -> String {
         Action::Vertical => "Vertical tabs".into(),
         Action::CollapseSidebar => "Keep tab sidebar collapsed".into(),
         Action::FocusAddress => "Search or enter URL".into(),
-        Action::Import => "Import browser data".into(),
+        Action::Import => "Import from Chrome or Edge".into(),
         action => control_label(action, view).map_or_else(|| format!("{action:?}"), str::to_owned),
     }
 }

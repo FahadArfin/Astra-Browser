@@ -1,22 +1,10 @@
 //! Optional foreground wait. WebView2 owns the transfer and its destination.
 //! The modal loop services COM events and Cancel only stops waiting.
+use crate::wizard::task_page::TaskPage;
 use engine::downloads::WaitDisposition;
+use std::cell::Cell;
 use std::time::{Duration, Instant};
-use std::{cell::Cell, mem::size_of, ptr::null_mut};
-use windows_sys::{
-    core::w,
-    Win32::{
-        Foundation::HWND,
-        UI::{
-            Controls::{
-                TaskDialogIndirect, TASKDIALOGCONFIG, TDCBF_CANCEL_BUTTON,
-                TDF_ALLOW_DIALOG_CANCELLATION, TDF_CALLBACK_TIMER, TDF_POSITION_RELATIVE_TO_WINDOW,
-                TDM_CLICK_BUTTON, TDN_BUTTON_CLICKED, TDN_DESTROYED, TDN_TIMER,
-            },
-            WindowsAndMessaging::{SendMessageW, IDCANCEL},
-        },
-    },
-};
+use windows_sys::Win32::Foundation::HWND;
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -85,46 +73,17 @@ pub(super) fn wait(
     if state.check(now) {
         return Ok(state.outcome.get().unwrap_or(Outcome::Cancelled));
     }
-    let config = TASKDIALOGCONFIG {
-        cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
-        hwndParent: owner,
-        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_CALLBACK_TIMER | TDF_POSITION_RELATIVE_TO_WINDOW,
-        dwCommonButtons: TDCBF_CANCEL_BUTTON,
-        pszWindowTitle: w!("Astra downloads"),
-        pszMainInstruction: w!("Waiting for downloads"),
-        pszContent: w!("Astra will wait while these pages have downloads in progress. Cancel stops waiting and keeps the pages open."),
-        pfCallback: Some(on_dialog),
-        lpCallbackData: (&raw const state) as isize,
-        ..TASKDIALOGCONFIG::default()
-    };
-    // SAFETY: The modal call returns after all callbacks, with state still alive.
-    let status = unsafe { TaskDialogIndirect(&config, null_mut(), null_mut(), null_mut()) };
-    if status < 0 {
-        return Err(
-            "Astra could not open the download wait dialog. The pages are still open.".into(),
-        );
+    TaskPage {
+        title: "Astra downloads",
+        instruction: "Waiting for downloads",
+        content: "Astra will wait while these pages have downloads in progress. Cancel stops waiting and keeps the pages open.",
+        progress: Some(&|| state.check(Instant::now())),
+        on_cancel: Some(&|| state.cancel()),
+        ..TaskPage::default()
     }
+    .show(owner)
+    .ok_or_else(|| "Astra could not open the download wait dialog. The pages are still open.".to_owned())?;
     Ok(state.outcome.get().unwrap_or(Outcome::Cancelled))
-}
-
-unsafe extern "system" fn on_dialog(
-    hwnd: HWND,
-    message: u32,
-    param: usize,
-    _: isize,
-    data: isize,
-) -> i32 {
-    // SAFETY: This is our own stable callback data, never a message pointer.
-    let state = unsafe { &*(data as *const Wait<'_>) };
-    if message == TDN_DESTROYED as u32
-        || (message == TDN_BUTTON_CLICKED as u32 && param == IDCANCEL as usize)
-    {
-        state.cancel();
-    }
-    if message == TDN_TIMER as u32 && state.check(Instant::now()) {
-        unsafe { SendMessageW(hwnd, TDM_CLICK_BUTTON as u32, IDCANCEL as usize, 0) };
-    }
-    0
 }
 
 #[cfg(test)]
@@ -145,7 +104,7 @@ mod tests {
         assert_eq!(state.outcome.get(), None);
         disposition.set(WaitDisposition::Idle);
         assert!(state.check(now + REFRESH_INTERVAL));
-        state.cancel(); // The programmatic click leaves the completed outcome intact.
+        state.cancel(); // Dialog teardown leaves the completed outcome intact.
         assert_eq!(state.outcome.get(), Some(Outcome::Idle));
         assert!(!state.check(now));
     }

@@ -1350,7 +1350,7 @@ impl App {
             Msg::RefreshAppearance(wid) => {
                 if let Some(frame) = self.frames.get(&wid) {
                     frame.refresh_system_appearance();
-                    self.popup.set_theme(&self.state.settings);
+                    self.popup.refresh_theme();
                 }
                 return Ok(());
             }
@@ -1392,6 +1392,16 @@ impl App {
             }
             Msg::Checked(token, id, risk, scroll) => return self.checked(token, id, risk, scroll),
             Msg::Act(wid, a) => return self.action(wid, a, None, None),
+            Msg::ExtensionSettings(wid) => {
+                let Some(frame) = self.frames.get(&wid).filter(|_| !self.profile.private) else {
+                    return Ok(());
+                };
+                self.modifiers = [false; 3];
+                self.popup.hide();
+                self.dirty = true;
+                self.edit_settings(wid, frame.hwnd, settings::StartAt::Extensions);
+                return self.sync();
+            }
             Msg::TabWheel(wid, steps) => {
                 let destination = self.state.session.window(wid).and_then(|window| {
                     window
@@ -1434,6 +1444,26 @@ impl App {
                 return Ok(());
             }
             Msg::At(wid, a, x, y) => return self.action(wid, a, None, Some((x, y))),
+            Msg::SplitDrop {
+                wid,
+                dragged,
+                active,
+                on_left,
+            } => {
+                // Input was captured against a snapshot. Never rearrange a
+                // different window or newly active tab after a queued change.
+                if self.frames.get(&wid).is_none_or(|frame| frame.fullscreen)
+                    || !self
+                        .state
+                        .session
+                        .window(wid)
+                        .is_some_and(|window| window.active == active)
+                    || !self.state.session.split_drop(wid, dragged, on_left)
+                {
+                    return Ok(());
+                }
+                self.dirty = true;
+            }
             Msg::Drag(wid, id, to, index) => {
                 if self.state.session.window_for_tab(id) != Some(wid) {
                     return Ok(());
@@ -1454,7 +1484,6 @@ impl App {
                             return Ok(());
                         }
                         let value = f.text();
-                        self.popup.set_theme(&self.state.settings);
                         if value.trim().is_empty() {
                             self.popup.hide()
                         } else {

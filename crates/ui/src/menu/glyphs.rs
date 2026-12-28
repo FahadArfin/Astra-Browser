@@ -1,0 +1,80 @@
+use model::Action;
+
+// Shared by Windows 11 Segoe Fluent Icons and Windows 10 Segoe MDL2 Assets.
+pub(super) fn action(action: Action) -> Option<u16> {
+    use Action::*;
+
+    Some(match action {
+        NewTab => 0xe710,
+        NewWindow | Detach => 0xe78b,
+        External => 0xe8a7,
+        PrivateWindow => 0xe72e,
+        History | Reopen | ReopenWindow => 0xe81c,
+        Downloads => 0xe896,
+        Bookmark | Bookmarks | BookmarkGroup => 0xe734,
+        SearchTabs | Find => 0xe721,
+        Workspace => 0xe8a9,
+        Reload | HardReload => 0xe72c,
+        Fullscreen => 0xe740,
+        Split => 0xe89a,
+        Print | PrintSystemDialog => 0xe749,
+        SavePage | PrintToPdf => 0xe74e,
+        Pin => 0xe718,
+        Mute | MuteSite => 0xe74f,
+        Reader => 0xe736,
+        Screenshot => 0xe722,
+        TaskManager => 0xe7c4,
+        DevTools => 0xe756,
+        Media => 0xe714,
+        PlayPause => 0xe768,
+        PlaybackStats => 0xe9d2,
+        Float => 0xe718,
+        Pip => 0xe8a1,
+        LightweightPlayer => 0xe90e,
+        MoveVideoToServo => 0xe7c2,
+        UnloadTab | FreeMemory => 0xe894,
+        Extensions => 0xea86,
+        OpenExtensionAction => 0xe7ac,
+        PasswordManagers => 0xe8d7,
+        GpuMemory => 0xe950,
+        LeanStreaming => 0xe8be,
+        CompactJavascript => 0xe943,
+        WebRust2 => 0xe909,
+        WebRust2Mse | WebRust2Gecko => 0xe78b,
+        WebRust2MseSandboxed => 0xe8a6,
+        Settings => 0xe713,
+        Profiles => 0xe77b,
+        SignIn => 0xe785,
+        Import => 0xe8b5,
+        ClearData => 0xe74d,
+        Help => 0xe897,
+        About | SiteInfo => 0xe946,
+        CloseTab | Exit => 0xe711,
+        _ => return None,
+    })
+}
+
+pub(super) fn submenu(label: &str) -> Option<u16> {
+    Some(match label {
+        "&Tabs and workspaces" => 0xe8a9,
+        label if label.starts_with("&Zoom (") => 0xe71e,
+        "&View" => 0xe890,
+        "&Page" => 0xe8a5,
+        "T&ools" => 0xe90f,
+        "Mo&ve tab" => 0xe8ab,
+        "Tab &group" => 0xe902,
+        _ => return None,
+    })
+}
+
+pub(super) fn editing(label: &str) -> Option<u16> {
+    Some(match label {
+        "&Undo" => 0xe7a7,
+        "Cu&t" => 0xe8c6,
+        "&Copy" | "Copy clean &link" => 0xe8c8,
+        "&Paste" | "Paste and &go" => 0xe77f,
+        "&Delete" => 0xe74d,
+        "Select &all" => 0xe8b3,
+        _ => return None,
+    })
+}

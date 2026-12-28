@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use crate::task_ui::ExtensionProcessSample;
 use engine::extensions::{self, Item, PageKind, Pages};
-use ui::dialog;
+use ui::dialog::{self, ChoiceIcon};
 use webview2_com::{
     CoTaskMemPWSTR, GetProcessExtendedInfosCompletedHandler,
     Microsoft::Web::WebView2::Win32::{
@@ -593,6 +593,7 @@ fn append_memory_totals<'a>(
 
 pub fn disabled(
     hwnd: HWND,
+    window: u64,
     inventory: &[String],
     post: Post,
     open_url: OpenUrl,
@@ -607,8 +608,7 @@ pub fn disabled(
         review_only(
             hwnd,
             &inventory,
-            "Extensions are turned off",
-            "Enable extension support in Settings and restart Astra to load unpacked extensions.",
+            Ok(window),
             open_url.as_ref(),
             &shortcut_settings,
         );
@@ -734,6 +734,43 @@ enum RefreshTarget {
     },
 }
 
+#[derive(Clone, Copy)]
+enum ManagerAction {
+    Manage(usize),
+    Install,
+    Review,
+    Inventory,
+    Bitwarden,
+    Components,
+    Support,
+    Refresh,
+}
+
+impl ManagerAction {
+    fn icon(self) -> ChoiceIcon {
+        match self {
+            Self::Manage(_) | Self::Components => ChoiceIcon::Extension,
+            Self::Install => ChoiceIcon::Add,
+            Self::Review => ChoiceIcon::Folder,
+            Self::Inventory => ChoiceIcon::Page,
+            Self::Bitwarden => ChoiceIcon::Lock,
+            Self::Support => ChoiceIcon::Info,
+            Self::Refresh => ChoiceIcon::Reload,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ExtensionAction {
+    OpenPage(PageKind),
+    ControlCenter,
+    CopyChatEmote,
+    Details,
+    Review,
+    ChangeState,
+    Remove,
+}
+
 struct Manager {
     hwnd: HWND,
     core: ICoreWebView2,
@@ -797,12 +834,9 @@ impl Manager {
             ActionScope::PasswordManagers => "Open password manager extension",
         };
 
-        let choices = actions
-            .iter()
-            .map(|(item, _)| format!("{}  ·  {}", display(&item.name), display(&item.id)))
-            .collect::<Vec<_>>();
+        let choices = extension_choice_labels(actions.iter().map(|(item, _)| *item), false);
         let Some((item, selected_url)) =
-            dialog::pick(self.hwnd, title, &choices).and_then(|index| actions.get(index))
+            dialog::choose(self.hwnd, title, &choices).and_then(|index| actions.get(index))
         else {
             return;
         };
@@ -849,8 +883,7 @@ impl Manager {
                 review_only(
                     self.hwnd,
                     &self.inventory,
-                    "Could not list extensions",
-                    &error,
+                    Err(&error),
                     self.open_url.as_ref(),
                     &self.shortcut_settings,
                 );
@@ -880,37 +913,48 @@ impl Manager {
                 .then_with(|| a.id.cmp(&b.id))
         });
 
-        let mut choices = vec![
-            "Install or update from a folder…".into(),
-            "Review folder permissions and compatibility…".into(),
-            "WebView2 status and installation help".into(),
-            "Refresh extension list".into(),
-            BITWARDEN_VAULT_CHOICE.into(),
-        ];
-        let inventory_index = choices.len();
+        let installed_count = items
+            .iter()
+            .take_while(|item| !item.is_runtime_component())
+            .count();
+        let (installed, components) = items.split_at(installed_count);
+        let mut choices = extension_choice_labels(installed.iter(), true);
+        let mut actions = (0..installed_count)
+            .map(ManagerAction::Manage)
+            .collect::<Vec<_>>();
+        let mut push = |label: String, action| {
+            choices.push(label);
+            actions.push(action);
+        };
+        push(
+            "Install or update from folder…".into(),
+            ManagerAction::Install,
+        );
+        push("Review folder permissions…".into(), ManagerAction::Review);
         if !self.inventory.is_empty() {
-            choices.push(format!(
-                "Imported extension inventory ({})",
-                self.inventory.len()
-            ));
+            push(inventory_label(&self.inventory), ManagerAction::Inventory);
         }
-        let first_item = choices.len();
-        choices.extend(items.iter().map(|item| {
-            let status = if item.is_runtime_component() {
-                "Managed by WebView2"
-            } else {
-                state_label(item.enabled)
-            };
-            format!(
-                "{}  ·  {status}  ·  {}",
-                display(&item.name),
-                display(&item.id)
-            )
-        }));
-        let title = if items.iter().all(Item::is_runtime_component) {
-            "Extensions · No add-ons installed"
+        if !components.is_empty() {
+            push(
+                format!("WebView2 components  ·  {}", components.len()),
+                ManagerAction::Components,
+            );
+        }
+        push(BITWARDEN_VAULT_CHOICE.into(), ManagerAction::Bitwarden);
+        push(
+            "Installation help and runtime status".into(),
+            ManagerAction::Support,
+        );
+        push("Refresh list".into(), ManagerAction::Refresh);
+        let icons = actions
+            .iter()
+            .copied()
+            .map(ManagerAction::icon)
+            .collect::<Vec<_>>();
+        let title = if installed.is_empty() {
+            "Extensions · None installed"
         } else {
-            "Extensions for this profile"
+            "Extensions"
         };
 
         let mut initial_selection = match target {
@@ -918,9 +962,9 @@ impl Manager {
                 id,
                 expected_enabled,
             }) => {
-                let index = items.iter().position(|item| item.id == id);
+                let index = installed.iter().position(|item| item.id == id);
                 if let Some(expected) = expected_enabled {
-                    match index.map(|index| &items[index]) {
+                    match index.map(|index| &installed[index]) {
                         Some(item) if item.enabled != expected => dialog::info(
                             self.hwnd,
                             "Extension state needs attention",
@@ -942,36 +986,47 @@ impl Manager {
                         _ => {}
                     }
                 }
-                index.map(|index| first_item + index)
+                index
             }
             _ => None,
         };
         while let Some(choice) =
-            dialog::pick_with_selection(self.hwnd, title, &choices, initial_selection.take())
+            dialog::choose_with_icons(self.hwnd, title, "", &choices, initial_selection, &icons)
         {
-            let pending = match choice {
-                0 => self.install(),
-                1 => {
+            let Some(action) = actions.get(choice).copied() else {
+                break;
+            };
+            initial_selection = Some(choice);
+            let pending = match action {
+                ManagerAction::Manage(index) => self.manage(&installed[index]),
+                ManagerAction::Install => self.install(),
+                ManagerAction::Review => {
                     review_folder(self.hwnd, None, &self.shortcut_settings);
                     false
                 }
-                2 => {
+                ManagerAction::Support => {
                     self.show_status(&items);
                     false
                 }
-                3 => {
+                ManagerAction::Refresh => {
                     self.clone().refresh();
                     return;
                 }
-                4 => open_bitwarden_vault(self.hwnd, self.open_url.as_ref()),
-                index if index == inventory_index && index < first_item => {
+                ManagerAction::Bitwarden => open_bitwarden_vault(self.hwnd, self.open_url.as_ref()),
+                ManagerAction::Inventory => {
                     show_inventory(self.hwnd, &self.inventory);
                     false
                 }
-                index if index >= first_item => items
-                    .get(index - first_item)
-                    .is_some_and(|item| self.manage(item)),
-                _ => false,
+                ManagerAction::Components => {
+                    let labels = extension_choice_labels(components.iter(), false);
+                    if let Some(component) =
+                        dialog::choose(self.hwnd, "WebView2 components", &labels)
+                            .and_then(|index| components.get(index))
+                    {
+                        self.manage(component);
+                    }
+                    false
+                }
             };
             if pending {
                 return;
@@ -1050,12 +1105,13 @@ impl Manager {
     }
 
     fn manage(self: &Rc<Self>, item: &Item) -> bool {
-        let name = display(&item.name);
+        let name = extension_name(item);
         let id = display(&item.id);
         let pages = reviewed_pages(item);
         let popup_needs_review = pages.as_ref().is_some_and(Pages::popup_needs_review);
         let details = format!(
-            "{name}\n\nExtension ID\n{id}\n\n{}",
+            "{}\n{}\n\nExtension ID\n{id}",
+            display(&item.name),
             state_label(item.enabled)
         );
         if item.is_runtime_component() {
@@ -1068,51 +1124,61 @@ impl Manager {
         }
 
         let password_manager = extensions::is_password_manager_candidate(item);
-        let mut choices = vec![
-            if popup_needs_review {
-                "View details · action page needs review"
-            } else {
-                "View extension details"
-            }
-            .into(),
-            if item.enabled { "Disable" } else { "Enable…" }.into(),
-            if password_manager {
-                "Compare and review a password manager folder…"
-            } else {
-                "Compare folder ID and review permissions…"
-            }
-            .into(),
-            "Remove…".into(),
-        ];
-        let control_center =
-            offers_frankerfacez_control_center(&item.name, item.enabled).then_some(choices.len());
-        if control_center.is_some() {
-            choices.push("Open Control Center on Twitch…".into());
-        }
-        let copy_chat_emote = self
-            .can_copy_frankerfacez_chat(item)
-            .then_some(choices.len());
-        if copy_chat_emote.is_some() {
-            choices.push(frankerfacez_chat::CHOICE.into());
-        }
-        let first_page = choices.len();
-        let mut kinds = Vec::with_capacity(2);
+        let mut choices = Vec::new();
+        let mut actions = Vec::new();
+        let mut push = |label: &str, action| {
+            choices.push(label.to_owned());
+            actions.push(action);
+        };
         if let Some(pages) = &pages {
             for (kind, label) in [
-                (PageKind::Options, "Open extension settings…"),
-                (PageKind::Popup, "Open extension action page…"),
+                (PageKind::Popup, "Open action page"),
+                (PageKind::Options, "Open extension settings"),
             ] {
                 if pages.has(kind) {
-                    choices.push(label.into());
-                    kinds.push(kind);
+                    push(label, ExtensionAction::OpenPage(kind));
                 }
             }
         }
-        let title = format!("Manage {name} · {}", state_label(item.enabled));
+        if offers_frankerfacez_control_center(&item.name, item.enabled) {
+            push(
+                "Open Control Center on Twitch…",
+                ExtensionAction::ControlCenter,
+            );
+        }
+        if self.can_copy_frankerfacez_chat(item) {
+            push(frankerfacez_chat::CHOICE, ExtensionAction::CopyChatEmote);
+        }
+        let detail_label = if popup_needs_review {
+            "Extension details  ·  Action page needs review"
+        } else if password_manager {
+            "Password manager details"
+        } else {
+            "Extension details"
+        };
+        push(detail_label, ExtensionAction::Details);
+        push("Compare with a local folder…", ExtensionAction::Review);
+        push(
+            if item.enabled {
+                "Disable extension"
+            } else {
+                "Enable extension…"
+            },
+            ExtensionAction::ChangeState,
+        );
+        push("Remove extension…", ExtensionAction::Remove);
+        let title = format!("\u{2068}{name}\u{2069} · {}", state_label(item.enabled));
 
-        while let Some(choice) = dialog::pick(self.hwnd, &title, &choices) {
-            match choice {
-                0 => {
+        let mut selection = None;
+        while let Some(choice) =
+            dialog::choose_with_selection(self.hwnd, &title, &choices, selection)
+        {
+            let Some(action) = actions.get(choice).copied() else {
+                break;
+            };
+            selection = Some(choice);
+            match action {
+                ExtensionAction::Details => {
                     let pages = extension_page_status(item.enabled, pages.as_ref());
                     let report = format!(
                         "{details}\n\nAstra extension pages\n{pages}\n\nPermissions\n\
@@ -1125,7 +1191,7 @@ impl Manager {
                         dialog::report(self.hwnd, "Extension details", &report);
                     }
                 }
-                1 => {
+                ExtensionAction::ChangeState => {
                     if !item.enabled
                         && !dialog::confirm(
                             self.hwnd,
@@ -1144,8 +1210,8 @@ impl Manager {
                     item.enable(enabled, self.after_change(item.id.clone(), enabled));
                     return true;
                 }
-                2 => review_folder(self.hwnd, Some(&item.id), &self.shortcut_settings),
-                3 => {
+                ExtensionAction::Review => review_folder(self.hwnd, Some(&item.id), &self.shortcut_settings),
+                ExtensionAction::Remove => {
                     if dialog::confirm(
                         self.hwnd,
                         "Remove this extension?",
@@ -1165,24 +1231,22 @@ impl Manager {
                         return true;
                     }
                 }
-                index if control_center == Some(index) => {
+                ExtensionAction::ControlCenter => {
                     if self.open_frankerfacez_control_center(&item.id) {
                         return true;
                     }
                 }
-                index if copy_chat_emote == Some(index) => {
+                ExtensionAction::CopyChatEmote => {
                     self.copy_frankerfacez_chat(item.id.clone());
                     return true;
                 }
-                index if index >= first_page => {
-                    let Some(kind) = kinds.get(index - first_page) else { break };
+                ExtensionAction::OpenPage(kind) => {
                     let Some(pages) = reviewed_pages(item) else { break };
-                    match window::open(self.hwnd, &self.core, item, &pages, *kind, Rc::clone(&self.post)) {
+                    match window::open(self.hwnd, &self.core, item, &pages, kind, Rc::clone(&self.post)) {
                         Ok(()) => return true,
                         Err(error) => dialog::info(self.hwnd, "Extension page unavailable", &error),
                     }
                 }
-                _ => break,
             }
         }
         false
@@ -1299,35 +1363,124 @@ fn offers_frankerfacez_control_center(name: &str, enabled: bool) -> bool {
 fn review_only(
     hwnd: HWND,
     inventory: &[String],
-    title: &str,
-    reason: &str,
+    source: Result<u64, &str>,
     open_url: &dyn Fn(&'static str),
     shortcut_settings: &model::Settings,
 ) {
-    let mut choices = vec![
-        "Review a local folder without installing…".into(),
-        "Why is installation unavailable?".into(),
-        BITWARDEN_VAULT_CHOICE.into(),
-    ];
-    if !inventory.is_empty() {
-        choices.push(format!(
-            "Imported extension inventory ({})",
-            inventory.len()
-        ));
+    enum ReviewAction {
+        Settings(u64),
+        Folder,
+        Vault,
+        Inventory,
+        ListError,
     }
-    while let Some(index) = dialog::pick(hwnd, title, &choices) {
-        match index {
-            0 => review_folder(hwnd, None, shortcut_settings),
-            1 => dialog::info(hwnd, title, reason),
-            2 => {
+
+    let (title, description) = if source.is_err() {
+        (
+            "Extensions",
+            "Astra couldn’t read the installed extensions for this profile.",
+        )
+    } else {
+        (
+            "Extensions · Off",
+            "Enable extensions in Settings, then restart Astra.",
+        )
+    };
+    let mut rows = Vec::new();
+    if let Ok(window) = source {
+        rows.push(("Extension settings…".into(), ReviewAction::Settings(window)));
+    }
+    rows.extend([
+        ("Review folder permissions…".into(), ReviewAction::Folder),
+        (BITWARDEN_VAULT_CHOICE.into(), ReviewAction::Vault),
+    ]);
+    if !inventory.is_empty() {
+        rows.push((inventory_label(inventory), ReviewAction::Inventory));
+    }
+    if source.is_err() {
+        rows.push(("WebView2 error details".into(), ReviewAction::ListError));
+    }
+    let (choices, actions): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
+    let icons = actions
+        .iter()
+        .map(|action| match action {
+            ReviewAction::Settings(_) => ChoiceIcon::Settings,
+            ReviewAction::Folder => ChoiceIcon::Folder,
+            ReviewAction::Vault => ChoiceIcon::Lock,
+            ReviewAction::Inventory => ChoiceIcon::Page,
+            ReviewAction::ListError => ChoiceIcon::Warning,
+        })
+        .collect::<Vec<_>>();
+
+    while let Some(index) =
+        dialog::choose_with_icons(hwnd, title, description, &choices, None, &icons)
+    {
+        match actions.get(index) {
+            Some(ReviewAction::Settings(window)) => {
+                crate::queue(crate::Msg::ExtensionSettings(*window));
+                return;
+            }
+            Some(ReviewAction::Folder) => review_folder(hwnd, None, shortcut_settings),
+            Some(ReviewAction::Vault) => {
                 if open_bitwarden_vault(hwnd, open_url) {
                     return;
                 }
             }
-            3 => show_inventory(hwnd, inventory),
-            _ => break,
+            Some(ReviewAction::Inventory) => {
+                show_inventory(hwnd, inventory);
+            }
+            Some(ReviewAction::ListError) => {
+                if let Err(error) = source {
+                    dialog::info(hwnd, "Could not list extensions", error);
+                }
+            }
+            None => break,
         }
     }
+}
+
+fn inventory_label(inventory: &[String]) -> String {
+    format!("Imported extension inventory  ·  {}", inventory.len())
+}
+
+fn extension_name(item: &Item) -> String {
+    let name = display(item.name.trim());
+    if name.is_empty() {
+        return display(&item.id);
+    }
+    let mut characters = name.chars();
+    let mut name = characters.by_ref().take(48).collect::<String>();
+    if characters.next().is_some() {
+        name.push('…');
+    }
+    name
+}
+
+fn extension_choice_labels<'a>(
+    items: impl Iterator<Item = &'a Item>,
+    include_state: bool,
+) -> Vec<String> {
+    let rows = items
+        .map(|item| (item, extension_name(item)))
+        .collect::<Vec<_>>();
+    let mut name_counts = HashMap::new();
+    for (_, name) in &rows {
+        *name_counts.entry(name.as_str()).or_insert(0) += 1;
+    }
+    rows.iter()
+        .map(|(item, name)| {
+            let duplicate = name_counts[name.as_str()] > 1;
+            let id = || display(&item.id);
+            let state = state_label(item.enabled);
+            let name = format!("\u{2068}{name}\u{2069}");
+            match (include_state, duplicate) {
+                (true, true) => format!("{name}  ·  {state} · {}", id()),
+                (true, false) => format!("{name}  ·  {state}"),
+                (false, true) => format!("{name}  ·  {}", id()),
+                (false, false) => name,
+            }
+        })
+        .collect()
 }
 
 fn open_bitwarden_vault(hwnd: HWND, open_url: &dyn Fn(&'static str)) -> bool {
@@ -1344,7 +1497,7 @@ fn open_bitwarden_vault(hwnd: HWND, open_url: &dyn Fn(&'static str)) -> bool {
         ),
     ];
     let labels = VAULTS.map(|(label, _)| label.to_owned());
-    let Some((_, url)) = dialog::pick(hwnd, "Open Bitwarden cloud vault in a tab", &labels)
+    let Some((_, url)) = dialog::choose(hwnd, "Open Bitwarden cloud web vault", &labels)
         .and_then(|index| VAULTS.get(index).copied())
     else {
         return false;

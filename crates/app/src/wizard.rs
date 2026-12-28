@@ -1,14 +1,15 @@
 //! Native first-run and local migration dialogs.
 
+pub(crate) mod task_page;
 mod window_selection;
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::mem::size_of;
 use std::path::PathBuf;
-use std::ptr::{null, null_mut};
 use std::sync::Arc;
-use std::thread::{self, JoinHandle};
+use std::thread;
 
 use crate::import_adapter::{
     AppliedImport, AppliedPreference, ImportRequest, TransferContext, TransferCounts,
@@ -18,11 +19,13 @@ use crate::multi_import::source_label;
 use crate::multi_import::{self, SelectedExports, SourceError, MAX_SOURCE_FILES};
 use migration::{ImportCounts, ImportError, ImportPreview, ImportReport, ImportSelection};
 use model::{Settings, State};
+use task_page::TaskPage;
 use ui::dialog;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::Graphics::Gdi::{CreateFontIndirectW, DeleteObject, HFONT, LOGFONTW};
 use windows_sys::Win32::System::SystemServices::SS_NOPREFIX;
 use windows_sys::Win32::UI::Controls::*;
+use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -54,6 +57,11 @@ const BUTTON: u16 = 0x0080;
 const EDIT: u16 = 0x0081;
 const STATIC: u16 = 0x0082;
 const DWLP_USER: i32 = (2 * size_of::<isize>()) as i32;
+const HEADING: u16 = 190;
+const INFORMATION_HEADING: u16 = 191;
+const DESTINATION_HEADING: u16 = 192;
+const SOURCE_SUMMARY: u16 = 193;
+const REFRESH_TYPOGRAPHY: u32 = WM_APP + 100;
 
 const SIGN_IN: &str = "Imported tabs restore page addresses. Your Edge or Chrome sign-ins stay in their original profile. In Astra, use Sign in to open sites to start a new session.";
 const PRIVACY: &str =
@@ -76,8 +84,6 @@ fn welcome(hwnd: HWND) -> bool {
     let content = format!(
         "Bring over tabs, bookmarks and more from Edge or Chrome, or set up a fresh Astra profile.\n\n{SIGN_IN}"
     );
-    let footer =
-        format!("{SMARTSCREEN} <a href=\"{MICROSOFT_PRIVACY}\">Microsoft Privacy Statement</a>.");
     let buttons = [
         (
             CHOOSE_FILE,
@@ -88,11 +94,12 @@ fn welcome(hwnd: HWND) -> bool {
     let page = TaskPage {
         title: "Astra setup",
         instruction: "Welcome to Astra",
+        icon: Some(1),
         content: &content,
         buttons: &buttons,
         command_links: true,
         hide_cancel: true,
-        footer: &footer,
+        footer: SMARTSCREEN,
         details: "If Microsoft Defender SmartScreen showed a warning before Astra opened, check the download source and publisher. When reporting a launch problem, include the warning text, the Astra version and where you downloaded it.",
         details_label: "About Windows launch warnings",
         privacy_link: true,
@@ -316,13 +323,14 @@ fn run_sources(
                 .clone_from(&selected.conflicting_preferences);
             let destination = (!draft.new_profile).then_some(&state.settings);
             let (has_changes, summary) = import_review(&plan.report, destination);
-            let mut content = report_content(&context, &summary);
-            if plan.report.imported.tabs != 0 {
-                content.push_str("\n\n");
-                content.push_str(SIGN_IN);
-                content
-                    .push_str("\nOpening imported pages sends the usual requests to those sites.");
-            }
+            let content = report_content(&context, &summary);
+            let disclosure = if plan.report.imported.tabs != 0 {
+                format!(
+                    "{SIGN_IN}\nOpening imported pages sends the usual requests to those sites."
+                )
+            } else {
+                String::new()
+            };
             let details = skipped_details(&TransferCounts::from(&plan.report), &context);
             let buttons = [(COMMIT, "Import"), (BACK, "Back")];
             let empty_buttons = [(BACK, "Back")];
@@ -341,11 +349,13 @@ fn run_sources(
                 },
                 details: &details,
                 details_label: "Skipped items",
+                footer: &disclosure,
                 ..TaskPage::default()
             };
             let result = review.show(hwnd).or_else(|| {
                 if has_changes {
-                    let confirm = format!("{content}\n\n{details}\n\nImport these items?");
+                    let confirm =
+                        format!("{content}\n\n{disclosure}\n\n{details}\n\nImport these items?");
                     Some(if dialog::confirm(hwnd, review.instruction, &confirm) {
                         COMMIT
                     } else {
@@ -801,125 +811,48 @@ fn quantity(count: usize, singular: &str, plural: &str) -> String {
 }
 
 #[derive(Default)]
-struct TaskPage<'a> {
-    title: &'a str,
-    instruction: &'a str,
-    content: &'a str,
-    details: &'a str,
-    details_label: &'a str,
-    footer: &'a str,
-    buttons: &'a [(i32, &'a str)],
-    command_links: bool,
-    hide_cancel: bool,
-    privacy_link: bool,
-    callback: PFTASKDIALOGCALLBACK,
-    callback_data: isize,
-}
+struct HeadingFont(Cell<HFONT>);
 
-impl TaskPage<'_> {
-    fn show(&self, owner: HWND) -> Option<i32> {
-        let title = wide(self.title);
-        let instruction = wide(self.instruction);
-        let content = wide(self.content);
-        let details = wide(self.details);
-        let details_label = wide(self.details_label);
-        let footer = wide(self.footer);
-        let button_text: Vec<_> = self.buttons.iter().map(|(_, text)| wide(text)).collect();
-        let buttons: Vec<_> = self
-            .buttons
-            .iter()
-            .zip(&button_text)
-            .map(|(&(id, _), text)| TASKDIALOG_BUTTON {
-                nButtonID: id,
-                pszButtonText: text.as_ptr(),
-            })
-            .collect();
-        let mut flags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW;
-        if self.command_links {
-            flags |= TDF_USE_COMMAND_LINKS;
-        }
-        if self.privacy_link {
-            flags |= TDF_ENABLE_HYPERLINKS;
-        }
-        if self.callback.is_some() {
-            flags |= TDF_CALLBACK_TIMER | TDF_SHOW_MARQUEE_PROGRESS_BAR;
-        }
-        let mut selected = IDCANCEL;
-        let result = unsafe {
-            TaskDialogIndirect(
-                &TASKDIALOGCONFIG {
-                    cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
-                    hwndParent: owner,
-                    hInstance: GetModuleHandleW(null()),
-                    dwFlags: flags,
-                    dwCommonButtons: if self.hide_cancel {
-                        0
-                    } else {
-                        TDCBF_CANCEL_BUTTON
-                    },
-                    pszWindowTitle: title.as_ptr(),
-                    Anonymous1: TASKDIALOGCONFIG_0 {
-                        pszMainIcon: std::ptr::without_provenance::<u16>(1),
-                    },
-                    pszMainInstruction: instruction.as_ptr(),
-                    pszContent: content.as_ptr(),
-                    cButtons: buttons.len() as u32,
-                    pButtons: if buttons.is_empty() {
-                        null()
-                    } else {
-                        buttons.as_ptr()
-                    },
-                    nDefaultButton: self.buttons.first().map_or(IDCANCEL, |&(id, _)| id),
-                    pszExpandedInformation: optional_text(&details),
-                    pszExpandedControlText: optional_text(&details_label),
-                    pszCollapsedControlText: optional_text(&details_label),
-                    pszFooter: optional_text(&footer),
-                    pfCallback: if self.privacy_link {
-                        Some(privacy_link_proc)
-                    } else {
-                        self.callback
-                    },
-                    lpCallbackData: self.callback_data,
-                    cxWidth: 310,
-                    ..TASKDIALOGCONFIG::default()
-                },
-                &mut selected,
-                null_mut(),
-                null_mut(),
-            )
+impl HeadingFont {
+    unsafe fn apply(&self, hwnd: HWND, headings: &[u16], dip: i32) {
+        let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+        let mut font = LOGFONTW {
+            lfHeight: -(dip * dpi + 48) / 96,
+            lfWeight: 600,
+            ..LOGFONTW::default()
         };
-        (result >= 0).then_some(selected)
+        for (unit, source) in font.lfFaceName.iter_mut().zip("Segoe UI".encode_utf16()) {
+            *unit = source;
+        }
+        let handle = CreateFontIndirectW(&font);
+        if handle.is_null() {
+            return;
+        }
+        for &id in headings {
+            let label = GetDlgItem(hwnd, id.into());
+            SendMessageW(label, WM_SETFONT, handle as WPARAM, 1);
+        }
+        let previous = self.0.replace(handle);
+        if !previous.is_null() {
+            DeleteObject(previous);
+        }
     }
 }
 
-unsafe extern "system" fn privacy_link_proc(
-    hwnd: HWND,
-    message: u32,
-    _: WPARAM,
-    _: LPARAM,
-    _: isize,
-) -> i32 {
-    if message == TDN_HYPERLINK_CLICKED as u32 {
-        crate::platform::open_external(hwnd, MICROSOFT_PRIVACY);
+impl Drop for HeadingFont {
+    fn drop(&mut self) {
+        let font = self.0.get();
+        if !font.is_null() {
+            unsafe { DeleteObject(font) };
+        }
     }
-    0
 }
 
 fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain([0]).collect()
-}
-
-fn optional_text(text: &[u16]) -> *const u16 {
-    if text.len() == 1 {
-        null()
-    } else {
-        text.as_ptr()
-    }
-}
-
-struct Progress<T> {
-    worker: JoinHandle<T>,
-    completed: bool,
+    text.encode_utf16()
+        .map(|unit| if unit == 0 { 0xfffd } else { unit })
+        .chain([0])
+        .collect()
 }
 
 fn with_progress<T: Send + 'static>(
@@ -945,43 +878,18 @@ fn with_progress<T: Send + 'static>(
     if worker.is_finished() {
         return worker.join().ok();
     }
-    let mut progress = Progress {
-        worker,
-        completed: false,
-    };
-    let page = TaskPage {
+    let status = TaskPage {
         title: "Import from Edge or Chrome",
         instruction,
         content,
-        callback: Some(progress_proc::<T>),
-        callback_data: &mut progress as *mut Progress<T> as isize,
+        progress: Some(&|| worker.is_finished()),
         ..TaskPage::default()
-    };
-    let status = page.show(owner);
-    if progress.completed || status.is_none() {
-        return progress.worker.join().ok();
+    }
+    .show(owner);
+    if status == Some(IDOK) || status.is_none() {
+        return worker.join().ok();
     }
     None
-}
-
-unsafe extern "system" fn progress_proc<T>(
-    hwnd: HWND,
-    message: u32,
-    _: WPARAM,
-    _: LPARAM,
-    data: isize,
-) -> i32 {
-    if message == TDN_CREATED as u32 {
-        SendMessageW(hwnd, TDM_SET_PROGRESS_BAR_MARQUEE as u32, 1, 0);
-    }
-    if message == TDN_TIMER as u32 {
-        let progress = data as *mut Progress<T>;
-        if (*progress).worker.is_finished() {
-            (*progress).completed = true;
-            SendMessageW(hwnd, TDM_CLICK_BUTTON as u32, IDCANCEL as usize, 0);
-        }
-    }
-    0
 }
 
 #[derive(Clone)]
@@ -1034,9 +942,7 @@ fn choose_items(
     source_summary: &str,
     window_ids: &mut HashSet<i64>,
 ) -> Option<i32> {
-    let summary = format!(
-        "Source: {source_summary}\r\nSelect the information to transfer and where it goes."
-    );
+    let summary = format!("Source: {source_summary}");
     let counts = preview.counts;
     let home_page = preview.home_page.as_deref().map(|address| {
         let origin = model::navigation::origin(address);
@@ -1057,27 +963,35 @@ fn choose_items(
             format!("Default &zoom · {}%", crate::settings::zoom_percent(factor)),
         )
     });
-    let row_height = 14;
+    let row_height = 16;
     let extra_height =
         row_height * (u16::from(home_page.is_some()) + u16::from(default_zoom.is_some()));
     let mut template = dialog::Template::new(
         "Import from Edge or Chrome · 2 of 3",
-        298,
-        232 + extra_height,
+        340,
+        260 + extra_height,
     );
     template.add(
         STATIC,
-        u16::MAX,
+        HEADING,
         SS_NOPREFIX,
         0,
-        [10, 10, 278, 25],
+        [12, 10, 316, 18],
+        "Choose what to import",
+    );
+    template.add(
+        STATIC,
+        SOURCE_SUMMARY,
+        SS_NOPREFIX,
+        0,
+        [12, 29, 316, 20],
         &summary,
     );
-    for (title, bounds) in [
-        ("Information to import", [8, 39, 282, 91 + extra_height]),
-        ("Destination", [8, 135 + extra_height, 282, 53]),
+    for (id, title, top) in [
+        (INFORMATION_HEADING, "Information to import", 51),
+        (DESTINATION_HEADING, "Destination", 150 + extra_height),
     ] {
-        template.add(BUTTON, u16::MAX, BS_GROUPBOX as u32, 0, bounds, title);
+        template.add(STATIC, id, SS_NOPREFIX, 0, [12, top, 316, 14], title);
     }
     let choose_windows = windows.len() > 1 && counts.tabs != 0;
     template.add(
@@ -1085,7 +999,7 @@ fn choose_items(
         TABS,
         WS_TABSTOP | BS_AUTOCHECKBOX as u32,
         0,
-        [16, 53, if choose_windows { 175 } else { 264 }, 12],
+        [12, 68, if choose_windows { 216 } else { 316 }, 14],
         &format!(
             "&Workspace · {} tabs, {} windows, {} groups",
             counts.tabs, counts.windows, counts.groups
@@ -1097,7 +1011,7 @@ fn choose_items(
             CHOOSE_WINDOWS,
             WS_TABSTOP | BS_PUSHBUTTON as u32,
             0,
-            [192, 51, 88, 14],
+            [234, 66, 94, 18],
             "Choose &windows…",
         );
     }
@@ -1133,7 +1047,7 @@ fn choose_items(
             id,
             WS_TABSTOP | BS_AUTOCHECKBOX as u32,
             0,
-            [16, 53 + (row as u16 + 1) * row_height, 264, 12],
+            [12, 68 + (row as u16 + 1) * row_height, 316, 14],
             &label,
         );
     }
@@ -1142,7 +1056,7 @@ fn choose_items(
         MERGE,
         WS_TABSTOP | WS_GROUP | BS_AUTORADIOBUTTON as u32,
         0,
-        [16, 145 + extra_height, 260, 12],
+        [12, 167 + extra_height, 154, 14],
         "Merge into the &current profile",
     );
     template.add(
@@ -1150,7 +1064,7 @@ fn choose_items(
         NEW,
         WS_TABSTOP | BS_AUTORADIOBUTTON as u32,
         0,
-        [16, 159 + extra_height, 124, 12],
+        [176, 167 + extra_height, 152, 14],
         "Create a &new Astra profile",
     );
     template.add(
@@ -1158,7 +1072,7 @@ fn choose_items(
         PROFILE_LABEL,
         0,
         0,
-        [28, 173 + extra_height, 50, 11],
+        [12, 190 + extra_height, 59, 12],
         "&Profile name",
     );
     template.add(
@@ -1166,7 +1080,7 @@ fn choose_items(
         PROFILE_NAME,
         WS_TABSTOP | WS_GROUP | ES_AUTOHSCROLL as u32,
         WS_EX_CLIENTEDGE,
-        [80, 171 + extra_height, 200, 13],
+        [74, 185 + extra_height, 254, 18],
         "",
     );
     template.add(
@@ -1174,26 +1088,26 @@ fn choose_items(
         VALIDATION,
         SS_NOPREFIX,
         0,
-        [11, 191 + extra_height, 277, 22],
+        [12, 209 + extra_height, 316, 20],
         "",
     );
     for (id, label, bounds, style) in [
         (
             BACK,
             "Choose another &file",
-            [8, 214 + extra_height, 84, 14],
+            [12, 231 + extra_height, 97, 18],
             WS_GROUP,
         ),
         (
             IDOK,
             "&Review",
-            [182, 214 + extra_height, 52, 14],
+            [210, 231 + extra_height, 56, 18],
             BS_DEFPUSHBUTTON as u32,
         ),
         (
             IDCANCEL,
             "Cancel",
-            [238, 214 + extra_height, 52, 14],
+            [272, 231 + extra_height, 56, 18],
             BS_PUSHBUTTON as u32,
         ),
     ] {
@@ -1205,6 +1119,8 @@ fn choose_items(
         windows,
         origins,
         window_ids,
+        heading: HeadingFont::default(),
+        sections: HeadingFont::default(),
     };
     let result = unsafe {
         template.show_custom(
@@ -1230,6 +1146,16 @@ struct SelectionContext<'a> {
     windows: &'a [migration::Window],
     origins: Option<&'a HashMap<i64, String>>,
     window_ids: &'a mut HashSet<i64>,
+    heading: HeadingFont,
+    sections: HeadingFont,
+}
+
+impl SelectionContext<'_> {
+    unsafe fn apply_typography(&self, hwnd: HWND) {
+        self.heading.apply(hwnd, &[HEADING], 18);
+        self.sections
+            .apply(hwnd, &[INFORMATION_HEADING, DESTINATION_HEADING], 15);
+    }
 }
 
 unsafe extern "system" fn selection_proc(
@@ -1289,6 +1215,20 @@ unsafe extern "system" fn selection_proc(
         SendMessageW(edit, EM_SETLIMITTEXT, 64, 0);
         SetDlgItemTextW(hwnd, PROFILE_NAME.into(), wide(&draft.name).as_ptr());
         update_selection_ui(hwnd, context);
+        context.apply_typography(hwnd);
+        ui::controls::install(hwnd);
+        ui::controls::set_muted(GetDlgItem(hwnd, SOURCE_SUMMARY.into()));
+        return 1;
+    }
+    if message == WM_DPICHANGED {
+        PostMessageW(hwnd, REFRESH_TYPOGRAPHY, 0, 0);
+        return 0;
+    }
+    if message == REFRESH_TYPOGRAPHY {
+        let data = GetWindowLongPtrW(hwnd, DWLP_USER) as *const SelectionContext<'_>;
+        if let Some(context) = data.as_ref() {
+            context.apply_typography(hwnd);
+        }
         return 1;
     }
     if message == WM_CLOSE {

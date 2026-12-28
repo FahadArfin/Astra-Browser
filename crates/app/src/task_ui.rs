@@ -25,11 +25,14 @@ use windows_sys::{
     Win32::{
         Foundation::{HWND, LPARAM, RECT, WPARAM},
         Graphics::Gdi::{
-            CreateFontIndirectW, DeleteObject, GetMonitorInfoW, GetStockObject, InvalidateRect,
-            MonitorFromWindow, DEFAULT_GUI_FONT, HFONT, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+            CreateFontIndirectW, DeleteObject, DrawTextW, GetDC, GetMonitorInfoW, GetStockObject,
+            InvalidateRect, MonitorFromWindow, ReleaseDC, SelectObject, DEFAULT_GUI_FONT,
+            DT_CALCRECT, DT_NOPREFIX, DT_WORDBREAK, FW_NORMAL, FW_SEMIBOLD, HFONT, LOGFONTW,
+            MONITORINFO, MONITOR_DEFAULTTONEAREST,
         },
         System::{
             LibraryLoader::GetModuleHandleW,
+            SystemServices::SS_NOPREFIX,
             Threading::{GetCurrentProcess, GetProcessMitigationPolicy, ProcessChildProcessPolicy},
         },
         UI::{
@@ -46,6 +49,7 @@ use windows_sys::{
 
 mod resource_investigation;
 mod tab_network;
+mod table;
 
 const REFRESH_TIMER: usize = 1;
 const REFRESH_MS: u32 = 2_000;
@@ -54,15 +58,17 @@ const FIND_RENDERER: u16 = 111;
 const INVESTIGATE_RESOURCES: u16 = 114;
 const EXTENSIONS: u16 = 115;
 const TAB_NETWORK: u16 = 116;
+const METRICS_NOTE: &str = "Process samples refresh every 2 seconds. Memory is in MiB. A dash means unavailable.\nRenderer RAM is the mapped processes' working set. Shared renderers have no per-tab total.\nGPU counters cover whole processes. GPU memory marked ≥ is a lower bound.\nExtension frame labels describe the last Extensions snapshot.";
+const TAB_NOTE: &str = "State at opening · Last activity from shown views, navigation and playback";
 
 const TAB_ACTIONS: [(u16, &str, i32, Action); 7] = [
-    (102, "&Suspend", 86, Action::Sleep),
+    (102, "&Suspend", 88, Action::Sleep),
     (103, "&Wake", 72, Action::Wake),
     (104, "&Reload", 80, Action::Reload),
-    (105, "&Keep awake", 114, Action::KeepAwake),
+    (105, "&Keep awake", 120, Action::KeepAwake),
     (106, "Close &tab", 92, Action::CloseTab),
-    (109, "Play&back details", 118, Action::PlaybackStats),
-    (110, "De&vTools", 87, Action::DevTools),
+    (109, "Play&back details", 128, Action::PlaybackStats),
+    (110, "De&vTools", 88, Action::DevTools),
 ];
 
 const PROCESS_COLUMNS: [(&str, i32); 11] = [
@@ -83,8 +89,8 @@ const PROCESS_VIDEO_DECODE_COLUMN: usize = 9;
 const PROCESS_VIDEO_CODEC_COLUMN: usize = 10;
 const TAB_COLUMNS: [(&str, i32); 9] = [
     ("Tab", 192),
-    ("Activity", 128),
-    ("Playback", 140),
+    ("Activity", 215),
+    ("Playback", 159),
     ("Last activity", 100),
     ("Sleeping", 100),
     ("Window", 66),
@@ -337,7 +343,9 @@ struct Controls {
     extensions: HWND,
     metrics_note: HWND,
     network_note: HWND,
+    trend_note: HWND,
     tab_label: HWND,
+    tab_note: HWND,
     find_renderer: HWND,
     tab_network: HWND,
     tabs: HWND,
@@ -368,7 +376,7 @@ struct Manager<'a> {
     controls: Controls,
     process_sort: ColumnSort,
     tab_sort: Option<ColumnSort>,
-    font: HFONT,
+    fonts: [HFONT; 3],
     dpi: u32,
     outcome: Option<(u64, Action)>,
 }
@@ -415,11 +423,7 @@ impl ExtensionProcessSample {
 
 impl Drop for Manager<'_> {
     fn drop(&mut self) {
-        if !self.font.is_null() {
-            unsafe {
-                DeleteObject(self.font);
-            }
-        }
+        unsafe { delete_fonts(self.fonts) };
     }
 }
 
@@ -533,7 +537,7 @@ pub fn show(
             descending: true,
         },
         tab_sort: None,
-        font: null_mut(),
+        fonts: [null_mut(); 3],
         dpi: 96,
         outcome: None,
     });
@@ -569,11 +573,10 @@ pub fn show(
                 &manager as *const RefCell<Manager<'_>> as LPARAM,
             ) == -1
         {
-            MessageBoxW(
+            ui::dialog::info(
                 hwnd,
-                w!("The Task Manager window could not be opened."),
-                w!("Browser Task Manager"),
-                MB_OK | MB_ICONERROR,
+                "Browser Task Manager",
+                "The Task Manager window could not be opened.",
             );
         }
     }
@@ -588,6 +591,12 @@ unsafe extern "system" fn dialog_proc(
 ) -> isize {
     if message == WM_INITDIALOG {
         SetWindowLongPtrW(dialog, GWLP_USERDATA, lparam);
+    }
+    if message == WM_NOTIFY && lparam != 0 {
+        if let Some(result) = table::draw_list(lparam) {
+            SetWindowLongPtrW(dialog, DWLP_MSGRESULT as i32, result);
+            return 1;
+        }
     }
     // The synchronous modal call keeps the RefCell and its borrowed tab text
     // alive. Control messages and COM can reenter during a mutable refresh.
@@ -612,13 +621,18 @@ unsafe extern "system" fn dialog_proc(
         WM_GETMINMAXINFO => {
             let info = &mut *(lparam as *mut MINMAXINFO);
             let work = work_area(dialog);
-            info.ptMinTrackSize.x = scale(615, manager.dpi).min(work.right - work.left);
-            info.ptMinTrackSize.y = scale(420, manager.dpi).min(work.bottom - work.top);
+            info.ptMinTrackSize.x = scale(640, manager.dpi).min(work.right - work.left);
+            info.ptMinTrackSize.y = scale(480, manager.dpi).min(work.bottom - work.top);
             return 1;
         }
         WM_DPICHANGED => {
             manager.change_dpi(dialog, (wparam & 0xffff) as u32, &*(lparam as *const RECT));
             return 1;
+        }
+        WM_THEMECHANGED | WM_SYSCOLORCHANGE | WM_SETTINGCHANGE => {
+            table::refresh(manager.controls.processes);
+            table::refresh(manager.controls.tabs);
+            return 0;
         }
         WM_TIMER if wparam == REFRESH_TIMER => {
             if manager.extension_inventory_open {
@@ -750,15 +764,9 @@ unsafe extern "system" fn dialog_proc(
             } else if let Some((tab, action)) = manager.action(command) {
                 let id = tab.id;
                 if action == Action::CloseTab {
-                    let title = wide(&format!("Close “{}”?", tab.title));
+                    let prompt = format!("Close “{}”?", tab.title);
                     drop(manager);
-                    if MessageBoxW(
-                        dialog,
-                        title.as_ptr(),
-                        w!("Close tab"),
-                        MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2,
-                    ) == IDOK
-                    {
+                    if ui::dialog::confirm(dialog, "Close tab", &prompt) {
                         state.borrow_mut().outcome = Some((id, action));
                         EndDialog(dialog, 1);
                     }
@@ -780,10 +788,13 @@ impl Manager<'_> {
     unsafe fn initialize(&mut self, dialog: HWND) -> bool {
         SetWindowTextW(dialog, w!("Browser Task Manager"));
         SetDialogDpiChangeBehavior(dialog, DDC_DISABLE_ALL, DDC_DISABLE_ALL);
-        self.dpi = GetDpiForWindow(self.owner).max(96);
+        self.dpi = GetDpiForWindow(self.owner);
+        if self.dpi == 0 {
+            self.dpi = 96;
+        }
         let work = work_area(self.owner);
-        let width = scale(1180, self.dpi).min(work.right - work.left);
-        let height = scale(680, self.dpi).min(work.bottom - work.top);
+        let width = scale(1224, self.dpi).min(work.right - work.left);
+        let height = scale(736, self.dpi).min(work.bottom - work.top);
         SetWindowPos(
             dialog,
             null_mut(),
@@ -794,24 +805,16 @@ impl Manager<'_> {
             SWP_NOZORDER | SWP_NOACTIVATE,
         );
 
-        let heading = self.trend.as_ref().map_or_else(
-            || "Processes".to_owned(),
-            |trend| format!("Processes  ·  {trend}"),
-        );
-        self.controls.process_label = label(dialog, &heading);
+        self.controls.process_label = label(dialog, "Processes");
         self.controls.processes = list(dialog, 107);
         self.controls.inspect = button(dialog, INSPECT, "&Inspect process");
         self.controls.investigate = button(dialog, INVESTIGATE_RESOURCES, "Investi&gate resources");
         self.controls.extensions = button(dialog, EXTENSIONS, "E&xtensions");
-        self.controls.metrics_note = label(
-            dialog,
-            "Process samples refresh every 2 seconds. Memory is in MiB. A dash means unavailable.\nRenderer RAM is the mapped processes' working set. Shared renderers have no per-tab total.\nGPU counters cover whole processes. GPU memory marked ≥ is a lower bound.\nExtension frame labels describe the last Extensions snapshot.",
-        );
+        self.controls.metrics_note = label(dialog, METRICS_NOTE);
         self.controls.network_note = label(dialog, "");
-        self.controls.tab_label = label(
-            dialog,
-            "Tabs · State at opening · Last activity from shown views, navigation and playback",
-        );
+        self.controls.trend_note = label(dialog, self.trend.as_deref().unwrap_or(""));
+        self.controls.tab_label = label(dialog, "Tabs");
+        self.controls.tab_note = label(dialog, TAB_NOTE);
         self.controls.find_renderer = button(dialog, FIND_RENDERER, "Find re&nderer");
         self.controls.tab_network = button(dialog, TAB_NETWORK, "Tab n&etwork");
         self.controls.tabs = list(dialog, 108);
@@ -823,7 +826,11 @@ impl Manager<'_> {
             return false;
         }
 
-        self.set_font();
+        self.set_fonts();
+        ui::controls::install(dialog);
+        for list in [self.controls.processes, self.controls.tabs] {
+            table::install(list, self.dpi);
+        }
         add_columns(
             self.controls.processes,
             &PROCESS_COLUMNS,
@@ -860,12 +867,15 @@ impl Manager<'_> {
                     list,
                     LVM_SETCOLUMNWIDTH,
                     index,
-                    width * dpi as isize / self.dpi as isize,
+                    (width * dpi as isize + self.dpi as isize / 2) / self.dpi as isize,
                 );
             }
         }
         self.dpi = dpi;
-        self.set_font();
+        self.set_fonts();
+        for list in [self.controls.processes, self.controls.tabs] {
+            table::set_row_height(list, dpi);
+        }
         SetWindowPos(
             dialog,
             null_mut(),
@@ -878,13 +888,14 @@ impl Manager<'_> {
         self.layout(dialog);
     }
 
-    unsafe fn set_font(&mut self) {
+    unsafe fn set_fonts(&mut self) {
         let metrics_size = size_of::<NONCLIENTMETRICSW>() as u32;
         let mut metrics = NONCLIENTMETRICSW {
             cbSize: metrics_size,
             ..Default::default()
         };
-        let font = if SystemParametersInfoForDpi(
+        let mut base = LOGFONTW::default();
+        if SystemParametersInfoForDpi(
             SPI_GETNONCLIENTMETRICS,
             metrics_size,
             (&mut metrics as *mut NONCLIENTMETRICSW).cast(),
@@ -892,117 +903,205 @@ impl Manager<'_> {
             self.dpi,
         ) != 0
         {
-            CreateFontIndirectW(&metrics.lfMessageFont)
-        } else {
-            null_mut()
-        };
-        let display_font = if font.is_null() {
-            GetStockObject(DEFAULT_GUI_FONT)
-        } else {
-            font
-        };
-        for control in self.controls.all() {
-            SendMessageW(control, WM_SETFONT, display_font as WPARAM, 1);
+            base = metrics.lfMessageFont;
         }
-        if !self.font.is_null() {
-            DeleteObject(self.font);
+        let fonts =
+            [(14, FW_NORMAL), (18, FW_SEMIBOLD), (13, FW_NORMAL)].map(|(height, weight)| {
+                let mut font = base;
+                font.lfHeight = -scale(height, self.dpi);
+                font.lfWidth = 0;
+                font.lfWeight = weight as i32;
+                CreateFontIndirectW(&font)
+            });
+        let [body, heading, hint] = fonts.map(|font| {
+            if font.is_null() {
+                GetStockObject(DEFAULT_GUI_FONT)
+            } else {
+                font
+            }
+        });
+        for handle in self.controls.all() {
+            let font = if [self.controls.process_label, self.controls.tab_label].contains(&handle) {
+                heading
+            } else if [
+                self.controls.trend_note,
+                self.controls.metrics_note,
+                self.controls.network_note,
+                self.controls.tab_note,
+            ]
+            .contains(&handle)
+            {
+                hint
+            } else {
+                body
+            };
+            SendMessageW(handle, WM_SETFONT, font as WPARAM, 0);
         }
-        self.font = font;
+        delete_fonts(std::mem::replace(&mut self.fonts, fonts));
     }
 
     unsafe fn layout(&self, dialog: HWND) {
         let mut rect = RECT::default();
         GetClientRect(dialog, &mut rect);
         let px = |value| scale(value, self.dpi);
-        let width = rect.right - 2 * px(14);
-        let margin = px(14);
-        let button_gap = px(7);
-        let row_height = px(35);
-        let close_x = rect.right - px(86);
+        let margin = px(16);
+        let width = (rect.right - 2 * margin).max(0);
+        let right = margin + width;
+        let gap = px(8);
+        let button_height = px(32);
+        let button_step = button_height + gap;
+        let place = |control, x, y, w: i32, h: i32| {
+            MoveWindow(control, x, y, w.max(0), h.max(0), 1);
+        };
+        let process_commands = [
+            (self.controls.investigate, 160),
+            (self.controls.inspect, 136),
+            (self.controls.extensions, 108),
+        ];
+        let tab_commands = [
+            (self.controls.tab_network, 120),
+            (self.controls.find_renderer, 136),
+        ];
+        let measure_commands =
+            |buttons: &[(HWND, i32)]| buttons.iter().map(|&(_, w)| px(w) + gap).sum::<i32>();
+        let section = |label, y, buttons: &[(HWND, i32)]| {
+            let button_width = measure_commands(buttons);
+            let inline = width >= button_width + px(100);
+            let title_width = if inline { width - button_width } else { width };
+            place(label, margin, y + px(5), title_width, px(24));
+            let mut command_x = if inline {
+                right - button_width + gap
+            } else {
+                margin
+            };
+            let mut command_y = if inline { y } else { y + button_step };
+            for &(button, dip_width) in buttons {
+                let button_width = px(dip_width).min(width);
+                if command_x > margin && command_x + button_width > right {
+                    command_x = margin;
+                    command_y += button_step;
+                }
+                place(button, command_x, command_y, button_width, button_height);
+                command_x += button_width + gap;
+            }
+            command_y + button_height
+        };
+
         let mut action_positions = [(0, 0); TAB_ACTIONS.len()];
         let mut x = margin;
         let mut row = 0;
         for (position, &(_, _, action_width, _)) in action_positions.iter_mut().zip(&TAB_ACTIONS) {
-            if x > margin && x + px(action_width) + button_gap > close_x {
+            if x > margin && x + px(action_width) > right {
                 x = margin;
                 row += 1;
             }
             *position = (x, row);
-            x += px(action_width) + button_gap;
+            x += px(action_width) + gap;
         }
+        let close_x = (right - px(80)).max(margin);
         let close_row = row + i32::from(x > close_x);
-        let bottom = rect.bottom - px(42) - close_row * row_height;
-        let process_height = ((bottom - px(177)) * 3 / 5).max(0);
-        let process_bottom = px(48) + process_height;
-        let tab_top = process_bottom + px(128);
-        let place = |control, x, y, w: i32, h: i32| {
-            MoveWindow(control, x, y, w.max(0), h.max(0), 1);
+        let footer_top = rect.bottom - margin - button_height - close_row * button_step;
+        let process_header_end = section(self.controls.process_label, margin, &process_commands);
+
+        let dc = GetDC(dialog);
+        let old_font = if dc.is_null() || self.fonts[2].is_null() {
+            null_mut()
+        } else {
+            SelectObject(dc, self.fonts[2])
         };
-        let mut process_action_x = rect.right - margin;
-        for (control, button_width) in [
-            (self.controls.extensions, 108),
-            (self.controls.inspect, 133),
-            (self.controls.investigate, 151),
-        ] {
-            process_action_x -= px(button_width);
-            place(control, process_action_x, px(12), px(button_width), px(28));
-            process_action_x -= button_gap;
+        let measure = |text: &str, fallback: i32| {
+            if dc.is_null() {
+                return px(fallback);
+            }
+            let mut bounds = RECT {
+                right: width,
+                ..Default::default()
+            };
+            DrawTextW(
+                dc,
+                wide(text).as_ptr(),
+                -1,
+                &mut bounds,
+                DT_CALCRECT | DT_NOPREFIX | DT_WORDBREAK,
+            )
+        };
+        let trend_height = self
+            .trend
+            .as_deref()
+            .map_or(0, |trend| measure(trend, 32) + gap);
+        let metrics_height = measure(METRICS_NOTE, 64);
+        let network_height = measure(
+            "System network · Physical adapters · Waiting for comparable samples",
+            16,
+        );
+        let tab_note_height = measure(TAB_NOTE, 16);
+        if !dc.is_null() {
+            if !old_font.is_null() {
+                SelectObject(dc, old_font);
+            }
+            ReleaseDC(dialog, dc);
         }
+        let tab_header_height = if width >= measure_commands(&tab_commands) + px(100) {
+            button_height
+        } else if measure_commands(&tab_commands) - gap <= width {
+            button_step + button_height
+        } else {
+            2 * button_step + button_height
+        };
+        let process_top = process_header_end + gap + trend_height;
+        let notes_height = metrics_height + network_height + 2 * gap;
+        let between_tables = notes_height + px(16) + tab_header_height + tab_note_height + 2 * gap;
+        let list_height = (footer_top - gap - process_top - between_tables).max(0);
+        let process_height = list_height * 11 / 20;
+        let process_bottom = process_top + process_height;
+
         place(
-            self.controls.process_label,
+            self.controls.trend_note,
             margin,
-            px(20),
-            process_action_x - margin,
-            px(20),
+            process_header_end,
+            width,
+            trend_height,
         );
         place(
             self.controls.processes,
-            px(14),
-            px(48),
+            margin,
+            process_top,
             width,
             process_height,
         );
         place(
             self.controls.metrics_note,
-            px(14),
-            process_bottom + px(6),
+            margin,
+            process_bottom + gap,
             width,
-            px(65),
+            metrics_height,
         );
         place(
             self.controls.network_note,
-            px(14),
-            process_bottom + px(72),
+            margin,
+            process_bottom + metrics_height + 2 * gap,
             width,
-            px(20),
+            network_height,
         );
-        place(
+        let tab_header_end = section(
             self.controls.tab_label,
-            px(14),
-            tab_top - px(22),
-            width - px(270),
-            px(20),
+            process_bottom + notes_height + px(16),
+            &tab_commands,
         );
         place(
-            self.controls.tab_network,
-            rect.right - px(272),
-            tab_top - px(32),
-            px(118),
-            px(28),
+            self.controls.tab_note,
+            margin,
+            tab_header_end + gap,
+            width,
+            tab_note_height,
         );
-        place(
-            self.controls.find_renderer,
-            rect.right - px(147),
-            tab_top - px(32),
-            px(133),
-            px(28),
-        );
+        let tab_top = tab_header_end + 2 * gap + tab_note_height;
         place(
             self.controls.tabs,
-            px(14),
+            margin,
             tab_top,
             width,
-            bottom - tab_top - px(8),
+            footer_top - gap - tab_top,
         );
         for ((&control, &(_, _, width, _)), (x, row)) in self
             .controls
@@ -1011,14 +1110,20 @@ impl Manager<'_> {
             .zip(&TAB_ACTIONS)
             .zip(action_positions)
         {
-            place(control, x, bottom + row * row_height, px(width), px(28));
+            place(
+                control,
+                x,
+                footer_top + row * button_step,
+                px(width),
+                button_height,
+            );
         }
         place(
             self.controls.close,
             close_x,
-            bottom + close_row * row_height,
-            px(72),
-            px(28),
+            footer_top + close_row * button_step,
+            px(80).min(width),
+            button_height,
         );
     }
 
@@ -1518,7 +1623,9 @@ impl Controls {
             self.extensions,
             self.metrics_note,
             self.network_note,
+            self.trend_note,
             self.tab_label,
+            self.tab_note,
             self.find_renderer,
             self.tab_network,
             self.tabs,
@@ -1858,18 +1965,12 @@ fn process_cell_updates<'a>(
 
 unsafe fn inspect_process(dialog: HWND, summary: Option<String>) {
     if let Some(summary) = summary {
-        let summary = wide(&summary);
-        MessageBoxW(
-            dialog,
-            summary.as_ptr(),
-            w!("Process details"),
-            MB_OK | MB_ICONINFORMATION,
-        );
+        ui::dialog::report(dialog, "Process details", &summary);
     }
 }
 
 unsafe fn label(dialog: HWND, title: &str) -> HWND {
-    control(dialog, WC_STATICW, title, 0, 0, 0)
+    control(dialog, WC_STATICW, title, 0, SS_NOPREFIX, 0)
 }
 
 unsafe fn button(dialog: HWND, id: u16, title: &str) -> HWND {
@@ -1884,8 +1985,8 @@ unsafe fn button(dialog: HWND, id: u16, title: &str) -> HWND {
 }
 
 unsafe fn list(dialog: HWND, id: u16) -> HWND {
-    let style = WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS;
-    let list = control(dialog, WC_LISTVIEWW, "", id, style, WS_EX_CLIENTEDGE);
+    let style = WS_TABSTOP | WS_BORDER | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS;
+    let list = control(dialog, WC_LISTVIEWW, "", id, style, 0);
     SendMessageW(
         list,
         LVM_SETEXTENDEDLISTVIEWSTYLE,
@@ -1893,6 +1994,12 @@ unsafe fn list(dialog: HWND, id: u16) -> HWND {
         (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP) as LPARAM,
     );
     list
+}
+
+unsafe fn delete_fonts(fonts: [HFONT; 3]) {
+    for font in fonts.into_iter().filter(|font| !font.is_null()) {
+        DeleteObject(font);
+    }
 }
 
 unsafe fn control(

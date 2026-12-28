@@ -136,6 +136,14 @@ def run(exe, url, desktop, report, firefox_diagnostics=False, lightweight=False)
         if not probe.gecko and (compact_gc := report.get("compact_gc_requested")) is not None:
             argv[-1:-1] = ["--compact-gc", compact_gc]
         child_environment = environment(profile)
+        if report.get("video_repaint_requested") is not None and not probe.gecko:
+            child_environment["WEBRUST2_D3D11_VIDEO_REPAINT"] = (
+                "1" if report["video_repaint_requested"] else "0"
+            )
+        if report.get("video_paint_cadence_requested") is not None and not probe.gecko:
+            child_environment["WEBRUST2_D3D11_VIDEO_PAINT_CADENCE"] = (
+                "1" if report["video_paint_cadence_requested"] else "0"
+            )
         if report.get("discard_history_documents") is not None and not probe.gecko:
             child_environment["WEBRUST2_DISCARD_HISTORY"] = (
                 "1" if report["discard_history_documents"] else "0"
@@ -221,6 +229,15 @@ def assess(report, require_d3d11_decode=False):
         checks["compact_media_cache_setting"] = (
             report.get("configuration", {}).get("compactMediaCache") is report["compact_media_cache"]
         )
+    if report.get("video_repaint_requested") is not None:
+        checks["video_repaint_setting"] = (
+            report.get("configuration", {}).get("videoRepaint") is report["video_repaint_requested"]
+        )
+    if report.get("video_paint_cadence_requested") is not None:
+        checks["video_paint_cadence_setting"] = (
+            report.get("configuration", {}).get("videoPaintCadence")
+            is report["video_paint_cadence_requested"]
+        )
     if report.get("startup_gc") is not None:
         checks["startup_gc_setting"] = (
             report.get("configuration", {}).get("startupGc") is report["startup_gc"]
@@ -281,7 +298,7 @@ def session(exe, url, firefox_diagnostics=False, lightweight=False,
             compact_js=None, all_plugins=False, cpu_handoff=False, stream_uncached=None, startup_gc=None,
             compact_cache=None, angle_direct=False, optimize_heap=False, angle_copy=False,
             compact_media_cache=None, angle_converter=None, compact_gc=None,
-            discard_history_documents=None):
+            discard_history_documents=None, video_repaint=None, video_paint_cadence=None):
     executable = exe.name.lower()
     report = {
         "started_utc": runner.timestamp(), "executable": executable,
@@ -297,6 +314,10 @@ def session(exe, url, firefox_diagnostics=False, lightweight=False,
         "d3d11_interop_requested": interop and executable == SERVO,
         "d3d11_convert_requested": (d3d11_convert or angle_direct or angle_copy) and executable == SERVO,
     }
+    if video_repaint is not None and executable == SERVO:
+        report["video_repaint_requested"] = video_repaint
+    if video_paint_cadence is not None and executable == SERVO:
+        report["video_paint_cadence_requested"] = video_paint_cadence
     if compact_gc is not None and executable == SERVO:
         report["compact_gc_requested"] = compact_gc
     if discard_history_documents is not None and executable == SERVO:
@@ -363,6 +384,10 @@ def main():
                         help="require direct converter textures or the owned D3D11 bridge on --angle-direct")
     parser.add_argument("--compact-media-cache", action=argparse.BooleanOptionalAction, default=None,
                         help="compare skipping encoded media replays in the focused Servo player")
+    parser.add_argument("--video-repaint", action=argparse.BooleanOptionalAction, default=None,
+                        help="compare direct D3D11 native video frame scheduling in Servo")
+    parser.add_argument("--video-paint-cadence", action=argparse.BooleanOptionalAction, default=None,
+                        help="compare video-only follow-ups after WebRender paint with --video-repaint")
     parser.add_argument("--startup-gc", action=argparse.BooleanOptionalAction, default=None,
                         help="compare the post-startup shrinking collection in compact Servo playback")
     parser.add_argument("--compact-gc", choices=("malloc", "nursery", "growth"),
@@ -398,6 +423,8 @@ def main():
         "--memory", action="store_true", help="take an extra Windows memory map and Servo heap report",
     )
     args = parser.parse_args()
+    if args.video_paint_cadence is not None and args.video_repaint is not True:
+        parser.error("--[no-]video-paint-cadence requires --video-repaint")
     if args.angle_converter is not None and not args.angle_direct:
         parser.error("--[no-]angle-converter requires --angle-direct")
     if args.cpu_handoff and args.d3d11_interop:
@@ -421,6 +448,8 @@ def main():
             parser.error("--[no-]compact-cache requires the Servo host")
         if args.compact_media_cache is not None:
             parser.error("--[no-]compact-media-cache requires the Servo host")
+        if args.video_repaint is not None:
+            parser.error("--[no-]video-repaint requires the Servo host")
         if args.stream_uncached is not None:
             parser.error("--[no-]stream-uncached requires the Servo host")
         for option in (
@@ -445,7 +474,8 @@ def main():
             memory=args.memory, interop=args.d3d11_interop, stream_uncached=args.stream_uncached,
             startup_gc=args.startup_gc, compact_cache=args.compact_cache, compact_gc=args.compact_gc,
             compact_media_cache=args.compact_media_cache, angle_converter=args.angle_converter,
-            discard_history_documents=args.discard_history_documents,
+            discard_history_documents=args.discard_history_documents, video_repaint=args.video_repaint,
+            video_paint_cadence=args.video_paint_cadence,
             angle_direct=args.angle_direct, angle_copy=args.angle_copy, optimize_heap=args.optimize_heap,
             d3d11_convert=args.d3d11_convert or args.d3d11_interop,
             require_d3d11_decode=args.require_d3d11_decode or args.d3d11_interop,

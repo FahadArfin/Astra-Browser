@@ -17,20 +17,10 @@ use std::{
 };
 use windows_sys::{
     core::w,
-    Win32::{
-        Foundation::HWND,
-        Networking::WinHttp::*,
-        UI::{
-            Controls::{
-                TaskDialogIndirect, TASKDIALOGCONFIG, TDCBF_CANCEL_BUTTON,
-                TDF_ALLOW_DIALOG_CANCELLATION, TDF_CALLBACK_TIMER, TDF_POSITION_RELATIVE_TO_WINDOW,
-                TDM_CLICK_BUTTON, TDN_TIMER,
-            },
-            WindowsAndMessaging::{SendMessageW, IDCANCEL},
-        },
-    },
+    Win32::{Foundation::HWND, Networking::WinHttp::*},
 };
 
+use crate::wizard::task_page::TaskPage;
 use crate::{dialog, platform};
 
 const TITLE: &str = "Astra updates";
@@ -182,25 +172,18 @@ pub(super) fn check(owner: HWND) {
     let progress = Progress {
         check,
         reply: Cell::new(None),
+        started: Instant::now(),
     };
-    let config = TASKDIALOGCONFIG {
-        cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
-        hwndParent: owner,
-        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION
-            | TDF_CALLBACK_TIMER
-            | TDF_POSITION_RELATIVE_TO_WINDOW,
-        dwCommonButtons: TDCBF_CANCEL_BUTTON,
-        pszWindowTitle: w!("Astra updates"),
-        pszMainInstruction: w!("Checking Astra releases on GitHub"),
-        pfCallback: Some(progress_callback),
-        lpCallbackData: (&raw const progress) as isize,
-        ..TASKDIALOGCONFIG::default()
-    };
-    // The modal dialog and its callbacks return before `progress` is dropped.
-    let status = unsafe { TaskDialogIndirect(&config, null_mut(), null_mut(), null_mut()) };
+    let status = TaskPage {
+        title: TITLE,
+        instruction: "Checking Astra releases on GitHub",
+        progress: Some(&|| progress.poll()),
+        ..TaskPage::default()
+    }
+    .show(owner);
     let reply = progress.reply.take();
     drop(progress);
-    if status < 0 {
+    if status.is_none() {
         dialog::info(owner, TITLE, "Could not show the Astra update check.");
         return;
     }
@@ -239,30 +222,20 @@ pub(super) fn check(owner: HWND) {
 struct Progress {
     check: Check,
     reply: Cell<Option<Reply>>,
+    started: Instant,
 }
 
-unsafe extern "system" fn progress_callback(
-    hwnd: HWND,
-    message: u32,
-    elapsed_ms: usize,
-    _: isize,
-    data: isize,
-) -> i32 {
-    if message == TDN_TIMER as u32 {
-        // `data` points to the caller's Progress for this modal dialog only.
-        let progress = unsafe { &*(data as *const Progress) };
-        let reply = match progress.check.receive.try_recv() {
+impl Progress {
+    fn poll(&self) -> bool {
+        let reply = match self.check.receive.try_recv() {
             Ok(reply) => reply,
-            Err(TryRecvError::Empty) if elapsed_ms as u128 >= CHECK_BUDGET.as_millis() => {
-                Err(TIMED_OUT)
-            }
-            Err(TryRecvError::Empty) => return 0,
+            Err(TryRecvError::Empty) if self.started.elapsed() >= CHECK_BUDGET => Err(TIMED_OUT),
+            Err(TryRecvError::Empty) => return false,
             Err(TryRecvError::Disconnected) => Err("The Astra update check stopped unexpectedly."),
         };
-        progress.reply.set(Some(reply));
-        unsafe { SendMessageW(hwnd, TDM_CLICK_BUTTON as u32, IDCANCEL as usize, 0) };
+        self.reply.set(Some(reply));
+        true
     }
-    0
 }
 
 #[derive(Deserialize)]

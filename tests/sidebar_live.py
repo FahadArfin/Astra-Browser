@@ -11,7 +11,7 @@ import sys
 import tempfile
 
 from isolated_checks import check_desktop
-from msaa_live import Pointer, require
+from msaa_live import Pointer, STATE_PRESSED, require
 from smoke import Browser, SmokeFailure
 from tabflows import TabFlows, loopback_tabs
 from tabs_live import (
@@ -21,6 +21,7 @@ from tabs_live import (
 
 FAVORITE = "Loopback favorite"
 SESSION = "sidebar"
+TOGGLE = "Keep tab sidebar collapsed"
 
 
 class SidebarLive(TabsLive):
@@ -60,26 +61,27 @@ class SidebarLive(TabsLive):
             lambda: not self.window("#32770", title="Save bookmark to"),
         )
 
-    def sidebar_size(self, control):
-        if any(name.startswith(control) for name in self.layout()):
-            return self.tab_rect(2)[2:]
+    def sidebar_size(self, *, collapsed):
+        for name, (_, state) in self.layout().items():
+            if name.startswith(TOGGLE) and bool(state & STATE_PRESSED) == collapsed:
+                return self.tab_rect(2)[2:]
         return None
 
     def configure_sidebar(self):
-        self.invoke("Use vertical tabs")
+        self.invoke("Vertical tabs")
         expanded = self.wait(
-            "the expanded vertical sidebar", lambda: self.sidebar_size("Collapse sidebar")
+            "the expanded vertical sidebar", lambda: self.sidebar_size(collapsed=False)
         )
         self.menu("v", "c")  # &View, &Compact mode
 
         def compact_size():
-            size = self.sidebar_size("Collapse sidebar")
+            size = self.sidebar_size(collapsed=False)
             return size if size and size[0] < expanded[0] and size[1] < expanded[1] else None
 
         compact = self.wait("a narrower sidebar with shorter tabs", compact_size)
-        self.invoke("Collapse sidebar")
+        self.invoke(TOGGLE)
         collapsed = self.wait(
-            "the collapsed compact sidebar", lambda: self.sidebar_size("Expand sidebar")
+            "the collapsed compact sidebar", lambda: self.sidebar_size(collapsed=True)
         )
         require(
             collapsed[0] < compact[0] // 2 and collapsed[1] == compact[1],
@@ -103,13 +105,13 @@ class SidebarLive(TabsLive):
             self.frame = self.wait("the restarted Astra frame", self.first_frame)
             self.active(2, after=before_restart)
             restored = self.wait(
-                "the restored collapsed sidebar", lambda: self.sidebar_size("Expand sidebar")
+                "the restored collapsed sidebar", lambda: self.sidebar_size(collapsed=True)
             )
             require(restored == collapsed, f"Restarted tab size changed: {collapsed} to {restored}")
-            self.invoke("Expand sidebar")
+            self.invoke(TOGGLE)
             self.wait(
                 "the restored compact expanded geometry",
-                lambda: self.sidebar_size("Collapse sidebar") == compact,
+                lambda: self.sidebar_size(collapsed=False) == compact,
             )
             self.passed("Configurable sidebar", {
                 "expanded_tab_px": expanded,

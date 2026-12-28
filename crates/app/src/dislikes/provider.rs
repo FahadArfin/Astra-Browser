@@ -63,7 +63,10 @@ fn network_error() -> &'static str {
 pub(super) fn fetch(video: VideoId) -> Reply {
     let video = video.as_str();
     let started = Instant::now();
-    let target = super::wide(&format!("/votes?videoId={video}"));
+    let target: Vec<u16> = format!("/votes?videoId={video}")
+        .encode_utf16()
+        .chain([0])
+        .collect();
     let types = [w!("application/json"), null()];
     let session = Handle::new(unsafe {
         WinHttpOpen(

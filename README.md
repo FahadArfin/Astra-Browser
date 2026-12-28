@@ -1,4 +1,4 @@
-# Astra Browser 0.1.20
+# Astra Browser 0.1.21
 
 Astra is a local Windows x64 browser built in Rust. Its frame, address field, tabs, start page, menus, preferences, import wizard and task manager use Win32. Microsoft Edge WebView2 Evergreen renders websites. A new empty window starts without a web renderer.
 
@@ -6,7 +6,7 @@ Astra is a local Windows x64 browser built in Rust. Its frame, address field, ta
 
 [Download the latest Windows release](https://github.com/FahadArfin/Astra-Browser/releases/latest) · [Privacy and security](SECURITY.md) · [Limitations](KNOWN_LIMITATIONS.md)
 
-This guide covers Astra 0.1.20. Check the version on the release page before following the WebRust2 setup steps.
+This guide covers Astra 0.1.21. Check the version on the release page before following the WebRust2 setup steps.
 
 ![Astra 0.1.15 running on Windows with a single title and tab row](https://raw.githubusercontent.com/FahadArfin/Astra-Browser/main/assets/new-tab.png)
 
@@ -29,7 +29,7 @@ Reuse the same configuration to start a fresh session with the same Astra build.
 
 **Experimental, for public test videos only.** WebRust2 MSE runs official YouTube and Twitch embeds in a separate player built with Servo and GStreamer. The standard launch uses the current Windows user token with process and image controls. Avoid private URLs, sign-ins and credentials. Your URL appears in process arguments.
 
-1. Locate the Astra 0.1.20 installation or extract its portable ZIP into a fresh writable folder on a local drive. This version requires WebRust2 MSE 0.1.8. If you upgraded an existing installation, close Astra and the Servo player, then move the old `WebRust2\mse` folder out of that installation for rollback. The MSE installer requires that target folder to be absent.
+1. Locate the Astra 0.1.21 installation or extract its portable ZIP into a fresh writable folder on a local drive. This version requires WebRust2 MSE 0.1.8. If you upgraded an existing installation, close Astra and the Servo player, then move the old `WebRust2\mse` folder out of that installation for rollback. The MSE installer requires that target folder to be absent.
 2. Verify the MSE ZIP before extracting it. Use the installer from x64 PowerShell 7.3 or later. Pass `-AstraDirectory` with the folder containing astra.exe. The installer checks the required GStreamer packages and puts the private runtime under `WebRust2\mse`. [MSE 0.1.8 download and checksum](https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.8) · [Verification and setup](https://github.com/FahadArfin/WebRust2/blob/mse-v0.1.8/mse/package/INSTALL.md)
 3. From the folder containing astra.exe, run one of these commands.
 
@@ -128,7 +128,14 @@ Turn on **Tools → Lean streaming** and reload a YouTube watch page or Twitch c
 
 Lean streaming also defers extra launch URLs until you select them, lowers the native preview budget and allows quiet hidden pages to request lower memory after 15 seconds. Activity checks, sleep delays and exclusions still apply. **Tools → Free memory now** checks for idle tabs it can unload. Disable Lean streaming and reload to restore artwork. The launch option `--lean-streaming` turns it on for the selected profile. Use `--lazy` for a single launch with deferred background URLs only.
 
-## New in 0.1.20
+## New in 0.1.21
+
+- Drag a tab to the left or right edge of a page. Release when the preview appears to place the tab on that side. Press Esc to cancel. To switch split view on or off without dragging, use **View → Split view** or `Ctrl+\`. Drag an empty part of the tab strip to snap the whole window with Windows.
+- Native menus, the address suggestions, Settings, the new tab page and browser dialogs now follow the same appearance. Short lists open directly. Longer lists keep their search field.
+- Open Bookmarks, Extensions or Downloads from a blank tab. **Extension settings** takes you directly to the enable option in **Settings → Privacy**. Enabling extensions still requires saving and restarting Astra.
+- Fixed a Windows frame painting issue that could cover the tab strip and window controls with a second title bar until you moved the pointer over them.
+
+## Changes in 0.1.20
 
 - A sleeping tab can be unloaded from its **Tab memory** menu. Astra checks for unsaved edits after confirmation. With split view open, you can release a third tab without closing either visible pane.
 - **Ctrl+Shift+F9** accepts public YouTube and Twitch links without the scheme. Hidden Twitch chat releases Astra's optional emote display copies. The player window must belong to the pinned Servo host before a handoff can unload a page.
@@ -182,7 +189,7 @@ Use Windows 11 x64 with the [WebView2 Evergreen Runtime](https://developer.micro
 
 - Run **astra.exe** to use regular storage in `%LOCALAPPDATA%\Astra`. A first-run dialog offers import or a fresh start.
 - For portable use, extract the entire ZIP to a writable directory and open **Launch Astra Portable.cmd**. This launcher keeps the data root in the adjacent `profile` folder. Opening the EXE directly uses regular local storage. Keep portable profiles private. Website sessions protected by Windows may not transfer between computers.
-- For a per-user installation, run **Astra-Browser-0.1.20-win-x64-Setup.exe**. Remove Astra from Windows **Settings → Apps → Installed apps**. The uninstaller leaves browsing data intact. Setup does not change the default browser.
+- For a per-user installation, run **Astra-Browser-0.1.21-win-x64-Setup.exe**. Remove Astra from Windows **Settings → Apps → Installed apps**. The uninstaller leaves browsing data intact. Setup does not change the default browser.
 
 For an isolated trial from a PowerShell prompt in the extracted folder, run
 
@@ -261,7 +268,7 @@ For a website you trust, open **Site information → Site permissions → Notifi
 
 Use **Find renderer** in Task Manager to select the largest measured renderer for the selected tab. Task Manager lets you sort the tab list by column, including **Hidden for** and **Playback**. Live audio indicators update while the dialog is open. The selected and foreground tabs can also report quiet playback. Use **Playback** or **DevTools** to inspect a live tab. Task Manager can identify WebView2 network services and dedicated extension renderers when Windows exposes their roles. Allow a refresh for CPU, GPU and process details. Task Manager's TCP column counts established IPv4 and IPv6 connections per process. The details show rates only where Windows supplies continuous counters. The **Renderer PID(s)** and **Renderer RAM** columns join active frames to the same process sample. RAM here means working set, including shared pages. A process serving multiple tabs shows **Shared**. A dash means the association or sample is unavailable. Inspect a process for UDP endpoint counts. The heading shows private commit, peak and the recent 15-minute change when enough samples exist. It flags sustained growth at a steady tab count when the process history meets the warning thresholds. Memory history stays in RAM for at most one hour. A warning is a reason to investigate.
 
-Right-click a tab to pin, group, mute, suspend, move or duplicate it. Drag between Astra windows in the same profile. **… → View** controls vertical tabs, split view, compact mode and always-on-top. Use the streaming workspace in **Tabs and workspaces** to choose a player and a second page. Moving an existing tab retains its live controller. **Tools → Float this tab above other windows** keeps a page visible in a resizable browser window. The website's own picture-in-picture API depends on its player and user-activation rules.
+Right-click a tab to pin, group, mute, suspend, move or duplicate it. Drag between Astra windows in the same profile. **… → View** controls vertical tabs, split view, compact mode and always-on-top. Use the streaming workspace in **Tabs and workspaces** to choose a player and a second page. Moving an existing tab retains its live controller. **Tools → Float tab above other windows** keeps a page visible in a resizable browser window. The website's own picture-in-picture API depends on its player and user-activation rules.
 
 For automatic floating, select **Settings → Appearance → Float playing videos when switching tabs**. With a video playing in the main page, switch tabs or open a new tab. Astra moves the live tab into a resizable window near the lower right of the monitor. This setting starts off. It skips split views, fullscreen, minimized windows and players inside embedded frames. Hold Shift while resizing to retain the current window proportions. Closing a detached single-tab float returns the live tab to its original window when that window still exists. This works for manual and automatic floating. Floating a single existing window in place keeps normal close behavior.
 

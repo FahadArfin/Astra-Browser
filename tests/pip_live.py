@@ -74,7 +74,7 @@ class ManualFloat(AutoFloat):
         self.browser.post(menu, WM_CHAR, ord("o"), 1)  # T&ools
         tools = self.wait("the owned Tools submenu", lambda: self.popup(menu))
         self.confirm_background(self.main, tools)
-        self.browser.post(tools, WM_CHAR, ord("f"), 1)  # &Float this tab above other windows
+        self.browser.post(tools, WM_CHAR, ord("f"), 1)  # &Float tab above other windows
 
     def bounds(self, window):
         self.browser.require_owned(window)

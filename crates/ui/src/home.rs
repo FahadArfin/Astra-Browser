@@ -1,9 +1,11 @@
+use crate::{icons::GlyphPainter, theme::Theme};
+use glyphs::Mark;
 use model::Action;
 use std::cell::OnceCell;
-use windows_sys::Win32::Foundation::{COLORREF, POINT, RECT};
+use windows_sys::Win32::Foundation::{COLORREF, RECT};
 use windows_sys::Win32::Graphics::Gdi::*;
-use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
-use windows_sys::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETHIGHCONTRAST};
+
+mod glyphs;
 
 pub const LINKS: &[(&str, &str)] = &[
     ("X", "https://x.com/"),
@@ -18,12 +20,13 @@ pub const LINKS: &[(&str, &str)] = &[
     ("Gmail", "https://mail.google.com/"),
     ("Google Drive", "https://drive.google.com/"),
 ];
+const TILE_COUNT: usize = LINKS.len() + 1;
 
 pub struct HomeLayout {
     body: RECT,
     dpi: u32,
-    compact: bool,
-    brand: RECT,
+    density: Density,
+    brand: Option<RECT>,
     search: RECT,
     quick_heading: RECT,
     links: [RECT; LINKS.len()],
@@ -32,7 +35,12 @@ pub struct HomeLayout {
 
 impl HomeLayout {
     fn fits(&self, bounds: RECT) -> bool {
-        bounds.right > bounds.left && bounds.bottom <= self.body.bottom
+        bounds.left >= self.body.left
+            && bounds.right <= self.body.right
+            && bounds.top >= self.body.top
+            && bounds.bottom <= self.body.bottom
+            && bounds.right > bounds.left
+            && bounds.bottom > bounds.top
     }
 
     fn links(&self) -> impl Iterator<Item = (usize, RECT)> + '_ {
@@ -47,41 +55,68 @@ impl HomeLayout {
         self.fits(self.search)
             .then_some((self.search, Action::FocusAddress))
             .into_iter()
-            .chain(
-                self.links()
-                    .map(|(index, bounds)| (bounds, Action::Quick(index))),
-            )
+            .chain(self.tiles())
+    }
+
+    fn tiles(&self) -> impl Iterator<Item = (RECT, Action)> + '_ {
+        self.links()
+            .map(|(index, bounds)| (bounds, Action::Quick(index)))
             .chain(self.import.map(|bounds| (bounds, Action::Import)))
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Density {
+    Regular,
+    Compact,
+    Minimal,
 }
 
 struct HomeSpacing {
     top_margin: i32,
     cell_min: i32,
-    hero_height: i32,
+    brand_height: i32,
     search_gap: i32,
     search_height: i32,
     grid_gap: i32,
     heading_height: i32,
     row_height: i32,
-    import_gap: i32,
-    import_height: i32,
 }
 
 impl HomeSpacing {
-    fn new(dpi: u32, compact: bool) -> Self {
+    fn new(dpi: u32, density: Density) -> Self {
         let px = |value| scale(value, dpi);
-        Self {
-            top_margin: px(if compact { 8 } else { 10 }),
-            cell_min: px(if compact { 60 } else { 82 }).max(1),
-            hero_height: px(if compact { 52 } else { 76 }),
-            search_gap: px(if compact { 6 } else { 15 }),
-            search_height: px(if compact { 40 } else { 54 }),
-            grid_gap: px(if compact { 8 } else { 24 }),
-            heading_height: px(if compact { 0 } else { 27 }),
-            row_height: px(if compact { 49 } else { 73 }),
-            import_gap: px(if compact { 8 } else { 20 }),
-            import_height: px(if compact { 30 } else { 35 }),
+        match density {
+            Density::Regular => Self {
+                top_margin: px(12),
+                cell_min: px(80).max(1),
+                brand_height: px(60),
+                search_gap: px(16),
+                search_height: px(46),
+                grid_gap: px(20),
+                heading_height: px(26),
+                row_height: px(64),
+            },
+            Density::Compact => Self {
+                top_margin: px(8),
+                cell_min: px(56).max(1),
+                brand_height: px(44),
+                search_gap: px(8),
+                search_height: px(38),
+                grid_gap: px(10),
+                heading_height: 0,
+                row_height: px(48),
+            },
+            Density::Minimal => Self {
+                top_margin: px(3),
+                cell_min: px(42).max(1),
+                brand_height: px(44),
+                search_gap: px(4),
+                search_height: px(32),
+                grid_gap: px(4),
+                heading_height: 0,
+                row_height: px(32),
+            },
         }
     }
 
@@ -89,15 +124,13 @@ impl HomeSpacing {
         (width / self.cell_min).clamp(1, 6) as usize
     }
 
-    fn block_height(&self, columns: usize) -> i32 {
-        self.hero_height
-            + self.search_gap
-            + self.search_height
-            + self.grid_gap
-            + self.heading_height
-            + LINKS.len().div_ceil(columns) as i32 * self.row_height
-            + self.import_gap
-            + self.import_height
+    fn controls_height(&self, rows: usize) -> i32 {
+        self.search_height + self.grid_gap + self.heading_height + rows as i32 * self.row_height
+    }
+
+    fn fits(&self, width: i32, height: i32) -> bool {
+        let rows = TILE_COUNT.div_ceil(self.columns(width));
+        self.brand_height + self.search_gap + self.controls_height(rows) + self.top_margin <= height
     }
 }
 
@@ -105,28 +138,33 @@ pub fn layout(body: RECT, dpi: u32) -> HomeLayout {
     let px = |value| scale(value, dpi);
     let width = (body.right - body.left).max(0);
     let height = (body.bottom - body.top).max(0);
-    let margin = px(24).min(width / 8);
+    let margin = px(if width < px(528) { 16 } else { 24 }).min(width / 8);
     let available = width - 2 * margin;
     let center = body.left + width / 2;
-    let search_width = available.min(px(552));
-    let regular = HomeSpacing::new(dpi, false);
-    let regular_height = regular.block_height(regular.columns(search_width)) + regular.top_margin;
-    let compact = height < px(420).max(regular_height) || width < px(480);
-    let spacing = if compact {
-        HomeSpacing::new(dpi, true)
+    let search_width = available.min(px(528));
+    let regular = HomeSpacing::new(dpi, Density::Regular);
+    let compact = HomeSpacing::new(dpi, Density::Compact);
+    let (density, spacing) = if width >= px(528) && regular.fits(search_width, height) {
+        (Density::Regular, regular)
+    } else if compact.fits(search_width, height) {
+        (Density::Compact, compact)
     } else {
-        regular
+        (Density::Minimal, HomeSpacing::new(dpi, Density::Minimal))
     };
     let columns = spacing.columns(search_width);
-    let rows = LINKS.len().div_ceil(columns) as i32;
+    let rows = TILE_COUNT.div_ceil(columns);
     let cell_width = search_width / columns as i32;
     let grid_width = columns as i32 * cell_width;
-    let block_height = spacing.block_height(columns);
-    let top = body.top + ((height - block_height) / 3).clamp(spacing.top_margin, px(142));
-    let brand = centered(center, top, available.min(px(220)), spacing.hero_height);
+    let controls_height = spacing.controls_height(rows);
+    let brand_height = spacing.brand_height + spacing.search_gap;
+    let show_brand =
+        search_width >= px(120) && controls_height + brand_height + spacing.top_margin <= height;
+    let block_height = controls_height + if show_brand { brand_height } else { 0 };
+    let top = body.top + ((height - block_height) * 2 / 7).clamp(spacing.top_margin, px(140));
+    let brand = show_brand.then(|| centered(center, top, search_width, spacing.brand_height));
     let search = centered(
         center,
-        brand.bottom + spacing.search_gap,
+        brand.map_or(top, |bounds| bounds.bottom + spacing.search_gap),
         search_width,
         spacing.search_height,
     );
@@ -136,11 +174,11 @@ pub fn layout(body: RECT, dpi: u32) -> HomeLayout {
         grid_width,
         spacing.heading_height,
     );
-    let links = std::array::from_fn(|index| {
+    let cell = |index| {
         let row = index / columns;
-        let in_row = columns.min(LINKS.len() - row * columns);
+        let row_items = columns.min(TILE_COUNT - row * columns);
         let left =
-            center - (in_row as i32 * cell_width) / 2 + (index % columns) as i32 * cell_width;
+            center - (row_items as i32 * cell_width) / 2 + (index % columns) as i32 * cell_width;
         let top = quick_heading.bottom + row as i32 * spacing.row_height;
         rect(
             left + px(2),
@@ -148,18 +186,14 @@ pub fn layout(body: RECT, dpi: u32) -> HomeLayout {
             cell_width - px(4),
             spacing.row_height - px(2),
         )
-    });
-    let import = centered(
-        center,
-        quick_heading.bottom + rows * spacing.row_height + spacing.import_gap,
-        available.min(px(226)),
-        spacing.import_height,
-    );
+    };
+    let links = std::array::from_fn(&cell);
+    let import = cell(LINKS.len());
     let import = (import.right > import.left && import.bottom <= body.bottom).then_some(import);
     HomeLayout {
         body,
         dpi,
-        compact,
+        density,
         brand,
         search,
         quick_heading,
@@ -173,10 +207,9 @@ pub fn layout(body: RECT, dpi: u32) -> HomeLayout {
 pub unsafe fn paint(
     hdc: HDC,
     layout: &HomeLayout,
-    dark: bool,
+    theme: &Theme,
     hot: Option<&Action>,
     private: bool,
-    accent: u32,
 ) {
     let saved = SaveDC(hdc);
     if saved == 0 {
@@ -184,425 +217,291 @@ pub unsafe fn paint(
     }
     let body = layout.body;
     IntersectClipRect(hdc, body.left, body.top, body.right, body.bottom);
-    let colors = Palette::current(dark, private, accent);
     let dpi = layout.dpi;
     let px = |value| scale(value, dpi);
-    let compact = layout.compact;
-    SetDCBrushColor(hdc, colors.background);
+    let regular = layout.density == Density::Regular;
+    SetDCBrushColor(hdc, page_color(theme));
     FillRect(hdc, &body, GetStockObject(DC_BRUSH));
     SetBkMode(hdc, TRANSPARENT as i32);
 
-    let brand_size = if compact { 34 } else { 45 };
-    let title = Font::new(dpi, brand_size, FW_SEMIBOLD);
-    let label = Font::new(dpi, 12, FW_SEMIBOLD);
-    let regular = Font::new(dpi, 13, FW_NORMAL);
-    let search_font = Font::new(dpi, if compact { 14 } else { 16 }, FW_NORMAL);
+    let icons = GlyphPainter::new();
+    let title = Font::new(dpi, if regular { 42 } else { 30 }, FW_SEMIBOLD);
+    let label = Font::new(dpi, 13, FW_SEMIBOLD);
+    let link_font = Font::new(dpi, if regular { 13 } else { 12 }, FW_NORMAL);
+    let search_font = Font::new(dpi, if regular { 15 } else { 14 }, FW_NORMAL);
 
-    paint_brand(hdc, layout, &colors, &title, &label, private);
-
-    let search = layout.search;
-    let search_hot = hot == Some(&Action::FocusAddress);
-    let (search_fill, search_ink) = colors.control(search_hot);
-    let search_border = if search_hot {
-        colors.accent
-    } else {
-        colors.border
-    };
-    let search_center = midpoint(search.top, search.bottom);
-    round_box(
-        hdc,
-        search,
-        px(if compact { 11 } else { 15 }),
-        search_fill,
-        Some(search_border),
-    );
-    let search_icon = Glyph::new(hdc, dpi, search.left + px(23), search_center);
-    search_icon.ring(-2, -2, 6, search_ink);
-    search_icon.path(&[(3, 3), (8, 8)], search_ink);
-    search_font.draw(
-        hdc,
-        "Search or enter an address",
-        inset_sides(search, px(44), px(40)),
-        search_ink,
-        DT_LEFT,
-    );
-    if search.right - search.left > px(152) {
-        let arrow = Glyph::new(hdc, dpi, search.right - px(24), search_center);
-        arrow.path(&[(-6, 0), (6, 0)], search_ink);
-        arrow.path(&[(2, -4), (6, 0), (2, 4)], search_ink);
+    paint_brand(hdc, layout, theme, &title, &label, &icons, private);
+    if layout.fits(layout.search) && RectVisible(hdc, &layout.search) != 0 {
+        paint_search(
+            hdc,
+            layout,
+            theme,
+            &search_font,
+            &icons,
+            hot == Some(&Action::FocusAddress),
+            private,
+        );
     }
-
-    if !compact && layout.links().next().is_some() {
-        let heading = layout.quick_heading;
-        label.draw(hdc, "Quick links", heading, colors.quiet, DT_LEFT);
-        let rule_x = heading.left + px(77);
-        let rule_y = midpoint(heading.top, heading.bottom);
-        if heading.right > rule_x {
-            line(hdc, rule_x, rule_y, heading.right, rule_y, colors.border);
-        }
+    if regular && layout.links().next().is_some() {
+        label.draw(
+            hdc,
+            "Quick links",
+            inset_sides(layout.quick_heading, px(4), px(4)),
+            theme.muted,
+            DT_LEFT,
+        );
     }
-    for (index, bounds) in layout.links() {
-        let selected = hot == Some(&Action::Quick(index));
-        paint_link(hdc, layout, index, bounds, selected, &colors, &regular);
-    }
-    if let Some(bounds) = layout.import {
-        let selected = hot == Some(&Action::Import);
-        let (fill, ink) = colors.control(selected);
-        round_box(hdc, bounds, px(9), fill, Some(colors.border));
-        if bounds.right - bounds.left >= px(146) {
-            let icon = Glyph::new(
+    for tile @ (bounds, action) in layout.tiles() {
+        if RectVisible(hdc, &bounds) != 0 {
+            paint_link(
                 hdc,
-                dpi,
-                bounds.left + px(19),
-                midpoint(bounds.top, bounds.bottom),
+                layout,
+                tile,
+                hot == Some(&action),
+                theme,
+                &link_font,
+                &icons,
             );
-            icon.path(&[(0, -8), (0, 3)], ink);
-            icon.path(&[(-4, -1), (0, 3), (4, -1)], ink);
-            icon.path(&[(-7, 1), (-7, 7), (7, 7), (7, 1)], ink);
-            regular.draw(
-                hdc,
-                "Import from Chrome or Edge",
-                inset_sides(bounds, px(31), px(8)),
-                ink,
-                DT_CENTER,
-            );
-        } else {
-            regular.draw(hdc, "Import", bounds, ink, DT_CENTER);
         }
     }
     RestoreDC(hdc, saved);
 }
 
-unsafe fn paint_brand(
+fn page_color(theme: &Theme) -> COLORREF {
+    if theme.high {
+        theme.surface
+    } else {
+        mix(theme.tray, theme.surface, if theme.dark { 36 } else { 18 })
+    }
+}
+
+fn control_colors(theme: &Theme, hot: bool) -> (COLORREF, COLORREF) {
+    if hot {
+        (theme.hover, theme.hover_text)
+    } else {
+        (theme.field, theme.text)
+    }
+}
+
+unsafe fn paint_search(
     hdc: HDC,
     layout: &HomeLayout,
-    colors: &Palette,
-    title: &Font,
-    label: &Font,
+    theme: &Theme,
+    font: &Font,
+    icons: &GlyphPainter,
+    hot: bool,
     private: bool,
 ) {
     let dpi = layout.dpi;
     let px = |value| scale(value, dpi);
-    let brand = layout.brand;
-    // The private label and the shifted title reach past the brand box.
-    let damage = RECT {
-        top: brand.top - px(16),
-        bottom: brand.bottom + px(16),
-        ..layout.body
+    let bounds = layout.search;
+    let width = bounds.right - bounds.left;
+    let (fill, control_ink) = control_colors(theme, hot);
+    let ink = if hot || theme.high {
+        control_ink
+    } else {
+        theme.muted
     };
-    if RectVisible(hdc, &damage) == 0 {
+    let focus_ink = mix(theme.primary, control_ink, 80);
+    let edge = if hot && !theme.high {
+        focus_ink
+    } else {
+        theme.edge
+    };
+    round_box(hdc, bounds, px(8), fill, Some(edge));
+
+    let icon_bounds = rect(
+        bounds.left + px(12),
+        bounds.top,
+        px(16),
+        bounds.bottom - bounds.top,
+    );
+    if width >= px(36) {
+        icons.draw(hdc, "\u{e721}", icon_bounds, px(16), ink);
+    }
+    let show_arrow = width >= px(216);
+    let text_bounds = inset_sides(bounds, px(40), px(if show_arrow { 40 } else { 8 }));
+    let text = if private && layout.brand.is_none() {
+        "Search in private window"
+    } else {
+        "Search or enter an address"
+    };
+    font.draw(hdc, text, text_bounds, ink, DT_LEFT);
+    if show_arrow {
+        let arrow_ink = if hot && !theme.high { focus_ink } else { ink };
+        let arrow_bounds = rect(
+            bounds.right - px(30),
+            bounds.top,
+            px(16),
+            bounds.bottom - bounds.top,
+        );
+        icons.draw(hdc, "\u{e72a}", arrow_bounds, px(16), arrow_ink);
+    }
+}
+
+unsafe fn paint_brand(
+    hdc: HDC,
+    layout: &HomeLayout,
+    theme: &Theme,
+    title: &Font,
+    label: &Font,
+    icons: &GlyphPainter,
+    private: bool,
+) {
+    let Some(brand) = layout.brand else {
+        return;
+    };
+    let dpi = layout.dpi;
+    let px = |value| scale(value, dpi);
+    if RectVisible(hdc, &brand) == 0 {
         return;
     }
     let center = midpoint(brand.left, brand.right);
-    let middle = midpoint(brand.top, brand.bottom);
-    let compact = layout.compact;
-    let word_width = title
-        .width(hdc, "Astra")
-        .max(px(if compact { 78 } else { 103 }));
-    let mark_width = px(if compact { 41 } else { 57 });
-    let gap = px(10);
+    let middle = midpoint(brand.top, brand.bottom) - if private { px(6) } else { 0 };
+    let regular = layout.density == Density::Regular;
+    let word_width = title.width(hdc, "Astra") + px(2);
+    let mark_width = px(if regular { 46 } else { 33 });
+    let gap = px(if regular { 10 } else { 8 });
     let row_left = center - (word_width + mark_width + gap) / 2;
-    let mark_y = middle - if private { px(7) } else { 0 };
-    let mark = Glyph::new(
-        hdc,
-        if compact { dpi * 4 / 3 } else { dpi * 19 / 10 },
-        row_left + mark_width / 2,
-        mark_y,
-    );
-    let orbit_color = if colors.high_contrast {
-        colors.ink
+    let mark_color = if theme.high {
+        theme.text
     } else {
-        mix(colors.accent, colors.background, 56)
+        mix(theme.primary, theme.text, 80)
     };
-    mark.orbit(13.0, 5.0, -32.0, 0, 360, orbit_color);
-    mark.area(
-        &[
-            (0, -11),
-            (2, -3),
-            (9, 0),
-            (2, 2),
-            (0, 11),
-            (-2, 2),
-            (-9, 0),
-            (-2, -3),
-        ],
-        colors.accent,
+    let orbit_color = if theme.high {
+        theme.text
+    } else {
+        mix(mark_color, theme.muted, 58)
+    };
+    let mark_bounds = rect(row_left, middle - mark_width / 2, mark_width, mark_width);
+    glyphs::draw(
+        icons,
+        hdc,
+        Mark::Orbit,
+        mark_bounds,
+        mark_width,
+        orbit_color,
     );
-    mark.dot(9, -6, 1, colors.accent);
+    let drawn = glyphs::draw(
+        icons,
+        hdc,
+        Mark::Compass,
+        mark_bounds,
+        mark_width,
+        mark_color,
+    );
+    let title_height = px(if regular { 48 } else { 32 });
     let word = rect(
-        row_left + mark_width + gap,
-        mark_y - (brand.bottom - brand.top) / 2,
-        word_width + px(9),
-        brand.bottom - brand.top,
+        if drawn {
+            row_left + mark_width + gap
+        } else {
+            center - word_width / 2
+        },
+        middle - title_height / 2,
+        word_width,
+        title_height,
     );
-    title.draw(hdc, "Astra", word, colors.ink, DT_LEFT);
+    title.draw(hdc, "Astra", word, theme.text, DT_LEFT);
     if private {
         let subtitle = centered(
             center,
-            brand.bottom - px(13),
+            brand.bottom - px(15),
             brand.right - brand.left,
             px(15),
         );
-        label.draw(hdc, "Private browsing", subtitle, colors.quiet, DT_CENTER);
+        label.draw(hdc, "Private browsing", subtitle, theme.muted, DT_CENTER);
     }
 }
 
 unsafe fn paint_link(
     hdc: HDC,
     layout: &HomeLayout,
-    index: usize,
-    bounds: RECT,
+    (bounds, action): (RECT, Action),
     selected: bool,
-    colors: &Palette,
+    theme: &Theme,
     font: &Font,
+    icons: &GlyphPainter,
 ) {
+    let index = match action {
+        Action::Quick(index) => Some(index),
+        _ => None,
+    };
     let dpi = layout.dpi;
-    let compact = layout.compact;
     let px = |value| scale(value, dpi);
     let (light, dark) = match index {
-        0 => (0x293242, 0xE7ECF5),
-        1 => (0xB52338, 0xFFA2AA),
-        2 => (0x6637BF, 0xC3A6FF),
-        3 => (0x246A37, 0x83D98E),
-        4 => (0xA34020, 0xFFAA86),
-        5 => (0x484DB3, 0xAEB6FF),
-        6 => (0x34445B, 0xBED1F0),
-        7 => (0x1C695E, 0x87D9CA),
-        8 => (0x2259A7, 0x97C6FF),
-        9 => (0xB22E45, 0xFDAEB0),
+        Some(0) => (0x293242, 0xE7ECF5),
+        Some(1) => (0xB52338, 0xFFA2AA),
+        Some(2) => (0x6637BF, 0xC3A6FF),
+        Some(3) => (0x246A37, 0x83D98E),
+        Some(4) => (0xA34020, 0xFFAA86),
+        Some(5) => (0x484DB3, 0xAEB6FF),
+        Some(6) => (0x34445B, 0xBED1F0),
+        Some(7) => (0x1C695E, 0x87D9CA),
+        Some(8) => (0x2259A7, 0x97C6FF),
+        Some(9) => (0xB22E45, 0xFDAEB0),
         _ => (0x246641, 0x9DDCC0),
     };
-    let (hover_fill, hover_ink) = colors.control(selected);
-    let glyph_ink = if colors.high_contrast {
-        hover_ink
+    let (control_fill, control_ink) = control_colors(theme, selected);
+    let glyph_ink = if theme.high {
+        control_ink
+    } else if index.is_none() {
+        mix(theme.primary, theme.text, 78)
     } else {
-        rgb(if colors.dark { dark } else { light })
+        rgb(if theme.dark { dark } else { light })
     };
-    let tile_fill = if colors.high_contrast {
-        hover_fill
+    let tile_fill = if layout.density == Density::Minimal && !selected {
+        page_color(theme)
+    } else if layout.density == Density::Minimal || theme.high {
+        control_fill
+    } else if index.is_none() {
+        mix(glyph_ink, control_fill, if theme.dark { 16 } else { 8 })
     } else {
         mix(
             glyph_ink,
-            colors.background,
-            if colors.dark { 19 } else { 10 },
+            control_fill,
+            match (theme.dark, selected) {
+                (true, true) => 20,
+                (true, false) => 15,
+                (false, true) => 13,
+                (false, false) => 8,
+            },
         )
     };
     if selected {
-        round_box(hdc, bounds, px(12), hover_fill, Some(colors.border));
+        round_box(hdc, bounds, px(8), control_fill, Some(theme.edge));
     }
-    let inset = px(if compact { 2 } else { 4 });
-    let side = px(if compact { 24 } else { 41 }).min((bounds.right - bounds.left).max(1));
-    let center = midpoint(bounds.left, bounds.right);
-    let tile = centered(center, bounds.top + inset, side, side);
-    round_box(hdc, tile, px(if compact { 6 } else { 11 }), tile_fill, None);
-    if side >= px(24) {
-        let icon = Glyph::new(hdc, dpi, center, midpoint(tile.top, tile.bottom));
-        paint_service(&icon, index, glyph_ink, tile_fill);
-    }
-    let text = rect(
-        bounds.left,
-        tile.bottom + inset,
-        bounds.right - bounds.left,
-        px(17),
-    );
-    let name = if index == 10 && text.right - text.left < px(82) {
-        "Drive"
-    } else {
-        LINKS[index].0
+    let (tile_size, glyph_size, inset, gap, label_height) = match layout.density {
+        Density::Regular => (38, 23, 3, 4, 18),
+        Density::Compact => (28, 21, 1, 2, 16),
+        Density::Minimal => (16, 16, 0, 0, 14),
     };
-    font.draw(hdc, name, text, hover_ink, DT_CENTER);
-}
-
-unsafe fn paint_service(icon: &Glyph, index: usize, ink: COLORREF, fill: COLORREF) {
-    match index {
-        0 => {
-            icon.path(&[(-7, 8), (7, -8)], ink);
-            icon.area(&[(-8, -8), (-3, -8), (8, 8), (3, 8)], ink);
-            icon.path(&[(-5, -7), (5, 7)], fill);
-        }
-        1 => {
-            round_box(icon.hdc, icon.bounds(-10, -7, 10, 7), icon.px(4), ink, None);
-            icon.area(&[(-2, -4), (5, 0), (-2, 4)], fill);
-        }
-        2 => {
-            icon.area(
-                &[
-                    (-8, -8),
-                    (8, -8),
-                    (8, 3),
-                    (3, 8),
-                    (0, 8),
-                    (-4, 11),
-                    (-4, 8),
-                    (-8, 8),
-                ],
-                ink,
-            );
-            icon.area(&[(-5, -6), (6, -6), (6, 2), (2, 5), (-5, 5)], fill);
-            icon.path(&[(-1, -4), (-1, 1)], ink);
-            icon.path(&[(3, -4), (3, 1)], ink);
-        }
-        3 => {
-            icon.area(
-                &[
-                    (-7, -8),
-                    (-3, -8),
-                    (-3, -3),
-                    (2, -3),
-                    (2, -8),
-                    (7, -8),
-                    (7, -3),
-                    (3, 0),
-                    (7, 3),
-                    (7, 8),
-                    (2, 8),
-                    (2, 3),
-                    (-3, 3),
-                    (-3, 8),
-                    (-7, 8),
-                ],
-                ink,
-            );
-        }
-        4 => {
-            icon.path(&[(1, -3), (2, -8), (6, -7)], ink);
-            icon.dot(7, -7, 2, ink);
-            icon.dot(-8, 0, 2, ink);
-            icon.dot(8, 0, 2, ink);
-            oval(icon.hdc, icon.bounds(-8, -4, 8, 7), Some(ink), None);
-            icon.dot(-3, 0, 1, fill);
-            icon.dot(3, 0, 1, fill);
-            icon.path(&[(-3, 3), (-1, 4), (1, 4), (3, 3)], fill);
-        }
-        5 => {
-            icon.area(
-                &[
-                    (-10, 5),
-                    (-8, -4),
-                    (-4, -7),
-                    (-2, -5),
-                    (2, -5),
-                    (4, -7),
-                    (8, -4),
-                    (10, 5),
-                    (5, 7),
-                    (3, 5),
-                    (-3, 5),
-                    (-5, 7),
-                ],
-                ink,
-            );
-            icon.dot(-4, 0, 1, fill);
-            icon.dot(4, 0, 1, fill);
-        }
-        6 => {
-            icon.path(&[(-5, -4), (-5, 4)], ink);
-            icon.path(&[(-5, 2), (0, 2), (5, -2), (5, -4)], ink);
-            icon.ring(-5, -6, 2, ink);
-            icon.ring(5, -6, 2, ink);
-            icon.ring(-5, 6, 2, ink);
-        }
-        7 => {
-            round_box(icon.hdc, icon.bounds(-9, -7, 9, 6), icon.px(4), ink, None);
-            icon.area(&[(-6, 4), (-6, 9), (-1, 4)], ink);
-            for x in [-4, 0, 4] {
-                icon.dot(x, -1, 1, fill);
-            }
-        }
-        8 => {
-            icon.orbit(8.0, 8.0, 0.0, 345, 675, ink);
-            icon.orbit(7.0, 7.0, 0.0, 345, 665, ink);
-            icon.path(&[(1, -1), (8, -1), (8, 1), (1, 1)], ink);
-        }
-        9 => {
-            round_box(
-                icon.hdc,
-                icon.bounds(-9, -6, 9, 7),
-                icon.px(3),
-                fill,
-                Some(ink),
-            );
-            icon.path(&[(-8, -5), (0, 1), (8, -5)], ink);
-            icon.path(&[(-8, -4), (0, 2), (8, -4)], ink);
-        }
-        _ => {
-            icon.area(&[(-3, -8), (3, -8), (10, 4), (4, 4)], ink);
-            icon.area(&[(-4, -7), (-1, -2), (-7, 8), (-10, 3)], ink);
-            icon.area(&[(-4, 4), (10, 4), (7, 9), (-7, 9)], ink);
-        }
-    }
-}
-
-struct Palette {
-    dark: bool,
-    high_contrast: bool,
-    background: COLORREF,
-    surface: COLORREF,
-    hover: COLORREF,
-    hover_ink: COLORREF,
-    ink: COLORREF,
-    quiet: COLORREF,
-    border: COLORREF,
-    accent: COLORREF,
-}
-
-impl Palette {
-    unsafe fn current(dark: bool, private: bool, accent: u32) -> Self {
-        let mut contrast = HIGHCONTRASTW {
-            cbSize: std::mem::size_of::<HIGHCONTRASTW>() as u32,
-            ..Default::default()
-        };
-        let high_contrast = SystemParametersInfoW(
-            SPI_GETHIGHCONTRAST,
-            contrast.cbSize,
-            (&mut contrast as *mut HIGHCONTRASTW).cast(),
-            0,
-        ) != 0
-            && contrast.dwFlags & HCF_HIGHCONTRASTON != 0;
-        if high_contrast {
-            return Self {
-                dark,
-                high_contrast,
-                background: GetSysColor(COLOR_WINDOW),
-                surface: GetSysColor(COLOR_WINDOW),
-                hover: GetSysColor(COLOR_HIGHLIGHT),
-                hover_ink: GetSysColor(COLOR_HIGHLIGHTTEXT),
-                ink: GetSysColor(COLOR_WINDOWTEXT),
-                quiet: GetSysColor(COLOR_WINDOWTEXT),
-                border: GetSysColor(COLOR_WINDOWTEXT),
-                accent: GetSysColor(COLOR_HOTLIGHT),
-            };
-        }
-        let (background, surface, ink, quiet, border) = if dark {
-            (0x1C202A, 0x292E3B, 0xF2F4FB, 0xAFB9CE, 0x3F485B)
+    let side = px(tile_size).min(bounds.right - bounds.left);
+    let center = midpoint(bounds.left, bounds.right);
+    let tile = centered(center, bounds.top + px(inset), side, side);
+    if layout.density != Density::Minimal {
+        let tile_edge = if theme.high {
+            Some(control_ink)
+        } else if index.is_none() {
+            Some(mix(glyph_ink, tile_fill, 46))
         } else {
-            (0xF8F9FC, 0xFFFFFF, 0x1B2436, 0x536079, 0xD6DDEA)
+            None
         };
-        let background = rgb(background);
-        let surface = rgb(surface);
-        let ink = rgb(ink);
-        let accent = rgb(if private { 0x8867DF } else { accent });
-        Self {
-            dark,
-            high_contrast,
-            background,
-            surface,
-            hover: mix(accent, surface, if dark { 19 } else { 9 }),
-            hover_ink: ink,
-            ink,
-            quiet: rgb(quiet),
-            border: rgb(border),
-            accent: mix(accent, ink, 77),
-        }
+        round_box(hdc, tile, px(8), tile_fill, tile_edge);
     }
-
-    fn control(&self, hot: bool) -> (COLORREF, COLORREF) {
-        if hot {
-            (self.hover, self.hover_ink)
-        } else {
-            (self.surface, self.ink)
-        }
-    }
+    let mark = index.map_or(Mark::Import, Mark::Service);
+    glyphs::draw(icons, hdc, mark, tile, px(glyph_size), glyph_ink);
+    let text_top = tile.bottom + px(gap);
+    let text = RECT {
+        top: text_top,
+        bottom: (text_top + px(label_height)).min(bounds.bottom),
+        ..bounds
+    };
+    let name = match index {
+        Some(10) if font.width(hdc, LINKS[10].0) > text.right - text.left => "Drive",
+        Some(index) => LINKS[index].0,
+        None => "Import",
+    };
+    font.draw(hdc, name, text, control_ink, DT_CENTER);
 }
 
 struct Font {
@@ -701,102 +600,6 @@ fn with_utf16(text: &str, draw: impl FnOnce(&[u16])) {
     }
 }
 
-struct Glyph {
-    hdc: HDC,
-    dpi: u32,
-    x: i32,
-    y: i32,
-}
-
-impl Glyph {
-    fn new(hdc: HDC, dpi: u32, x: i32, y: i32) -> Self {
-        Self { hdc, dpi, x, y }
-    }
-
-    fn px(&self, value: i32) -> i32 {
-        scale(value, self.dpi)
-    }
-
-    fn point(&self, (x, y): (i32, i32)) -> POINT {
-        POINT {
-            x: self.x + self.px(x),
-            y: self.y + self.px(y),
-        }
-    }
-
-    fn bounds(&self, left: i32, top: i32, right: i32, bottom: i32) -> RECT {
-        let upper = self.point((left, top));
-        let lower = self.point((right, bottom));
-        RECT {
-            left: upper.x,
-            top: upper.y,
-            right: lower.x,
-            bottom: lower.y,
-        }
-    }
-
-    unsafe fn path<const N: usize>(&self, vertices: &[(i32, i32); N], color: COLORREF) {
-        let points = vertices.map(|point| self.point(point));
-        let previous = select_pen(self.hdc, Some(color));
-        Polyline(self.hdc, points.as_ptr(), points.len() as i32);
-        SelectObject(self.hdc, previous);
-    }
-
-    unsafe fn area<const N: usize>(&self, vertices: &[(i32, i32); N], color: COLORREF) {
-        let points = vertices.map(|point| self.point(point));
-        let pen = select_pen(self.hdc, None);
-        let brush = select_brush(self.hdc, Some(color));
-        Polygon(self.hdc, points.as_ptr(), points.len() as i32);
-        SelectObject(self.hdc, brush);
-        SelectObject(self.hdc, pen);
-    }
-
-    unsafe fn ring(&self, x: i32, y: i32, radius: i32, color: COLORREF) {
-        oval(
-            self.hdc,
-            self.bounds(x - radius, y - radius, x + radius + 1, y + radius + 1),
-            None,
-            Some(color),
-        );
-    }
-
-    unsafe fn dot(&self, x: i32, y: i32, radius: i32, color: COLORREF) {
-        oval(
-            self.hdc,
-            self.bounds(x - radius, y - radius, x + radius + 1, y + radius + 1),
-            Some(color),
-            None,
-        );
-    }
-
-    unsafe fn orbit(&self, rx: f32, ry: f32, tilt: f32, start: i32, end: i32, color: COLORREF) {
-        let (tilt_sin, tilt_cos) = tilt.to_radians().sin_cos();
-        let dpi_factor = self.dpi as f32 / 96.0;
-        let points: Vec<_> = (start..=end)
-            .step_by(6)
-            .map(|angle| {
-                let (sine, cosine) = (angle as f32).to_radians().sin_cos();
-                let x = rx * cosine;
-                let y = ry * sine;
-                POINT {
-                    x: self.x + (dpi_factor * (x * tilt_cos - y * tilt_sin)).round() as i32,
-                    y: self.y + (dpi_factor * (x * tilt_sin + y * tilt_cos)).round() as i32,
-                }
-            })
-            .collect();
-        let pen = select_pen(self.hdc, Some(color));
-        Polyline(self.hdc, points.as_ptr(), points.len() as i32);
-        SelectObject(self.hdc, pen);
-    }
-}
-
-unsafe fn line(hdc: HDC, x: i32, y: i32, end_x: i32, end_y: i32, color: COLORREF) {
-    let pen = select_pen(hdc, Some(color));
-    MoveToEx(hdc, x, y, std::ptr::null_mut());
-    LineTo(hdc, end_x, end_y);
-    SelectObject(hdc, pen);
-}
-
 unsafe fn round_box(hdc: HDC, bounds: RECT, radius: i32, fill: COLORREF, edge: Option<COLORREF>) {
     if bounds.right <= bounds.left || bounds.bottom <= bounds.top {
         return;
@@ -812,14 +615,6 @@ unsafe fn round_box(hdc: HDC, bounds: RECT, radius: i32, fill: COLORREF, edge: O
         radius * 2,
         radius * 2,
     );
-    SelectObject(hdc, brush);
-    SelectObject(hdc, pen);
-}
-
-unsafe fn oval(hdc: HDC, bounds: RECT, fill: Option<COLORREF>, edge: Option<COLORREF>) {
-    let pen = select_pen(hdc, edge);
-    let brush = select_brush(hdc, fill);
-    Ellipse(hdc, bounds.left, bounds.top, bounds.right, bounds.bottom);
     SelectObject(hdc, brush);
     SelectObject(hdc, pen);
 }
@@ -894,10 +689,10 @@ mod tests {
     #[test]
     fn short_home_keeps_all_actions_inside_the_content_area() {
         for dpi in [96, 120, 144, 192] {
-            for (width, height) in [(430, 260), (360, 310), (500, 430)] {
+            for (width, height) in [(430, 260), (360, 310), (500, 430), (300, 104)] {
                 let body = rect(24, 40, scale(width, dpi), scale(height, dpi));
                 let home = layout(body, dpi);
-                assert!(home.compact);
+                assert!(home.density != Density::Regular);
                 assert_eq!(home.quick_heading.top, home.quick_heading.bottom);
                 let expected = std::iter::once(Action::FocusAddress)
                     .chain((0..LINKS.len()).map(Action::Quick))
@@ -913,11 +708,46 @@ mod tests {
     }
 
     #[test]
-    fn roomy_home_keeps_the_quick_links_heading() {
+    fn roomy_home_keeps_the_quick_links_heading_and_two_complete_rows() {
         let home = layout(rect(0, 80, 800, 600), 96);
-        assert!(!home.compact);
+        assert!(home.density == Density::Regular);
         assert!(home.quick_heading.bottom > home.quick_heading.top);
         assert_eq!(home.links().count(), LINKS.len());
-        assert!(home.import.is_some());
+        for column in 0..5 {
+            assert_eq!(home.links[column].left, home.links[column + 6].left);
+            assert_eq!(home.links[column].right, home.links[column + 6].right);
+        }
+        let import = home
+            .import
+            .expect("import occupies column six in the second row");
+        assert_eq!(home.links[5].left, import.left);
+        assert_eq!(home.links[5].right, import.right);
+        assert_eq!(home.links[10].top, import.top);
+    }
+
+    #[test]
+    fn narrow_home_centers_a_partial_final_row() {
+        for dpi in [96, 120, 144, 192] {
+            let body = rect(21, 80, scale(360, dpi), scale(310, dpi));
+            let home = layout(body, dpi);
+            let import = home.import.expect("import follows the last shortcut");
+            let last_link = home.links[LINKS.len() - 1];
+            assert_eq!(last_link.top, import.top);
+            assert!(home.links[LINKS.len() - 2].top < last_link.top);
+            assert!((last_link.left + import.right - body.left - body.right).abs() <= 1);
+        }
+    }
+
+    #[test]
+    fn shallow_home_uses_the_last_grid_slot_for_import() {
+        let home = layout(rect(0, 80, 320, 108), 96);
+        assert!(home.density == Density::Minimal);
+        assert!(home.brand.is_none());
+        let first_row_last = home.links[5];
+        let last_link = home.links[LINKS.len() - 1];
+        let import = home.import.expect("import fits in the last grid slot");
+        assert_eq!(last_link.top, import.top);
+        assert_eq!(first_row_last.left, import.left);
+        assert!(last_link.right <= import.left);
     }
 }

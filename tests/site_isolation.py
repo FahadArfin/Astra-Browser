@@ -73,9 +73,8 @@ class ProcessInspection(quick_sleep.QuickSleep):
         self.browser.post(manager, quick_sleep.WM_COMMAND, INSPECT_PROCESS)
         dialog = self.wait(f"{role} process details", lambda: self.dialog("Process details"))
         try:
-            # The message box also contains a static icon control.
             control = None
-            while control := self.native.find_child(dialog, control, "Static", None):
+            while control := self.native.find_child(dialog, control, "Edit", None):
                 text = ctypes.create_unicode_buffer(8192)
                 self.browser.send(control, smoke.WM_GETTEXT, len(text), text)
                 if text.value.startswith(f"{role} · PID {observed_pid}\r\n"):

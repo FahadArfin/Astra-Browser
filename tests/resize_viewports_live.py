@@ -7,7 +7,6 @@ import time
 from urllib.parse import urlsplit
 
 from appearance_live import WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE
-from msaa_live import ROLE_PUSH_BUTTON, client_for
 from smoke import FixtureHandler, SmokeFailure, VK_CONTROL, win_error
 from wheel_live import WEBVIEW_HOST_CLASS
 
@@ -109,7 +108,7 @@ def pane_sizes(probe):
             or abs(right[2] - x - client.right) > 2
             or max(abs(box[3] - bottom) for box in boxes) > 2):
         return None
-    sizes = [(r - l, b - t) for l, t, r, b in (left, right)]
+    sizes = [(x1 - x0, y1 - y0) for x0, y0, x1, y1 in (left, right)]
     return sizes if all(min(size) > 100 for size in sizes) else None
 
 
@@ -149,9 +148,7 @@ def check_resize_viewports(probe):
     browser.key(frame, ord("T"), VK_CONTROL)
     smoke.blank_tab(frame)
     smoke.navigate(frame, "two")
-    with client_for(smoke, frame) as client:
-        split = client.find(client.children(), "Split view", ROLE_PUSH_BUTTON)
-        client.invoke(split)
+    browser.key(frame, 0xDC, VK_CONTROL)  # Ctrl+backslash
     try:
         baseline = result["baseline"] = smoke.wait(
             "two visible loopback WebView panes", lambda: latest_viewports(probe),

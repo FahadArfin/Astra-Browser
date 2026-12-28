@@ -669,8 +669,8 @@ fn panel_template() -> Vec<u32> {
     ];
     // Standard DLGTEMPLATE followed by no menu, the standard dialog class,
     // window title and font. Child records begin on DWORD boundaries.
-    words.extend([9 + Category::SUPPORTED.len() as u16, 0, 0, 350, 276, 0, 0]);
-    words.extend(TITLE.encode_utf16().chain([0, 9]));
+    words.extend([9 + Category::SUPPORTED.len() as u16, 0, 0, 382, 238, 0, 0]);
+    words.extend(TITLE.encode_utf16().chain([0, 10]));
     words.extend("Segoe UI".encode_utf16().chain([0]));
     let mut item = |class: u16, id: i32, style: u32, bounds: [u16; 4], text: &str| {
         if !words.len().is_multiple_of(2) {
@@ -686,22 +686,22 @@ fn panel_template() -> Vec<u32> {
         0x82,
         STATUS,
         0,
-        [12, 10, 326, 24],
+        [12, 10, 358, 18],
         "Looking up SponsorBlock segments…",
     );
-    item(0x82, -1, 0, [12, 36, 326, 10], "&Segments");
+    item(0x82, -1, 0, [12, 30, 358, 11], "&Segments");
     item(
         0x83,
         SEGMENTS,
         WS_TABSTOP | WS_BORDER | WS_VSCROLL | WS_DISABLED | LBS_NOTIFY as u32,
-        [12, 47, 326, 93],
+        [12, 43, 358, 68],
         "",
     );
     item(
         0x80,
         AUTO_SKIP,
         WS_TABSTOP | WS_DISABLED | BS_AUTOCHECKBOX as u32,
-        [12, 148, 326, 14],
+        [12, 116, 358, 18],
         "Automatically skip checked categories in this video",
     );
     for (index, category) in Category::SUPPORTED.into_iter().enumerate() {
@@ -710,7 +710,7 @@ fn panel_template() -> Vec<u32> {
             0x80,
             AUTO_CATEGORY_BASE + i32::from(index),
             WS_TABSTOP | WS_DISABLED | BS_AUTOCHECKBOX as u32,
-            [20 + (index % 2) * 160, 165 + (index / 2) * 14, 156, 14],
+            [20 + (index % 2) * 174, 136 + (index / 2) * 17, 168, 16],
             category.label().unwrap_or_default(),
         );
     }
@@ -718,35 +718,35 @@ fn panel_template() -> Vec<u32> {
         0x80,
         SKIP_CURRENT,
         WS_TABSTOP | WS_DISABLED,
-        [12, 230, 104, 16],
+        [12, 210, 84, 18],
         "S&kip current segment",
     );
     item(
         0x80,
         UNDO_JUMP,
         WS_TABSTOP | WS_DISABLED,
-        [122, 230, 84, 16],
+        [102, 210, 64, 18],
         "&Undo last jump",
     );
     item(
         0x80,
         JUMP_START,
         WS_TABSTOP | WS_DISABLED,
-        [212, 230, 126, 16],
+        [172, 210, 89, 18],
         "Jump to segment start",
     );
     item(
         0x80,
         IDOK,
         WS_TABSTOP | WS_DISABLED,
-        [196, 252, 84, 16],
+        [267, 210, 57, 18],
         "Jump to end",
     );
     item(
         0x80,
         IDCANCEL,
         WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
-        [286, 252, 52, 16],
+        [330, 210, 40, 18],
         "Cancel",
     );
     words.push(0);
@@ -764,6 +764,7 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
         if let Some(state) = pending.take() {
             SetWindowLongPtrW(hwnd, DIALOG_STATE, Box::into_raw(state) as isize);
         }
+        ui::controls::install(hwnd);
         return 1;
     }
     let state = panel_state(hwnd);

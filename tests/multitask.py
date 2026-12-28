@@ -3,15 +3,13 @@
     python -B tests/multitask.py --exe target/release/astra.exe --out out/multitask
 
 Uses one silent H.264 pattern, distinct player clocks, loopback fixtures and
-new disposable Astra jobs. The only input is a click on the owned Split button.
+new disposable Astra jobs. Ctrl+backslash toggles split view in the owned frame.
 Use --live URL URL to instead check two public Twitch or Kick channel pages
 in the same split view. The live check requests muted playback on those pages.
 """
 
 import argparse
 from contextlib import closing, contextmanager
-import ctypes
-from ctypes import wintypes
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -27,7 +25,7 @@ import time
 import playback
 from counters import WindowsMetrics
 from runner import (
-    Browser, Job, Protocol, Windows, browser_command, debug_port, define,
+    Browser, Job, Protocol, Windows, browser_command, debug_port,
     verify_profile_policy, wait_for,
 )
 
@@ -223,18 +221,7 @@ def panes(clip_url, scenario):
 
 
 def open_split(job, frame):
-    # Match crates/ui/src/layout.rs at the default horizontal toolbar density.
-    user = ctypes.WinDLL("user32")
-    get_rect = define(user, "GetClientRect", [wintypes.HWND, ctypes.POINTER(wintypes.RECT)])
-    get_dpi = define(user, "GetDpiForWindow", [wintypes.HWND], wintypes.UINT)
-    rect = wintypes.RECT()
-    dpi = get_dpi(frame)
-    if not dpi or not get_rect(frame, ctypes.byref(rect)) or rect.right < 790 * dpi / 96:
-        raise RuntimeError("Split button is unavailable at this window width and DPI")
-    x, y = rect.right - round(133 * dpi / 96), round(66 * dpi / 96)
-    for message in (0x201, 0x202):
-        if not job.post_owned(frame, message, int(message == 0x201), (y << 16) | x):
-            raise RuntimeError("Could not click the owned Astra Split button")
+    job.key(frame, 0xDC, (0x11,))  # Ctrl+backslash
 
 
 def split_bounds(job, frame):

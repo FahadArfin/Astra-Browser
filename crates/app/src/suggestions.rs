@@ -1,4 +1,4 @@
-use crate::frame::{motion, popup_address_colors};
+use crate::frame::motion;
 use std::{
     cell::RefCell,
     mem::{size_of, size_of_val},
@@ -6,16 +6,15 @@ use std::{
     rc::{Rc, Weak},
     sync::OnceLock,
 };
+use ui::theme::Theme;
 use windows_sys::{
     core::w,
     Win32::{
-        Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM},
+        Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
         Graphics::{Dwm::*, Gdi::*},
         System::LibraryLoader::GetModuleHandleW,
         UI::{
-            Accessibility::{
-                IsWinEventHookInstalled, NotifyWinEvent, HCF_HIGHCONTRASTON, HIGHCONTRASTW,
-            },
+            Accessibility::{IsWinEventHookInstalled, NotifyWinEvent},
             Controls::WM_MOUSELEAVE,
             HiDpi::GetDpiForWindow,
             Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT},
@@ -24,11 +23,14 @@ use windows_sys::{
     },
 };
 
-const ROW_HEIGHT: i32 = 48;
-const INSET: i32 = 5;
+const ROW_HEIGHT: i32 = 36;
+const INSET: i32 = 4;
+const TEXT_LEADING: i32 = 40;
+const TEXT_TRAILING: i32 = 16;
 const MAX_ROWS: usize = 8;
 
 mod accessibility;
+mod paint;
 
 pub struct Suggestions {
     // The window procedure holds a pointer to this allocation until WM_NCDESTROY.
@@ -49,10 +51,8 @@ impl Default for Suggestions {
 }
 
 impl Suggestions {
-    pub fn set_theme(&mut self, settings: &model::Settings) {
-        let (ink, surface) = ui::address_colors(settings);
-        self.popup.borrow_mut().palette = Palette::new(ink, surface);
-        self.invalidate();
+    pub fn refresh_theme(&mut self) {
+        refresh_theme(&self.popup);
     }
 
     pub fn show(&mut self, hwnd: HWND, edit: HWND, wid: u64, mut items: Vec<(String, String)>) {
@@ -61,7 +61,7 @@ impl Suggestions {
             return;
         }
 
-        let Some(placement) = Placement::for_edit(edit, items.len().min(MAX_ROWS)) else {
+        let Some(placement) = Placement::for_edit(hwnd, edit, items.len().min(MAX_ROWS)) else {
             self.hide();
             return;
         };
@@ -81,7 +81,7 @@ impl Suggestions {
         }
 
         items.truncate(placement.rows);
-        let changed = {
+        let (changed, layout_changed) = {
             let mut popup = self.popup.borrow_mut();
             let changed = popup.edit != edit || popup.items != items;
             if changed {
@@ -90,13 +90,21 @@ impl Suggestions {
                 popup.wid = wid;
                 popup.edit = edit;
             }
-            popup.dpi = placement.dpi;
+            let layout_changed = popup.dpi != placement.dpi
+                || popup.width != placement.width
+                || popup.rtl != placement.rtl;
+            if popup.dpi != placement.dpi {
+                popup.fonts = unsafe { paint::Fonts::for_dpi(placement.dpi) };
+                popup.dpi = placement.dpi;
+            }
             popup.width = placement.width;
-            changed
+            popup.rtl = placement.rtl;
+            (changed, layout_changed)
         };
         unsafe {
             let was_visible = IsWindowVisible(window) != 0;
             if !was_visible {
+                refresh_theme(&self.popup);
                 motion::apply_popup_preference(window);
             }
             if SetWindowPos(
@@ -117,8 +125,10 @@ impl Suggestions {
             } else if changed {
                 notify(window, EVENT_OBJECT_REORDER, 0);
             }
+            if changed || layout_changed {
+                InvalidateRect(window, std::ptr::null(), 0);
+            }
         }
-        self.invalidate();
     }
 
     pub fn hide(&mut self) {
@@ -152,13 +162,6 @@ impl Suggestions {
         Some(url.clone())
     }
 
-    fn invalidate(&self) {
-        let window = self.popup.borrow().window;
-        if !window.is_null() {
-            unsafe { InvalidateRect(window, std::ptr::null(), 0) };
-        }
-    }
-
     fn create(&self, owner: HWND) -> HWND {
         static REGISTERED: OnceLock<bool> = OnceLock::new();
         let name = w!("Astra.NavigationSuggestions");
@@ -177,8 +180,8 @@ impl Suggestions {
                 return null_mut();
             }
 
-            let window = CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOINHERITLAYOUT,
                 name,
                 w!("Address suggestions"),
                 WS_POPUP,
@@ -190,17 +193,7 @@ impl Suggestions {
                 null_mut(),
                 instance,
                 Rc::as_ptr(&self.popup).cast(),
-            );
-            if !window.is_null() {
-                let corners = DWMWCP_ROUNDSMALL;
-                DwmSetWindowAttribute(
-                    window,
-                    DWMWA_WINDOW_CORNER_PREFERENCE as u32,
-                    std::ptr::from_ref(&corners).cast(),
-                    size_of_val(&corners) as u32,
-                );
-            }
-            window
+            )
         }
     }
 }
@@ -227,7 +220,9 @@ struct Popup {
     pressed: Option<usize>,
     dpi: u32,
     width: i32,
-    palette: Palette,
+    rtl: bool,
+    theme: Option<Theme>,
+    fonts: paint::Fonts,
 }
 
 impl Popup {
@@ -309,6 +304,32 @@ fn hide(data: &RefCell<Popup>) {
     }
 }
 
+fn refresh_theme(data: &RefCell<Popup>) {
+    let (window, owner) = {
+        let popup = data.borrow();
+        (popup.window, popup.owner)
+    };
+    if window.is_null() {
+        return;
+    }
+    let theme = Theme::for_window(owner);
+    data.borrow_mut().theme = Some(theme);
+    let corners = if theme.high {
+        DWMWCP_DONOTROUND
+    } else {
+        DWMWCP_ROUNDSMALL
+    };
+    unsafe {
+        DwmSetWindowAttribute(
+            window,
+            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+            std::ptr::from_ref(&corners).cast(),
+            size_of_val(&corners) as u32,
+        );
+        InvalidateRect(window, std::ptr::null(), 0);
+    }
+}
+
 fn notify(window: HWND, event: u32, child: i32) {
     unsafe {
         if IsWinEventHookInstalled(event) != 0 {
@@ -337,16 +358,17 @@ struct Placement {
     height: i32,
     dpi: u32,
     rows: usize,
+    rtl: bool,
 }
 
 impl Placement {
-    fn for_edit(edit: HWND, rows: usize) -> Option<Self> {
+    fn for_edit(owner: HWND, edit: HWND, rows: usize) -> Option<Self> {
         let mut anchor = RECT::default();
         let mut monitor = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        let dpi = unsafe {
+        let (dpi, rtl) = unsafe {
             if GetWindowRect(edit, &mut anchor) == 0
                 || anchor.right <= anchor.left
                 || GetMonitorInfoW(
@@ -356,13 +378,23 @@ impl Placement {
             {
                 return None;
             }
-            GetDpiForWindow(edit).max(96)
+            let styles = GetWindowLongW(owner, GWL_EXSTYLE) | GetWindowLongW(edit, GWL_EXSTYLE);
+            (
+                GetDpiForWindow(edit).max(96),
+                styles as u32 & WS_EX_LAYOUTRTL != 0,
+            )
         };
-        let work = monitor.rcWork;
-        let width = (anchor.right - anchor.left)
-            .clamp(px(230, dpi), px(800, dpi))
+        Self::in_work_area(anchor, monitor.rcWork, dpi, rows, rtl)
+    }
+
+    fn in_work_area(anchor: RECT, work: RECT, dpi: u32, rows: usize, rtl: bool) -> Option<Self> {
+        let leading = px(TEXT_LEADING, dpi);
+        let trailing = px(TEXT_TRAILING, dpi);
+        let width = (anchor.right - anchor.left + leading + trailing)
+            .clamp(px(240, dpi), px(800, dpi))
             .min(work.right - work.left);
-        let gap = px(11, dpi);
+        // The native edit is vertically inset inside the painted address field.
+        let gap = px(12, dpi);
         let inset = px(INSET, dpi);
         let row_height = px(ROW_HEIGHT, dpi);
         let below = (anchor.bottom + gap).max(work.top);
@@ -375,13 +407,19 @@ impl Placement {
             return None;
         }
         let height = 2 * inset + row_height * rows as i32;
+        let x = if rtl {
+            anchor.right + leading - width
+        } else {
+            anchor.left - leading
+        };
         Some(Self {
-            x: anchor.left.clamp(work.left, work.right - width),
+            x: x.clamp(work.left, work.right - width),
             y: if use_above { above - height } else { below },
             width,
             height,
             dpi,
             rows,
+            rtl,
         })
     }
 }
@@ -417,18 +455,14 @@ unsafe extern "system" fn window_proc(
         WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
         WM_ERASEBKGND => 1,
         WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED | WM_DWMCOMPOSITIONCHANGED => {
-            let owner = data.borrow().owner;
-            if let Some((ink, surface)) = popup_address_colors(owner) {
-                data.borrow_mut().palette = Palette::new(ink, surface);
-                InvalidateRect(hwnd, std::ptr::null(), 0);
-            }
+            refresh_theme(data);
             motion::apply_popup_preference(hwnd);
             DefWindowProcW(hwnd, message, wparam, lparam)
         }
         WM_PRINTCLIENT if wparam != 0 => {
             let mut bounds = RECT::default();
             if GetClientRect(hwnd, &mut bounds) != 0 {
-                draw(wparam as HDC, bounds, &data.borrow());
+                paint::draw(wparam as HDC, bounds, &data.borrow());
             }
             0
         }
@@ -438,7 +472,7 @@ unsafe extern "system" fn window_proc(
             if !dc.is_null() {
                 let mut bounds = RECT::default();
                 GetClientRect(hwnd, &mut bounds);
-                draw(dc, bounds, &data.borrow());
+                paint::draw(dc, bounds, &data.borrow());
             }
             EndPaint(hwnd, &paint);
             0
@@ -473,16 +507,17 @@ unsafe extern "system" fn window_proc(
         }
         WM_LBUTTONDOWN => {
             let mut popup = data.borrow_mut();
-            popup.pressed = popup.hit(lparam);
+            let row = popup.hit(lparam);
+            popup.pressed = row;
+            popup.invalidate_row(row);
             0
         }
         WM_LBUTTONUP => {
             let row = {
                 let mut popup = data.borrow_mut();
-                popup
-                    .pressed
-                    .take()
-                    .filter(|&row| popup.hit(lparam) == Some(row))
+                let pressed = popup.pressed.take();
+                popup.invalidate_row(pressed);
+                pressed.filter(|&row| popup.hit(lparam) == Some(row))
             };
             if let Some(row) = row {
                 activate(data, row);
@@ -495,6 +530,7 @@ unsafe extern "system" fn window_proc(
                 let mut popup = data.borrow_mut();
                 popup.window = null_mut();
                 popup.owner = null_mut();
+                popup.theme = None;
                 popup.clear();
             }
             DefWindowProcW(hwnd, message, wparam, lparam)
@@ -503,243 +539,14 @@ unsafe extern "system" fn window_proc(
     }
 }
 
-struct Palette {
-    ink: COLORREF,
-    surface: COLORREF,
-    secondary: COLORREF,
-    border: COLORREF,
-    hover: COLORREF,
-    selection: COLORREF,
-    selection_ink: COLORREF,
-}
-
-impl Default for Palette {
-    fn default() -> Self {
-        Self::new(0x36241b, 0xffffff)
-    }
-}
-
-impl Palette {
-    fn new(ink: COLORREF, surface: COLORREF) -> Self {
-        unsafe {
-            let mut contrast = HIGHCONTRASTW {
-                cbSize: size_of::<HIGHCONTRASTW>() as u32,
-                ..Default::default()
-            };
-            if SystemParametersInfoW(
-                SPI_GETHIGHCONTRAST,
-                contrast.cbSize,
-                std::ptr::from_mut(&mut contrast).cast(),
-                0,
-            ) != 0
-                && contrast.dwFlags & HCF_HIGHCONTRASTON != 0
-            {
-                return Self {
-                    ink: GetSysColor(COLOR_WINDOWTEXT),
-                    surface: GetSysColor(COLOR_WINDOW),
-                    secondary: GetSysColor(COLOR_WINDOWTEXT),
-                    border: GetSysColor(COLOR_WINDOWTEXT),
-                    hover: GetSysColor(COLOR_HIGHLIGHT),
-                    selection: GetSysColor(COLOR_HIGHLIGHT),
-                    selection_ink: GetSysColor(COLOR_HIGHLIGHTTEXT),
-                };
-            }
-        }
-        Self {
-            ink,
-            surface,
-            secondary: mix(ink, surface, 25),
-            border: mix(ink, surface, 76),
-            hover: mix(ink, surface, 93),
-            selection: mix(ink, surface, 84),
-            selection_ink: ink,
-        }
-    }
-}
-
-unsafe fn draw(dc: HDC, mut bounds: RECT, popup: &Popup) {
-    let colors = &popup.palette;
-    let brush = GetStockObject(DC_BRUSH);
-    SetDCBrushColor(dc, colors.border);
-    FillRect(dc, &bounds, brush);
-    bounds.left += 1;
-    bounds.top += 1;
-    bounds.right -= 1;
-    bounds.bottom -= 1;
-    SetDCBrushColor(dc, colors.surface);
-    FillRect(dc, &bounds, brush);
-
-    let d = |value| px(value, popup.dpi);
-    let old_pen = SelectObject(dc, GetStockObject(NULL_PEN));
-    let old_brush = SelectObject(dc, brush);
-    let title_font = font(d(14), FW_SEMIBOLD);
-    let detail_font = font(d(12), FW_NORMAL);
-    let fallback = GetStockObject(DEFAULT_GUI_FONT);
-    let title = if title_font.is_null() {
-        fallback
-    } else {
-        title_font
-    };
-    let detail = if detail_font.is_null() {
-        fallback
-    } else {
-        detail_font
-    };
-    let old_font = SelectObject(dc, title);
-    SetBkMode(dc, TRANSPARENT as i32);
-    let mut utf16 = [0; 4096];
-    for (row, (label, url)) in popup.items.iter().enumerate() {
-        let row_bounds = popup.row_bounds(row);
-        if RectVisible(dc, &row_bounds) == 0 {
-            continue;
-        }
-        let top = row_bounds.top;
-        let selected = popup.selected == Some(row);
-        let hovered = popup.hovered == Some(row);
-        if selected || hovered {
-            SetDCBrushColor(
-                dc,
-                if selected {
-                    colors.selection
-                } else {
-                    colors.hover
-                },
-            );
-            RoundRect(
-                dc,
-                row_bounds.left,
-                top,
-                row_bounds.right,
-                row_bounds.bottom,
-                d(11),
-                d(11),
-            );
-        }
-        let active = selected || hovered;
-        SelectObject(dc, title);
-        SetTextColor(
-            dc,
-            if active {
-                colors.selection_ink
-            } else {
-                colors.ink
-            },
-        );
-        draw_line(
-            dc,
-            label,
-            &mut utf16,
-            d(15),
-            top + d(5),
-            popup.width - d(15),
-            top + d(25),
-        );
-        SelectObject(dc, detail);
-        SetTextColor(
-            dc,
-            if active {
-                colors.selection_ink
-            } else {
-                colors.secondary
-            },
-        );
-        draw_line(
-            dc,
-            row_detail(label, url),
-            &mut utf16,
-            d(15),
-            top + d(25),
-            popup.width - d(15),
-            top + d(43),
-        );
-    }
-    SelectObject(dc, old_font);
-    SelectObject(dc, old_pen);
-    SelectObject(dc, old_brush);
-    if !title_font.is_null() {
-        DeleteObject(title_font);
-    }
-    if !detail_font.is_null() {
-        DeleteObject(detail_font);
-    }
-}
-
-fn row_detail<'a>(label: &str, url: &'a str) -> &'a str {
-    if label.starts_with("Search ") || label.starts_with("Recent search · ") {
-        if let Some((_, address)) = url.split_once("://") {
-            return address.split(['/', '?', '#']).next().unwrap_or(address);
-        }
-    }
-    url
-}
-
-unsafe fn draw_line(
-    dc: HDC,
-    value: &str,
-    text: &mut [u16],
-    left: i32,
-    top: i32,
-    right: i32,
-    bottom: i32,
-) {
-    let mut len = 0;
-    for (unit, slot) in value.encode_utf16().zip(text.iter_mut()) {
-        *slot = unit;
-        len += 1;
-    }
-    if len != 0 && (0xd800..=0xdbff).contains(&text[len - 1]) {
-        len -= 1;
-    }
-    let mut line = RECT {
-        left,
-        top,
-        right,
-        bottom,
-    };
-    DrawTextW(
-        dc,
-        text.as_ptr(),
-        len as i32,
-        &mut line,
-        DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
-    );
-}
-
-unsafe fn font(height: i32, weight: FONT_WEIGHT) -> HFONT {
-    CreateFontW(
-        -height,
-        0,
-        0,
-        0,
-        weight as i32,
-        0,
-        0,
-        0,
-        DEFAULT_CHARSET as u32,
-        OUT_DEFAULT_PRECIS as u32,
-        CLIP_DEFAULT_PRECIS as u32,
-        CLEARTYPE_NATURAL_QUALITY,
-        DEFAULT_PITCH as u32,
-        w!("Segoe UI"),
-    )
-}
-
 fn px(value: i32, dpi: u32) -> i32 {
     (value * dpi.max(96) as i32 + 48) / 96
 }
 
-fn mix(ink: COLORREF, surface: COLORREF, percent: u32) -> COLORREF {
-    let channel = |shift: u32| {
-        let from = (ink >> shift) & 255;
-        let to = (surface >> shift) & 255;
-        ((from * (100 - percent) + to * percent) / 100) << shift
-    };
-    channel(0) | channel(8) | channel(16)
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{row_detail, Popup};
+    use super::{px, Placement, Popup, TEXT_LEADING};
+    use windows_sys::Win32::Foundation::RECT;
 
     #[test]
     fn row_damage_matches_pointer_hit_bounds_at_scaled_dpi() {
@@ -751,8 +558,8 @@ mod tests {
         };
         let first = popup.row_bounds(0);
         let second = popup.row_bounds(1);
-        assert_eq!(first.top, 8);
-        assert_eq!(first.bottom, 80);
+        assert_eq!(first.top, 6);
+        assert_eq!(first.bottom, 60);
         assert_eq!(second.top, first.bottom);
         assert_eq!(popup.hit_point(first.left - 1, first.top), None);
         assert_eq!(popup.hit_point(first.right, first.top), None);
@@ -763,16 +570,46 @@ mod tests {
     }
 
     #[test]
-    fn search_rows_show_the_provider_and_other_rows_show_the_address() {
-        let url = "https://www.bing.com/search?q=history+query";
-        assert_eq!(
-            row_detail("Search Bing · history query", url),
-            "www.bing.com"
-        );
-        assert_eq!(
-            row_detail("Recent search · history query", url),
-            "www.bing.com"
-        );
-        assert_eq!(row_detail("Bookmark · Search page", url), url);
+    fn popup_aligns_its_text_with_the_address_edit_on_either_side() {
+        let dpi = 144;
+        let leading = px(TEXT_LEADING, dpi);
+        let anchor = RECT {
+            left: -1100,
+            top: 100,
+            right: -400,
+            bottom: 130,
+        };
+        let work = RECT {
+            left: -1400,
+            top: 0,
+            right: 0,
+            bottom: 900,
+        };
+        let ltr = Placement::in_work_area(anchor, work, dpi, 8, false).unwrap();
+        let rtl = Placement::in_work_area(anchor, work, dpi, 8, true).unwrap();
+        assert_eq!(ltr.x + leading, anchor.left);
+        assert_eq!(rtl.x + rtl.width - leading, anchor.right);
+        assert!(ltr.y > anchor.bottom);
+        assert_eq!(ltr.rows, 8);
+    }
+
+    #[test]
+    fn placement_limits_whole_rows_and_uses_available_space_above_the_edit() {
+        let anchor = RECT {
+            left: 310,
+            top: 200,
+            right: 370,
+            bottom: 222,
+        };
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 380,
+            bottom: 260,
+        };
+        let popup = Placement::in_work_area(anchor, work, 96, 8, false).unwrap();
+        assert_eq!(popup.x + popup.width, work.right);
+        assert_eq!(popup.y + popup.height, anchor.top - 12);
+        assert_eq!(popup.rows, 5);
     }
 }

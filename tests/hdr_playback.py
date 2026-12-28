@@ -4,7 +4,9 @@
 
 Pass --output-probe with the built hdr_display_sample.exe to measure live
 desktop composition on the selected Windows output. The probe retains only
-five median RGB triplets from the synthetic fixture. Use --expect-output hdr
+five median RGB triplets from each synthetic clip. The SDR check adds a
+BT.709-tagged control that retains the encoded PQ picture samples.
+Use --expect-output hdr
 to require measured HDR headroom. Add --expect-display high to require that
 the WebView2 CSS video-dynamic-range capability independently reports high.
 Use --output-name to select a specific DXGI display from the probe's --list.
@@ -28,6 +30,7 @@ import playback
 
 WIDTH, HEIGHT, FPS = 1280, 720, 30
 PQ_PATCH_NITS = (100, 600)
+PQ_AS_SDR = "pq_as_sdr"
 COLORS = {
     "sdr": ("bt709", "bt709", "bt709"),
     "pq": ("bt2020", "smpte2084", "bt2020nc"),
@@ -67,21 +70,32 @@ def fixture_patches(signal):
     )
 
 
-def generate(ffmpeg, ffprobe, clip, signal, *, display_fixture=False):
+def generate(ffmpeg, ffprobe, clip, signal, *, display_fixture=False, pq_patch_source=None):
     primaries, transfer, matrix = COLORS[signal]
-    # Realtime libaom builds can omit the sequence-header color description
-    # despite writing the MP4 colr atom. Signal the same tuple in both.
     cp, trc, coeff = {"sdr": (1, 1, 1), "pq": (9, 16, 9)}[signal]
     metadata = f"av1_metadata=color_primaries={cp}:transfer_characteristics={trc}:matrix_coefficients={coeff}:color_range=tv"
-    source = f"testsrc2=size={WIDTH}x{HEIGHT}:rate={FPS}:duration=9"
-    patches = ["-vf", fixture_patches(signal)] if display_fixture else []
+    quiet = ["-hide_banner", "-loglevel", "error", "-nostdin"]
+    if pq_patch_source is None:
+        source = f"testsrc2=size={WIDTH}x{HEIGHT}:rate={FPS}:duration=9"
+        patches = ["-vf", fixture_patches(signal)] if display_fixture else []
+        input_args = [
+            "-f", "lavfi", "-i", source, "-an", *patches, "-pix_fmt", "yuv420p10le",
+            "-c:v", "libaom-av1", "-usage", "realtime", "-cpu-used", "8", "-threads", "4",
+            "-row-mt", "1", "-g", str(FPS), "-crf", "36", "-b:v", "0", "-bsf:v", metadata,
+        ]
+    else:
+        # Rewrite only the AV1 sequence color tags. IVF carries the compressed
+        # pictures and timing without the old MP4 container color description.
+        ivf = clip.with_suffix(".ivf")
+        retag = ["-i", str(pq_patch_source), "-map", "0:v:0", "-c:v", "copy", "-bsf:v", metadata]
+        subprocess.run([ffmpeg, *quiet, *retag, "-f", "ivf", ivf], check=True, timeout=15)
+        input_args = ["-i", str(ivf), "-map", "0:v:0", "-c:v", "copy"]
+    # Realtime libaom can omit sequence color tags even with an MP4 colr atom.
+    # Verify the AV1 and any reported container color after packaging.
     args = [
-        "-hide_banner", "-loglevel", "error", "-nostdin", "-f", "lavfi", "-i", source,
-        "-an", *patches, "-pix_fmt", "yuv420p10le",
-        "-c:v", "libaom-av1", "-usage", "realtime",
-        "-cpu-used", "8", "-threads", "4", "-row-mt", "1", "-g", str(FPS), "-crf", "36", "-b:v", "0",
+        *quiet, *input_args,
         "-color_primaries", primaries, "-color_trc", transfer, "-colorspace", matrix,
-        "-color_range", "tv", "-bsf:v", metadata, "-movflags", "+faststart+write_colr",
+        "-color_range", "tv", "-movflags", "+faststart+write_colr",
     ]
     subprocess.run([ffmpeg, *args, clip], check=True, timeout=90)
     expected = {
@@ -156,10 +170,11 @@ def sample_fixture(job, probe):
 
 
 def sample_levels(sample, target):
+    identity = ("output", "adapter_luid", "desktop_rect", "desktop_mode", "desktop_color_space",
+                "rotation", "bits_per_color")
     if sample.get("status") != "sampled" or any(
-        sample.get(field) != target[field] for field in
-        ("output", "desktop_rect", "desktop_mode", "desktop_color_space")
-    ) or sample.get("rotation") != target.get("rotation"):
+        field not in target or sample.get(field) != target[field] for field in identity
+    ):
         return None
     expected = "scRGB-fp16" if target["desktop_mode"] == "hdr" else "sRGB-bgra8"
     values = sample.get("samples", [])
@@ -186,7 +201,8 @@ def assess_output(report, target):
              for signal, run in report["runs"].items()}
     report["output_levels"] = pairs
     report["composition_result"] = "inconclusive"
-    if not all(pairs.values()) or not all(run["decoded_color_playback_passed"] for run in (sdr, pq)):
+    if (not all(pairs[signal] for signal in COLORS)
+            or not all(run["decoded_color_playback_passed"] for run in (sdr, pq))):
         return False
     sdr_css, pq_css = (pairs[signal]["css_white"] for signal in COLORS)
     if not .9 <= pq_css / sdr_css <= 1.1:
@@ -210,7 +226,26 @@ def assess_output(report, target):
         return headroom and matches
     if target["desktop_mode"] == "sdr" and highlight <= reference * 1.10:
         report["composition_result"] = "sdr_playback_observed"
-        return True
+        control = report["runs"].get(PQ_AS_SDR, {})
+        levels = pairs.get(PQ_AS_SDR)
+        if (not levels or not control.get("decoded_color_playback_passed")
+                or not .9 <= levels["css_white"] / pq_css <= 1.1):
+            report["sdr_metadata_control"] = {"status": "unavailable"}
+            return False
+        pq_white, control_white = (
+            (pair["video_white"] - pair["video_black"]) / (pair["css_white"] - pair["css_black"])
+            for pair in (pairs["pq"], levels)
+        )
+        delta = abs(pq_white - control_white)
+        # Require a difference well above one 8-bit sample step.
+        observed = delta >= .05
+        report["sdr_metadata_control"] = {
+            "status": "metadata_response_observed" if observed else "metadata_response_unconfirmed",
+            "pq_highlight_relative_to_css_white": pq_white,
+            "bt709_highlight_relative_to_css_white": control_white,
+            "absolute_difference": delta,
+        }
+        return observed
     return False
 
 
@@ -289,6 +324,11 @@ def verify(args, report):
             report["fixtures"][signal] = generate(
                 args.ffmpeg, args.ffprobe, clip, signal, display_fixture=target is not None)
             clips[signal] = clip
+        if target is not None and target["desktop_mode"] == "sdr":
+            clip = Path(directory) / f"{PQ_AS_SDR}.mp4"
+            report["fixtures"][PQ_AS_SDR] = generate(
+                args.ffmpeg, args.ffprobe, clip, "sdr", pq_patch_source=clips["pq"])
+            clips[PQ_AS_SDR] = clip
         for signal, clip in clips.items():
             result = report["runs"][signal] = {"height": HEIGHT, "samples": [], "passed": False}
             try:
@@ -303,7 +343,7 @@ def verify(args, report):
             except Exception as error:
                 # Transport exceptions can carry the private fixture URL.
                 result["error"] = type(error).__name__
-            assess(result, signal, args.expect_display)
+            assess(result, "sdr" if signal == PQ_AS_SDR else signal, args.expect_display)
 
     sdr, pq = (report["runs"][signal] for signal in COLORS)
     sdr_range, pq_range = (run["display_capabilities"]["video_dynamic_range"] for run in (sdr, pq))
@@ -377,6 +417,8 @@ def main():
     outcome = report["composition_result"] if args.output_probe else "frame format and CSS video capability"
     if outcome == "hdr_headroom_observed" and not report["pq_luminance_response"]["matches_fixture"]:
         outcome = "HDR headroom observed, PQ luminance response unconfirmed"
+    if outcome == "sdr_playback_observed":
+        outcome = f"SDR playback observed, {report['sdr_metadata_control']['status'].replace('_', ' ')}"
     print(f"{'PASS' if report['passed'] else 'INCOMPLETE'} {outcome}. Evidence in {artifact}")
     return int(not report["passed"])
 

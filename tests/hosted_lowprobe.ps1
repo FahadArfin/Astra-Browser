@@ -89,6 +89,7 @@ $candidateLock = $null
 $probeLock = $null
 $failed = $false
 $standard = 'STANDARD medium integrity, default elevation type, Administrators SID absent.'
+$restrictedTokenAccess = 'Verified label and query access to the assigned token as the restricted user.'
 $pass = 'PASS scripted Astra caption, restricted host and runtime process job, zero remaining job processes.'
 $runtimeVersion = $null
 $stage = 'runner provisioning identity'
@@ -185,6 +186,8 @@ try {
     if ($result -ne 0) {
         $diagnostics = @(
             $standard
+            $restrictedTokenAccess
+            'Reapplied the reviewed DACL to the assigned Astra token.'
             'Suspended Astra host token, object labels and job verified.'
             'Observed the scripted Astra caption on the private desktop.'
         )
@@ -212,7 +215,8 @@ try {
         throw 'The fixture did not complete.'
     }
     $versions = @($lines | Where-Object { $_ -cmatch '^Evergreen [0-9]{1,8}(\.[0-9]{1,8}){3}$' })
-    if ($lines -cnotcontains $standard -or $lines -cnotcontains $pass -or $versions.Count -ne 1) {
+    if ($lines -cnotcontains $standard -or $lines -cnotcontains $restrictedTokenAccess -or
+        $lines -cnotcontains $pass -or $versions.Count -ne 1) {
         throw 'The fixture exit code lacks the expected token, runtime and cleanup evidence.'
     }
     $runtimeVersion = $versions[0]
@@ -246,5 +250,6 @@ try {
 
 if ($failed) { throw 'The disposable standard-user fixture did not verify.' }
 Write-Host $standard
+Write-Host $restrictedTokenAccess
 Write-Host $runtimeVersion
 Write-Host $pass

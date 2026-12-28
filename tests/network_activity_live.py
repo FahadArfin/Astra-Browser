@@ -154,7 +154,11 @@ class NetworkActivity(QuickSleep):
         details = self.wait("the native Process details dialog", lambda: self.dialog("Process details"))
         self.isolated.window_thread(self.browser, details)
         try:
-            text = self.static_text(details, "Network service · PID ")
+            control = self.native.find_child(details, None, "Edit", None)
+            require(control, "The inspector did not expose its process report")
+            buffer = ctypes.create_unicode_buffer(4096)
+            self.browser.send(control, WM_GETTEXT, len(buffer), buffer)
+            text = buffer.value
             require(text.splitlines()[:1] == [f"Network service · PID {pid}"],
                     f"The inspector did not open the selected Network service PID {pid}")
             families = re.search(r"TCP established · IPv4 (\d+), IPv6 (\d+)", text)

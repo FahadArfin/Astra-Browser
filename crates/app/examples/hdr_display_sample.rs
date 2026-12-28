@@ -3,7 +3,7 @@ use std::{error::Error, ffi::c_void, time::Instant};
 use windows::{
     core::{Interface, Result as WinResult},
     Win32::{
-        Foundation::{HMODULE, HWND, POINT, RECT},
+        Foundation::{HMODULE, HWND, LUID, POINT, RECT},
         Graphics::{
             Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_UNKNOWN, D3D_DRIVER_TYPE_WARP},
             Direct3D11::*,
@@ -72,10 +72,13 @@ fn run() -> ProbeResult<Value> {
     let pid = pid.parse::<u32>()?;
     let bounds = window_bounds(root, renderer, pid)?;
     let monitor = unsafe { MonitorFromWindow(renderer, MONITOR_DEFAULTTONULL) };
-    let output = outputs
+    let mut matching = outputs
         .iter()
-        .find(|output| output.desc.Monitor == monitor)
-        .ok_or("No matching DXGI output")?;
+        .filter(|output| output.desc.Monitor == monitor);
+    let output = matching.next().ok_or("No matching DXGI output")?;
+    if matching.next().is_some() {
+        return Err("Multiple DXGI outputs match the playback fixture".into());
+    }
     let desktop = output.desc.DesktopCoordinates;
     if bounds.left < desktop.left
         || bounds.top < desktop.top
@@ -90,8 +93,10 @@ fn run() -> ProbeResult<Value> {
         return Err("Window geometry or desktop configuration changed while sampling".into());
     }
     let current = unsafe { output.output.cast::<IDXGIOutput6>()?.GetDesc1()? };
-    if current.ColorSpace != output.desc.ColorSpace || current.Rotation != output.desc.Rotation {
-        return Err("Output color space or rotation changed while sampling".into());
+    if !same_output(&output.desc, &current)
+        || unsafe { MonitorFromWindow(renderer, MONITOR_DEFAULTTONULL) } != monitor
+    {
+        return Err("Output identity or color mode changed while sampling".into());
     }
     report["capture_format"] = json!(captured.0);
     report["samples"] = json!(captured.1);
@@ -124,8 +129,29 @@ fn window_bounds(root: HWND, renderer: HWND, expected_pid: u32) -> ProbeResult<R
 
 struct Output {
     adapter: IDXGIAdapter1,
+    adapter_luid: LUID,
     output: IDXGIOutput,
     desc: DXGI_OUTPUT_DESC1,
+}
+
+fn same_output(before: &DXGI_OUTPUT_DESC1, current: &DXGI_OUTPUT_DESC1) -> bool {
+    current.AttachedToDesktop.as_bool()
+        && current.Monitor == before.Monitor
+        && current.DeviceName == before.DeviceName
+        && current.DesktopCoordinates == before.DesktopCoordinates
+        && current.Rotation == before.Rotation
+        && current.ColorSpace == before.ColorSpace
+        && current.BitsPerColor == before.BitsPerColor
+}
+
+fn capture_mode(space: DXGI_COLOR_SPACE_TYPE) -> Option<(&'static str, DXGI_FORMAT)> {
+    match space {
+        DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 => Some(("hdr", DXGI_FORMAT_R16G16B16A16_FLOAT)),
+        DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 | DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P2020 => {
+            Some(("sdr", DXGI_FORMAT_B8G8R8A8_UNORM))
+        }
+        _ => None,
+    }
 }
 
 fn outputs(factory: &IDXGIFactory1) -> WinResult<Vec<Output>> {
@@ -136,6 +162,7 @@ fn outputs(factory: &IDXGIFactory1) -> WinResult<Vec<Output>> {
             Err(error) if error.code() == DXGI_ERROR_NOT_FOUND => break,
             Err(error) => return Err(error),
         };
+        let adapter_luid = unsafe { adapter.GetDesc1()? }.AdapterLuid;
         for output_index in 0..32 {
             let output = match unsafe { adapter.EnumOutputs(output_index) } {
                 Ok(output) => output,
@@ -146,6 +173,7 @@ fn outputs(factory: &IDXGIFactory1) -> WinResult<Vec<Output>> {
                 if desc.AttachedToDesktop.as_bool() {
                     found.push(Output {
                         adapter: adapter.clone(),
+                        adapter_luid,
                         output,
                         desc,
                     });
@@ -160,16 +188,11 @@ impl Output {
     fn describe(&self) -> Value {
         let desc = &self.desc;
         let bounds = desc.DesktopCoordinates;
-        let mode = match desc.ColorSpace {
-            DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 => "hdr",
-            DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 | DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P2020 => {
-                "sdr"
-            }
-            _ => "unavailable",
-        };
+        let mode = capture_mode(desc.ColorSpace).map_or("unavailable", |(mode, _)| mode);
         let name_end = desc.DeviceName.iter().position(|&c| c == 0).unwrap_or(32);
         json!({
             "output": String::from_utf16_lossy(&desc.DeviceName[..name_end]),
+            "adapter_luid": [self.adapter_luid.HighPart, self.adapter_luid.LowPart],
             "desktop_mode": mode,
             "desktop_color_space": desc.ColorSpace.0,
             "rotation": desc.Rotation.0,
@@ -179,13 +202,10 @@ impl Output {
     }
 
     fn sample(&self, root: HWND, bounds: RECT) -> ProbeResult<(&'static str, PatchSamples)> {
+        let (mode, format) = capture_mode(self.desc.ColorSpace)
+            .ok_or("Desktop color space has no qualified capture format")?;
+        let hdr = mode == "hdr";
         let (device, context) = d3d11_device(&self.adapter, D3D_DRIVER_TYPE_UNKNOWN)?;
-        let hdr = self.desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
-        let format = if hdr {
-            DXGI_FORMAT_R16G16B16A16_FLOAT
-        } else {
-            DXGI_FORMAT_B8G8R8A8_UNORM
-        };
         let output = self.output.cast::<IDXGIOutput5>()?;
         // BGRA is the required fallback for DuplicateOutput1. Reject it below
         // for HDR measurements, since it cannot retain over-range values.

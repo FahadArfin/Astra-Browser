@@ -111,7 +111,7 @@ pub(super) fn show(app: &mut App, wid: u64, hwnd: HWND) -> Result<bool, String> 
             .map(|source| format!("Open saved source page · {}", source.address)),
     );
     labels.push(FORGET.to_owned());
-    match dialog::pick(hwnd, TITLE, &labels) {
+    match dialog::choose(hwnd, TITLE, &labels) {
         None => Ok(true),
         Some(0) => Ok(false),
         Some(index) if index == labels.len() - 1 => {

@@ -43,6 +43,7 @@ impl App {
         if matches!(tool, Tool::Extensions(EntryPoint::Manager)) && !self.extensions {
             extension_ui::disabled(
                 hwnd,
+                window,
                 &self.state.inventory,
                 post(),
                 open_in_profile_tab(window),

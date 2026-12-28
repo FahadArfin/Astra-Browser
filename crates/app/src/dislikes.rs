@@ -4,26 +4,15 @@ mod provider;
 
 pub(super) use model::youtube::{video_id, VideoId};
 
+use crate::wizard::task_page::TaskPage;
 use std::{
     cell::RefCell,
-    mem::size_of,
-    ptr::null_mut,
     sync::mpsc::{self, Receiver, TryRecvError},
     thread,
     time::{Duration, Instant},
 };
 use ui::dialog;
-use windows_sys::{
-    core::w,
-    Win32::{
-        Foundation::HWND,
-        UI::Controls::{
-            TaskDialogIndirect, TASKDIALOGCONFIG, TASKDIALOG_BUTTON, TDCBF_CLOSE_BUTTON,
-            TDF_ALLOW_DIALOG_CANCELLATION, TDF_POSITION_RELATIVE_TO_WINDOW,
-        },
-        UI::WindowsAndMessaging::IDCLOSE,
-    },
-};
+use windows_sys::Win32::{Foundation::HWND, UI::WindowsAndMessaging::IDCLOSE};
 
 const TITLE: &str = "Return YouTube Dislike";
 const PROJECT: &str = "https://www.returnyoutubedislike.com/";
@@ -327,12 +316,9 @@ impl App {
     }
 }
 
-fn wide(value: &str) -> Vec<u16> {
-    value.encode_utf16().chain([0]).collect()
-}
-
 // Only an explicit visit action opens the project page.
 fn show_result(owner: HWND, video: &str, reply: Reply, cached_age: Option<Duration>) -> bool {
+    const VISIT_PROJECT: i32 = 100;
     let counts = match reply {
         Ok(EstimateOutcome::Available(counts)) => counts,
         Ok(EstimateOutcome::NoEstimate) => {
@@ -365,32 +351,24 @@ fn show_result(owner: HWND, video: &str, reply: Reply, cached_age: Option<Durati
             share % 10
         ));
     }
-    let heading_wide = wide(&heading);
-    let detail_wide = wide(&detail);
-    let project = TASKDIALOG_BUTTON {
-        nButtonID: 100,
-        pszButtonText: w!("Visit returnyoutubedislike.com"),
+    let page = TaskPage {
+        title: TITLE,
+        instruction: &heading,
+        content: &detail,
+        buttons: &[
+            (VISIT_PROJECT, "Visit returnyoutubedislike.com"),
+            (IDCLOSE, "Close"),
+        ],
+        default_button: Some(IDCLOSE),
+        hide_cancel: true,
+        ..Default::default()
     };
-    let config = TASKDIALOGCONFIG {
-        cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
-        hwndParent: owner,
-        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW,
-        dwCommonButtons: TDCBF_CLOSE_BUTTON,
-        pszWindowTitle: w!("Return YouTube Dislike"),
-        pszMainInstruction: heading_wide.as_ptr(),
-        pszContent: detail_wide.as_ptr(),
-        cButtons: 1,
-        pButtons: &project,
-        nDefaultButton: IDCLOSE,
-        ..TASKDIALOGCONFIG::default()
-    };
-    let mut selected = IDCLOSE;
-    let status = unsafe { TaskDialogIndirect(&config, &mut selected, null_mut(), null_mut()) };
-    if status < 0 {
-        let message = format!("{heading}\n\n{detail}\n\nOpen {PROJECT} in a new Astra tab?");
-        dialog::confirm(owner, TITLE, &message)
-    } else {
-        selected == project.nButtonID
+    match page.show(owner) {
+        Some(button) => button == VISIT_PROJECT,
+        None => {
+            let message = format!("{heading}\n\n{detail}\n\nOpen {PROJECT} in a new Astra tab?");
+            dialog::confirm(owner, TITLE, &message)
+        }
     }
 }
 

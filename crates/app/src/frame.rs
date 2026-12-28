@@ -9,6 +9,7 @@ pub(crate) mod keyboard;
 pub(crate) mod motion;
 mod preview;
 mod resize;
+mod split_hint;
 mod transitions;
 mod wheel;
 
@@ -178,7 +179,7 @@ pub fn register() -> Result<(), String> {
             lpszClassName: NOTICE_CLASS,
             ..Default::default()
         };
-        for definition in [class, notice, preview::class()] {
+        for definition in [class, notice, preview::class(), split_hint::class()] {
             if RegisterClassExW(&definition) == 0 {
                 let err = io::Error::last_os_error();
                 if err.raw_os_error() != Some(ERROR_CLASS_ALREADY_EXISTS as i32) {
@@ -308,6 +309,8 @@ struct Snapshot {
     // tabs need complete records in the window passed to native callbacks.
     tab_order: Rc<[TabPosition]>,
     displayed_indices: Rc<[usize]>,
+    // The active tab can still have a partner beyond a paginated strip.
+    overflow_peer: bool,
     geometry: (i32, i32, u32, bool),
     layout: Rc<ui::Layout>,
 }
@@ -437,6 +440,10 @@ impl Snapshot {
         Self {
             window: chrome_window,
             settings: chrome_settings,
+            overflow_peer: displayed_indices.len() < window.tabs.len()
+                && window
+                    .visible_tabs()
+                    .any(|tab| tab.id != window.active && model::navigation::allowed(&tab.url)),
             site_muted_tabs,
             tab_order,
             displayed_indices,
@@ -745,12 +752,6 @@ fn host(hwnd: HWND) -> Option<Rc<Host>> {
     HOSTS.with(|hosts| hosts.borrow().get(&hwnd).cloned())
 }
 
-pub(super) fn popup_address_colors(hwnd: HWND) -> Option<(u32, u32)> {
-    let state = host(hwnd)?;
-    let view = state.view.borrow();
-    Some(ui::address_colors(&view.as_ref()?.settings))
-}
-
 pub struct Frame {
     pub hwnd: HWND,
     pub edit: HWND,
@@ -1009,7 +1010,11 @@ impl Frame {
                 }
             }
             let theme_changed = self.host.refresh_theme.replace(false)
-                || prev.is_none_or(|v| v.settings.theme != s.theme || v.settings.mica != s.mica);
+                || prev.is_none_or(|v| {
+                    v.settings.theme != s.theme
+                        || v.settings.mica != s.mica
+                        || v.settings.accent != s.accent
+                });
             if theme_changed {
                 self.apply_theme(s);
             }
@@ -1045,7 +1050,10 @@ impl Frame {
             self.host.view.replace(Some(view.clone()));
             let caption_height = view.layout.controls[0].0.bottom;
             if theme_changed
-                || prev.is_none_or(|old| old.layout.controls[0].0.bottom != caption_height)
+                || prev.is_none_or(|old| {
+                    old.layout.controls[0].0.bottom != caption_height
+                        || old.settings.vertical != s.vertical
+                })
             {
                 self.apply_backdrop(s, caption_height);
             }
@@ -1126,7 +1134,9 @@ impl Frame {
     }
 
     unsafe fn apply_theme(&self, settings: &Settings) {
-        let dark = i32::from(ui::dark(settings));
+        let theme = ui::theme::Theme::from_settings(settings, self.host.private);
+        theme.register(self.hwnd);
+        let dark = i32::from(theme.dark);
         DwmSetWindowAttribute(
             self.hwnd,
             DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
@@ -1134,7 +1144,7 @@ impl Frame {
             size_of::<i32>() as u32,
         );
         self.apply_window_corners();
-        self.host.colors.set(ui::address_colors(settings));
+        self.host.colors.set((theme.text, theme.field));
         InvalidateRect(self.edit, null(), 1);
         let notice = self.host.notice.get();
         if !notice.is_null() {
@@ -1153,8 +1163,11 @@ impl Frame {
         };
         // Expose the backing material only after both DWM calls succeed.
         // Windows supplies its own material fallback when transparency is disabled.
+        // Vertical mode puts the address edit in the first row. Keep that
+        // row opaque instead of extending glass under a native child HWND.
+        let title_height = if settings.vertical { 0 } else { caption_height };
         let margins = MARGINS {
-            cyTopHeight: caption_height,
+            cyTopHeight: title_height,
             ..Default::default()
         };
         if settings.mica
@@ -1163,7 +1176,7 @@ impl Frame {
             && set_backdrop(DWMSBT_MAINWINDOW)
             && DwmExtendFrameIntoClientArea(self.hwnd, &margins) >= 0
         {
-            self.host.backdrop_height.set(caption_height);
+            self.host.backdrop_height.set(title_height);
         } else {
             set_backdrop(DWMSBT_NONE);
             if self.host.backdrop_height.replace(0) != 0 {
@@ -1432,6 +1445,7 @@ impl Frame {
 
 impl Drop for Frame {
     fn drop(&mut self) {
+        ui::theme::Theme::forget(self.hwnd);
         HOSTS.with(|hosts| hosts.borrow_mut().remove(&self.hwnd));
         unsafe {
             // Retire timers, drag state and borrowed pane handles before
@@ -1788,6 +1802,7 @@ fn control_label(action: Action, view: &Snapshot) -> Option<&'static str> {
         Action::Stop => "Stop loading",
         Action::Home => "Home",
         Action::Bookmarks => "Bookmarks",
+        Action::Import => "Import from Chrome or Edge",
         Action::Bookmark => "Bookmark this page",
         Action::Menu => "Astra menu",
         Action::Downloads => "Downloads",
@@ -2050,6 +2065,7 @@ fn insertion_index(view: &Snapshot, dragged: u64, p: POINT) -> usize {
 
 enum TabDropTarget {
     Detach,
+    Split { on_left: bool },
     Window(HWND, Rc<Snapshot>, Option<POINT>),
 }
 
@@ -2057,6 +2073,7 @@ unsafe fn tab_drop_target(
     hwnd: HWND,
     src: &Host,
     source_view: &Snapshot,
+    dragged: u64,
     mut p: POINT,
 ) -> Option<TabDropTarget> {
     if ClientToScreen(hwnd, &mut p) == 0 {
@@ -2081,6 +2098,21 @@ unsafe fn tab_drop_target(
         || caption::button(view.layout.frame_hit(p.x, p.y))
     {
         return None;
+    }
+    // Only a tab captured by this frame may split it. A drag on the
+    // empty part of the title row stays with Windows for normal Snap.
+    if dest == hwnd {
+        if let Some(on_left) = split_hint::side(&view.layout, view.geometry.2, p) {
+            let w = &view.window;
+            if w.split_peer(dragged).is_some()
+                || (w.active == dragged
+                    && view.overflow_peer
+                    && w.active_tab()
+                        .is_some_and(|tab| model::navigation::allowed(&tab.url)))
+            {
+                return Some(TabDropTarget::Split { on_left });
+            }
+        }
     }
     let strip_pos = in_tab_strip(&view.layout, p).then_some(p);
     (dest != hwnd || strip_pos.is_some()).then_some(TabDropTarget::Window(dest, view, strip_pos))
@@ -2122,6 +2154,7 @@ unsafe fn update_tab_drop_marker(next: Option<TabDropMarker>) {
 }
 
 unsafe fn clear_tab_drop_marker(hwnd: HWND) {
+    split_hint::hide(hwnd);
     if TAB_DROP_MARKER
         .with(Cell::get)
         .is_some_and(|m| m.source == hwnd || m.destination == hwnd)
@@ -2140,9 +2173,14 @@ unsafe fn cancel_tab_drag(hwnd: HWND, state: &Host) {
 }
 
 unsafe fn tab_drag_feedback(hwnd: HWND, src: &Host, view: &Snapshot, id: u64, p: POINT) {
-    let target = tab_drop_target(hwnd, src, view, p);
+    let target = tab_drop_target(hwnd, src, view, id, p);
     if GetCapture() != hwnd {
         return;
+    }
+    if let Some(TabDropTarget::Split { on_left }) = &target {
+        split_hint::show(hwnd, &view.layout, view.geometry.2, *on_left);
+    } else {
+        split_hint::hide(hwnd);
     }
     let marker = match &target {
         Some(TabDropTarget::Window(destination, target, Some(p))) => view
@@ -2169,7 +2207,13 @@ unsafe fn tab_drag_feedback(hwnd: HWND, src: &Host, view: &Snapshot, id: u64, p:
 
 unsafe fn drop_tab(hwnd: HWND, src: &Host, view: &Snapshot, id: u64, p: POINT) {
     let wid = view.window.id;
-    match tab_drop_target(hwnd, src, view, p) {
+    match tab_drop_target(hwnd, src, view, id, p) {
+        Some(TabDropTarget::Split { on_left }) => queue(Msg::SplitDrop {
+            wid,
+            dragged: id,
+            active: view.window.active,
+            on_left,
+        }),
         Some(TabDropTarget::Detach) => queue(Msg::Drag(wid, id, 0, 0)),
         Some(TabDropTarget::Window(dest, target, strip_pos)) => {
             let index =
@@ -2231,14 +2275,24 @@ unsafe fn hover(hwnd: HWND, state: &Host, view: &Snapshot, next: Option<Action>)
 }
 
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // UxTheme can draw the legacy border and caption over our tab strip
+    // without sending WM_NCPAINT (including on activation and title updates).
+    // This procedure belongs only to the browser frame. Leave standard
+    // dialogs, the native system menu and DWM hit testing alone.
+    const WM_NCUAHDRAWCAPTION: u32 = 0x00ae;
+    const WM_NCUAHDRAWFRAME: u32 = 0x00af;
+    if matches!(msg, WM_NCUAHDRAWCAPTION | WM_NCUAHDRAWFRAME) {
+        return 0;
+    }
     if matches!(msg, WM_NCCALCSIZE | WM_NCPAINT | WM_NCACTIVATE | WM_PRINT)
         && GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_CAPTION == WS_CAPTION
     {
         match msg {
             WM_NCCALCSIZE if lp != 0 => return caption::calculate(hwnd, wp, lp),
             WM_NCPAINT => return 0,
-            // Keep native activation state without repainting a second caption.
-            WM_NCACTIVATE => return DefWindowProcW(hwnd, msg, wp, -1),
+            // This window owns all caption painting while restored. Permit
+            // activation and deactivation without a native non-client pass.
+            WM_NCACTIVATE if IsIconic(hwnd) == 0 => return 1,
             // PrintWindow can request its own nonclient pass.
             WM_PRINT => return DefWindowProcW(hwnd, msg, wp, lp & !(PRF_NONCLIENT as LPARAM)),
             _ => {}

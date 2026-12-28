@@ -1,3 +1,5 @@
+mod backdrop;
+
 use super::{home, icons, px, rect, Layout};
 use model::{Action, Settings, Tab, Window};
 use std::{
@@ -83,22 +85,22 @@ fn resolve_dark(s: &Settings, high: bool) -> bool {
 }
 
 #[derive(Clone, Copy)]
-struct Palette {
-    dark: bool,
-    high: bool,
-    tray: u32,
-    surface: u32,
-    field: u32,
-    ink: u32,
-    sub: u32,
-    edge: u32,
-    accent: u32,
-    hover: u32,
-    hover_text: u32,
+pub(crate) struct Palette {
+    pub(crate) dark: bool,
+    pub(crate) high: bool,
+    pub(crate) tray: u32,
+    pub(crate) surface: u32,
+    pub(crate) field: u32,
+    pub(crate) ink: u32,
+    pub(crate) sub: u32,
+    pub(crate) edge: u32,
+    pub(crate) accent: u32,
+    pub(crate) hover: u32,
+    pub(crate) hover_text: u32,
 }
 
 impl Palette {
-    fn new(s: &Settings, private: bool, high: bool) -> Self {
+    pub(crate) fn new(s: &Settings, private: bool, high: bool) -> Self {
         let dark = resolve_dark(s, high);
         if high {
             let system = |index| rgb(unsafe { GetSysColor(index) });
@@ -302,10 +304,16 @@ impl ChromeState<'_> {
         p: Palette,
         dpi: u32,
     ) -> impl Iterator<Item = (RECT, i32, u32)> + Clone {
-        let edge = blend(p.edge, p.sub, (self.hover_level)(Action::FocusAddress));
+        let hover = (self.hover_level)(Action::FocusAddress);
+        let edge = blend(p.edge, p.sub, 38 * hover / 100);
         let focus = self.focus_level;
-        let focused_width = px(2, dpi).max(1);
-        let width = if focus == 0 { 1 } else { focused_width };
+        let idle_width = px(1, dpi).max(1);
+        let focused_width = px(2, dpi).max(idle_width);
+        let width = if focus == 0 {
+            idle_width
+        } else {
+            focused_width
+        };
         let accent = if p.high && p.accent == p.field {
             p.ink
         } else {
@@ -314,10 +322,19 @@ impl ChromeState<'_> {
         // Fade the extra stroke pixels through the field color. Both renderers
         // retain the native shape and widths at the transition endpoints.
         [
-            Some((r, 18, blend(edge, accent, focus))),
-            (focused_width > 1 && (1..100).contains(&focus))
-                .then(|| (inset(r, 1, 1), 17, blend(p.field, accent, focus))),
-            Some((inset(r, width, width), 17, p.field)),
+            Some((r, 8, blend(edge, accent, focus))),
+            (focused_width > idle_width && (1..100).contains(&focus)).then(|| {
+                (
+                    inset(r, idle_width, idle_width),
+                    7,
+                    blend(p.field, accent, focus),
+                )
+            }),
+            Some((
+                inset(r, width, width),
+                if focus == 0 { 7 } else { 6 },
+                p.field,
+            )),
         ]
         .into_iter()
         .flatten()
@@ -559,7 +576,7 @@ mod accelerated {
             };
             let (target, brush) = (&surface.target, &surface.brush);
             let tiles = address_tiles(area, target.GetMaximumBitmapSize())?;
-            let divider = rect(bar.left, bar.bottom - 1, bar.right, bar.bottom);
+            let divider = rect(bar.left, bar.bottom - px(1, dpi), bar.right, bar.bottom);
             let mut submitted = false;
             for tile in tiles {
                 if RectVisible(dc, &tile) == 0 {
@@ -625,6 +642,7 @@ mod accelerated {
 /// can recreate it in Performance mode.
 pub fn release_paint_cache() {
     accelerated::release();
+    icons::release_glyph_cache();
 }
 
 fn address_area(layout: &Layout, dirty: RECT) -> Option<RECT> {
@@ -708,14 +726,15 @@ struct PaintResources {
     fonts: [OnceCell<HFONT>; 5],
     text: RefCell<[u16; 512]>,
     buffer_dc: OnceCell<HDC>,
+    glyphs: icons::GlyphPainter,
 }
 
 impl PaintResources {
     fn font(&self, face: Face, dpi: u32) -> HFONT {
         let (size, weight, family) = match face {
-            Face::Body => (13, 400, w!("Segoe UI")),
-            Face::Strong => (13, 600, w!("Segoe UI Semibold")),
-            Face::Small => (11, 600, w!("Segoe UI Semibold")),
+            Face::Body => (14, 400, w!("Segoe UI")),
+            Face::Strong => (14, 600, w!("Segoe UI")),
+            Face::Small => (12, 600, w!("Segoe UI")),
             Face::Icon => (16, 400, w!("Segoe Fluent Icons")),
             Face::Mini => (12, 400, w!("Segoe Fluent Icons")),
         };
@@ -866,6 +885,17 @@ impl<'a> Canvas<'a> {
         }
     }
     fn glyph(&self, r: RECT, symbol: &str, color: u32, small: bool) {
+        if !overlaps(r, self.dirty) {
+            return;
+        }
+        let side = self.d(if small { 12 } else { 16 });
+        if unsafe {
+            self.resources
+                .glyphs
+                .draw(self.dc, symbol, r, side, rgb(color))
+        } {
+            return;
+        }
         self.label(
             r,
             symbol,
@@ -873,6 +903,36 @@ impl<'a> Canvas<'a> {
             color,
             true,
         );
+    }
+
+    fn focus_ring(&self, bounds: RECT) {
+        let p = self.colors;
+        let margin = self.d(1);
+        let mut r = inset(bounds, margin, margin);
+        unsafe {
+            let pen = SelectObject(self.dc, GetStockObject(DC_PEN));
+            let brush = SelectObject(self.dc, GetStockObject(HOLLOW_BRUSH));
+            for stroke in 0..self.d(2) {
+                if r.left >= r.right || r.top >= r.bottom {
+                    break;
+                }
+                let color = if !p.high {
+                    p.accent
+                } else if stroke == 0 {
+                    p.ink
+                } else {
+                    p.field
+                };
+                let diameter = 2 * (self.d(6) - stroke);
+                SetDCPenColor(self.dc, rgb(color));
+                RoundRect(
+                    self.dc, r.left, r.top, r.right, r.bottom, diameter, diameter,
+                );
+                r = inset(r, 1, 1);
+            }
+            SelectObject(self.dc, brush);
+            SelectObject(self.dc, pen);
+        }
     }
 
     fn dormancy_mark(&self, r: RECT, state: TabDormancy, fg: u32, bg: u32) {
@@ -957,20 +1017,16 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    fn tab_background(&self, id: u64, w: &Window, horizontal: bool, hot: u32) -> u32 {
+    fn tab_background(&self, id: u64, w: &Window, hot: u32) -> u32 {
         let p = self.colors;
         if id == w.active {
             if p.high {
                 p.hover
-            } else if horizontal {
-                p.surface
-            } else if p.dark {
-                blend(p.surface, p.accent, 12 + 7 * hot / 100)
             } else {
-                p.field
+                blend(p.surface, p.accent, 8 + 6 * hot / 100)
             }
         } else {
-            let base = if Some(id) == w.split {
+            let base = if !p.high && Some(id) == w.split {
                 blend(p.tray, p.accent, 5)
             } else {
                 p.tray
@@ -989,27 +1045,48 @@ impl<'a> Canvas<'a> {
     ) {
         let p = self.colors;
         let d = |n| self.d(n);
-        let (w, hover, hover_level) = (state.window, state.hover, state.hover_level);
+        let (w, hover_level) = (state.window, state.hover_level);
         let active = tab.id == w.active;
         let split = Some(tab.id) == w.split;
-        let hot = hover == Some(Action::Select(tab.id)) || hover == Some(Action::Close(tab.id));
-        let highlighted = (hot && !active) || (p.high && active);
         let hot_level =
             (hover_level(Action::Select(tab.id)) + hover_level(Action::Close(tab.id))).min(100);
-        let bg = self.tab_background(tab.id, w, horizontal, hot_level);
+        let bg = self.tab_background(tab.id, w, hot_level);
+        let highlighted = p.high && (active || hot_level != 0);
         let fg = if highlighted {
             p.hover_text
-        } else if active || split {
-            p.ink
         } else {
-            p.sub
+            blend(
+                if active || split { p.ink } else { p.sub },
+                p.hover_text,
+                hot_level,
+            )
         };
-        if active && horizontal {
-            // A single continuous surface joins the selected tab and the toolbar.
-            self.rounded(r, 10, bg);
-            self.fill(rect(r.left, r.bottom - d(11), r.right, r.bottom), bg);
-        } else if hot_level != 0 || active || split {
-            self.rounded(inset(r, 0, i32::from(horizontal) * d(2)), 8, bg);
+        if (active && !p.high) || split {
+            let edge = if p.high {
+                fg
+            } else if active {
+                blend(p.edge, p.accent, 31)
+            } else {
+                p.edge
+            };
+            self.rounded(r, 8, edge);
+            self.rounded(inset(r, d(1), d(1)), 7, bg);
+        } else if hot_level != 0 || active {
+            self.rounded(r, 8, bg);
+        }
+        if active {
+            let mark = if horizontal {
+                rect(
+                    r.left + d(8),
+                    r.top + d(1),
+                    (r.left + d(25)).min(r.right - d(8)),
+                    r.top + d(3),
+                )
+            } else {
+                let y = (r.top + r.bottom) / 2;
+                rect(r.left + d(2), y - d(7), r.left + d(4), y + d(7))
+            };
+            self.fill(mark, if p.high { fg } else { p.accent });
         }
         let compact = r.right - r.left < d(88);
         if let Some(group) = tab
@@ -1021,48 +1098,56 @@ impl<'a> Canvas<'a> {
             } else {
                 u32::from_str_radix(group.color.trim_start_matches('#'), 16).unwrap_or(p.accent)
             };
-            self.rounded(
-                rect(r.left + d(7), r.bottom - d(2), r.right - d(7), r.bottom),
-                1,
+            self.fill(
+                rect(
+                    r.left + d(8),
+                    r.bottom - d(3),
+                    r.right - d(8),
+                    r.bottom - d(1),
+                ),
                 color,
             );
             if let Some(c) = chip {
-                let fill = if p.high {
-                    bg
+                let level = hover_level(Action::ToggleGroup(group.id));
+                let (fill, ink) = if p.high {
+                    if level != 0 {
+                        (p.hover, p.hover_text)
+                    } else {
+                        (bg, fg)
+                    }
                 } else {
-                    blend(
-                        bg,
-                        color,
-                        19 + 16 * hover_level(Action::ToggleGroup(group.id)) / 100,
+                    (
+                        blend(bg, color, 19 + 16 * level / 100),
+                        blend(fg, p.hover_text, level),
                     )
                 };
-                self.rounded(c, 5, fill);
+                self.rounded(c, 6, fill);
                 let arrow = if group.collapsed {
                     "\u{e76c}"
                 } else {
                     "\u{e70d}"
                 };
-                let mid = c.left + d(11);
-                self.glyph(rect(c.left, c.top, mid + d(11), c.bottom), arrow, fg, true);
+                let glyph_right = c.left + d(24);
+                self.glyph(rect(c.left, c.top, glyph_right, c.bottom), arrow, ink, true);
                 self.label(
-                    rect(mid + d(9), c.top, c.right - d(4), c.bottom),
+                    rect(glyph_right, c.top, c.right - d(4), c.bottom),
                     &group.name,
                     Face::Small,
-                    fg,
+                    ink,
                     false,
                 );
             }
-        } else if !active && hot_level == 0 && !compact && r.top > 0 && r.left > d(48) {
+        } else if horizontal && !active && !split && hot_level == 0 && !compact {
             self.fill(
-                rect(r.right - 1, r.top + d(8), r.right, r.bottom - d(8)),
+                rect(r.right - d(1), r.top + d(8), r.right, r.bottom - d(8)),
                 p.edge,
             );
         }
-        let mut left = chip.map_or(r.left + d(5), |c| c.right + d(2));
-        let mut right = r.right - d(6);
+        let mut left = chip.map_or(r.left + d(8), |c| c.right + d(3));
+        let mut right = r.right - d(8);
         let show_close = !tab.pinned && !compact;
         if show_close {
-            right -= d(24);
+            right = r.right - d(32);
         }
         let dormancy = TabDormancy::of(tab);
         let cue_ink = if highlighted { fg } else { p.ink };
@@ -1155,7 +1240,7 @@ impl<'a> Canvas<'a> {
             || available >= d(54)
             || ((attention || tab.pinned) && available >= d(28))
         {
-            let bounds = rect(left, r.top, (left + d(24)).min(right), r.bottom);
+            let bounds = rect(left, r.top, (left + d(20)).min(right), r.bottom);
             if let Some(state) = dormancy {
                 self.dormancy_mark(bounds, state, cue_ink, bg);
             } else if !icon(bounds) {
@@ -1173,7 +1258,7 @@ impl<'a> Canvas<'a> {
                     cue_ink,
                 );
             }
-            left += d(28);
+            left += d(24);
         }
         if let Some(state) = dormancy {
             if let Some(label_left) = dormancy_label_left(left, right, self.dpi) {
@@ -1246,11 +1331,7 @@ impl<'a> Canvas<'a> {
         let wide = r.right - r.left >= d(86);
         let mut label = "";
         let mut mini = false;
-        let amount = if action == Action::Split && w.split.is_some() {
-            100
-        } else {
-            (state.hover_level)(action)
-        };
+        let amount = (state.hover_level)(action);
         let mut color = blend(p.ink, p.hover_text, amount);
         let icon = match action {
             Action::Back => "\u{e72b}",
@@ -1260,7 +1341,6 @@ impl<'a> Canvas<'a> {
             Action::Stop => "\u{e711}",
             Action::Downloads => "\u{e896}",
             Action::Menu => "\u{e712}",
-            Action::Split => "",
             Action::Bookmark => "\u{e734}",
             Action::Bookmarks => "\u{e728}",
             Action::Extensions => "\u{ea86}",
@@ -1343,15 +1423,7 @@ impl<'a> Canvas<'a> {
         if amount != 0 || private_workspace {
             self.rounded(r, if mini { 5 } else { 7 }, background);
         }
-        if action == Action::Split {
-            let x = (r.left + r.right) / 2;
-            let y = (r.top + r.bottom) / 2;
-            let outline = rect(x - d(8), y - d(7), x + d(8), y + d(7));
-            self.rounded(outline, 3, color);
-            let stroke = d(1).max(1);
-            self.rounded(inset(outline, stroke, stroke), 2, background);
-            self.fill(rect(x, outline.top, x + stroke, outline.bottom), color);
-        } else if label.is_empty() {
+        if label.is_empty() {
             self.glyph(r, icon, color, mini);
         } else {
             self.glyph(
@@ -1462,7 +1534,7 @@ impl<'a> Canvas<'a> {
         // between two independently invalidated controls.
         let visible =
             |r| overlaps(r, self.dirty) && (!sparse || unsafe { RectVisible(self.dc, &r) != 0 });
-        let divider = rect(bar.left, bar.bottom - 1, bar.right, bar.bottom);
+        let divider = rect(bar.left, bar.bottom - self.d(1), bar.right, bar.bottom);
         let mut gdi_address = false;
         if let Some(area) = address_ready {
             self.fill_outside(bar, area, p.surface);
@@ -1482,7 +1554,7 @@ impl<'a> Canvas<'a> {
         }
         if bar.left > 0 {
             self.fill(
-                rect(bar.left - 1, bar.top, bar.left, l.content.bottom),
+                rect(bar.left - self.d(1), bar.top, bar.left, l.content.bottom),
                 p.edge,
             );
         }
@@ -1522,7 +1594,7 @@ impl<'a> Canvas<'a> {
                     let base = match a {
                         Action::Close(id) => {
                             let hot = (hover_level(Action::Select(id)) + hover_level(a)).min(100);
-                            self.tab_background(id, w, bar.left == 0, hot)
+                            self.tab_background(id, w, hot)
                         }
                         Action::SiteInfo | Action::Bookmark if overlaps(r, l.omnibox) => p.field,
                         _ if overlaps(r, bar) => p.surface,
@@ -1818,6 +1890,7 @@ pub unsafe fn paint(
             fonts: Default::default(),
             text: RefCell::new([0; 512]),
             buffer_dc: OnceCell::new(),
+            glyphs: icons::GlyphPainter::new(),
         };
         let chrome = ChromeState {
             window: w,
@@ -1868,34 +1941,38 @@ pub unsafe fn paint(
                     home::paint(
                         dc,
                         &home::layout(r, dpi),
-                        p.dark,
+                        &crate::theme::Theme::from_palette(p),
                         hover.as_ref(),
                         private,
-                        s.accent,
                     );
                 }
             }
             if let Some(r) = tab_drop_marker.filter(|r| overlaps(*r, dirty)) {
                 canvas.fill(r, if p.high { p.ink } else { p.accent });
             }
-            if let Some(mut r) = control_focus.filter(|r| overlaps(*r, dirty)) {
-                let margin = canvas.d(1);
-                InflateRect(&mut r, -margin, -margin);
-                let width = canvas.d(2);
-                SetDCBrushColor(dc, rgb(if p.high { p.ink } else { p.accent }));
-                for stroke in 0..width {
-                    // Two system colors keep the ring distinct on selected,
-                    // hovered and resting control surfaces.
-                    if p.high && stroke == width / 2 {
-                        SetDCBrushColor(dc, rgb(p.field));
-                    }
-                    FrameRect(dc, &r, GetStockObject(DC_BRUSH));
-                    InflateRect(&mut r, -1, -1);
-                }
+            if let Some(r) = control_focus.filter(|r| overlaps(*r, dirty)) {
+                canvas.focus_ring(r);
             }
             Some(gdi_address)
         };
-        for region in regions {
+        for mut region in regions {
+            // The horizontal title band is the only area extended into
+            // glass. Resolve alpha uniformly across the grip, tabs and
+            // controls. Keep the address box on its existing GDI/D2D path.
+            if !p.high && region.top < backdrop_height {
+                let title = RECT {
+                    bottom: backdrop_height.min(region.bottom),
+                    ..region
+                };
+                if backdrop::present(target, title, &resources, p.tray, |dc, tile| {
+                    draw(dc, tile, Layer::Chrome, None).is_some()
+                }) {
+                    region.top = title.bottom;
+                    if region.top >= region.bottom || RectVisible(target, &region) == 0 {
+                        continue;
+                    }
+                }
+            }
             let part = layer(region, l, w, p);
             // A divider or an exposed strip awaiting WebView resize needs
             // just one clipped fill. Keep the home page and overlays on the
@@ -1952,32 +2029,20 @@ pub unsafe fn paint(
                 address_stats.set(stats);
             }
         }
-        let mut backdrop = l.caption_backdrop;
-        backdrop.bottom = backdrop.bottom.min(backdrop_height);
-        if !p.high && pixels(backdrop) > 0 && RectVisible(target, &backdrop) != 0 {
-            // Clear the unused drag grip on the window DC. Its paint clip and
-            // zero-valued pixels let DWM supply the backdrop within the grip.
-            PatBlt(
-                target,
-                backdrop.left,
-                backdrop.top,
-                backdrop.right - backdrop.left,
-                backdrop.bottom - backdrop.top,
-                BLACKNESS,
-            );
-        }
     }
     EndPaint(hwnd, &ps);
 }
 
 #[test]
-fn split_button_paints_foreground_and_fill_at_the_same_hover_level() {
+fn toolbar_button_fades_between_resting_and_hovered_fill() {
     let bounds = rect(0, 0, 34, 34);
     let resources = PaintResources {
         fonts: Default::default(),
         text: RefCell::new([0; 512]),
         buffer_dc: OnceCell::new(),
+        glyphs: icons::GlyphPainter::new(),
     };
+    let window = Window::default();
     let muted = HashSet::new();
     for theme in ["dark", "light"] {
         let settings = Settings {
@@ -1985,54 +2050,37 @@ fn split_button_paints_foreground_and_fill_at_the_same_hover_level() {
             ..Settings::default()
         };
         let colors = Palette::new(&settings, false, false);
-        let cases = [
-            (None, false, 0, 0),
-            (None, true, 25, 25),
-            (None, true, 70, 70),
-            (None, true, 100, 100),
-            (None, false, 70, 70),
-            (None, false, 25, 25),
-            (None, false, 0, 0),
-            (Some(2), false, 0, 100),
-        ];
+        let levels = [0, 25, 70, 100, 70, 25, 0];
         let actual = unsafe {
             let dc = CreateCompatibleDC(null_mut());
             assert!(!dc.is_null());
             let bitmap = CreateBitmap(bounds.right, bounds.bottom, 1, 32, null_mut());
             let original = SelectObject(dc, bitmap);
             assert!(!original.is_null());
-            let samples = cases.map(|(split, hot, amount, _)| {
-                let window = Window {
-                    split,
-                    ..Window::default()
-                };
+            let samples = levels.map(|amount| {
                 let state = ChromeState {
                     window: &window,
                     site_muted_tabs: &muted,
-                    hover: hot.then_some(Action::Split),
+                    hover: (amount == 100).then_some(Action::Menu),
                     hover_level: &|_| amount,
                     private: false,
                     focus_level: 0,
                 };
                 let canvas = Canvas::new(dc, 96, colors, &resources, bounds).unwrap();
                 canvas.fill(bounds, colors.surface);
-                canvas.button(bounds, Action::Split, colors.surface, &state, 0);
-                // The split mark uses a solid center stroke and a background clear of the icon.
-                (GetPixel(dc, 17, 17), GetPixel(dc, 5, 17))
+                canvas.button(bounds, Action::Menu, colors.surface, &state, 0);
+                GetPixel(dc, 5, 17)
             });
             SelectObject(dc, original);
             DeleteObject(bitmap);
             DeleteDC(dc);
             samples
         };
-        for ((split, hot, amount, expected), (ink, fill)) in cases.into_iter().zip(actual) {
+        for (amount, fill) in levels.into_iter().zip(actual) {
             assert_eq!(
-                (ink, fill),
-                (
-                    rgb(blend(colors.ink, colors.hover_text, expected)),
-                    rgb(blend(colors.surface, colors.hover, expected)),
-                ),
-                "{theme} with split {split:?}, hover {hot}, level {amount}"
+                fill,
+                rgb(blend(colors.surface, colors.hover, amount)),
+                "{theme} at hover level {amount}"
             );
         }
     }
@@ -2073,6 +2121,7 @@ fn contrast_chrome_paints_windows_system_colors() {
         fonts: Default::default(),
         text: RefCell::new([0; 512]),
         buffer_dc: OnceCell::new(),
+        glyphs: icons::GlyphPainter::new(),
     };
     // Select only the contrast branch here. It still reads the actual
     // GetSysColor values and uses the normal GDI chrome and caption painters.
@@ -2095,6 +2144,12 @@ fn contrast_chrome_paints_windows_system_colors() {
             active.left + 12,
             active.bottom - 3,
             COLOR_HIGHLIGHT,
+        ),
+        (
+            "selected tab indicator",
+            active.left + 15,
+            active.top + 2,
+            COLOR_HIGHLIGHTTEXT,
         ),
         (
             "address outline",

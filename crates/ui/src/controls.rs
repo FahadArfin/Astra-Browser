@@ -1,0 +1,405 @@
+//! Shared styling for Astra's native Win32 dialogs.
+
+mod button;
+mod field;
+
+use crate::{px, theme::Theme};
+use std::{
+    mem::size_of,
+    ptr::{null, null_mut},
+};
+use windows_sys::{
+    core::w,
+    Win32::{
+        Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM},
+        Graphics::{
+            Dwm::{
+                DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR,
+                DWMWA_COLOR_DEFAULT, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
+                DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT, DWMWCP_ROUND,
+            },
+            Gdi::*,
+        },
+        UI::{
+            Controls::{
+                EnableThemeDialogTexture, SetWindowTheme, ETDT_DISABLE, NMHDR, NM_CUSTOMDRAW,
+            },
+            HiDpi::GetDpiForWindow,
+            Input::KeyboardAndMouse::IsWindowEnabled,
+            Shell::{DefSubclassProc, GetWindowSubclass, RemoveWindowSubclass, SetWindowSubclass},
+            WindowsAndMessaging::*,
+        },
+    },
+};
+
+const SUBCLASS: usize = 0;
+
+/// Styles the dialog and its existing children using the owner's Astra theme.
+///
+/// # Safety
+/// Call on the dialog's UI thread during `WM_INITDIALOG`, after initializing
+/// the native controls. The dialog and native controls must belong to that thread.
+pub unsafe fn install(dialog: HWND) {
+    if dialog_state(dialog).is_some() {
+        return;
+    }
+    let theme = Theme::for_window(dialog);
+    let Some(colors) = DialogColors::new(theme) else {
+        return;
+    };
+    if !theme.high {
+        EnableThemeDialogTexture(dialog, ETDT_DISABLE);
+    }
+    let reference = Box::into_raw(Box::new(colors));
+    if SetWindowSubclass(dialog, Some(dialog_proc), SUBCLASS, reference as usize) == 0 {
+        drop(Box::from_raw(reference));
+        return;
+    }
+    apply_theme(dialog, theme);
+}
+
+/// Gives a native static label the dialog's muted foreground color.
+///
+/// # Safety
+/// Call on the UI thread that owns the live label.
+pub unsafe fn set_muted(label: HWND) {
+    if !label.is_null() {
+        SetWindowSubclass(label, Some(muted_proc), SUBCLASS, 0);
+        InvalidateRect(label, null(), 0);
+    }
+}
+
+unsafe extern "system" fn muted_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    id: usize,
+    _: usize,
+) -> LRESULT {
+    if msg == WM_NCDESTROY {
+        RemoveWindowSubclass(hwnd, Some(muted_proc), id);
+    }
+    DefSubclassProc(hwnd, msg, wp, lp)
+}
+
+struct Brush(HBRUSH);
+
+impl Brush {
+    fn new(color: COLORREF) -> Option<Self> {
+        let brush = unsafe { CreateSolidBrush(color) };
+        (!brush.is_null()).then(|| Self(brush))
+    }
+}
+
+impl Drop for Brush {
+    fn drop(&mut self) {
+        unsafe { DeleteObject(self.0) };
+    }
+}
+
+struct DialogColors {
+    theme: Theme,
+    surface: Brush,
+    field: Brush,
+}
+
+impl DialogColors {
+    fn new(theme: Theme) -> Option<Self> {
+        Some(Self {
+            theme,
+            surface: Brush::new(theme.surface)?,
+            field: Brush::new(theme.field)?,
+        })
+    }
+}
+
+unsafe fn dialog_state(dialog: HWND) -> Option<*mut DialogColors> {
+    let mut data = 0;
+    (GetWindowSubclass(dialog, Some(dialog_proc), SUBCLASS, &mut data) != 0)
+        .then_some(data as *mut DialogColors)
+}
+
+unsafe fn apptheme(dialog: HWND) -> Option<Theme> {
+    dialog_state(dialog).map(|state| (*state).theme)
+}
+
+unsafe fn apply_theme(dialog: HWND, theme: Theme) {
+    set_dwm(
+        dialog,
+        DWMWA_USE_IMMERSIVE_DARK_MODE,
+        u32::from(theme.dark && !theme.high),
+    );
+    let native = |color| {
+        if theme.high {
+            DWMWA_COLOR_DEFAULT
+        } else {
+            color
+        }
+    };
+    set_dwm(dialog, DWMWA_CAPTION_COLOR, native(theme.tray));
+    set_dwm(dialog, DWMWA_TEXT_COLOR, native(theme.text));
+    set_dwm(dialog, DWMWA_BORDER_COLOR, native(theme.edge));
+    let corner = if theme.high {
+        DWMWCP_DEFAULT
+    } else {
+        DWMWCP_ROUND
+    };
+    set_dwm(dialog, DWMWA_WINDOW_CORNER_PREFERENCE, corner);
+
+    EnumChildWindows(dialog, Some(style_child), dialog as LPARAM);
+    RedrawWindow(
+        dialog,
+        null(),
+        null_mut(),
+        RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN,
+    );
+}
+
+// Keep the DWM caption and system buttons native. Unsupported attributes are
+// safely ignored by older Windows versions.
+unsafe fn set_dwm<T>(dialog: HWND, attribute: i32, value: T) {
+    DwmSetWindowAttribute(
+        dialog,
+        attribute as u32,
+        (&value as *const T).cast(),
+        size_of::<T>() as u32,
+    );
+}
+
+unsafe extern "system" fn style_child(hwnd: HWND, context: LPARAM) -> i32 {
+    let dialog = context as HWND;
+    let Some(theme) = apptheme(dialog) else {
+        return 0;
+    };
+    match class(hwnd) {
+        ControlClass::Edit | ControlClass::List => {
+            set_control_theme(hwnd, theme);
+            field::install_border(hwnd, dialog);
+        }
+        ControlClass::Combo => field::install_combo(hwnd, dialog, theme),
+        _ => {}
+    }
+    1
+}
+
+unsafe fn set_control_theme(hwnd: HWND, theme: Theme) {
+    // Theme association is per HWND. Native scrollbars remain functional even
+    // on Windows versions that do not provide the dark control class.
+    let name = if theme.high {
+        null()
+    } else if theme.dark {
+        w!("DarkMode_Explorer")
+    } else {
+        w!("Explorer")
+    };
+    SetWindowTheme(hwnd, name, null());
+}
+
+unsafe extern "system" fn dialog_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    id: usize,
+    data: usize,
+) -> LRESULT {
+    let state = data as *mut DialogColors;
+    let theme = (*state).theme;
+    match msg {
+        WM_NCDESTROY => {
+            RemoveWindowSubclass(hwnd, Some(dialog_proc), id);
+            let result = DefSubclassProc(hwnd, msg, wp, lp);
+            drop(Box::from_raw(state));
+            return result;
+        }
+        WM_THEMECHANGED | WM_SYSCOLORCHANGE | WM_SETTINGCHANGE => {
+            let result = DefSubclassProc(hwnd, msg, wp, lp);
+            let Some(state) = dialog_state(hwnd) else {
+                return result;
+            };
+            let theme = Theme::for_window(hwnd);
+            if let Some(colors) = DialogColors::new(theme) {
+                *state = colors;
+                apply_theme(hwnd, theme);
+            }
+            return result;
+        }
+        WM_ERASEBKGND if !theme.high => {
+            let mut rect = RECT::default();
+            if GetClientRect(hwnd, &mut rect) != 0 {
+                FillRect(wp as HDC, &rect, (*state).surface.0);
+                return 1;
+            }
+        }
+        WM_CTLCOLORDLG | WM_CTLCOLORBTN | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX
+        | WM_CTLCOLORSTATIC
+            if !theme.high =>
+        {
+            return control_color(&*state, msg, wp as HDC, lp as HWND) as LRESULT;
+        }
+        WM_NOTIFY if !theme.high && lp != 0 => {
+            let header = &*(lp as *const NMHDR);
+            if header.code == NM_CUSTOMDRAW && class(header.hwndFrom) == ControlClass::Button {
+                if let Some(result) = button::custom_draw(theme, header.hwndFrom, lp) {
+                    return result;
+                }
+            }
+        }
+        WM_COMMAND if !theme.high && lp != 0 => {
+            let notification = ((wp >> 16) & 0xffff) as u32;
+            let child = lp as HWND;
+            if matches!(
+                notification,
+                CBN_DROPDOWN | CBN_CLOSEUP | CBN_SELCHANGE | CBN_SELENDCANCEL
+            ) && class(child) == ControlClass::Combo
+            {
+                InvalidateRect(child, null(), 0);
+            }
+        }
+        _ => {}
+    }
+    DefSubclassProc(hwnd, msg, wp, lp)
+}
+
+unsafe fn control_color(state: &DialogColors, message: u32, dc: HDC, child: HWND) -> HBRUSH {
+    let readonly_edit = message == WM_CTLCOLORSTATIC && class(child) == ControlClass::Edit;
+    let bordered = readonly_edit && field::has_border(child);
+    let list = message == WM_CTLCOLORLISTBOX;
+    let borderless_owner_draw = list
+        && GetWindowLongW(child, GWL_STYLE) as u32
+            & (LBS_OWNERDRAWFIXED | LBS_OWNERDRAWVARIABLE) as u32
+            != 0
+        && !field::has_border(child);
+    let use_field = message == WM_CTLCOLOREDIT || (list && !borderless_owner_draw) || bordered;
+    let (brush, background) = if use_field {
+        (state.field.0, state.theme.field)
+    } else {
+        (state.surface.0, state.theme.surface)
+    };
+    let mut marker = 0;
+    let muted = !child.is_null()
+        && (IsWindowEnabled(child) == 0
+            || GetWindowSubclass(child, Some(muted_proc), SUBCLASS, &mut marker) != 0);
+    let text = if muted {
+        state.theme.muted
+    } else {
+        state.theme.text
+    };
+    SetTextColor(dc, text);
+    SetBkColor(dc, background);
+    // Edits must repaint behind changing text. A static label shares the dialog surface.
+    SetBkMode(
+        dc,
+        if use_field || readonly_edit {
+            OPAQUE
+        } else {
+            TRANSPARENT
+        } as i32,
+    );
+    brush
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ControlClass {
+    Button,
+    Combo,
+    Edit,
+    List,
+    Other,
+}
+
+unsafe fn class(hwnd: HWND) -> ControlClass {
+    let mut name = [0u16; 24];
+    let len = GetClassNameW(hwnd, name.as_mut_ptr(), name.len() as i32);
+    let name = &name[..len.max(0) as usize];
+    let is = |expected: &[u8]| {
+        name.len() == expected.len()
+            && name
+                .iter()
+                .zip(expected)
+                .all(|(&unit, &byte)| unit <= 0x7f && (unit as u8).eq_ignore_ascii_case(&byte))
+    };
+    if is(b"Button") {
+        ControlClass::Button
+    } else if is(b"ComboBox") {
+        ControlClass::Combo
+    } else if is(b"Edit") {
+        ControlClass::Edit
+    } else if is(b"ListBox") || is(b"ComboLBox") {
+        ControlClass::List
+    } else {
+        ControlClass::Other
+    }
+}
+
+unsafe fn dpi(hwnd: HWND) -> u32 {
+    match GetDpiForWindow(hwnd) {
+        0 => 96,
+        dpi => dpi,
+    }
+}
+
+fn inset(mut rect: RECT, x: i32, y: i32) -> RECT {
+    rect.left += x;
+    rect.top += y;
+    rect.right -= x;
+    rect.bottom -= y;
+    rect
+}
+
+fn mix(a: COLORREF, b: COLORREF, amount: u32) -> COLORREF {
+    let channel = |shift: u32| {
+        let from = (a >> shift) & 255;
+        let to = (b >> shift) & 255;
+        ((from * (100 - amount) + to * amount + 50) / 100) << shift
+    };
+    channel(0) | channel(8) | channel(16)
+}
+
+unsafe fn fill(dc: HDC, rect: &RECT, color: COLORREF) {
+    let brush = GetStockObject(DC_BRUSH);
+    SelectObject(dc, brush);
+    SetDCBrushColor(dc, color);
+    FillRect(dc, rect, brush);
+}
+
+unsafe fn rounded(dc: HDC, rect: RECT, color: COLORREF, radius: i32) {
+    if rect.right <= rect.left || rect.bottom <= rect.top {
+        return;
+    }
+    SelectObject(dc, GetStockObject(DC_BRUSH));
+    SelectObject(dc, GetStockObject(NULL_PEN));
+    SetDCBrushColor(dc, color);
+    let diameter = (radius * 2)
+        .min(rect.right - rect.left)
+        .min(rect.bottom - rect.top);
+    RoundRect(
+        dc,
+        rect.left,
+        rect.top,
+        rect.right,
+        rect.bottom,
+        diameter,
+        diameter,
+    );
+}
+
+unsafe fn rounded_border(
+    dc: HDC,
+    rect: RECT,
+    dpi: u32,
+    background: COLORREF,
+    edge: COLORREF,
+    radius: i32,
+) {
+    let width = px(1, dpi).max(1);
+    let radius = px(radius, dpi).max(1);
+    rounded(dc, rect, edge, radius);
+    rounded(
+        dc,
+        inset(rect, width, width),
+        background,
+        (radius - width).max(1),
+    );
+}

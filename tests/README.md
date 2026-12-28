@@ -17,6 +17,27 @@ $py = '.\.local\automation\Scripts\python.exe'
 
 The round-trip test can use an existing Chrome for Testing binary specified by an absolute `ASTRA_TEST_CHROMIUM` path. It loads the unpacked companion in a disposable source profile. Use Playwright Chromium or a developer-controlled Chrome for Testing binary.
 
+## Native interface review
+
+The Windows desktop workflow accepts `focus=interface` on the current build. It checks the integrated caption, menus, gesture controls, DPI, color contrast and motion in separate Windows guests. Captures stay inside the guests.
+
+Use a fresh output directory. The two commands below create disposable profiles and use a separate Windows desktop. Neither command sends input to other applications.
+
+```powershell
+python -B tests/surfaces_live.py --exe target/release/astra.exe --out out/review
+python -B tests/caption_paint_live.py --exe target/release/astra.exe --out out/caption
+```
+
+The first check captures the actual welcome screen, new tab, menu, Tools submenu, Extensions, Bookmarks, Downloads, all six Settings pages and About. Review the light and dark captures for spacing, text clipping, and contrast. Captured pixels alone are not an interaction test.
+
+The caption check samples the selected tab at startup, after navigation and restore, during and after a menu, and while the owner is disabled by a Bookmarks dialog and after it returns. It runs without pointer motion. Use `--visible-display` only on an unattended desktop for a separate compositor check. The capture guard requires the test app to remain visible and unobstructed. A blocked capture is inconclusive.
+
+```powershell
+python -B tests/isolated_checks.py --exe target/release/astra.exe --out out/gestures --seconds 38 titlebar tabs_live sidebar_live appearance_live
+```
+
+This checks the native caption controls, drag-to-split on both edges, Escape cancellation, reordering, tear-off, menu and keyboard alternatives, sidebar persistence, theme changes and resize behavior.
+
 ## Short feature checks
 
 The native tools check stays on loopback unless you pass `--live-translation`. That flag sends the fixed English greeting “Hello” to MyMemory and checks for a Spanish translation. It never submits fixture selection text. The screen sharing check changes the policy in the disposable profile and returns it to Ask without initiating capture.
@@ -56,7 +77,7 @@ The default Edge job verifies three regular tabs and two selected preferences in
 
 Enable `verify_display` for high contrast, motion and display scaling. Enable `verify_desktop_extras` for cross-process drag and drop, Japanese input, NVDA, a temporary URL handler and a synthetic login on a loopback page. Each extra runs in a separate guest. The candidate submits the synthetic login with trusted input, accepts the WebView2 Save prompt and checks for matching autofill after a broker restart. The fixture turns saving off, verifies the existing login still works, removes saved passwords and checks that both fields stay empty after another restart. These checks must stay on the disposable runners. A missing system feature or a fixture that never reaches the intended interaction leaves that outcome unverified.
 
-## Native WebRust2 MSE playback in Astra 0.1.20
+## Native WebRust2 MSE playback in Astra 0.1.21
 
 Install the [matching MSE release](https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.8) beside the exact Astra executable. Use only public content in this experimental, unsandboxed host. Run the two network checks separately and use fresh output directories. A private desktop isolates window input. It leaves the real graphics and media paths active.
 

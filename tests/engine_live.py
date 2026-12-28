@@ -189,7 +189,7 @@ class EngineLive(TaskActions):
         detail = self.wait("the ranked process details", lambda: self.dialog("Process details"))
         heading = f"{leader[2]} · PID {leader[3]}\r\n"
         control = None
-        while control := self.native.find_child(detail, control, "Static", None):
+        while control := self.native.find_child(detail, control, "Edit", None):
             text = ctypes.create_unicode_buffer(8192)
             self.browser.send(control, smoke.WM_GETTEXT, len(text), text)
             if text.value.startswith(heading):

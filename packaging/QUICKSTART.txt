@@ -1,9 +1,16 @@
-Astra Browser 0.1.20 for Windows x64
+Astra Browser 0.1.21 for Windows x64
 Unsigned local evaluation build. See KNOWN_LIMITATIONS.md before use.
 
 Astra uses the Microsoft Edge WebView2 Evergreen Runtime. If it is missing,
 install the Evergreen Runtime for Windows from Microsoft, then launch Astra.
 https://developer.microsoft.com/microsoft-edge/webview2/
+
+Side by side
+
+Open two web pages in one window. Drag a tab to the left or right edge
+of the page, then release when its outline appears. Esc cancels a drag.
+Use Ctrl+\ or Menu > View > Split view to return to one pane. Dragging
+the space beside the tabs still moves the whole window with Windows Snap.
 
 Windows setup
 
@@ -72,7 +79,7 @@ WebRust2 MSE is an experimental player for public test videos. The regular
 launch runs with your Windows user permissions. Use public links and keep
 accounts and confidential URLs out of either launch mode.
 
-Use WebRust2 MSE 0.1.8 with Astra 0.1.20. Verify the MSE ZIP before extracting
+Use WebRust2 MSE 0.1.8 with Astra 0.1.21. Verify the MSE ZIP before extracting
 it. In x64 PowerShell 7.3 or later, run its installer with -AstraDirectory
 set to the folder containing astra.exe on your local drive. If you upgraded
 an existing installation, close Astra and the Servo player, then move its

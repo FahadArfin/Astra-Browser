@@ -124,34 +124,41 @@ struct Dialog {
 }
 
 fn show(owner: HWND, selected: (String, usize)) {
-    let mut t = Template::new("Translate text", 344, 268);
+    let mut t = Template::with_point_size("Translate text", 344, 262, 10);
     let combo = WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32;
     let field = WS_TABSTOP | WS_VSCROLL | (ES_MULTILINE | ES_AUTOVSCROLL) as u32;
-    t.add(0x82, 201, 0, 0, [12, 9, 130, 11], "&From");
-    t.add(0x85, FROM as u16, combo, 0, [12, 22, 128, 160], "");
-    t.add(0x80, SWAP as u16, WS_TABSTOP, 0, [146, 21, 52, 16], "S&wap");
-    t.add(0x82, 202, 0, 0, [204, 9, 126, 11], "&To");
-    t.add(0x85, TO as u16, combo, 0, [204, 22, 128, 160], "");
-    t.add(0x82, 203, 0, 0, [12, 45, 168, 11], "Te&xt to translate");
+    t.add(0x82, 201, 0, 0, [12, 10, 128, 11], "&From");
+    t.add(0x85, FROM as u16, combo, 0, [12, 23, 128, 160], "");
+    t.add(0x80, SWAP as u16, WS_TABSTOP, 0, [146, 23, 52, 18], "S&wap");
+    t.add(0x82, 202, 0, 0, [204, 10, 128, 11], "&To");
+    t.add(0x85, TO as u16, combo, 0, [204, 23, 128, 160], "");
+    t.add(0x82, 203, 0, 0, [12, 48, 168, 11], "Te&xt to translate");
     t.add(
         0x81,
         SOURCE as u16,
         field | ES_WANTRETURN as u32,
         WS_EX_CLIENTEDGE,
-        [12, 58, 320, 54],
+        [12, 61, 320, 52],
         "",
     );
     // Keep the edit adjacent to its label in dialog order for the native
     // accessibility provider. The byte counter is separate status text.
-    t.add(0x82, BYTE_COUNT as u16, 2, 0, [190, 45, 142, 11], "");
-    t.add(0x82,NOTICE as u16,0,0,[12,119,320,26],"Translate sends the text above and your language choices to MyMemory. Leave out passwords and personal information.");
-    t.add(0x82, 204, 0, 0, [12, 151, 320, 12], "Trans&lation");
+    t.add(0x82, BYTE_COUNT as u16, 2, 0, [190, 48, 142, 11], "");
+    t.add(
+        0x82,
+        NOTICE as u16,
+        0,
+        0,
+        [12, 119, 320, 25],
+        "Translate sends the text above and your language choices to MyMemory. Leave out passwords and personal information.",
+    );
+    t.add(0x82, 204, 0, 0, [12, 150, 320, 11], "Trans&lation");
     t.add(
         0x81,
         RESULT as u16,
         field | ES_READONLY as u32,
         WS_EX_CLIENTEDGE,
-        [12, 164, 320, 68],
+        [12, 163, 320, 65],
         "",
     );
     t.add(
@@ -159,7 +166,7 @@ fn show(owner: HWND, selected: (String, usize)) {
         IDOK as u16,
         WS_TABSTOP,
         0,
-        [186, 241, 82, 17],
+        [186, 234, 82, 18],
         "T&ranslate",
     );
     t.add(
@@ -167,7 +174,7 @@ fn show(owner: HWND, selected: (String, usize)) {
         IDCANCEL as u16,
         WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
         0,
-        [274, 241, 58, 17],
+        [274, 234, 58, 18],
         "Close",
     );
     let state = Dialog {
@@ -263,6 +270,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         SendDlgItemMessageW(hwnd, SOURCE, EM_LIMITTEXT, 4096, 0);
         set(hwnd, SOURCE, text);
         set(hwnd, BYTE_COUNT, &format!("{} / 500 bytes", text.len()));
+        ui::controls::install(hwnd);
         return 1;
     }
     let Some(state) = (GetWindowLongPtrW(hwnd, STATE) as *const Dialog).as_ref() else {

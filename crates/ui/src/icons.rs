@@ -1,5 +1,8 @@
-//! In-memory WebView2 favicons. No network requests, disk cache, or long-lived
-//! GDI handles. Only decoded pixels survive a call to set.
+//! Native chrome glyphs and in-memory WebView2 favicons.
+//! No network requests, disk cache, or long-lived GDI handles.
+mod glyphs;
+
+pub(crate) use glyphs::{release_glyph_cache, GlyphPainter};
 use png::{ColorType, Decoder, Limits, Transformations};
 use std::{
     collections::{HashMap, VecDeque},

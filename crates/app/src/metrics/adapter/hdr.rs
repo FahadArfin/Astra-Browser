@@ -318,7 +318,7 @@ impl Target {
         };
         // The newer query is optional. Legacy Advanced Color can still be reported
         // while the reason HDR-specific state is unavailable remains visible.
-        if let Err(legacy_error) = self.append_legacy_color(hdr_error, line) {
+        if let Err(legacy_error) = self.append_legacy_color(hdr_error, desktop_signal, line) {
             line.push_str("Windows HDR state unavailable");
             append_color_query_error(hdr_error, line);
             if legacy_error != hdr_error {
@@ -407,6 +407,7 @@ impl Target {
     fn append_legacy_color(
         &self,
         hdr_error: WIN32_ERROR,
+        desktop_signal: Option<Signal>,
         line: &mut String,
     ) -> Result<(), WIN32_ERROR> {
         let mut legacy = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO {
@@ -441,6 +442,11 @@ impl Target {
         if flags & LIMITED_BY_POLICY != 0 {
             line.push_str(" • advanced color disabled by policy");
         }
+        let active = flags & ADVANCED_COLOR_ACTIVE != 0;
+        line.push_str(legacy_dxgi_consistency(active, desktop_signal));
+        if active && matches!(desktop_signal, Some(Signal::Hdr(_))) {
+            self.append_sdr_white(line);
+        }
         Ok(())
     }
 }
@@ -463,6 +469,14 @@ fn dxgi_consistency(mode: i32, active: bool, signal: Option<Signal>) -> &'static
         (ACTIVE_MODE_HDR, true, Some(Signal::Sdr(_)))
         | (0, false, Some(Signal::Hdr(_)))
         | (1, true, Some(Signal::Hdr(_))) => " • Windows mode differs from DXGI desktop transfer",
+        _ => "",
+    }
+}
+
+fn legacy_dxgi_consistency(active: bool, signal: Option<Signal>) -> &'static str {
+    match (active, signal) {
+        (true, Some(Signal::Hdr(_))) => " • DXGI HDR desktop transfer with active Advanced Color",
+        (false, Some(Signal::Hdr(_))) => " • DXGI HDR desktop transfer differs from Windows state",
         _ => "",
     }
 }
@@ -582,5 +596,15 @@ mod tests {
         assert!(dxgi_consistency(ACTIVE_MODE_HDR, false, pq).is_empty());
         assert!(dxgi_consistency(ACTIVE_MODE_HDR, true, Some(Signal::Linear)).is_empty());
         assert!(dxgi_consistency(ACTIVE_MODE_HDR, true, None).is_empty());
+    }
+
+    #[test]
+    fn legacy_advanced_color_needs_an_explicit_dxgi_hdr_transfer() {
+        let pq = Some(Signal::Hdr("PQ"));
+        assert!(legacy_dxgi_consistency(true, pq).contains("with active Advanced Color"));
+        assert!(legacy_dxgi_consistency(false, pq).contains("differs"));
+        assert!(legacy_dxgi_consistency(true, Some(Signal::Sdr("BT.2020"))).is_empty());
+        assert!(legacy_dxgi_consistency(true, Some(Signal::Linear)).is_empty());
+        assert!(legacy_dxgi_consistency(true, None).is_empty());
     }
 }

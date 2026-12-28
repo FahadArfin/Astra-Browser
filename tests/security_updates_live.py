@@ -37,7 +37,7 @@ RELEASE_LINKS = {
 }
 CHECK_ID = 103
 CHECK_ACTION = "Check for Astra updates"
-CHECK_DISCLOSURE = "Check for Astra updates contacts GitHub for public release metadata."
+CHECK_DISCLOSURE = "Choosing “Check for Astra updates” requests public release metadata from GitHub."
 EXIT_ID = 104
 EXIT_ACTION = "Close this Astra session"
 RESTART_ID = 105

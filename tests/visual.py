@@ -183,7 +183,7 @@ def run(args, profile, server):
             "horizontal tabs",
             lambda: edit_rect(smoke, frame, edit)["left"] == horizontal,
         )
-        click(smoke, frame, 1130, 65)
+        smoke.browser.key(frame, 0xDC, VK_CONTROL)  # Toggle the split using Ctrl+Backslash.
         captures["split-two-tabs.png"] = capture(
             smoke, frame, edit, "split-two-tabs.png", ("one", "two")
         )

@@ -274,14 +274,7 @@ pub(crate) unsafe fn context_menu(
             return None;
         }
     }
-    let selected = TrackPopupMenuEx(
-        menu.0,
-        TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
-        anchor.x,
-        anchor.y,
-        edit,
-        ptr::null(),
-    ) as usize;
+    let selected = ui::menu::track_popup(edit, menu.0, anchor, TPM_LEFTALIGN) as usize;
     if selected == 0 || GetFocus() != focus || read_text(edit) != text {
         return Some(AddressMenu::Handled);
     }

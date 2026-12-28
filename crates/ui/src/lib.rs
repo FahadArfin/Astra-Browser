@@ -1,5 +1,6 @@
 //! Native browser chrome. All layout geometry, including hit targets and WebView
 //! bounds, is in physical client pixels for the current monitor.
+pub mod controls;
 pub mod dialog;
 pub mod home;
 pub mod icons;
@@ -7,6 +8,7 @@ mod layout;
 pub mod menu;
 mod paint;
 pub mod previews;
+pub mod theme;
 
 pub use layout::{layout, Layout};
 pub use paint::{

@@ -468,31 +468,31 @@ impl Drop for Dialog {
 }
 
 fn show(owner: HWND, title: &str, endpoint: Endpoint, decode: Decoder) {
-    let mut template = Template::new(title, 344, 230);
+    let mut template = Template::with_point_size(title, 344, 227, 10);
     template.add(
         0x82,
         u16::MAX,
         0,
         0,
-        [12, 11, 320, 22],
-        "Copy a code for chat or a link to the emote's provider page. Display in chat depends on the chat client.",
+        [12, 10, 320, 11],
+        "Emote images depend on the viewer's chat client.",
     );
-    template.add(0x82, u16::MAX, 0, 0, [12, 38, 320, 10], "&Search codes");
+    template.add(0x82, u16::MAX, 0, 0, [12, 26, 320, 11], "&Search codes");
     template.add(
         0x81,
         SEARCH as u16,
         WS_TABSTOP | WS_DISABLED | ES_AUTOHSCROLL as u32,
         WS_EX_CLIENTEDGE,
-        [12, 50, 320, 16],
+        [12, 39, 320, 18],
         "",
     );
-    template.add(0x82, u16::MAX, 0, 0, [12, 72, 320, 10], "&Emote codes");
+    template.add(0x82, u16::MAX, 0, 0, [12, 62, 320, 11], "&Emote codes");
     template.add(
         0x83,
         RESULTS as u16,
         WS_TABSTOP | WS_DISABLED | WS_VSCROLL | (LBS_NOTIFY | LBS_NOINTEGRALHEIGHT) as u32,
         WS_EX_CLIENTEDGE,
-        [12, 84, 320, 100],
+        [12, 75, 320, 91],
         "",
     );
     template.add(
@@ -500,7 +500,7 @@ fn show(owner: HWND, title: &str, endpoint: Endpoint, decode: Decoder) {
         STATUS as u16,
         0,
         0,
-        [12, 189, 320, 12],
+        [12, 175, 172, 22],
         "Loading emote codes…",
     );
     template.add(
@@ -508,7 +508,7 @@ fn show(owner: HWND, title: &str, endpoint: Endpoint, decode: Decoder) {
         PREVIOUS as u16,
         WS_TABSTOP | WS_DISABLED,
         0,
-        [12, 205, 68, 16],
+        [188, 173, 72, 18],
         "&Previous page",
     );
     template.add(
@@ -516,7 +516,7 @@ fn show(owner: HWND, title: &str, endpoint: Endpoint, decode: Decoder) {
         NEXT as u16,
         WS_TABSTOP | WS_DISABLED,
         0,
-        [85, 205, 59, 16],
+        [266, 173, 66, 18],
         "&Next page",
     );
     template.add(
@@ -524,7 +524,7 @@ fn show(owner: HWND, title: &str, endpoint: Endpoint, decode: Decoder) {
         COPY as u16,
         WS_TABSTOP | WS_DISABLED | BS_DEFPUSHBUTTON as u32,
         0,
-        [149, 205, 64, 16],
+        [132, 199, 66, 18],
         "&Copy code",
     );
     template.add(
@@ -532,7 +532,7 @@ fn show(owner: HWND, title: &str, endpoint: Endpoint, decode: Decoder) {
         COPY_LINK as u16,
         WS_TABSTOP | WS_DISABLED,
         0,
-        [218, 205, 65, 16],
+        [204, 199, 66, 18],
         "Copy &link",
     );
     template.add(
@@ -540,7 +540,7 @@ fn show(owner: HWND, title: &str, endpoint: Endpoint, decode: Decoder) {
         IDCANCEL as u16,
         WS_TABSTOP,
         0,
-        [288, 205, 44, 16],
+        [276, 199, 56, 18],
         "Close",
     );
 
@@ -742,6 +742,7 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         if let Err(error) = start(hwnd, &*(lp as *const Dialog)) {
             set_status(hwnd, error);
         }
+        ui::controls::install(hwnd);
         return 1;
     }
 

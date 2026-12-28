@@ -1,6 +1,6 @@
 //! Expose the painted suggestion rows without moving focus out of the address edit.
 
-use super::{activate, px, select, Popup, INSET, ROW_HEIGHT};
+use super::{activate, select, Popup};
 use std::{cell::RefCell, ptr::null_mut, rc::Weak};
 use windows::{
     core::{implement, IUnknownImpl, Interface, Result, BOOL, BSTR, GUID, PCWSTR},
@@ -268,30 +268,22 @@ impl IAccessible_Impl for SuggestionList_Impl {
         if [x, y, width, height].iter().any(|p| p.is_null()) {
             return Err(E_POINTER.into());
         }
-        let bounds = self.read(|popup| {
-            Ok(row(popup, child)?.map(|row| {
-                let inset = px(INSET, popup.dpi);
-                let height = px(ROW_HEIGHT, popup.dpi);
-                (
-                    inset,
-                    inset + row as i32 * height,
-                    popup.width - 2 * inset,
-                    height,
-                )
-            }))
-        })?;
-        let Some((left, top, w, h)) = bounds else {
+        let bounds = self.read(|popup| Ok(row(popup, child)?.map(|row| popup.row_bounds(row))))?;
+        let Some(bounds) = bounds else {
             return unsafe { self.native.accLocation(x, y, width, height, child) };
         };
-        let mut point = POINT { x: left, y: top };
+        let mut point = POINT {
+            x: bounds.left,
+            y: bounds.top,
+        };
         unsafe {
             if ClientToScreen(self.hwnd, &mut point) == 0 {
                 return Err(E_FAIL.into());
             }
             x.write(point.x);
             y.write(point.y);
-            width.write(w);
-            height.write(h);
+            width.write(bounds.right - bounds.left);
+            height.write(bounds.bottom - bounds.top);
         }
         Ok(())
     }

@@ -60,20 +60,21 @@ impl Layout {
         let width = r.right - r.left;
         if width >= d(88) && !tab.pinned {
             let mid = (r.top + r.bottom) / 2;
+            let half = d(12);
             self.add(
-                rect(r.right - d(28), mid - d(11), r.right - d(6), mid + d(11)),
+                rect(r.right - d(28), mid - half, r.right - d(4), mid + half),
                 Action::Close(tab.id),
             );
         }
         if group_start {
             if let Some(g) = tab.group {
                 if width >= d(110) && (vertical || !tab.pinned) {
-                    let chip = if width >= d(196) { d(72) } else { d(22) };
+                    let chip = if width >= d(196) { d(72) } else { d(24) };
                     self.add(
                         rect(
-                            r.left + d(5),
+                            r.left + d(6),
                             r.top + d(4),
-                            r.left + d(5) + chip,
+                            r.left + d(6) + chip,
                             r.bottom - d(4),
                         ),
                         Action::ToggleGroup(g),
@@ -91,7 +92,8 @@ impl Layout {
         let button = bottom - top;
         let mut x = d(6);
         let mut end = width - d(6);
-        let slot = button + d(3);
+        let gap = d(4);
+        let slot = button + gap;
         self.add(rect(x, top, x + button, bottom), Action::Vertical);
         x += slot;
         if width >= d(500) {
@@ -108,9 +110,8 @@ impl Layout {
         // Even a full strip of tabs leaves a reliable place to grab the window.
         let grip = d(if width >= d(460) { 58 } else { 32 });
         let available = (end - x - slot - grip).max(0);
-        let gap = d(3);
-        let min = d(if s.compact { 100 } else { 120 });
-        let pin = d(42);
+        let min = d(if s.compact { 100 } else { 116 });
+        let pin = d(if s.compact { 36 } else { 40 }) + gap;
         // Keep the suffix that fits up to the active tab, then fill any space
         // to its right. Only the page needs to retain tab references.
         let active = w.active_tab().map(|tab| tab.id);
@@ -159,7 +160,7 @@ impl Layout {
                 regular
             };
             self.tab(
-                rect(x, top, x + step - gap, self.toolbar.top),
+                rect(x, top, x + step - gap, bottom),
                 tab,
                 dpi,
                 false,
@@ -270,31 +271,31 @@ impl Layout {
             (Action::Menu, 120),
             (Action::Downloads, 540),
             (Action::Bookmarks, 695),
-            (Action::Split, 790),
-            (Action::Extensions, 940),
+            (Action::Extensions, 800),
         ] {
             if width >= d(show) {
                 self.add(rect(end - side, top, end, bottom), action);
                 end -= step;
             }
         }
-        x += d(5);
-        end -= d(5);
-        let pad = d(if s.compact { 0 } else { 1 });
+        x += d(4);
+        end -= d(4);
+        let pad = d(1);
         self.omnibox = rect(x, top - pad, end, bottom + pad);
+        let accessory = d(28);
         if end - x >= d(110) {
             self.add(
-                rect(x + d(4), top + d(3), x + side - d(2), bottom - d(3)),
+                rect(x + d(4), top + d(3), x + accessory, bottom - d(3)),
                 Action::SiteInfo,
             );
-            x += side;
+            x += accessory;
         }
         if end - x >= d(130) {
             self.add(
-                rect(end - side + d(2), top + d(3), end - d(4), bottom - d(3)),
+                rect(end - accessory, top + d(3), end - d(4), bottom - d(3)),
                 Action::Bookmark,
             );
-            end -= side;
+            end -= accessory;
         }
         self.add(self.omnibox, Action::FocusAddress);
         let edit_height = d(22);
@@ -516,6 +517,31 @@ mod tests {
         assert_eq!(full.caption_backdrop.bottom, full.caption_backdrop.top);
         assert_eq!(full.frame_hit(1070, 20), HTCLIENT);
         assert_eq!(full.frame_hit(500, 20), HTCLIENT);
+    }
+
+    #[test]
+    fn split_panes_have_no_toolbar_button() {
+        let mut w = window(2);
+        for split in [None, Some(1)] {
+            w.split = split;
+            for vertical in [false, true] {
+                let s = Settings {
+                    vertical,
+                    ..Default::default()
+                };
+                let l = layout(1600, 900, 96, &w, &s, false);
+                assert_eq!(l.second.is_some(), split.is_some());
+                for action in [
+                    Action::Extensions,
+                    Action::Bookmarks,
+                    Action::Downloads,
+                    Action::Menu,
+                ] {
+                    hit_center(&l, action);
+                }
+                assert!(!l.hits.iter().any(|(_, action)| *action == Action::Split));
+            }
+        }
     }
 
     #[test]

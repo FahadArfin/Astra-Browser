@@ -170,7 +170,8 @@ class HDRTests(unittest.TestCase):
 
     def test_desktop_hdr_requires_headroom_and_a_consistent_pq_response(self):
         target = {"output": "display", "desktop_rect": [0, 0, 1920, 1080],
-                  "desktop_mode": "hdr", "desktop_color_space": 12, "rotation": 3}
+                  "desktop_mode": "hdr", "desktop_color_space": 12, "rotation": 3,
+                  "adapter_luid": [0, 17], "bits_per_color": 10}
 
         def capture(middle, bright, white, **overrides):
             return {**target, "status": "sampled", "capture_format": "scRGB-fp16",
@@ -188,6 +189,8 @@ class HDRTests(unittest.TestCase):
             ({**hdr, "capture_format": "sRGB-bgra8"}, True, "inconclusive", False),
             ({**hdr, "output": "different-display"}, True, "inconclusive", False),
             ({**hdr, "rotation": 1}, True, "inconclusive", False),
+            ({**hdr, "adapter_luid": [0, 18]}, True, "inconclusive", False),
+            ({**hdr, "bits_per_color": 8}, True, "inconclusive", False),
             (capture(1.25, 7.5, 3.0), True, "inconclusive", False),
             (hdr, False, "inconclusive", False),
         ):
@@ -201,27 +204,33 @@ class HDRTests(unittest.TestCase):
                 if expected == "hdr_headroom_observed":
                     self.assertEqual(report["pq_luminance_response"]["matches_fixture"], passed)
 
-    def test_sdr_capture_requires_separated_pq_patches(self):
+    def test_sdr_capture_requires_a_metadata_dependent_highlight(self):
         target = {"output": "display", "desktop_rect": [0, 0, 1920, 1080],
-                  "desktop_mode": "sdr", "desktop_color_space": 0}
+                  "desktop_mode": "sdr", "desktop_color_space": 0, "rotation": 1,
+                  "adapter_luid": [0, 17], "bits_per_color": 8}
 
         def capture(middle, bright):
             return {**target, "status": "sampled", "capture_format": "sRGB-bgra8",
                     "samples": [[value] * 3 for value in (0, middle, bright, 0, 1)]}
 
-        for middle, bright, expected in (
-            (.26, .85, "sdr_playback_observed"),
-            (.85, .85, "inconclusive"),
-            (.26, 1.2, "inconclusive"),
+        for middle, bright, control, expected, response in (
+            (.26, .85, capture(.2, .5), "sdr_playback_observed", "metadata_response_observed"),
+            (.26, .85, capture(.2, .84), "sdr_playback_observed", "metadata_response_unconfirmed"),
+            (.26, .85, {}, "sdr_playback_observed", "unavailable"),
+            (.85, .85, capture(.2, .5), "inconclusive", None),
+            (.26, 1.2, capture(.2, .5), "inconclusive", None),
         ):
-            with self.subTest(middle=middle, bright=bright):
+            with self.subTest(middle=middle, bright=bright, response=response):
                 report = {"runs": {
                     "sdr": {"desktop_sample": capture(.2, 1), "decoded_color_playback_passed": True},
                     "pq": {"desktop_sample": capture(middle, bright),
                            "decoded_color_playback_passed": True},
+                    hdr_playback.PQ_AS_SDR: {"desktop_sample": control,
+                                             "decoded_color_playback_passed": True},
                 }}
-                self.assertEqual(hdr_playback.assess_output(report, target), expected == "sdr_playback_observed")
+                self.assertEqual(hdr_playback.assess_output(report, target), response == "metadata_response_observed")
                 self.assertEqual(report["composition_result"], expected)
+                self.assertEqual(report.get("sdr_metadata_control", {}).get("status"), response)
                 self.assertNotIn("pq_luminance_response", report)
 
 

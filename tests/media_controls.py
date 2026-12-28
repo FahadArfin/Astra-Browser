@@ -286,12 +286,10 @@ def verify_renderer_playback(browser, manager, row, evidence):
     try:
         pid = int(row["Renderer PID(s)"])
         heading = f"Renderer · PID {pid}"
-        static_messages = (
-            browser.edit_text(control)
-            for control in browser.owned_windows(dialog)
-            if browser.class_of(control).lower() == "static"
-        )
-        details = next((text for text in static_messages if " · PID " in text), "")
+        report = browser.control(dialog, DIALOG_TEXT)
+        if browser.class_of(report).lower() != "edit":
+            raise SmokeFailure("Process details did not expose its report text")
+        details = browser.edit_text(report)
         evidence["renderer_details"] = details
         if not details.startswith(heading + "\r\n"):
             raise SmokeFailure(f"Expected process heading {heading!r}. Read {details!r}")
@@ -305,7 +303,11 @@ def verify_renderer_playback(browser, manager, row, evidence):
             raise SmokeFailure("Renderer details did not identify the scope of the RAM sample")
         evidence.update(renderer_pid=pid, working_set_mib=float(working_set[1]))
     finally:
-        browser.close_statistics(dialog)
+        close = browser.control(dialog, IDOK)
+        if browser.class_of(close).lower() != "button" or browser.edit_text(close) != "Close":
+            raise SmokeFailure("Process details did not expose its Close button")
+        browser.post(close, BM_CLICK)
+        browser.wait("Process details to close", lambda: dialog not in browser.owned_windows())
 
 
 def run(exe, out, timeout, ffmpeg, ffprobe, report):

@@ -38,6 +38,7 @@ struct Failure {
 };
 
 void check(bool condition, PCWSTR step);
+void progress(PCWSTR stage);
 
 void require(bool ok, const wchar_t* step) {
     if (!ok) throw Failure{step, GetLastError()};
@@ -364,6 +365,56 @@ void attest_suspended_token_label(HANDLE process, PSID low, const std::wstring& 
     check_label(token.value, low, label_policy, attest);
 }
 
+struct TokenOpenErrors {
+    DWORD read_control;
+    DWORD query;
+};
+
+TokenOpenErrors check_restricted_token_opens(HANDLE process, HANDLE restricted_primary) {
+    // The existing process handle supplies the process query right, like the
+    // browser's self pseudo-handle. Windows checks each new token open under
+    // the exact launch identity, which has fewer rights than this launcher.
+    require(ImpersonateLoggedOnUser(restricted_primary), L"enter restricted identity for token access check");
+    const auto open_status = [process](DWORD access) {
+        Handle token;
+        return OpenProcessToken(process, access, &token.value) ? ERROR_SUCCESS : GetLastError();
+    };
+    const TokenOpenErrors result{open_status(READ_CONTROL), open_status(TOKEN_QUERY)};
+    require(RevertToSelf(), L"leave restricted identity after token access check");
+    return result;
+}
+
+void prepare_suspended_token(HANDLE process, HANDLE restricted_primary, PSID low,
+                             const std::wstring& native_label, const Descriptor& token_security) {
+    attest_suspended_token_label(process, low, native_label);
+    auto opens = check_restricted_token_opens(process, restricted_primary);
+    const auto can_recheck_after_dacl_write = [](DWORD error) {
+        return error == ERROR_SUCCESS || error == ERROR_ACCESS_DENIED;
+    };
+    if (can_recheck_after_dacl_write(opens.read_control) && can_recheck_after_dacl_write(opens.query) &&
+        (opens.read_control == ERROR_ACCESS_DENIED || opens.query == ERROR_ACCESS_DENIED)) {
+        // Process creation can substitute a new token object. Apply only the
+        // DACL already specified for the fixture token to its suspended copy.
+        // This does not change the token's label, owner or capabilities.
+        Handle token;
+        require(OpenProcessToken(process, WRITE_DAC, &token.value), L"open assigned Astra token DACL for correction");
+        require(SetKernelObjectSecurity(token.value, DACL_SECURITY_INFORMATION, token_security.value),
+                L"restore reviewed DACL on assigned Astra token");
+        Handle readback;
+        require(OpenProcessToken(process, READ_CONTROL, &readback.value), L"read assigned Astra token label after DACL correction");
+        check_label(readback.value, low, label_policy, L"attest assigned Astra token label after DACL correction");
+        opens = check_restricted_token_opens(process, restricted_primary);
+        progress(L"Reapplied the reviewed DACL to the assigned Astra token.");
+    }
+    if (opens.read_control != ERROR_SUCCESS) {
+        throw Failure{L"open assigned Astra token for label query as restricted user", opens.read_control};
+    }
+    if (opens.query != ERROR_SUCCESS) {
+        throw Failure{L"open assigned Astra token for token information as restricted user", opens.query};
+    }
+    progress(L"Verified label and query access to the assigned token as the restricted user.");
+}
+
 void in_job(HANDLE process, HANDLE job, PCWSTR step) {
     BOOL member = FALSE;
     require(IsProcessInJob(process, job, &member), step);
@@ -664,6 +715,9 @@ PCWSTR startup_dialog_message(HWND dialog, HWND control, DWORD expected_pid) {
     text[length] = L'\0';
     CharLowerBuffW(text, static_cast<DWORD>(length));
     static constexpr std::pair<PCWSTR, PCWSTR> categories[] = {
+        {L"open astra primary token for label query", L"host-token-open"},
+        {L"verify astra process-object label", L"host-process-label"},
+        {L"verify astra primary-token object label", L"host-token-label"},
         {L"astra could not protect the native process and token", L"host-object-policy"},
         {L"astra could not secure native module loading", L"host-loader-policy"},
         {L"astra could not verify its windows launch token", L"host-launch-token"},
@@ -1111,7 +1165,7 @@ void run(PCWSTR executable, PCWSTR scratch) {
     in_job(process.value, job.handle.value, L"attest exact suspended Astra job membership");
     attest_token(process.value, source.value);
     check_label(process.value, low_sid.value, label_policy, L"attest suspended Astra process label");
-    attest_suspended_token_label(process.value, low_sid.value, native_label);
+    prepare_suspended_token(process.value, primary.value, low_sid.value, native_label, token_security);
     progress(L"Suspended Astra host token, object labels and job verified.");
     const DWORD suspend_count = ResumeThread(thread.value);
     require(suspend_count != static_cast<DWORD>(-1), L"resume restricted Astra");

@@ -22,15 +22,15 @@ from wizard import IDOK, WM_CHAR, WM_CONTEXTMENU, disposable_workspace
 
 
 NAME = "Astra Panel Fixture"
-EMPTY = "Extensions · No add-ons installed"
-MANAGER = "Extensions for this profile"
-INSTALL = "Install or update from a folder…"
+DISPLAY_NAME = f"\u2068{NAME}\u2069"
+EMPTY = "Extensions · None installed"
+MANAGER = "Extensions"
+INSTALL = "Install or update from folder…"
 INSTALL_TITLE = "Install and enable this extension?"
 IDCANCEL = 2
-ENABLED = f"Manage {NAME} · Enabled"
-DISABLED = f"Manage {NAME} · Disabled"
-OPTIONS = "Open extension settings…"
-POPUP = "Open extension action page…"
+ENABLED = f"{DISPLAY_NAME} · Enabled"
+OPTIONS = "Open extension settings"
+POPUP = "Open action page"
 POPUP_PICKER = "Open extension action"
 NO_POPUP_ACTIONS = "No extension actions available"
 VK_F7 = 0x76
@@ -104,7 +104,7 @@ class PanelBrowser(SettingsBrowser):
         for index in range(count):
             row = ctypes.create_unicode_buffer(4096)
             if self.send(control, LB_GETTEXT, index, row) == ctypes.c_size_t(-1).value:
-                raise SmokeFailure("Could not read a row in the extension manager")
+                raise SmokeFailure(f"Could not read a row in {self.caption(dialog)!r}")
             rows.append(row.value)
         return control, rows
 
@@ -113,7 +113,7 @@ class PanelBrowser(SettingsBrowser):
         matches = [index for index, row in enumerate(rows)
                    if row == text or (prefix and row.startswith(text))]
         if len(matches) != 1 or self.scalar(control, LB_SETCURSEL, matches[0]) != matches[0]:
-            raise SmokeFailure(f"Could not select {text!r} in the extension manager")
+            raise SmokeFailure(f"Could not select {text!r} in {self.caption(dialog)!r}: {rows!r}")
         self.post(dialog, WM_COMMAND, IDOK)
         return rows[matches[0]]
 
@@ -171,7 +171,7 @@ class PanelBrowser(SettingsBrowser):
                 if self.class_of(hwnd) == PANEL_CLASS and self.get_window(hwnd, GW_OWNER) == frame]
 
     def panel_ready(self, frame, prefix):
-        title = f"{prefix} · \u2068{NAME}\u2069 · Astra"
+        title = f"{prefix} · {DISPLAY_NAME} · Astra"
 
         def ready():
             for panel in self.panels(frame):
@@ -268,9 +268,9 @@ def verify_task_counters(browser, frame, checks):
     browser.wait("Task Manager to return from extension details", lambda: browser.is_enabled(manager))
     browser.post(manager, WM_COMMAND, INSPECT_PROCESS)
     inspection = browser.owned_dialog(manager, "Process details")
-    headers = [browser.edit_text(child).splitlines()
+    reports = [browser.edit_text(child).splitlines()
                for child in browser.owned_windows(inspection)
-               if browser.class_of(child).lower() == "static"]
+               if browser.class_of(child).lower() == "edit"]
     observed = next(process for process in processes if process[0] == pid)
     if int(observed[4]):
         roles = ("Mixed extension frames", "Shared extension frames")
@@ -285,7 +285,7 @@ def verify_task_counters(browser, frame, checks):
         and any(line.startswith("Extensions snapshot · ") for line in lines)
         and "Process counters cover the whole renderer." in lines
         and not any(extension_id in line for line in lines)
-        for lines in headers
+        for lines in reports
     ):
         raise SmokeFailure(f"Find PID {pid} did not show the expected extension snapshot attribution")
     browser.close_dialog(inspection)
@@ -345,7 +345,7 @@ def verify_permission_review(browser, frame, folder, checks):
     fresh = prompt(empty, '\n\nPermissions\n"storage"\n\n', optional_host)
     browser.post(fresh, WM_COMMAND, IDCANCEL)
     empty = browser.owned_dialog(frame, EMPTY)
-    browser.choose(empty, "Refresh extension list")
+    browser.choose(empty, "Refresh list")
     browser.wait("previous inventory dialog to close", lambda: not browser.owns(empty))
     empty = browser.owned_dialog(frame, EMPTY)
     checks.append("A fresh review separated the required API and optional site. "
@@ -372,8 +372,8 @@ def verify(browser, folder, url, checks):
     checks.append("The locally reviewed MV3 fixture opened its native settings panel")
 
     def manage(state, manager):
-        browser.choose(manager, f"{NAME}  ·  {state}  ·  ", prefix=True)
-        return browser.owned_dialog(frame, f"Manage {NAME} · {state}")
+        browser.choose(manager, f"{DISPLAY_NAME}  ·  {state}")
+        return browser.owned_dialog(frame, f"{DISPLAY_NAME} · {state}")
 
     browser.choose(manage("Enabled", browser.open_manager(frame, MANAGER)), POPUP)
     popup = browser.panel_ready(frame, "Extension action")
@@ -382,25 +382,23 @@ def verify(browser, folder, url, checks):
     if browser.state(frame) != state:
         raise SmokeFailure("Opening the panels changed the selected browser tab")
     checks.append("The fixture opened its separate native action panel")
-    extension_id = verify_task_counters(browser, frame, checks)
-
     browser.close_dialog(popup)
-    popup_row = f"{NAME}  ·  {extension_id}"
     picker = browser.popup_shortcut(frame)
-    if browser.rows(picker)[1] != [popup_row]:
-        raise SmokeFailure("The keyboard picker did not show exactly the reviewed fixture ID")
+    if browser.rows(picker)[1] != [DISPLAY_NAME]:
+        raise SmokeFailure("The keyboard picker did not show exactly the reviewed fixture")
     browser.close_dialog(picker)
     if set(browser.panels(frame)) != {options} or browser.state(frame) != state:
         raise SmokeFailure("Cancelling the extension action picker changed the panels or tab")
 
-    browser.choose(browser.popup_shortcut(frame), popup_row)
+    browser.choose(browser.popup_shortcut(frame), DISPLAY_NAME)
     popup = browser.panel_ready(frame, "Extension action")
     if set(browser.panels(frame)) != {options, popup} or browser.state(frame) != state:
         raise SmokeFailure("The shortcut did not open a distinct action panel without changing the tab")
-    checks.append("The remapped shortcut offered the exact reviewed ID, supported cancellation, "
+    checks.append("The remapped shortcut offered only the reviewed fixture, supported cancellation, "
                   "and opened the action panel with the source tab preserved")
+    extension_id = verify_task_counters(browser, frame, checks)
 
-    browser.choose(manage("Enabled", browser.open_manager(frame, MANAGER)), "Disable")
+    browser.choose(manage("Enabled", browser.open_manager(frame, MANAGER)), "Disable extension")
     listing = browser.owned_dialog(frame, MANAGER)
     browser.wait("both native panels to close on disable",
                  lambda: not browser.owns(options) and not browser.owns(popup))
@@ -416,15 +414,15 @@ def verify(browser, folder, url, checks):
         raise SmokeFailure("A disabled extension still offered a panel action")
     checks.append("Disabling closed both panels and hid the actions in the keyboard picker and manager")
 
-    browser.choose(disabled, "Enable…")
-    browser.confirm(frame, "Enable this extension?", (NAME,))
+    browser.choose(disabled, "Enable extension…")
+    browser.confirm(frame, "Enable this extension?", (NAME, f"Extension ID\n{extension_id}"))
     browser.choose(manage("Enabled", browser.owned_dialog(frame, MANAGER)), POPUP)
     popup = browser.panel_ready(frame, "Extension action")
-    browser.choose(manage("Enabled", browser.open_manager(frame, MANAGER)), "Remove…")
-    browser.confirm(frame, "Remove this extension?", (NAME,))
+    browser.choose(manage("Enabled", browser.open_manager(frame, MANAGER)), "Remove extension…")
+    browser.confirm(frame, "Remove this extension?", (NAME, f"Extension ID\n{extension_id}"))
     empty = browser.owned_dialog(frame, EMPTY)
     browser.wait("the action panel to close on removal", lambda: not browser.owns(popup))
-    if any(row.startswith(NAME) for row in browser.rows(empty)[1]):
+    if any(DISPLAY_NAME in row for row in browser.rows(empty)[1]):
         raise SmokeFailure("The removed extension still appears in the manager")
     checks.append("Removing the re-enabled fixture closed its action panel and cleared its row")
     browser.post(empty, WM_CLOSE)

@@ -27,7 +27,7 @@ from tabflows import (
     fixture_html, fixture_title, mouse_coordinates,
 )
 from titlebar import TitleBar
-from wheel_live import IsolatedWheel
+from wheel_live import IsolatedWheel, WEBVIEW_HOST_CLASS
 
 
 WM_SETTEXT, WM_GETTEXT, WM_COMMAND = 0x000C, 0x000D, 0x0111
@@ -35,6 +35,7 @@ LB_GETCOUNT, LB_GETTEXT, LB_GETTEXTLEN, LB_SETCURSEL = 0x018B, 0x0189, 0x018A, 0
 STATE_BUSY, STATE_EXPANDED, STATE_COLLAPSED = 0x800, 0x200, 0x400
 GROUP = "127.0.0.1"
 FOLDER = "Loopback group bookmarks"
+SPLIT_DROP_HINT_CLASS = "AstraSplitDropHint"
 AUDIO_PAGE = 2
 AUDIO_ROUTE = "/tabflows/audio/"
 DUPLICATE_DRAFT = "?duplicate-draft"
@@ -481,6 +482,9 @@ class TabsLive(TabFlows):
         require(len(rgb) == 3, f"Invalid saved group color {group['color']!r}")
         bgr = rgb[::-1]
         observed = []
+        # Group rails inset one DIP above the rounded bottom tab edge.
+        px = TitleBar(self, self.frame).px
+        rail_rows = range(-px(3), -px(1))
 
         def painted():
             tabs = [self.tab_rect(page) for page in (1, 2)]
@@ -510,7 +514,7 @@ class TabsLive(TabFlows):
                     samples.append({"bounds": (x, y, w, h), "matches_by_row": matches, "minimum": w // 4})
                 observation = {"print_window_flags": flags, "tabs": samples}
                 observed.append(observation)
-                if all(sum(tab["matches_by_row"].get(row, 0) for row in (-2, -1)) >= tab["minimum"] for tab in samples):
+                if all(sum(tab["matches_by_row"].get(row, 0) for row in rail_rows) >= tab["minimum"] for tab in samples):
                     return observation
             return None
 
@@ -565,7 +569,7 @@ class TabsLive(TabFlows):
         px = titlebar.px
         navigation_lanes = (
             ("Back", "Forward", "Reload", "Home"),
-            ("Extensions", "Split view", "Bookmarks", "Downloads", "Astra menu"),
+            ("Extensions", "Bookmarks", "Downloads", "Astra menu"),
         )
         names = set(navigation_lanes[0] + navigation_lanes[1])
         tabs, navigation = [], {}
@@ -576,6 +580,10 @@ class TabsLive(TabFlows):
                     tabs.append(bounds(client, child))
                     continue
                 name = client.name(child).partition("  (")[0]
+                require(
+                    name not in ("Split view", "Enter split view", "Exit split view"),
+                    f"Unexpected split control in the toolbar: {name}",
+                )
                 if name == "New tab":
                     require(new_tab is None, "Duplicate New tab button")
                     new_tab = bounds(client, child)
@@ -593,7 +601,7 @@ class TabsLive(TabFlows):
         strip = [*tabs, new_tab]
         require(len({rect[1 - axis] for rect in strip}) == 1, f"Misaligned tab strip: {strip}")
         tab_gaps = [b[axis] - a[axis] - a[axis + 2] for a, b in zip(strip, strip[1:])]
-        expected_gap = px(4 if vertical else 3)
+        expected_gap = px(4)
         require(
             tab_gaps == [expected_gap] * len(tabs),
             f"Expected {expected_gap}px between tabs and before New tab, got {tab_gaps}",
@@ -744,22 +752,175 @@ class TabsLive(TabFlows):
             self.browser.require_owned(frame)
             require(hit and self.root_window(hit, GA_ROOT) == frame, "An owned drag surface is covered")
 
+    def drag_coordinates(self, frame, screen):
+        point = wintypes.POINT(*screen)
+        if not self.screen_to_client(frame, byref(point)):
+            raise win_error("ScreenToClient")
+        return mouse_coordinates((point.x, point.y))
+
     def start_drag(self, source, page, finish, destination=None):
         x, y, width, height = self.tab_rect(page, source)
         start = (x + width // 2, y + height // 2)
         self.check_drag_point(source, start)
         self.check_drag_point(destination, finish)
 
-        def local(screen):
-            point = wintypes.POINT(*screen)
-            if not self.screen_to_client(source, byref(point)):
-                raise win_error("ScreenToClient")
-            return mouse_coordinates((point.x, point.y))
-
-        end = local(finish)
-        self.browser.post(source, WM_LBUTTONDOWN, MK_LBUTTON, local(start))
+        end = self.drag_coordinates(source, finish)
+        self.browser.post(source, WM_LBUTTONDOWN, MK_LBUTTON, self.drag_coordinates(source, start))
         self.browser.post(source, WM_MOUSEMOVE, MK_LBUTTON, end)
         return end
+
+    def drag_capture(self, frame):
+        self.browser.require_owned(frame)
+        thread = self.native.window_pid(frame, None)
+        info = GuiThreadInfo(size=ctypes.sizeof(GuiThreadInfo))
+        if not thread or not self.gui_thread_info(thread, byref(info)):
+            raise win_error("GetGUIThreadInfo for the owned drag frame")
+        return info.capture == frame
+
+    def split_edge_drag(self):
+        frame = self.frame
+        title = TitleBar(self, frame)
+        width = min(title.px(1080), self.screen_metric(0) - 48)
+        height = min(title.px(620), self.screen_metric(1) - 80)
+        require(width >= title.px(700) and height >= title.px(320),
+                "The isolated desktop is too small for two split panes")
+        if not self.set_window_pos(frame, None, 24, 30, width, height, 0x0014):
+            raise win_error("SetWindowPos for the split drag frame")
+        original = {tab["url"]: tab["id"] for _, tab in self.rows(4)}
+        tabs = {page: original.get(self.server.url(page)) for page in (1, 2)}
+        require(all(tabs.values()), "Missing original split fixture tab IDs")
+
+        def panes(left, right=None):
+            require(self.browser.frames() == [frame], "Splitting changed the number of windows")
+            require(not self.window("#32770"), "Splitting opened a modal dialog")
+            window = self.rows(3)
+            if len(window) != 1 or (window[0][1]["active"], window[0][1]["split"]) != (
+                tabs[left], tabs.get(right)
+            ):
+                return None
+            if self.browser.state(frame)[1] != self.server.url(left):
+                return None
+            hosts = []
+            child = None
+            while child := self.native.find_child(frame, child, WEBVIEW_HOST_CLASS, None):
+                if self.browser.owns(child) and self.native.visible(child):
+                    hosts.append((title.bounds(child), child))
+            hosts.sort()
+            if len(hosts) != (1 if right is None else 2):
+                return None
+            if any(min(x1 - x0, y1 - y0) < 100 for (x0, y0, x1, y1), _ in hosts):
+                return None
+            if right is not None:
+                (left_bounds, _), (right_bounds, _) = hosts
+                if left_bounds[2] > right_bounds[0] or abs(left_bounds[1] - right_bounds[1]) > 2:
+                    return None
+            return hosts
+
+        def split_hints():
+            hints = []
+
+            @self.native.enumerator
+            def visit(hwnd, _):
+                if self.browser.owns(hwnd):
+                    name = ctypes.create_unicode_buffer(64)
+                    self.native.class_name(hwnd, name, len(name))
+                    if name.value == SPLIT_DROP_HINT_CLASS:
+                        hints.append(hwnd)
+                return True
+
+            if not self.native.enum_windows(visit, 0):
+                raise win_error("EnumWindows")
+            return hints
+
+        def visible_hint():
+            hints = split_hints()
+            require(len(hints) <= 1, "Astra opened more than one split drag preview")
+            if hints and self.native.visible(hints[0]):
+                return hints[0]
+            return None
+
+        def begin_edge(single, on_left):
+            ((left, top, right, bottom), _), = single
+            inset = title.px(30)
+            edge = left + inset if on_left else right - inset
+            end = self.start_drag(frame, 1, (edge, (top + bottom) // 2), frame)
+            self.wait("the split drag to capture the pointer", lambda: self.drag_capture(frame))
+            side = "left" if on_left else "right"
+            popup = self.wait(f"the {side} split drag preview to appear", visible_hint)
+            require(self.owner(popup, 4) == frame, "The split drag preview has the wrong owner")  # GW_OWNER
+            gap = title.px(6)
+            mid = left + (right - left - gap) // 2
+            expected = (left, top, mid, bottom) if on_left else (mid + gap, top, right, bottom)
+            actual = title.bounds(popup)
+            require(actual == expected, f"Expected {side} split drag preview bounds {expected}, got {actual}")
+            return end, actual
+
+        require(not split_hints(), "A split drag preview exists before the first drag")
+        page_two = self.wait("only fixture 2 visible", lambda: panes(2))
+        cancelled, _ = begin_edge(page_two, True)
+        self.browser.key(frame, VK_ESCAPE)
+        self.wait("Escape to release the split drag capture", lambda: not self.drag_capture(frame))
+        self.wait("Escape to remove the split drag preview", lambda: not split_hints())
+        self.browser.post(frame, WM_LBUTTONUP, 0, cancelled)
+        deadline = time.monotonic() + 0.35
+        while time.monotonic() < deadline:
+            require(panes(2) == page_two, "Releasing after Escape committed the split drag")
+            require(not split_hints(), "Releasing after Escape restored the split drag preview")
+            time.sleep(0.05)
+
+        left_drop, left_preview = begin_edge(page_two, True)
+        self.browser.post(frame, WM_LBUTTONUP, 0, left_drop)
+        left_pair = self.wait("fixture 1 snapped to the left of fixture 2", lambda: panes(1, 2))
+        require(left_pair[1][1] == page_two[0][1], "Fixture 2's controller did not move to the right")
+        require(not split_hints(), "The split drag preview persisted after the left drop")
+
+        self.browser.key(frame, 0xDC, VK_CONTROL)  # Ctrl+backslash
+        page_one = self.wait("Ctrl+backslash to close the split", lambda: panes(1))
+        right_drop, right_preview = begin_edge(page_one, False)
+        self.browser.post(frame, WM_LBUTTONUP, 0, right_drop)
+        right_pair = self.wait("fixture 1 snapped to the right of fixture 2", lambda: panes(2, 1))
+        require(right_pair[1][1] == page_one[0][1], "Fixture 1's controller did not move to the right")
+        require(not split_hints(), "The split drag preview persisted after the right drop")
+
+        self.menu("v", "s")  # &View → &Split view
+        self.wait("the View menu to close the split", lambda: panes(2))
+        self.browser.key(frame, 0xDC, VK_CONTROL)  # Ctrl+backslash
+        self.wait("Ctrl+backslash to open the split", lambda: panes(2, 1))
+        self.browser.key(frame, 0xDC, VK_CONTROL)
+        self.wait("Ctrl+backslash to restore fixture 2 alone", lambda: panes(2))
+        self.menu("s", tab=1)  # Show in &split view
+        self.wait("the tab context menu to open the split", lambda: panes(2, 1))
+        self.browser.key(frame, 0xDC, VK_CONTROL)
+        page_two = self.wait("the single pane before the reorder drag", lambda: panes(2))
+
+        self.wait_order((1, 2))
+        begin_edge(page_two, True)
+        x, y, width, height = self.tab_rect(2)
+        after_tab = (x + width * 3 // 4, y + height // 2)
+        self.check_drag_point(frame, after_tab)
+        end = self.drag_coordinates(frame, after_tab)
+        self.browser.post(frame, WM_MOUSEMOVE, MK_LBUTTON, end)
+        self.wait("a drag back to the tab strip to remove the split preview", lambda: not split_hints())
+        require(self.drag_capture(frame), "Returning to the tab strip released the drag capture")
+        self.browser.post(frame, WM_LBUTTONUP, 0, end)
+        self.wait_order((2, 1))
+        self.wait("fixture 1 alone after the tab reorder", lambda: panes(1))
+        require(not split_hints(), "The split drag preview persisted after the tab reorder")
+        require({tab["url"]: tab["id"] for _, tab in self.rows(4)} == original,
+                "Splitting replaced or removed an original tab")
+        self.passed("Snap a tab into split view", {
+            "left_drop": {
+                "pages": [1, 2], "bounds": [rect for rect, _ in left_pair], "preview_bounds": left_preview,
+            },
+            "right_drop": {
+                "pages": [2, 1], "bounds": [rect for rect, _ in right_pair], "preview_bounds": right_preview,
+            },
+            "escape_cancelled": True,
+            "preview_removed_for_reorder": True,
+            "ctrl_backslash_toggled": True,
+            "view_menu_closed": True,
+            "tab_menu_opened": True,
+        })
 
     def move_to_original(self, source):
         width, height = self.place_drag_frames(self.frame, source)
@@ -797,18 +958,9 @@ class TabsLive(TabFlows):
         width, height = self.place_drag_frames(self.frame, detached)
         target = self.to_screen((width // 2, height // 2))
         cancelled = self.start_drag(detached, 3, (target.x, target.y), self.frame)
-        thread = self.native.window_pid(detached, None)
-        require(thread, "Missing the detached window's GUI thread")
-
-        def captured_by_source():
-            info = GuiThreadInfo(size=ctypes.sizeof(GuiThreadInfo))
-            if not self.gui_thread_info(thread, byref(info)):
-                raise win_error("GetGUIThreadInfo")
-            return info.capture == detached
-
-        self.wait("the dragging frame to capture the pointer", captured_by_source)
+        self.wait("the dragging frame to capture the pointer", lambda: self.drag_capture(detached))
         self.browser.key(detached, VK_ESCAPE)
-        self.wait("Escape to release native drag capture", lambda: not captured_by_source())
+        self.wait("Escape to release native drag capture", lambda: not self.drag_capture(detached))
         self.browser.post(detached, WM_LBUTTONUP, 0, cancelled)
         deadline = time.monotonic() + 0.35
         while time.monotonic() < deadline:
@@ -903,6 +1055,8 @@ class TabsLive(TabFlows):
             self.case("Tab window transfer flow", self.window_transfers)
             self.case("Tab drag tear-off and strip insertion", self.drag_tear_off_and_insert)
             self.case("Duplicate tabs check for unsaved edits", self.duplicate_cleanup)
+        with self.session("split-drag", (1, 2)):
+            self.case("Snap a tab into split view", self.split_edge_drag)
 
 
 def main():

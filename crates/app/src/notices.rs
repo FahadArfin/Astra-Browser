@@ -1,6 +1,7 @@
 //! Keep at most one live banner. A click can only focus the exact original
 //! document. It cannot open a URL supplied by a notification.
 use super::{notify, queue, App, Msg};
+use crate::wizard::task_page::TaskPage;
 use engine::downloads::Warning;
 use engine::notification::{Notice, PermissionRequest};
 use engine::security::NavigationBlock;
@@ -194,45 +195,23 @@ impl App {
 }
 
 fn notification_choice(owner: HWND, origin: &str) -> Option<bool> {
-    use std::{mem::size_of, ptr::null_mut};
-    use windows_sys::w;
-    use windows_sys::Win32::UI::Controls::{
-        TaskDialogIndirect, TASKDIALOGCONFIG, TASKDIALOG_BUTTON, TDF_ALLOW_DIALOG_CANCELLATION,
-        TDF_POSITION_RELATIVE_TO_WINDOW,
-    };
-
     const BLOCK: i32 = 100;
     const ALLOW: i32 = 101;
-    let buttons = [
-        TASKDIALOG_BUTTON {
-            nButtonID: BLOCK,
-            pszButtonText: w!("Block"),
-        },
-        TASKDIALOG_BUTTON {
-            nButtonID: ALLOW,
-            pszButtonText: w!("Allow"),
-        },
-    ];
-    let heading: Vec<_> = origin.encode_utf16().chain([0]).collect();
-    let config = TASKDIALOGCONFIG {
-        cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
-        hwndParent: owner,
-        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW,
-        pszWindowTitle: w!("Notification permission"),
-        pszMainInstruction: heading.as_ptr(),
-        pszContent: w!(
-            "Allow this site to show notifications? You can change this in Site permissions."
-        ),
-        cButtons: buttons.len() as u32,
-        pButtons: buttons.as_ptr(),
-        nDefaultButton: BLOCK,
-        ..TASKDIALOGCONFIG::default()
+    let page = TaskPage {
+        title: "Notification permission",
+        instruction: "Allow site notifications?",
+        // Keep the canonical ASCII origin together for inspection and copying.
+        content: origin,
+        scroll_content: true,
+        footer: "You can change this in Site permissions.",
+        buttons: &[(BLOCK, "Block"), (ALLOW, "Allow")],
+        default_button: Some(BLOCK),
+        hide_cancel: true,
+        ..Default::default()
     };
-    let mut selected = 0;
-    let result = unsafe { TaskDialogIndirect(&config, &mut selected, null_mut(), null_mut()) };
-    match (result >= 0, selected) {
-        (true, BLOCK) => Some(false),
-        (true, ALLOW) => Some(true),
+    match page.show(owner) {
+        Some(BLOCK) => Some(false),
+        Some(ALLOW) => Some(true),
         _ => None,
     }
 }

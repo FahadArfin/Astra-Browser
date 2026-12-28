@@ -448,7 +448,7 @@ class Probe:
                     self.configuration = {key: flag(item.get(key)) for key in ("compactJs", "angleBuild")}
                     for key in (
                         "compactCache", "compactMediaCache", "discardHistoryDocuments",
-                        "startupGc", "streamUncached",
+                        "startupGc", "streamUncached", "videoRepaint", "videoPaintCadence",
                     ):
                         if key in item:
                             self.configuration[key] = flag(item[key])

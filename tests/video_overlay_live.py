@@ -33,6 +33,7 @@ PAGE = b"""<!doctype html><meta charset=utf-8><title>Astra video overlay fixture
 <script>
 const video = document.querySelector('video');
 let frames = 0;
+const fullscreenEntry = {state: 'waiting', trusted: false, activated: false};
 video.requestVideoFrameCallback(function presented() {
     ++frames;
     video.requestVideoFrameCallback(presented);
@@ -42,11 +43,41 @@ async function playFixture() {
     await video.play();
     return !video.paused;
 }
-async function setVideoFullscreen(on) {
-    if (on) {
-        await video.requestFullscreen();
-        return document.fullscreenElement === video;
+function fullscreenClickPoint() {
+    const rect = video.getBoundingClientRect();
+    const x = rect.left + rect.width / 2;
+    const y = rect.top + rect.height / 2;
+    return document.elementFromPoint(x, y) === video ? [x, y] : null;
+}
+video.addEventListener('click', async event => {
+    if (fullscreenEntry.state !== 'waiting') return;
+    fullscreenEntry.trusted = event.isTrusted;
+    fullscreenEntry.activated = navigator.userActivation.isActive;
+    if (!fullscreenEntry.trusted || !fullscreenEntry.activated) {
+        fullscreenEntry.state = 'missing_activation';
+        return;
     }
+    fullscreenEntry.state = 'requested';
+    try {
+        await video.requestFullscreen();
+        fullscreenEntry.state = document.fullscreenElement === video ? 'entered' : 'wrong_element';
+    } catch (error) {
+        fullscreenEntry.state = 'rejected';
+        fullscreenEntry.error = ['TypeError', 'NotAllowedError', 'SecurityError'].includes(error.name)
+            ? error.name : 'other';
+        const reason = String(error.message).toLowerCase();
+        fullscreenEntry.reason = [
+            ['not granted', 'browser_denied'], ['permissions check failed', 'activation_permission'],
+            ['user gesture', 'activation_permission'], ['permissions policy', 'permissions_policy'],
+            ['not supported', 'unsupported'], ['not connected', 'disconnected'],
+            ['incorrect document', 'document_changed'], ['not active', 'inactive_document'],
+        ].find(([text]) => reason.includes(text))?.[1] ?? 'other';
+    }
+});
+function fullscreenEntryState() {
+    return {...fullscreenEntry, focused: document.hasFocus(), enabled: document.fullscreenEnabled};
+}
+async function exitVideoFullscreen() {
     await document.exitFullscreen();
     return document.fullscreenElement === null;
 }
@@ -166,6 +197,35 @@ def observe_playback(job, hwnd, page, report, observe_media, fills_monitor):
     }
 
 
+def request_video_fullscreen(page, report, observe):
+    result = page.call("Runtime.evaluate", {
+        "expression": "fullscreenClickPoint()", "returnByValue": True,
+    }, observe=observe)
+    point = result.get("result", {}).get("value")
+    if not isinstance(point, list) or len(point) != 2:
+        raise DiagnosticError("The fixture video did not expose a pointer activation target")
+    # Address the owned page directly. This generates a trusted renderer click
+    # without moving the system pointer or switching the active desktop.
+    for kind, buttons in (("mousePressed", 1), ("mouseReleased", 0)):
+        page.call("Input.dispatchMouseEvent", {
+            "type": kind, "x": point[0], "y": point[1], "button": "left", "buttons": buttons, "clickCount": 1,
+        }, observe=observe)
+
+    def completed():
+        result = page.call("Runtime.evaluate", {
+            "expression": "fullscreenEntryState()", "returnByValue": True,
+        }, observe=observe)
+        state = result["result"]["value"]
+        report["html5_entry"] = state
+        return state if state["state"] not in ("waiting", "requested") else None
+
+    state = runner.wait_for(completed, 4)
+    if state and state.get("reason") == "browser_denied":
+        raise DiagnosticError("WebView2 denied HTML5 fullscreen after trusted renderer input")
+    if not state or state["state"] != "entered" or not (state["trusted"] and state["activated"]):
+        raise DiagnosticError("The synthetic video did not enter HTML5 fullscreen after renderer input")
+
+
 def exercise(job, port, url, report, *, trace_startup):
     if not runner.wait_for(lambda: job.api.loopback_listener_owned(port, job.pids()), 10):
         raise DiagnosticError("No job-owned IPv4 loopback debugging listener appeared")
@@ -188,13 +248,14 @@ def exercise(job, port, url, report, *, trace_startup):
 
         def switch_fullscreen(enter, *, observe=None):
             if html5_fullscreen:
-                result = page.call("Runtime.evaluate", {
-                    "expression": "setVideoFullscreen(true)" if enter else "setVideoFullscreen(false)",
-                    "awaitPromise": True, "returnByValue": True, "userGesture": enter,
-                }, observe=observe)
-                if result.get("result", {}).get("value") is not True:
-                    transition = "enter" if enter else "exit"
-                    raise DiagnosticError(f"The synthetic video did not {transition} HTML5 fullscreen")
+                if enter:
+                    request_video_fullscreen(page, report, observe)
+                else:
+                    result = page.call("Runtime.evaluate", {
+                        "expression": "exitVideoFullscreen()", "awaitPromise": True, "returnByValue": True,
+                    }, observe=observe)
+                    if result.get("result", {}).get("value") is not True:
+                        raise DiagnosticError("The synthetic video did not exit HTML5 fullscreen")
             else:
                 job.key(hwnd, 0x7A)  # F11, posted only to the job-owned Astra frame.
 
@@ -312,6 +373,11 @@ def assess(report):
         if report.get("fullscreen_exit_restored") is not True:
             return "incomplete"
         html5 = report["layout"] == "html5_fullscreen"
+        if html5:
+            entry = report.get("html5_entry", {})
+            if (entry.get("state") != "entered" or entry.get("trusted") is not True
+                    or entry.get("activated") is not True):
+                return "inconclusive"
         if playback["html5_video_fullscreen"] != [html5, html5]:
             return "inconclusive"
         if not playback["native_window_fills_monitor"] or not all(

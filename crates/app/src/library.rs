@@ -3,12 +3,13 @@ use model::{navigation, Action, Link, Session, State, Tab};
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
-use ui::dialog::{ask, confirm, info, pick};
+use ui::dialog::{ask, choose_with_icons, confirm, info, pick, ChoiceIcon};
 use windows_sys::Win32::Foundation::HWND;
 
 const PAGE_SIZE: usize = 60;
 const MAX_HISTORY: usize = 100_000;
 type FolderPath = Vec<String>;
+type PickerCommand<T> = (&'static str, T, ChoiceIcon);
 
 pub fn show(hwnd: HWND, state: &mut State, wid: u64, action: Action) -> Option<u64> {
     match action {
@@ -140,49 +141,39 @@ fn child_folders(state: &State, parent: &[String]) -> Vec<String> {
     children.into_iter().collect()
 }
 
-fn choose<T: Clone>(hwnd: HWND, title: &str, choices: &[(&str, T)]) -> Option<T> {
-    let labels: Vec<_> = choices
+fn choose_action<T: Clone>(hwnd: HWND, title: &str, choices: &[PickerCommand<T>]) -> Option<T> {
+    let (labels, icons): (Vec<_>, Vec<_>) = choices
         .iter()
-        .map(|(label, _)| String::from(*label))
-        .collect();
-    pick(hwnd, title, &labels).and_then(|index| choices.get(index).map(|(_, item)| item.clone()))
-}
-
-fn paged_pick<T: Clone>(
-    hwnd: HWND,
-    title: &str,
-    commands: &[(&str, T)],
-    items: &[T],
-    label: impl Fn(&T) -> String,
-) -> Option<T> {
-    pick_paged_rows(
-        hwnd,
-        title,
-        commands,
-        items.len(),
-        |index| label(&items[index]),
-        |index| items[index].clone(),
-    )
+        .map(|(label, _, icon)| (String::from(*label), *icon))
+        .unzip();
+    choose_with_icons(hwnd, title, "", &labels, None, &icons)
+        .and_then(|index| choices.get(index).map(|(_, item, _)| item.clone()))
 }
 
 fn pick_paged_rows<T: Clone>(
     hwnd: HWND,
     title: &str,
-    commands: &[(&str, T)],
+    commands: &[PickerCommand<T>],
     item_count: usize,
     label: impl Fn(usize) -> String,
     select: impl FnOnce(usize) -> T,
 ) -> Option<T> {
-    pick_paged_rows_from(hwnd, title, commands, item_count, &mut 0, label, select)
+    pick_paged_rows_from(
+        |labels, _| pick(hwnd, title, labels),
+        commands,
+        item_count,
+        &mut 0,
+        |index| (label(index), ChoiceIcon::None),
+        select,
+    )
 }
 
 fn pick_paged_rows_from<T: Clone>(
-    hwnd: HWND,
-    title: &str,
-    commands: &[(&str, T)],
+    picker: impl Fn(&[String], &[ChoiceIcon]) -> Option<usize>,
+    commands: &[PickerCommand<T>],
     item_count: usize,
     page: &mut usize,
-    label: impl Fn(usize) -> String,
+    row: impl Fn(usize) -> (String, ChoiceIcon),
     select: impl FnOnce(usize) -> T,
 ) -> Option<T> {
     let pages = item_count.div_ceil(PAGE_SIZE).max(1);
@@ -191,17 +182,28 @@ fn pick_paged_rows_from<T: Clone>(
         let start = *page * PAGE_SIZE;
         let end = (start + PAGE_SIZE).min(item_count);
         let mut rows = Vec::with_capacity(commands.len() + end - start + 2);
-        rows.extend(commands.iter().map(|(name, _)| String::from(*name)));
-        rows.extend((start..end).map(&label));
+        rows.extend(
+            commands
+                .iter()
+                .map(|(name, _, icon)| (String::from(*name), *icon)),
+        );
+        rows.extend((start..end).map(&row));
         let previous = rows.len();
         if *page > 0 {
-            rows.push(format!("Previous page ({}/{pages})", *page));
+            rows.push((
+                format!("Previous page ({}/{pages})", *page),
+                ChoiceIcon::Back,
+            ));
         }
         let next = rows.len();
         if *page + 1 < pages {
-            rows.push(format!("Next page ({}/{pages})", *page + 2));
+            rows.push((
+                format!("Next page ({}/{pages})", *page + 2),
+                ChoiceIcon::Forward,
+            ));
         }
-        let selected = pick(hwnd, title, &rows)?;
+        let (labels, icons): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
+        let selected = picker(&labels, &icons)?;
         if selected < commands.len() {
             return Some(commands[selected].1.clone());
         }
@@ -249,16 +251,19 @@ fn choose_folder(hwnd: HWND, state: &State, selected: &str) -> Option<String> {
             .filter(|path| *path != current)
             .map(FolderChoice::Existing),
     );
-    match paged_pick(
-        hwnd,
-        "Save bookmark to",
+    match pick_paged_rows_from(
+        |labels, icons| choose_with_icons(hwnd, "Save bookmark to", "", labels, None, icons),
         &[],
-        &items,
-        |choice| match choice {
-            FolderChoice::Existing(folder) if folder.is_empty() => String::from("Bookmarks"),
-            FolderChoice::Existing(folder) => folder_name(folder),
-            FolderChoice::Create => String::from("New folder…"),
+        items.len(),
+        &mut 0,
+        |index| match &items[index] {
+            FolderChoice::Existing(folder) if folder.is_empty() => {
+                (String::from("Bookmarks"), ChoiceIcon::Folder)
+            }
+            FolderChoice::Existing(folder) => (folder_name(folder), ChoiceIcon::Folder),
+            FolderChoice::Create => (String::from("New folder…"), ChoiceIcon::Add),
         },
+        |index| items[index].clone(),
     )? {
         FolderChoice::Create => {
             let mut folder = current;
@@ -451,18 +456,31 @@ fn bookmarks(hwnd: HWND, state: &mut State, wid: u64) -> Option<u64> {
         let folder_key = bookmark_folder_path(&folder);
         let searching = !query.is_empty();
         let mut commands = vec![
-            ("Add bookmark…", Add),
-            ("New folder…", NewFolder),
-            ("Search bookmarks…", Search),
+            ("Add bookmark…", Add, ChoiceIcon::Add),
+            ("New folder…", NewFolder, ChoiceIcon::Folder),
         ];
+        if !state.bookmarks.is_empty() {
+            commands.push(("Search bookmarks…", Search, ChoiceIcon::Search));
+        }
         if searching {
-            commands.insert(0, ("Back to bookmarks", Parent));
+            let back = if folder.is_empty() {
+                "Back to bookmarks"
+            } else {
+                "Back to folder"
+            };
+            commands.insert(0, (back, Parent, ChoiceIcon::Back));
         } else if !folder.is_empty() {
-            commands.insert(0, ("Up one folder", Parent));
+            commands.insert(0, ("Up one folder", Parent, ChoiceIcon::Back));
+            if state
+                .bookmarks
+                .iter()
+                .any(|link| inside(&link.folder, &folder_key))
+            {
+                commands.push(("Open all bookmarks", OpenAll, ChoiceIcon::Page));
+            }
             commands.extend([
-                ("Open all bookmarks", OpenAll),
-                ("Rename folder…", RenameFolder),
-                ("Delete folder…", DeleteFolder),
+                ("Rename folder…", RenameFolder, ChoiceIcon::Folder),
+                ("Delete folder…", DeleteFolder, ChoiceIcon::Warning),
             ]);
         }
         let children = if searching {
@@ -482,23 +500,36 @@ fn bookmarks(hwnd: HWND, state: &mut State, wid: u64) -> Option<u64> {
         } else {
             folder_name(&folder)
         };
+        let item_count = children.len() + links.len();
+        let description = (item_count == 0).then_some(if searching {
+            "No bookmarks match your search."
+        } else if folder.is_empty() {
+            "No bookmarks yet."
+        } else {
+            "This folder is empty."
+        });
         match pick_paged_rows_from(
-            hwnd,
-            &title,
+            |labels, icons| {
+                choose_with_icons(hwnd, &title, description.unwrap_or(""), labels, None, icons)
+            },
             &commands,
-            children.len() + links.len(),
+            item_count,
             &mut page,
             |index| {
                 if let Some(child) = children.get(index) {
-                    format!("Folder  ·  {}", folder_name(std::slice::from_ref(child)))
+                    (
+                        format!("Folder  ·  {}", folder_name(std::slice::from_ref(child))),
+                        ChoiceIcon::Folder,
+                    )
                 } else {
                     let link = &state.bookmarks[links[index - children.len()]];
                     let page = title_or_url(&link.title, &link.url);
-                    if searching && !link.folder.is_empty() {
+                    let label = if searching && !link.folder.is_empty() {
                         format!("{page}  ·  {}", folder_name(&bookmark_path(&link.folder)))
                     } else {
                         page
-                    }
+                    };
+                    (label, ChoiceIcon::Bookmark)
                 }
             },
             |index| {
@@ -684,13 +715,13 @@ fn edit_existing_bookmark(hwnd: HWND, state: &mut State, wid: u64, index: usize)
     use BookmarkCommand::*;
     let bookmark = state.bookmarks[index].clone();
     let label = title_or_url(&bookmark.title, &bookmark.url);
-    match choose(
+    match choose_action(
         hwnd,
         &label,
         &[
-            ("Open in new tab", Open),
-            ("Edit bookmark…", Edit),
-            ("Delete bookmark", Delete),
+            ("Open in new tab", Open, ChoiceIcon::Page),
+            ("Edit bookmark…", Edit, ChoiceIcon::Bookmark),
+            ("Delete bookmark…", Delete, ChoiceIcon::Warning),
         ],
     )? {
         Open => open_link(state, wid, &bookmark.url),
@@ -765,36 +796,48 @@ enum HistoryChoice {
     Link(usize),
 }
 
+#[derive(Clone)]
+enum HistoryCommand {
+    Open,
+    Remove,
+}
+
 fn history(hwnd: HWND, state: &mut State, wid: u64) -> Option<u64> {
     use HistoryChoice::*;
+    const RECENT_TITLE: &str = "Recently visited pages";
+
     let mut query = String::new();
     let mut page = 0;
     loop {
+        if state.history.is_empty() {
+            info(hwnd, RECENT_TITLE, "No browsing history yet.");
+            return None;
+        }
         let mut entries: Vec<_> = if query.is_empty() {
             (0..state.history.len()).collect()
         } else {
             matching_links(&state.history, query_matcher(&query))
         };
         entries.sort_unstable_by_key(|&index| Reverse((state.history[index].timestamp, index)));
-        let mut commands = vec![("Search history…", Search)];
+        let mut commands = vec![("Search history…", Search, ChoiceIcon::Search)];
         let title = if query.is_empty() {
-            "Recently visited pages".to_owned()
+            RECENT_TITLE.to_owned()
         } else {
-            commands.insert(0, ("Show recent visits", Recent));
+            commands.insert(0, ("Show recent visits", Recent, ChoiceIcon::Back));
             format!("History results for {}", label(&query, 80))
         };
-        if !state.history.is_empty() {
-            commands.push(("Clear browsing history…", Clear));
-        }
+        commands.push(("Clear browsing history…", Clear, ChoiceIcon::Warning));
+        let description = entries.is_empty().then_some("No pages match your search.");
         match pick_paged_rows_from(
-            hwnd,
-            &title,
+            |labels, icons| {
+                choose_with_icons(hwnd, &title, description.unwrap_or(""), labels, None, icons)
+            },
             &commands,
             entries.len(),
             &mut page,
             |index| {
                 let entry = &state.history[entries[index]];
-                title_or_url(&entry.title, &entry.url)
+                (title_or_url(&entry.title, &entry.url), ChoiceIcon::Page)
             },
             |index| Link(entries[index]),
         )? {
@@ -823,16 +866,30 @@ fn history(hwnd: HWND, state: &mut State, wid: u64) -> Option<u64> {
                 }
             }
             Link(index) => {
-                if let Some(item) = choose(
+                match choose_action(
                     hwnd,
                     "History entry",
-                    &[("Open in new tab", true), ("Remove from history", false)],
+                    &[
+                        ("Open in new tab", HistoryCommand::Open, ChoiceIcon::Page),
+                        (
+                            "Remove from history…",
+                            HistoryCommand::Remove,
+                            ChoiceIcon::Warning,
+                        ),
+                    ],
                 ) {
-                    if item {
+                    Some(HistoryCommand::Open) => {
                         let url = state.history[index].url.clone();
                         return open_link(state, wid, &url);
                     }
-                    state.history.remove(index);
+                    Some(HistoryCommand::Remove) => {
+                        let entry = &state.history[index];
+                        let label = title_or_url(&entry.title, &entry.url);
+                        if confirm(hwnd, "Remove from history", &format!("Remove {label}?")) {
+                            state.history.remove(index);
+                        }
+                    }
+                    None => {}
                 }
             }
         }
@@ -859,16 +916,23 @@ fn search_tabs(hwnd: HWND, state: &mut State) -> Option<u64> {
             .iter()
             .map(|window| window.id)
             .collect();
-        let selected = paged_pick(hwnd, "Open tabs", &[], &matches, |(wid, tab)| {
-            let description = tab_label(tab);
-            if window_ids.len() > 1 {
-                if let Some(index) = window_ids.iter().position(|id| id == wid) {
-                    return format!("{description}  ·  Window {}", index + 1);
+        let id = pick_paged_rows(
+            hwnd,
+            "Open tabs",
+            &[],
+            matches.len(),
+            |index| {
+                let (wid, tab) = matches[index];
+                let description = tab_label(tab);
+                if window_ids.len() > 1 {
+                    if let Some(index) = window_ids.iter().position(|id| *id == wid) {
+                        return format!("{description}  ·  Window {}", index + 1);
+                    }
                 }
-            }
-            description
-        })?;
-        let id = selected.1.id;
+                description
+            },
+            |index| matches[index].1.id,
+        )?;
         state.session.select(id);
         return Some(id);
     }
@@ -956,7 +1020,7 @@ pub(super) fn duplicates(hwnd: HWND, session: &Session, wid: u64) -> Option<Dupl
         info(hwnd, "Duplicate tabs", "This window has no duplicate tabs.");
         return None;
     }
-    let commands = [("Close all extra copies…", CloseAll)];
+    let commands = [("Close all extra copies…", CloseAll, ChoiceIcon::None)];
     let show_close_all = groups.iter().flatten().any(|copy| copy.close);
     loop {
         let choice = pick_paged_rows(
@@ -974,7 +1038,7 @@ pub(super) fn duplicates(hwnd: HWND, session: &Session, wid: u64) -> Option<Dupl
         match choice {
             Group(index) => {
                 let group = &groups[index];
-                let commands = [("Close extra copies…", CloseGroup)];
+                let commands = [("Close extra copies…", CloseGroup, ChoiceIcon::None)];
                 match pick_paged_rows(
                     hwnd,
                     "Copies of this tab",
@@ -1027,6 +1091,39 @@ pub(super) fn duplicates(hwnd: HWND, session: &Session, wid: u64) -> Option<Dupl
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn picker_preserves_row_icons_and_indices_across_pages() {
+        let calls = Cell::new(0);
+        let mut page = 0;
+        let picked = pick_paged_rows_from(
+            |labels, icons| {
+                assert_eq!(labels.len(), icons.len());
+                assert_eq!(labels[0], labels[1]);
+                assert!(matches!(icons[0], ChoiceIcon::Search));
+                assert!(matches!(icons[1], ChoiceIcon::Bookmark));
+                if calls.replace(calls.get() + 1) == 0 {
+                    assert_eq!(labels.len(), PAGE_SIZE + 2);
+                    assert!(matches!(icons[PAGE_SIZE + 1], ChoiceIcon::Forward));
+                    Some(PAGE_SIZE + 1)
+                } else {
+                    assert_eq!(labels.len(), 3);
+                    assert!(matches!(icons[2], ChoiceIcon::Back));
+                    Some(1)
+                }
+            },
+            &[("Search bookmarks…", usize::MAX, ChoiceIcon::Search)],
+            PAGE_SIZE + 1,
+            &mut page,
+            |_| (String::from("Search bookmarks…"), ChoiceIcon::Bookmark),
+            |index| index,
+        );
+
+        assert_eq!(calls.get(), 2);
+        assert_eq!(page, 1);
+        assert_eq!(picked, Some(PAGE_SIZE));
+    }
 
     #[test]
     fn duplicate_cleanup_keeps_intentional_copies_in_each_tab_context() {

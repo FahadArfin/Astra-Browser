@@ -1,16 +1,11 @@
 //! Local sign-in organizer for sites already open in this Astra profile.
 
 use crate::platform;
+use crate::wizard::task_page::TaskPage;
 use model::{navigation, State};
 use std::collections::BTreeMap;
-use std::mem::size_of;
-use std::ptr::null_mut;
 use ui::dialog::{confirm, info, pick};
 use windows_sys::Win32::Foundation::HWND;
-use windows_sys::Win32::UI::Controls::{
-    TaskDialogIndirect, TASKDIALOGCONFIG, TASKDIALOG_BUTTON, TDCBF_CANCEL_BUTTON,
-    TDF_ALLOW_DIALOG_CANCELLATION, TDF_POSITION_RELATIVE_TO_WINDOW, TDF_USE_COMMAND_LINKS,
-};
 use windows_sys::Win32::UI::WindowsAndMessaging::IDCANCEL;
 
 const TITLE: &str = "Sign in to your sites";
@@ -133,37 +128,29 @@ fn choose_action(hwnd: HWND, origin: &str) -> Option<Choice> {
             "Open the site in your default browser\nContinue there with that browser’s profile and sign-ins.",
         ),
     ];
-    let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<_>>();
-    let title = wide(TITLE);
-    let heading = wide(origin);
-    let guidance = wide(GUIDANCE);
-    let labels = options.map(|(_, label)| wide(label));
-    let buttons: [_; 3] = std::array::from_fn(|index| TASKDIALOG_BUTTON {
-        nButtonID: options[index].0 as i32,
-        pszButtonText: labels[index].as_ptr(),
-    });
-    let config = TASKDIALOGCONFIG {
-        cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
-        hwndParent: hwnd,
-        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION
-            | TDF_POSITION_RELATIVE_TO_WINDOW
-            | TDF_USE_COMMAND_LINKS,
-        dwCommonButtons: TDCBF_CANCEL_BUTTON,
-        pszWindowTitle: title.as_ptr(),
-        pszMainInstruction: heading.as_ptr(),
-        pszContent: guidance.as_ptr(),
-        cButtons: buttons.len() as u32,
-        pButtons: buttons.as_ptr(),
-        nDefaultButton: IDCANCEL,
-        cxWidth: 310,
-        ..TASKDIALOGCONFIG::default()
+    let buttons = options.map(|(choice, label)| (choice as i32, label));
+    let inline_origin = origin.len() <= 36;
+    let content;
+    let (heading, guidance) = if inline_origin {
+        (origin, GUIDANCE)
+    } else {
+        content = format!("{origin}\n\n{GUIDANCE}");
+        ("Choose where to sign in", content.as_str())
     };
-    let mut selected = IDCANCEL;
-    let result = unsafe { TaskDialogIndirect(&config, &mut selected, null_mut(), null_mut()) };
-    if result < 0 {
+    let page = TaskPage {
+        title: TITLE,
+        instruction: heading,
+        content: guidance,
+        scroll_content: !inline_origin,
+        buttons: &buttons,
+        command_links: true,
+        default_button: Some(IDCANCEL),
+        ..TaskPage::default()
+    };
+    let Some(selected) = page.show(hwnd) else {
         info(hwnd, TITLE, "Windows could not open the sign-in options.");
         return None;
-    }
+    };
     options
         .iter()
         .find_map(|(choice, _)| (*choice as i32 == selected).then_some(*choice))

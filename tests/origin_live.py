@@ -4,6 +4,7 @@ import argparse
 from collections import Counter
 from contextlib import contextmanager
 import ctypes
+from ctypes import wintypes
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -13,10 +14,11 @@ import sys
 import tempfile
 import threading
 
-from features import FeatureRun, GW_OWNER, IDOK, WM_COMMAND
+from features import FeatureRun, GW_OWNER, IDOK, LB_SETCURSEL, WM_COMMAND
 from isolated_checks import check_desktop
 from msaa_live import ROLE_PAGE_TAB, ROLE_PUSH_BUTTON, client_for, require
-from smoke import Browser, SmokeFailure, WM_GETTEXT
+from keyboard_nav import GuiThreadInfo
+from smoke import Browser, SmokeFailure, WM_GETTEXT, bind
 from wizard import WM_CHAR, WM_CONTEXTMENU
 
 
@@ -177,6 +179,14 @@ class OriginRun(FeatureRun):
         self.browser.send(edit, WM_GETTEXT, len(text), text)
         return text.value
 
+    def select_row(self, dialog, text):
+        control, rows = self.list_rows(dialog)
+        matches = [index for index, row in enumerate(rows) if row == text]
+        require(len(matches) == 1, f"Expected one row matching {text!r}, got {rows!r}")
+        require(self.scalar(control, LB_SETCURSEL, matches[0]) == matches[0],
+                f"Could not select {text!r}")
+        self.browser.post(dialog, WM_COMMAND, IDOK)
+
     def open_site_action(self, server, row):
         with client_for(self, self.frame) as client:
             cue = client.find(client.children(), "Site information", ROLE_PUSH_BUTTON)
@@ -206,7 +216,7 @@ class OriginRun(FeatureRun):
         _, rows = self.list_rows(storage)
         require(any(row.startswith("Usage details · ") and row.endswith(" quota") for row in rows),
                 "Site storage did not report origin usage and quota")
-        self.select_row(storage, "Count session cookies for this page")
+        self.select_row(storage, "Count session cookies for this page · host only")
         dialog = self.dialog("Session cookies")
         noun = "cookie" if server.cookie_count == 1 else "cookies"
         content = self.detail(dialog)
@@ -219,8 +229,11 @@ class OriginRun(FeatureRun):
         self.select_row(self.site_storage(server), "Clear Local storage…")
         prompt = self.dialog("Clear site data")
         content = self.detail(prompt)
-        require(f"Clear the following first-party storage for {server.origin}?" in content
-                and "Local storage" in content, "Clear prompt did not identify the exact scope")
+        require(content.splitlines()[:3] == [
+            f"Clear the following first-party storage for {server.origin}?", "", "Local storage",
+        ], "Clear prompt did not identify the exact scope")
+        require(self.scalar(prompt, DM_GETDEFID) == ((DC_HASDEFID << 16) | IDCANCEL),
+                "The clear confirmation does not default to No")
         self.browser.post(prompt, WM_COMMAND, IDOK if confirm else IDCANCEL)
         self.wait("the clear confirmation to close", lambda: prompt not in self.windows())
         if confirm:
@@ -323,11 +336,26 @@ class OriginRun(FeatureRun):
             self.frame = self.wait("Astra main frame", self.first_frame)
             self.wait("native start page", lambda: self.browser.state(self.frame) == ("New tab — Astra", ""))
             self.read_password_tools(PASSWORD_OFF)
-            self.select_row(self.open_password_tools(), "Open Extensions to review a password manager")
-            review = self.dialog("Extensions are turned off")
-            require("Review a local folder without installing…" in self.list_rows(review)[1],
+            self.select_row(self.open_password_tools(), "Open Extensions to review a password manager…")
+            review = self.dialog("Extensions · Off")
+            require("Review folder permissions…" in self.list_rows(review)[1],
                     "The profile handoff did not offer existing extension review")
-            self.close_dialog(review)
+            self.select_row(review, "Extension settings…")
+            settings = self.dialog("Astra Browser Settings")
+            tabs = self.wait("settings navigation", lambda: self.child(settings, "SysTabControl32"))
+            self.wait("Privacy page selected", lambda: self.scalar(tabs, 0x130B) == 3)
+            user = ctypes.WinDLL("user32", use_last_error=True)
+            control = bind(user, "GetDlgItem", wintypes.HWND, wintypes.HWND, ctypes.c_int)
+            extensions = control(settings, 142)
+            self.browser.require_owned(extensions)
+            keyboard = bind(user, "GetGUIThreadInfo", wintypes.BOOL, wintypes.DWORD, ctypes.POINTER(GuiThreadInfo))
+            thread = bind(user, "GetWindowThreadProcessId", wintypes.DWORD, wintypes.HWND, ctypes.c_void_p)
+            info = GuiThreadInfo(size=ctypes.sizeof(GuiThreadInfo))
+            self.wait("focus on the extensions checkbox",
+                      lambda: keyboard(thread(settings, None), ctypes.byref(info)) and info.focus == extensions)
+            require(self.scalar(extensions, 0x00F0) == 0, "Opening extension settings enabled extensions")
+            self.close_dialog(settings)
+            checks["extension_settings"] = "Focused the unchecked option on the Privacy page, then canceled."
             self.probe(first, "seed", "seeded")
             first_address = self.site_address(first)
             self.probe(second, "seed", "seeded")
@@ -359,7 +387,7 @@ class OriginRun(FeatureRun):
             checks["ASTRA-0622"] = self.cancel_credential_manager(second)
             before = self.browser.state(self.frame)
             self.read_password_tools(PASSWORD_OFF)
-            self.select_row(self.open_password_tools(), "Open Windows Credential Manager")
+            self.select_row(self.open_password_tools(), "Open Windows Credential Manager…")
             self.decline_credential_manager()
             self.close_dialog(self.dialog(PASSWORD_TOOLS))
             require(self.browser.frames() == [self.frame] and self.browser.state(self.frame) == before,

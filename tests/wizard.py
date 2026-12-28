@@ -520,8 +520,8 @@ def run(exe, out, timeout, observe):
                 if original[name] == value:
                     raise SmokeFailure(f"Fixture must propose a different value for {name}")
             browser.click_task(welcome, CHOOSE_FILE)
-            sources = browser.dialog(SOURCE_TITLE)
-            browser.click_task(sources, BACK)
+            source_dialog = browser.dialog(SOURCE_TITLE)
+            browser.click_task(source_dialog, BACK)
             welcome = browser.dialog("Astra setup")
             cancelled, checkpoint = browser.wait("the profile after returning to setup",
                                                 lambda: read_session(database))

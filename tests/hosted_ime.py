@@ -2,6 +2,7 @@
 
 import argparse
 from collections import Counter
+from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes as w
 import json
@@ -19,7 +20,7 @@ from hosted_clipboard import require_hosted_candidate
 from ime_live import EM_SETSEL, INITIAL_TITLE, SUGGESTIONS_CLASS, TARGET_TITLE, input_layout_inventory
 from keyboard_nav import GuiThreadInfo, VK_SPACE
 from permissions_live import HostedPermissionInput
-from smoke import FixtureHandler, SmokeFailure, VK_RETURN, WM_SETTEXT, bind, loopback_fixture, win_error
+from smoke import Browser, FixtureHandler, SmokeFailure, VK_RETURN, WM_SETTEXT, bind, loopback_fixture, win_error
 from wheel_live import Input, MouseInput, WheelInput
 from wizard import assert_equal, disposable_workspace
 
@@ -208,6 +209,34 @@ class HostedIme(FeatureRun):
     def __init__(self, args, fixture, profile, inputs):
         super().__init__(args, fixture, profile)
         self.inputs = inputs
+
+    @contextmanager
+    def fixture_session(self):
+        profile = self.profile / "candidate"
+        profile.mkdir()
+        output = self.args.out / "candidate"
+        output.mkdir()
+        url = self.fixture.url("one")
+        self.browser = Browser(self.native, self.args.exe, profile, output, restore=False, launch_args=(url,))
+        try:
+            try:
+                # Cold-start the renderer through the launch URL. The address test
+                # begins after startup and submits its own real Enter keystrokes.
+                self.frame = self.wait("Astra main frame", self.first_frame)
+                self.wait("loopback WebView2 page", lambda: self.fixture.beacons("one") > 0, timeout=25)
+                self.wait("loopback native title", lambda: self.browser.state(self.frame) == (INITIAL_TITLE, url))
+            finally:
+                with self.fixture.lock:
+                    self.report["startup_fixture"] = {
+                        "documents": self.fixture.documents["one"],
+                        "ready_beacons": self.fixture.ready["one"],
+                    }
+            yield
+        finally:
+            try:
+                self.dismiss_dialogs()
+            finally:
+                self.browser.cleanup()
 
     def suggestions(self):
         return any(self.class_name(hwnd) == SUGGESTIONS_CLASS for hwnd in self.windows())
@@ -468,9 +497,10 @@ def main():
             report["checks"] = run.report
             env = {key: value for key, value in os.environ.items() if not key.upper().startswith("WEBVIEW2_")}
             env["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = (
-                f"--disable-background-networking --proxy-server=http://127.0.0.1:{fixture.server_port}"
+                "--disable-background-networking "
+                f"--proxy-server=http://127.0.0.1:{fixture.server_port} --proxy-bypass-list=127.0.0.1"
             )
-            with patch.dict(os.environ, env, clear=True), run.session("candidate"):
+            with patch.dict(os.environ, env, clear=True), run.fixture_session():
                 report["stage"] = "native address candidate and navigation"
                 run.exercise_address()
                 report["stage"] = "WebView2 textarea candidate and trusted composition"

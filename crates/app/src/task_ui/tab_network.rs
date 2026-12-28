@@ -2,8 +2,6 @@
 use super::wide;
 use std::{
     cell::Cell,
-    mem::size_of,
-    ptr::null_mut,
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -13,19 +11,17 @@ use webview2_com::{
 };
 use windows::core::Interface;
 use windows_sys::Win32::{
-    Foundation::HWND,
-    UI::{
-        Controls::{
-            TaskDialogIndirect, TASKDIALOGCONFIG, TDCBF_CLOSE_BUTTON, TDE_CONTENT,
-            TDF_ALLOW_DIALOG_CANCELLATION, TDF_CALLBACK_TIMER, TDF_POSITION_RELATIVE_TO_WINDOW,
-            TDM_SET_ELEMENT_TEXT, TDN_TIMER,
-        },
-        WindowsAndMessaging::SendMessageW,
-    },
+    Foundation::{HWND, LPARAM, WPARAM},
+    System::SystemServices::SS_NOPREFIX,
+    UI::WindowsAndMessaging::*,
 };
 
 const INTERVAL: Duration = Duration::from_secs(2);
 const TITLE: &str = "Tab network activity";
+const TIMER: usize = 1;
+const CONTENT: u16 = 100;
+const BUTTON: u16 = 0x0080;
+const STATIC: u16 = 0x0082;
 
 #[derive(Clone, Copy, Default, PartialEq)]
 struct ResponseCounts {
@@ -171,24 +167,26 @@ pub(super) fn show(owner: HWND, view: &ICoreWebView2) {
         }),
         displayed: Cell::new(None),
     };
-    let title = wide(TITLE);
-    let initial = wide(&content(counts, None));
-    let config = TASKDIALOGCONFIG {
-        cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
-        hwndParent: owner,
-        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION
-            | TDF_CALLBACK_TIMER
-            | TDF_POSITION_RELATIVE_TO_WINDOW,
-        dwCommonButtons: TDCBF_CLOSE_BUTTON,
-        pszWindowTitle: title.as_ptr(),
-        pszMainInstruction: title.as_ptr(),
-        pszContent: initial.as_ptr(),
-        pfCallback: Some(on_timer),
-        lpCallbackData: (&raw const meter) as isize,
-        ..Default::default()
-    };
+    let mut template = ui::dialog::Template::new(TITLE, 306, 122);
+    template.add(
+        STATIC,
+        CONTENT,
+        SS_NOPREFIX,
+        0,
+        [10, 10, 286, 82],
+        &content(counts, None),
+    );
+    template.add(
+        BUTTON,
+        IDCANCEL as u16,
+        WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
+        0,
+        [244, 94, 52, 20],
+        "Close",
+    );
     // The modal call returns before the callback data and its observation are dropped.
-    let status = unsafe { TaskDialogIndirect(&config, null_mut(), null_mut(), null_mut()) };
+    let status =
+        unsafe { template.show_custom(owner, Some(dialog_proc), (&raw const meter) as LPARAM) };
     drop(observation);
     if status < 0 {
         ui::dialog::info(
@@ -199,28 +197,36 @@ pub(super) fn show(owner: HWND, view: &ICoreWebView2) {
     }
 }
 
-unsafe extern "system" fn on_timer(
-    dialog: HWND,
-    message: u32,
-    _: usize,
-    _: isize,
-    data: isize,
-) -> i32 {
-    if message == TDN_TIMER as u32 {
-        let meter = unsafe { &*(data as *const Meter<'_>) };
-        if let Some(text) = meter.update(Instant::now()) {
-            let text = wide(&text);
-            unsafe {
-                SendMessageW(
-                    dialog,
-                    TDM_SET_ELEMENT_TEXT as u32,
-                    TDE_CONTENT as usize,
-                    text.as_ptr() as isize,
-                );
+unsafe extern "system" fn dialog_proc(dialog: HWND, message: u32, wp: WPARAM, lp: LPARAM) -> isize {
+    match message {
+        WM_INITDIALOG => {
+            SetWindowLongPtrW(dialog, GWLP_USERDATA, lp);
+            ui::controls::install(dialog);
+            if SetTimer(dialog, TIMER, 250, None) == 0 {
+                EndDialog(dialog, -1);
             }
         }
+        WM_TIMER if wp == TIMER => {
+            let meter = GetWindowLongPtrW(dialog, GWLP_USERDATA) as *const Meter<'_>;
+            if let Some(text) = meter
+                .as_ref()
+                .and_then(|meter| meter.update(Instant::now()))
+            {
+                SetDlgItemTextW(dialog, CONTENT as i32, wide(&text).as_ptr());
+            }
+        }
+        WM_CLOSE => {
+            EndDialog(dialog, 0);
+        }
+        WM_COMMAND if wp as u16 == IDCANCEL as u16 => {
+            EndDialog(dialog, 0);
+        }
+        WM_DESTROY => {
+            KillTimer(dialog, TIMER);
+        }
+        _ => return 0,
     }
-    0
+    1
 }
 
 #[cfg(test)]

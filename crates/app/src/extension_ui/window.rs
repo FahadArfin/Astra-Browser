@@ -7,12 +7,19 @@ use std::rc::{Rc, Weak};
 use std::sync::OnceLock;
 
 use engine::extensions::{self, PageKind, Pages, Panel};
+use ui::theme::Theme;
 use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2;
 use windows_sys::core::{w, PCWSTR};
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_COLOR_DEFAULT,
+    DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_DEFAULT, DWMWCP_ROUNDSMALL,
+};
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateFontIndirectW, DeleteObject, GetMonitorInfoW, GetStockObject, MonitorFromWindow,
-    COLOR_BTNFACE, DEFAULT_GUI_FONT, HFONT, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    CreateFontIndirectW, CreateSolidBrush, DeleteObject, FillRect, GetMonitorInfoW, GetStockObject,
+    GetSysColorBrush, InvalidateRect, MonitorFromWindow, SetBkColor, SetTextColor, COLOR_WINDOW,
+    DEFAULT_GUI_FONT, HBRUSH, HDC, HFONT, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
@@ -48,6 +55,8 @@ struct Window {
     host: Cell<HWND>,
     status: Cell<HWND>,
     font: Cell<HFONT>,
+    theme: Cell<Theme>,
+    background: Cell<HBRUSH>,
     content: RefCell<Content>,
     completion: RefCell<Option<Result<Panel, String>>>,
     // The native start page borrows a temporary profile controller. Keep it
@@ -98,17 +107,10 @@ pub(super) fn open(
         PageKind::Options => "Extension settings",
         PageKind::Popup => "Extension action",
     };
-    let name = super::display(item.name.trim());
-    let mut characters = name.chars();
-    let mut name = characters.by_ref().take(48).collect::<String>();
-    if characters.next().is_some() {
-        name.push('…');
-    }
-    if name.is_empty() {
-        name.clone_from(&item.id);
-    }
+    let name = super::extension_name(item);
     // Directional isolation keeps an extension name between the trusted labels.
     let title = wide(&format!("{prefix} · \u{2068}{name}\u{2069} · Astra"));
+    let theme = panel_theme(owner);
     let state = Rc::new(Window {
         owner,
         id: item.id.clone(),
@@ -117,6 +119,8 @@ pub(super) fn open(
         host: Cell::new(null_mut()),
         status: Cell::new(null_mut()),
         font: Cell::new(null_mut()),
+        theme: Cell::new(theme),
+        background: Cell::new(unsafe { CreateSolidBrush(theme.surface) }),
         content: RefCell::new(Content::Loading),
         completion: RefCell::new(None),
         startup_owner: RefCell::new(Some(startup_owner)),
@@ -226,6 +230,7 @@ impl Window {
         {
             return false;
         }
+        self.apply_frame();
         self.update_font();
         self.resize();
         true
@@ -335,6 +340,16 @@ impl Window {
             dpi(self.hwnd.get()),
         ) != 0
         {
+            if !self.theme.get().high {
+                let face = wide("Segoe UI");
+                metrics.lfMessageFont.lfFaceName.fill(0);
+                metrics.lfMessageFont.lfFaceName[..face.len()].copy_from_slice(&face);
+                metrics.lfMessageFont.lfHeight = -metrics
+                    .lfMessageFont
+                    .lfHeight
+                    .saturating_abs()
+                    .max(pixels(14, dpi(self.hwnd.get())));
+            }
             CreateFontIndirectW(&metrics.lfMessageFont)
         } else {
             null_mut()
@@ -348,6 +363,76 @@ impl Window {
         SendMessageW(status, WM_SETFONT, display_font as WPARAM, 1);
         if !old.is_null() {
             DeleteObject(old);
+        }
+    }
+
+    fn background(&self) -> HBRUSH {
+        let brush = self.background.get();
+        if brush.is_null() {
+            unsafe { GetSysColorBrush(COLOR_WINDOW) }
+        } else {
+            brush
+        }
+    }
+
+    unsafe fn apply_frame(&self) {
+        let hwnd = self.hwnd.get();
+        let theme = self.theme.get();
+        let dark = i32::from(theme.dark && !theme.high);
+        let corners = if theme.high {
+            DWMWCP_DEFAULT
+        } else {
+            DWMWCP_ROUNDSMALL
+        };
+        let frame_color = |color| {
+            if theme.high {
+                DWMWA_COLOR_DEFAULT
+            } else {
+                color
+            }
+        };
+        for (attribute, value) in [
+            (DWMWA_USE_IMMERSIVE_DARK_MODE, dark as u32),
+            (DWMWA_WINDOW_CORNER_PREFERENCE, corners as u32),
+            (DWMWA_CAPTION_COLOR, frame_color(theme.tray)),
+            (DWMWA_TEXT_COLOR, frame_color(theme.text)),
+            (DWMWA_BORDER_COLOR, frame_color(theme.edge)),
+        ] {
+            DwmSetWindowAttribute(
+                hwnd,
+                attribute as u32,
+                std::ptr::from_ref(&value).cast(),
+                size_of::<u32>() as u32,
+            );
+        }
+    }
+
+    unsafe fn update_theme(&self) {
+        let hwnd = self.hwnd.get();
+        if hwnd.is_null() {
+            return;
+        }
+        let theme = panel_theme(self.owner);
+        let old = self.theme.replace(theme);
+        if theme == old {
+            return;
+        }
+        if theme.surface != old.surface {
+            let brush = self.background.replace(CreateSolidBrush(theme.surface));
+            if !brush.is_null() {
+                DeleteObject(brush);
+            }
+        }
+        self.apply_frame();
+        if self.hwnd.get() == hwnd {
+            if theme.high != old.high {
+                self.update_font();
+            }
+            InvalidateRect(hwnd, null(), 1);
+            let status = self.status.get();
+            if !status.is_null() {
+                InvalidateRect(status, null(), 1);
+            }
         }
     }
 
@@ -399,6 +484,10 @@ impl Drop for Window {
         if !font.is_null() {
             unsafe { DeleteObject(font) };
         }
+        let background = self.background.get();
+        if !background.is_null() {
+            unsafe { DeleteObject(background) };
+        }
     }
 }
 
@@ -410,7 +499,6 @@ unsafe fn register(instance: HINSTANCE) -> bool {
             lpfnWndProc: Some(window_proc),
             hInstance: instance,
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
-            hbrBackground: (COLOR_BTNFACE + 1) as _,
             lpszClassName: CLASS,
             ..Default::default()
         }) != 0
@@ -469,6 +557,24 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
     match message {
         WM_CLOSE => state.close(),
         WM_KEYDOWN if wp == WPARAM::from(VK_ESCAPE) => state.close(),
+        WM_ERASEBKGND => {
+            let mut client = RECT::default();
+            if GetClientRect(hwnd, &mut client) != 0 {
+                FillRect(wp as HDC, &client, state.background());
+            }
+            return 1;
+        }
+        WM_CTLCOLORSTATIC => {
+            let dc = wp as HDC;
+            let theme = state.theme.get();
+            SetTextColor(dc, theme.text);
+            SetBkColor(dc, theme.surface);
+            return state.background() as LRESULT;
+        }
+        WM_ACTIVATE | WM_THEMECHANGED | WM_SETTINGCHANGE | WM_SYSCOLORCHANGE => {
+            state.update_theme();
+            return DefWindowProcW(hwnd, message, wp, lp);
+        }
         WM_DESTROY => {
             state.hwnd.set(null_mut());
             state.host.set(null_mut());
@@ -506,6 +612,16 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
         _ => return DefWindowProcW(hwnd, message, wp, lp),
     }
     0
+}
+
+fn panel_theme(owner: HWND) -> Theme {
+    let theme = Theme::for_window(owner);
+    // The system contrast notification may reach this window before its owner
+    // refreshes the registered browser palette.
+    if theme.high || ui::high_contrast() {
+        return Theme::for_window(null_mut());
+    }
+    theme
 }
 
 fn initial_bounds(owner: HWND, kind: PageKind) -> Result<[i32; 4], String> {

@@ -122,7 +122,7 @@ Focused playback bounds individual append sizes, limits SourceBuffers, and trims
 
 ### Release the original page
 
-If the full site is already open, start the separate player and check it first. Choose **Tools → Unload this video tab** or right-click the tab and choose **Tab memory → Unload tab**. Playback, calls and chat in the original page stop. Astra retains the link for a fresh reload and clears that tab's back history. Save edits first. The command does not unload protected tabs or pending transfers.
+If the full site is already open, start the separate player and check it first. Choose **Tools → Unload video tab** or right-click the tab and choose **Tab memory → Unload tab**. Playback, calls and chat in the original page stop. Astra retains the link for a fresh reload and clears that tab's back history. Save edits first. The command does not unload protected tabs or pending transfers.
 
 In [a two-page local check](../tests/unload_live.py) private RAM across the Astra process tree went from 97.5 MiB to 3.4 MiB two seconds after both tabs were unloaded. All seven WebView2 processes exited. The native shell remained open, and reselecting each tab reloaded its original URL once. A separate [menu-launch check](../tests/servo_switch_live.py) loaded a local capability page in Servo alongside a regular Astra tab. Unloading the original left both windows open and closed all six WebView2 processes. These are local lifecycle checks. The 3.4 MiB reading excludes video playback.
 

@@ -28,9 +28,13 @@ const REQUIRED: u32 = SYSTEM_MANDATORY_LABEL_NO_READ_UP
 pub(super) fn harden() -> Result<()> {
     // SAFETY: The process pseudo-handle is borrowed.
     let process = unsafe { GetCurrentProcess() };
-    let token = open_self_token(process, READ_CONTROL)?;
-    strengthen_label(process, || Ok(None))?;
+    let stage = |name, error: Error| Error::new(error.code(), format!("{name} ({error})"));
+    let token = open_self_token(process, READ_CONTROL)
+        .map_err(|error| stage("Open Astra primary token for label query", error))?;
+    strengthen_label(process, || Ok(None))
+        .map_err(|error| stage("Verify Astra process-object label", error))?;
     strengthen_label(*token, || open_self_token(process, WRITE_OWNER).map(Some))
+        .map_err(|error| stage("Verify Astra primary-token object label", error))
 }
 
 fn open_self_token(process: HANDLE, access: u32) -> Result<Owned<HANDLE>> {

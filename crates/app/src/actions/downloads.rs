@@ -3,6 +3,7 @@ use engine::downloads::{self, WaitDisposition};
 use storage::DownloadSource;
 
 mod recovery;
+mod surface;
 mod waiting;
 use crate::closing::DownloadDecision;
 
@@ -180,7 +181,7 @@ impl App {
                 "Cancel a download".to_owned(),
             ];
             labels.extend(choices.iter().map(|(_, choice)| choice.label()));
-            let (index, cancel) = match dialog::pick(hwnd, TITLE, &labels) {
+            let (index, cancel) = match dialog::choose(hwnd, TITLE, &labels) {
                 None => return Ok(()),
                 Some(0) => break,
                 Some(1) => continue,
@@ -189,7 +190,7 @@ impl App {
                         .iter()
                         .map(|(_, choice)| choice.cancel_label())
                         .collect();
-                    let Some(index) = dialog::pick(hwnd, "Cancel a download", &labels) else {
+                    let Some(index) = dialog::choose(hwnd, "Cancel a download", &labels) else {
                         continue;
                     };
                     (index, true)
@@ -238,15 +239,14 @@ impl App {
                     .filter_map(|tab| self.live.get(&tab.id))
                     .find(|live| live.shown)
             });
-        if let Some(live) = panel_view {
-            check(tools::downloads(&live.view.core))?;
-        } else {
-            dialog::info(
-                hwnd,
-                TITLE,
-                "Open a web page to display the WebView2 downloads panel.",
-            );
+        if panel_view.is_some_and(|live| tools::downloads(&live.view.core).is_ok()) {
+            return Ok(());
         }
-        Ok(())
+        surface::show(
+            hwnd,
+            self.profile.private,
+            window.tabs.iter().any(|tab| downloads::active(tab.id)),
+            panel_view.is_some(),
+        )
     }
 }

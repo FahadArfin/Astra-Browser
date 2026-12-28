@@ -263,7 +263,7 @@ fn split(hwnd: HWND, session: &mut Session, wid: u64, id: u64) {
         dialog::info(
             hwnd,
             "Split view",
-            "Split view requires two open web tabs in the current workspace.",
+            "Open two web tabs in this workspace, then drag one to the left or right edge of the page.",
         );
     }
 }

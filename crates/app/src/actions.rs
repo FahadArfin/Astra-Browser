@@ -6,6 +6,7 @@ pub(crate) use astra_updates::command as update_check_command;
 pub(crate) use media_controls::MediaControlsReady;
 
 use super::*;
+use crate::wizard::task_page::TaskPage;
 use engine::{privacy, tools};
 use extension_ui::{ActionScope, EntryPoint};
 use model::Action::*;
@@ -25,25 +26,13 @@ fn about_astra(
     can_restart: bool,
 ) -> AboutOutcome {
     use engine::runtime_updates::InstalledVersion;
-    use std::{
-        mem::size_of,
-        ptr::{null, null_mut, without_provenance},
-    };
-    use windows_sys::w;
-    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows_sys::Win32::UI::{
-        Controls::{
-            TaskDialogIndirect, TASKDIALOGCONFIG, TASKDIALOGCONFIG_0, TASKDIALOG_BUTTON,
-            TDCBF_CLOSE_BUTTON, TDF_ALLOW_DIALOG_CANCELLATION, TDF_POSITION_RELATIVE_TO_WINDOW,
-            TDF_USE_COMMAND_LINKS,
-        },
-        WindowsAndMessaging::IDCLOSE,
-    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::IDCLOSE;
 
     const TITLE: &str = "About Astra and updates";
     const WEBVIEW2_UPDATES: &str = "https://developer.microsoft.com/microsoft-edge/webview2/";
     const ASTRA_RELEASES: &str = astra_updates::RELEASES_PAGE;
     const WEBRUST2_RELEASES: &str = "https://github.com/FahadArfin/WebRust2/releases";
+    const ASTRA_ICON: u16 = 1;
     const OPEN_WEBVIEW2_UPDATES: i32 = 100;
     const OPEN_ASTRA_RELEASES: i32 = 101;
     const OPEN_WEBRUST2_RELEASES: i32 = 102;
@@ -57,7 +46,7 @@ fn about_astra(
          Close all Astra windows, including private windows and other profiles, then reopen Astra. \
          Private tabs will be lost. The close action exits only this profile or private session."
     } else if environment.is_none() {
-        "WebView2 is inactive. Open a webpage to start the runtime."
+        "WebView2 is inactive. It starts when you open a website."
     } else if !report.compared {
         "Astra could not compare the running and installed WebView2 versions."
     } else {
@@ -68,7 +57,7 @@ fn about_astra(
         (true, false) => {
             "Live runtime update notices are unavailable. Reopen About to check local versions again."
         }
-        (false, false) => "WebView2 update notices begin when the runtime starts.",
+        (false, false) => "Microsoft maintains the WebView2 runtime.",
     };
     let running = report
         .running
@@ -84,78 +73,52 @@ fn about_astra(
         InstalledVersion::SkippedByOverride => "Skipped because a WebView2 launch override is set",
     };
     let heading = concat!("Astra Browser ", env!("CARGO_PKG_VERSION"));
-    let details = format!(
-        "{guidance}\n{notices}\n\nRunning WebView2    {running}\nInstalled WebView2    {installed}\n\n\
-         Microsoft services the Evergreen WebView2 Runtime. The runtime check compares local versions.\n\n\
-         Astra displays the running build's version. Use Windows to verify its Authenticode signature. \
-         Install Astra releases manually."
+    let mut content = format!(
+        "Running WebView2    {running}\nInstalled WebView2    {installed}\n\n\
+         {guidance}\n{notices}\nThis check reads local versions only."
     );
-    let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<_>>();
-    let title = wide(TITLE);
-    let heading_wide = wide(heading);
-    let mut content = format!("{details}\n\nUpdate pages open in your default browser.");
+    let mut footer = String::from(
+        "Release pages open in your default browser. Install Astra releases manually. \
+         Use Windows to check the publisher’s signature before installing.",
+    );
     let mut buttons = vec![
-        TASKDIALOG_BUTTON {
-            nButtonID: OPEN_WEBVIEW2_UPDATES,
-            pszButtonText: w!("Open Microsoft WebView2 updates"),
-        },
-        TASKDIALOG_BUTTON {
-            nButtonID: OPEN_ASTRA_RELEASES,
-            pszButtonText: w!("Open Astra releases on GitHub"),
-        },
-        TASKDIALOG_BUTTON {
-            nButtonID: OPEN_WEBRUST2_RELEASES,
-            pszButtonText: w!("Open releases for optional WebRust2"),
-        },
+        (OPEN_WEBVIEW2_UPDATES, "Open Microsoft WebView2 updates"),
+        (OPEN_ASTRA_RELEASES, "Open Astra releases on GitHub"),
+        (
+            OPEN_WEBRUST2_RELEASES,
+            "Open releases for optional WebRust2",
+        ),
     ];
     if !private {
-        content.push_str(
-            "\n\nCheck for Astra updates contacts GitHub for the latest stable release. \
-             Prereleases are listed on the Astra releases page.",
+        footer.push_str(
+            "\n\nChoosing “Check for Astra updates” requests public release metadata from GitHub. \
+             The check covers stable releases only.",
         );
-        buttons.push(TASKDIALOG_BUTTON {
-            nButtonID: CHECK_ASTRA_RELEASE,
-            pszButtonText: w!("Check for Astra updates"),
-        });
+        buttons.push((CHECK_ASTRA_RELEASE, "Check for Astra updates"));
     }
     if report.restart {
-        buttons.push(TASKDIALOG_BUTTON {
-            nButtonID: EXIT_FOR_WEBVIEW2_UPDATE,
-            pszButtonText: w!("Close this Astra session"),
-        });
+        buttons.push((EXIT_FOR_WEBVIEW2_UPDATE, "Close this Astra session"));
     }
     if report.restart && can_restart {
         content.push_str(
             "\n\nRestart this Astra profile saves the session and reopens it. Close other Astra sessions first.",
         );
-        buttons.push(TASKDIALOG_BUTTON {
-            nButtonID: RESTART_FOR_WEBVIEW2_UPDATE,
-            pszButtonText: w!("Restart this Astra profile"),
-        });
+        buttons.push((RESTART_FOR_WEBVIEW2_UPDATE, "Restart this Astra profile"));
     }
-    let content = wide(&content);
-    let config = TASKDIALOGCONFIG {
-        cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
-        hwndParent: hwnd,
-        hInstance: unsafe { GetModuleHandleW(null()) },
-        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION
-            | TDF_POSITION_RELATIVE_TO_WINDOW
-            | TDF_USE_COMMAND_LINKS,
-        dwCommonButtons: TDCBF_CLOSE_BUTTON,
-        pszWindowTitle: title.as_ptr(),
-        Anonymous1: TASKDIALOGCONFIG_0 {
-            pszMainIcon: without_provenance(1), // MAKEINTRESOURCEW(ASTRA_ICON)
-        },
-        pszMainInstruction: heading_wide.as_ptr(),
-        pszContent: content.as_ptr(),
-        cButtons: buttons.len() as u32,
-        pButtons: buttons.as_ptr(),
-        nDefaultButton: IDCLOSE,
-        ..TASKDIALOGCONFIG::default()
+    buttons.push((IDCLOSE, "Close"));
+    let page = TaskPage {
+        title: TITLE,
+        instruction: heading,
+        content: &content,
+        footer: &footer,
+        buttons: &buttons,
+        stack_actions: true,
+        icon: Some(ASTRA_ICON),
+        default_button: Some(IDCLOSE),
+        hide_cancel: true,
+        ..TaskPage::default()
     };
-    let mut selected = IDCLOSE;
-    let result = unsafe { TaskDialogIndirect(&config, &mut selected, null_mut(), null_mut()) };
-    if result < 0 {
+    let Some(selected) = page.show(hwnd) else {
         let exit_hint = if report.restart {
             "\n\nChoose Exit in the main menu to close this Astra session."
         } else {
@@ -165,12 +128,12 @@ fn about_astra(
             hwnd,
             TITLE,
             &format!(
-                "{heading}\n\n{details}\n\nMicrosoft WebView2\n{WEBVIEW2_UPDATES}\n\n\
+                "{heading}\n\n{content}\n\n{footer}\n\nMicrosoft WebView2\n{WEBVIEW2_UPDATES}\n\n\
                  Astra releases\n{ASTRA_RELEASES}\n\nOptional WebRust2 releases\n{WEBRUST2_RELEASES}{exit_hint}"
             ),
         );
         return AboutOutcome::Dismissed;
-    }
+    };
     let destination = match selected {
         OPEN_WEBVIEW2_UPDATES => WEBVIEW2_UPDATES,
         OPEN_ASTRA_RELEASES => ASTRA_RELEASES,
@@ -292,6 +255,41 @@ fn check(r: windows::core::Result<()>) -> Result<(), String> {
     })
 }
 impl App {
+    pub(super) fn edit_settings(&mut self, wid: u64, hwnd: HWND, start_at: settings::StartAt) {
+        let old_theme = self.state.settings.theme.clone();
+        let old_page_theme = self.state.settings.page_theme;
+        let old_sleep_minutes = self.state.settings.sleep_minutes;
+        let old_exclusions = self.state.settings.exclusions.clone();
+        let follow = settings::edit(hwnd, &mut self.state.settings, start_at);
+        if self.state.settings.sleep_minutes != old_sleep_minutes
+            || self.state.settings.exclusions != old_exclusions
+        {
+            self.apply_sleep_preferences();
+        }
+        self.cache_policy();
+        let s = &self.state.settings;
+        // A controller can still be in flight when no view is live.
+        if let Some(environment) = &self.env {
+            environment.refresh_preferences(self.profile.private, s);
+        }
+        let mut filter_failed = false;
+        for l in self.live.values() {
+            filter_failed |= l.view.update_preferences(s).is_err();
+            let _ = privacy::set_tracking(&l.view.core, &s.tracking);
+        }
+        if s.page_theme != old_page_theme
+            || (s.page_theme == PageTheme::MatchBrowser && s.theme != old_theme)
+        {
+            self.update_page_theme(hwnd);
+        }
+        if filter_failed {
+            dialog::info(hwnd, "Content filters", "Some tabs could not apply the updated rules. Their previous rules are still active. Close and reopen those tabs to retry.");
+        }
+        if let Some(next) = follow {
+            queue(Msg::Act(wid, next));
+        }
+    }
+
     pub(super) fn action(
         &mut self,
         wid: u64,
@@ -649,40 +647,7 @@ impl App {
                 }
             }
             Import => self.import(wid, hwnd, false)?,
-            Settings => {
-                let old_theme = self.state.settings.theme.clone();
-                let old_page_theme = self.state.settings.page_theme;
-                let old_sleep_minutes = self.state.settings.sleep_minutes;
-                let old_exclusions = self.state.settings.exclusions.clone();
-                let follow = settings::edit(hwnd, &mut self.state.settings);
-                if self.state.settings.sleep_minutes != old_sleep_minutes
-                    || self.state.settings.exclusions != old_exclusions
-                {
-                    self.apply_sleep_preferences();
-                }
-                self.cache_policy();
-                let s = &self.state.settings;
-                // A controller can still be in flight when no view is live.
-                if let Some(environment) = &self.env {
-                    environment.refresh_preferences(self.profile.private, s);
-                }
-                let mut filter_failed = false;
-                for l in self.live.values() {
-                    filter_failed |= l.view.update_preferences(s).is_err();
-                    let _ = privacy::set_tracking(&l.view.core, &s.tracking);
-                }
-                if s.page_theme != old_page_theme
-                    || (s.page_theme == PageTheme::MatchBrowser && s.theme != old_theme)
-                {
-                    self.update_page_theme(hwnd);
-                }
-                if filter_failed {
-                    dialog::info(hwnd, "Content filters", "Some tabs could not apply the updated rules. Their previous rules are still active. Close and reopen those tabs to retry.");
-                }
-                if let Some(next) = follow {
-                    queue(Msg::Act(wid, next));
-                }
-            }
+            Settings => self.edit_settings(wid, hwnd, settings::StartAt::Appearance),
             Vertical => self.state.settings.vertical = !self.state.settings.vertical,
             CollapseSidebar => self.state.settings.collapsed = !self.state.settings.collapsed,
             Compact => self.state.settings.compact = !self.state.settings.compact,
@@ -724,7 +689,7 @@ impl App {
                     }
                 }
             }
-            Help => dialog::info(
+            Help => dialog::report(
                 hwnd,
                 "Astra keyboard shortcuts",
                 &model::shortcuts::help_for(&self.state.settings),
