@@ -20,12 +20,43 @@ from urllib.parse import urlsplit
 
 from isolated_desktop import run_on_desktop
 import smoke
+import playback
 from site_efficiency import METRICS, WindowsMetrics, public_url, runner
 
 
 STARTUP_TIMEOUT = 20
 SETTLE_SECONDS = 5
 SAMPLE_SECONDS = 3
+CONTROL_PAGE = b"""<!doctype html><meta charset=utf-8>
+<title>WebRust2 local playback test</title>
+<style>body {margin:0;background:#152033;color:white;font:24px sans-serif}
+video {width:100%;height:70vh}p {margin:24px}</style>
+<video id="v" src="clip.mp4" autoplay muted playsinline></video>
+<p id="s">Measuring video support</p>
+<script>
+const video = document.querySelector("video");
+video.muted = true;
+function report() {
+    const data = {
+        mediaSource: typeof MediaSource !== "undefined",
+        eme: typeof navigator.requestMediaKeySystemAccess === "function",
+        h264: video.canPlayType('video/mp4; codecs="avc1.42E01E"'),
+        av1: video.canPlayType('video/mp4; codecs="av01.0.08M.08"'),
+        layout: video.getBoundingClientRect().width,
+        time: video.currentTime,
+        width: video.videoWidth,
+        height: video.videoHeight,
+        paused: video.paused,
+        error: video.error ? video.error.code : null
+    };
+    document.querySelector("#s").textContent =
+        "Media Source Extensions " + (data.mediaSource ? "available" : "unavailable") +
+        " / playback " + data.time.toFixed(2) + " s";
+    fetch("report", {method:"POST",body:JSON.stringify(data)});
+}
+report();
+[1000,2500,4000,5500].forEach(ms => setTimeout(report, ms));
+</script>"""
 ASTRA, HELPER, SERVO = "astra.exe", "webrust2.exe", "servoshell.exe"
 
 
@@ -36,7 +67,7 @@ def target_url(value):
         parts = urlsplit(value)
         if (
             parts.scheme in ("http", "https")
-            and parts.hostname in ("127.0.0.1", "::1", "localhost")
+            and parts.hostname in ("127.0.0.1", "::1")
             and parts.username is None
             and parts.password is None
             and not parts.fragment
@@ -105,15 +136,24 @@ class ServoJob:
             return None
         self.report["last_observed_processes"] = processes
         self.report["job_processes_started"] = accounting.total
-        names = [Path(item["path"]).name.lower() for item in processes]
+        system_console = Path(os.environ["SystemRoot"]) / "System32/conhost.exe"
+        # Windows can allocate an invisible console for a console subsystem
+        # binary even with CREATE_NO_WINDOW. Count its private RAM too.
+        engines = [item for item in processes if Path(item["path"]) != system_console]
+        names = [Path(item["path"]).name.lower() for item in engines]
         expected = (ASTRA, HELPER, SERVO)
         if len(names) != len(set(names)) or any(name not in expected for name in names):
             raise RuntimeError(f"Unexpected job process inventory: {', '.join(names)}")
-        if accounting.total > len(expected):
-            raise RuntimeError("Extra processes entered the job during the Servo launch")
         if len(names) != len(expected):
             return None
-        members = dict(zip(names, processes))
+        members = dict(zip(names, engines))
+        for item in processes:
+            if Path(item["path"]) == system_console:
+                if item["parent_pid"] not in (members[HELPER]["pid"], members[SERVO]["pid"]):
+                    raise RuntimeError("Unexpected console owner")
+                members[f"console-{item['pid']}"] = item
+        if accounting.total != len(members):
+            raise RuntimeError("Unaccounted process churn during the Servo launch")
         astra, helper, servo = (members[name] for name in expected)
         if (
             astra["pid"] != self.job.process.pid
@@ -268,6 +308,9 @@ def run(args, report, desktop):
             report["window"]["title"] = job.owned_title(hwnd)
             report["capture"] = capture_window(job, hwnd, members[SERVO]["pid"], args.out)
             session.verify(members, hwnd)
+            report["graceful_exit"] = bool(
+                job.post_owned(hwnd, 0x10) and runner.wait_for(lambda: not job.pids(), 4)
+            )
     finally:
         report["profile_removed"] = runner.remove_profile(profile)
 
@@ -275,7 +318,9 @@ def run(args, report, desktop):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--exe", type=Path, required=True, help="built astra.exe")
-    parser.add_argument("--url", type=target_url, required=True, help="public YouTube/Twitch HTTPS or loopback URL")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--url", type=target_url, help="public YouTube/Twitch HTTPS or numeric loopback URL")
+    source.add_argument("--clip", type=Path, help="generated silent MP4 or WebM for the loopback probe")
     parser.add_argument("--out", type=Path, required=True, help="new local evidence directory")
     args = parser.parse_args()
     args.exe = args.exe.resolve()
@@ -298,7 +343,28 @@ def main():
     try:
         with args.exe.open("rb") as executable:
             report["sha256"] = runner.hashlib_file(executable)
-        run_on_desktop(lambda desktop: run(args, report, desktop))
+        if args.clip:
+            clip = args.clip.resolve(strict=True)
+            if not clip.is_file() or clip.suffix not in (".mp4", ".webm"):
+                parser.error("expected an MP4 or WebM test clip")
+            with playback.fixture(clip, "autoplay", document=CONTROL_PAGE) as (url, events):
+                args.url = url
+                run_on_desktop(lambda desktop: run(args, report, desktop))
+                records = []
+                while not events.empty():
+                    records.append(events.get_nowait())
+                report["fixture"] = records
+                if not records or not records[-1]["layout"]:
+                    raise RuntimeError("No confirmed JavaScript layout on the loopback fixture")
+                last = records[-1]
+                advanced = (
+                    last["width"] and last["height"] and not last["error"]
+                    and any(last["time"] - r["time"] > 0.5 for r in records[:-1])
+                )
+                report["page_content"] = "loopback layout confirmed"
+                report["playback"] = "media clock advanced" if advanced else "no confirmed progress"
+        else:
+            run_on_desktop(lambda desktop: run(args, report, desktop))
         if report["profile_removed"]:
             report["status"] = "collected"
         else:

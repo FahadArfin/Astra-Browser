@@ -56,7 +56,7 @@ Install [WebRust2 0.1.0](https://github.com/FahadArfin/WebRust2/releases/tag/v0.
 python -B tests/webrust2.py --exe dist/astra.exe --url 'https://www.twitch.tv/crittervision' --out out/servo-twitch
 ~~~
 
-The harness uses a separate Windows desktop. It verifies the job membership and direct parent chain, waits for an owned Servo window, samples all three processes and attempts a screenshot. A working window or a lower RAM reading does not establish playback. Read the report and inspect the capture before interpreting the numbers.
+The harness uses a separate Windows desktop. It verifies the job membership and direct parent chain, waits for an owned Servo window, samples the full job including any verified Windows console host and attempts a screenshot. To test a generated silent MP4 or WebM on a local fixture, replace --url and its value with `--clip path/to/clip.mp4`. The report records layout, media capabilities, playback position and errors. A working window or a lower RAM reading does not establish playback. Read the report and inspect the capture before interpreting the numbers.
 
 ## Optional public media sampling
 

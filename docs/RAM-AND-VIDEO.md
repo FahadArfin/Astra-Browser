@@ -2,6 +2,31 @@
 
 Astra uses a native Rust window and WebView2 Evergreen for web content. An empty start page can avoid launching a renderer. Opening a site starts a [browser process group](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/process-model) with a browser broker, renderer processes, GPU services and utility processes. Site isolation can put frames from one page in different processes. One tab does not imply one renderer.
 
+## Astra 0.1.12 playback and WebRust2
+
+To minimize RAM while streaming, launch the lightweight player directly. On Twitch, try **Tools → Compact JavaScript (experimental)** before loading a page. Restart Astra if the profile already has a WebView2 environment. For a one-time comparison, launch a fresh profile with --lightweight-player and repeat with --compact-js.
+
+These are two settings in the same 0.1.12 executable. Both use WebView2. Values show default → compact in MiB. Whole-job private working set and dedicated GPU memory are medians over three seconds. The process columns are a later snapshot, so their sum will differ from the median.
+
+| Lightweight player | Whole job RAM | Website renderers | GPU process RAM | Browser and helpers | Dedicated GPU memory |
+|---|---:|---:|---:|---:|---:|
+| Twitch 1080p H.264 | 352.8 → 308.4 | 227.1 → 172.9 | 67.9 → 68.1 | 52.0 → 52.3 | 199.2 → 214.2 |
+| YouTube 480p AV1 | 211.0 → 211.0 | 87.8 → 89.4 | 73.6 → 69.0 | 45.8 → 46.4 | 177.5 → 186.9 |
+
+Twitch used 44.4 MiB less RAM (12.6%) with compact JavaScript. CPU rose from 0.88% to 1.17% of total logical CPU capacity. YouTube's RAM was unchanged to one decimal place and CPU moved from 1.95% to 1.27%. These short samples cannot establish sustained savings or attribute a change in VRAM to moving allocations out of system memory.
+
+A Windows 11 PC with a Radeon RX 9070 XT ran the players on an isolated desktop in fresh profiles. YouTube settled for six seconds and Twitch for twelve. Each pair matched dimensions at its endpoints. All four samples advanced with zero additional dropped frames. The decoder reported D3D11VideoDecoder with direct NV12 texture binding. Later presentation copies are unknown. The compact flag was present on both YouTube renderers and all three Twitch renderers in the compact runs only.
+
+### What works in WebRust2
+
+[WebRust2](https://github.com/FahadArfin/WebRust2) opens [Servo 0.9.0](https://github.com/servo/servo/releases/tag/v0.9.0) in a separate experimental window. For a single-engine session use `astra.exe --webrust2 https://example.org/`. The Tools command keeps the original tab open, which can keep two engines resident. Use public test pages only. The experiment lacks a production sandbox and shared sign-ins.
+
+The menu check confirmed a Servo user agent and JavaScript layout. The direct launch opened YouTube and Twitch windows titled for the requested sites. Median private working sets of 227.5 MiB and 187.1 MiB describe page loading only. Playback could not be confirmed, so neither figure belongs in the streaming table. Offscreen captures showed too little detail to establish visual correctness.
+
+A local H.264 MP4 advanced to 3.99 seconds at 640 × 360. The AV1 control returned [media error 4](https://developer.mozilla.org/en-US/docs/Web/API/MediaError/code). Hardware decoding was not established in Servo. The control pages lacked MediaSource and the encrypted media key-system API. Sites use [Media Source Extensions](https://developer.mozilla.org/en-US/docs/Web/API/Media_Source_Extensions_API) to feed adaptive streams. Keep WebView2 for streaming until actual playback and decoder behavior can be compared at equal quality.
+
+The [developer build](https://github.com/FahadArfin/WebRust2/tree/main/native) links Servo directly into a Rust window. A separate Windows check confirmed CSS layout, mouse clicks, keyboard input and clean shutdown. This build uses OpenGL and omits the GStreamer media backend. Astra's optional runtime currently uses the upstream shell.
+
 ## Astra 0.1.11 built-in Compact JavaScript
 
 Use **Tools → Compact JavaScript (experimental)** before opening a site, or restart the profile after changing the preference. For one launch use --compact-js. The GPU and memory report shows the requested state. The setting applies to the profile’s shared WebView2 environment. It leaves D3D11 and the provider’s quality controls alone.
@@ -26,10 +51,6 @@ Both YouTube renderers carried the size switch in both compact runs. Twitch rend
 - **Renderers** hold page scripts, compiled code, layout, player state and some media buffers. Compact JavaScript targets V8. The lightweight mode avoids the surrounding site. Its outer document now skips draft listeners and mutation tracking while remaining ineligible for automatic unloading. The official iframe still runs its own player.
 - **GPU process** private RAM includes CPU-side graphics and driver work. Dedicated video memory is counted separately. Astra limits preview readback and spaces costly resize requests. Those changes address background work and resizing. There is no evidence they shrink steady-state decoder memory. A GPU process still needs system RAM when decoded textures stay on the GPU.
 - **Browser and helpers** include coordination, audio and network services. Reuse one profile when appropriate. Separate private sessions and separate profiles can start additional process groups. Disable unneeded extensions and defer unused tabs. Astra now defers download tracking and releases idle observers. A fixed memory ceiling here would require deeper runtime control.
-
-### Would a Rust engine help?
-
-A WebRust2 experiment could use [Servo’s embedding interface](https://book.servo.org/embedding/overview.html) behind a separate process with a disposable profile. Start with a native window and a controlled page. Compare the complete process group at the same dimensions, then test real sites. Require sandboxing, maintained security updates, accessibility, authentication and reliable media playback including encrypted streams where applicable. Compare dropped frames, CPU, private RAM and dedicated GPU use at matched quality. Running two engines side by side can duplicate services. Keep WebView2 as the shipping backend while the alternative is unproven. Rust alone supplies no memory target.
 
 ## Earlier experiments on Astra 0.1.10
 

@@ -56,7 +56,7 @@ def main():
                 path.mkdir()
                 args = SimpleNamespace(
                     exe=opt.exe, out=path, url=url, seconds=2, isolated_desktop=True,
-                    lean=False, player=False, switch=False, background=False, split=False,
+                    lean=False, compact_js=False, player=False, switch=False, background=False, split=False,
                     play=False, click_play=False, frame_decoder=False, inspect_gpu=True,
                     extra_tabs=0, experiment=experiment,
                 )
