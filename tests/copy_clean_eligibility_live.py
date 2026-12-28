@@ -94,6 +94,7 @@ def main():
               "scope": "Page submenu eligibility on a non-input desktop", "checks": {}}
     try:
         with tempfile.TemporaryDirectory(prefix="astra-copy-clean-menu-") as profile, loopback_fixture() as fixture:
+            fixture.gets = Counter()
             fixture.connects = Counter()
             fixture.RequestHandlerClass = AddressFixture
             probe = CopyCleanEligibility(args, fixture, Path(profile), isolated)

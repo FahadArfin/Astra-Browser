@@ -35,7 +35,7 @@ from uuid import UUID
 from closing import IDCANCEL, IDOK, WM_COMMAND
 from features import FeatureRun, GW_OWNER, powershell
 from isolated_checks import check_desktop
-from smoke import PW_RENDERFULLCONTENT, WM_CLOSE, WM_GETTEXT, Smoke, SmokeFailure, bind, win_error
+from smoke import PW_RENDERFULLCONTENT, VK_CONTROL, WM_CLOSE, WM_GETTEXT, Smoke, SmokeFailure, bind, win_error
 from wheel_live import IsolatedWheel
 from wizard import TDM_CLICK_BUTTON
 
@@ -448,6 +448,10 @@ class DownloadCloseControls(FeatureRun):
         late.release_headers.set()
         self.wait("late attachment bytes with the close warning open",
                   lambda: self.fixture.observed("late_download_prefix_sent"))
+        # A response prefix alone is not evidence that the browser accepted
+        # the download. Require the unique new destination on local disk.
+        late_file = local_downloads()[0] / late.name
+        self.wait("late attachment on disk during close review", lambda: late_file.is_file())
         if not self.browser.owns(prompt):
             raise SmokeFailure("The close warning disappeared before stale consent")
         for prefix in ("download", "late_download"):
@@ -666,6 +670,14 @@ if ($button.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Patt
                 require_new_download(path)
             self.wait("the first attachment button", lambda: self.invoke_download(frame))
             self.wait("the first attachment prefix", lambda: server.observed("download_prefix_sent"))
+            # WebView2 can suppress multiple downloads from one document.
+            # Use a second tab in the same window, keeping both in the scope
+            # of the same close request and preserving the first controller.
+            self.browser.key(frame, ord("T"), VK_CONTROL)
+            self.blank_tab(frame)
+            self.browser.navigate(frame, url)
+            self.wait("second download page", lambda: self.browser.state(frame) == (
+                "Astra local download \u2014 Astra", url))
             self.wait("the late attachment button", lambda: self.invoke_download(frame, button=late.button))
             self.wait("the held late request", lambda: server.observed("late_download_requested"))
             DownloadCloseControls(self, frame).reject_stale_close(late)

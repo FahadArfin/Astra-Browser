@@ -160,7 +160,8 @@ class OriginSecurity(OriginRun):
                 for child in client.children():
                     if client.integer(13, "accRole", child) != ROLE_PUSH_BUTTON:
                         continue
-                    if client.name(child).splitlines() == list(expected_lines):
+                    if (client.name(child) == "Site information"
+                            and client.string(12, "accDescription", child).splitlines() == list(expected_lines)):
                         matches.append(child)
                 if not matches:
                     return None

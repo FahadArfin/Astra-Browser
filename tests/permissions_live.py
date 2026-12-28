@@ -506,8 +506,10 @@ class PermissionRun(FeatureRun):
 
     def site_permissions(self):
         with client_for(self, self.frame) as client:
-            cue = client.find(client.children(), "HTTP is unencrypted.", ROLE_PUSH_BUTTON, prefix=True)
-            require(client.name(cue).splitlines()[1:] == [self.fixture.origin], "Wrong site permissions origin")
+            cue = client.find(client.children(), "Site information", ROLE_PUSH_BUTTON)
+            require(client.string(12, "accDescription", cue).splitlines() == [
+                "HTTP is unencrypted. Avoid entering passwords or payment details.", self.fixture.origin
+            ], "Wrong site permissions origin")
             client.invoke(cue)
         self.select_row(self.dialog("Site information"), "Site permissions")
         return self.dialog(f"Site permissions · {self.fixture.origin}")

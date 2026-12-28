@@ -91,7 +91,8 @@ class SmartScreenRun(OriginRun):
                 matches = [
                     child for child in client.children()
                     if client.integer(13, "accRole", child) == ROLE_PUSH_BUTTON
-                    and client.name(child).splitlines() == cue
+                    and client.name(child) == SITE
+                    and client.string(12, "accDescription", child).splitlines() == cue
                 ]
                 if not matches:
                     return False

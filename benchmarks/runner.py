@@ -496,6 +496,10 @@ class Job:
             capacity *= 2
         raise RuntimeError("Job Object PID list exceeded its safety limit")
 
+    def cpu_seconds(self) -> float:
+        """Return cumulative job CPU for standalone media and site diagnostics."""
+        return self.cpu_sample().total_seconds
+
     def cpu_sample(self) -> JobCpuSample:
         accounting = JobAccounting()
         before = time.perf_counter()

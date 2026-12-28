@@ -178,9 +178,9 @@ class OriginRun(FeatureRun):
 
     def open_site_action(self, server, row):
         with client_for(self, self.frame) as client:
-            cue = client.find(client.children(), "HTTP is unencrypted.", ROLE_PUSH_BUTTON, prefix=True)
-            lines = client.name(cue).splitlines()
-            require(len(lines) == 2 and lines[1] == server.origin, "Incorrect native HTTP origin cue")
+            cue = client.find(client.children(), "Site information", ROLE_PUSH_BUTTON)
+            lines = client.string(12, "accDescription", cue).splitlines()
+            require(lines == ["HTTP is unencrypted. Avoid entering passwords or payment details.", server.origin], "Incorrect native HTTP origin cue")
             client.invoke(cue)
         self.select_row(self.dialog("Site information"), row)
 

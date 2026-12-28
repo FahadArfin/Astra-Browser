@@ -569,8 +569,14 @@ fn interruption_finished(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     use windows::Win32::Foundation::{E_ACCESSDENIED, E_FAIL};
+
+    // Activity is process-wide, even when Cargo runs test cases in parallel.
+    fn fresh_tab_id() -> u64 {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(u64::MAX);
+        NEXT.fetch_sub(1, Ordering::Relaxed)
+    }
 
     #[test]
     fn download_admission_requires_a_confirmed_reputation_setting() {
@@ -626,7 +632,7 @@ mod tests {
     #[test]
     fn download_admission_warning_only_operation_keeps_review_until_terminal() {
         let mode = ObservationMode::WarningOnly;
-        let id = u64::MAX - 5;
+        let id = fresh_tab_id();
         let transfers = Transfers::new(id);
         let operation = transfers.admit(Some(())).unwrap();
 
@@ -724,7 +730,7 @@ mod tests {
 
     #[test]
     fn navigation_rechecks_missed_completion_without_losing_other_transfers() {
-        let id = u64::MAX;
+        let id = fresh_tab_id();
         let transfers = Transfers::new(id);
         let first = transfers.admit(Some(Cell::new(false))).unwrap();
         let second = transfers.admit(Some(Cell::new(false))).unwrap();
@@ -741,7 +747,7 @@ mod tests {
 
     #[test]
     fn waiting_requires_known_progress_but_interruptions_still_protect_the_tab() {
-        let id = u64::MAX - 4;
+        let id = fresh_tab_id();
         let transfers = Transfers::new(id);
         let interrupted = transfers.admit(Some(1)).unwrap();
         let other = transfers.admit(Some(2)).unwrap();
@@ -763,7 +769,7 @@ mod tests {
 
     #[test]
     fn overflow_retains_a_single_veto_until_controller_teardown() {
-        let id = u64::MAX - 1;
+        let id = fresh_tab_id();
         let transfers = Transfers::new(id);
         for i in 0..MAX_OBSERVERS {
             assert!(transfers.admit(Some(i)).is_some());
@@ -786,7 +792,7 @@ mod tests {
 
     #[test]
     fn admission_keeps_the_tab_protected_until_the_new_transfer_is_tracked() {
-        let id = u64::MAX - 5;
+        let id = fresh_tab_id();
         let transfers = Transfers::new(id);
         let previous = transfers.admit(Some(1)).unwrap();
         let admitted = {
@@ -803,7 +809,7 @@ mod tests {
 
     #[test]
     fn reentrant_finish_during_navigation_keeps_a_new_transfer_alive() {
-        let id = u64::MAX - 3;
+        let id = fresh_tab_id();
         let transfers = Transfers::new(id);
         let old = transfers.admit(Some(1)).unwrap();
         transfers.refresh(|_| {
@@ -818,7 +824,7 @@ mod tests {
 
     #[test]
     fn closing_one_controller_does_not_clear_a_replacement_with_the_same_id() {
-        let id = u64::MAX - 2;
+        let id = fresh_tab_id();
         let old = Transfers::<()>::new(id);
         old.admit(None);
         let replacement = Transfers::new(id);
@@ -831,7 +837,7 @@ mod tests {
 
     #[test]
     fn a_second_download_requires_fresh_close_consent_from_admission_onward() {
-        let id = u64::MAX - 5;
+        let id = fresh_tab_id();
         let affected = [id];
         let transfers = Transfers::new(id);
         let first = transfers.admit(Some(1)).unwrap();
@@ -853,13 +859,13 @@ mod tests {
 
     #[test]
     fn close_consent_is_scoped_and_does_not_follow_a_reused_tab_id() {
-        let id = u64::MAX - 6;
+        let id = fresh_tab_id();
         let affected = [id];
         let original = Transfers::<()>::new(id);
         original.admit(None);
         let reviewed = CloseReview::capture(&affected);
 
-        let unrelated = PendingDownload::begin(id - 1);
+        let unrelated = PendingDownload::begin(fresh_tab_id());
         assert!(reviewed.permits_close());
         drop(original);
         assert!(reviewed.permits_close());
