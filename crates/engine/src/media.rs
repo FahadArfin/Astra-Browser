@@ -1242,6 +1242,7 @@ mod tests {
             const doc = {
                 body: {}, visibilityState: 'hidden', readyState: 'complete', designMode: 'off',
                 hasFocus: () => false,
+                querySelector: () => null,
                 createTreeWalker(root) {
                     let i = 0;
                     return { nextNode: () => root.nodes[i++] };
@@ -1333,6 +1334,19 @@ mod tests {
                 win.location = new URL(url);
                 check(feed, null);
             }
+            win.location = new URL('https://www.youtube.com/watch?v=abcdefghijk');
+            doc.querySelector = selector => selector.includes('ytd-live-chat-frame')
+                ? { hasAttribute: key => key === 'is-live' } : null;
+            check([div], null);
+            doc.querySelector = selector => selector.includes('.chat-room') ? div : null;
+            for (const route of ['https://www.twitch.tv/example',
+                                 'https://dashboard.twitch.tv/u/example/stream-manager']) {
+                win.location = new URL(route);
+                check([div], null);
+            }
+            win.location = new URL('https://www.twitch.tv.example.org/example');
+            check([div], { sleep_scroll: 3 });
+            doc.querySelector = () => null;
             win.location = new URL('https://www.twitch.tv/search?term=a%20b');
             search.value = 'a b';
             check([filter, search], hint);
