@@ -128,13 +128,15 @@ def generate(ffmpeg, height, folder, mode):
 
 
 @contextmanager
-def fixture(clip, mode):
+def fixture(clip, mode, *, document=None):
     """Serve only this run's fixture and honor Chromium's MP4 byte ranges."""
     prefix = f"/{secrets.token_hex(16)}/"
     events = queue.Queue()
     webm = clip.suffix == ".webm"
     media_path = "clip.webm" if webm else "clip.mp4"
-    page = PAGE.replace(b"PLAYBACK_MODE", mode.encode("ascii")).replace(b"clip.mp4", media_path.encode("ascii"))
+    page = (PAGE if document is None else document).replace(
+        b"PLAYBACK_MODE", mode.encode("ascii")
+    ).replace(b"clip.mp4", media_path.encode("ascii"))
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_):

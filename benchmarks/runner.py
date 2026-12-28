@@ -398,7 +398,7 @@ class Windows:
 
 
 class Job:
-    def __init__(self, api: Windows, argv: list[str], env: dict[str, str] | None = None):
+    def __init__(self, api: Windows, argv: list[str], env: dict[str, str] | None = None, *, desktop=None):
         self.api = api
         self.handle = api.create_job(None, None)
         if not self.handle:
@@ -412,6 +412,7 @@ class Job:
                 raise ctypes.WinError(ctypes.get_last_error())
             startup = StartupInfo()
             startup.cb = ctypes.sizeof(startup)
+            startup.desktop = desktop
             command = ctypes.create_unicode_buffer(subprocess.list2cmdline(argv))
             environment = None
             flags = 0x4  # CREATE_SUSPENDED, before any children or profile access

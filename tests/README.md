@@ -50,6 +50,16 @@ Use `--sweep` on `modern_memory.py` to recheck activity after one 15-second main
 
 ## Optional public media sampling
 
+For an off-screen Astra run on Windows, use --isolated-desktop. A worker thread creates a temporary desktop, starts its own benchmark job there and restores its original desktop during cleanup. It never switches the interactive desktop. Use the same mode for each side of a comparison. The controlled clip test requires FFmpeg with av1_amf and ffprobe. The optional separate headless Edge smoke check uses Playwright and installed Edge.
+
+```powershell
+python -B tests/graphics_paths.py --exe dist/astra.exe --out out/graphics-paths --headless-edge
+python -B tests/site_efficiency.py --exe dist/astra.exe --url 'https://www.twitch.tv/crittervision' --player --isolated-desktop --inspect-gpu --settle 12 --seconds 3 --experiment compact-js --out out/compact-twitch
+python -B tests/site_efficiency.py --exe dist/astra.exe --url 'https://www.youtube.com/watch?v=8aGhZQkoFbQ' --test-talk --inspect-gpu --seconds 3 --experiment compact-js --out out/compact-youtube
+```
+
+Compare against --experiment default in a new output folder. The other options are vulkan and small-buffer. These are child-only experiments and cannot be combined with debugging options. The --test-talk path targets only the specified public talk after checking the player identity and mute state. Check resolution, player progress and the ANGLE renderer before interpreting RAM. The loopback clip check reports the decoder separately.
+
 `site_efficiency.py` takes a direct public YouTube or Twitch HTTPS link without extra parameters. Use a silent test video or stream you control. The script samples the whole Astra job for five seconds per interval by default. `--play` opts into a native playback request after tab mute is verified. Sign-in and consent prompts remain untouched. Use --lean for the opt-in streaming policy and --extra-tabs 7 for an eight-tab startup with seven loopback feeds. Compare the loaded count separately from memory. Deferred tabs do no page work until activated. Compare a direct YouTube watch URL or Twitch channel with --player to load only the official player. Use --switch to verify Ctrl+Shift+K and the two owned confirmations in a disposable profile. That extra run includes a full page before playback, so measure direct launches separately. The optional --click-play uses Playwright and a temporary local debugging port to activate the requested paused YouTube video in its disposable profile. The --frame-decoder option separately checks the direct embedded frame after sampling and records only decoder details. Both inspection options require Playwright. Never point these tools at a personal browser profile.
 
 ```powershell

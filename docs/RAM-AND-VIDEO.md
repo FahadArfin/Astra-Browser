@@ -2,6 +2,46 @@
 
 Astra uses a native Rust window and WebView2 Evergreen for web content. An empty start page can avoid launching a renderer. Opening a site starts a [browser process group](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/process-model) with a browser broker, renderer processes, GPU services and utility processes. Site isolation can put frames from one page in different processes. One tab does not imply one renderer.
 
+## Testing lower memory use on Astra 0.1.10
+
+The most useful experimental change on this PC was to keep D3D11 and ask V8 to favor smaller allocations. From a source checkout with the release executable in dist, try a private player in PowerShell 7.
+
+```powershell
+.\tests\try_compact_player.ps1 'https://www.twitch.tv/crittervision'
+.\tests\try_compact_player.ps1 'https://www.twitch.tv/crittervision' -Default
+```
+
+Use one window at a time and close it after the comparison. The script uses a fresh temporary data directory, a private window and a process-local setting. It leaves installed preferences alone. The normal executable has no experimental flags. [Microsoft limits browser flags to development and diagnostics](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/webview-features-flags). A future runtime may ignore or change these switches. [V8's optimize_for_size setting](https://chromium.googlesource.com/v8/v8/+/refs/heads/main/src/flags/flag-definitions.h) trades execution speed for memory. Check responsiveness, CPU and frame drops as well as RAM.
+
+### Isolated Windows desktop comparisons
+
+These are short observations of the actual Astra release on a Radeon RX 9070 XT. The tests used temporary regular profiles, the official lightweight player, a common viewport and three seconds of whole-job sampling. The active video dimensions were the same at both endpoints for every row. RAM is median private working set. CPU is the whole-job median percentage normalized across logical CPUs. Each row had advancing playback and zero new frame drops during the interval.
+
+| Site | Setting requested | Private RAM (MiB) | CPU | Frames advanced |
+|---|---|---:|---:|---:|
+| YouTube 720p | Default | 218.3 | 1.56% | 86 |
+| YouTube 720p | Compact JS | 195.2 | 1.56% | 86 |
+| YouTube 720p | Vulkan | 218.6 | 1.85% | 85 |
+| Twitch 1080p | Default | 361.0 | 0.78% | 106 |
+| Twitch 1080p | Compact JS | 268.2 | 1.07% | 108 |
+| Twitch 1080p | Vulkan | 363.4 | 2.93% | 110 |
+| Twitch 1080p | 24 MiB MSE video limit | 355.2 | 0.49% | 109 |
+
+The matched Twitch default and compact runs waited 12 seconds for adaptive quality. Earlier pairs switched from 360p to 1080p during sampling, measuring 366.5–371.0 MiB normally and 323.5–324.1 MiB with the V8 option. Savings vary by timing. The Twitch Vulkan and buffer experiments settled for six seconds. YouTube used six seconds for the two D3D11 runs and ten for Vulkan after a timeout. No timed-out or paused sample is counted. The [MSE switch](https://chromium.googlesource.com/chromium/src/+/refs/heads/main/media/base/media_switches.cc) requests a video buffer ceiling. The runtime did not confirm it took effect. A ceiling cannot release bytes that were never allocated. A smaller buffer can also increase stalls. These trials establish neither sustained savings nor a guaranteed limit.
+
+### Vulkan graphics versus Vulkan Video
+
+The [ANGLE graphics option](https://chromium.googlesource.com/angle/angle/+/ffb71dc28f9987650d79769f4f52fcefa42afd48/doc/DebuggingTips.md) produced an AMD Vulkan 1.4.367 WebGL renderer. The live codec counter dropped to zero under Vulkan. The test did not identify the decoder of each cross-origin stream. A controlled test with the same synthetic 1080p60 AV1 MP4 in a top-level page distinguished the paths directly.
+
+| Graphics renderer | Observed decoder | Private RAM | Dedicated GPU memory | CPU |
+|---|---|---:|---:|---:|
+| D3D11 | D3D11VideoDecoder | 115.7 MiB | 131.4 MiB | 0.54% |
+| Vulkan | Dav1dVideoDecoder, software | 175.0 MiB | 19.4 MiB | 2.83% |
+
+In a separate native FFmpeg 9.0 test, the driver advertised [Vulkan Video AV1 support](https://docs.vulkan.org/refpages/latest/refpages/source/VK_KHR_video_decode_av1.html). Initialization succeeded, but allocating the first output frame returned VK_ERROR_OUT_OF_DEVICE_MEMORY. D3D11VA decoded all 180 frames of that short clip. The error alone cannot distinguish a driver or interoperability issue from memory exhaustion. No system or driver changes were applied.
+
+Astra's Win32 tests can run on a separate Windows desktop without switching the user's desktop. They still create windows and require a desktop session. A separate headless Edge control decoded the generated video and advanced 61 non-dropped frames in about one second. It exercises Edge only. Use a visible display for final presentation, overlay and visual fidelity checks.
+
 ## Playing a video
 
 A site chooses encoded segments, often with JavaScript and Media Source Extensions. It may retain network data, audio, buffered media, comments, recommendations, scripts, a live chat and layout data. These allocations can stay in system memory while the GPU decodes, scales, converts colors and presents frames. Uploading ordinary JavaScript objects to video memory would leave the CPU without the page state it needs.

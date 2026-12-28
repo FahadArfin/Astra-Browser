@@ -2,7 +2,7 @@
 
 Run once per executable with the same --url and a new --out directory.
 Only native playback and GPU dialogs are photographed. --play requests
-playback through the native player command in a muted tab. Prompts are untouched.
+playback after confirming the tab is muted. Site prompts are untouched.
 An inconclusive result still includes the costs of the page that opened.
 """
 
@@ -29,6 +29,12 @@ from counters import WindowsMetrics  # noqa: E402
 CTRL_SHIFT = (smoke.VK_CONTROL, smoke.VK_SHIFT)
 NEW_TAB = "New tab — Astra"
 SETTLE = 6
+EXPERIMENTS = {
+    "default": "",
+    "vulkan": "--use-angle=vulkan",
+    "compact-js": "--js-flags=--optimize-for-size",
+    "small-buffer": "--mse-video-buffer-size-limit-mb=24",
+}
 COMPANION_PAGE = b"""<!doctype html><meta charset="utf-8"><title>Split companion</title>
 <h1>Split companion</h1><script>
 function reportViewport() {
@@ -228,8 +234,10 @@ class OwnedBrowser(smoke.Browser):
         title, address = self.state(self.frame)
         item = {
             "title": title,
-            "requested_page": page_id(address) == page_id(args.url)
-            and address.startswith("https://io.github.fahadarfin.astrabrowser/") == args.player,
+            "requested_page": address == args.url if args.url.startswith("http://127.0.0.1:") else (
+                page_id(args.url) is not None and page_id(address) == page_id(args.url)
+                and address.startswith("https://io.github.fahadarfin.astrabrowser/") == args.player
+            ),
             "at_seconds": round(time.perf_counter() - self.job.started, 4),
         }
         self.job.key(self.frame, ord("G" if gpu else "U"), CTRL_SHIFT)
@@ -413,6 +421,40 @@ def observe_split(job, browser, args, report, fixtures, companion_url):
             raise RuntimeError("Split view did not close before background measurement")
 
 
+def start_test_talk(job, frame, initial):
+    """Activate only the center of the known paused JSConf test embed."""
+    import ctypes
+    from ctypes import wintypes
+
+    if (not initial["requested_page"] or initial.get("state") != "Paused or ended"
+            or "Tab muted" not in initial["dialog"].split(" · ")
+            or "Philip Roberts" not in initial["dialog"]
+            or not initial.get("width") or initial.get("position_seconds") != 0):
+        raise RuntimeError("Expected muted test talk at the first frame")
+    enum = runner.define(ctypes.WinDLL("user32"), "EnumChildWindows",
+                         [wintypes.HWND, job.api.callback, wintypes.LPARAM])
+    widgets = []
+
+    @job.api.callback
+    def visit(hwnd, _):
+        if (job.api.visible(hwnd) and job.api.class_name(hwnd) == "Chrome_RenderWidgetHostHWND"
+                and job.api.pid(hwnd) in job.pids()):
+            widgets.append(hwnd)
+        return True
+
+    enum(frame, visit, 0)
+    if len(widgets) != 1:
+        raise RuntimeError("No unique owned video surface")
+    target = widgets[0]
+    _, _, width, height = job.api.bounds(target)
+    if not (900 <= width <= 1440 and 500 <= height <= 900):
+        raise RuntimeError("Unexpected video surface bounds")
+    point = ((height // 2) << 16) | (width // 2)
+    for msg in (0x200, 0x201, 0x202):
+        if not job.post_owned(target, msg, int(msg == 0x201), point):
+            raise RuntimeError("Video surface closed")
+
+
 def youtube_play_button(job, frame, args, port):
     """Click Play only for the requested paused video inside our isolated job."""
     from playwright.sync_api import sync_playwright
@@ -537,11 +579,11 @@ def observe(job, args, report, fixtures, companion_url):
     frame, startup, sized = runner.configure_view(job, "Astra", 10)
     browser = OwnedBrowser(job, frame)
     report.update(startup_ms=startup, size_verified=sized, bounds=job.api.bounds(frame))
-    time.sleep(SETTLE)
+    time.sleep(report["settle_seconds"])
     if args.switch:
         toggle_player(browser, args.url, True)
         report["entered_player"] = True
-        time.sleep(SETTLE)
+        time.sleep(report["settle_seconds"])
     if args.play:
         from mute_actions import MuteRun
         from tabflows import WM_CONTEXTMENU, WM_CHAR
@@ -562,18 +604,26 @@ def observe(job, args, report, fixtures, companion_url):
         ):
             raise RuntimeError("Unable to mute the owned page")
         initial = report["before_play"] = browser.diagnostics(args, "before-play")
+        if args.isolated_desktop and initial.get("error") == "dialog timeout":
+            report["pre_play_timeout"] = initial
+            initial = report["before_play"] = browser.diagnostics(args, "before-play-retry")
         if not initial["requested_page"] or "Tab muted" not in initial.get(
             "dialog", ""
         ).split(" · "):
             raise RuntimeError("Mute and page ownership unconfirmed")
         if initial.get("state") == "Paused or ended":
-            if args.click_play and page_id(args.url)[0] == "video":
+            if args.test_talk:
+                start_test_talk(job, frame, initial)
+            elif args.click_play and page_id(args.url)[0] == "video":
                 youtube_play_button(job, frame, args, args.player_port)
             else:
                 job.key(frame, 0x20, CTRL_SHIFT)
             time.sleep(1)
             report["requested_play"] = True
     report["before"] = browser.diagnostics(args, "before")
+    if args.isolated_desktop and report["before"].get("error") == "dialog timeout":
+        report["initial_timeout"] = report["before"]
+        report["before"] = browser.diagnostics(args, "before-retry")
     report["active"] = measure(job, frame, args.seconds)
     report["after"] = browser.diagnostics(args, "after")
     report["playback"] = progress(report["before"], report["after"])
@@ -607,7 +657,7 @@ def observe(job, args, report, fixtures, companion_url):
         report["across_switch"] = progress(report["after"], report["returned"])
 
 
-def run(args, report):
+def run(args, report, desktop=None):
     browser = runner.Browser("Astra", args.exe, runner.browser_version(args.exe))
     with args.exe.open("rb") as stream:
         report.update(
@@ -643,7 +693,9 @@ def run(args, report):
             if args.lean:
                 command.append("--lean-streaming")
             report["lean_streaming"] = args.lean
-            with runner.Job(api, command, env) as job:
+            if args.experiment != "default":
+                env["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = EXPERIMENTS[args.experiment]
+            with runner.Job(api, command, env, desktop=desktop) as job:
                 try:
                     observe(job, args, report, fixtures, companion_url)
                     if args.extra_tabs:
@@ -694,9 +746,23 @@ def main():
     parser.add_argument("--switch", action="store_true", help="Confirm the owned native player switch both ways")
     parser.add_argument("--player", action="store_true", help="Launch the lightweight embedded player")
     parser.add_argument("--lean", action="store_true", help="Enable Astra Lean streaming in this disposable profile")
+    parser.add_argument("--settle", default=SETTLE, type=int, help="Initial load time in seconds (1-60)")
+    parser.add_argument("--isolated-desktop", action="store_true",
+                        help="Run the real native app on a temporary non-input Windows desktop")
+    parser.add_argument("--experiment", choices=EXPERIMENTS, default="default",
+                        help="Request a test-only runtime setting in the temporary child process")
+    parser.add_argument("--test-talk", action="store_true",
+                        help="Start the fixed JSConf YouTube player using only the isolated tab's render widget")
     parser.add_argument("--extra-tabs", type=int, default=0, choices=range(0, 16),
                         help="Add loopback feed tabs at startup and count confirmed loads")
     args = parser.parse_args()
+    if args.test_talk:
+        if (args.url != "https://www.youtube.com/watch?v=8aGhZQkoFbQ"
+                or args.switch or args.extra_tabs or args.click_play or args.frame_decoder):
+            parser.error("--test-talk requires the single JSConf fixture URL without debugger options")
+        args.isolated_desktop = args.play = args.player = True
+    if args.experiment != "default" and (args.click_play or args.frame_decoder):
+        parser.error("keep browser switch experiments separate from debugger profiles")
     args.play = args.play or args.click_play
     args.player = args.player or args.switch or args.frame_decoder
     args.split = args.split or args.scroll_split
@@ -711,6 +777,8 @@ def main():
         or args.exe.suffix.lower() != ".exe"
     ):
         parser.error("use a built Astra executable on Windows")
+    if not 1 <= args.settle <= 60:
+        parser.error("--settle must be between 1 and 60")
     if not 1 <= args.seconds <= 60:
         parser.error("--seconds must be between 1 and 60")
     args.out.mkdir(parents=True, exist_ok=False)
@@ -718,14 +786,21 @@ def main():
         "started_utc": runner.timestamp(),
         "url": args.url,
         "seconds": args.seconds,
-        "settle_seconds": SETTLE,
+        "settle_seconds": args.settle,
+        "isolated_desktop": args.isolated_desktop,
+        "requested_experiment": args.experiment,
+        "test_talk": args.test_talk,
         "logical_cpus": os.cpu_count(),
         "background": args.background,
         "status": "incomplete",
         "scope": "Whole Astra job. Playback endpoints cannot distinguish ads, previews or uninterrupted playback.",
     }
     try:
-        run(args, report)
+        if args.isolated_desktop:
+            from isolated_desktop import run_on_desktop
+            run_on_desktop(lambda desktop: run(args, report, desktop))
+        else:
+            run(args, report)
         if report["profile_removed"]:
             report["status"] = "collected"
     except Exception as error:
