@@ -11,6 +11,7 @@ use super::MAX_CODE_BYTES;
 pub(super) const API: &str = "https://7tv.io/v3/emote-sets/global";
 const CHANNEL_API: &str = "https://7tv.io/v3/users/twitch/";
 const SET_API: &str = "https://7tv.io/v3/emote-sets/";
+const SET_PAGE: &str = "https://7tv.app/emote-sets/";
 const MAX_RECORDS: usize = 10_000;
 // A JSON escape can use six bytes per decoded byte, plus the enclosing quotes.
 const MAX_ALIAS_TOKEN_BYTES: usize = MAX_CODE_BYTES * 6 + 2;
@@ -24,9 +25,16 @@ pub(super) fn channel_endpoint(input: &str) -> Option<String> {
 }
 
 pub(super) fn set_endpoint(input: &str) -> Option<String> {
-    let valid = match input.len() {
-        24 => input.bytes().all(|byte| byte.is_ascii_hexdigit()),
-        26 => input.bytes().all(|byte| {
+    let id = input
+        .strip_prefix(SET_PAGE)
+        .or_else(|| input.strip_prefix(SET_API))
+        .map_or(input, |path| {
+            let path = path.split_once(['?', '#']).map_or(path, |(path, _)| path);
+            path.strip_suffix('/').unwrap_or(path)
+        });
+    let valid = match id.len() {
+        24 => id.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        26 => id.bytes().all(|byte| {
             matches!(
                 byte.to_ascii_uppercase(),
                 b'0'..=b'9' | b'A'..=b'H' | b'J'..=b'K' | b'M'..=b'N' | b'P'..=b'T' | b'V'..=b'Z'
@@ -34,7 +42,7 @@ pub(super) fn set_endpoint(input: &str) -> Option<String> {
         }),
         _ => false,
     };
-    valid.then(|| format!("{SET_API}{input}"))
+    valid.then(|| format!("{SET_API}{id}"))
 }
 
 pub(super) fn channel_codes(response: &[u8]) -> serde_json::Result<Vec<String>> {

@@ -11,7 +11,10 @@ use windows::Win32::{
         DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SDR_WHITE_LEVEL,
         DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
     },
-    Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, LUID, WIN32_ERROR},
+    Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_NOT_SUPPORTED, ERROR_SUCCESS, LUID,
+        WIN32_ERROR,
+    },
     Graphics::Gdi::{
         DISPLAYCONFIG_COLOR_ENCODING, DISPLAYCONFIG_COLOR_ENCODING_INTENSITY,
         DISPLAYCONFIG_COLOR_ENCODING_RGB, DISPLAYCONFIG_COLOR_ENCODING_YCBCR420,
@@ -48,7 +51,7 @@ struct Target {
     available: bool,
 }
 
-pub(super) struct Displays(Vec<Target>);
+pub(super) struct Displays(Result<Vec<Target>, WIN32_ERROR>);
 
 impl Displays {
     pub(super) fn snapshot() -> Self {
@@ -58,7 +61,7 @@ impl Displays {
         match active_paths(&mut inline_paths, &mut inline_modes) {
             Ok(paths) => return Self::from_paths(paths),
             Err(ERROR_INSUFFICIENT_BUFFER) => {}
-            Err(_) => return Self(Vec::new()),
+            Err(error) => return Self(Err(error)),
         }
 
         let flags = QDC_ONLY_ACTIVE_PATHS;
@@ -66,11 +69,13 @@ impl Displays {
         let (mut paths, mut modes) = (Vec::new(), Vec::new());
         for _ in 0..3 {
             let (mut path_count, mut mode_count) = (0, 0);
-            if unsafe { GetDisplayConfigBufferSizes(flags, &mut path_count, &mut mode_count) }
-                != ERROR_SUCCESS
-                || path_count == 0
-            {
-                break;
+            let result =
+                unsafe { GetDisplayConfigBufferSizes(flags, &mut path_count, &mut mode_count) };
+            if result != ERROR_SUCCESS {
+                return Self(Err(result));
+            }
+            if path_count == 0 {
+                return Self(Ok(Vec::new()));
             }
             paths.resize(path_count as usize, DISPLAYCONFIG_PATH_INFO::default());
             modes.resize(
@@ -78,12 +83,15 @@ impl Displays {
                 DISPLAYCONFIG_MODE_INFO::default(),
             );
             match active_paths(&mut paths, &mut modes) {
-                Ok(paths) => return Self::from_paths(paths),
+                Ok(paths) => {
+                    drop(modes);
+                    return Self::from_paths(paths);
+                }
                 Err(ERROR_INSUFFICIENT_BUFFER) => continue,
-                Err(_) => break,
+                Err(error) => return Self(Err(error)),
             }
         }
-        Self(Vec::new())
+        Self(Err(ERROR_INSUFFICIENT_BUFFER))
     }
 
     fn from_paths(paths: &[DISPLAYCONFIG_PATH_INFO]) -> Self {
@@ -110,13 +118,25 @@ impl Displays {
                 available: path.targetInfo.targetAvailable.as_bool(),
             });
         }
-        Self(targets)
+        Self(Ok(targets))
     }
 
     pub(super) fn append(&self, adapter: LUID, name: &[u16], line: &mut String) {
+        let targets = match &self.0 {
+            Ok(targets) => targets,
+            Err(error) => {
+                let reason = match *error {
+                    ERROR_ACCESS_DENIED => "Windows denied access to the display configuration",
+                    ERROR_NOT_SUPPORTED => "display driver lacks Windows configuration support",
+                    ERROR_INSUFFICIENT_BUFFER => "Windows display topology could not be captured",
+                    _ => "Windows display configuration query failed",
+                };
+                let _ = write!(line, "\r\n    Windows HDR state unavailable ({reason})");
+                return;
+            }
+        };
         let name = without_nul(name);
-        let named_targets = self
-            .0
+        let named_targets = targets
             .iter()
             .filter(|target| !name.is_empty() && without_nul(&target.source_name) == name);
         // Prefer the desktop source. If DXGI identifies the physical target adapter,

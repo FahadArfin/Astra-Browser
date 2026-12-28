@@ -110,14 +110,14 @@ pub fn preview_player_route(source: &str) -> bool {
     let host = server.split_once(':').map_or(server, |(h, _)| h);
     let host = host.trim_end_matches('.');
     match host {
-        // Twitch also autoplays on the front page and serves channels at
-        // arbitrary top-level paths. Use text cards throughout the main site.
+        // Twitch and Kick also autoplay on the front page and serve channels
+        // at arbitrary top-level paths. Use text cards throughout these sites.
         "twitch.tv" | "www.twitch.tv" | "m.twitch.tv" | "player.twitch.tv" | "clips.twitch.tv"
-        | "youtu.be" | "www.youtu.be" => true,
+        | "kick.com" | "www.kick.com" | "player.kick.com" | "youtu.be" | "www.youtu.be"
+        | "music.youtube.com" | "tv.youtube.com" => true,
         "youtube.com"
         | "www.youtube.com"
         | "m.youtube.com"
-        | "music.youtube.com"
         | "youtube-nocookie.com"
         | "www.youtube-nocookie.com" => {
             let path = suffix.strip_prefix('/').unwrap_or_default();
@@ -128,6 +128,9 @@ pub fn preview_player_route(source: &str) -> bool {
                 Some(
                     "" | "results"
                         | "feed"
+                        | "playlist"
+                        | "gaming"
+                        | "tv"
                         | "channel"
                         | "user"
                         | "c"
@@ -203,6 +206,8 @@ pub fn tab_thumbnail(
                 // A muted player may pause as its controller moves offscreen.
                 // A decoded frame is still costly to copy back in this state.
                 if (!video.paused || video.seeking || video.srcObject || video.mediaKeys ||
+                    (video.autoplay && (video.currentSrc || video.hasAttribute('src'))) ||
+                    video.currentSrc.startsWith('blob:') ||
                     (video.readyState >= 2 && video.videoWidth)) return false;
             }
             // Cross-origin players aren't visible in the top-level video list.
@@ -210,7 +215,7 @@ pub fn tab_thumbnail(
             const frames = document.getElementsByTagName('iframe');
             if (frames.length > 32) return false;
             if (!frames.length) return true;
-            const player = /^https?:\/\/(?:[\w-]+\.)*(?:youtube(?:-nocookie)?\.com\.?(?::\d+)?\/(?:embed|v|watch_popup)|(?:player|clips)\.twitch\.tv\.?(?::\d+)?)(?:[/?#]|$)/i;
+            const player = /^https?:\/\/(?:[\w-]+\.)*(?:youtube(?:-nocookie)?\.com\.?(?::\d+)?\/(?:embed|v|watch_popup)|(?:(?:player|clips)\.twitch\.tv|player\.kick\.com)\.?(?::\d+)?)(?:[/?#]|$)/i;
             for (const frame of frames) {
                 if (player.test(frame.src)) return false;
             }

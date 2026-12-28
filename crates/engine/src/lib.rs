@@ -207,7 +207,13 @@ impl Drop for View {
 
 /// Start the shared environment for this application's user data directory.
 /// The caller initializes COM and runs the ordinary UI message loop.
-pub fn initialize(dir: &Path, extensions: bool, compact_js: bool, send: SendEvent) -> Result<()> {
+pub fn initialize(
+    dir: &Path,
+    extensions: bool,
+    compact_js: bool,
+    memory_saver: bool,
+    send: SendEvent,
+) -> Result<()> {
     let folder = HSTRING::from(dir.as_os_str());
     if !dir.is_absolute() || folder.contains(&0) {
         return Err(E_INVALIDARG.into());
@@ -255,7 +261,13 @@ pub fn initialize(dir: &Path, extensions: bool, compact_js: bool, send: SendEven
         // One fixed, opt-in V8 experiment per environment. Keep inherited
         // options, GPU selection and the process environment under their
         // usual policies. An Evergreen runtime may ignore this request.
-        if compact_js {
+        if memory_saver {
+            // A single fixed value. Do not accept arbitrary JS switches from
+            // URLs or relax the policy for inherited runtime arguments.
+            options.set_additional_browser_arguments(
+                r#"--js-flags="--optimize-for-size --memory-saver-mode""#.to_owned(),
+            );
+        } else if compact_js {
             options.set_additional_browser_arguments(launch_policy::COMPACT_JS.to_owned());
         }
         options.set_is_custom_crash_reporting_enabled(true);
@@ -430,6 +442,7 @@ impl View {
         };
         let profile = unsafe {
             view.controller.SetIsVisible(false)?;
+            launch_policy::check_broker(&view.core)?;
             let profile = view.core.cast::<ICoreWebView2_13>()?.Profile()?;
             let mut actual = BOOL::default();
             profile.IsInPrivateModeEnabled(&mut actual)?;

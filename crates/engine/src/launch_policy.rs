@@ -1,18 +1,83 @@
 //! Harden the native host and screen inherited options before starting the WebView2 broker.
 //! Never rewrite the environment or WebView2's managed policies.
-use super::{Error, Result, E_ACCESSDENIED};
+use super::{Error, ICoreWebView2, Result, E_ACCESSDENIED};
 use std::{env, path::Path};
+use windows::core::Owned;
 use windows::Win32::System::{
     LibraryLoader::{SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS},
     SystemServices::PROCESS_MITIGATION_IMAGE_LOAD_POLICY,
     Threading::{
-        GetCurrentProcess, GetProcessMitigationPolicy, ProcessImageLoadPolicy,
-        SetProcessMitigationPolicy,
+        GetCurrentProcess, GetCurrentProcessId, GetProcessMitigationPolicy, OpenProcess,
+        OpenProcessToken, ProcessImageLoadPolicy, SetProcessMitigationPolicy, WaitForSingleObject,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
     },
+};
+use windows::Win32::{
+    Foundation::{HANDLE, WAIT_TIMEOUT},
+    Security::{GetTokenInformation, TokenElevation, TokenUIAccess, TOKEN_QUERY},
 };
 
 const ARGUMENTS: &str = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS";
-pub(super) const COMPACT_JS: &str = "--js-flags=--optimize-for-size";
+pub(super) const COMPACT_JS: &str = webrust2_media::COMPACT;
+
+// Check each hidden controller before its first navigation. The runtime may
+// restart the browser process between controller creations. Never cache a PID.
+pub(super) fn check_broker(core: &ICoreWebView2) -> Result<()> {
+    let mut pid = 0;
+    // SAFETY: The live controller belongs to this apartment. OpenProcess
+    // returns a new owned handle and the zero-time wait never blocks the UI.
+    unsafe {
+        core.BrowserProcessId(&mut pid)?;
+        if pid == 0 || pid == GetCurrentProcessId() {
+            return Err(Error::new(
+                E_ACCESSDENIED,
+                "Expected a separate WebView2 browser process",
+            ));
+        }
+        let process = Owned::new(OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            false,
+            pid,
+        )?);
+        let (elevated, ui_access) = token_rights(*process)?;
+        if ui_access || (elevated && !token_rights(GetCurrentProcess())?.0) {
+            return Err(Error::new(
+                E_ACCESSDENIED,
+                "WebView2 requested unexpected browser process privileges",
+            ));
+        }
+        if WaitForSingleObject(*process, 0) != WAIT_TIMEOUT {
+            return Err(Error::new(
+                E_ACCESSDENIED,
+                "WebView2 browser process is unavailable",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn token_rights(process: HANDLE) -> Result<(bool, bool)> {
+    let mut handle = HANDLE::default();
+    // SAFETY: The token is query-only and closed on every return path.
+    // TOKEN_ELEVATION and TokenUIAccess each return one DWORD.
+    unsafe {
+        OpenProcessToken(process, TOKEN_QUERY, &mut handle)?;
+        let token = Owned::new(handle);
+        let read = |class| -> Result<bool> {
+            let mut value = 0u32;
+            let mut bytes = 0;
+            GetTokenInformation(
+                *token,
+                class,
+                Some((&raw mut value).cast()),
+                std::mem::size_of::<u32>() as u32,
+                &mut bytes,
+            )?;
+            Ok(value != 0)
+        };
+        Ok((read(TokenElevation)?, read(TokenUIAccess)?))
+    }
+}
 
 // Applies to subsequent module loads in Astra itself. The WebView2 broker
 // and renderers retain their own runtime-managed process policies.

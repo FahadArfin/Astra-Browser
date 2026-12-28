@@ -214,8 +214,9 @@ const SLEEP_PROBE: PCWSTR = w!(r#"
     const frames = window.frames.length;
     if (frames && (frames !== 1 || !youtubeWatch || !unedited)) return null;
     function replayDocument(frame) {
+        const container = 'ytd-live-chat-frame,ytm-live-chat-frame';
         if (frame.hasAttribute('srcdoc')
-            || !frame.closest('ytd-live-chat-frame,ytm-live-chat-frame')) return null;
+            || !(frame.closest(container) || frame.getRootNode().host?.closest(container))) return null;
         const child = frame.contentDocument;
         const view = child?.defaultView;
         if (!view || view.location.origin !== page.origin
@@ -269,7 +270,8 @@ const SLEEP_PROBE: PCWSTR = w!(r#"
     // nodes too, and share both limits across all open shadow trees.
     let blockers = 'iframe,frame,object,embed,canvas,select,progress,[contenteditable],[shadowrootmode]';
     if (twitchChat) {
-        blockers += ',.chat-room,[data-a-target="chat-room-component-layout"],[data-a-target="chat-scroller"]';
+        blockers += ',.chat-room,[data-a-target="chat-room-component-layout"],[data-a-target="chat-scroller"]'
+            + ',[data-test-selector="chat-scrollable-area__message-container"]';
     }
     const roots = [document];
     let remaining = 65536, elements = 0;
@@ -434,6 +436,47 @@ pub fn auto_float_script() -> HSTRING {
     HSTRING::from(format!("(() => {{ {PRIMARY_PLAYER} {PLAYING_VIDEO} }})()"))
 }
 
+/// Pins the shell and optional provider document for an automatic float result.
+pub struct AutoFloatProbe {
+    document: crate::DocumentStamp,
+    provider: Option<crate::player_frame::Inspection>,
+}
+
+impl AutoFloatProbe {
+    pub fn is_current(&self) -> bool {
+        self.document.is_current()
+            && self
+                .provider
+                .as_ref()
+                .is_none_or(crate::player_frame::Inspection::current)
+    }
+}
+
+pub fn probe_auto_float(
+    view: &crate::View,
+    url: &str,
+    script: &HSTRING,
+    handler: &ICoreWebView2ExecuteScriptCompletedHandler,
+) -> windows::core::Result<AutoFloatProbe> {
+    use windows::Win32::Foundation::E_ACCESSDENIED;
+
+    let document = view.document_stamp().ok_or(E_ACCESSDENIED)?;
+    let core = &view.core;
+    let provider = if url.starts_with(model::player::ROOT) {
+        let expected = model::player::local(url).ok_or(E_ACCESSDENIED)?.embed();
+        let provider = crate::player_frame::Inspection::begin(core)?.ok_or(E_ACCESSDENIED)?;
+        if provider.embed().as_deref() != Some(expected.as_str()) {
+            return Err(E_ACCESSDENIED.into());
+        }
+        crate::player_frame::execute(core, script, handler)?;
+        Some(provider)
+    } else {
+        unsafe { core.ExecuteScript(script, handler)? };
+        None
+    };
+    Ok(AutoFloatProbe { document, provider })
+}
+
 // Only the user-requested statistics dialog needs codec and playback details.
 const PROBE: &str = r#"
     const player = primaryPlayer('video,audio');
@@ -451,6 +494,7 @@ const PROBE: &str = r#"
             album: sessionText(metadata?.album, 80)
         } : null;
     const playing = player ? isPlaying(player) : sessionState === 'playing';
+    const seeking = !!player?.seeking;
     const pip = !!(document.pictureInPictureElement || window.documentPictureInPicture?.window);
     const quality = video?.getVideoPlaybackQuality?.();
     const frames = quality ? [quality.droppedVideoFrames, quality.totalVideoFrames] : null;
@@ -519,7 +563,9 @@ const PROBE: &str = r#"
         ended: !!player?.ended,
         stream: live || !!player?.srcObject,
         live,
-        buffering: !!player && playing && (player.seeking || player.readyState < 3),
+        seeking,
+        buffering: !!player && playing && !seeking
+            && player.readyState < HTMLMediaElement.HAVE_FUTURE_DATA,
         pip, codecs,
         position: seconds(player?.currentTime),
         duration: live ? null : seconds(player?.duration),
@@ -619,15 +665,21 @@ const PLAYBACK_WINDOW: &str = r#"
             return;
         }
         if (type === 'resize' || type === 'ratechange') return;
-        if (!m.seeking && (type === 'waiting' || type === 'playing')) {
+        if (!m.seeking && (type === 'playing' || (type === 'waiting' && state.running))) {
             const ranges = m.buffered;
             const time = m.currentTime;
-            sampleBuffer(state, aheadSample(ranges, time, contiguousAhead(ranges, time)));
+            // A confirmed rebuffer can exhaust every range. Only count an empty
+            // snapshot as zero if this player previously exposed buffered data.
+            if (type === 'waiting' && !ranges.length && state.minAhead !== null) {
+                sampleBuffer(state, 0);
+            } else {
+                sampleBuffer(state, aheadSample(ranges, time, contiguousAhead(ranges, time)));
+            }
         }
         // Count one waiting episode per uninterrupted run of playback.
         // Initial loads, seeks and paused time are excluded.
-        if (type === 'waiting' && !m.seeking) {
-            if (state.running) {
+        if (type === 'waiting') {
+            if (!m.seeking && state.running) {
                 state.waitingSince = t;
                 state.waits = Math.min(65535, state.waits + 1);
                 state.running = false;
@@ -714,6 +766,8 @@ struct Observation {
     stream: bool,
     #[serde(default)]
     live: bool,
+    #[serde(default)]
+    seeking: bool,
     buffering: bool,
     pip: bool,
     codecs: [bool; 9],
@@ -813,7 +867,9 @@ fn snapshot(json: &str, audio: Option<bool>, tab_muted: Option<bool>) -> Option<
     }
     let playing = o.playing || (!o.media && audio == Some(true));
 
-    let mut parts = vec![if o.buffering {
+    let mut parts = vec![if o.seeking {
+        "Seeking"
+    } else if o.buffering {
         "Buffering"
     } else if playing {
         "Playing"

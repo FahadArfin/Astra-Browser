@@ -690,7 +690,7 @@ impl App {
         if crate::dislikes::video_id(&tab.url).is_some() {
             choices.push(("Look up YouTube dislikes…", StreamingTool::Dislikes));
         }
-        choices.push(("Twitch emote codes…", StreamingTool::Emotes));
+        choices.push(("Chat emote codes…", StreamingTool::Emotes));
         let Some(tool) = pick(hwnd, "Streaming tools", &choices) else {
             return;
         };

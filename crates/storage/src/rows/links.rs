@@ -89,7 +89,7 @@ impl Rows {
     fn redacted_copy(&self, scratch: &mut Link) -> Option<Self> {
         let mut replacement: Option<Self> = None;
         for (index, row) in self.iter().enumerate() {
-            if privacy::needs_review(row.url) {
+            if privacy::record_needs_review(row.url, row.title) {
                 row.url.clone_into(&mut scratch.url);
                 row.title.clone_into(&mut scratch.title);
                 privacy::redact_link(scratch);

@@ -4,6 +4,8 @@ Run once per executable with the same --url and a new --out directory.
 Only native playback and GPU dialogs are photographed. --play requests
 playback after confirming the tab is muted. Site prompts are untouched.
 An inconclusive result still includes the costs of the page that opened.
+--webrust2-player measures the WebRust2 media dispatch and reports the
+observed WebView2 process inventory and stream decoder separately.
 """
 
 import argparse
@@ -284,7 +286,17 @@ class OwnedBrowser(smoke.Browser):
                 raise RuntimeError("Playback statistics did not close")
 
 
-def measure(job, frame, seconds, check_split=None):
+def player_runtime(images, process_count, host):
+    """Identify the one Astra host and its WebView2 runtime by image name."""
+    return (
+        host != "msedgewebview2.exe"
+        and set(images) == {host, "msedgewebview2.exe"}
+        and images[host] == 1
+        and sum(images.values()) == process_count
+    )
+
+
+def measure(job, frame, seconds, check_split=None, *, player_host=None):
     rows = []
     cpus = os.cpu_count() or 1
     with WindowsMetrics() as counters:
@@ -308,6 +320,7 @@ def measure(job, frame, seconds, check_split=None):
                 pids == job.pids()
                 and sum(images.values()) == len(pids)
                 and "msedgewebview2.exe" in images
+                and (player_host is None or player_runtime(images, len(pids), player_host))
             )
             rows.append(
                 {
@@ -343,6 +356,33 @@ def measure(job, frame, seconds, check_split=None):
         "sampled_peak": {
             key: max(values) if values else None for key, values in readings.items()
         },
+    }
+
+
+def webrust2_video_path(report):
+    """Require native stream diagnostics at both playback endpoints."""
+    keys = (
+        "decode_path", "video_decoder", "platform_decoder", "video_track_codecs",
+        "decoder_texture_path", "decoder_output",
+    )
+    endpoints = {
+        phase: {key: report[phase][key] for key in keys if key in report[phase]}
+        for phase in ("before", "after")
+    }
+    result = {"status": "inconclusive", "endpoints": endpoints}
+    if not report["runtime"]["verified"]:
+        return {**result, "reason": "WebView2 process inventory unconfirmed"}
+    if report["playback"]["status"] != "video_progress_observed":
+        return {**result, "reason": "Video progress unconfirmed"}
+    d3d11 = all(
+        sample.get("decode_path") == "D3D11 hardware decoding"
+        and sample.get("video_decoder") == "D3D11VideoDecoder"
+        and sample.get("platform_decoder") == "Yes"
+        for sample in endpoints.values()
+    )
+    return {
+        **result,
+        "status": "d3d11_observed_at_both_endpoints" if d3d11 else "d3d11_unconfirmed",
     }
 
 
@@ -576,7 +616,7 @@ def toggle_player(browser, url, lightweight):
         raise RuntimeError("Player switch did not reach the matching address")
 
 
-def observe(job, args, report, fixtures, companion_url):
+def observe(job, args, report, fixtures, companion_url, *, player_host=None):
     frame, startup, sized = runner.configure_view(job, "Astra", 10)
     browser = OwnedBrowser(job, frame)
     report.update(startup_ms=startup, size_verified=sized, bounds=job.api.bounds(frame))
@@ -625,13 +665,28 @@ def observe(job, args, report, fixtures, companion_url):
     if args.isolated_desktop and report["before"].get("error") == "dialog timeout":
         report["initial_timeout"] = report["before"]
         report["before"] = browser.diagnostics(args, "before-retry")
-    report["active"] = measure(job, frame, args.seconds)
+    report["active"] = measure(job, frame, args.seconds, player_host=player_host)
     report["after"] = browser.diagnostics(args, "after")
     report["playback"] = progress(report["before"], report["after"])
     if args.inspect_gpu:
         report["active_gpu"] = browser.diagnostics(args, "gpu", gpu=True)
     if args.frame_decoder:
         report["frame_decoder"] = inspect_decoder(args)
+    if player_host is not None:
+        pids = job.pids()
+        images = job.api.image_names(pids)
+        verified = (
+            job.process.pid in pids
+            and pids == job.pids()
+            and player_runtime(images, len(pids), player_host)
+            and all(sample["tree_verified"] for sample in report["active"]["samples"])
+        )
+        report["runtime"] = {"images_after_diagnostics": images, "verified": verified}
+        if verified:
+            report["runtime"]["engine"] = "WebView2"
+        report["video_path"] = webrust2_video_path(report)
+        if not verified:
+            raise RuntimeError("Expected one Astra host and WebView2 throughout the player measurement")
     if args.switch:
         toggle_player(browser, args.url, False)
         report["returned_to_website"] = True
@@ -669,7 +724,8 @@ def compact_renderers(job):
         f"$r=@(Get-CimInstance Win32_Process -Filter \"Name='msedgewebview2.exe' AND ({predicate})\" "
         "-Property ProcessId,CommandLine | Where-Object { $_.CommandLine -match '--type=renderer\\b' }); "
         "foreach ($row in $r) { Write-Output ($row.ProcessId.ToString() + ' ' + "
-        "[int]$row.CommandLine.Contains('--optimize-for-size')) }"
+        "[int]$row.CommandLine.Contains('--optimize-for-size') + ' ' + "
+        "[int]$row.CommandLine.Contains('--memory-saver-mode')) }"
     )
     try:
         result = subprocess.run(
@@ -679,20 +735,25 @@ def compact_renderers(job):
         )
         # A utility process can exit during the query. Require renderer
         # membership before and after, without relying on unrelated helpers.
-        found = dict(tuple(map(int, row.split())) for row in result.stdout.splitlines())
+        found = {pid: (size, saver) for pid, size, saver in (map(int, row.split()) for row in result.stdout.splitlines())}
         stable = found.keys() & pids.intersection(job.pids())
         if stable:
-            return {"readable": len(stable), "with_size_switch": sum(found[pid] for pid in stable)}
+            return {
+                "readable": len(stable),
+                "with_size_switch": sum(found[pid][0] for pid in stable),
+                "with_saver_switch": sum(found[pid][1] for pid in stable),
+            }
     except (OSError, subprocess.SubprocessError, ValueError):
         pass
     return None
 
 
 def run(args, report, desktop=None):
+    webrust2_player = getattr(args, "webrust2_player", False)
     browser = runner.Browser("Astra", args.exe, runner.browser_version(args.exe))
     with args.exe.open("rb") as stream:
         report.update(
-            executable=str(args.exe),
+            executable=args.exe.name if webrust2_player else str(args.exe),
             version=browser.version,
             sha256=runner.hashlib_file(stream),
         )
@@ -716,9 +777,17 @@ def run(args, report, desktop=None):
                 urls.append(companion_url)
                 report["split_requested"] = True
             args.player_port = runner.debug_port() if args.click_play or args.frame_decoder else None
-            command, env = runner.browser_command(browser, profile, urls, "fresh", args.player_port)
+            command, env = runner.browser_command(
+                browser, profile, [] if webrust2_player else urls, "fresh", args.player_port
+            )
             report["native_play_button"] = args.click_play
-            if args.player and not args.switch:
+            if webrust2_player:
+                command[1:1] = ["--webrust2-player", args.url]
+                report["launch_mode"] = "webrust2-player"
+                report["memory_saver"] = args.memory_saver
+                if args.memory_saver:
+                    command.append("--memory-saver")
+            elif args.player and not args.switch:
                 command.append("--lightweight-player")
             report["lightweight_player"] = args.player
             if args.compact_js:
@@ -731,7 +800,10 @@ def run(args, report, desktop=None):
                 env["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = EXPERIMENTS[args.experiment]
             with runner.Job(api, command, env, desktop=desktop) as job:
                 try:
-                    observe(job, args, report, fixtures, companion_url)
+                    observe(
+                        job, args, report, fixtures, companion_url,
+                        player_host=args.exe.name.lower() if webrust2_player else None,
+                    )
                     if args.inspect_gpu:
                         report["renderer_switches"] = compact_renderers(job)
                     if args.extra_tabs:
@@ -781,6 +853,9 @@ def main():
     parser.add_argument("--click-play", action="store_true", help="Use the visible YouTube Play button via a disposable loopback inspection session")
     parser.add_argument("--switch", action="store_true", help="Confirm the owned native player switch both ways")
     parser.add_argument("--player", action="store_true", help="Launch the lightweight embedded player")
+    parser.add_argument("--webrust2-player", action="store_true",
+                        help="Launch the WebView2 media player through WebRust2 on an isolated desktop")
+    parser.add_argument("--memory-saver", action="store_true", help="WebRust2 V8 memory saver experiment")
     parser.add_argument("--compact-js", action="store_true", help="Use Astra's built-in V8 memory option")
     parser.add_argument("--lean", action="store_true", help="Enable Astra Lean streaming in this disposable profile")
     parser.add_argument("--settle", default=SETTLE, type=int, help="Initial load time in seconds (1-60)")
@@ -793,6 +868,14 @@ def main():
     parser.add_argument("--extra-tabs", type=int, default=0, choices=range(0, 16),
                         help="Add loopback feed tabs at startup and count confirmed loads")
     args = parser.parse_args()
+    if args.memory_saver:
+        if not args.webrust2_player:
+            parser.error("--memory-saver requires --webrust2-player")
+        args.compact_js = True
+    if args.webrust2_player:
+        if args.switch or args.extra_tabs:
+            parser.error("--webrust2-player measures a single player launched directly")
+        args.player = args.isolated_desktop = True
     if args.test_talk:
         if (args.url != "https://www.youtube.com/watch?v=8aGhZQkoFbQ"
                 or args.switch or args.extra_tabs or args.click_play or args.frame_decoder):
@@ -851,6 +934,8 @@ def main():
     print(
         path, report["status"], report.get("playback", {}).get("status", "inconclusive")
     )
+    if args.webrust2_player:
+        print("decoder", report.get("video_path", {}).get("status", "inconclusive"))
     if args.split:
         print(
             "split playback",

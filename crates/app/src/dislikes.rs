@@ -29,12 +29,15 @@ const TITLE: &str = "Return YouTube Dislike";
 const PROJECT: &str = "https://www.returnyoutubedislike.com/";
 const MAX_BODY: usize = 8 * 1024;
 const REQUEST_BUDGET: Duration = Duration::from_secs(15);
+const RATE_LIMIT_BACKOFF: Duration = Duration::from_secs(60);
 const ESTIMATE_LIFETIME: Duration = Duration::from_secs(120);
 const NO_ESTIMATE_LIFETIME: Duration = Duration::from_secs(30);
 const START_FAILED: &str = "Astra could not start the dislike lookup.";
 const BAD_RESPONSE: &str = "Return YouTube Dislike sent an invalid response.";
 const TIMED_OUT: &str = "The dislike lookup timed out. Try again later.";
 const NO_ESTIMATE: &str = "Return YouTube Dislike has no estimate for this video.";
+const SERVICE_UNAVAILABLE: &str =
+    "Return YouTube Dislike is temporarily unavailable. Try again later.";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct VideoId([u8; 11]);
@@ -106,7 +109,7 @@ fn watch_id(url: &Url) -> Option<VideoId> {
 
 enum Failure {
     Unavailable(&'static str),
-    RateLimited(Duration),
+    RetryAfter(Duration),
 }
 
 impl From<&'static str> for Failure {
@@ -278,7 +281,7 @@ impl App {
                     (reply, false)
                 }
             };
-            if let Err(Failure::RateLimited(delay)) = &reply {
+            if let Err(Failure::RetryAfter(delay)) = &reply {
                 lookup.retry_at = Instant::now().checked_add(*delay);
             }
             Some((lookup.pending.take()?, reply, from_cache))
@@ -348,7 +351,7 @@ fn show_result(owner: HWND, video: &str, reply: Reply, from_cache: bool) -> bool
             dialog::info(owner, TITLE, message);
             return false;
         }
-        Err(Failure::RateLimited(delay)) => {
+        Err(Failure::RetryAfter(delay)) => {
             dialog::info(owner, TITLE, &retry_message(delay));
             return false;
         }
@@ -407,7 +410,7 @@ fn grouped_count(count: u64) -> String {
 
 fn retry_message(remaining: Duration) -> String {
     let seconds = remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0);
-    format!("Return YouTube Dislike is limiting requests. Try again in {seconds} seconds.")
+    format!("Return YouTube Dislike requests are paused. Try again in {seconds} seconds.")
 }
 
 struct Handle(NonNull<c_void>);
@@ -523,10 +526,13 @@ fn fetch(video: VideoId) -> Reply {
     match status_code(&request)? {
         200 => read_estimate(&request, video, started),
         204 | 404 | 410 => Ok(EstimateOutcome::NoEstimate),
-        429 => Err(Failure::RateLimited(retry_delay(&request))),
-        500..=599 => {
-            Err("Return YouTube Dislike is temporarily unavailable. Try again later.".into())
-        }
+        429 => Err(Failure::RetryAfter(
+            retry_delay(&request)
+                .unwrap_or_default()
+                .max(RATE_LIMIT_BACKOFF),
+        )),
+        503 => Err(retry_delay(&request).map_or(SERVICE_UNAVAILABLE.into(), Failure::RetryAfter)),
+        500..=502 | 504..=599 => Err(SERVICE_UNAVAILABLE.into()),
         _ => Err("Return YouTube Dislike could not complete the lookup. Try again later.".into()),
     }
 }
@@ -550,7 +556,7 @@ fn status_code(request: &Handle) -> Result<u32, &'static str> {
     Ok(code)
 }
 
-fn retry_delay(request: &Handle) -> Duration {
+fn retry_delay(request: &Handle) -> Option<Duration> {
     let mut seconds = 0u32;
     let mut size = size_of::<u32>() as u32;
     let supplied = unsafe {
@@ -563,8 +569,7 @@ fn retry_delay(request: &Handle) -> Duration {
             null_mut(),
         )
     } != 0;
-    let minimum = if supplied { seconds.max(60) } else { 60 };
-    Duration::from_secs(u64::from(minimum))
+    (supplied && seconds > 0).then_some(Duration::from_secs(u64::from(seconds)))
 }
 
 #[derive(Deserialize)]

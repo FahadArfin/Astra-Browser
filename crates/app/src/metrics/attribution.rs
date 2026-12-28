@@ -51,6 +51,8 @@ const FRAME_LIMIT: u16 = 16_384;
 pub struct Placement {
     pub separate: u16,
     pub together: u16,
+    pub other_origin_separate: u16,
+    pub other_origin_together: u16,
     pub unknown: u16,
 }
 
@@ -147,6 +149,7 @@ struct Frame {
     root: Cell<Option<NonZeroU32>>,
     depth: Cell<u8>,
     cross_site: Option<bool>,
+    other_origin: bool,
 }
 
 type Frames = HashMap<u32, Frame>;
@@ -159,6 +162,7 @@ impl Frame {
             root: Cell::new(None),
             depth: Cell::new(0),
             cross_site,
+            other_origin: false,
         }
     }
 
@@ -189,8 +193,10 @@ impl Frame {
 #[derive(PartialEq, Eq)]
 struct Site {
     https: bool,
-    host: String,
+    host: Box<str>,
     ip: bool,
+    port: u16,
+    trailing_dot: bool,
 }
 
 impl Site {
@@ -200,14 +206,17 @@ impl Site {
             return None;
         }
         let host = url.host_str()?;
+        let trailing_dot = host.ends_with('.');
         let host = host.strip_suffix('.').unwrap_or(host);
         if host.len() > 253 || host.split('.').any(str::is_empty) {
             return None;
         }
         Some(Self {
             https: url.scheme() == "https",
-            host: host.to_owned(),
+            host: host.into(),
             ip: url.domain().is_none(),
+            port: url.port_or_known_default()?,
+            trailing_dot,
         })
     }
 
@@ -317,7 +326,7 @@ fn collect(infos: ICoreWebView2ProcessExtendedInfoCollection) -> Option<Frames> 
                 let id = info_id(&info)?;
                 let mut kind = COREWEBVIEW2_FRAME_KIND_UNKNOWN;
                 info.FrameKind(&mut kind).ok()?;
-                let (parent, cross_site) = match kind {
+                let (parent, pair) = match kind {
                     COREWEBVIEW2_FRAME_KIND_MAIN_FRAME => (None, None),
                     COREWEBVIEW2_FRAME_KIND_IFRAME
                     | COREWEBVIEW2_FRAME_KIND_EMBED
@@ -332,15 +341,21 @@ fn collect(infos: ICoreWebView2ProcessExtendedInfoCollection) -> Option<Frames> 
                                 sites.entry(key).or_insert_with(|| Site::from_frame(source));
                             }
                         }
-                        let crosses = sites
+                        let pair = sites
                             .get(&id)
                             .and_then(Option::as_ref)
-                            .and_then(|child| child.crosses(sites.get(&parent_id)?.as_ref()?));
-                        (Some(parent_id), crosses)
+                            .zip(sites.get(&parent_id).and_then(Option::as_ref));
+                        (Some(parent_id), pair)
                     }
                     _ => return None,
                 };
-                let frame = Frame::new(pid as u32, parent, cross_site);
+                let cross_site = pair.and_then(|(child, parent)| child.crosses(parent));
+                let mut frame = Frame::new(pid as u32, parent, cross_site);
+                // Player and chat subdomains can differ in origin even when
+                // their site boundary is ambiguous. Keep the two groups
+                // disjoint, using the existing bounded source reads.
+                frame.other_origin =
+                    cross_site != Some(true) && pair.is_some_and(|(child, parent)| child != parent);
                 match frames.entry(id) {
                     Entry::Vacant(entry) => {
                         entry.insert(frame);
@@ -372,6 +387,13 @@ fn summarize(frames: Frames) -> Option<Summary> {
                     placement.separate += 1;
                 }
                 Some(true) => placement.together += 1,
+                _ if frame.other_origin => {
+                    if frames.get(&parent.get())?.pid != frame.pid {
+                        placement.other_origin_separate += 1;
+                    } else {
+                        placement.other_origin_together += 1;
+                    }
+                }
                 Some(false) => {}
                 None => placement.unknown += 1,
             }
@@ -481,7 +503,7 @@ mod tests {
             Placement {
                 separate: 1,
                 together: 1,
-                unknown: 0,
+                ..Placement::default()
             }
         );
         assert_eq!(

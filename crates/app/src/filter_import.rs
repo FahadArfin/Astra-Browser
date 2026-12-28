@@ -114,6 +114,17 @@ fn disabled_host(rule: &str) -> Option<Cow<'_, str>> {
     block_host(pattern)
 }
 
+fn cosmetic_exception(rule: &str) -> bool {
+    rule.split_once('$').is_some_and(|(_, options)| {
+        options.split(',').all(|option| {
+            matches!(
+                option.trim(),
+                "elemhide" | "ehide" | "generichide" | "ghide" | "specifichide" | "shide"
+            )
+        })
+    })
+}
+
 fn exception_host(rule: &str) -> Option<Cow<'_, str>> {
     let Some((pattern, options)) = rule.split_once('$') else {
         return simple_host(rule);
@@ -189,6 +200,10 @@ impl<'a> Protections<'a> {
                 ));
             }
             if let Some(exception) = line.strip_prefix("@@") {
+                // These options affect page cosmetics only and cannot allow network requests.
+                if cosmetic_exception(exception) {
+                    continue;
+                }
                 let host = exception_host(exception).ok_or_else(|| {
                     format!(
                         "The allow exception on line {number} cannot be represented safely as a host rule. Astra accepts simple exceptions such as @@||example.com^."

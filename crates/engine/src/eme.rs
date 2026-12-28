@@ -166,12 +166,20 @@ const PROBE: &str = r#"(async () => {
         const baselineStatus = await baseline(system);
         if (expired) return;
         results[name] = baselineStatus;
+        // Honor an explicit access denial without retrying the key system
+        // with another profile. Unsupported codec configurations can differ.
+        let accessDenied = baselineStatus === "denied";
         for (const [key, video, encryptionScheme, audio] of profiles[name]) {
             if (streaming[key].status !== "queued") continue;
+            if (accessDenied) {
+                streaming[key] = {status: "skipped-after-denial"};
+                continue;
+            }
             streaming[key] = {status: "timeout"};
             const outcome = await estimate(system, video, encryptionScheme, audio);
             if (expired) return;
             streaming[key] = outcome;
+            accessDenied = outcome.status === "denied";
         }
     });
     await Promise.race([Promise.all(checks), timeout]);
@@ -184,6 +192,7 @@ fn configuration_status(value: &Value) -> &'static str {
         Some("accepted") => "Configuration accepted",
         Some("unsupported") => "Configuration unavailable",
         Some("denied") => "Access denied",
+        Some("skipped-after-denial") => "Skipped after key system access was denied",
         Some("absent") => "Decoding estimates unavailable",
         Some("mse-video-unavailable") => "Video type unsupported in Media Source",
         Some("mse-audio-unavailable") => "Audio type unsupported in Media Source",

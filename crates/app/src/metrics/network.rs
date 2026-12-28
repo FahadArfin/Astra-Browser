@@ -112,6 +112,7 @@ struct TcpFamily {
     table: TcpTable,
     count: u32,
     missing_identity: u32,
+    defer_counter_reads: bool,
     tracking: Option<Box<TcpTracking>>,
 }
 
@@ -131,6 +132,12 @@ struct TcpTracking {
 impl TcpFamily {
     fn count(&self) -> Option<u32> {
         (self.table != TcpTable::Unavailable).then_some(self.count)
+    }
+
+    fn counters_unavailable(&self) -> bool {
+        self.tracking.as_ref().is_some_and(|tracking| {
+            tracking.reads > 0 && tracking.disabled + tracking.denied == tracking.reads
+        })
     }
 
     fn observe<A: Hash>(
@@ -158,7 +165,8 @@ impl TcpFamily {
         }
         let track_identity =
             self.missing_identity == 0 && self.count <= MAX_IDENTITIES_PER_PID_AND_FAMILY;
-        let read_counters = *remaining > 0
+        let read_counters = !self.defer_counter_reads
+            && *remaining > 0
             && self
                 .tracking
                 .as_ref()
@@ -305,17 +313,23 @@ impl Snapshot {
             .filter(|family| family.table == TcpTable::Counts)
             .map(|family| family.count)
             .sum::<u32>();
-        let limited = families
+        let mut limited = 0;
+        let mut deferred = 0;
+        for family in families
             .iter()
             .filter(|family| family.table == TcpTable::Connections)
-            .map(|family| {
+        {
+            let identifiable = (family.count - family.missing_identity) as usize;
+            if family.defer_counter_reads {
+                deferred += identifiable;
+            } else {
                 let reads = family
                     .tracking
                     .as_ref()
                     .map_or(0, |tracking| usize::from(tracking.reads));
-                (family.count - family.missing_identity) as usize - reads
-            })
-            .sum::<usize>();
+                limited += identifiable - reads;
+            }
+        }
         let unmatched = if has_previous {
             "No comparable counter sample"
         } else {
@@ -330,6 +344,7 @@ impl Snapshot {
                 "Connection identity unavailable",
             ),
             (limited, "Counter sampling limit reached"),
+            (deferred, "Windows counter retry deferred"),
             (usable.saturating_sub(covered), unmatched),
         ] {
             if count > 0 {
@@ -454,6 +469,17 @@ pub(super) fn collect(
             row.detail.push_str(UNKNOWN_PROCESS);
         }
         return;
+    }
+    for (pid, sample) in current.iter_mut() {
+        let Some(previous) = old.get(pid).filter(|previous| {
+            previous.start == sample.start && sample_interval(sample.at, previous.at).is_some()
+        }) else {
+            continue;
+        };
+        // Pause for one refresh after a wholly unavailable sample. A deferred
+        // refresh records no failed reads, so the following refresh retries.
+        sample.tcp.ipv4.defer_counter_reads = previous.tcp.ipv4.counters_unavailable();
+        sample.tcp.ipv6.defer_counter_reads = previous.tcp.ipv6.counters_unavailable();
     }
     let tcp_ipv4 = scan_tcp_ipv4(current, table).unwrap_or_default();
     let tcp_ipv6 = scan_tcp_ipv6(current, table).unwrap_or_default();

@@ -2,7 +2,6 @@
 //! result. The app validates that the same document and switch are still current.
 
 use super::{media, navigation, queue, App, Frame, Live, Msg};
-use engine::DocumentStamp;
 use std::cell::Cell;
 use std::ptr::null_mut;
 use std::sync::LazyLock;
@@ -86,7 +85,7 @@ struct Flight {
     check: Check,
     started: Instant,
     generation: u64,
-    document: DocumentStamp,
+    document: media::AutoFloatProbe,
     _deadline: PlaybackDeadline,
 }
 
@@ -149,7 +148,7 @@ impl App {
             return;
         }
         self.auto_float.pending = None;
-        let Some(live) = self.auto_float_source(wid, previously_active) else {
+        let Some((live, _)) = self.auto_float_source(wid, previously_active) else {
             return;
         };
         let epoch = live.epoch;
@@ -164,12 +163,12 @@ impl App {
         self.start_auto_float_check();
     }
 
-    fn current_auto_float_check(&self, check: Check, now: Instant) -> Option<&Live> {
+    fn current_auto_float_check(&self, check: Check, now: Instant) -> Option<(&Live, &str)> {
         if !check.is_fresh(now) {
             return None;
         }
         self.auto_float_source(check.window, check.video)
-            .filter(|live| live.epoch == check.epoch)
+            .filter(|(live, _)| live.epoch == check.epoch)
     }
 
     fn start_auto_float_check(&mut self) {
@@ -195,23 +194,19 @@ impl App {
             self.auto_float.pending = None;
             return;
         }
-        let Some(live) = self.current_auto_float_check(check, now) else {
+        let Some((live, url)) = self.current_auto_float_check(check, now) else {
             self.auto_float.pending = None;
             return;
         };
         if self.auto_float.in_flight.is_some() {
             return;
         }
-        let Some(document) = live.view.document_stamp() else {
-            self.auto_float.pending = None;
-            return;
-        };
         let generation = live.generation;
         let handler = ExecuteScriptCompletedHandler::create(Box::new(move |status, result| {
             queue(Msg::AutoFloat(check, status.is_ok() && result == "true"));
             Ok(())
         }));
-        if engine::player_frame::execute(&live.view.core, &PLAYBACK_SCRIPT, &handler).is_ok() {
+        if let Ok(document) = media::probe_auto_float(&live.view, url, &PLAYBACK_SCRIPT, &handler) {
             self.auto_float.in_flight = Some(Flight {
                 check,
                 started: now,
@@ -293,7 +288,7 @@ impl App {
         Ok(())
     }
 
-    fn auto_float_source(&self, wid: u64, id: u64) -> Option<&Live> {
+    fn auto_float_source(&self, wid: u64, id: u64) -> Option<(&Live, &str)> {
         if !self.state.settings.auto_float_video
             || self.closing.is_some()
             || self.auto_float.floating.is_some()
@@ -330,7 +325,7 @@ impl App {
         } {
             return None;
         }
-        Some(live)
+        Some((live, &tab.url))
     }
 
     pub(super) fn float_tab(&mut self, wid: u64, id: u64, automatic: bool) -> Result<(), String> {

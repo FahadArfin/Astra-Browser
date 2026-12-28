@@ -1,6 +1,7 @@
 //! Per-output overlay capabilities. WebView2 and Windows select the actual presentation path.
 mod planes;
 
+use planes::Family::{Rgb, Yuv};
 use std::{
     cell::OnceCell,
     ffi::c_void,
@@ -220,10 +221,15 @@ impl<'a> Probe<'a> {
             return;
         }
         line.push_str("\r\n    Overlay support yes");
-        if let Some(limits) = key.and_then(|key| key.planes) {
+        let planes = key.and_then(|key| key.planes);
+        if let Some(limits) = planes {
             limits.append(line);
             if limits.total == 0 {
                 line.push_str("\r\n    Format probes skipped • no planes currently reported");
+                return;
+            }
+            if !Yuv.reported(planes) && !Rgb.reported(planes) {
+                line.push_str("\r\n    Format probes skipped • no YUV or RGB planes reported");
                 return;
             }
         }
@@ -247,11 +253,21 @@ impl<'a> Probe<'a> {
         let bgra = [("SDR BT.709", DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709)];
         let rgb10 = [("PQ BT.2020", DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)];
         let formats = [
-            ("NV12", DXGI_FORMAT_NV12, nv12.as_slice()),
-            ("P010", DXGI_FORMAT_P010, p010.as_slice()),
-            ("YUY2", DXGI_FORMAT_YUY2, std::slice::from_ref(&limited)),
-            ("BGRA8", DXGI_FORMAT_B8G8R8A8_UNORM, bgra.as_slice()),
-            ("RGB10A2", DXGI_FORMAT_R10G10B10A2_UNORM, rgb10.as_slice()),
+            ("NV12", Yuv, DXGI_FORMAT_NV12, nv12.as_slice()),
+            ("P010", Yuv, DXGI_FORMAT_P010, p010.as_slice()),
+            (
+                "YUY2",
+                Yuv,
+                DXGI_FORMAT_YUY2,
+                std::slice::from_ref(&limited),
+            ),
+            ("BGRA8", Rgb, DXGI_FORMAT_B8G8R8A8_UNORM, bgra.as_slice()),
+            (
+                "RGB10A2",
+                Rgb,
+                DXGI_FORMAT_R10G10B10A2_UNORM,
+                rgb10.as_slice(),
+            ),
         ];
         let capabilities = if let Some(sample) = cached {
             let age = sample.time.elapsed().as_secs();
@@ -264,7 +280,12 @@ impl<'a> Probe<'a> {
             };
             let device = &device.interface;
             let mut complete = true;
-            let results = formats.map(|(_, format, spaces)| {
+            let results = formats.map(|(_, family, format, spaces)| {
+                // The cache key includes the live plane counts. A newly
+                // available family always gets fresh format and color queries.
+                if !family.reported(planes) {
+                    return Support::default();
+                }
                 let modes = unsafe { output.CheckOverlaySupport(format, device) }.ok();
                 complete &= modes.is_some();
                 let mut result = Support {
@@ -296,8 +317,12 @@ impl<'a> Probe<'a> {
             }
             results
         };
-        for ((name, _, spaces), result) in formats.into_iter().zip(capabilities) {
+        for ((name, family, _, spaces), result) in formats.into_iter().zip(capabilities) {
             let _ = write!(line, "\r\n      {name} • ");
+            if !family.reported(planes) {
+                let _ = write!(line, "skipped • no {} planes reported", family.name());
+                continue;
+            }
             let Some(flags) = result.modes else {
                 line.push_str("unavailable");
                 continue;

@@ -148,7 +148,14 @@ unsafe fn native_packet() -> bool {
         && source.originId != IMO_UNAVAILABLE
 }
 
-unsafe fn handoff(hwnd: HWND, edit: HWND, screen: POINT, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
+unsafe fn handoff(
+    hwnd: HWND,
+    state: &Host,
+    screen: POINT,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> bool {
     // GetCapture only reports this thread's capture. A WebView window can
     // belong to another thread, including during a drag or native menu.
     let mut foreground = GUITHREADINFO {
@@ -157,8 +164,13 @@ unsafe fn handoff(hwnd: HWND, edit: HWND, screen: POINT, msg: u32, wp: WPARAM, l
     };
     if GetGUIThreadInfo(0, &mut foreground) == 0
         || !foreground.hwndCapture.is_null()
-        || (foreground.hwndActive != hwnd && !GetCapture().is_null())
         || foreground.flags & (GUI_INMENUMODE | GUI_INMOVESIZE) != 0
+    {
+        return false;
+    }
+    // The desktop preference governs inactive windows. Within the active
+    // frame, the address field and both panes share a single browser window.
+    if foreground.hwndActive != hwnd && (!GetCapture().is_null() || !state.wheel.routes_to_hover())
     {
         return false;
     }
@@ -167,7 +179,7 @@ unsafe fn handoff(hwnd: HWND, edit: HWND, screen: POINT, msg: u32, wp: WPARAM, l
     // not take focus or synchronously wait for the browser process.
     let target = WindowFromPoint(screen);
     !target.is_null()
-        && target != edit
+        && target != state.edit
         && IsChild(hwnd, target) != 0
         && PostMessageW(target, msg, wp, lp) != 0
 }
@@ -204,7 +216,7 @@ pub(super) unsafe fn handle(
     let inside = |r: RECT| pos.x >= r.left && pos.x < r.right && pos.y >= r.top && pos.y < r.bottom;
     if inside(layout.content) || layout.second.is_some_and(inside) {
         state.wheel.reset();
-        return state.wheel.routes_to_hover() && handoff(hwnd, state.edit, screen, msg, wp, lp);
+        return handoff(hwnd, state, screen, msg, wp, lp);
     }
     if wp as u16 != 0
         || view.geometry.3

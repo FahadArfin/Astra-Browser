@@ -288,7 +288,7 @@ mod accelerated {
     use super::{
         inset, overlaps, pixels, px, rect, ChromeState, Layout, Palette, RectVisible, HDC, RECT,
     };
-    use std::{cell::RefCell, time::Instant};
+    use std::{cell::RefCell, ptr::null_mut, time::Instant};
     use windows::Win32::{
         Foundation::RECT as Bounds,
         Graphics::{
@@ -298,9 +298,45 @@ mod accelerated {
         },
     };
 
+    use windows_sys::Win32::{
+        Foundation::HWND,
+        UI::WindowsAndMessaging::{KillTimer, SetTimer},
+    };
+
+    // Keep the target warm during bursts of focus transitions and resizing,
+    // then free it even if the only subsequent paints are inside WebView2.
+    // A thread timer follows the shared target across browser windows and
+    // dispatches on the same UI thread as the single-threaded D2D factory.
+    const IDLE_MS: u32 = 5_000;
+
     struct Surface {
         brush: ID2D1SolidColorBrush,
         target: ID2D1DCRenderTarget,
+        timer: usize,
+        last_draw: Instant,
+    }
+
+    impl Drop for Surface {
+        fn drop(&mut self) {
+            unsafe { KillTimer(null_mut(), self.timer) };
+        }
+    }
+
+    unsafe extern "system" fn expire(_: HWND, _: u32, timer: usize, _: u32) {
+        // KillTimer cannot retract an already queued message. Ignore stale
+        // callbacks and defer cleanup if a nested paint has the cache busy.
+        let _ = CACHE.try_with(|cache| {
+            let Ok(mut slot) = cache.try_borrow_mut() else {
+                return;
+            };
+            if let Cache::Ready(surface) = &*slot {
+                if surface.timer == timer
+                    && surface.last_draw.elapsed().as_millis() >= u128::from(IDLE_MS)
+                {
+                    *slot = Cache::Cold;
+                }
+            }
+        });
     }
 
     enum Cache {
@@ -316,7 +352,10 @@ mod accelerated {
     pub(super) fn release() {
         CACHE.with(|cache| {
             if let Ok(mut slot) = cache.try_borrow_mut() {
-                *slot = Cache::Cold;
+                // Preserve the retry delay if the adapter was unavailable.
+                if matches!(&*slot, Cache::Ready(_)) {
+                    *slot = Cache::Cold;
+                }
             }
         });
     }
@@ -331,21 +370,33 @@ mod accelerated {
     }
 
     impl Surface {
-        unsafe fn new() -> windows::core::Result<Self> {
-            let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
-            let target = factory.CreateDCRenderTarget(&D2D1_RENDER_TARGET_PROPERTIES {
-                r#type: D2D1_RENDER_TARGET_TYPE_HARDWARE,
-                pixelFormat: D2D1_PIXEL_FORMAT {
-                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_IGNORE,
-                },
-                // Layout coordinates are already in physical pixels.
-                dpiX: 96.0,
-                dpiY: 96.0,
-                ..Default::default()
-            })?;
-            let brush = target.CreateSolidColorBrush(&color(0), None)?;
-            Ok(Self { brush, target })
+        unsafe fn new() -> Option<Self> {
+            let factory: ID2D1Factory =
+                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).ok()?;
+            let target = factory
+                .CreateDCRenderTarget(&D2D1_RENDER_TARGET_PROPERTIES {
+                    r#type: D2D1_RENDER_TARGET_TYPE_HARDWARE,
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                    },
+                    // Layout coordinates are already in physical pixels.
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                    ..Default::default()
+                })
+                .ok()?;
+            let brush = target.CreateSolidColorBrush(&color(0), None).ok()?;
+            let timer = SetTimer(null_mut(), 0, IDLE_MS, Some(expire));
+            if timer == 0 {
+                return None;
+            }
+            Some(Self {
+                brush,
+                target,
+                timer,
+                last_draw: Instant::now(),
+            })
         }
     }
 
@@ -395,15 +446,16 @@ mod accelerated {
                 return false;
             }
             if !matches!(&*slot, Cache::Ready(_)) {
-                let Ok(surface) = Surface::new() else {
+                let Some(surface) = Surface::new() else {
                     *slot = Cache::Failed(Instant::now());
                     return false;
                 };
                 *slot = Cache::Ready(surface);
             }
-            let Cache::Ready(Surface { target, brush }) = &*slot else {
+            let Cache::Ready(surface) = &mut *slot else {
                 return false;
             };
+            let (target, brush) = (&surface.target, &surface.brush);
             if target.BindDC(PaintDc(dc), &bounds).is_err() {
                 *slot = Cache::Failed(Instant::now());
                 return false;
@@ -434,6 +486,7 @@ mod accelerated {
                 *slot = Cache::Failed(Instant::now());
                 return false;
             }
+            surface.last_draw = Instant::now();
             true
         })
     }
@@ -1523,6 +1576,9 @@ pub unsafe fn paint(
             MAX_BUFFER_PIXELS
         };
         let p = Palette::new(s, private);
+        if accelerate && p.high {
+            accelerated::release();
+        }
         let hover_level = |action| {
             if p.high {
                 if hover == Some(action) {

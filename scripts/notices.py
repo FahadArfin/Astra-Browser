@@ -139,8 +139,19 @@ def render(cargo_home, vendor_cache, fetch):
     packages = tomllib.loads((ROOT / "Cargo.lock").read_text(encoding="utf-8"))[
         "package"
     ]
+    # WebRust2 Media is our first-party library, pinned in its own source
+    # repository. Only this exact revision is exempt from registry notices.
+    revision = "0898cdbd1c7b69cdece91b4e15f18b2769344299"
+    first_party = {
+        "name": "webrust2-media",
+        "version": "0.2.0",
+        "source": f"git+https://github.com/FahadArfin/WebRust2.git?rev={revision}#{revision}",
+        "dependencies": ["url"],
+    }
+    if packages.count(first_party) != 1:
+        raise ValueError("Review the pinned WebRust2 media source and its dependencies.")
     locked = sorted(
-        (package for package in packages if "source" in package),
+        (package for package in packages if "source" in package and package != first_party),
         key=lambda package: (package["name"], package["version"], package["source"]),
     )
     documents = {}

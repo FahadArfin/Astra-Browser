@@ -1,4 +1,4 @@
-# Astra Browser 0.1.13
+# Astra Browser 0.1.14
 
 Astra is a local Windows x64 browser built in Rust. Its frame, address field, tabs, start page, menus, preferences, import wizard and task manager use Win32. Microsoft Edge WebView2 Evergreen renders websites. A new empty window starts without a web renderer.
 
@@ -10,7 +10,21 @@ Astra is a local Windows x64 browser built in Rust. Its frame, address field, ta
 
 [How Astra uses RAM and VRAM, with YouTube and Twitch measurements](docs/RAM-AND-VIDEO.md)
 
-## WebRust2 preview
+## WebRust2 Player
+
+Astra 0.1.14 includes the [WebRust2 Media library](https://github.com/FahadArfin/WebRust2/tree/0898cdbd1c7b69cdece91b4e15f18b2769344299/media). It creates a local, script-free page with one official YouTube or Twitch player. The media backend uses WebView2 with the standard Windows D3D11 path. It starts without loading Servo. No separate engine installation is required for this mode.
+
+Open **Tools → Open in WebRust2 (experimental)**, review the public video or channel URL, and choose playback. Switching the current full page asks first, then releases its old controller. Inside Astra this uses the current browser profile. Use the command line for a single fresh private session without extensions, preview captures or restored tabs.
+
+~~~powershell
+.\astra.exe --webrust2-player "https://www.youtube.com/watch?v=8aGhZQkoFbQ"
+.\astra.exe --webrust2-player "https://www.twitch.tv/crittervision" --compact-js
+.\astra.exe --webrust2-player "https://www.twitch.tv/crittervision" --memory-saver
+~~~
+
+Use plain public HTTPS links without extra parameters. The last option requests V8 memory saver in addition to size optimization for that private session. It may increase CPU use or stutter, and Evergreen can ignore it. The app never changes stream resolution to save memory. Leave out both flags to use runtime defaults. **Ctrl+Shift+U** shows playback and decoder details. **Ctrl+Shift+G** shows memory and the requested mode.
+
+## WebRust2 Servo preview
 
 Astra can open a public page in a dedicated [WebRust2](https://github.com/FahadArfin/WebRust2) window. This uses [Servo 0.9.0](https://github.com/servo/servo/releases/tag/v0.9.0). It is an optional experiment. The normal browser and lightweight players keep the WebView2 graphics and video pipeline.
 
@@ -22,9 +36,9 @@ Astra can open a public page in a dedicated [WebRust2](https://github.com/FahadA
 .\astra.exe --webrust2 https://example.org/
 ~~~
 
-Direct launch bypasses Astra profiles and WebView2. **Tools → Open in WebRust2 (experimental)** keeps your original tab open and lets you review the URL. Both engines can then use memory. The command is unavailable in private windows.
+Direct launch bypasses Astra profiles and WebView2. Choosing Servo in **Tools → Open in WebRust2 (experimental)** keeps your original tab open and lets you review the URL. Both engines can then use memory. The command is unavailable in private windows.
 
-Use public test pages only. Servo has a separate session and different security properties. Avoid passwords, private links and accounts. WebRust2 has no proven streaming advantage. Use the normal Astra player for YouTube and Twitch. Close the Servo window to end its session. To remove this preview, remove the optional WebRust2 folder after closing all Servo windows.
+Use public test pages only. Servo has a separate session and different security properties. Avoid passwords, private links and accounts. Servo 0.9.0 lacks Media Source Extensions. Choose WebRust2 Player or the regular browser for YouTube and Twitch. Close the Servo window to end its session. To remove this preview, remove the optional WebRust2 folder after closing all Servo windows.
 
 ## Lightweight player
 
@@ -61,7 +75,7 @@ Use Windows 11 x64 with the [WebView2 Evergreen Runtime](https://developer.micro
 
 - Run **astra.exe** to use regular storage in `%LOCALAPPDATA%\Astra`. A first-run dialog offers import or a fresh start.
 - For portable use, extract the entire ZIP to a writable directory and open **Launch Astra Portable.cmd**. This launcher keeps the data root in the adjacent `profile` folder. Opening the EXE directly uses regular local storage. Keep portable profiles private. Website sessions protected by Windows may not transfer between computers.
-- For a per-user installation, run **Astra-Browser-0.1.13-win-x64-Setup.exe**. Remove Astra from Windows **Settings → Apps → Installed apps**. The uninstaller leaves browsing data intact. Setup does not change the default browser.
+- For a per-user installation, run **Astra-Browser-0.1.14-win-x64-Setup.exe**. Remove Astra from Windows **Settings → Apps → Installed apps**. The uninstaller leaves browsing data intact. Setup does not change the default browser.
 
 For an isolated trial from a PowerShell prompt in the extracted folder, run
 

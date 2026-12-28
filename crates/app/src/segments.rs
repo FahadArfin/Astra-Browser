@@ -23,7 +23,7 @@ use url::Url;
 use webview2_com::{
     take_pwstr, ExecuteScriptCompletedHandler, Microsoft::Web::WebView2::Win32::ICoreWebView2,
 };
-use windows::core::{HSTRING, PWSTR};
+use windows::core::{Interface, HSTRING, PWSTR};
 use windows_sys::{
     core::w,
     Win32::{
@@ -44,6 +44,7 @@ const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SEGMENTS: usize = 128;
 const DEADLINE: usize = 1;
 const LOOKUP_DONE: u32 = WM_APP + 1;
+const SEEK_DONE: u32 = WM_APP + 2;
 const STATUS: i32 = 101;
 const SEGMENTS: i32 = 102;
 // DWLP_USER follows the dialog result and procedure pointers.
@@ -53,6 +54,7 @@ static NEXT_LOOKUP: AtomicUsize = AtomicUsize::new(1);
 
 thread_local! {
     static PANEL: Cell<HWND> = const { Cell::new(null_mut()) };
+    static CONFIRMING: Cell<bool> = const { Cell::new(false) };
 }
 
 #[derive(Deserialize)]
@@ -246,11 +248,6 @@ pub(super) fn available(core: &ICoreWebView2) -> bool {
 }
 
 pub(super) fn open(hwnd: HWND, core: &ICoreWebView2, document: DocumentStamp) {
-    let existing = PANEL.get();
-    if !existing.is_null() {
-        unsafe { SetForegroundWindow(existing) };
-        return;
-    }
     let Some(video) = current_video(core).filter(|_| document.is_current()) else {
         dialog::info(
             hwnd,
@@ -259,16 +256,40 @@ pub(super) fn open(hwnd: HWND, core: &ICoreWebView2, document: DocumentStamp) {
         );
         return;
     };
-    if !dialog::confirm(
+    let existing = PANEL.get();
+    if !existing.is_null() {
+        let reuse = unsafe {
+            panel_state(existing).as_ref().is_some_and(|state| {
+                state.receiver.is_some()
+                    || (!state.segments.is_empty()
+                        && state.core.as_raw() == core.as_raw()
+                        && state.document.is_current()
+                        && state.video == video)
+            })
+        };
+        if reuse {
+            unsafe { SetForegroundWindow(existing) };
+            return;
+        }
+    }
+    if CONFIRMING.replace(true) {
+        return;
+    }
+    let approved = dialog::confirm(
         hwnd,
         "Look up SponsorBlock segments?",
         "Astra will send a four-character hash prefix of this video’s ID to https://sponsor.ajay.app. SponsorBlock also receives your network IP address. You choose which segment to jump past.\n\nCommunity data from SponsorBlock is licensed under CC BY-NC-SA 4.0. Use this lookup for personal, noncommercial purposes.",
-    ) {
+    );
+    CONFIRMING.set(false);
+    if !approved {
         return;
     }
     if !document.is_current() || current_video(core).as_ref() != Some(&video) {
         dialog::info(hwnd, TITLE, PAGE_CHANGED);
         return;
+    }
+    if !existing.is_null() && PANEL.get() == existing {
+        unsafe { DestroyWindow(existing) };
     }
     if let Err(reason) = lookup(hwnd, core.clone(), document, video) {
         dialog::info(hwnd, TITLE, reason);
@@ -288,13 +309,23 @@ fn timestamp(seconds: f64) -> String {
 
 fn seek(
     hwnd: HWND,
+    token: usize,
     core: &ICoreWebView2,
     document: &DocumentStamp,
     video: &Video,
     segment: &Segment,
 ) {
+    let current_panel = PANEL.get() == hwnd
+        && unsafe {
+            panel_state(hwnd)
+                .as_ref()
+                .is_some_and(|state| state.token == token)
+        };
+    if !current_panel {
+        return;
+    }
     if !document.is_current() || current_video(core).as_ref() != Some(video) {
-        dialog::info(hwnd, TITLE, PAGE_CHANGED);
+        unsafe { PostMessageW(hwnd, SEEK_DONE, token, 2) };
         return;
     }
     // The dynamic inputs are a validated video ID, a supported route and timestamps.
@@ -307,17 +338,8 @@ fn seek(
     ]);
     let script = HSTRING::from(format!("({SEEK_SCRIPT})(...{args})"));
     let callback = ExecuteScriptCompletedHandler::create(Box::new(move |status, body| {
-        let message = match status.ok().and_then(|_| body.parse::<i32>().ok()) {
-            Some(1) => return Ok(()),
-            Some(2) => PAGE_CHANGED,
-            Some(3) => "The segment timing does not match this version of the video.",
-            _ => PLAYER_UNAVAILABLE,
-        };
-        queue(Msg::Exec(Box::new(move || {
-            if unsafe { IsWindow(hwnd) } != 0 {
-                dialog::info(hwnd, TITLE, message);
-            }
-        })));
+        let outcome = status.ok().and_then(|_| body.parse::<LPARAM>().ok());
+        unsafe { PostMessageW(hwnd, SEEK_DONE, token, outcome.unwrap_or_default()) };
         Ok(())
     }));
     let result = if video.page == VideoPage::Lightweight {
@@ -326,7 +348,7 @@ fn seek(
         unsafe { core.ExecuteScript(&script, &callback) }
     };
     if result.is_err() {
-        dialog::info(hwnd, TITLE, PLAYER_UNAVAILABLE);
+        unsafe { PostMessageW(hwnd, SEEK_DONE, token, 0) };
     }
 }
 
@@ -372,7 +394,6 @@ const SEEK_SCRIPT: &str = r#"(id, page, end, submittedDuration) => {
 type Reply = Result<Vec<Segment>, &'static str>;
 
 struct Panel {
-    owner: HWND,
     core: ICoreWebView2,
     document: DocumentStamp,
     video: Video,
@@ -380,6 +401,11 @@ struct Panel {
     cancelled: Arc<AtomicBool>,
     receiver: Option<Receiver<Reply>>,
     segments: Vec<Segment>,
+    seeking: bool,
+}
+
+unsafe fn panel_state(hwnd: HWND) -> *mut Panel {
+    GetWindowLongPtrW(hwnd, DIALOG_STATE) as *mut Panel
 }
 
 impl Drop for Panel {
@@ -411,7 +437,6 @@ fn lookup(
     let cancelled = Arc::new(AtomicBool::new(false));
     let id = video.id.clone();
     let mut state = Some(Box::new(Panel {
-        owner,
         core,
         document,
         video,
@@ -419,6 +444,7 @@ fn lookup(
         cancelled: Arc::clone(&cancelled),
         receiver: Some(receiver),
         segments: Vec::new(),
+        seeking: false,
     }));
     let template = panel_template();
     // SAFETY: WM_INITDIALOG synchronously takes ownership of the state. The
@@ -542,7 +568,7 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
         }
         return 1;
     }
-    let state = GetWindowLongPtrW(hwnd, DIALOG_STATE) as *mut Panel;
+    let state = panel_state(hwnd);
     if state.is_null() {
         return 0;
     }
@@ -553,22 +579,25 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
         WM_TIMER if wp == DEADLINE && !(*state).cancelled.load(Ordering::Acquire) => {
             finish_lookup(hwnd, &mut *state);
         }
-        WM_COMMAND if i32::from(wp as u16) == IDOK => {
+        SEEK_DONE if wp == (*state).token && (*state).seeking => {
+            finish_seek(hwnd, &mut *state, lp);
+        }
+        WM_COMMAND if i32::from(wp as u16) == IDOK && !(*state).seeking => {
             let selected = SendDlgItemMessageW(hwnd, SEGMENTS, LB_GETCURSEL, 0, 0);
             if let Ok(index) = usize::try_from(selected) {
-                let state = &*state;
+                let state = &mut *state;
                 if let Some(segment) = state.segments.get(index).copied() {
-                    let (owner, core, document, video) = (
-                        state.owner,
+                    let (token, core, document, video) = (
+                        state.token,
                         state.core.clone(),
                         state.document.clone(),
                         state.video.clone(),
                     );
-                    DestroyWindow(hwnd);
+                    state.seeking = true;
+                    EnableWindow(GetDlgItem(hwnd, IDOK), 0);
+                    set_status(hwnd, "Jumping to the segment end…");
                     queue(Msg::Exec(Box::new(move || {
-                        if unsafe { IsWindow(owner) } != 0 {
-                            seek(owner, &core, &document, &video, &segment);
-                        }
+                        seek(hwnd, token, &core, &document, &video, &segment);
                     })));
                 }
             }
@@ -577,7 +606,10 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             if i32::from(wp as u16) == SEGMENTS && (wp >> 16) as u16 == LBN_SELCHANGE as u16 =>
         {
             let selected = SendDlgItemMessageW(hwnd, SEGMENTS, LB_GETCURSEL, 0, 0);
-            EnableWindow(GetDlgItem(hwnd, IDOK), i32::from(selected >= 0));
+            EnableWindow(
+                GetDlgItem(hwnd, IDOK),
+                i32::from(selected >= 0 && !(*state).seeking),
+            );
         }
         WM_COMMAND if i32::from(wp as u16) == IDCANCEL => {
             DestroyWindow(hwnd);
@@ -597,6 +629,29 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
         _ => return 0,
     }
     1
+}
+
+unsafe fn finish_seek(hwnd: HWND, state: &mut Panel, outcome: LPARAM) {
+    state.seeking = false;
+    let status = match outcome {
+        1 => "Jumped to the segment end. Choose another segment or close this panel.",
+        2 => {
+            SendDlgItemMessageW(hwnd, SEGMENTS, LB_RESETCONTENT, 0, 0);
+            state.segments = Vec::new();
+            EnableWindow(GetDlgItem(hwnd, SEGMENTS), 0);
+            PAGE_CHANGED
+        }
+        3 => "The segment timing does not match this version of the video.",
+        _ => PLAYER_UNAVAILABLE,
+    };
+    let selected = SendDlgItemMessageW(hwnd, SEGMENTS, LB_GETCURSEL, 0, 0);
+    EnableWindow(GetDlgItem(hwnd, IDOK), i32::from(selected >= 0));
+    set_status(hwnd, status);
+}
+
+unsafe fn set_status(hwnd: HWND, status: &str) {
+    let status: Vec<u16> = status.encode_utf16().chain([0]).collect();
+    SetDlgItemTextW(hwnd, STATUS, status.as_ptr());
 }
 
 unsafe fn finish_lookup(hwnd: HWND, state: &mut Panel) {
@@ -640,8 +695,7 @@ unsafe fn finish_lookup(hwnd: HWND, state: &mut Panel) {
             break;
         }
     }
-    let status: Vec<u16> = status.encode_utf16().chain([0]).collect();
-    SetDlgItemTextW(hwnd, STATUS, status.as_ptr());
+    set_status(hwnd, status);
     EnableWindow(
         GetDlgItem(hwnd, SEGMENTS),
         i32::from(!state.segments.is_empty()),

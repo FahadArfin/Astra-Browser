@@ -5,6 +5,7 @@ use std::path::Path;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use crate::task_ui::ExtensionProcessSample;
 use engine::extensions::{self, Item};
 use ui::dialog;
 use webview2_com::{
@@ -221,11 +222,11 @@ pub(crate) enum TaskInventoryAction {
     FindProcess(u32),
 }
 
-pub(crate) fn show_task_inventory(
+pub(crate) fn show_task_inventory<'a>(
     hwnd: HWND,
     inventory: Result<TaskInventory, String>,
     unmatched: &[u32],
-    process_sample: impl Fn(u32) -> Option<String>,
+    process_sample: impl Fn(u32) -> Option<&'a ExtensionProcessSample>,
 ) -> Option<TaskInventoryAction> {
     const TITLE: &str = "Task Manager · Profile extensions";
     let TaskInventory { mut items, frames } = match inventory {
@@ -285,7 +286,14 @@ pub(crate) fn show_task_inventory(
         let Some(item) = items.get(index) else {
             return Some(TaskInventoryAction::Refresh);
         };
-        let (usage, sampled_pids) = frame_report(&frames, &item.id, &process_sample);
+        let sampled_pids = frames
+            .as_ref()
+            .ok()
+            .and_then(|frames| frames.by_id.get(&item.id))
+            .into_iter()
+            .flat_map(|pids| pids.keys().copied())
+            .filter(|&pid| process_sample(pid).is_some())
+            .collect::<Vec<_>>();
         if !sampled_pids.is_empty() {
             let mut actions = vec!["View frame associations and process counters".into()];
             actions.extend(
@@ -305,12 +313,14 @@ pub(crate) fn show_task_inventory(
                 None => continue,
             }
         }
+        let usage = frame_report(&frames, &item.id, &process_sample);
         dialog::report(
             hwnd,
             "Extension process attribution",
             &format!(
                 "{}\n{}\n\nExtension ID\n{}\n\n{usage}\n\n\
                  Matching frame addresses come from the WebView2 environment. Process counters cover the entire renderer. \
+                 A renderer can appear under multiple extensions. \
                  Separate usage for extension workers and scripts injected into web pages is unavailable.",
                 display(&item.name), status(item), display(&item.id)
             ),
@@ -319,10 +329,10 @@ pub(crate) fn show_task_inventory(
     None
 }
 
-fn show_unmatched_renderers(
+fn show_unmatched_renderers<'a>(
     hwnd: HWND,
     pids: &[u32],
-    process_sample: &impl Fn(u32) -> Option<String>,
+    process_sample: &impl Fn(u32) -> Option<&'a ExtensionProcessSample>,
 ) -> Option<TaskInventoryAction> {
     const TITLE: &str = "Classified extension renderers without inventory matches";
     if pids.is_empty() {
@@ -345,9 +355,10 @@ fn show_unmatched_renderers(
              matching frame for an extension in the profile inventory. Counters cover each \
              entire renderer process.",
         );
+        append_memory_totals(&mut report, pids.iter().copied().map(process_sample));
         for &pid in pids {
             if let Some(sample) = process_sample(pid) {
-                let _ = write!(report, "\n\n{sample}");
+                let _ = write!(report, "\n\n{}", sample.detail(pid));
             }
         }
         dialog::report(hwnd, TITLE, &report);
@@ -379,29 +390,25 @@ fn frame_status(capture: &FrameCapture, id: &str) -> String {
     format!("{count} matching {noun}{sharing}")
 }
 
-fn frame_report(
+fn frame_report<'a>(
     capture: &FrameCapture,
     id: &str,
-    process_sample: impl Fn(u32) -> Option<String>,
-) -> (String, Vec<u32>) {
+    process_sample: &impl Fn(u32) -> Option<&'a ExtensionProcessSample>,
+) -> String {
     let frames = match capture {
         Ok(frames) => frames,
-        Err(reason) => return ((*reason).into(), Vec::new()),
+        Err(reason) => return (*reason).into(),
     };
     let Some(pids) = frames.by_id.get(id) else {
-        return (
-            format!("{} in this snapshot.", frame_status(capture, id)),
-            Vec::new(),
-        );
+        return format!("{} in this snapshot.", frame_status(capture, id));
     };
     let mut report = String::from("Renderer processes with matching frames at capture");
-    let mut sampled_pids = Vec::new();
+    append_memory_totals(&mut report, pids.keys().copied().map(process_sample));
     for (&pid, &matches) in pids {
         let counts = &frames.renderers[&pid];
         let other = counts.known.saturating_sub(matches);
         if let Some(sample) = process_sample(pid) {
-            sampled_pids.push(pid);
-            let _ = write!(report, "\n\n{sample}");
+            let _ = write!(report, "\n\n{}", sample.detail(pid));
         } else {
             let _ = write!(report, "\n\nPID {pid} · Process counters unavailable");
         }
@@ -417,7 +424,42 @@ fn frame_report(
             );
         }
     }
-    (report, sampled_pids)
+    report
+}
+
+fn append_memory_totals<'a>(
+    report: &mut String,
+    samples: impl ExactSizeIterator<Item = Option<&'a ExtensionProcessSample>>,
+) {
+    let count = samples.len();
+    let mut private = 0u64;
+    let mut private_readable = 0;
+    let mut commit = 0u64;
+    let mut commit_readable = 0;
+    for sample in samples.flatten() {
+        if let Some(bytes) = sample.private {
+            private = private.saturating_add(bytes);
+            private_readable += 1;
+        }
+        if let Some(bytes) = sample.commit {
+            commit = commit.saturating_add(bytes);
+            commit_readable += 1;
+        }
+    }
+    let reading = |bytes, readable| {
+        if readable == 0 {
+            "Unavailable".into()
+        } else {
+            format!("{:.1} MiB", bytes as f64 / 1_048_576.0)
+        }
+    };
+    let _ = write!(
+        report,
+        "\n\nWhole-process memory totals\nPrivate working set {} ({private_readable}/{count} readable)\n\
+         Private commit {} ({commit_readable}/{count} readable)",
+        reading(private, private_readable),
+        reading(commit, commit_readable)
+    );
 }
 
 pub fn disabled(hwnd: HWND, inventory: &[String], post: Post, open_url: OpenUrl) {

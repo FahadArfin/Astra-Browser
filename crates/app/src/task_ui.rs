@@ -307,18 +307,18 @@ struct ExtensionSnapshot {
     unmatched: Vec<u32>,
 }
 
-struct ExtensionProcessSample {
+pub(crate) struct ExtensionProcessSample {
     started_at: u64,
     cpu: Option<f64>,
     working: Option<u64>,
-    private: Option<u64>,
-    commit: Option<u64>,
+    pub(crate) private: Option<u64>,
+    pub(crate) commit: Option<u64>,
     dedicated: Option<u64>,
     shared: Option<u64>,
 }
 
 impl ExtensionProcessSample {
-    fn detail(&self, pid: u32) -> String {
+    pub(crate) fn detail(&self, pid: u32) -> String {
         let cpu = self
             .cpu
             .map_or_else(|| "—".into(), |value| format!("{value:.1}"));
@@ -536,8 +536,8 @@ unsafe extern "system" fn dialog_proc(
                 return 1;
             }
             manager.refresh_processes(true);
-            manager.refresh_playback();
             if IsWindowEnabled(dialog) != 0 {
+                manager.refresh_playback();
                 if let Some(ExtensionSnapshot {
                     inventory,
                     samples,
@@ -552,7 +552,7 @@ unsafe extern "system" fn dialog_proc(
                     drop(manager);
                     let action =
                         extension_ui::show_task_inventory(dialog, inventory, &unmatched, |pid| {
-                            samples.get(&pid).map(|sample| sample.detail(pid))
+                            samples.get(&pid)
                         });
                     if IsWindow(dialog) == 0 {
                         return 0;
@@ -587,6 +587,10 @@ unsafe extern "system" fn dialog_proc(
                         }
                     }
                 }
+            } else {
+                // No playback rows can be used while a modal child owns input.
+                // Drop the Media subscriptions and restart on the next live refresh.
+                manager.playback_watches = Default::default();
             }
         }
         WM_NOTIFY => {
@@ -1449,6 +1453,8 @@ fn heaviest_renderer(processes: &[Row], usage: &Usage) -> Option<usize> {
 fn renderer_scope(pid: u32, tabs: &[TabRow]) -> String {
     let mut separate = 0;
     let mut together = 0;
+    let mut other_separate = 0;
+    let mut other_together = 0;
     let mut unknown = 0;
     let mut matching = tabs
         .iter()
@@ -1457,6 +1463,8 @@ fn renderer_scope(pid: u32, tabs: &[TabRow]) -> String {
             let sample = tab.usage.placement_for(pid);
             separate += usize::from(sample.separate);
             together += usize::from(sample.together);
+            other_separate += usize::from(sample.other_origin_separate);
+            other_together += usize::from(sample.other_origin_together);
             unknown += usize::from(sample.unknown);
         });
     let Some(first) = matching.next() else {
@@ -1478,7 +1486,7 @@ fn renderer_scope(pid: u32, tabs: &[TabRow]) -> String {
     }
     scope.push_str("\r\nThe working set includes the entire renderer process.");
     scope.push_str(&format!(
-        "\r\n\r\nEmbedded frames hosted by this renderer in the listed tabs, by HTTP(S) address\r\nCross-site pairs on different renderers {separate} · Same renderer {together}\r\nUnclassified frame pairs {unknown} · WebView2 manages site isolation.\r\nThis sample cannot verify enforcement."
+        "\r\n\r\nEmbedded frames hosted here compared with their parents by HTTP(S) address\r\nCross-site pairs on different renderers {separate} · Same renderer {together}\r\nOther differing origins on different renderers {other_separate} · Same renderer {other_together}\r\nUnclassified frame pairs {unknown} · WebView2 manages site isolation.\r\nThis sample cannot verify enforcement."
     ));
     scope
 }

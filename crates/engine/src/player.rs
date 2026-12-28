@@ -1,7 +1,7 @@
 //! Serve a small app-owned HTML document directly from memory. Only the
 //! provider iframe issues network requests. No web host, player library,
 //! cross-origin messaging bridge, arbitrary redirect or media proxy.
-use model::player::{self, Target};
+use model::player;
 use webview2_com::{
     take_pwstr, Microsoft::Web::WebView2::Win32::*, WebResourceRequestedEventHandler,
 };
@@ -13,30 +13,14 @@ use windows::{
     },
 };
 
-fn html(target: &Target) -> String {
-    let (title, dimensions) = match target {
-        Target::YouTube(id) => (
-            format!("YouTube · {id}"),
-            "min-width:200px;min-height:200px",
-        ),
-        Target::Twitch(name) => (
-            format!("Twitch · {name}"),
-            "min-width:400px;min-height:300px",
-        ),
-        Target::Vod(id) => (
-            format!("Twitch video · {id}"),
-            "min-width:400px;min-height:300px",
-        ),
-    };
-    let src = target.embed().replace('&', "&amp;");
-    format!(
-        r#"<!doctype html><html lang="en"><meta charset="utf-8">
-<meta name="referrer" content="strict-origin-when-cross-origin">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{title} · Lightweight player</title>
-<style>html,body{{margin:0;background:#090b10;height:100%}}iframe{{display:block;border:0;width:100%;height:100%;{dimensions}}}</style>
-<iframe name="astra-player" title="{title}" src="{src}" allow="autoplay; fullscreen; picture-in-picture; encrypted-media" allowfullscreen></iframe></html>"#
-    )
+pub use webrust2_media::Player;
+
+fn document(uri: &str) -> Option<String> {
+    let target = player::local(uri)?;
+    let media = Player::parse(&target.website())?;
+    // The outer controller and frame guards must recognize the exact same
+    // origin, path and embed as the independently versioned player library.
+    (media.address() == uri && media.embed() == target.embed()).then(|| media.document())
 }
 
 pub fn install(core: &ICoreWebView2) -> Result<()> {
@@ -61,13 +45,19 @@ pub fn install(core: &ICoreWebView2) -> Result<()> {
             let mut method = PWSTR::null();
             req.Method(&mut method)?;
             let get = take_pwstr(method) == "GET";
-            let response = if let Some(t) = player::local(&uri)
-                .filter(|_| get && context == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT)
-            {
-                let body = html(&t);
+            let body = if get && context == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT {
+                document(&uri)
+            } else {
+                None
+            };
+            let response = if let Some(body) = body {
                 let stream = SHCreateMemStream(Some(body.as_bytes())).ok_or(E_OUTOFMEMORY)?;
-                env.CreateWebResourceResponse(&stream,200,w!("OK"),
-                    w!("Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: strict-origin-when-cross-origin\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; frame-src https://www.youtube.com https://player.twitch.tv; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\n"))?
+                env.CreateWebResourceResponse(
+                    &stream,
+                    200,
+                    w!("OK"),
+                    &HSTRING::from(webrust2_media::HEADERS),
+                )?
             } else {
                 env.CreateWebResourceResponse(
                     None,
@@ -86,5 +76,25 @@ pub fn install(core: &ICoreWebView2) -> Result<()> {
         )?;
         let mut token = 0;
         core.add_WebResourceRequested(&handler, &mut token)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn approved_players_match_the_frame_guard() {
+        for (provider, id) in [
+            ("youtube", "8aGhZQkoFbQ"),
+            ("twitch", "crittervision"),
+            ("vod", "42"),
+        ] {
+            let uri = format!("{}{provider}/{id}", player::ROOT);
+            let html = document(&uri).unwrap();
+            assert_eq!(html.matches("<iframe ").count(), 1);
+            assert!(html.contains("name=\"astra-player\""));
+            assert!(!html.contains("<script"));
+            assert!(document(&format!("{uri}?secret=a")).is_none());
+        }
     }
 }

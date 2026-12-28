@@ -26,8 +26,8 @@ use windows_sys::Win32::{
         Threading::{
             GetExitCodeProcess, GetProcessId, GetProcessMitigationPolicy, OpenProcess,
             OpenProcessToken, ProcessChildProcessPolicy, ProcessControlFlowGuardPolicy,
-            ProcessExtensionPointDisablePolicy, ProcessSystemCallDisablePolicy,
-            PROCESS_MITIGATION_POLICY, PROCESS_QUERY_INFORMATION,
+            ProcessExtensionPointDisablePolicy, ProcessImageLoadPolicy,
+            ProcessSystemCallDisablePolicy, PROCESS_MITIGATION_POLICY, PROCESS_QUERY_INFORMATION,
         },
     },
 };
@@ -41,13 +41,19 @@ pub(super) fn observation(process: &Process) -> Option<String> {
     }
     let mut detail = token.unwrap_or_else(|| "Renderer token unavailable".to_owned());
     let flags = |policy| mitigation_flags(query.as_ref()?, policy);
-    let win32k = restriction(flags(ProcessSystemCallDisablePolicy));
+    let win32k = restriction(flags(ProcessSystemCallDisablePolicy), 1, 2);
     let children = match flags(ProcessChildProcessPolicy) {
         Some(bits) if bits & 0b101 == 0b101 => "on (secure processes exempt)",
-        value => restriction(value),
+        value => restriction(value, 1, 2),
     };
     let cfg = enabled(flags(ProcessControlFlowGuardPolicy));
     let extensions = enabled(flags(ProcessExtensionPointDisablePolicy));
+    // PROCESS_MITIGATION_IMAGE_LOAD_POLICY places the audit bits three
+    // positions above their corresponding blocking bits.
+    let images = flags(ProcessImageLoadPolicy);
+    let remote = restriction(images, 1, 1 << 3);
+    let low = restriction(images, 1 << 1, 1 << 4);
+    let system32 = enabled(images.map(|bits| bits >> 2));
     // The renderer can exit during inspection, leaving a readable token
     // behind. Suppress the snapshot if the process is no longer live.
     let mut exit = 0;
@@ -64,6 +70,8 @@ pub(super) fn observation(process: &Process) -> Option<String> {
         "\r\nWindows job membership {job}\r\n\
          Win32k lockdown {win32k} · Child process restriction {children}\r\n\
          Control Flow Guard {cfg} · Legacy extension point blocking {extensions}\r\n\
+         Executable image blocking · Remote {remote} · Low integrity {low}\r\n\
+         Prefer System32 for DLL loading {system32}\r\n\
          These observations alone cannot confirm sandbox enforcement."
     )
     .ok()?;
@@ -93,7 +101,7 @@ fn mitigation_process(process: &Process) -> Option<Process> {
     (unsafe { CompareObjectHandles(process.0, query.0) } != 0).then_some(query)
 }
 
-// Each of the four queried policy structures is a single DWORD Flags union.
+// Each queried policy structure is a single DWORD Flags union.
 fn mitigation_flags(process: &Process, policy: PROCESS_MITIGATION_POLICY) -> Option<u32> {
     let mut bits = 0u32;
     let ok = unsafe {
@@ -115,11 +123,12 @@ fn enabled(flags: Option<u32>) -> &'static str {
     }
 }
 
-// Win32k and child process policies distinguish audit-only from enforcement.
-fn restriction(flags: Option<u32>) -> &'static str {
+fn restriction(flags: Option<u32>, block: u32, audit: u32) -> &'static str {
     match flags {
-        Some(bits) if bits & 0b11 == 0b10 => "audit only",
-        value => enabled(value),
+        Some(bits) if bits & block != 0 => "on",
+        Some(bits) if bits & audit != 0 => "audit only",
+        Some(_) => "off",
+        None => "unavailable",
     }
 }
 

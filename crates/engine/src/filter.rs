@@ -30,6 +30,11 @@ const WORKER_SOURCES: COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS =
 /// Keep the list sorted and use at least two DNS labels per rule.
 pub const KNOWN_TRACKER_HOSTS: &[&str] = &[
     "analytics.tiktok.com",
+    "api-eu.mixpanel.com",
+    "api-in.mixpanel.com",
+    "api.eu.amplitude.com",
+    "api.mixpanel.com",
+    "api2.amplitude.com",
     "bam.nr-data.net",
     "bat.bing.com",
     "c.clarity.ms",
@@ -41,6 +46,7 @@ pub const KNOWN_TRACKER_HOSTS: &[&str] = &[
     "pixel.quantserve.com",
     "pixel.wp.com",
     "px.ads.linkedin.com",
+    "sc.omtrdc.net",
     "snap.licdn.com",
     "sp.analytics.yahoo.com",
     "static.ads-twitter.com",

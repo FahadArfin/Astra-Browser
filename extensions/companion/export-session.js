@@ -218,8 +218,33 @@ export async function listExportWindows(api, source) {
     const tabs = (window.tabs ?? []).filter((tab) => regularTab(tab) && getTabUrl(tab, source));
     if (tabs.length === 0) return [];
     const representative = tabs.find((tab) => tab.active) ?? tabs[0];
-    return [{ id: window.id, tabCount: tabs.length, title: exportTitle(representative.title) }];
+    return [{ id: window.id, tabCount: tabs.length, title: exportPageTitle(representative.title) }];
   });
+}
+
+// A tab can already show a safe destination while its previous callback
+// address remains in the title. Check the full label before truncation.
+function exportPageTitle(value) {
+  if (value && (value.includes('=') || value.includes('://') || value.includes('eyJ'))) {
+    for (const [word] of value.matchAll(/\S+/g)) {
+      const punctuation = '"\'()<>,';
+      let start = 0;
+      let end = word.length;
+      while (start < end && punctuation.includes(word[start])) start += 1;
+      while (end > start && punctuation.includes(word[end - 1])) end -= 1;
+      const part = word.slice(start, end);
+      if (part.includes('://')) {
+        try {
+          if (sensitiveUrl(new URL(part), 3)) return '';
+          continue;
+        } catch {
+          // A partial address may still contain a credential assignment.
+        }
+      }
+      if (compactToken(part) || (part.includes('=') && sensitiveFields(part, 3))) return '';
+    }
+  }
+  return exportTitle(value);
 }
 
 function exportTitle(value) {
@@ -280,7 +305,7 @@ function collectWindows(windows, groups, source, focusedWindowId, selectedWindow
       tabs.push({
         id: tab.id,
         url,
-        title: url === 'about:blank' ? '' : exportTitle(tab.title),
+        title: url === 'about:blank' ? '' : exportPageTitle(tab.title),
         active: tab.active,
         pinned: tab.pinned,
         muted: tab.mutedInfo?.muted ?? false,
@@ -324,7 +349,7 @@ function collectBookmarks(nodes, skipUrl) {
       continue;
     }
 
-    bookmarks.push({ title: exportTitle(node.title), url });
+    bookmarks.push({ title: exportPageTitle(node.title), url });
     count += 1;
   }
 
@@ -341,7 +366,7 @@ function collectHistory(items, skipUrl) {
     }
 
     if (Number.isFinite(item.lastVisitTime)) {
-      history.push({ url, title: exportTitle(item.title), lastVisitTime: Math.trunc(item.lastVisitTime) });
+      history.push({ url, title: exportPageTitle(item.title), lastVisitTime: Math.trunc(item.lastVisitTime) });
     }
   }
   return history;

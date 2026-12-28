@@ -161,7 +161,7 @@ impl Control {
             Command::ResumeInterrupted(COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_NO_RANGE) => {
                 Some("The server did not accept resuming from the previous position. WebView2 may start the transfer over. Resume this download?")
             }
-            Command::ResumeInterrupted(_) => Some(
+            Command::ResumePaused | Command::ResumeInterrupted(_) => Some(
                 "WebView2 may transfer some or all of the file again. Resume this download?",
             ),
             _ => None,

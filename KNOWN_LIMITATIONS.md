@@ -1,4 +1,6 @@
-# Astra 0.1.13 evaluation limits
+# Astra 0.1.14 evaluation limits
+
+WebRust2 has two separate paths. Public browsing in Servo is experimental and lacks a production sandbox. YouTube and Twitch use WebRust2 Media via the WebView2 compatibility backend. Stream availability, autoplay, encryption, quality, and hardware decoding depend on the provider and device. The optional V8 memory saver switch is experimental and can increase CPU use. The separate Windows player has no browser toolbar and does not share Astra profiles.
 
 Astra can browse the web and recover local workspaces. Keep your primary browser and an independent copy of any session export. This build is unsigned, has no automatic application updater, and has not passed a production security or accessibility review. See the [security model](SECURITY.md).
 

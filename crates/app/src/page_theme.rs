@@ -22,7 +22,7 @@ pub(super) const OPTIONS: &[(&str, PageTheme)] = &[
     ("Dark", PageTheme::Dark),
 ];
 
-const TITLE: &str = "Website appearance for this page";
+const TITLE: &str = "Page and site appearance";
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Scheme {
@@ -276,6 +276,11 @@ impl App {
             ("Prefer light on this page", (Scheme::Light, false)),
             ("Prefer dark on this page", (Scheme::Dark, false)),
             (
+                "Prefer light on this site in this tab",
+                (Scheme::Light, true),
+            ),
+            ("Prefer dark on this site in this tab", (Scheme::Dark, true)),
+            (
                 "Automatically darken this page (experimental)",
                 (Scheme::AutoDark, false),
             ),
@@ -321,6 +326,7 @@ impl App {
         let appearance = live
             .page_appearance
             .get_or_insert_with(|| Override::new(hwnd));
+        appearance.0.hwnd.set(hwnd);
         if scheme == current.0 {
             *appearance.0.site.borrow_mut() = site;
             return;
@@ -333,7 +339,6 @@ impl App {
             );
             return;
         }
-        appearance.0.hwnd.set(hwnd);
         appearance.0.apply(Some(Selection {
             scheme,
             document,

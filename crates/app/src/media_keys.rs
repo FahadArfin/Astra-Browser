@@ -38,7 +38,8 @@ pub(super) struct Request {
     command: media::Command,
     issued: Instant,
     panes: [Option<Pane>; 2],
-    fallback: Option<Target>,
+    audible: Option<Target>,
+    recent: Option<Target>,
 }
 
 fn live_media(tab: &Tab) -> bool {
@@ -90,7 +91,7 @@ impl App {
                 playback: None,
             })
         });
-        let fallback = if track {
+        let audible = if track {
             None
         } else {
             let audible = |tab: &Tab| {
@@ -118,12 +119,10 @@ impl App {
                             .filter_map(audible),
                     )
                 })
-                .or_else(|| {
-                    self.media_key_target
-                        .filter(|target| target.receiving_window == wid)
-                        .filter(|target| self.media_target(*target).is_some())
-                })
         };
+        let recent = self
+            .media_key_target
+            .filter(|target| !track && target.receiving_window == wid);
 
         self.media_key_ready(Request {
             wid,
@@ -131,7 +130,8 @@ impl App {
             command,
             issued: Instant::now(),
             panes,
-            fallback,
+            audible,
+            recent,
         });
     }
 
@@ -150,6 +150,17 @@ impl App {
         }
         let mut chosen = None;
         let mut paused = None;
+        let allow_resume = matches!(
+            request.command,
+            media::Command::Play | media::Command::PlayPause
+        );
+        let audible = request
+            .audible
+            .filter(|target| self.media_target(*target).is_some_and(|(tab, _)| tab.audio));
+        let recent = request
+            .recent
+            .filter(|target| self.media_target(*target).is_some());
+        let fallback = audible.or(recent);
         // Ask only when routing could select another tab. A single visible
         // player can receive transport immediately, including while muted.
         let first_visible = request
@@ -159,9 +170,7 @@ impl App {
             .next()
             .map(|pane| pane.target);
         let ambiguous = request.panes.iter().flatten().count() > 1
-            || (first_visible.is_some()
-                && request.fallback.is_some()
-                && first_visible != request.fallback);
+            || (first_visible.is_some() && fallback.is_some() && first_visible != fallback);
         for index in 0..request.panes.len() {
             let Some(pane) = &request.panes[index] else {
                 continue;
@@ -181,10 +190,6 @@ impl App {
             }
             if ambiguous && pane.playback.is_none() {
                 let lightweight = model::player::local(&tab.url).is_some();
-                let allow_resume = matches!(
-                    request.command,
-                    media::Command::Play | media::Command::PlayPause
-                );
                 let core = live.view.core.clone();
                 let pending = Rc::new(Cell::new(Some(request)));
                 let complete = pending.clone();
@@ -210,7 +215,14 @@ impl App {
                 return;
             }
         }
-        let Some(target) = chosen.or(request.fallback).or(paused).or(first_visible) else {
+        // Play can resume a confirmed visible player in preference to an old
+        // paused target. Keep live background audio ahead of both.
+        let fallback = if allow_resume {
+            audible.or(paused).or(recent)
+        } else {
+            fallback.or(paused)
+        };
+        let Some(target) = chosen.or(fallback).or(first_visible) else {
             return;
         };
         let Some((tab, live)) = self.media_target(target) else {
@@ -220,6 +232,7 @@ impl App {
             return;
         }
         let remember = tab.audio
+            || (allow_resume && paused == Some(target))
             || request
                 .panes
                 .iter()

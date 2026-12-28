@@ -148,18 +148,29 @@ fn compact_feed_tail(messages: &mut VecDeque<Msg>, token: u64, id: u64) {
     let Some(oldest) = source(end - 3) else {
         return;
     };
-    // Only group simple serialized addresses with exactly the same authority.
-    // The two retained events still go through the normal web_url policy.
-    let Some(parsed) = navigation::web_url(latest) else {
+    // A feed can put a long cursor or serialized state in the query. Avoid
+    // copying that data into a URL parser on the callback stack. Group only
+    // exact ASCII origins and leave full validation to metadata dispatch.
+    let Some((_, path)) = latest
+        .split_once("://")
+        .and_then(|(_, rest)| rest.split_once('/'))
+    else {
         return;
     };
-    let origin = &parsed[..url::Position::BeforePath];
+    let origin = &latest[..latest.len() - path.len() - 1];
+    if origin.len() > 320 || !path.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return;
+    }
     let matches_origin = |url: &str| {
         url.strip_prefix(origin).is_some_and(|path| {
             path.starts_with('/') && path.bytes().all(|byte| byte.is_ascii_graphic())
         })
     };
-    if matches_origin(previous) && matches_origin(oldest) {
+    if matches_origin(previous)
+        && matches_origin(oldest)
+        && navigation::web_url(origin)
+            .is_some_and(|parsed| &parsed[..url::Position::BeforePath] == origin)
+    {
         messages.remove(end - 3);
     }
 }
@@ -480,6 +491,7 @@ impl App {
                 &self.profile.dir.join("WebView2"),
                 self.extensions,
                 compact,
+                self.memory_saver,
                 send(0),
             ) {
                 self.initializing = false;

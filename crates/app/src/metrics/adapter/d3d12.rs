@@ -17,7 +17,7 @@ use windows::Win32::Graphics::{
         D3D_FEATURE_LEVEL_12_1, D3D_FEATURE_LEVEL_12_2,
     },
     Direct3D12::{ID3D12Device, D3D12_FEATURE_DATA_FEATURE_LEVELS, D3D12_FEATURE_FEATURE_LEVELS},
-    Dxgi::{Common::*, IDXGIAdapter1},
+    Dxgi::{Common::*, IDXGIAdapter1, DXGI_QUERY_VIDEO_MEMORY_INFO},
 };
 use windows::Win32::Media::MediaFoundation::*;
 use windows_sys::{
@@ -82,6 +82,11 @@ type DecodeMatrix = [[Option<Decode>; PROFILES.len()]; STREAMS.len()];
 struct Entry {
     luid: LUID,
     sampled: Instant,
+    result: Option<Capabilities>,
+}
+
+#[derive(Clone, Copy)]
+struct Capabilities {
     level: Option<&'static str>,
     matrix: Option<DecodeMatrix>,
 }
@@ -91,18 +96,24 @@ impl Entry {
         // Drivers can decline individual formats or the video interface. Avoid
         // creating another device on every quick refresh, but retry unknowns
         // sooner than a fully answered matrix. Never turn errors into "no".
-        let complete = self.level.is_some()
-            && self
-                .matrix
-                .as_ref()
-                .is_some_and(|rows| rows.iter().flatten().all(Option::is_some));
+        let complete = self.result.as_ref().is_some_and(|caps| {
+            caps.level.is_some()
+                && caps
+                    .matrix
+                    .as_ref()
+                    .is_some_and(|rows| rows.iter().flatten().all(Option::is_some))
+        });
         self.sampled.elapsed() < Duration::from_secs(if complete { 60 } else { 10 })
     }
 }
 
 static RECENT: Mutex<VecDeque<Entry>> = Mutex::new(VecDeque::new());
 
-pub(super) fn capability(adapter: &IDXGIAdapter1, luid: LUID) -> String {
+pub(super) fn capability(
+    adapter: &IDXGIAdapter1,
+    luid: LUID,
+    budgets: [Option<DXGI_QUERY_VIDEO_MEMORY_INFO>; 2],
+) -> String {
     let cached = RECENT.lock().ok().and_then(|entries| {
         entries
             .iter()
@@ -110,9 +121,9 @@ pub(super) fn capability(adapter: &IDXGIAdapter1, luid: LUID) -> String {
             .copied()
     });
     if let Some(entry) = cached {
-        let mut text = describe(entry);
+        let mut text = describe(entry.result);
         let age = entry.sampled.elapsed().as_secs();
-        let _ = write!(text, "\r\n    D3D12 capabilities sampled {age} s ago");
+        let _ = write!(text, "\r\n    D3D12 probe attempted {age} s ago");
         return text;
     }
     // Match the critical physical RAM threshold in Pressure::from_usage.
@@ -120,11 +131,24 @@ pub(super) fn capability(adapter: &IDXGIAdapter1, luid: LUID) -> String {
     if super::super::system_memory_load() >= 95 {
         return "Direct3D 12 • probe deferred due to critical system memory pressure".into();
     }
-    let Some(entry) = probe(adapter, luid) else {
-        return "Direct3D 12 • feature level unavailable".into();
-    };
-    remember(entry);
-    describe(entry)
+    // Reuse the host's existing node-0 samples. A zero budget with zero
+    // usage is normal for the non-local segment on unified-memory adapters.
+    if budgets
+        .iter()
+        .flatten()
+        .any(|info| info.CurrentUsage > 0 && info.CurrentUsage >= info.Budget)
+    {
+        return "Direct3D 12 • probe deferred because Astra reached a DXGI memory budget".into();
+    }
+    // Throttle failed runtime loads and device creation as well. Pressure
+    // deferrals above are not attempts and can retry as soon as memory frees.
+    let result = probe(adapter);
+    remember(Entry {
+        luid,
+        sampled: Instant::now(),
+        result,
+    });
+    describe(result)
 }
 
 fn remember(entry: Entry) {
@@ -148,7 +172,7 @@ impl Drop for Runtime {
 
 // Avoid a load-time import of d3d12.dll solely for this diagnostic. Acquire a
 // system DLL reference on a cache miss and release it after both interfaces.
-fn probe(adapter: &IDXGIAdapter1, luid: LUID) -> Option<Entry> {
+fn probe(adapter: &IDXGIAdapter1) -> Option<Capabilities> {
     let handle = unsafe {
         LoadLibraryExW(
             w!("d3d12.dll"),
@@ -193,12 +217,7 @@ fn probe(adapter: &IDXGIAdapter1, luid: LUID) -> Option<Entry> {
             })
         })
     });
-    Some(Entry {
-        luid,
-        sampled: Instant::now(),
-        level,
-        matrix,
-    })
+    Some(Capabilities { level, matrix })
 }
 
 fn feature_level(device: &ID3D12Device) -> Option<&'static str> {
@@ -227,7 +246,10 @@ fn feature_level(device: &ID3D12Device) -> Option<&'static str> {
     None
 }
 
-fn describe(entry: Entry) -> String {
+fn describe(result: Option<Capabilities>) -> String {
+    let Some(entry) = result else {
+        return "Direct3D 12 • runtime or device unavailable".into();
+    };
     // Successful creation confirms 11_0 even if the feature list was rejected.
     let level = entry.level.unwrap_or("11_0");
     // Reserve for the common four-row report and optional timestamp.

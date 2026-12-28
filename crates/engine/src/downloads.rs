@@ -7,6 +7,7 @@ use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
@@ -79,7 +80,10 @@ pub fn install(core: &ICoreWebView2, id: u64, send: crate::SendEvent) -> Result<
         let registration = get_registration();
         let transfers = registration.transfers();
         let download = unsafe { args.DownloadOperation().ok() };
-        let observer = download.map(|d| Observer::new(d, id, send.clone()));
+        let observer = download.map(|download| {
+            transfers.refresh_at_capacity();
+            Observer::new(download, id, send.clone())
+        });
         if let Some(operation) = transfers.track(observer) {
             transfers.observe(&operation);
             if let Some(sender) = sender.as_ref() {
@@ -126,6 +130,7 @@ struct Transfers<T> {
     operations: RefCell<Vec<(Rc<T>, bool)>>,
     veto: RefCell<Option<PendingDownload>>,
     untracked: Cell<bool>,
+    last_capacity_refresh: Cell<Option<Instant>>,
 }
 
 impl<T> Transfers<T> {
@@ -135,6 +140,7 @@ impl<T> Transfers<T> {
             operations: RefCell::new(Vec::new()),
             veto: RefCell::new(None),
             untracked: Cell::new(false),
+            last_capacity_refresh: Cell::new(None),
         }
     }
 
@@ -217,6 +223,24 @@ impl Drop for Observer {
 }
 
 impl Transfers<Observer> {
+    fn refresh_at_capacity(&self) {
+        if self.operations.borrow().len() < MAX_OBSERVERS {
+            return;
+        }
+        let now = Instant::now();
+        if self
+            .last_capacity_refresh
+            .get()
+            .is_some_and(|last| now.duration_since(last) < Duration::from_secs(1))
+        {
+            return;
+        }
+        self.last_capacity_refresh.set(Some(now));
+        // Keep the new transfer protected during reentrant native callbacks.
+        let _admission = PendingDownload::new(self.id);
+        self.refresh_states();
+    }
+
     fn observe(self: &Rc<Self>, observer: &Rc<Observer>) {
         // The controller owns the operations across navigations. Keep the
         // callbacks weak so neither the operation nor its owner forms a cycle.

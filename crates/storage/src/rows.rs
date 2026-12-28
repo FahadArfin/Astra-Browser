@@ -59,20 +59,15 @@ impl<T: Clone> Pages<T> {
         )
     }
 
-    fn redact(&mut self, url: fn(&T) -> &str, redact: fn(&mut T)) {
+    fn redact(&mut self, needs_review: fn(&T) -> bool, redact: fn(&mut T)) {
         for page in &mut self.0 {
             if page.redacted {
                 continue;
             }
             // A page can be shared with a disk snapshot or an import undo
-            // point. Skip a copy only when the URL needs no redaction.
+            // point. Skip a copy only when both URL and title are safe.
             // Volatile flags are omitted from both serialized forms.
-            if Arc::strong_count(&page.items) == 1
-                || page
-                    .items
-                    .iter()
-                    .any(|item| privacy::needs_review(url(item)))
-            {
+            if Arc::strong_count(&page.items) == 1 || page.items.iter().any(needs_review) {
                 Arc::make_mut(&mut page.items).iter_mut().for_each(redact);
             }
             page.redacted = true;
@@ -176,14 +171,16 @@ impl Snapshot {
         self.history.redact();
         self.session
             .closed
-            .redact(|tab| &tab.url, privacy::redact_tab);
+            .redact(privacy::tab_needs_review, privacy::redact_tab);
         for window in self
             .session
             .windows
             .iter_mut()
             .chain(&mut self.session.closed_windows)
         {
-            window.tabs.redact(|tab| &tab.url, privacy::redact_tab);
+            window
+                .tabs
+                .redact(privacy::tab_needs_review, privacy::redact_tab);
         }
     }
 

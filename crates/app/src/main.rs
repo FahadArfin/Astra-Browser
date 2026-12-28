@@ -72,6 +72,8 @@ struct Args {
     lean: bool,
     compact_js: bool,
     player: bool,
+    media_session: bool,
+    memory_saver: bool,
     size: Option<(i32, i32)>,
     urls: Vec<String>,
 }
@@ -102,8 +104,10 @@ impl Args {
                 "--no-restore" => a.no_restore = true,
                 "--lazy" => a.lazy = true,
                 "--lightweight-player" => a.player = true,
+                "--webrust2-player" if !a.media_session => a.media_session = true,
                 "--lean-streaming" => a.lean = true,
                 "--compact-js" => a.compact_js = true,
+                "--memory-saver" => a.memory_saver = true,
                 "--size" => {
                     let size = args.next().ok_or("Expected width x height")?;
                     let (x, y) = size
@@ -123,7 +127,31 @@ impl Args {
                 _ => return Err("Expected an HTTP(S) address or launch option.".into()),
             }
         }
-        if a.player {
+        if a.memory_saver {
+            if !a.media_session {
+                return Err("Use --memory-saver only with --webrust2-player.".into());
+            }
+            a.compact_js = true;
+        }
+        if a.media_session {
+            let [url] = a.urls.as_mut_slice() else {
+                return Err(
+                    "WebRust2 Player expects exactly one public video or channel link.".into(),
+                );
+            };
+            if a.player {
+                return Err("Choose either --webrust2-player or --lightweight-player.".into());
+            }
+            *url = engine::player::Player::parse(url)
+                .ok_or("Use a direct YouTube video, Twitch channel or Twitch video URL without extra parameters.")?
+                .address();
+            // One transient controller, no previous session, extensions or
+            // duplicate Servo process. Never replace a saved profile session.
+            a.private = true;
+            a.no_first = true;
+            a.no_restore = true;
+            a.lazy = true;
+        } else if a.player {
             let url = a
                 .urls
                 .first_mut()
@@ -244,6 +272,7 @@ struct App {
     engine_failed: bool,
     extensions: bool,
     compact_once: bool,
+    memory_saver: bool,
     compact_requested: Option<bool>,
     popup: suggestions::Suggestions,
     frames: HashMap<u64, Frame>,
@@ -289,6 +318,9 @@ impl App {
         if a.private && a.compact_js {
             state.settings.compact_javascript = true;
         }
+        if a.media_session {
+            state.settings.tab_previews = false;
+        }
         if a.lean {
             state.settings.lean_streaming = true;
         }
@@ -327,6 +359,7 @@ impl App {
             engine_failed: false,
             extensions,
             compact_once: a.compact_js,
+            memory_saver: a.memory_saver,
             compact_requested: None,
             popup: Default::default(),
             frames: HashMap::new(),

@@ -25,11 +25,36 @@ pub fn needs_review(value: &str) -> bool {
     value.contains(['@', '?', '#', ';', '%', '\\']) || value.contains("/.") || route_segments(value)
 }
 
+/// A redirect can change the address before replacing a sensitive title.
+/// Shared storage pages must check both fields before skipping a copy.
+pub fn record_needs_review(url: &str, title: &str) -> bool {
+    needs_review(url) || title_needs_review(title)
+}
+
+fn title_needs_review(title: &str) -> bool {
+    title.contains('=') || title.contains("://") || title.contains("eyJ")
+}
+
+pub fn sensitive_title(title: &str) -> bool {
+    title_needs_review(title)
+        && title.split_whitespace().any(|word| {
+            let part = word.trim_matches(['"', '\'', '(', ')', '<', '>', ',']);
+            if part.contains("://") {
+                if let Ok(url) = Url::parse(part) {
+                    return has_secrets(&url, MAX_REDIRECTS);
+                }
+            }
+            compact_token(part) || (part.contains('=') && secret_fragment(part, MAX_REDIRECTS))
+        })
+}
+
 /// Scrub a detached copy for undo or persistence. Never mutate a live navigation.
 pub fn redact_archived_tab(tab: &mut crate::Tab) {
     if redact_url(&mut tab.url) {
         tab.title.clear();
         tab.scroll = 0;
+    } else if sensitive_title(&tab.title) {
+        tab.title.clear();
     }
 }
 

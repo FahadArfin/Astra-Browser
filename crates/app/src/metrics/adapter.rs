@@ -46,7 +46,7 @@ pub(crate) fn report() -> String {
             format!("Logical adapter {ordinal}"),
             name(&desc.Description),
             capacity(&desc, nonlocal),
-            d3d12::capability(&adapter, desc.AdapterLuid),
+            d3d12::capability(&adapter, desc.AdapterLuid, [local, nonlocal]),
             format!(
                 "Astra host only (node 0) • usage / budget • local {} • non-local {}",
                 usage(local),

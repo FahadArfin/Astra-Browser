@@ -10,7 +10,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "astra"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "embed-resource",
  "engine",
@@ -98,6 +98,7 @@ dependencies = [
  "serde",
  "serde_json",
  "url",
+ "webrust2-media",
  "webview2-com",
  "windows",
  "windows-sys",
@@ -728,6 +729,14 @@ checksum = "fb067e4cbd1ff067d1df46c9194b5de0e98efd2810bbc95c5d5e5f25a3231150"
 dependencies = [
  "cc",
  "libc",
+]
+
+[[package]]
+name = "webrust2-media"
+version = "0.2.0"
+source = "git+https://github.com/FahadArfin/WebRust2.git?rev=0898cdbd1c7b69cdece91b4e15f18b2769344299#0898cdbd1c7b69cdece91b4e15f18b2769344299"
+dependencies = [
+ "url",
 ]
 
 [[package]]

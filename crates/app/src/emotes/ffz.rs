@@ -19,11 +19,15 @@ const MAX_ENCODED_CODE_BYTES: usize = MAX_CODE_BYTES * 6 + 2;
 const HIDDEN_MODIFIER: u64 = 1;
 
 pub(super) fn channel_endpoint(input: &str) -> Option<String> {
-    if valid_login(input) {
-        return Some(login_endpoint(input));
+    let login = input.strip_prefix('@').unwrap_or(input);
+    if valid_login(login) {
+        return Some(login_endpoint(login));
+    }
+    if input.len() > 8192 {
+        return None;
     }
 
-    // Use only the login from a Twitch channel link. The request still goes
+    // Use only the login from a Twitch channel or chat link. The request still goes
     // to the fixed FrankerFaceZ API and never includes link parameters.
     let url = Url::parse(input).ok()?;
     if url.scheme() != "https"
@@ -38,7 +42,13 @@ pub(super) fn channel_endpoint(input: &str) -> Option<String> {
         return None;
     }
     let path = url.path().strip_prefix('/')?;
-    let login = path.strip_suffix('/').unwrap_or(path);
+    let path = path.strip_suffix('/').unwrap_or(path);
+    let login = match path.split_once('/') {
+        None => path,
+        Some(("popout" | "embed", tail)) => tail.strip_suffix("/chat")?,
+        Some((login, "chat")) => login,
+        _ => return None,
+    };
     valid_login(login).then(|| login_endpoint(login))
 }
 

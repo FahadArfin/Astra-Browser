@@ -61,6 +61,7 @@ pub(super) struct Resize {
     next: Cell<Option<Instant>>,
     interval: Cell<Duration>,
     clock: Cell<Option<compositor::Clock>>,
+    clock_attempted: Cell<bool>,
     submitted: Cell<Option<(u64, Instant)>>,
     geometry: Cell<Option<(i32, i32, u32)>>,
     pub(super) layout: RefCell<Option<(Rc<ui::Layout>, u32)>>,
@@ -136,6 +137,19 @@ impl Resize {
         self.next.set(None);
         self.geometry.set(None);
         self.submitted.set(None);
+        self.clock_attempted.set(false);
+    }
+
+    // A missing export or failed query disables the counter for this drag.
+    fn completed_frame(&self) -> Option<u64> {
+        let clock = if self.clock_attempted.replace(true) {
+            self.clock.take()?
+        } else {
+            compositor::Clock::open()?
+        };
+        let frame = clock.completed()?;
+        self.clock.set(Some(clock));
+        Some(frame)
     }
 
     unsafe fn disarm(&self, hwnd: HWND) {
@@ -242,22 +256,13 @@ impl Resize {
             }
         } else {
             self.interval.set(preview_interval());
-            if self.interval.get() < SLOWEST
-                && (view.window.split.is_some()
-                    || view.window.active_tab().is_some_and(|t| !t.url.is_empty()))
-            {
-                self.clock.set(compositor::Clock::open());
-            }
         }
-        // Sample only when a changed rectangle is due. A second SetBounds
-        // before another desktop frame completes can replace an unpublished
-        // surface. Coalesce it on the existing timer without waiting on DWM.
-        let clock = self.clock.take();
-        let completed = clock.as_ref().and_then(compositor::Clock::completed);
-        if completed.is_some() {
-            self.clock.set(clock);
-        }
-        if let Some(deadline) = compositor::defer_until(self.submitted.get(), completed, now) {
+        // Once the deadline passes, no counter value can defer this update.
+        let previous = self.submitted.get();
+        let completed = previous
+            .filter(|&(_, submitted)| now < submitted + SLOWEST)
+            .and_then(|_| self.completed_frame());
+        if let Some(deadline) = compositor::defer_until(previous, completed, now) {
             if self.schedule(hwnd, deadline - now) {
                 self.next.set(Some(deadline));
                 return;
@@ -340,12 +345,17 @@ impl Resize {
         let finished = Instant::now();
         let desktop = self.interval.get();
         let interval = desktop.max(surface_interval(resized_pixels));
-        self.submitted.set(
-            completed
-                .filter(|_| resized_pixels != 0 && interval < SLOWEST)
-                .map(|id| (id, now)),
-        );
         let next = (now + interval).max(finished + desktop / 2);
+        // Large surfaces can already span the full deferral window. Open
+        // DirectComposition only when another resize could arrive sooner.
+        let baseline = if self.active.get() && resized_pixels != 0 && next < now + SLOWEST {
+            completed
+                .or_else(|| self.completed_frame())
+                .map(|id| (id, now))
+        } else {
+            None
+        };
+        self.submitted.set(baseline);
         self.next.set(Some(next));
         if self.pending.take() && self.active.get() {
             self.schedule(hwnd, next - finished);

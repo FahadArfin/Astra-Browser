@@ -6,18 +6,25 @@ use super::super::{
     label, page_title, tooltip_text, Host, Snapshot,
 };
 use model::{shortcuts, Action, Group, Tab};
-use std::{cell::OnceCell, ptr::null_mut, rc::Rc};
+use std::{
+    cell::{Cell, OnceCell},
+    ptr::null_mut,
+    rc::Rc,
+};
 use ui::TabDormancy;
 use windows::{
-    core::{implement, IUnknownImpl, Interface, Result, BOOL, BSTR, GUID, PCWSTR},
+    core::{implement, IUnknownImpl, Interface, Result, BOOL, BSTR, GUID, HRESULT, PCWSTR},
     Win32::{
         Foundation::{
             DISP_E_BADINDEX, DISP_E_UNKNOWNINTERFACE, E_FAIL, E_INVALIDARG, E_NOTIMPL, E_POINTER,
-            HWND, MAX_PATH, S_FALSE,
+            HWND, MAX_PATH, S_FALSE, S_OK,
         },
         System::{
             Com::{IDispatch, IDispatch_Impl, ITypeInfo, DISPATCH_FLAGS, DISPPARAMS, EXCEPINFO},
-            Ole::{DispInvoke, IOleWindow, IOleWindow_Impl, LoadTypeLibEx, REGKIND_NONE},
+            Ole::{
+                DispInvoke, IEnumVARIANT, IEnumVARIANT_Impl, IOleWindow, IOleWindow_Impl,
+                LoadTypeLibEx, REGKIND_NONE,
+            },
             Variant::VARIANT,
         },
         UI::Accessibility::{
@@ -128,6 +135,7 @@ pub(in crate::frame) unsafe fn object(
         host: Rc::downgrade(state),
         native: standard(hwnd).ok()?,
         type_info: OnceCell::new(),
+        child_cursor: Cell::new(0),
     }
     .into();
     Some(
@@ -308,12 +316,13 @@ pub(in crate::frame) unsafe fn properties_changed(
     }
 }
 
-#[implement(IAccessible, IOleWindow, Agile = false)]
+#[implement(IAccessible, IOleWindow, IEnumVARIANT, Agile = false)]
 struct Client {
     hwnd: RawHwnd,
     host: std::rc::Weak<Host>,
     native: IAccessible,
     type_info: OnceCell<ITypeInfo>,
+    child_cursor: Cell<u32>,
 }
 
 type PaintedChild = (Rc<Host>, Rc<Snapshot>, Control);
@@ -347,6 +356,17 @@ impl Client {
 
     fn id(&self, index: usize) -> Result<VARIANT> {
         Ok((unsafe { self.native.accChildCount()? } + index as i32 + 1).into())
+    }
+
+    fn child_counts(&self) -> Result<(u32, u32)> {
+        let (_, view) = self.live()?;
+        let native = unsafe { self.native.accChildCount()? };
+        let painted = i32::try_from(controls(&view).count()).map_err(|_| E_FAIL)?;
+        let total = native.checked_add(painted).ok_or(E_FAIL)?;
+        if native < 0 {
+            return Err(E_FAIL.into());
+        }
+        Ok((native as u32, total as u32))
     }
 
     fn dispatch_type(&self) -> Result<ITypeInfo> {
@@ -474,6 +494,81 @@ impl IOleWindow_Impl for Client_Impl {
     }
 }
 
+impl IEnumVARIANT_Impl for Client_Impl {
+    fn Next(&self, requested: u32, values: *mut VARIANT, fetched: *mut u32) -> HRESULT {
+        if fetched.is_null() && requested != 1 {
+            return E_POINTER;
+        }
+        if !fetched.is_null() {
+            unsafe { fetched.write(0) };
+        }
+        if requested == 0 {
+            return S_OK;
+        }
+        if values.is_null() {
+            return E_POINTER;
+        }
+        let (native, total) = match self.child_counts() {
+            Ok(counts) => counts,
+            Err(error) => return error.code(),
+        };
+        let start = self.child_cursor.get().min(total);
+        let count = requested.min(total - start);
+        for offset in 0..count {
+            let id = start + offset + 1;
+            let id_variant = VARIANT::from(id as i32);
+            // Native HWND children return dispatch objects. Simple children use client IDs.
+            let value = if id <= native {
+                unsafe { self.native.get_accChild(&id_variant) }.map_or(id_variant, VARIANT::from)
+            } else {
+                id_variant
+            };
+            unsafe { values.add(offset as usize).write(value) };
+        }
+        self.child_cursor.set(start + count);
+        if !fetched.is_null() {
+            unsafe { fetched.write(count) };
+        }
+        if count == requested {
+            S_OK
+        } else {
+            S_FALSE
+        }
+    }
+
+    fn Skip(&self, requested: u32) -> HRESULT {
+        let (_, total) = match self.child_counts() {
+            Ok(counts) => counts,
+            Err(error) => return error.code(),
+        };
+        let start = self.child_cursor.get().min(total);
+        let skipped = requested.min(total - start);
+        self.child_cursor.set(start + skipped);
+        if skipped == requested {
+            S_OK
+        } else {
+            S_FALSE
+        }
+    }
+
+    fn Reset(&self) -> Result<()> {
+        self.child_cursor.set(0);
+        Ok(())
+    }
+
+    fn Clone(&self) -> Result<IEnumVARIANT> {
+        self.live()?;
+        Ok(Client {
+            hwnd: self.hwnd,
+            host: self.host.clone(),
+            native: self.native.clone(),
+            type_info: self.type_info.clone(),
+            child_cursor: Cell::new(self.child_cursor.get()),
+        }
+        .into())
+    }
+}
+
 impl IAccessible_Impl for Client_Impl {
     fn accParent(&self) -> Result<IDispatch> {
         self.live()?;
@@ -481,8 +576,7 @@ impl IAccessible_Impl for Client_Impl {
     }
 
     fn accChildCount(&self) -> Result<i32> {
-        let (_, view) = self.live()?;
-        Ok(unsafe { self.native.accChildCount()? } + controls(&view).count() as i32)
+        self.child_counts().map(|(_, total)| total as i32)
     }
 
     fn get_accChild(&self, child: &VARIANT) -> Result<IDispatch> {

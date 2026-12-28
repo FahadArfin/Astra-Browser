@@ -159,7 +159,13 @@ const PROBE: &str = r#"(async () => {
     const fullHd30 = {width: 1920, height: 1080, framerate: 30, bitrate: 3000000};
     const results = {renderer: rendererProbe()};
     const playbackActive = results.renderer?.deferredForVideo === true;
-    let acceptFallbacks = !playbackActive;
+    const canEstimate = typeof caps?.decodingInfo === "function";
+    let acceptFallbacks = canEstimate && !playbackActive;
+    function queueFallback(queue, row, key, contentType, type) {
+        const fallbackKey = `${key}30`;
+        row[fallbackKey] = null;
+        queue.push([row, fallbackKey, contentType, type, fullHd30]);
+    }
     async function estimate(row, key, contentType, type, video = fourK60, fallbackType) {
         try {
             const {supported, smooth, powerEfficient} = await caps.decodingInfo({
@@ -170,9 +176,7 @@ const PROBE: &str = r#"(async () => {
             if (acceptFallbacks && fallbackType &&
                 (supported === false || (supported === true && smooth === false)) &&
                 performance.now() < deadline) {
-                const fallbackKey = `${key}30`;
-                row[fallbackKey] = null;
-                checks.push([row, fallbackKey, fallbackType, type, fullHd30]);
+                queueFallback(checks, row, key, fallbackType, type);
             }
         } catch {}
     }
@@ -184,35 +188,55 @@ const PROBE: &str = r#"(async () => {
         ["hevc", 153, fourK60]
     ];
     let fileTypeProbe = document.createElement("video");
+    const typeSupport = new Map();
+    function probeType(contentType) {
+        const cached = typeSupport.get(contentType);
+        if (cached) return cached;
+        // A failure to query either API leaves that delivery mode eligible.
+        const support = {};
+        try {
+            support.mseTypeSupported = globalThis.MediaSource?.isTypeSupported?.(contentType);
+        } catch {}
+        try {
+            support.fileTypeRejected = fileTypeProbe.canPlayType?.(contentType) === "";
+        } catch {}
+        typeSupport.set(contentType, support);
+        return support;
+    }
+    const typeRejectionFallbacks = [];
     for (const [resolution, level, video] of hevcConfigurations) {
         const profiles = {};
         const fileChecks = [];
         results[resolution] = profiles;
         for (const [key, profile] of Object.entries(hevcProfiles)) {
             const contentType = `video/mp4; codecs="${profile}.L${level}.B0"`;
-            const fallbackType = resolution === "hevc1080p60" && !playbackActive
+            const fallbackType = resolution === "hevc1080p60" && acceptFallbacks
                 ? `video/mp4; codecs="${profile}.L120.B0"` : undefined;
-            const row = {};
+            const row = {...probeType(contentType)};
+            const fallbackSupport = fallbackType && probeType(fallbackType);
+            const mseFallback = fallbackSupport?.mseTypeSupported === false ? undefined : fallbackType;
+            const fileFallback = fallbackSupport?.fileTypeRejected ? undefined : fallbackType;
             profiles[key] = row;
-            // An explicit MSE type rejection makes a decode estimate unnecessary.
-            // A missing or failed type check still leaves decodingInfo available.
-            try {
-                row.mseTypeSupported = globalThis.MediaSource?.isTypeSupported?.(contentType);
-            } catch {}
             if (row.mseTypeSupported !== false) {
-                checks.push([row, "mse", contentType, "media-source", video, fallbackType]);
+                checks.push([row, "mse", contentType, "media-source", video, mseFallback]);
+            } else if (mseFallback) {
+                queueFallback(typeRejectionFallbacks, row, "mse", mseFallback, "media-source");
             }
-            try {
-                row.fileTypeRejected = fileTypeProbe.canPlayType?.(contentType) === "";
-            } catch {}
             if (!row.fileTypeRejected) {
-                fileChecks.push([row, "file", contentType, "file", video, fallbackType]);
+                fileChecks.push([row, "file", contentType, "file", video, fileFallback]);
+            } else if (fileFallback) {
+                queueFallback(typeRejectionFallbacks, row, "file", fileFallback, "file");
             }
         }
         checks.push(...fileChecks);
     }
     fileTypeProbe = null;
-    if (typeof caps?.decodingInfo !== "function") return results;
+    // 1080p30 and 720p60 share the exact level 4.0 MIME type check. Decode
+    // estimates stay independent because the coded dimensions and rate differ.
+    typeSupport.clear();
+    if (!canEstimate) return results;
+    checks.push(...typeRejectionFallbacks);
+    typeRejectionFallbacks.length = 0;
     // Bound outstanding driver/runtime queries. Keep configurations that have
     // settled if a query stalls, and stop dispatching when the budget expires.
     const deadline = performance.now() + 3000;

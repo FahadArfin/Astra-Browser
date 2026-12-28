@@ -22,8 +22,10 @@ fn about_astra(hwnd: HWND, environment: Option<&Environment>) {
     const TITLE: &str = "About Astra and updates";
     const WEBVIEW2_UPDATES: &str = "https://developer.microsoft.com/microsoft-edge/webview2/";
     const ASTRA_RELEASES: &str = "https://github.com/FahadArfin/Astra-Browser/releases";
+    const WEBRUST2_RELEASES: &str = "https://github.com/FahadArfin/WebRust2/releases";
     const OPEN_WEBVIEW2_UPDATES: i32 = 100;
     const OPEN_ASTRA_RELEASES: i32 = 101;
+    const OPEN_WEBRUST2_RELEASES: i32 = 102;
 
     let report = engine::runtime_updates::report(environment);
     let guidance = if report.restart {
@@ -66,6 +68,10 @@ fn about_astra(hwnd: HWND, environment: Option<&Environment>) {
             nButtonID: OPEN_ASTRA_RELEASES,
             pszButtonText: w!("Open Astra releases on GitHub"),
         },
+        TASKDIALOG_BUTTON {
+            nButtonID: OPEN_WEBRUST2_RELEASES,
+            pszButtonText: w!("Open releases for optional WebRust2"),
+        },
     ];
     let config = TASKDIALOGCONFIG {
         cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
@@ -88,13 +94,17 @@ fn about_astra(hwnd: HWND, environment: Option<&Environment>) {
         dialog::report(
             hwnd,
             TITLE,
-            &format!("{heading}\n\n{details}\n\nMicrosoft WebView2\n{WEBVIEW2_UPDATES}\n\nAstra releases\n{ASTRA_RELEASES}"),
+            &format!(
+                "{heading}\n\n{details}\n\nMicrosoft WebView2\n{WEBVIEW2_UPDATES}\n\n\
+                 Astra releases\n{ASTRA_RELEASES}\n\nOptional WebRust2 releases\n{WEBRUST2_RELEASES}"
+            ),
         );
         return;
     }
     let destination = match selected {
         OPEN_WEBVIEW2_UPDATES => WEBVIEW2_UPDATES,
         OPEN_ASTRA_RELEASES => ASTRA_RELEASES,
+        OPEN_WEBRUST2_RELEASES => WEBRUST2_RELEASES,
         _ => return,
     };
     if !platform::open_external(hwnd, destination) {
@@ -550,7 +560,32 @@ impl App {
             ),
             WebRust2 => {
                 if !private {
-                    return webrust2::offer(hwnd, &url);
+                    if let Some(player) = webrust2::offer(hwnd, &url)? {
+                        let address = player.address();
+                        if self.state.session.tab(id).is_none_or(|t| t.url != url)
+                            || self
+                                .state
+                                .session
+                                .window(wid)
+                                .is_none_or(|w| w.active != id)
+                            || self.closing.is_some()
+                        {
+                            return Err("The page changed. Open WebRust2 again.".into());
+                        }
+                        if url == address {
+                            self.focus_view(wid);
+                            return Ok(());
+                        }
+                        if model::player::from_site(&url).is_some_and(|t| t.address() == address) {
+                            // Replacing the full site frees its controller and back/forward
+                            // cache. toggle_player asks before dropping that history.
+                            return self.toggle_player(hwnd, id, &url);
+                        }
+                        self.state.session.new_tab(wid, address, true);
+                        self.dirty = true;
+                        return self.sync();
+                    }
+                    return Ok(());
                 }
             }
             LightweightPlayer => {

@@ -12,6 +12,30 @@ use windows_sys::{
     Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress},
 };
 
+#[derive(Clone, Copy)]
+pub(super) enum Family {
+    Yuv,
+    Rgb,
+}
+
+impl Family {
+    pub(super) fn reported(self, limits: Option<Limits>) -> bool {
+        // Older drivers can lack the plane query entirely. Let DXGI answer
+        // in that case rather than treating missing counts as zero.
+        limits.is_none_or(|limits| match self {
+            Self::Yuv => limits.yuv > 0,
+            Self::Rgb => limits.rgb > 0,
+        })
+    }
+
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Yuv => "YUV",
+            Self::Rgb => "RGB",
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct Limits {
     source: u32,

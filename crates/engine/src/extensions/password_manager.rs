@@ -1,11 +1,22 @@
 //! Local declarations only. Never dispatch a vault command or inspect form data.
 
-use super::{broad_site, extension_profile, review_guard::sha256, Item, Manifest};
+use super::{
+    broad_site, extension_profile,
+    review_guard::{sha256, Pins},
+    Item, Manifest,
+};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::Deserialize;
 use std::fmt::Write;
+use std::fs::OpenOptions;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::path::Path;
 use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2;
 use windows::core::BOOL;
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_READ, FILE_SHARE_WRITE,
+};
 
 /// Built-in WebView2 preferences for the same profile as the listed extension.
 pub struct BrowserAutofill {
@@ -138,6 +149,98 @@ pub(super) fn append_folder_identity(key: Option<&str>, installed_id: &str, out:
     };
     let _ = write!(out, "\nDeclared key ID  {id} · {result}");
     out.push_str("\nThe comparison verifies the ID only. A manifest public key can be copied.");
+}
+
+pub(super) fn append_folder_pages(manifest: &Manifest, folder: &Path, out: &mut String) {
+    let pages = [
+        (
+            "Toolbar popup",
+            manifest
+                .action
+                .as_ref()
+                .and_then(|action| action.default_popup.as_deref()),
+        ),
+        (
+            "Options page",
+            manifest
+                .options
+                .options_ui
+                .as_ref()
+                .and_then(|options| options.page.as_deref()),
+        ),
+        (
+            "Legacy options page",
+            manifest.options.options_page.as_deref(),
+        ),
+    ];
+    if pages.iter().all(|(_, page)| page.is_none()) {
+        return;
+    }
+    out.push_str("\n\nPassword manager page files in the selected folder");
+    for (label, path) in pages {
+        if let Some(path) = path {
+            let _ = write!(out, "\n{label} · {}", page_file_status(folder, path));
+        }
+    }
+    out.push_str(
+        "\nFile metadata only. Opening the popup or options page requires browser support.",
+    );
+}
+
+fn page_file_status(folder: &Path, declared: &str) -> &'static str {
+    const UNCHECKED: &str = "Unsupported package path";
+    const UNAVAILABLE: &str = "Regular package file unavailable";
+    let path = declared.split(['?', '#']).next().unwrap_or_default();
+    let path = path.strip_prefix('/').unwrap_or(path);
+    if path.len() > 1_024 || path.split('/').count() > 32 {
+        return UNCHECKED;
+    }
+
+    let mut parts = path.split('/').peekable();
+    let mut file_path = folder.to_path_buf();
+    let mut pins = Pins::default();
+    while let Some(part) = parts.next() {
+        if !package_path_part(part) {
+            return UNCHECKED;
+        }
+        file_path.push(part);
+        if parts.peek().is_some() && pins.directory(&file_path).is_err() {
+            return UNAVAILABLE;
+        }
+    }
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(file_path)
+        .and_then(|file| file.metadata());
+    if file.is_ok_and(|meta| {
+        meta.is_file() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+    }) {
+        "Regular package file present"
+    } else {
+        UNAVAILABLE
+    }
+}
+
+fn package_path_part(part: &str) -> bool {
+    if part.is_empty()
+        || part.ends_with('.')
+        || !part
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    {
+        return false;
+    }
+    let stem = part.split('.').next().unwrap_or_default();
+    let reserved = ["CON", "PRN", "AUX", "NUL"]
+        .iter()
+        .any(|name| stem.eq_ignore_ascii_case(name));
+    let numbered_device = stem.len() == 4 && stem.as_bytes()[3].is_ascii_digit() && {
+        let prefix = &stem[..3];
+        prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT")
+    };
+    !reserved && !numbered_device
 }
 
 fn declared_extension_id(key: &str) -> Option<String> {

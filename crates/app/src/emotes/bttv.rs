@@ -5,10 +5,12 @@ use serde::{
     Deserialize, Deserializer,
 };
 use serde_json::value::RawValue;
+use url::Url;
 
 // Cached global endpoint used by the BetterTTV extension.
 pub(super) const API: &str = "https://api.betterttv.net/3/cached/emotes/global";
 const CHANNEL_API: &str = "https://api.betterttv.net/3/cached/users/twitch/";
+const YOUTUBE_CHANNEL_API: &str = "https://api.betterttv.net/3/cached/users/youtube/";
 const MAX_RECORDS: usize = 10_000;
 const MAX_ENCODED_CODE_BYTES: usize = super::MAX_CODE_BYTES * 6 + 2;
 
@@ -18,6 +20,35 @@ pub(super) fn channel_endpoint(input: &str) -> Option<String> {
     }
     let channel_id = input.parse::<std::num::NonZeroU64>().ok()?;
     Some(format!("{CHANNEL_API}{channel_id}"))
+}
+
+pub(super) fn youtube_channel_endpoint(input: &str) -> Option<String> {
+    if valid_youtube_id(input) {
+        return Some(format!("{YOUTUBE_CHANNEL_API}{input}"));
+    }
+    let url = Url::parse(input).ok()?;
+    if url.scheme() != "https"
+        || !matches!(
+            url.host_str(),
+            Some("youtube.com" | "www.youtube.com" | "m.youtube.com")
+        )
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
+    let path = url.path().strip_prefix("/channel/")?;
+    let id = path.strip_suffix('/').unwrap_or(path);
+    valid_youtube_id(id).then(|| format!("{YOUTUBE_CHANNEL_API}{id}"))
+}
+
+fn valid_youtube_id(id: &str) -> bool {
+    id.len() == 24
+        && id.starts_with("UC")
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
 pub(super) fn codes(response: &[u8]) -> serde_json::Result<Vec<String>> {

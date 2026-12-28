@@ -10,7 +10,7 @@ const HOSTS: [&str; 4] = ["reddit.com", MODERN, CLASSIC, SHORT];
 const COMMANDS: [(&str, RedditCommand); 10] = [
     ("Open in Old Reddit", RedditCommand::Classic),
     ("Open on www.reddit.com", RedditCommand::Modern),
-    ("Open subreddit", RedditCommand::Community),
+    ("Open community feed", RedditCommand::Community),
     ("Show newest posts", RedditCommand::NewPosts),
     ("Show top posts", RedditCommand::TopPosts),
     ("Show top posts this week", RedditCommand::TopPostsThisWeek),
@@ -193,16 +193,20 @@ fn page(url: &Url) -> Option<Page<'_>> {
             sort: None,
         }),
         "r" => {
-            let subreddit = segments.next().filter(|name| subreddit_name(name))?;
+            let subreddit = segments
+                .next()
+                .filter(|feed| feed.split('+').all(subreddit_name))?;
             match segments.next() {
                 None => Some(Page::Feed {
                     subreddit: Some(subreddit),
                     sort: None,
                 }),
-                Some("comments") => thread(segments, Some(subreddit)),
-                Some("search") if segments.next().is_none() => Some(Page::Search {
-                    subreddit: Some(subreddit),
-                }),
+                Some("comments") if !subreddit.contains('+') => thread(segments, Some(subreddit)),
+                Some("search") if !subreddit.contains('+') && segments.next().is_none() => {
+                    Some(Page::Search {
+                        subreddit: Some(subreddit),
+                    })
+                }
                 Some(sort) if feed_sort(sort) && segments.next().is_none() => Some(Page::Feed {
                     subreddit: Some(subreddit),
                     sort: Some(sort),

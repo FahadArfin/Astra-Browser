@@ -132,6 +132,7 @@ pub(super) fn open(dir: &Path, installed_id: Option<&str>) -> Result<Review, Str
             installed_id,
             &mut summary,
         );
+        password_manager::append_folder_pages(&manifest, &folder, &mut summary);
     }
     // A formatted summary alone loses unknown fields, ordering and duplicates.
     // Bind approval to the exact manifest and the selected Windows path.

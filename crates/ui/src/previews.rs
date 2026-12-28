@@ -85,6 +85,7 @@ struct State {
     budget: usize,
     worker_active: bool,
     last_attempt: Option<Instant>,
+    last_request: Option<Instant>,
     pending: Option<Job>,
     running: Option<Running>,
     recent: VecDeque<Cached>,
@@ -96,6 +97,7 @@ impl State {
             budget: DEFAULT_BUDGET,
             worker_active: false,
             last_attempt: None,
+            last_request: None,
             pending: None,
             running: None,
             recent: VecDeque::new(),
@@ -251,8 +253,18 @@ impl State {
             self.cancel_work();
             if max_bytes == 0 {
                 self.last_attempt = None;
+                self.last_request = None;
                 self.recent = VecDeque::new();
             } else {
+                // A sudden drop in budget can leave several full-size
+                // speculative bitmaps resident until the next idle sweep.
+                // Discard those before evicting cards the user has opened.
+                if max_bytes < DEFAULT_BUDGET && previous >= DEFAULT_BUDGET {
+                    // Match the engine's reduced 200 x 120 capture envelope.
+                    self.recent.retain(|entry| {
+                        !entry.unseen() || (entry.image.width <= 200 && entry.image.height <= 120)
+                    });
+                }
                 self.trim_unseen();
                 self.trim(max_bytes);
             }
@@ -262,6 +274,7 @@ impl State {
     fn clear_all(&mut self) {
         self.cancel_work();
         self.last_attempt = None;
+        self.last_request = None;
         self.recent = VecDeque::new();
     }
 
@@ -302,6 +315,17 @@ impl State {
             || self
                 .last_attempt
                 .is_some_and(|at| at.elapsed() < self.capture_interval())
+        {
+            return false;
+        }
+        // Under elevated pressure start with text cards. In savings modes
+        // allow one speculative image. A real hover or menu request, even
+        // on a cache miss, enables subsequent captures for one idle window.
+        if self.budget < DEFAULT_BUDGET
+            && (self.budget <= DEFAULT_BUDGET / 4 || !self.recent.is_empty())
+            && self
+                .last_request
+                .is_none_or(|at| at.elapsed() >= REDUCED_UNSEEN_LIMIT)
         {
             return false;
         }
@@ -633,6 +657,9 @@ pub unsafe fn draw(dc: HDC, id: u64, rect: RECT) -> bool {
     let Ok(mut state) = STATE.try_lock() else {
         return false;
     };
+    if state.budget != 0 {
+        state.last_request = Some(Instant::now());
+    }
     let Some(entry) = state.recent.iter_mut().rev().find(|entry| entry.id == id) else {
         return false;
     };

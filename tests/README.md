@@ -69,6 +69,15 @@ python -B tests/scroll_restore.py --exe dist/astra.exe --isolated-desktop --refl
 
 The media check requires two actively playing, muted videos in separate windows and a pause event from each after using the global menu. The feed check saves a vertical offset, restarts with a fresh WebView2 directory, then grows, collapses and regrows the document without issuing scroll commands on the restored page.
 
+## WebRust2 video measurements
+
+Run on Windows in separate output directories, one player at a time. Use the regular lightweight control for comparison, then the equivalent --webrust2-player URL with default JavaScript, --compact-js or --memory-saver. The latter two request experimental V8 settings. Check renderer switch counts separately from frame and memory measurements. The standalone command requires the independent WebRust2 Player build, not the Servo launcher.
+
+~~~powershell
+python -B tests/site_efficiency.py --exe dist/astra.exe --url https://www.twitch.tv/crittervision --webrust2-player --memory-saver --inspect-gpu --settle 12 --seconds 3 --out out/twitch-saver
+python -B tests/webrust2_standalone.py --exe dist/WebRust2/webrust2-player.exe --url https://www.twitch.tv/crittervision --settle 12 --seconds 3 --out out/standalone-twitch
+~~~
+
 ## Optional public media sampling
 
 For an off-screen Astra run on Windows, use --isolated-desktop. A worker thread creates a temporary desktop, starts its own benchmark job there and restores its original desktop during cleanup. It never switches the interactive desktop. Use the same mode for each side of a comparison. The controlled clip test requires FFmpeg with av1_amf and ffprobe. The optional separate headless Edge smoke check uses Playwright and installed Edge.

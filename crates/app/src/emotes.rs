@@ -1,4 +1,4 @@
-//! On-demand native Twitch emote codes, independent of the page and extensions.
+//! On-demand native chat emote codes, independent of the page and extensions.
 mod bttv;
 mod ffz;
 mod seventv;
@@ -89,7 +89,7 @@ static CATALOGS: &[Catalog] = &[
     Catalog {
         label: "7TV · Public emote set",
         target: Target::PublicSet {
-            prompt: "Enter the public 7TV emote-set ID.",
+            prompt: "Enter a public 7TV emote-set ID or paste its HTTPS link.",
             build_url: seventv::set_endpoint,
         },
         decode: seventv::codes,
@@ -110,9 +110,17 @@ static CATALOGS: &[Catalog] = &[
         decode: bttv::shared_channel_codes,
     },
     Catalog {
+        label: "BetterTTV · YouTube channel",
+        target: Target::Channel {
+            prompt: "Enter a YouTube channel ID starting with UC or its HTTPS /channel/ link.",
+            build_url: bttv::youtube_channel_endpoint,
+        },
+        decode: bttv::channel_codes,
+    },
+    Catalog {
         label: "FrankerFaceZ · Channel by Twitch login or link",
         target: Target::Channel {
-            prompt: "Enter a Twitch login or an HTTPS Twitch channel link.",
+            prompt: "Enter a Twitch login or an HTTPS Twitch channel or chat link.",
             build_url: ffz::channel_endpoint,
         },
         decode: ffz::channel_codes,
@@ -132,7 +140,7 @@ pub(crate) fn open(owner: HWND) {
         .iter()
         .map(|catalog| catalog.label.into())
         .collect();
-    let Some(index) = dialog::pick(owner, "Twitch emote codes", &choices) else {
+    let Some(index) = dialog::pick(owner, "Chat emote codes", &choices) else {
         return;
     };
     let Some(catalog) = CATALOGS.get(index) else {
@@ -222,7 +230,7 @@ fn show(owner: HWND, title: &str, endpoint: String, decode: Decoder) {
         0,
         0,
         [12, 11, 320, 22],
-        "Copy an emote code to paste into Twitch chat. Display depends on the chat client.",
+        "Copy an emote code to paste into chat. Display depends on the chat client.",
     );
     template.add(0x82, u16::MAX, 0, 0, [12, 38, 320, 10], "&Search codes");
     template.add(

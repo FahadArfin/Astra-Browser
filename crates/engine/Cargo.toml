@@ -12,3 +12,4 @@ model.workspace = true
 windows-sys.workspace = true
 windows.workspace = true
 webview2-com.workspace = true
+webrust2-media = { git = "https://github.com/FahadArfin/WebRust2.git", rev = "0898cdbd1c7b69cdece91b4e15f18b2769344299" }

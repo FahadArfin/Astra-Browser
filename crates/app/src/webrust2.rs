@@ -14,7 +14,7 @@ use windows_sys::Win32::{
     System::Threading::CREATE_NO_WINDOW,
 };
 
-const TITLE: &str = "WebRust2 · Experimental Servo";
+const TITLE: &str = "WebRust2 · Experimental";
 const SETUP:&str="Install WebRust2 0.1.0 in the WebRust2 folder next to astra.exe and run the included Servo setup helper. Use only the matching release from https://github.com/FahadArfin/WebRust2/releases/tag/v0.1.0";
 const DIGEST: &str = "aada7fc12bf88ec2385f77ef954de50ed586f402fbd8e4ee5a074ecd9f424bf1";
 
@@ -113,11 +113,24 @@ pub(super) fn direct() -> Result<(), String> {
         .ok_or_else(|| FAILURE.into())
 }
 
-pub(super) fn offer(hwnd: HWND, active: &str) -> Result<(), String> {
+pub(super) fn offer(hwnd: HWND, active: &str) -> Result<Option<engine::player::Player>, String> {
     let initial = address(active).unwrap_or_default();
     let Some(input)=dialog::ask(hwnd,TITLE,
-        "Open a public URL in a separate Servo window. No WebView2 sandbox. Avoid private links or sign-ins.", &initial) else{return Ok(())};
+        "Enter a public URL. Direct YouTube and Twitch links offer a WebView2 player. Other sites open in a separate Servo window without the WebView2 sandbox. Avoid private links and sign-ins.", &initial) else{return Ok(None)};
     let url = address(&input).ok_or(BAD_URL)?;
+    if let Some(player) = model::player::from_site(&url)
+        .and_then(|target| engine::player::Player::parse(&target.website()))
+    {
+        let choices = vec![
+            "Play here with WebRust2 Player · WebView2 hardware video".to_owned(),
+            "Try the full page in Servo · streaming may be unavailable".to_owned(),
+        ];
+        match dialog::pick(hwnd, "WebRust2 · Choose playback engine", &choices) {
+            Some(0) => return Ok(Some(player)),
+            Some(1) => {}
+            _ => return Ok(None),
+        }
+    }
     let mut child = launch(&url)?;
     // Windows releases the process handle on drop. Give immediate startup
     // failures a chance to surface without blocking the browser event loop.
@@ -126,7 +139,7 @@ pub(super) fn offer(hwnd: HWND, active: &str) -> Result<(), String> {
             unsafe { windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(std::ptr::null_mut(),windows_sys::w!("Servo exited unexpectedly. Check WebRust2 setup or reopen the site normally in Astra."),windows_sys::w!("WebRust2"),0x30); }
         }
     }).map_err(|e|format!("WebRust2 opened but could not be monitored. {e}"))?;
-    Ok(())
+    Ok(None)
 }
 
 #[cfg(test)]
