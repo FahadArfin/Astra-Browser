@@ -1,4 +1,4 @@
-"""Offline checks for the report built from recorded codec evidence."""
+"""Offline report-format checks plus a local recorded-evidence regression."""
 
 import json
 from pathlib import Path
@@ -15,12 +15,52 @@ SOURCE = (
 )
 
 
+def unit_data():
+    """Small deterministic inputs for parser and rendering tests only."""
+    fixtures = {}
+    runs = []
+    for index, (codec, (_, software)) in enumerate(codec_report.CODECS.items(), 1):
+        fixtures[codec] = {
+            "sha256": str(index) * 64,
+            "stream": {"codec_name": codec, "width": 3840, "height": 2160,
+                       "avg_frame_rate": "60/1", "pix_fmt": "yuv420p"},
+        }
+        for number in range(1, 5):
+            for hardware in (True, False):
+                check = "stable_d3d11_platform_decoder" if hardware else "stable_software_decoder"
+                samples = [
+                    {"seconds_after_begin": second,
+                     "private_ws_bytes": ((128 if hardware else 256) + offset) * 1048576,
+                     "dedicated_vram_bytes": (192 if hardware else 32) * 1048576,
+                     "shared_gpu_memory_bytes": (8 if hardware else 40) * 1048576,
+                     "video_decode_percent": 5 if hardware else 0}
+                    for second, offset in enumerate((-1, 0, 0, 1), 1)
+                ]
+                runs.append({
+                    "run": number, "codec": codec, "mode": "auto" if hardware else "software-control",
+                    "passed": True, "graceful_exit": True, "visible": True,
+                    "size": [3840, 2160], "height": 2160, "frame_intervals": 4,
+                    "checks": {"frames": True, check: True, "decode_or_codec_activity": hardware},
+                    "players": [{"kVideoDecoderName": "D3D11VideoDecoder" if hardware else software,
+                                 "kIsPlatformVideoDecoder": hardware}],
+                    "foreground": {"wall_seconds": 4, "speed": 1, "total_frames": 240,
+                                   "dropped_frames": int(number == 1),
+                                   "non_dropped_fps": 59.75 if number == 1 else 60.0},
+                    "startup_drops": 0, "system_cpu_percent": 1.25 if hardware else 8.5,
+                    "samples": samples,
+                })
+    return {"utc": "2020-01-01T00:00:00Z", "exe_sha256": "0" * 64,
+            "fixtures": fixtures, "runs": runs}
+
+
 class CodecReportTests(unittest.TestCase):
     def setUp(self):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.work = Path(directory.name)
-        self.data = json.loads(SOURCE.read_text(encoding="utf-8"))
+        self.data = unit_data()
+        self.source = self.work / "unit-input.json"
+        self.source.write_text(json.dumps(self.data), encoding="utf-8")
 
     def write_source(self):
         path = self.work / "results.json"
@@ -28,7 +68,7 @@ class CodecReportTests(unittest.TestCase):
         return path
 
     def test_good_evidence_yields_four_named_pairs_per_codec(self):
-        report = codec_report.load_report(SOURCE)
+        report = codec_report.load_report(self.source)
         self.assertEqual(list(report.pairs), ["av1", "vp9", "h264"])
         for codec, pairs in report.pairs.items():
             self.assertEqual([pair.hardware.number for pair in pairs], [1, 2, 3, 4])
@@ -41,7 +81,7 @@ class CodecReportTests(unittest.TestCase):
         destination = self.work / "nested" / "report.html"
         script = Path(codec_report.__file__)
         result = subprocess.run(
-            [sys.executable, str(script), str(SOURCE), "--output", str(destination)],
+            [sys.executable, str(script), str(self.source), "--output", str(destination)],
             capture_output=True,
             text=True,
             check=False,
@@ -57,23 +97,23 @@ class CodecReportTests(unittest.TestCase):
         self.assertEqual(html.count('type="radio"'), 3)
         self.assertEqual(html.count("<strong>Trial 4</strong>"), 12)
         self.assertIn("<summary>Raw counter samples</summary>", html)
-        self.assertIn("<td>157470720</td>", html)
+        self.assertIn("<td>134217728</td>", html)
         self.assertIn("<td>1 / 960</td>", html)
         self.assertNotIn("<script src=", html)
         self.assertNotIn("<link ", html)
 
     def test_reported_medians_match_evidence_and_share_codec_scale(self):
-        report = codec_report.load_report(SOURCE)
+        report = codec_report.load_report(self.source)
         cpu, private, dedicated, shared = codec_report.METRICS
         pairs = report.pairs["av1"]
         private_medians = codec_report.render_medians(pairs, private)
-        for text in ("131.6", "398.0", "−266.4 MiB (−66.9%)", "4 of 4 measured pairs"):
+        for text in ("128.0", "256.0", "−128.0 MiB (−50.0%)", "4 of 4 measured pairs"):
             self.assertIn(text, private_medians)
-        for text in ("1.11", "8.13", "−7.02 pp"):
+        for text in ("1.25", "8.50", "−7.25 pp"):
             self.assertIn(text, codec_report.render_medians(pairs, cpu))
-        self.assertIn("+157.8 MiB", codec_report.render_medians(pairs, dedicated))
-        self.assertIn("−32.3 MiB", codec_report.render_medians(pairs, shared))
-        html = codec_report.render(report, SOURCE.name)
+        self.assertIn("+160.0 MiB", codec_report.render_medians(pairs, dedicated))
+        self.assertIn("−32.0 MiB", codec_report.render_medians(pairs, shared))
+        html = codec_report.render(report, self.source.name)
         maximum = codec_report.axis_limit(report, private)
         axis = f"<span>0</span><span>{maximum / 2:g}</span><span>{maximum:g}</span>"
         self.assertEqual(html.count(axis), 3)
@@ -122,13 +162,31 @@ class CodecReportTests(unittest.TestCase):
             codec_report.load_report(self.write_source())
 
     def test_source_name_is_escaped_and_source_path_is_protected(self):
-        report = codec_report.load_report(SOURCE)
+        report = codec_report.load_report(self.source)
         html = codec_report.render(report, "<sample>.json")
         self.assertIn("&lt;sample&gt;.json", html)
         self.assertNotIn("<sample>", html)
         with self.assertRaisesRegex(ValueError, "paths must be distinct"):
-            codec_report.generate_report(SOURCE, SOURCE)
+            codec_report.generate_report(self.source, self.source)
 
+
+@unittest.skipUnless(SOURCE.is_file(), "Recorded playback counters are kept in the private checkout")
+class RecordedPlaybackTests(unittest.TestCase):
+    def test_reported_medians_match_evidence_and_share_codec_scale(self):
+        report = codec_report.load_report(SOURCE)
+        cpu, private, dedicated, shared = codec_report.METRICS
+        pairs = report.pairs["av1"]
+        private_medians = codec_report.render_medians(pairs, private)
+        for text in ("131.6", "398.0", "−266.4 MiB (−66.9%)", "4 of 4 measured pairs"):
+            self.assertIn(text, private_medians)
+        for text in ("1.11", "8.13", "−7.02 pp"):
+            self.assertIn(text, codec_report.render_medians(pairs, cpu))
+        self.assertIn("+157.8 MiB", codec_report.render_medians(pairs, dedicated))
+        self.assertIn("−32.3 MiB", codec_report.render_medians(pairs, shared))
+        html = codec_report.render(report, SOURCE.name)
+        maximum = codec_report.axis_limit(report, private)
+        axis = f"<span>0</span><span>{maximum / 2:g}</span><span>{maximum:g}</span>"
+        self.assertEqual(html.count(axis), 3)
 
 if __name__ == "__main__":
     unittest.main()
