@@ -5,8 +5,15 @@ use windows::{
     core::Interface,
     Win32::{
         Foundation::LUID,
-        Graphics::Dxgi::{Common::*, *},
+        Graphics::{
+            Dxgi::{Common::*, *},
+            Gdi::HMONITOR,
+        },
     },
+};
+use windows_sys::Win32::{
+    Foundation::HWND,
+    Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFOEXW, MONITOR_DEFAULTTONULL},
 };
 
 mod d3d12;
@@ -14,13 +21,60 @@ mod hdr;
 
 const MIB: u64 = 1024 * 1024;
 
-pub(crate) fn report() -> String {
+pub(super) struct WindowOutput {
+    monitor: usize,
+    device_name: [u16; 32],
+}
+
+impl WindowOutput {
+    pub(super) fn capture(hwnd: HWND) -> Option<Self> {
+        // Select the monitor intersecting most of the invoking browser window.
+        // Keep only its identity across the worker boundary.
+        let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) };
+        if monitor.is_null() {
+            return None;
+        }
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if unsafe { GetMonitorInfoW(monitor, std::ptr::from_mut(&mut info).cast()) } == 0
+            || info.szDevice[0] == 0
+        {
+            return None;
+        }
+        Some(Self {
+            monitor: monitor as usize,
+            device_name: info.szDevice,
+        })
+    }
+
+    fn matches(&self, monitor: HMONITOR, name: &[u16]) -> bool {
+        // Check both identities to guard against a changing display topology.
+        self.monitor == monitor.0 as usize
+            && hdr::without_nul(&self.device_name) == hdr::without_nul(name)
+    }
+
+    fn unavailable(window: Option<&Self>) -> String {
+        match window {
+            Some(window) => format!(
+                "Browser window display at request • {} • DXGI output unavailable",
+                display_name(&window.device_name, 0)
+            ),
+            None => "Browser window display at request • monitor unavailable".into(),
+        }
+    }
+}
+
+pub(super) fn report(window: Option<&WindowOutput>) -> String {
     // DXGI returns owned interfaces. Keep this snapshot local to the calling thread.
     let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else {
-        return "DXGI hardware information unavailable.".into();
+        return format!(
+            "{}\r\n\r\nDXGI hardware information unavailable.",
+            WindowOutput::unavailable(window)
+        );
     };
     let mut blocks = Vec::new();
     let mut seen = Vec::new();
+    let mut window_status = None;
     let displays = hdr::Displays::snapshot();
     for index in 0.. {
         let adapter = match unsafe { factory.EnumAdapters1(index) } {
@@ -45,7 +99,7 @@ pub(crate) fn report() -> String {
         let mut lines = vec![
             format!("Logical adapter {ordinal}"),
             name(&desc.Description),
-            capacity(&desc, nonlocal),
+            capacity(&desc),
             d3d12::capability(&adapter, desc.AdapterLuid, [local, nonlocal]),
             format!(
                 "Astra host only (node 0) • usage / budget • local {} • non-local {}",
@@ -63,6 +117,8 @@ pub(crate) fn report() -> String {
                         desc.AdapterLuid,
                         &displays,
                         &overlays,
+                        window.filter(|_| window_status.is_none()),
+                        &mut window_status,
                     ));
                 }
                 Err(error) if error.code() == DXGI_ERROR_NOT_FOUND => break,
@@ -77,8 +133,12 @@ pub(crate) fn report() -> String {
         blocks.push(lines.join("\r\n"));
     }
     if blocks.is_empty() {
-        return "DXGI found no hardware adapters.".into();
+        blocks.push("DXGI found no hardware adapters.".into());
     }
+    blocks.insert(
+        0,
+        window_status.unwrap_or_else(|| WindowOutput::unavailable(window)),
+    );
     if seen.len() > 1 {
         blocks.push(
             "Logical adapters can share physical memory. Their capacities may overlap.".into(),
@@ -117,16 +177,11 @@ fn memory(
     Some(info)
 }
 
-fn capacity(desc: &DXGI_ADAPTER_DESC1, nonlocal: Option<DXGI_QUERY_VIDEO_MEMORY_INFO>) -> String {
-    // UMA adapters can report dedicated memory too. Only label it VRAM when
-    // DXGI also reports a distinct non-local memory pool.
-    let label = if nonlocal.is_some_and(|m| m.Budget > 0 || m.CurrentUsage > 0) {
-        "Dedicated VRAM"
-    } else {
-        "Dedicated video memory"
-    };
+fn capacity(desc: &DXGI_ADAPTER_DESC1) -> String {
+    // These are DXGI adapter capacities. The D3D12 architecture query
+    // identifies the memory backing the sampled node's DXGI segments.
     format!(
-        "{label} {} MiB • shared system memory limit {} MiB",
+        "Dedicated video memory {} MiB • shared system memory limit {} MiB",
         desc.DedicatedVideoMemory as u64 / MIB,
         desc.SharedSystemMemory as u64 / MIB,
     )
@@ -149,35 +204,51 @@ fn display(
     adapter: LUID,
     displays: &hdr::Displays,
     overlays: &overlays::Probe<'_>,
+    window: Option<&WindowOutput>,
+    window_status: &mut Option<String>,
 ) -> String {
     let extended = output.cast::<IDXGIOutput6>().ok();
-    let mut attached = false;
-    let signal = extended.as_ref().and_then(|o| unsafe { o.GetDesc1() }.ok());
-    let mut line = if let Some(desc) = signal.as_ref() {
-        let mut line = display_color(desc, index);
-        attached = desc.AttachedToDesktop.as_bool();
-        if attached {
-            displays.append(adapter, &desc.DeviceName, Some(desc.ColorSpace), &mut line);
-        }
-        line
+    let output_desc = extended.as_ref().and_then(|o| unsafe { o.GetDesc1() }.ok());
+    let (mut line, attached) = if let Some(desc) = output_desc.as_ref() {
+        let signal = desktop_signal(desc.ColorSpace);
+        (
+            display_color(desc, index, signal),
+            desc.AttachedToDesktop.as_bool().then_some((
+                desc.DeviceName,
+                desc.Monitor,
+                Some(signal),
+            )),
+        )
     } else if let Ok(desc) = unsafe { output.GetDesc() } {
         let mut line = display_name(&desc.DeviceName, index);
-        attached = desc.AttachedToDesktop.as_bool();
+        let attached = desc.AttachedToDesktop.as_bool();
         if attached {
             line.push_str(" • DXGI desktop signal unavailable");
-            displays.append(adapter, &desc.DeviceName, None, &mut line);
         } else {
             line.push_str(" • detached from desktop");
         }
-        line
+        (
+            line,
+            attached.then_some((desc.DeviceName, desc.Monitor, None)),
+        )
     } else {
-        format!("Output {index} • display state unavailable")
+        (format!("Output {index} • display state unavailable"), None)
     };
-    if attached {
+    if let Some((name, monitor, desktop_signal)) = attached {
+        let is_window = window.is_some_and(|window| window.matches(monitor, &name));
+        let hdr_start = line.len();
+        displays.append(adapter, &name, desktop_signal, is_window, &mut line);
+        if is_window {
+            let headline = line[..hdr_start].lines().next().unwrap_or_default();
+            let hdr_details = &line[hdr_start..];
+            *window_status = Some(format!(
+                "Browser window display at request • {headline}{hdr_details}"
+            ));
+        }
         overlays.append(
             output,
             extended.as_ref(),
-            signal.as_ref().map(|desc| (adapter, desc)),
+            output_desc.as_ref().map(|desc| (adapter, desc)),
             &mut line,
         );
     } else {
@@ -209,24 +280,18 @@ fn display_name(raw: &[u16], index: u32) -> String {
     }
 }
 
-// DXGI reports the current desktop signal. DisplayConfig separately reports
-// the Windows composition mode and the target's HDR capability.
-fn display_color(desc: &DXGI_OUTPUT_DESC1, index: u32) -> String {
-    use std::fmt::Write;
+#[derive(Clone, Copy)]
+enum Signal {
+    Hdr(&'static str),
+    Sdr(&'static str),
+    Linear,
+    Unknown(i32),
+}
 
-    let mut line = display_name(&desc.DeviceName, index);
-    if !desc.AttachedToDesktop.as_bool() {
-        line.push_str(" • detached from desktop");
-        return line;
-    }
-
-    enum Signal {
-        Hdr(&'static str),
-        Sdr(&'static str),
-        Linear,
-        Unknown(i32),
-    }
-    let signal = match desc.ColorSpace {
+// DXGI supplies the desktop transfer. DisplayConfig supplies the Windows
+// composition mode and the target's HDR capability.
+fn desktop_signal(color_space: DXGI_COLOR_SPACE_TYPE) -> Signal {
+    match color_space {
         DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
         | DXGI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020
         | DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020
@@ -253,7 +318,17 @@ fn display_color(desc: &DXGI_OUTPUT_DESC1, index: u32) -> String {
         DXGI_COLOR_SPACE_YCBCR_FULL_G22_NONE_P709_X601 => Signal::Sdr("BT.709, BT.601 matrix"),
         DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 => Signal::Linear,
         other => Signal::Unknown(other.0),
-    };
+    }
+}
+
+fn display_color(desc: &DXGI_OUTPUT_DESC1, index: u32, signal: Signal) -> String {
+    use std::fmt::Write;
+
+    let mut line = display_name(&desc.DeviceName, index);
+    if !desc.AttachedToDesktop.as_bool() {
+        line.push_str(" • detached from desktop");
+        return line;
+    }
     line.push_str(" • desktop signal ");
     let _ = match signal {
         Signal::Hdr(space) => write!(line, "HDR ({space})"),
@@ -307,6 +382,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn window_output_requires_matching_handle_and_device_name() {
+        let mut device_name = [0; 32];
+        device_name[..2].copy_from_slice(&[68, 50]);
+        let window = WindowOutput {
+            monitor: 1,
+            device_name,
+        };
+        let monitor = HMONITOR(std::ptr::without_provenance_mut(1));
+        let other_monitor = HMONITOR(std::ptr::without_provenance_mut(2));
+        assert!(window.matches(monitor, &[68, 50, 0, 42]));
+        assert!(!window.matches(other_monitor, &[68, 50]));
+        assert!(!window.matches(monitor, &[68, 49]));
+    }
+
+    #[test]
     fn ignores_software_and_duplicates_but_keeps_distinct_same_model_adapters() {
         let mut seen = Vec::new();
         let mut desc = DXGI_ADAPTER_DESC1 {
@@ -330,12 +420,9 @@ mod tests {
             SharedSystemMemory: 2048 * MIB as usize,
             ..Default::default()
         };
-        let mut pool = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
-        assert!(!capacity(&desc, Some(pool)).contains("VRAM"));
-        pool.Budget = MIB;
         assert_eq!(
-            capacity(&desc, Some(pool)),
-            "Dedicated VRAM 512 MiB • shared system memory limit 2048 MiB"
+            capacity(&desc),
+            "Dedicated video memory 512 MiB • shared system memory limit 2048 MiB"
         );
     }
 

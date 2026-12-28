@@ -1,5 +1,9 @@
-//! Host UI for WebView2's non-persistent notifications. The runtime still
-//! decides site permission. No notification assets are fetched by the host.
+//! Host UI for WebView2's non-persistent notifications.
+//! No notification assets are fetched by the host.
+
+mod permission;
+pub(super) use permission::install_permission_prompt;
+pub use permission::PermissionRequest;
 
 use crate::{Event, SendEvent};
 use model::navigation;

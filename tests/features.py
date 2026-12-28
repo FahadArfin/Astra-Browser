@@ -159,9 +159,11 @@ class FeatureRun:
         self.frame = None
 
     @contextmanager
-    def session(self, name):
+    def session(self, name, *, prepare_profile=None):
         profile = self.profile / name
         profile.mkdir()
+        if prepare_profile is not None:
+            prepare_profile(profile)
         output = self.args.out / name
         output.mkdir(exist_ok=True)
         self.browser = Browser(

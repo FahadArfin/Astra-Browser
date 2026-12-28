@@ -66,12 +66,20 @@ const PROCESS_METRICS: [ProcessMetric; 5] = [
     ProcessMetric {
         label: "Dedicated GPU memory",
         cpu: false,
-        value: |row| row.dedicated_gpu_bytes.map(|bytes| bytes as f64),
+        value: |row| {
+            row.dedicated_gpu
+                .and_then(super::GpuMemory::measured)
+                .map(|bytes| bytes as f64)
+        },
     },
     ProcessMetric {
         label: "Shared GPU memory",
         cpu: false,
-        value: |row| row.shared_gpu_bytes.map(|bytes| bytes as f64),
+        value: |row| {
+            row.shared_gpu
+                .and_then(super::GpuMemory::measured)
+                .map(|bytes| bytes as f64)
+        },
     },
 ];
 
@@ -190,7 +198,7 @@ impl Manager {
              The rankings show up to three positive readings per metric. Select one to locate its row. \
              CPU is a share of total system CPU. \
              Private commit describes committed virtual memory. Private working set describes resident private RAM. \
-             Dedicated and shared GPU readings describe process allocations. Memory counters can overlap.\r\n\r\n\
+             GPU rankings use measured process allocations. Lower-bound readings appear in the process list. Memory counters can overlap.\r\n\r\n\
              Tab renderer RAM includes the working set of renderers mapped exclusively to that tab. \
              Shared renderer RAM is reported on its process row. Choose a renderer link to find listed tabs using it."
         );

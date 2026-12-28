@@ -7,6 +7,12 @@
 Requires a Windows desktop, Python 3.11+, and the WebView2 Evergreen Runtime.
 Both browsers use disposable profiles and synthetic loopback pages. This check
 covers windows, tabs, groups, and opt-in search engine, home page, and default zoom.
+Use --source-browser chrome or --source-browser edge through isolated_checks.py
+to exercise the corresponding installed browser and its built-in extension loader.
+For Edge, use a disposable, unjoined Windows guest with a local test account,
+no connected accounts, and guest networking disabled. Set
+ASTRA_EDGE_OFFLINE_GUEST=1 only in the guest process running this test.
+On a fresh GitHub-hosted Windows runner, use tests/hosted_edge.ps1.
 """
 
 import argparse
@@ -21,8 +27,11 @@ import re
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 from urllib.parse import urlsplit
 
+from isolated_checks import check_desktop
+from roundtrip_installed import install_companion, verify_disposable_profile
 from smoke import SmokeFailure
 from wizard import (
     BM_CLICK,
@@ -32,6 +41,7 @@ from wizard import (
     REVIEW_TITLE,
     SEARCH_ENGINE,
     SELECT_TITLE,
+    WORKSPACE,
     WizardBrowser,
     assert_equal,
     disposable_workspace,
@@ -45,9 +55,35 @@ from wizard import (
 COMPANION = Path(__file__).resolve().parents[1] / "extensions" / "companion"
 FIXTURE_PATHS = ("imported/0", "imported/1", "imported/2")
 HOME_PATH = "imported/99"
+UNSELECTED_WINDOW_PATH = "imported/98"
 GROUP_TITLE = "Round-trip reading"
 TEST_SEARCH_ENGINE = "DuckDuckGo"
 TEST_DEFAULT_ZOOM = 1.25
+
+
+def set_chrome_zoom(page, factor):
+    page.goto("chrome://settings/appearance")
+    page.locator("#zoomLevel").select_option(value=str(factor))
+
+
+CHROME = SimpleNamespace(
+    CHANNEL="chrome",
+    LABEL="Google Chrome",
+    EXTENSIONS_URL="chrome://extensions/",
+    VERSION_URL="chrome://version/",
+    DEVELOPER_TOGGLE="extensions-toolbar #devMode",
+    LOAD_UNPACKED="extensions-toolbar #loadUnpacked",
+    set_default_zoom=set_chrome_zoom,
+)
+
+
+def installed_source(browser):
+    if browser == "chrome":
+        return CHROME
+    if browser == "edge":
+        import roundtrip_edge
+        return roundtrip_edge
+    return None
 
 
 def load_companion_fixture(worker, urls):
@@ -69,7 +105,13 @@ def load_companion_fixture(worker, urls):
     )
 
 
-def download_export(profile, destination, fixture_urls, home_url, port, timeout):
+def download_export(profile, destination, fixture_urls, home_url, port, timeout,
+                    browser, secondary_url, source, set_zoom):
+    edge_options = source.launch_options() if browser == "edge" else {}
+    if source:
+        if "ASTRA_DIAGNOSTIC_DESKTOP" not in os.environ:
+            raise SmokeFailure("Run installed-browser fixtures through tests/isolated_checks.py")
+        check_desktop()
     try:
         from playwright.sync_api import Error as PlaywrightError, sync_playwright
     except ImportError as error:
@@ -80,18 +122,42 @@ def download_export(profile, destination, fixture_urls, home_url, port, timeout)
     timeout_ms = timeout * 1000
     try:
         with sync_playwright() as playwright:
+            launch = (
+                {
+                    "channel": source.CHANNEL,
+                    "headless": False,
+                    "ignore_default_args": ["--disable-extensions"],
+                    "args": ["--lang=en-US"],
+                    **edge_options,
+                }
+                if source else {
+                    "channel": "chromium",
+                    "executable_path": os.environ.get("ASTRA_TEST_CHROMIUM") or None,
+                    "headless": True,
+                    "args": [f"--disable-extensions-except={COMPANION}",
+                             f"--load-extension={COMPANION}"],
+                }
+            )
             context = playwright.chromium.launch_persistent_context(
                 profile,
-                channel="chromium",
-                executable_path=os.environ.get("ASTRA_TEST_CHROMIUM") or None,
-                headless=True,
+                chromium_sandbox=True,
                 accept_downloads=True,
                 proxy={"server": f"http://127.0.0.1:{port}", "bypass": "127.0.0.1"},
-                args=[f"--disable-extensions-except={COMPANION}", f"--load-extension={COMPANION}"],
                 timeout=timeout_ms,
+                **launch,
             )
             with closing(context):
                 context.set_default_timeout(timeout_ms)
+                page = context.pages[0] if context.pages else context.new_page()
+                installed_version = None
+                install_type = None
+                brands = None
+                if source:
+                    installed_version = verify_disposable_profile(page, source, profile)
+                    install_companion(page, source, COMPANION, timeout)
+                    for extra in context.pages:
+                        if extra != page:
+                            extra.close()
 
                 def is_companion(worker):
                     return worker.url.startswith("chrome-extension://") and worker.url.endswith("/background.js")
@@ -102,10 +168,12 @@ def download_export(profile, destination, fixture_urls, home_url, port, timeout)
                 manifest = worker.evaluate("() => chrome.runtime.getManifest()")
                 assert_equal(manifest["manifest_version"], 3, "Loaded companion manifest version")
                 assert_equal(manifest["name"], "Astra Migration Companion", "Loaded extension name")
+                if source:
+                    install_type = worker.evaluate("async () => (await chrome.management.getSelf()).installType")
+                    assert_equal(install_type, "development", "Installed companion load type")
 
-                page = context.pages[0] if context.pages else context.new_page()
-                page.goto("chrome://settings/appearance")
-                page.locator("#zoomLevel").select_option(value=str(TEST_DEFAULT_ZOOM))
+                if set_zoom:
+                    set_zoom(page, TEST_DEFAULT_ZOOM)
                 for index, url in enumerate(fixture_urls):
                     if index > 0:
                         page = context.new_page()
@@ -113,7 +181,19 @@ def download_export(profile, destination, fixture_urls, home_url, port, timeout)
                     assert_equal(response.status if response else None, 200, "Chromium fixture response")
 
                 user_agent = page.evaluate("navigator.userAgent")
+                if source:
+                    brands = page.evaluate("navigator.userAgentData.brands.map(({brand}) => brand)")
+                    if source.LABEL not in brands:
+                        raise SmokeFailure(f"Expected {source.LABEL} browser identity, found {brands!r}")
                 window_id = load_companion_fixture(worker, fixture_urls)
+                unselected_id = None
+                if secondary_url:
+                    with context.expect_page() as opened:
+                        unselected_id = worker.evaluate(
+                            "async (url) => (await chrome.windows.create({url, type: 'normal'})).id",
+                            secondary_url,
+                        )
+                    opened.value.wait_for_url(secondary_url, wait_until="load")
                 origin = worker.url.removesuffix("/background.js")
                 export_url = f"{origin}/export.html#{window_id}"
 
@@ -127,8 +207,17 @@ def download_export(profile, destination, fixture_urls, home_url, port, timeout)
                 dialog.wait_for_url(export_url)
                 dialog.locator("#profile-name").fill("Astra test profile")
                 dialog.locator("#window-scope").select_option(value="selected")
+                choices = dialog.locator("#window-choices input")
                 window = dialog.locator(f'#window-choices input[value="{window_id}"]')
+                offered_window_count = 2 if secondary_url else 1
+                # The export page lists windows asynchronously after the scope changes.
+                choices.nth(offered_window_count - 1).wait_for(state="visible")
+                assert_equal(choices.count(), offered_window_count, "Offered source windows")
                 assert_equal(window.is_checked(), True, "Selected source window")
+                if secondary_url:
+                    unselected = dialog.locator(f'#window-choices input[value="{unselected_id}"]')
+                    assert_equal(unselected.is_checked(), True, "Initially selected second source window")
+                    unselected.uncheck()
                 search = dialog.locator("#search-engine")
                 assert_equal(search.input_value(), "", "Initial companion search engine selection")
                 search.select_option(value=TEST_SEARCH_ENGINE)
@@ -137,22 +226,29 @@ def download_export(profile, destination, fixture_urls, home_url, port, timeout)
                 home.fill(home_url)
                 zoom = dialog.locator("#default-zoom")
                 assert_equal(zoom.is_checked(), False, "Initial companion default zoom selection")
-                zoom.check()
+                if set_zoom:
+                    zoom.check()
                 with dialog.expect_download() as started:
                     dialog.get_by_role("button", name="Download export", exact=True).click()
                 download = started.value
                 if not download.url.startswith(f"blob:{origin}/"):
                     raise SmokeFailure("The download did not come from the loaded companion")
-                if not re.fullmatch(r"astra-chrome-[\dTZ-]+\.json", download.suggested_filename):
+                export_source = "edge" if browser == "edge" else "chrome"
+                if not re.fullmatch(rf"astra-{export_source}-[\dTZ-]+\.json", download.suggested_filename):
                     raise SmokeFailure("The companion provided an unexpected download name")
                 download.save_as(destination)
                 return {
+                    "source_browser": browser,
+                    "installed_browser_version": installed_version,
                     "source_user_agent": user_agent,
+                    "source_user_agent_brands": brands,
                     "companion_version": manifest["version"],
+                    "companion_install_type": install_type,
                     "suggested_filename": download.suggested_filename,
+                    "offered_source_windows": offered_window_count,
                 }
     except PlaywrightError as error:
-        raise SmokeFailure(f"Chromium companion export failed: {error}") from error
+        raise SmokeFailure(f"{browser} companion export failed: {error}") from error
 
 
 def verify_zoom(value, description):
@@ -160,13 +256,17 @@ def verify_zoom(value, description):
         raise SmokeFailure(f"{description} mismatch. Expected {TEST_DEFAULT_ZOOM}, found {value!r}")
 
 
-def verify_export(path, urls, home_url):
+def verify_export(path, urls, home_url, browser, include_zoom):
     data = json.loads(path.read_bytes())
-    assert_equal((data["version"], data["source"]), (1, "chrome"), "Companion JSON format")
+    assert_equal((data["version"], data["source"]), (1, "edge" if browser == "edge" else "chrome"),
+                 "Companion JSON format")
     assert_equal(data.get("profileName"), "Astra test profile", "Exported profile label")
     assert_equal(data.get("searchEngine"), TEST_SEARCH_ENGINE, "Exported search engine")
     assert_equal(data.get("homePage"), home_url, "Exported home page")
-    verify_zoom(data.get("defaultZoomFactor"), "Exported default zoom")
+    if include_zoom:
+        verify_zoom(data.get("defaultZoomFactor"), "Exported default zoom")
+    else:
+        assert_equal(data.get("defaultZoomFactor"), None, "Unselected default zoom")
     assert_equal(len(data["windows"]), 1, "Exported window count")
     assert_equal([data[key] for key in ("bookmarks", "history", "extensions")], [[], [], []],
                  "Default export categories")
@@ -223,72 +323,99 @@ def verify_session(rows, checkpoint, exported_window):
     return bounds
 
 
-def run(exe, out, timeout, observe):
+def run(exe, out, timeout, observe, browser="chromium"):
+    installed = installed_source(browser)
+    set_zoom = getattr(installed, "set_default_zoom", None) if installed else set_chrome_zoom
+    include_zoom = set_zoom is not None
     with disposable_workspace() as workspace, run_server() as server:
         urls = [server.url(path) for path in FIXTURE_PATHS]
         home_url = server.url(HOME_PATH)
+        secondary_url = server.url(UNSELECTED_WINDOW_PATH) if installed else None
         export = out / "companion-export.json"
-        source = download_export(workspace / "chromium", export, urls, home_url, server.server_port, timeout)
-        window = verify_export(export, urls, home_url)
-        chromium_visits = Counter(server.counts())
+        source = download_export(
+            workspace / browser, export, urls, home_url, server.server_port, timeout,
+            browser, secondary_url, installed, set_zoom,
+        )
+        if browser == "edge":
+            installed.verify_hosted_profile(workspace / browser)
+        window = verify_export(export, urls, home_url, browser, include_zoom)
+        source_visits = Counter(server.counts())
         expected_paths = {urlsplit(url).path for url in urls}
-        assert_equal(set(chromium_visits), expected_paths, "Pages requested by Chromium")
-        print("PASS  Chromium downloaded a companion export for three loopback tabs and preferences", flush=True)
+        if secondary_url:
+            expected_paths.add(urlsplit(secondary_url).path)
+        assert_equal(set(source_visits), expected_paths, "Pages requested by the source browser")
+        print(f"PASS  {browser} downloaded a companion export for three loopback tabs and preferences",
+              flush=True)
 
         profile = workspace / "astra"
         database = profile / "profiles" / "Default" / "session.sqlite3"
-        browser = WizardBrowser(exe, profile, out, server.server_port, timeout)
+        astra = WizardBrowser(exe, profile, out, server.server_port, timeout)
         try:
-            welcome = browser.dialog("Astra setup")
-            original, _ = browser.wait("the original SQLite session", lambda: read_session(database))
+            welcome = astra.dialog("Astra setup")
+            original, _ = astra.wait("the original SQLite session", lambda: read_session(database))
             if original[(0, 0, 0)]["search"] == TEST_SEARCH_ENGINE:
                 raise SmokeFailure("The round-trip provider must differ from the initial Astra setting")
             initial_settings = original[(0, 0, 0)]
-            if initial_settings["home"] == home_url or isclose(initial_settings["default_zoom"], TEST_DEFAULT_ZOOM):
-                raise SmokeFailure("The round-trip home page and zoom must differ from the initial Astra settings")
-            browser.click_task(welcome, CHOOSE_FILE)
-            browser.choose_export(export)
-            select = browser.dialog(SELECT_TITLE)
+            if initial_settings["home"] == home_url:
+                raise SmokeFailure("The round-trip home page must differ from the initial Astra setting")
+            if include_zoom and isclose(initial_settings["default_zoom"], TEST_DEFAULT_ZOOM):
+                raise SmokeFailure("The round-trip zoom must differ from the initial Astra setting")
+            astra.click_task(welcome, CHOOSE_FILE)
+            astra.choose_export(export)
+            select = astra.dialog(SELECT_TITLE)
+            brand = installed.LABEL if installed else CHROME.LABEL
+            expected_source = f"Source: {brand} · Astra test profile"
+            labels = [astra.edit_text(child) for child in astra.owned_windows(select)
+                      if astra.class_of(child).lower() == "static"]
+            if not any(expected_source in label.splitlines() for label in labels):
+                raise SmokeFailure("The Astra preview did not identify the expected source browser and profile")
+            workspace_label = astra.category(select, WORKSPACE, initially_checked=True)
+            assert_equal(astra.edit_text(workspace_label).replace("&", ""),
+                         "Workspace · 3 tabs, 1 windows, 1 groups", "Astra workspace preview")
             home = urlsplit(home_url)
-            preferences = (
+            preferences = [
                 (SEARCH_ENGINE, "search engine", TEST_SEARCH_ENGINE),
                 (HOME_PAGE, "home page", f"{home.scheme}://{home.netloc}"),
-                (DEFAULT_ZOOM, "default zoom", f"{TEST_DEFAULT_ZOOM:.0%}"),
-            )
+            ]
+            imported_report = [
+                "Window 1 · 3 tabs, 1 group, 1 pinned, 1 muted",
+                f"Default search engine · {TEST_SEARCH_ENGINE} · Applied",
+                "Home page · Applied",
+            ]
+            if include_zoom:
+                preferences.append((DEFAULT_ZOOM, "default zoom", f"{TEST_DEFAULT_ZOOM:.0%}"))
+                imported_report.append(f"Default zoom · {TEST_DEFAULT_ZOOM:.0%} · Applied")
             for control_id, description, value in preferences:
-                checkbox = browser.category(select, control_id, initially_checked=False)
-                if value not in browser.edit_text(checkbox).replace("&", ""):
+                checkbox = astra.category(select, control_id, initially_checked=False)
+                if value not in astra.edit_text(checkbox).replace("&", ""):
                     raise SmokeFailure(f"The wizard did not show the exported {description}")
-                browser.click_checkbox(select, control_id, initially_checked=False)
-            browser.post(browser.control(select, IDOK), BM_CLICK)
-            browser.click_task(browser.dialog(REVIEW_TITLE), COMMIT)
-            browser.verify_report(
-                [
-                    "Window 1 · 3 tabs, 1 group, 1 pinned, 1 muted",
-                    f"Default search engine · {TEST_SEARCH_ENGINE} · Applied",
-                    f"Default zoom · {TEST_DEFAULT_ZOOM:.0%} · Applied",
-                    "Home page · Applied",
-                ],
-                ["Astra test profile", GROUP_TITLE, home_url, *urls],
-            )
+                astra.click_checkbox(select, control_id, initially_checked=False)
+            astra.post(astra.control(select, IDOK), BM_CLICK)
+            astra.click_task(astra.dialog(REVIEW_TITLE), COMMIT)
+            astra.verify_report(imported_report, ["Astra test profile", GROUP_TITLE, home_url, *urls])
 
             active_path = urlsplit(urls[0]).path
-            browser.wait("Astra to fetch the imported active tab",
-                         lambda: server.counts().get(active_path, 0) > chromium_visits[active_path])
-            rows, checkpoint = browser.wait("the imported SQLite session", lambda: read_session(database))
+            astra.wait("Astra to fetch the imported active tab",
+                       lambda: server.counts().get(active_path, 0) > source_visits[active_path])
+            rows, checkpoint = astra.wait("the imported SQLite session", lambda: read_session(database))
             bounds = verify_session(rows, checkpoint, window)
-            imported_search_engine = rows[(0, 0, 0)]["search"]
-            assert_equal(imported_search_engine, TEST_SEARCH_ENGINE, "Persisted imported search engine")
+            if secondary_url and any(tab["url"] == secondary_url for (kind, _, _), tab in rows.items() if kind == 4):
+                raise SmokeFailure("The unselected source window reached Astra's session")
             imported_settings = rows[(0, 0, 0)]
+            imported_search_engine = imported_settings["search"]
+            assert_equal(imported_search_engine, TEST_SEARCH_ENGINE, "Persisted imported search engine")
             imported_home_page = imported_settings.get("home")
             imported_default_zoom = imported_settings.get("default_zoom")
             assert_equal(imported_home_page, home_url, "Persisted imported home page")
-            verify_zoom(imported_default_zoom, "Persisted imported default zoom")
+            if include_zoom:
+                verify_zoom(imported_default_zoom, "Persisted imported default zoom")
+            else:
+                assert_equal(imported_default_zoom, initial_settings["default_zoom"], "Unselected Astra zoom")
             time.sleep(observe)
-            astra_visits = Counter(server.counts()) - chromium_visits
+            astra_visits = Counter(server.counts()) - source_visits
             assert_equal(set(astra_visits), {active_path}, "Pages requested by Astra after import")
         finally:
-            browser.cleanup()
+            astra.cleanup()
 
         print("PASS  Astra saved the tab layout and opted-in preferences, and loaded only the active tab",
               flush=True)
@@ -304,7 +431,9 @@ def run(exe, out, timeout, observe):
             "imported_search_engine": imported_search_engine,
             "imported_home_page": imported_home_page,
             "imported_default_zoom_factor": imported_default_zoom,
-            "chromium_requests_by_path": dict(chromium_visits),
+            "source_requests_by_path": dict(source_visits),
+            **({"chromium_requests_by_path": dict(source_visits)} if browser == "chromium" else {}),
+            "imported_preference_categories": [description for _, description, _ in preferences],
             "astra_requests_by_path": dict(astra_visits),
             "observation_seconds": observe,
             "session_verified": True,
@@ -322,6 +451,7 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--timeout", type=float, default=35)
     parser.add_argument("--observe-seconds", type=float, default=5)
+    parser.add_argument("--source-browser", choices=("chromium", "chrome", "edge"), default="chromium")
     args = parser.parse_args()
     if sys.platform != "win32":
         parser.error("This test requires an interactive Windows desktop")
@@ -329,12 +459,11 @@ def main():
         parser.error("The specified Astra executable does not exist")
     if args.timeout <= 0 or args.observe_seconds <= 0:
         parser.error("Timeout and observation interval must be positive")
-
     exe = args.exe.resolve()
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     try:
-        result = run(exe, out, args.timeout, args.observe_seconds)
+        result = run(exe, out, args.timeout, args.observe_seconds, args.source_browser)
         report = {"executable": str(exe), "sha256": sha256(exe), **result}
         (out / "roundtrip-result.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     except (OSError, SmokeFailure, subprocess.TimeoutExpired, ValueError) as error:

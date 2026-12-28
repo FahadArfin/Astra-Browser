@@ -3,6 +3,7 @@
 pub mod adapter;
 pub mod attribution;
 pub mod gpu_snapshot;
+pub(crate) mod interface_traffic;
 mod isolation;
 mod network;
 pub(crate) mod players;
@@ -44,8 +45,11 @@ pub struct Row {
     pub memory_available: bool,
     pub private_available: bool,
     pub cpu: Option<f64>,
-    pub dedicated_gpu_bytes: Option<u64>,
-    pub shared_gpu_bytes: Option<u64>,
+    pub dedicated_gpu: Option<GpuMemory>,
+    pub shared_gpu: Option<GpuMemory>,
+    pub video_decode: Option<f64>,
+    pub video_codec: Option<f64>,
+    pub gpu_sampled_at: Option<Instant>,
     pub tcp_connections: Option<u32>,
 }
 
@@ -54,29 +58,17 @@ impl Row {
     /// pressure sample never opens a token or retains token information.
     pub fn inspection_detail(&self, env: Option<&ICoreWebView2Environment>) -> String {
         let mut detail = self.detail.clone();
-        if matches!(self.role.as_str(), "Renderer" | "Extension renderer") {
+        if let Some(role) = isolation::Role::from_label(&self.role) {
             detail.push_str("\r\n\r\n");
-            detail.push_str(
-                self.renderer_token(env)
-                    .as_deref()
-                    .unwrap_or("Renderer token information unavailable."),
-            );
+            match self
+                .started_at
+                .and_then(|start| isolation::inspect(env, self.pid, start, role))
+            {
+                Some(observations) => detail.push_str(&observations),
+                None => detail.push_str(role.unavailable()),
+            }
         }
         detail
-    }
-
-    fn renderer_token(&self, env: Option<&ICoreWebView2Environment>) -> Option<String> {
-        let start = self.started_at?;
-        // Reconfirm ownership in this environment, then reject PID reuse.
-        // Both the creation time and the token come from the same handle.
-        if processes(env).get(&self.pid)?.description.0 != "Renderer" {
-            return None;
-        }
-        let process = Process::open(self.pid)?;
-        if process.times()?.start != start {
-            return None;
-        }
-        isolation::observation(&process)
     }
 }
 
@@ -250,6 +242,7 @@ struct Sample {
 }
 
 const MAX_AGE: Duration = Duration::from_secs(10);
+const MAX_GPU_AGE: Duration = Duration::from_secs(5);
 
 impl Sample {
     fn cpu_percent(&self, previous: &Self, cores: u32) -> Option<f64> {
@@ -329,12 +322,79 @@ impl ProcessSampler {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuMemory {
+    Measured(u64),
+    AtLeast(u64),
+}
+
+impl GpuMemory {
+    pub fn bytes(self) -> u64 {
+        match self {
+            Self::Measured(bytes) | Self::AtLeast(bytes) => bytes,
+        }
+    }
+
+    pub fn mib_label(self) -> String {
+        match self {
+            Self::Measured(bytes) => format!("{:.1}", bytes as f64 / 1_048_576.0),
+            Self::AtLeast(bytes) => {
+                // Round down so the displayed bound never exceeds the sample.
+                let tenths = u128::from(bytes) * 10 / 1_048_576;
+                format!("≥{}.{:01}", tenths / 10, tenths % 10)
+            }
+        }
+    }
+
+    pub fn measured(self) -> Option<u64> {
+        match self {
+            Self::Measured(bytes) => Some(bytes),
+            Self::AtLeast(_) => None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct GpuMemoryCounter {
+    largest: Option<u64>,
+    uncertain: bool,
+}
+
+impl GpuMemoryCounter {
+    fn record(&mut self, bytes: Option<u64>) {
+        if let Some(bytes) = bytes {
+            self.uncertain |= bytes > 0 && self.largest.is_some_and(|largest| largest > 0);
+            self.largest = Some(bytes.max(self.largest.unwrap_or_default()));
+        } else {
+            self.uncertain = true;
+        }
+    }
+
+    fn reading(&self) -> Option<GpuMemory> {
+        let bytes = self.largest?;
+        if self.uncertain {
+            // Allocations may occur in more than one counter instance.
+            // The largest instance is a conservative bound without duplication.
+            (bytes > 0).then_some(GpuMemory::AtLeast(bytes))
+        } else {
+            Some(GpuMemory::Measured(bytes))
+        }
+    }
+}
+
 #[derive(Default)]
 struct GpuUsage {
-    dedicated: Option<u64>,
-    shared: Option<u64>,
+    dedicated: GpuMemoryCounter,
+    shared: GpuMemoryCounter,
     decode: Option<f64>,
     codec: Option<f64>,
+}
+
+fn retain_video_rate(usage: &mut GpuUsage, start: u64, previous_start: Option<u64>) {
+    if previous_start != Some(start) {
+        usage.decode = None;
+        usage.codec = None;
+    }
 }
 
 // A sample can arrive after process termination. Check both PID and creation
@@ -358,11 +418,22 @@ impl GpuWorker {
                     return;
                 };
                 let mut previous = None;
+                let mut baseline = HashMap::new();
                 while let Ok(mut targets) = incoming.recv() {
                     let at = Instant::now();
                     let rate_ready =
-                        previous.is_some_and(|last| at.duration_since(last) <= MAX_AGE);
-                    previous = query.sample(&mut targets, rate_ready).then_some(at);
+                        previous.is_some_and(|last| at.duration_since(last) <= MAX_GPU_AGE);
+                    let collected = query.sample(&mut targets, rate_ready);
+                    if rate_ready && collected {
+                        for (&pid, (start, usage)) in &mut targets {
+                            retain_video_rate(usage, *start, baseline.get(&pid).copied());
+                        }
+                    }
+                    baseline.clear();
+                    if collected {
+                        baseline.extend(targets.iter().map(|(&pid, &(start, _))| (pid, start)));
+                    }
+                    previous = collected.then_some(at);
                     if outgoing.send((at, targets)).is_err() {
                         break;
                     }
@@ -388,7 +459,7 @@ impl GpuWorker {
         let Some((at, readings)) = &self.latest else {
             return;
         };
-        if at.elapsed() > MAX_AGE {
+        if at.elapsed() > MAX_GPU_AGE {
             return;
         }
         for row in rows {
@@ -396,14 +467,16 @@ impl GpuWorker {
                 continue;
             };
             if samples.get(&row.pid).map(|s| s.start) == Some(*start) {
-                row.dedicated_gpu_bytes = usage.dedicated;
-                row.shared_gpu_bytes = usage.shared;
-                if let Some(percent) = usage.decode {
-                    row.detail.push_str(&format!(
-                        "\r\nBusiest video decode engine for this process {percent:.1}%"
-                    ));
-                } else if let Some(percent) = usage.codec {
-                    row.detail.push_str(&format!("\r\nBusiest video codec engine for this process {percent:.1}% (decoder status unavailable)"));
+                row.dedicated_gpu = usage.dedicated.reading();
+                row.shared_gpu = usage.shared.reading();
+                row.video_decode = usage.decode;
+                row.video_codec = usage.codec;
+                if row.dedicated_gpu.is_some()
+                    || row.shared_gpu.is_some()
+                    || row.video_decode.is_some()
+                    || row.video_codec.is_some()
+                {
+                    row.gpu_sampled_at = Some(*at);
                 }
             }
         }
@@ -451,20 +524,73 @@ impl GpuQuery {
         if unsafe { PdhCollectQueryData(self.query) } != 0 {
             return false;
         }
-        read_counter(self.dedicated, Counter::Dedicated, targets);
-        read_counter(self.shared, Counter::Shared, targets);
+        // Reuse scratch across counters and release it after each refresh.
+        let mut items = Vec::new();
+        read_counter(self.dedicated, Counter::Dedicated, targets, &mut items);
+        read_counter(self.shared, Counter::Shared, targets, &mut items);
         if rate_ready {
-            read_counter(self.engines, Counter::Engine, targets);
+            read_counter(self.engines, Counter::Engine, targets, &mut items);
         }
         true
     }
 }
 
 fn instance_pid(name: &str) -> Option<u32> {
-    let (pid, _) = name.strip_prefix("pid_")?.split_once("_luid_")?;
-    pid.parse().ok()
+    let (pid, _) = name.strip_prefix("pid_")?.split_once('_')?;
+    if !pid.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    pid.parse().ok().filter(|&pid| pid != 0)
 }
 
+fn strip_instance_suffix(name: &str) -> Option<&str> {
+    match name.split_once('#') {
+        Some((base, suffix)) if suffix.parse::<u32>().is_ok() => Some(base),
+        Some(_) => None,
+        None => Some(name),
+    }
+}
+
+fn adapter_instance(name: &str) -> Option<()> {
+    let (_, instance) = name.strip_prefix("pid_")?.split_once('_')?;
+    let adapter = instance.strip_prefix("luid_")?;
+    let (luid, index) = adapter.split_once("_phys_")?;
+    let (high, low) = luid.split_once('_')?;
+    u32::from_str_radix(high.strip_prefix("0x")?, 16).ok()?;
+    u32::from_str_radix(low.strip_prefix("0x")?, 16).ok()?;
+    index.parse::<u32>().ok()?;
+    Some(())
+}
+
+fn gpu_engine_label(name: &str) -> Option<&'static str> {
+    let (instance, kind) = name.split_once("_engtype_")?;
+    let (adapter, index) = instance.rsplit_once("_eng_")?;
+    adapter_instance(adapter)?;
+    index.parse::<u32>().ok()?;
+    let kind = strip_instance_suffix(kind)?
+        .trim()
+        .trim_end_matches(|ch: char| ch.is_ascii_digit());
+    // These provider names are ASCII. Normalize the short known spellings
+    // without allocating a second String for every matching PDH engine.
+    let mut normalized = [0; 32];
+    let mut len = 0;
+    for byte in kind.bytes().filter(|b| !matches!(b, b' ' | b'_' | b'-')) {
+        *normalized.get_mut(len)? = byte.to_ascii_lowercase();
+        len += 1;
+    }
+    match &normalized[..len] {
+        b"3d" => Some("3D"),
+        b"compute" => Some("Compute"),
+        b"copy" => Some("Copy"),
+        b"videodecode" | b"videodecodeengine" => Some("Video decode"),
+        b"videoencode" | b"videoencodeengine" => Some("Video encode"),
+        b"videocodec" | b"videocodecengine" => Some("Video codec (combined)"),
+        b"videoprocessing" => Some("Video processing"),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy)]
 enum Counter {
     Dedicated,
     Shared,
@@ -475,22 +601,21 @@ fn record_engine(usage: &mut GpuUsage, name: &str, percent: f64) {
     if !(0.0..=100.0).contains(&percent) {
         return;
     }
-    let Some((_, kind)) = name.rsplit_once("_engtype_") else {
-        return;
+    let peak = match gpu_engine_label(name) {
+        Some("Video decode") => &mut usage.decode,
+        Some("Video codec (combined)") => &mut usage.codec,
+        _ => return,
     };
-    // Several engines can run simultaneously. Their sum isn't a percentage.
-    let peak =
-        if kind.eq_ignore_ascii_case("VideoDecode") || kind.eq_ignore_ascii_case("Video Decode") {
-            &mut usage.decode
-        } else if kind.eq_ignore_ascii_case("Video Codec Engine") {
-            &mut usage.codec
-        } else {
-            return;
-        };
+    // Several engines can run simultaneously. Report the busiest one.
     *peak = Some(percent.max(peak.unwrap_or_default()));
 }
 
-fn read_counter(counter: PDH_HCOUNTER, kind: Counter, targets: &mut GpuMap) {
+fn read_counter(
+    counter: PDH_HCOUNTER,
+    kind: Counter,
+    targets: &mut GpuMap,
+    items: &mut Vec<PDH_FMT_COUNTERVALUE_ITEM_W>,
+) {
     if counter.is_null() {
         return;
     }
@@ -513,19 +638,18 @@ fn read_counter(counter: PDH_HCOUNTER, kind: Counter, targets: &mut GpuMap) {
             return;
         }
         type Item = PDH_FMT_COUNTERVALUE_ITEM_W;
-        let mut items = vec![Item::default(); (bytes as usize).div_ceil(size_of::<Item>())];
+        items.resize(
+            (bytes as usize).div_ceil(size_of::<Item>()),
+            Item::default(),
+        );
         if PdhGetFormattedCounterArrayW(counter, format, &mut bytes, &mut count, items.as_mut_ptr())
             != 0
+            || count as usize > items.len()
         {
             return;
         }
         for item in items.iter().take(count as usize) {
-            if item.szName.is_null()
-                || !matches!(
-                    item.FmtValue.CStatus,
-                    PDH_CSTATUS_VALID_DATA | PDH_CSTATUS_NEW_DATA
-                )
-            {
+            if item.szName.is_null() {
                 continue;
             }
             let Ok(name) = PWSTR(item.szName).to_string() else {
@@ -534,18 +658,28 @@ fn read_counter(counter: PDH_HCOUNTER, kind: Counter, targets: &mut GpuMap) {
             let Some((_, usage)) = instance_pid(&name).and_then(|pid| targets.get_mut(&pid)) else {
                 continue;
             };
+            let valid = matches!(
+                item.FmtValue.CStatus,
+                PDH_CSTATUS_VALID_DATA | PDH_CSTATUS_NEW_DATA
+            );
             let value = item.FmtValue.Anonymous;
             let counter = match kind {
                 Counter::Engine => {
-                    record_engine(usage, &name, value.doubleValue);
+                    if valid {
+                        record_engine(usage, &name, value.doubleValue);
+                    }
                     continue;
                 }
                 Counter::Dedicated => &mut usage.dedicated,
                 Counter::Shared => &mut usage.shared,
             };
-            if let Ok(bytes) = u64::try_from(value.largeValue) {
-                *counter = Some(counter.unwrap_or_default().saturating_add(bytes));
-            }
+            let bytes = (valid
+                && strip_instance_suffix(&name)
+                    .and_then(adapter_instance)
+                    .is_some())
+            .then(|| u64::try_from(value.largeValue).ok())
+            .flatten();
+            counter.record(bytes);
         }
     }
 }
@@ -584,15 +718,41 @@ mod tests {
     }
 
     #[test]
-    fn codec_activity_is_not_evidence_of_decode() {
+    fn video_rates_use_independent_engines_and_a_stable_process_baseline() {
+        let instance = "pid_42_luid_0x0_0xf_phys_0_eng_0_engtype_";
         let mut usage = GpuUsage::default();
-        record_engine(&mut usage, "pid_42_engtype_Video Codec Engine", 70.0);
-        record_engine(&mut usage, "pid_42_engtype_3D", 55.0);
+        record_engine(&mut usage, &format!("{instance}VideoCodecEngine#2"), 70.0);
+        record_engine(&mut usage, &format!("{instance}3D"), 55.0);
         assert_eq!(usage.decode, None);
         assert_eq!(usage.codec, Some(70.0));
-        record_engine(&mut usage, "pid_42_engtype_VideoDecode", 30.0);
-        record_engine(&mut usage, "pid_42_engtype_VideoDecode", 20.0);
+        record_engine(&mut usage, &format!("{instance}Video Decode 1"), 30.0);
+        record_engine(&mut usage, &format!("{instance}VideoDecode"), 20.0);
+        retain_video_rate(&mut usage, 100, Some(100));
         assert_eq!(usage.decode, Some(30.0));
+        assert_eq!(usage.codec, Some(70.0));
+        retain_video_rate(&mut usage, 100, Some(99));
+        assert_eq!(usage.decode, None);
+        assert_eq!(usage.codec, None);
+    }
+
+    #[test]
+    fn gpu_memory_reports_only_supported_totals_or_lower_bounds() {
+        let mut counter = GpuMemoryCounter::default();
+        assert_eq!(counter.reading(), None);
+        counter.record(Some(0));
+        assert_eq!(counter.reading(), Some(GpuMemory::Measured(0)));
+        counter.record(Some(512));
+        assert_eq!(counter.reading(), Some(GpuMemory::Measured(512)));
+        counter.record(Some(1024));
+        assert_eq!(counter.reading(), Some(GpuMemory::AtLeast(1024)));
+
+        let mut partial = GpuMemoryCounter::default();
+        partial.record(None);
+        partial.record(Some(0));
+        assert_eq!(partial.reading(), None);
+        partial.record(Some(512));
+        assert_eq!(partial.reading(), Some(GpuMemory::AtLeast(512)));
+        assert_eq!(GpuMemory::AtLeast(1_110_000).mib_label(), "≥1.0");
     }
 
     #[test]

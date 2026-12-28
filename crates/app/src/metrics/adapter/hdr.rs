@@ -1,5 +1,6 @@
 //! Match DXGI desktop outputs to Windows display targets for the on-demand report.
 
+use super::Signal;
 use std::{fmt::Write, mem::size_of};
 use windows::Win32::{
     Devices::Display::{
@@ -14,13 +15,6 @@ use windows::Win32::{
     Foundation::{
         ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_NOT_SUPPORTED, ERROR_SUCCESS, LUID,
         WIN32_ERROR,
-    },
-    Graphics::Dxgi::Common::{
-        DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020,
-        DXGI_COLOR_SPACE_TYPE, DXGI_COLOR_SPACE_YCBCR_FULL_GHLG_TOPLEFT_P2020,
-        DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020,
-        DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_TOPLEFT_P2020,
-        DXGI_COLOR_SPACE_YCBCR_STUDIO_GHLG_TOPLEFT_P2020,
     },
     Graphics::Gdi::{
         DISPLAYCONFIG_COLOR_ENCODING, DISPLAYCONFIG_COLOR_ENCODING_INTENSITY,
@@ -133,7 +127,8 @@ impl Displays {
         &self,
         adapter: LUID,
         name: &[u16],
-        desktop_color_space: Option<DXGI_COLOR_SPACE_TYPE>,
+        desktop_signal: Option<Signal>,
+        show_target_name: bool,
         line: &mut String,
     ) {
         let targets = match &self.0 {
@@ -154,30 +149,36 @@ impl Displays {
             .iter()
             .filter(|target| !name.is_empty() && without_nul(&target.source_name) == name);
         // Prefer the desktop source. If DXGI identifies the physical target adapter,
-        // recover the source only when those paths agree on the source adapter.
-        let source = named_targets
+        // recover the source only when those paths agree on its adapter and ID.
+        let mut source_matches = named_targets
             .clone()
-            .find(|target| target.source_adapter == adapter)
-            .or_else(|| {
-                let mut physical_matches = named_targets
-                    .clone()
-                    .filter(|target| target.adapter == adapter && target.available);
-                let first = physical_matches.next()?;
-                physical_matches
-                    .all(|target| target.source_adapter == first.source_adapter)
-                    .then_some(first)
-            });
+            .filter(|target| target.source_adapter == adapter);
+        let source = if let Some(first) = source_matches.next() {
+            source_matches
+                .all(|target| target.same_source(first))
+                .then_some(first)
+        } else {
+            let mut physical_matches = named_targets
+                .clone()
+                .filter(|target| target.adapter == adapter && target.available);
+            physical_matches
+                .next()
+                .filter(|first| physical_matches.all(|target| target.same_source(first)))
+        };
         let Some(source) = source else {
             line.push_str("\r\n    Windows HDR state unavailable");
             return;
         };
         let mut matches = named_targets
-            .filter(|target| target.source_adapter == source.source_adapter)
+            .filter(|target| target.same_source(source))
             .peekable();
         let target = matches.next().unwrap_or(source);
         if matches.peek().is_none() {
             line.push_str("\r\n    ");
-            target.append_color_info(desktop_color_space, line);
+            if show_target_name {
+                target.append_name(line);
+            }
+            target.append_color_info(desktop_signal, line);
             return;
         }
         for (index, target) in std::iter::once(target).chain(matches).enumerate() {
@@ -213,7 +214,7 @@ fn active_paths<'a>(
     }
 }
 
-fn without_nul(name: &[u16]) -> &[u16] {
+pub(super) fn without_nul(name: &[u16]) -> &[u16] {
     &name[..name
         .iter()
         .position(|&unit| unit == 0)
@@ -236,6 +237,10 @@ fn source_name(adapter: LUID, id: u32) -> Option<[u16; 32]> {
 }
 
 impl Target {
+    fn same_source(&self, other: &Self) -> bool {
+        self.source_adapter == other.source_adapter && self.source_id == other.source_id
+    }
+
     fn header(
         &self,
         r#type: DISPLAYCONFIG_DEVICE_INFO_TYPE,
@@ -270,25 +275,17 @@ impl Target {
         }
     }
 
-    fn append_color_info(
-        &self,
-        desktop_color_space: Option<DXGI_COLOR_SPACE_TYPE>,
-        line: &mut String,
-    ) {
+    fn append_color_info(&self, desktop_signal: Option<Signal>, line: &mut String) {
         if !self.available {
             line.push_str("Windows HDR state unavailable (display target unavailable)");
             return;
         }
-        if !self.append_advanced_color(desktop_color_space, line) {
+        if !self.append_advanced_color(desktop_signal, line) {
             self.append_legacy_color(line);
         }
     }
 
-    fn append_advanced_color(
-        &self,
-        desktop_color_space: Option<DXGI_COLOR_SPACE_TYPE>,
-        line: &mut String,
-    ) -> bool {
+    fn append_advanced_color(&self, desktop_signal: Option<Signal>, line: &mut String) -> bool {
         let mut info = AdvancedColorInfo2 {
             header: self.header(
                 GET_ADVANCED_COLOR_INFO_2,
@@ -330,10 +327,12 @@ impl Target {
         if info.flags & LIMITED_BY_POLICY != 0 {
             line.push_str(" • advanced color limited by policy");
         }
+        line.push_str(dxgi_consistency(
+            info.active_color_mode,
+            advanced_color_active,
+            desktop_signal,
+        ));
         if info.active_color_mode == ACTIVE_MODE_HDR && advanced_color_active {
-            if desktop_color_space.is_some_and(has_hdr_transfer) {
-                line.push_str(" • HDR desktop transfer confirmed by DXGI");
-            }
             self.append_sdr_white(line);
         }
         true
@@ -389,16 +388,16 @@ impl Target {
     }
 }
 
-fn has_hdr_transfer(color_space: DXGI_COLOR_SPACE_TYPE) -> bool {
-    matches!(
-        color_space,
-        DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
-            | DXGI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020
-            | DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020
-            | DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_TOPLEFT_P2020
-            | DXGI_COLOR_SPACE_YCBCR_FULL_GHLG_TOPLEFT_P2020
-            | DXGI_COLOR_SPACE_YCBCR_STUDIO_GHLG_TOPLEFT_P2020
-    )
+fn dxgi_consistency(mode: i32, active: bool, signal: Option<Signal>) -> &'static str {
+    match (mode, active, signal) {
+        (ACTIVE_MODE_HDR, true, Some(Signal::Hdr(_))) => {
+            " • HDR desktop transfer confirmed by DXGI"
+        }
+        (ACTIVE_MODE_HDR, true, Some(Signal::Sdr(_)))
+        | (0, false, Some(Signal::Hdr(_)))
+        | (1, true, Some(Signal::Hdr(_))) => " • Windows mode differs from DXGI desktop transfer",
+        _ => "",
+    }
 }
 
 fn append_target_encoding(encoding: DISPLAYCONFIG_COLOR_ENCODING, bits: u32, line: &mut String) {
@@ -414,4 +413,46 @@ fn append_target_encoding(encoding: DISPLAYCONFIG_COLOR_ENCODING, bits: u32, lin
         _ => "unknown encoding",
     };
     let _ = write!(line, " • target {encoding}, {bits} bits per channel");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_adapter_and_name_cannot_merge_different_sources() {
+        let adapter = LUID::default();
+        let mut source_name = [0; 32];
+        source_name[0] = u16::from(b'D');
+        let make_target = |source_id| Target {
+            source_adapter: adapter,
+            source_id,
+            source_name,
+            adapter,
+            id: source_id,
+            available: false,
+        };
+        let mut text = String::new();
+        Displays(Ok(vec![make_target(2), make_target(3)])).append(
+            adapter,
+            &source_name,
+            None,
+            true,
+            &mut text,
+        );
+        assert_eq!(text.trim(), "Windows HDR state unavailable");
+    }
+
+    #[test]
+    fn dxgi_transfer_only_confirms_consistent_unambiguous_modes() {
+        let pq = Some(Signal::Hdr("PQ"));
+        let sdr = Some(Signal::Sdr("BT.709"));
+        assert!(dxgi_consistency(ACTIVE_MODE_HDR, true, pq).contains("confirmed"));
+        assert!(dxgi_consistency(ACTIVE_MODE_HDR, true, sdr).contains("differs"));
+        assert!(dxgi_consistency(0, false, pq).contains("differs"));
+        assert!(dxgi_consistency(1, true, pq).contains("differs"));
+        assert!(dxgi_consistency(ACTIVE_MODE_HDR, false, pq).is_empty());
+        assert!(dxgi_consistency(ACTIVE_MODE_HDR, true, Some(Signal::Linear)).is_empty());
+        assert!(dxgi_consistency(ACTIVE_MODE_HDR, true, None).is_empty());
+    }
 }

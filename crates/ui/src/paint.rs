@@ -1,7 +1,8 @@
 use super::{home, icons, px, rect, Layout};
 use model::{Action, Settings, Tab, Window};
 use std::{
-    cell::{OnceCell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
+    collections::HashSet,
     mem::size_of,
     ptr::null_mut,
 };
@@ -97,8 +98,7 @@ struct Palette {
 }
 
 impl Palette {
-    fn new(s: &Settings, private: bool) -> Self {
-        let high = high_contrast();
+    fn new(s: &Settings, private: bool, high: bool) -> Self {
         let dark = resolve_dark(s, high);
         if high {
             let system = |index| rgb(unsafe { GetSysColor(index) });
@@ -153,7 +153,7 @@ impl Palette {
 
 /// Foreground and background COLORREFs for WM_CTLCOLOREDIT.
 pub fn address_colors(s: &Settings) -> (u32, u32) {
-    let p = Palette::new(s, false);
+    let p = Palette::new(s, false, high_contrast());
     (rgb(p.ink), rgb(p.field))
 }
 
@@ -169,7 +169,12 @@ enum SiteCue {
     Https,
 }
 
-fn site_cue(tab: Option<&Tab>) -> (SiteCue, Option<url::Url>) {
+struct SiteAddress {
+    url: url::Url,
+    encoded_host: bool,
+}
+
+fn site_cue(tab: Option<&Tab>) -> (SiteCue, Option<SiteAddress>) {
     let Some(tab) = tab.filter(|tab| !tab.url.is_empty()) else {
         return (SiteCue::NewTab, None);
     };
@@ -181,25 +186,27 @@ fn site_cue(tab: Option<&Tab>) -> (SiteCue, Option<url::Url>) {
     if host.len() > 254 {
         return (SiteCue::Unknown, None);
     }
+    let encoded_host = host.split('.').any(|label| label.starts_with("xn--"))
+        || tab.url.split_once("://").is_some_and(|(_, rest)| {
+            let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+            !authority.is_ascii() || authority.contains('%')
+        });
     let cue = if tab.failed {
         SiteCue::Failed
     } else if url.scheme() == "http" {
         SiteCue::Http
-    } else if host.split('.').any(|label| label.starts_with("xn--"))
-        || tab.url.split_once("://").is_some_and(|(_, rest)| {
-            let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-            !authority.is_ascii() || authority.contains('%')
-        })
-    {
+    } else if encoded_host {
         SiteCue::CheckHost
     } else {
         SiteCue::Https
     };
-    (cue, Some(url))
+    (cue, Some(SiteAddress { url, encoded_host }))
 }
 
 pub fn site_tooltip(tab: Option<&Tab>) -> String {
-    let (cue, url) = site_cue(tab);
+    const CHECK_HOST: &str =
+        "Check the spelling of this encoded domain before sharing information.";
+    let (cue, address) = site_cue(tab);
     let details = match cue {
         SiteCue::NewTab => return "New tab · No site connection".into(),
         SiteCue::Unknown => {
@@ -207,14 +214,19 @@ pub fn site_tooltip(tab: Option<&Tab>) -> String {
         }
         SiteCue::Failed => "Page failed to load. Connection details may be unavailable.",
         SiteCue::Http => "HTTP is unencrypted. Avoid entering passwords or payment details.",
-        SiteCue::CheckHost => {
-            "Check the spelling of this encoded domain before sharing information."
-        }
+        SiteCue::CheckHost => CHECK_HOST,
         SiteCue::Https => "HTTPS address. Open site information to check the connection.",
     };
-    // Never include the page title, credentials, path, query or fragment.
-    let origin = url.as_ref().map_or("", |u| &u[..url::Position::BeforePath]);
-    format!("{details}\r\n{origin}")
+    let Some(address) = address else {
+        return details.into();
+    };
+    // The validated URL has no userinfo. Exclude the path, query and fragment.
+    let origin = &address.url[..url::Position::BeforePath];
+    if address.encoded_host && cue != SiteCue::CheckHost {
+        format!("{details}\r\n{CHECK_HOST}\r\n{origin}")
+    } else {
+        format!("{details}\r\n{origin}")
+    }
 }
 
 fn inset(r: RECT, x: i32, y: i32) -> RECT {
@@ -222,6 +234,16 @@ fn inset(r: RECT, x: i32, y: i32) -> RECT {
 }
 fn overlaps(a: RECT, b: RECT) -> bool {
     a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
+}
+
+fn intersection(a: RECT, b: RECT) -> Option<RECT> {
+    let r = rect(
+        a.left.max(b.left),
+        a.top.max(b.top),
+        a.right.min(b.right),
+        a.bottom.min(b.bottom),
+    );
+    (r.left < r.right && r.top < r.bottom).then_some(r)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -266,6 +288,7 @@ fn dormancy_label_left(title_left: i32, right: i32, dpi: u32) -> Option<i32> {
 
 struct ChromeState<'a> {
     window: &'a Window,
+    site_muted_tabs: &'a HashSet<u64>,
     hover: Option<Action>,
     hover_level: &'a dyn Fn(Action) -> u32,
     private: bool,
@@ -296,9 +319,8 @@ impl ChromeState<'_> {
     }
 }
 
-// Paint the opaque toolbar and its curved address field in a single Direct2D
-// batch. The DC target copies only the bound strip back to the paint DC.
-// Never bind the full client or allocate a swap chain over the WebView.
+// Antialias the address field in Direct2D. Draw the surrounding flat toolbar
+// directly to the paint DC so it does not take space in the DC target's bitmap.
 mod accelerated {
     use super::{overlaps, px, rect, ChromeState, Layout, Palette, RectVisible, HDC, RECT};
     use std::{cell::RefCell, ptr::null_mut, time::Instant};
@@ -373,6 +395,15 @@ mod accelerated {
         });
     }
 
+    pub(super) fn target_status() -> &'static str {
+        CACHE.with(|cache| match cache.try_borrow().as_deref() {
+            Ok(Cache::Ready(_)) => "Cached",
+            Ok(Cache::Failed(t)) if t.elapsed().as_secs() < 30 => "Waiting to retry",
+            Ok(_) => "Released",
+            Err(_) => "Busy",
+        })
+    }
+
     fn color(rgb: u32) -> D2D1_COLOR_F {
         D2D1_COLOR_F {
             r: ((rgb >> 16) & 255) as f32 / 255.0,
@@ -382,12 +413,14 @@ mod accelerated {
         }
     }
 
-    const MAX_TILE_PIXELS: u32 = 512 * 512;
+    // The DC target draws to an internal BGRA bitmap before copying to GDI.
+    // Limit each address-field strip to 512 KiB of pixels even at high DPI.
+    const MAX_TILE_PIXELS: u32 = 512 * 256;
 
     // Keep the surface bounded on wide, high-DPI monitors. Group equal
     // sizes together so BindDC can reuse its backing store. Even when the
     // width is indivisible, the size changes at most once per pass.
-    fn toolbar_tiles(area: RECT, max_side: u32) -> Option<impl Iterator<Item = RECT>> {
+    fn address_tiles(area: RECT, max_side: u32) -> Option<impl Iterator<Item = RECT>> {
         let width = area.right.checked_sub(area.left)?;
         let height = area.bottom.checked_sub(area.top)?;
         if width <= 0 || height <= 0 || height as u32 > max_side {
@@ -398,7 +431,9 @@ mod accelerated {
             return None;
         }
         let count = (width as u32).div_ceil(limit);
-        if count > 32 {
+        // Preserve the previously supported span after lowering the pixel
+        // cap. A half-cap tile can round down to one-third the old width.
+        if count > 96 {
             return None;
         }
         let count = count as i32;
@@ -412,14 +447,14 @@ mod accelerated {
     }
 
     #[test]
-    fn toolbar_tiles_partition_high_dpi_and_partial_updates() {
+    fn address_tiles_partition_high_dpi_and_partial_updates() {
         for (area, side, count) in [
             (rect(20, 40, 1220, 86), 4096, 1),
-            (rect(0, 60, 3840, 129), 4096, 2),
-            (rect(27, 90, 7708, 228), 8192, 5),
+            (rect(0, 60, 3840, 129), 4096, 3),
+            (rect(27, 90, 7708, 228), 8192, 9),
             (rect(11, 33, 4110, 66), 2048, 3),
         ] {
-            let mut tiles = toolbar_tiles(area, side).unwrap();
+            let mut tiles = address_tiles(area, side).unwrap();
             let mut x = area.left;
             for _ in 0..count {
                 let tile = tiles.next().unwrap();
@@ -434,10 +469,28 @@ mod accelerated {
             assert_eq!(x, area.right);
             assert!(tiles.next().is_none());
         }
-        assert!(toolbar_tiles(rect(0, 0, 400, 40), 0).is_none());
-        assert!(toolbar_tiles(rect(0, 0, 400, 0), 4096).is_none());
-        assert!(toolbar_tiles(rect(0, 0, 400, 40), 32).is_none());
-        assert!(toolbar_tiles(rect(0, 0, 4096, 40), 64).is_none());
+        assert!(address_tiles(rect(0, 0, 400, 40), 0).is_none());
+        assert!(address_tiles(rect(0, 0, 400, 0), 4096).is_none());
+        assert!(address_tiles(rect(0, 0, 400, 40), 32).is_none());
+        assert!(address_tiles(rect(0, 0, 6208, 40), 64).is_none());
+    }
+
+    #[test]
+    fn address_surface_excludes_flat_toolbar_and_other_damage() {
+        use super::address_area;
+        let mut layout = Layout::default();
+        layout.toolbar = rect(0, 60, 3840, 129);
+        layout.omnibox = rect(252, 67, 3480, 121);
+        assert_eq!(
+            super::pixels(address_area(&layout, layout.toolbar).unwrap()),
+            super::pixels(layout.omnibox)
+        );
+        let area = address_area(&layout, rect(235, 70, 270, 136)).unwrap();
+        assert_eq!(
+            (area.left, area.top, area.right, area.bottom),
+            (252, 70, 270, 121)
+        );
+        assert!(address_area(&layout, rect(0, 60, 252, 129)).is_none());
     }
 
     impl Surface {
@@ -471,52 +524,38 @@ mod accelerated {
         }
     }
 
-    pub(super) unsafe fn toolbar(
+    pub(super) unsafe fn address(
         dc: HDC,
-        dirty: RECT,
+        area: RECT,
         l: &Layout,
         dpi: u32,
         p: Palette,
         state: &ChromeState<'_>,
-    ) -> bool {
+    ) -> Option<RECT> {
         let bar = l.toolbar;
-        let area = rect(
-            dirty.left.max(bar.left),
-            dirty.top.max(bar.top),
-            dirty.right.min(bar.right),
-            dirty.bottom.min(bar.bottom),
-        );
-        // Leave simple button hovers on the GDI path.
-        if area.left >= area.right
-            || area.top >= area.bottom
-            || l.omnibox.right - l.omnibox.left <= 2 * px(2, dpi)
-            || !overlaps(area, l.omnibox)
-            || RectVisible(dc, &area) == 0
-        {
-            return false;
+        if l.omnibox.right - l.omnibox.left <= 2 * px(2, dpi) {
+            return None;
         }
         let address = state.address_layers(l.omnibox, p, dpi);
         CACHE.with(|cache| {
-            let Ok(mut slot) = cache.try_borrow_mut() else {
-                return false;
-            };
+            let mut slot = cache.try_borrow_mut().ok()?;
             if matches!(&*slot, Cache::Failed(t) if t.elapsed().as_secs() < 30) {
-                return false;
+                return None;
             }
             if !matches!(&*slot, Cache::Ready(_)) {
                 let Some(surface) = Surface::new() else {
                     *slot = Cache::Failed(Instant::now());
-                    return false;
+                    return None;
                 };
                 *slot = Cache::Ready(surface);
             }
             let Cache::Ready(surface) = &mut *slot else {
-                return false;
+                return None;
             };
             let (target, brush) = (&surface.target, &surface.brush);
-            let Some(tiles) = toolbar_tiles(area, target.GetMaximumBitmapSize()) else {
-                return false;
-            };
+            let tiles = address_tiles(area, target.GetMaximumBitmapSize())?;
+            let divider = rect(bar.left, bar.bottom - 1, bar.right, bar.bottom);
+            let mut submitted = false;
             for tile in tiles {
                 if RectVisible(dc, &tile) == 0 {
                     continue;
@@ -537,15 +576,14 @@ mod accelerated {
                 };
                 if target.BindDC(PaintDc(dc), &bounds).is_err() {
                     *slot = Cache::Failed(Instant::now());
-                    return false;
+                    return None;
                 }
                 target.BeginDraw();
                 target.Clear(Some(&color(p.surface)));
-                brush.SetColor(&color(p.edge));
-                target.FillRectangle(
-                    &local(rect(bar.left, bar.bottom - 1, bar.right, bar.bottom)),
-                    brush,
-                );
+                if overlaps(divider, tile) {
+                    brush.SetColor(&color(p.edge));
+                    target.FillRectangle(&local(divider), brush);
+                }
                 for (r, radius, ink) in address.clone() {
                     if !overlaps(r, tile) {
                         continue;
@@ -565,13 +603,84 @@ mod accelerated {
                 // including any strips already presented by Direct2D.
                 if target.EndDraw(None, None).is_err() {
                     *slot = Cache::Failed(Instant::now());
-                    return false;
+                    return None;
                 }
+                submitted = true;
+            }
+            if !submitted {
+                return None;
             }
             surface.last_draw = Instant::now();
-            true
+            Some(area)
         })
     }
+}
+
+fn address_area(layout: &Layout, dirty: RECT) -> Option<RECT> {
+    intersection(intersection(dirty, layout.toolbar)?, layout.omnibox)
+}
+
+#[derive(Clone, Copy)]
+enum AddressPainter {
+    Direct2d,
+    Gdi,
+    Fallback,
+    Failed,
+}
+
+/// Visible address background updates for one native browser window.
+#[derive(Clone, Copy, Default)]
+pub struct AddressPaintStats {
+    last: Option<AddressPainter>,
+    direct2d: u32,
+    gdi: u32,
+    fallback: u32,
+    failed: u32,
+}
+
+impl AddressPaintStats {
+    fn record(&mut self, painter: AddressPainter) {
+        self.last = Some(painter);
+        let count = match painter {
+            AddressPainter::Direct2d => &mut self.direct2d,
+            AddressPainter::Gdi => &mut self.gdi,
+            AddressPainter::Fallback => &mut self.fallback,
+            AddressPainter::Failed => &mut self.failed,
+        };
+        *count = count.saturating_add(1);
+    }
+
+    pub fn summary(self) -> String {
+        let last = match self.last {
+            None => "No visible update yet",
+            Some(AddressPainter::Direct2d) => "Direct2D hardware target",
+            Some(AddressPainter::Gdi) => "GDI",
+            Some(AddressPainter::Fallback) => "GDI fallback",
+            Some(AddressPainter::Failed) => "Draw failed",
+        };
+        format!(
+            "Native address background (this window)\nLast visible update    {last}\nUpdates since opening    Direct2D hardware {} · GDI {} · GDI fallback {} · failed {}\nShared Direct2D target    {}",
+            self.direct2d,
+            self.gdi,
+            self.fallback,
+            self.failed,
+            accelerated::target_status()
+        )
+    }
+}
+
+#[test]
+fn address_stats_distinguish_hardware_updates_and_gdi_paths() {
+    let mut stats = AddressPaintStats::default();
+    assert!(stats.summary().contains("No visible update yet"));
+    stats.record(AddressPainter::Direct2d);
+    stats.record(AddressPainter::Gdi);
+    stats.record(AddressPainter::Failed);
+    stats.record(AddressPainter::Fallback);
+    stats.record(AddressPainter::Fallback);
+    let report = stats.summary();
+    assert!(report.contains("Last visible update    GDI fallback"));
+    assert!(report.contains("Direct2D hardware 1 · GDI 1 · GDI fallback 2 · failed 1"));
 }
 
 enum Face {
@@ -686,16 +795,35 @@ impl<'a> Canvas<'a> {
             FillRect(self.dc, &r, GetStockObject(DC_BRUSH));
         }
     }
-    fn rounded(&self, r: RECT, radius: i32, color: u32) {
-        if r.right <= r.left || r.bottom <= r.top || !overlaps(r, self.dirty) {
+    fn fill_outside(&self, r: RECT, cutout: RECT, color: u32) {
+        let Some(r) = intersection(r, self.dirty) else {
             return;
+        };
+        let Some(inner) = intersection(r, cutout) else {
+            self.fill(r, color);
+            return;
+        };
+        for part in [
+            rect(r.left, r.top, r.right, inner.top),
+            rect(r.left, inner.bottom, r.right, r.bottom),
+            rect(r.left, inner.top, inner.left, inner.bottom),
+            rect(inner.right, inner.top, r.right, inner.bottom),
+        ] {
+            if part.left < part.right && part.top < part.bottom {
+                self.fill(part, color);
+            }
+        }
+    }
+    fn rounded(&self, r: RECT, radius: i32, color: u32) -> bool {
+        if r.right <= r.left || r.bottom <= r.top || !overlaps(r, self.dirty) {
+            return false;
         }
         let diameter = self.d(radius * 2);
         unsafe {
             SetDCBrushColor(self.dc, rgb(color));
             RoundRect(
                 self.dc, r.left, r.top, r.right, r.bottom, diameter, diameter,
-            );
+            ) != 0
         }
     }
     fn label(&self, mut r: RECT, text: &str, face: Face, color: u32, center: bool) {
@@ -939,7 +1067,7 @@ impl<'a> Canvas<'a> {
         } else {
             "\u{e774}"
         };
-        let audio = if tab.muted {
+        let audio = if tab.muted || state.site_muted_tabs.contains(&tab.id) {
             Some("\u{e74f}")
         } else if tab.audio {
             Some("\u{e767}")
@@ -1303,55 +1431,44 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    fn chrome(&self, l: &Layout, state: &ChromeState<'_>, sparse: bool, toolbar_ready: bool) {
+    fn chrome(
+        &self,
+        l: &Layout,
+        state: &ChromeState<'_>,
+        sparse: bool,
+        address_ready: Option<RECT>,
+    ) -> bool {
         let (w, hover, hover_level) = (state.window, state.hover, state.hover_level);
         let p = self.colors;
         let bar = l.toolbar;
         let dirty = self.dirty;
         if l.chrome_count == 0 {
             self.fill(dirty, p.tray);
-            return;
+            return false;
         }
         // The toolbar is opaque. Cover only the surrounding tray so a
         // direct repaint never clears the toolbar to a different color.
-        if !overlaps(bar, dirty) {
-            self.fill(dirty, p.tray);
-        } else {
-            let RECT {
-                left,
-                top,
-                right,
-                bottom,
-            } = dirty;
-            let y0 = top.max(bar.top);
-            let y1 = bottom.min(bar.bottom);
-            if top < y0 {
-                self.fill(rect(left, top, right, y0), p.tray);
-            }
-            if y1 < bottom {
-                self.fill(rect(left, y1, right, bottom), p.tray);
-            }
-            if left < bar.left {
-                self.fill(rect(left, y0, bar.left, y1), p.tray);
-            }
-            if bar.right < right {
-                self.fill(rect(bar.right, y0, right, y1), p.tray);
-            }
-        }
+        self.fill_outside(dirty, bar, p.tray);
         // A direct paint retains the window's exact update region. Avoid
         // finding tabs, parsing addresses and drawing icons in the gap
         // between two independently invalidated controls.
         let visible =
             |r| overlaps(r, self.dirty) && (!sparse || unsafe { RectVisible(self.dc, &r) != 0 });
-        if !toolbar_ready {
+        let divider = rect(bar.left, bar.bottom - 1, bar.right, bar.bottom);
+        let mut gdi_address = false;
+        if let Some(area) = address_ready {
+            self.fill_outside(bar, area, p.surface);
+            self.fill_outside(divider, area, p.edge);
+        } else {
             self.fill(bar, p.surface);
-            self.fill(
-                rect(bar.left, bar.bottom - 1, bar.right, bar.bottom),
-                p.edge,
-            );
+            self.fill(divider, p.edge);
             if visible(l.omnibox) {
+                gdi_address = true;
                 for (r, radius, color) in state.address_layers(l.omnibox, p, self.dpi) {
-                    self.rounded(r, radius, color);
+                    if visible(r) {
+                        // Finish every visible layer even if an earlier draw failed.
+                        gdi_address &= self.rounded(r, radius, color);
+                    }
                 }
             }
         }
@@ -1407,6 +1524,7 @@ impl<'a> Canvas<'a> {
                 }
             }
         }
+        gdi_address
     }
 }
 
@@ -1560,13 +1678,15 @@ fn paint_regions_cover_only_dirty_pixels_without_overlap() {
     }
 }
 
+// The draw callback returns None if it cannot use the DC, or whether it
+// submitted an address shape. A buffered update counts only after BitBlt.
 unsafe fn present_region(
     target: HDC,
     dirty: RECT,
     resources: &PaintResources,
     buffer_limit: i64,
-    draw: &impl Fn(HDC, RECT) -> bool,
-) {
+    draw: &impl Fn(HDC, RECT) -> Option<bool>,
+) -> bool {
     if pixels(dirty) <= buffer_limit {
         let width = dirty.right - dirty.left;
         let height = dirty.bottom - dirty.top;
@@ -1577,28 +1697,30 @@ unsafe fn present_region(
             .get_or_init(|| CreateCompatibleDC(target));
         if !buffer.is_null() {
             let bitmap = CreateCompatibleBitmap(target, width, height);
-            let mut presented = false;
+            let mut presented = None;
             if !bitmap.is_null() {
                 let old = SelectObject(buffer, bitmap);
                 if !old.is_null() {
-                    presented = SetViewportOrgEx(buffer, -dirty.left, -dirty.top, null_mut()) != 0
-                        && draw(buffer, dirty)
-                        && BitBlt(
-                            target, dirty.left, dirty.top, width, height, buffer, dirty.left,
-                            dirty.top, SRCCOPY,
-                        ) != 0;
+                    if SetViewportOrgEx(buffer, -dirty.left, -dirty.top, null_mut()) != 0 {
+                        presented = draw(buffer, dirty).filter(|_| {
+                            BitBlt(
+                                target, dirty.left, dirty.top, width, height, buffer, dirty.left,
+                                dirty.top, SRCCOPY,
+                            ) != 0
+                        });
+                    }
                     SelectObject(buffer, old);
                 }
                 DeleteObject(bitmap);
             }
-            if presented {
-                return;
+            if let Some(gdi_address) = presented {
+                return gdi_address;
             }
         }
     }
     // Also recover from GDI allocation, setup or transfer failures without
     // copying an uninitialized bitmap to the window.
-    draw(target, dirty);
+    draw(target, dirty).unwrap_or(false)
 }
 
 /// Draw only the invalidated portion. The edit control and WebView2 child
@@ -1614,15 +1736,18 @@ pub unsafe fn paint(
     dpi: u32,
     w: &Window,
     s: &Settings,
+    site_muted_tabs: &HashSet<u64>,
     hover: Option<Action>,
     hover_level: impl Fn(Action) -> u32,
     private: bool,
+    backdrop_height: i32,
     focused: bool,
     focus_level: u32,
     caption_hover: u32,
     caption_pressed: u32,
     control_focus: Option<RECT>,
     tab_drop_marker: Option<RECT>,
+    address_stats: &Cell<AddressPaintStats>,
 ) {
     let mut ps = PAINTSTRUCT::default();
     let target = BeginPaint(hwnd, &mut ps);
@@ -1657,7 +1782,7 @@ pub unsafe fn paint(
         } else {
             MAX_BUFFER_PIXELS
         };
-        let p = Palette::new(s, private);
+        let p = Palette::new(s, private, high_contrast());
         if accelerate && p.high {
             accelerated::release();
         }
@@ -1688,23 +1813,23 @@ pub unsafe fn paint(
         };
         let chrome = ChromeState {
             window: w,
+            site_muted_tabs,
             hover,
             hover_level: &hover_level,
             private,
             focus_level,
         };
-        let draw = |dc: HDC, dirty: RECT, layer: Layer, toolbar_ready: bool| {
-            let Some(canvas) = Canvas::new(dc, dpi, p, &resources, dirty) else {
-                return false;
-            };
+        let draw = |dc: HDC, dirty: RECT, layer: Layer, address_ready: Option<RECT>| {
+            let canvas = Canvas::new(dc, dpi, p, &resources, dirty)?;
             // Canvas restores the original paint clip before the next region.
             if dc == target
                 && IntersectClipRect(dc, dirty.left, dirty.top, dirty.right, dirty.bottom) == ERROR
             {
-                return false;
+                return None;
             }
+            let mut gdi_address = false;
             if let Layer::Chrome = layer {
-                canvas.chrome(l, &chrome, complex && dc == target, toolbar_ready);
+                gdi_address = canvas.chrome(l, &chrome, complex && dc == target, address_ready);
                 if l.chrome_count != 0 && l.controls.iter().any(|&(r, _)| overlaps(r, dirty)) {
                     canvas.caption_controls(l, caption_hover, caption_pressed, IsZoomed(hwnd) != 0);
                 }
@@ -1754,7 +1879,7 @@ pub unsafe fn paint(
                     InflateRect(&mut r, -1, -1);
                 }
             }
-            true
+            Some(gdi_address)
         };
         for region in regions {
             let part = layer(region, l, w, p);
@@ -1777,18 +1902,161 @@ pub unsafe fn paint(
             // for browser controls, including small hover animations. This
             // avoids a compatible DC, a scratch bitmap and the final blit.
             let controls = matches!(part, Layer::Chrome);
-            let toolbar_ready = controls
-                && accelerate
-                && !p.high
-                && accelerated::toolbar(target, region, l, dpi, p, &chrome);
-            if toolbar_ready || (streaming && controls) {
-                draw(target, region, part, toolbar_ready);
+            let damage = if controls && l.chrome_count != 0 {
+                address_area(l, region).filter(|area| RectVisible(target, area) != 0)
             } else {
-                present_region(target, region, &resources, buffer_limit, &|dc, r| {
-                    draw(dc, r, part, false)
-                });
+                None
+            };
+            let use_hardware = accelerate && !p.high;
+            let address_ready = if use_hardware {
+                damage.and_then(|area| accelerated::address(target, area, l, dpi, p, &chrome))
+            } else {
+                None
+            };
+            // A hybrid paint also needs the GDI controls to be drawn. If its
+            // DC setup fails, repaint the region through the normal GDI path.
+            let direct2d = address_ready
+                .and_then(|area| draw(target, region, part, Some(area)))
+                .is_some();
+            let gdi_address = !direct2d
+                && if streaming && controls {
+                    draw(target, region, part, None).unwrap_or(false)
+                } else {
+                    present_region(target, region, &resources, buffer_limit, &|dc, r| {
+                        draw(dc, r, part, None)
+                    })
+                };
+            if damage.is_some() {
+                let painter = match (direct2d, gdi_address, use_hardware) {
+                    (true, _, _) => AddressPainter::Direct2d,
+                    (_, true, true) => AddressPainter::Fallback,
+                    (_, true, false) => AddressPainter::Gdi,
+                    _ => AddressPainter::Failed,
+                };
+                let mut stats = address_stats.get();
+                stats.record(painter);
+                address_stats.set(stats);
             }
+        }
+        let mut backdrop = l.caption_backdrop;
+        backdrop.bottom = backdrop.bottom.min(backdrop_height);
+        if !p.high && pixels(backdrop) > 0 && RectVisible(target, &backdrop) != 0 {
+            // Clear the unused drag grip on the window DC. Its paint clip and
+            // zero-valued pixels let DWM supply the backdrop within the grip.
+            PatBlt(
+                target,
+                backdrop.left,
+                backdrop.top,
+                backdrop.right - backdrop.left,
+                backdrop.bottom - backdrop.top,
+                BLACKNESS,
+            );
         }
     }
     EndPaint(hwnd, &ps);
+}
+
+#[test]
+fn contrast_chrome_paints_windows_system_colors() {
+    let settings = Settings {
+        theme: "dark".into(),
+        accent: 0xD70C84,
+        ..Settings::default()
+    };
+    let window = Window {
+        tabs: vec![Tab {
+            id: 1,
+            title: "Contrast sample".into(),
+            ..Tab::default()
+        }],
+        active: 1,
+        ..Window::default()
+    };
+    let (width, dpi) = (960, 96);
+    let layout = crate::layout(width, 600, dpi, &window, &settings, false);
+    let dirty = rect(0, 0, width, layout.content.top);
+    let active = layout.hits[..layout.chrome_count]
+        .iter()
+        .find_map(|&(bounds, action)| (action == Action::Select(window.active)).then_some(bounds))
+        .unwrap();
+    let close = layout
+        .controls
+        .into_iter()
+        .find_map(|(bounds, code)| (code == HTCLOSE).then_some(bounds))
+        .unwrap();
+    let grip = layout.caption_backdrop;
+    let address = layout.omnibox;
+    let address_x = (address.left + address.right) / 2;
+    let resources = PaintResources {
+        fonts: Default::default(),
+        text: RefCell::new([0; 512]),
+        buffer_dc: OnceCell::new(),
+    };
+    // Select only the contrast branch here. It still reads the actual
+    // GetSysColor values and uses the normal GDI chrome and caption painters.
+    let colors = Palette::new(&settings, true, true);
+    let samples = [
+        (
+            "caption drag grip",
+            (grip.left + grip.right) / 2,
+            4,
+            COLOR_WINDOW,
+        ),
+        (
+            "toolbar divider",
+            width / 2,
+            layout.toolbar.bottom - 1,
+            COLOR_WINDOWTEXT,
+        ),
+        (
+            "selected tab",
+            active.left + 12,
+            active.bottom - 3,
+            COLOR_HIGHLIGHT,
+        ),
+        (
+            "address outline",
+            address_x,
+            address.top + 1,
+            COLOR_HIGHLIGHT,
+        ),
+        ("address fill", address_x, address.top + 8, COLOR_WINDOW),
+        (
+            "pressed Close",
+            close.left + 1,
+            close.top + 1,
+            COLOR_HIGHLIGHT,
+        ),
+    ];
+    let (actual, expected) = unsafe {
+        let dc = CreateCompatibleDC(null_mut());
+        assert!(!dc.is_null());
+        let bitmap = CreateBitmap(width, dirty.bottom, 1, 32, null_mut());
+        let original = SelectObject(dc, bitmap);
+        assert!(!original.is_null());
+        {
+            let canvas = Canvas::new(dc, dpi, colors, &resources, dirty).unwrap();
+            let state = ChromeState {
+                window: &window,
+                site_muted_tabs: &HashSet::new(),
+                hover: None,
+                hover_level: &|_| 0,
+                private: true,
+                focus_level: 100,
+            };
+            assert!(canvas.chrome(&layout, &state, false, None));
+            canvas.caption_controls(&layout, HTCLOSE, HTCLOSE, false);
+        }
+        let actual = samples.map(|(_, x, y, _)| GetPixel(dc, x, y));
+        let expected = samples.map(|(_, _, _, index)| GetSysColor(index));
+        SelectObject(dc, original);
+        DeleteObject(bitmap);
+        DeleteDC(dc);
+        (actual, expected)
+    };
+    for ((name, _, _, _), (pixel, system_color)) in
+        samples.into_iter().zip(actual.into_iter().zip(expected))
+    {
+        assert_eq!(pixel, system_color, "{name} at 96 DPI");
+    }
 }

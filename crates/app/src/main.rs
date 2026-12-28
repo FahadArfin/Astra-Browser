@@ -71,6 +71,7 @@ struct Args {
     private: bool,
     no_first: bool,
     no_restore: bool,
+    no_address_menu_clipboard: bool,
     lazy: bool,
     lean: bool,
     compact_js: bool,
@@ -105,6 +106,7 @@ impl Args {
                 "--private" => a.private = true,
                 "--no-first-run" => a.no_first = true,
                 "--no-restore" => a.no_restore = true,
+                "--no-address-menu-clipboard" => a.no_address_menu_clipboard = true,
                 "--lazy" => a.lazy = true,
                 "--lightweight-player" => a.player = true,
                 "--webrust2-player" if !a.media_session => a.media_session = true,
@@ -173,6 +175,7 @@ enum Msg {
     Resize(u64),
     Close(u64),
     Act(u64, Action),
+    TabWheel(u64, i32),
     AccessibilitySelect(u64, u64),
     MediaKey(u64, media::Command),
     MediaKeyReady(media_keys::Request),
@@ -185,8 +188,9 @@ enum Msg {
     Edit(u64),
     Blur(u64),
     Go(u64, String),
+    CopyCleanAddress(u64, String),
     DroppedLink(u64, String),
-    VideoLink(u64, u64, engine::DocumentStamp, String),
+    LinkMenu(u64, u64, engine::DocumentStamp, engine::video_link::Command),
     AutoFloat(auto_float::Check, bool),
     UnloadChecked(Box<unload::Check>, bool, Option<i32>),
     NoticeDismiss(u64),
@@ -203,28 +207,47 @@ enum Msg {
 }
 thread_local! {static QUEUE:RefCell<VecDeque<Msg>>=const {RefCell::new(VecDeque::new())};}
 fn queue(msg: Msg) {
-    let wake = QUEUE.with(|q| {
-        let mut q = q.borrow_mut();
-        let wake = q.is_empty();
-        // A native dialog can temporarily own the pump. Coalesce replaceable
-        // UI events for the same controller, preserving navigation order.
-        if let Msg::Engine(token,e)=&msg {
-            if matches!(e,Event::Title(..)|Event::Audio(..)|Event::Icon(..)|Event::Status(..)|Event::DownloadWarning(..)){
-                let kind=std::mem::discriminant(e);
-                if let Some(index)=q.iter().rposition(|m|matches!(m,Msg::Engine(k,event) if k==token && std::mem::discriminant(event)==kind)){
-                    q.remove(index);
-                }
-            }
-        }
-        q.push_back(msg);
-        wake
-    });
+    let wake = QUEUE.with(|q| enqueue(&mut q.borrow_mut(), msg));
     if wake {
         unsafe {
             PostThreadMessageW(GetCurrentThreadId(), WM_APP + 31, 0, 0);
         }
     }
 }
+
+fn enqueue(messages: &mut VecDeque<Msg>, msg: Msg) -> bool {
+    let wake = messages.is_empty();
+    // A native dialog can temporarily own the pump. Coalesce replaceable
+    // UI events for the same controller, preserving navigation order.
+    if let Msg::Engine(token, event) = &msg {
+        if matches!(
+            event,
+            Event::Title(..)
+                | Event::Audio(..)
+                | Event::Icon(..)
+                | Event::Status(..)
+                | Event::NavigationBlocked(..)
+                | Event::DownloadWarning(..)
+        ) {
+            let kind = std::mem::discriminant(event);
+            if let Some(index) = messages.iter().rposition(|queued| {
+                matches!(queued, Msg::Engine(key, other)
+                    if key == token && std::mem::discriminant(other) == kind)
+            }) {
+                if matches!((&messages[index], event),
+                    (Msg::Engine(_, Event::DownloadWarning(_, previous)), Event::DownloadWarning(_, incoming))
+                    if previous.takes_precedence_over(*incoming))
+                {
+                    return false;
+                }
+                messages.remove(index);
+            }
+        }
+    }
+    messages.push_back(msg);
+    wake
+}
+
 type Post = Rc<dyn Fn(Box<dyn FnOnce()>)>;
 fn post() -> Post {
     Rc::new(|f| queue(Msg::Exec(f)))
@@ -290,6 +313,7 @@ struct App {
     store: Option<Store>,
     profile: profiles::Profile,
     size: Option<(i32, i32)>,
+    no_address_menu_clipboard: bool,
     running: bool,
     closing: Option<closing::Closing>,
     storage_warned: bool,
@@ -377,6 +401,7 @@ impl App {
             store,
             profile,
             size: a.size,
+            no_address_menu_clipboard: a.no_address_menu_clipboard,
             running: true,
             closing: None,
             storage_warned: false,
@@ -659,5 +684,49 @@ fn main() {
             let _ = std::mem::take(&mut *q.borrow_mut());
         });
         OleUninitialize();
+    }
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::{enqueue, Event, Msg};
+    use engine::downloads::Warning;
+    use std::collections::VecDeque;
+
+    #[test]
+    fn queued_download_warnings_keep_the_highest_priority_per_controller() {
+        for (first, second) in [
+            (Warning::Malicious, Warning::ReputationRequired),
+            (Warning::ReputationRequired, Warning::Malicious),
+        ] {
+            let mut messages = VecDeque::new();
+            assert!(enqueue(
+                &mut messages,
+                Msg::Engine(1, Event::DownloadWarning(7, first)),
+            ));
+            assert!(!enqueue(
+                &mut messages,
+                Msg::Engine(1, Event::DownloadWarning(7, second)),
+            ));
+            assert!(!enqueue(
+                &mut messages,
+                Msg::Engine(2, Event::DownloadWarning(8, Warning::PolicyBlocked)),
+            ));
+            assert!(matches!(
+                messages.pop_front(),
+                Some(Msg::Engine(
+                    1,
+                    Event::DownloadWarning(7, Warning::Malicious)
+                ))
+            ));
+            assert!(matches!(
+                messages.pop_front(),
+                Some(Msg::Engine(
+                    2,
+                    Event::DownloadWarning(8, Warning::PolicyBlocked)
+                ))
+            ));
+            assert!(messages.is_empty());
+        }
     }
 }

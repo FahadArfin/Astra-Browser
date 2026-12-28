@@ -1,4 +1,4 @@
-use std::fmt;
+use std::{borrow::Cow, fmt, fmt::Write};
 
 use serde::{
     de::{DeserializeSeed, Error, IgnoredAny, MapAccess, SeqAccess, Visitor},
@@ -12,7 +12,40 @@ pub(super) const API: &str = "https://api.betterttv.net/3/cached/emotes/global";
 const CHANNEL_API: &str = "https://api.betterttv.net/3/cached/users/twitch/";
 const YOUTUBE_CHANNEL_API: &str = "https://api.betterttv.net/3/cached/users/youtube/";
 const MAX_RECORDS: usize = 10_000;
-const MAX_ENCODED_CODE_BYTES: usize = super::MAX_CODE_BYTES * 6 + 2;
+const ID_HEX_LEN: usize = 24;
+const EMOTE_PAGE: &str = "https://betterttv.com/emotes/";
+
+pub(super) struct Emote {
+    pub(super) code: String,
+    pub(super) id: Option<EmoteId>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct EmoteId([u8; ID_HEX_LEN / 2]);
+
+impl EmoteId {
+    fn parse(text: &str) -> Option<Self> {
+        if text.len() != ID_HEX_LEN {
+            return None;
+        }
+        let mut bytes = [0; ID_HEX_LEN / 2];
+        for (byte, pair) in bytes.iter_mut().zip(text.as_bytes().as_chunks::<2>().0) {
+            let high = char::from(pair[0]).to_digit(16)? as u8;
+            let low = char::from(pair[1]).to_digit(16)? as u8;
+            *byte = (high << 4) | low;
+        }
+        Some(Self(bytes))
+    }
+
+    pub(super) fn page_url(self) -> String {
+        let mut url = String::with_capacity(EMOTE_PAGE.len() + ID_HEX_LEN);
+        url.push_str(EMOTE_PAGE);
+        for byte in self.0 {
+            let _ = write!(url, "{byte:02x}");
+        }
+        url
+    }
+}
 
 pub(super) fn channel_endpoint(input: &str) -> Option<String> {
     let id = input.strip_prefix(CHANNEL_API).unwrap_or(input);
@@ -52,25 +85,25 @@ fn valid_youtube_id(id: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
-pub(super) fn codes(response: &[u8]) -> serde_json::Result<Vec<String>> {
-    let mut codes = Vec::new();
-    read_list(response, &mut codes, MAX_RECORDS, Motion::Any)?;
-    Ok(codes)
+pub(super) fn emotes(response: &[u8]) -> serde_json::Result<Vec<Emote>> {
+    let mut emotes = Vec::new();
+    read_list(response, &mut emotes, MAX_RECORDS, Motion::Any)?;
+    Ok(emotes)
 }
 
-pub(super) fn channel_codes(response: &[u8]) -> serde_json::Result<Vec<String>> {
+pub(super) fn channel_emotes(response: &[u8]) -> serde_json::Result<Vec<Emote>> {
     read_channel(response, Scope::Both, Motion::Any)
 }
 
-pub(super) fn owned_channel_codes(response: &[u8]) -> serde_json::Result<Vec<String>> {
+pub(super) fn owned_channel_emotes(response: &[u8]) -> serde_json::Result<Vec<Emote>> {
     read_channel(response, Scope::Owned, Motion::Any)
 }
 
-pub(super) fn shared_channel_codes(response: &[u8]) -> serde_json::Result<Vec<String>> {
+pub(super) fn shared_channel_emotes(response: &[u8]) -> serde_json::Result<Vec<Emote>> {
     read_channel(response, Scope::Shared, Motion::Any)
 }
 
-pub(super) fn still_channel_codes(response: &[u8]) -> serde_json::Result<Vec<String>> {
+pub(super) fn still_channel_emotes(response: &[u8]) -> serde_json::Result<Vec<Emote>> {
     read_channel(response, Scope::Both, Motion::Still)
 }
 
@@ -86,11 +119,11 @@ enum Motion {
     Still,
 }
 
-fn read_channel(response: &[u8], scope: Scope, motion: Motion) -> serde_json::Result<Vec<String>> {
+fn read_channel(response: &[u8], scope: Scope, motion: Motion) -> serde_json::Result<Vec<Emote>> {
     let mut json = serde_json::Deserializer::from_slice(response);
-    let codes = json.deserialize_map(ChannelList { scope, motion })?;
+    let emotes = json.deserialize_map(ChannelList { scope, motion })?;
     json.end()?;
-    Ok(codes)
+    Ok(emotes)
 }
 
 #[derive(Deserialize)]
@@ -108,14 +141,14 @@ struct ChannelList {
 }
 
 impl<'de> Visitor<'de> for ChannelList {
-    type Value = Vec<String>;
+    type Value = Vec<Emote>;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("a BetterTTV channel response")
     }
 
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Vec<String>, A::Error> {
-        let mut codes = Vec::new();
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Vec<Emote>, A::Error> {
+        let mut emotes = Vec::new();
         let mut remaining = MAX_RECORDS;
         let mut seen_owned = false;
         let mut seen_shared = false;
@@ -143,8 +176,8 @@ impl<'de> Visitor<'de> for ChannelList {
                 ChannelField::Other => false,
             };
             if read_now && remaining > 0 {
-                remaining = map.next_value_seed(CodeList {
-                    codes: &mut codes,
+                remaining = map.next_value_seed(EmoteList {
+                    emotes: &mut emotes,
                     remaining,
                     motion: self.motion,
                 })?;
@@ -156,22 +189,22 @@ impl<'de> Visitor<'de> for ChannelList {
         if let Some(list) =
             deferred_shared.filter(|list| remaining > 0 && list.get().starts_with('['))
         {
-            read_list(list.get().as_bytes(), &mut codes, remaining, self.motion)
+            read_list(list.get().as_bytes(), &mut emotes, remaining, self.motion)
                 .map_err(A::Error::custom)?;
         }
-        Ok(codes)
+        Ok(emotes)
     }
 }
 
 fn read_list(
     response: &[u8],
-    codes: &mut Vec<String>,
+    emotes: &mut Vec<Emote>,
     remaining: usize,
     motion: Motion,
 ) -> serde_json::Result<usize> {
     let mut json = serde_json::Deserializer::from_slice(response);
-    let remaining = json.deserialize_seq(CodeList {
-        codes,
+    let remaining = json.deserialize_seq(EmoteList {
+        emotes,
         remaining,
         motion,
     })?;
@@ -179,13 +212,13 @@ fn read_list(
     Ok(remaining)
 }
 
-struct CodeList<'a> {
-    codes: &'a mut Vec<String>,
+struct EmoteList<'a> {
+    emotes: &'a mut Vec<Emote>,
     remaining: usize,
     motion: Motion,
 }
 
-impl<'de> DeserializeSeed<'de> for CodeList<'_> {
+impl<'de> DeserializeSeed<'de> for EmoteList<'_> {
     type Value = usize;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<usize, D::Error> {
@@ -193,7 +226,7 @@ impl<'de> DeserializeSeed<'de> for CodeList<'_> {
     }
 }
 
-impl<'de> Visitor<'de> for CodeList<'_> {
+impl<'de> Visitor<'de> for EmoteList<'_> {
     type Value = usize;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -202,12 +235,12 @@ impl<'de> Visitor<'de> for CodeList<'_> {
 
     fn visit_seq<A: SeqAccess<'de>>(mut self, mut seq: A) -> Result<usize, A::Error> {
         while self.remaining > 0 {
-            let Some(code) = seq.next_element_seed(EmoteVisitor(self.motion))? else {
+            let Some(emote) = seq.next_element_seed(EmoteVisitor(self.motion))? else {
                 return Ok(self.remaining);
             };
             self.remaining -= 1;
-            if let Some(code) = code {
-                self.codes.push(code);
+            if let Some(emote) = emote {
+                self.emotes.push(emote);
             }
         }
         while seq.next_element::<IgnoredAny>()?.is_some() {}
@@ -248,6 +281,7 @@ impl<'de> Visitor<'de> for CodeList<'_> {
 #[serde(field_identifier, rename_all = "lowercase")]
 enum EmoteField {
     Code,
+    Id,
     Animated,
     #[serde(other)]
     Other,
@@ -256,29 +290,28 @@ enum EmoteField {
 struct EmoteVisitor(Motion);
 
 impl<'de> DeserializeSeed<'de> for EmoteVisitor {
-    type Value = Option<String>;
+    type Value = Option<Emote>;
 
-    fn deserialize<D: Deserializer<'de>>(
-        self,
-        deserializer: D,
-    ) -> Result<Option<String>, D::Error> {
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Option<Emote>, D::Error> {
         deserializer.deserialize_any(self)
     }
 }
 
 impl<'de> Visitor<'de> for EmoteVisitor {
-    type Value = Option<String>;
+    type Value = Option<Emote>;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("a BetterTTV emote record")
     }
 
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Option<String>, A::Error> {
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Option<Emote>, A::Error> {
         let mut code: Option<&RawValue> = None;
+        let mut id: Option<&RawValue> = None;
         let mut still = false;
         while let Some(field) = map.next_key()? {
             match field {
                 EmoteField::Code => code = map.next_value()?,
+                EmoteField::Id => id = map.next_value()?,
                 EmoteField::Animated if matches!(self.0, Motion::Still) => {
                     still = map.next_value::<&RawValue>()?.get() == "false";
                 }
@@ -290,56 +323,93 @@ impl<'de> Visitor<'de> for EmoteVisitor {
         if matches!(self.0, Motion::Still) && !still {
             return Ok(None);
         }
-        Ok(code.and_then(read_code))
+        let Some(code) = code.and_then(|raw| bounded_text(raw, super::MAX_CODE_BYTES)) else {
+            return Ok(None);
+        };
+        let id = id
+            .and_then(|raw| bounded_text(raw, ID_HEX_LEN))
+            .and_then(|text| EmoteId::parse(&text));
+        Ok(Some(Emote {
+            code: code.into_owned(),
+            id,
+        }))
     }
 
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Option<String>, A::Error> {
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Option<Emote>, A::Error> {
         while seq.next_element::<IgnoredAny>()?.is_some() {}
         Ok(None)
     }
 
-    fn visit_bool<E>(self, _: bool) -> Result<Option<String>, E> {
+    fn visit_bool<E>(self, _: bool) -> Result<Option<Emote>, E> {
         Ok(None)
     }
 
-    fn visit_i64<E>(self, _: i64) -> Result<Option<String>, E> {
+    fn visit_i64<E>(self, _: i64) -> Result<Option<Emote>, E> {
         Ok(None)
     }
 
-    fn visit_u64<E>(self, _: u64) -> Result<Option<String>, E> {
+    fn visit_u64<E>(self, _: u64) -> Result<Option<Emote>, E> {
         Ok(None)
     }
 
-    fn visit_f64<E>(self, _: f64) -> Result<Option<String>, E> {
+    fn visit_f64<E>(self, _: f64) -> Result<Option<Emote>, E> {
         Ok(None)
     }
 
-    fn visit_str<E>(self, _: &str) -> Result<Option<String>, E> {
+    fn visit_str<E>(self, _: &str) -> Result<Option<Emote>, E> {
         Ok(None)
     }
 
-    fn visit_unit<E>(self) -> Result<Option<String>, E> {
+    fn visit_unit<E>(self) -> Result<Option<Emote>, E> {
         Ok(None)
     }
 }
 
-fn read_code(raw: &RawValue) -> Option<String> {
+fn bounded_text(raw: &RawValue, max: usize) -> Option<Cow<'_, str>> {
     let encoded = raw.get();
     // A JSON string can expand each byte into at most six encoded bytes.
-    if encoded.len() > MAX_ENCODED_CODE_BYTES {
+    if encoded.len() > max * 6 + 2 {
         return None;
     }
     let text = encoded.strip_prefix('"')?.strip_suffix('"')?;
-    if !text.contains('\\') {
-        return (!text.is_empty() && text.len() <= super::MAX_CODE_BYTES).then(|| text.to_owned());
-    }
-    let code: String = serde_json::from_str(encoded).ok()?;
-    (!code.is_empty() && code.len() <= super::MAX_CODE_BYTES).then_some(code)
+    let text = if text.contains('\\') {
+        Cow::Owned(serde_json::from_str(encoded).ok()?)
+    } else {
+        Cow::Borrowed(text)
+    };
+    (!text.is_empty() && text.len() <= max).then_some(text)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn codes(emotes: Vec<Emote>) -> Vec<String> {
+        emotes.into_iter().map(|emote| emote.code).collect()
+    }
+
+    #[test]
+    fn public_links_require_a_valid_provider_id_and_keep_code_only_results() {
+        let entries = emotes(
+            br#"[
+            {"id":"60D49F3F8ED8B373E4218DB5","code":"Valid"},
+            {"id":"\u00360d49f3f8ed8b373e4218db5","code":"Escaped"},
+            {"id":"60d49f3f8ed8b373e4218d/5","code":"Unsafe"},
+            {"id":127,"code":"Numeric"},
+            {"id":null,"code":"Null"},
+            {"code":"Missing"}
+        ]"#,
+        )
+        .unwrap();
+        const EXPECTED: &str = "https://betterttv.com/emotes/60d49f3f8ed8b373e4218db5";
+        assert_eq!(entries[0].id.unwrap().page_url(), EXPECTED);
+        assert_eq!(entries[1].id.unwrap().page_url(), EXPECTED);
+        assert!(entries[2..].iter().all(|entry| entry.id.is_none()));
+        assert_eq!(
+            codes(entries),
+            ["Valid", "Escaped", "Unsafe", "Numeric", "Null", "Missing"]
+        );
+    }
 
     #[test]
     fn twitch_lookup_accepts_ids_and_exact_cached_links() {
@@ -370,11 +440,11 @@ mod tests {
         }"#;
 
         assert_eq!(
-            still_channel_codes(response).unwrap(),
+            codes(still_channel_emotes(response).unwrap()),
             ["StillOwned", "StillShared"]
         );
         assert_eq!(
-            channel_codes(response).unwrap(),
+            codes(channel_emotes(response).unwrap()),
             [
                 "Animated",
                 "Unknown",
@@ -393,9 +463,12 @@ mod tests {
             br#"{"sharedEmotes":[{"code":"Shared"}],"channelEmotes":[{"code":"Owned"}]}"#;
 
         for response in [owned_first, shared_first] {
-            assert_eq!(channel_codes(response).unwrap(), ["Owned", "Shared"]);
-            assert_eq!(owned_channel_codes(response).unwrap(), ["Owned"]);
-            assert_eq!(shared_channel_codes(response).unwrap(), ["Shared"]);
+            assert_eq!(
+                codes(channel_emotes(response).unwrap()),
+                ["Owned", "Shared"]
+            );
+            assert_eq!(codes(owned_channel_emotes(response).unwrap()), ["Owned"]);
+            assert_eq!(codes(shared_channel_emotes(response).unwrap()), ["Shared"]);
         }
     }
 
@@ -406,9 +479,9 @@ mod tests {
             "null,".repeat(MAX_RECORDS - 1)
         );
 
-        assert!(channel_codes(response.as_bytes()).unwrap().is_empty());
+        assert!(channel_emotes(response.as_bytes()).unwrap().is_empty());
         assert_eq!(
-            shared_channel_codes(response.as_bytes()).unwrap(),
+            codes(shared_channel_emotes(response.as_bytes()).unwrap()),
             ["Shared"]
         );
     }

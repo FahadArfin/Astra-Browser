@@ -219,7 +219,11 @@ pub fn main_menu(
                 page.when("Print to &PDF…", PrintToPdf, web_page);
                 page.when("&Save page as…", SavePage, web_page);
                 page.item("Paste and &go", PasteGo);
-                page.when("Copy &clean link", CopyClean, web_page);
+                page.when(
+                    "Copy &clean link",
+                    CopyClean,
+                    active.is_some_and(|tab| navigation::storable_url(&tab.url).is_some()),
+                );
                 page.when("Open in &default browser", External, web_page);
                 page.when("&Bookmark this page", Bookmark, web_page && !private);
                 page.when("&Site information", SiteInfo, web_page);
@@ -257,6 +261,7 @@ pub fn main_menu(
                 tools.when("&Float this tab above other windows", Float, web_page);
                 tools.when("&Picture-in-picture", Pip, web_page);
                 tools.when("&Extensions", Extensions, !private);
+                tools.when("Pass&words and autofill…", PasswordManagers, !private);
                 tools.item("Free memory now", FreeMemory);
                 let address = active.map_or("", |t| t.url.as_str());
                 let player = model::player::local(address).is_some();

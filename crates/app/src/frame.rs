@@ -6,7 +6,7 @@ mod caption;
 mod drop_links;
 mod floating;
 pub(crate) mod keyboard;
-mod motion;
+pub(crate) mod motion;
 mod preview;
 mod resize;
 mod transitions;
@@ -43,7 +43,8 @@ use windows_sys::{
 const CLASS: PCWSTR = w!("AstraBrowserFrame");
 const NOTICE_CLASS: PCWSTR = w!("AstraFullscreenNotice");
 const NO_REORDER: u32 = SWP_NOZORDER | SWP_NOACTIVATE;
-const MIN_WIDTH: i32 = 360;
+// Keep the outer window narrow enough for Windows 11 Snap zones.
+const MIN_WIDTH: i32 = 330;
 const MIN_HEIGHT: i32 = 240;
 
 fn pixels(dip: i32, dpi: u32) -> i32 {
@@ -54,15 +55,16 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 
-fn label(text: &str) -> String {
-    text.chars()
-        .take(256)
-        .filter(|c| {
-            !c.is_control()
-                && !matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' |
+fn label_chars(text: &str) -> impl Iterator<Item = char> + '_ {
+    text.chars().take(256).filter(|c| {
+        !c.is_control()
+            && !matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' |
             '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-        })
-        .collect()
+    })
+}
+
+fn label(text: &str) -> String {
+    label_chars(text).collect()
 }
 
 fn page_title(tab: &Tab) -> String {
@@ -80,6 +82,36 @@ fn caption(w: &Window, private: bool) -> Vec<u16> {
     let page = w.active_tab().map_or_else(|| "New tab".into(), page_title);
     let suffix = if private { "Astra Private" } else { "Astra" };
     wide(&format!("{page} — {suffix}"))
+}
+
+fn caption_changed(before: Option<&Tab>, after: Option<&Tab>) -> bool {
+    match (before, after) {
+        (Some(before), Some(after)) => {
+            if before.title == after.title
+                && (before.url == after.url
+                    || label_chars(&after.title).any(|c| !c.is_whitespace()))
+            {
+                return false;
+            }
+            page_title(before) != page_title(after)
+        }
+        (None, None) => false,
+        _ => true,
+    }
+}
+
+// A query, fragment or path edit with the same serialized authority leaves
+// the native security cue and its tooltip unchanged. Fall back to refreshing
+// them when the address is outside this canonical subset.
+fn site_cue_changed(before: &Tab, after: &Tab) -> bool {
+    if before.failed != after.failed {
+        return true;
+    }
+    if before.url == after.url {
+        return false;
+    }
+    !crate::browser::validated_serialized_origin(&before.url)
+        .is_some_and(|origin| crate::browser::has_serialized_origin(&after.url, origin))
 }
 
 pub fn register() -> Result<(), String> {
@@ -197,6 +229,8 @@ fn initial_bounds(saved: Option<[i32; 4]>, size: Option<(i32, i32)>, floating: b
 struct Snapshot {
     window: Window,
     settings: Rc<Settings>,
+    // Project only the mute state of displayed tabs into native callbacks.
+    site_muted_tabs: HashSet<u64>,
     // Store full-list order for drag and layout invalidation. Only displayed
     // tabs need complete records in the window passed to native callbacks.
     tab_order: Rc<[TabPosition]>,
@@ -233,7 +267,7 @@ impl Snapshot {
         previous: Option<&Self>,
     ) -> Self {
         let (width, height, dpi, fullscreen) = geometry;
-        let settings = previous
+        let chrome_settings = previous
             .filter(|prev| prev.matches_settings(settings))
             .map_or_else(
                 || {
@@ -245,6 +279,8 @@ impl Snapshot {
                         compact: settings.compact,
                         mica: settings.mica,
                         tab_previews: settings.tab_previews,
+                        mode: settings.mode.clone(),
+                        lean_streaming: settings.lean_streaming,
                         shortcuts: settings.shortcuts.clone(),
                         ..Settings::default()
                     })
@@ -267,12 +303,12 @@ impl Snapshot {
         );
         let (layout, displayed_indices) = if let Some(prev) = same_order.filter(|prev| {
             prev.geometry == geometry
-                && Rc::ptr_eq(&prev.settings, &settings)
+                && Rc::ptr_eq(&prev.settings, &chrome_settings)
                 && prev.same_layout_inputs(window)
         }) {
             (prev.layout.clone(), prev.displayed_indices.clone())
         } else {
-            let layout = ui::layout(width, height, dpi, window, &settings, fullscreen);
+            let layout = ui::layout(width, height, dpi, window, &chrome_settings, fullscreen);
             let mut displayed: HashSet<_> = layout
                 .hits
                 .iter()
@@ -294,9 +330,14 @@ impl Snapshot {
                 .collect();
             (Rc::new(layout), indices)
         };
-        let tabs = displayed_indices
+        let tabs: Vec<_> = displayed_indices
             .iter()
             .map(|&i| window.tabs[i].clone())
+            .collect();
+        let site_muted_tabs = tabs
+            .iter()
+            .filter(|tab| Self::site_mutes_tab(settings, tab))
+            .map(|tab| tab.id)
             .collect();
         Self {
             window: Window {
@@ -309,12 +350,27 @@ impl Snapshot {
                 streaming_pair: window.streaming_pair,
                 bounds: None,
             },
-            settings,
+            settings: chrome_settings,
+            site_muted_tabs,
             tab_order,
             displayed_indices,
             geometry,
             layout,
         }
+    }
+
+    fn site_mutes_tab(settings: &Settings, tab: &Tab) -> bool {
+        !settings.muted_sites.is_empty()
+            && settings
+                .muted_sites
+                .contains(&model::navigation::origin(&tab.url))
+    }
+
+    fn matches_site_mutes(&self, settings: &Settings) -> bool {
+        (self.site_muted_tabs.is_empty() && settings.muted_sites.is_empty())
+            || self.window.tabs.iter().all(|tab| {
+                self.site_muted_tabs.contains(&tab.id) == Self::site_mutes_tab(settings, tab)
+            })
     }
 
     fn matches_settings(&self, settings: &Settings) -> bool {
@@ -325,6 +381,8 @@ impl Snapshot {
             && self.settings.compact == settings.compact
             && self.settings.mica == settings.mica
             && self.settings.tab_previews == settings.tab_previews
+            && self.settings.mode == settings.mode
+            && self.settings.lean_streaming == settings.lean_streaming
             && self.settings.shortcuts == settings.shortcuts
     }
 
@@ -423,10 +481,12 @@ impl Snapshot {
     fn changed_controls(&self, previous: &Self, mut redraw: impl FnMut(Action)) {
         debug_assert!(Rc::ptr_eq(&self.layout, &previous.layout));
         for (old, new) in previous.window.tabs.iter().zip(&self.window.tabs) {
-            if old != new {
+            if old != new
+                || self.site_muted_tabs.contains(&new.id)
+                    != previous.site_muted_tabs.contains(&old.id)
+            {
                 redraw(Action::Select(new.id));
-                if new.id == self.window.active && (old.url != new.url || old.failed != new.failed)
-                {
+                if new.id == self.window.active && site_cue_changed(old, new) {
                     redraw(Action::SiteInfo);
                 }
             }
@@ -512,6 +572,7 @@ impl Address {
 
 struct Host {
     edit: HWND,
+    edit_font: Cell<(u32, HFONT)>,
     private: bool,
     floating: floating::Sizing,
     view: RefCell<Option<Rc<Snapshot>>>,
@@ -525,6 +586,7 @@ struct Host {
     wheel: wheel::Wheel,
     resize: resize::Resize,
     refresh_theme: Cell<bool>,
+    backdrop_height: Cell<i32>,
     colors: Cell<(u32, u32)>,
     input_method: Cell<keyboard::InputMethod>,
     empty: Cell<bool>,
@@ -532,9 +594,46 @@ struct Host {
     show_on_activation: Cell<bool>,
     writing: Cell<bool>,
     address: Cell<Address>,
+    address_paint: Cell<ui::AddressPaintStats>,
 }
 
 impl Host {
+    unsafe fn scale_edit(&self, dpi: u32) {
+        if dpi == 0 || self.edit_font.get().0 == dpi {
+            return;
+        }
+        let font = CreateFontW(
+            -pixels(14, dpi),
+            0,
+            0,
+            0,
+            400,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET.into(),
+            0,
+            0,
+            CLEARTYPE_QUALITY.into(),
+            DEFAULT_PITCH.into(),
+            w!("Segoe UI"),
+        );
+        if font.is_null() {
+            return;
+        }
+        SendMessageW(self.edit, WM_SETFONT, font as WPARAM, 1);
+        SendMessageW(
+            self.edit,
+            EM_SETMARGINS,
+            (EC_LEFTMARGIN | EC_RIGHTMARGIN) as WPARAM,
+            0,
+        );
+        let (_, old_font) = self.edit_font.replace((dpi, font));
+        if !old_font.is_null() {
+            DeleteObject(old_font);
+        }
+    }
+
     unsafe fn dismiss_notice(&self) {
         let hwnd = self.notice.take();
         if !hwnd.is_null() {
@@ -558,9 +657,9 @@ pub struct Frame {
     pub hwnd: HWND,
     pub edit: HWND,
     pub fullscreen: bool,
+    pub(super) dislike_cache: crate::dislikes::Cache,
     before: WINDOWPLACEMENT,
     host: Rc<Host>,
-    font: HFONT,
     tooltip: HWND,
     tips: Vec<(usize, Vec<u16>)>,
     address_accessibility: accessibility::AddressEdit,
@@ -568,13 +667,18 @@ pub struct Frame {
 }
 
 impl Frame {
+    pub(super) fn address_paint_summary(&self) -> String {
+        self.host.address_paint.get().summary()
+    }
+
     pub fn new(
         w: &Window,
         s: &Settings,
         private: bool,
         size: Option<(i32, i32)>,
+        no_address_menu_clipboard: bool,
     ) -> Result<Self, String> {
-        Self::create(w, s, private, size, 0, SW_SHOW)
+        Self::create(w, s, private, size, 0, SW_SHOW, no_address_menu_clipboard)
     }
 
     pub(super) fn new_floating(
@@ -582,13 +686,22 @@ impl Frame {
         s: &Settings,
         private: bool,
         automatic: bool,
+        no_address_menu_clipboard: bool,
     ) -> Result<Self, String> {
         let show = if automatic {
             SW_SHOWNOACTIVATE
         } else {
             SW_SHOW
         };
-        Self::create(w, s, private, None, WS_EX_TOPMOST, show)
+        Self::create(
+            w,
+            s,
+            private,
+            None,
+            WS_EX_TOPMOST,
+            show,
+            no_address_menu_clipboard,
+        )
     }
 
     pub(super) fn floating_bounds(&self) -> Option<[i32; 4]> {
@@ -621,6 +734,7 @@ impl Frame {
         size: Option<(i32, i32)>,
         ex_style: WINDOW_EX_STYLE,
         show: SHOW_WINDOW_CMD,
+        no_address_menu_clipboard: bool,
     ) -> Result<Self, String> {
         unsafe {
             let floating = ex_style & WS_EX_TOPMOST != 0;
@@ -666,7 +780,20 @@ impl Frame {
                 return Err(format!("Could not create the address field. {err}"));
             }
             SendMessageW(edit, EM_SETLIMITTEXT, 65_535, 0);
-            if SetWindowSubclass(edit, Some(edit_proc), 1, 0) == 0 {
+            if SetWindowSubclass(
+                edit,
+                Some(edit_proc),
+                1,
+                usize::from(no_address_menu_clipboard),
+            ) == 0
+            {
+                if no_address_menu_clipboard {
+                    let err = io::Error::last_os_error();
+                    DestroyWindow(hwnd);
+                    return Err(format!(
+                        "Could not disable address menu clipboard access. {err}"
+                    ));
+                }
                 SendMessageW(
                     edit,
                     EM_SETCUEBANNER,
@@ -690,6 +817,7 @@ impl Frame {
             );
             let host = Rc::new(Host {
                 edit,
+                edit_font: Cell::new((0, null_mut())),
                 private,
                 floating: floating::Sizing::new(floating),
                 view: RefCell::default(),
@@ -703,6 +831,7 @@ impl Frame {
                 wheel: wheel::Wheel::default(),
                 resize: resize::Resize::default(),
                 refresh_theme: Cell::new(true),
+                backdrop_height: Cell::default(),
                 colors: Cell::default(),
                 input_method: Cell::default(),
                 empty: Cell::new(true),
@@ -710,14 +839,15 @@ impl Frame {
                 show_on_activation: Cell::default(),
                 writing: Cell::default(),
                 address: Cell::default(),
+                address_paint: Cell::default(),
             });
             HOSTS.with(|hosts| hosts.borrow_mut().insert(hwnd, host.clone()));
             let mut frame = Self {
                 hwnd,
                 edit,
                 fullscreen: false,
+                dislike_cache: crate::dislikes::Cache::default(),
                 host,
-                font: null_mut(),
                 tooltip,
                 tips: Vec::new(),
                 address_accessibility: accessibility::AddressEdit::new(edit, s),
@@ -745,7 +875,7 @@ impl Frame {
     }
 
     pub fn sync(&mut self, w: &Window, s: &Settings) -> (RECT, Option<RECT>) {
-        let previewed = self.host.resize.layout.take().is_some();
+        let previewed = self.host.resize.clear_preview();
         let old = self.host.view.borrow().clone();
         let prev = old.as_deref();
         unsafe {
@@ -784,6 +914,7 @@ impl Frame {
                     && v.geometry == geometry
                     && v.matches_settings(s)
                     && v.matches_window(w)
+                    && v.matches_site_mutes(s)
                 {
                     return (v.layout.content, v.layout.second);
                 }
@@ -805,12 +936,16 @@ impl Frame {
                 self.host.keyboard.reconcile(&view);
             }
             self.host.view.replace(Some(view.clone()));
-            if before.map(|t| (&t.title, &t.url)) != after.map(|t| (&t.title, &t.url)) {
+            let caption_height = view.layout.controls[0].0.bottom;
+            if theme_changed
+                || prev.is_none_or(|old| old.layout.controls[0].0.bottom != caption_height)
+            {
+                self.apply_backdrop(s, caption_height);
+            }
+            if caption_changed(before, after) {
                 SetWindowTextW(self.hwnd, caption(w, self.host.private).as_ptr());
             }
-            if prev.is_none_or(|v| v.geometry.2 != dpi) {
-                self.scale_edit(dpi);
-            }
+            self.host.scale_edit(dpi);
             if self.fullscreen
                 && (reactivated
                     || prev.is_none_or(|v| !v.geometry.3)
@@ -868,22 +1003,46 @@ impl Frame {
     }
 
     unsafe fn apply_theme(&self, settings: &Settings) {
-        let backdrop = if settings.mica {
-            DWMSBT_MAINWINDOW
-        } else {
-            DWMSBT_NONE
-        };
-        for (key, value) in [
-            (DWMWA_USE_IMMERSIVE_DARK_MODE, i32::from(ui::dark(settings))),
-            (DWMWA_SYSTEMBACKDROP_TYPE, backdrop),
-        ] {
-            // Older Windows builds can reject newer attributes. Native
-            // non-client controls remain intact with the platform defaults.
-            DwmSetWindowAttribute(self.hwnd, key as u32, (&value as *const i32).cast(), 4);
-        }
+        let dark = i32::from(ui::dark(settings));
+        DwmSetWindowAttribute(
+            self.hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+            std::ptr::from_ref(&dark).cast(),
+            size_of::<i32>() as u32,
+        );
         self.apply_window_corners();
         self.host.colors.set(ui::address_colors(settings));
         InvalidateRect(self.edit, null(), 1);
+    }
+
+    unsafe fn apply_backdrop(&self, settings: &Settings, caption_height: i32) {
+        let set_backdrop = |kind: DWM_SYSTEMBACKDROP_TYPE| {
+            DwmSetWindowAttribute(
+                self.hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE as u32,
+                std::ptr::from_ref(&kind).cast(),
+                size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
+            ) >= 0
+        };
+        // Expose the backing material only after both DWM calls succeed.
+        // Windows supplies its own material fallback when transparency is disabled.
+        let margins = MARGINS {
+            cyTopHeight: caption_height,
+            ..Default::default()
+        };
+        if settings.mica
+            && caption_height > 0
+            && !ui::high_contrast()
+            && set_backdrop(DWMSBT_MAINWINDOW)
+            && DwmExtendFrameIntoClientArea(self.hwnd, &margins) >= 0
+        {
+            self.host.backdrop_height.set(caption_height);
+        } else {
+            set_backdrop(DWMSBT_NONE);
+            if self.host.backdrop_height.replace(0) != 0 {
+                DwmExtendFrameIntoClientArea(self.hwnd, &MARGINS::default());
+            }
+        }
     }
 
     unsafe fn apply_window_corners(&self) {
@@ -900,38 +1059,6 @@ impl Frame {
             std::ptr::from_ref(&preference).cast(),
             size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
         );
-    }
-
-    unsafe fn scale_edit(&mut self, dpi: u32) {
-        let font = CreateFontW(
-            -pixels(14, dpi),
-            0,
-            0,
-            0,
-            400,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET.into(),
-            0,
-            0,
-            CLEARTYPE_QUALITY.into(),
-            DEFAULT_PITCH.into(),
-            w!("Segoe UI"),
-        );
-        if !font.is_null() {
-            SendMessageW(self.edit, WM_SETFONT, font as WPARAM, 1);
-            SendMessageW(
-                self.edit,
-                EM_SETMARGINS,
-                (EC_LEFTMARGIN | EC_RIGHTMARGIN) as WPARAM,
-                0,
-            );
-            if !self.font.is_null() {
-                DeleteObject(self.font);
-            }
-            self.font = font;
-        }
     }
 
     pub fn keyboard(&self, key: u16, shift: bool, repeated: bool) -> keyboard::Result {
@@ -1095,8 +1222,9 @@ impl Drop for Frame {
             drop(self.link_drop.take());
             // Windows tears down the owned tooltip and child EDIT first.
             DestroyWindow(self.hwnd);
-            if !self.font.is_null() {
-                DeleteObject(self.font);
+            let (_, font) = self.host.edit_font.replace((0, null_mut()));
+            if !font.is_null() {
+                DeleteObject(font);
             }
         }
     }
@@ -1121,14 +1249,32 @@ unsafe extern "system" fn edit_proc(
     wp: WPARAM,
     lp: LPARAM,
     id: usize,
-    _: usize,
+    reference_data: usize,
 ) -> LRESULT {
-    if msg == WM_CONTEXTMENU
-        && wp as HWND == hwnd
-        && host(GetParent(hwnd)).is_some_and(|state| !state.input_method.get().active())
-        && crate::spelling::context_menu(hwnd, lp, window_text)
-    {
-        return 0;
+    let address_menu_clipboard = reference_data == 0;
+    if msg == WM_CONTEXTMENU && (wp as HWND == hwnd || !address_menu_clipboard) {
+        let window = host(GetParent(hwnd)).and_then(|state| {
+            if state.input_method.get().active() {
+                return None;
+            }
+            let view = state.view.borrow();
+            view.as_ref().map(|view| view.window.id)
+        });
+        if let Some(wid) = window {
+            use crate::spelling::AddressMenu;
+            match crate::spelling::context_menu(hwnd, lp, window_text, address_menu_clipboard) {
+                Some(AddressMenu::CopyClean(url)) => queue(Msg::CopyCleanAddress(wid, url)),
+                Some(AddressMenu::PasteGo) => queue(Msg::Act(wid, Action::PasteGo)),
+                Some(AddressMenu::Handled) => {}
+                // The default EDIT popup can query clipboard formats on its own.
+                None if !address_menu_clipboard => {}
+                None => return DefSubclassProc(hwnd, msg, wp, lp),
+            }
+            return 0;
+        }
+        if !address_menu_clipboard {
+            return 0;
+        }
     }
     if msg == WM_NCDESTROY {
         RemoveWindowSubclass(hwnd, Some(edit_proc), id);
@@ -1174,8 +1320,14 @@ unsafe extern "system" fn edit_proc(
         GetClientRect(hwnd, &mut r);
         r.left += pixels(2, GetDpiForWindow(hwnd));
         let (fg, bg) = state.colors.get();
-        let channel = |shift: u32| (((fg >> shift & 255) * 3 + (bg >> shift & 255)) / 4) << shift;
-        SetTextColor(dc, channel(0) | channel(8) | channel(16));
+        let hint = if ui::high_contrast() {
+            fg
+        } else {
+            let channel =
+                |shift: u32| (((fg >> shift & 255) * 3 + (bg >> shift & 255)) / 4) << shift;
+            channel(0) | channel(8) | channel(16)
+        };
+        SetTextColor(dc, hint);
         SetBkMode(dc, TRANSPARENT as i32);
         SelectObject(dc, SendMessageW(hwnd, WM_GETFONT, 0, 0) as HFONT);
         for hint in [
@@ -1245,7 +1397,7 @@ impl Frame {
         if dc.is_null() {
             return;
         }
-        let old = SelectObject(dc, self.font);
+        let old = SelectObject(dc, self.host.edit_font.get().1);
         let pad = pixels(18, dpi);
         let max_width = (bounds.right - bounds.left - pad * 4).clamp(1, pixels(600, dpi).max(1));
         let mut text = Vec::new();
@@ -1325,6 +1477,10 @@ unsafe extern "system" fn notice_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     match msg {
         WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
         WM_ERASEBKGND => return 1,
+        WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED | WM_DWMCOMPOSITIONCHANGED => {
+            motion::apply_popup_preference(hwnd);
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
         WM_PAINT => {
             let text = window_text(hwnd);
             let font = SendMessageW(state.edit, WM_GETFONT, 0, 0);
@@ -1980,6 +2136,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 dpi,
                 &view.window,
                 &view.settings,
+                &view.site_muted_tabs,
                 hover,
                 |action| {
                     state
@@ -1987,6 +2144,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                         .hover_level(action, hover == Some(action), now)
                 },
                 state.private,
+                state.backdrop_height.get(),
                 focused,
                 state.transitions.focus_level(focused, now),
                 state.caption_hover.get(),
@@ -1998,6 +2156,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     .with(Cell::get)
                     .filter(|m| m.destination == hwnd)
                     .map(|m| m.rect),
+                &state.address_paint,
             );
         }
         WM_CTLCOLOREDIT if lp as HWND == state.edit => {
@@ -2039,6 +2198,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_DPICHANGED if lp != 0 => {
             state.resize.request(wid, true);
             let r = *(lp as *const RECT);
+            // The native move/size loop can defer app sync until the drag ends.
+            // Update the EDIT font before WM_SIZE lays out its new bounds.
+            state.scale_edit((wp & 0xffff) as u32);
             SetWindowPos(
                 hwnd,
                 null_mut(),
@@ -2052,24 +2214,28 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         WM_MOVE => state.resize.request(wid, true),
         WM_SIZE => {
-            resize();
             if wp == SIZE_MINIMIZED as usize {
+                resize();
                 // A minimize can interrupt a modal drag before WM_EXITSIZEMOVE.
                 // Restore through normal app sync with the current visible panes.
                 state.transitions.clear(hwnd, layout);
                 state.resize.end(hwnd, wid);
             } else {
                 drop(interim);
-                state.resize.update(hwnd, state.edit, &view);
+                state.resize.size(hwnd, state.edit, &view);
             }
         }
         WM_DISPLAYCHANGE => {
+            state.resize.display_changed();
             state.transitions.invalidate_preferences(hwnd, layout);
             resize();
         }
         WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED | WM_DWMCOMPOSITIONCHANGED => {
             if msg == WM_SETTINGCHANGE {
                 state.wheel.invalidate_routing();
+            }
+            if msg == WM_DWMCOMPOSITIONCHANGED {
+                state.resize.display_changed();
             }
             state.transitions.invalidate_preferences(hwnd, layout);
             state.refresh_theme.set(true);
@@ -2276,7 +2442,7 @@ mod tests {
         );
         assert_eq!(
             fit([i32::MAX, i32::MAX, 0, -10], work, 144, false),
-            [-540, 560, 540, 360]
+            [-495, 560, 495, 360]
         );
         assert_eq!(
             fit([i32::MIN, i32::MIN, i32::MAX, i32::MAX], work, 144, false),
@@ -2499,6 +2665,53 @@ mod tests {
     }
 
     #[test]
+    fn cursor_rewrites_refresh_the_address_without_repainting_the_site_cue() {
+        let mut session = model::Session::default();
+        session.new_window("https://feed.test:8443/articles?cursor=1".into());
+        let mut window = session.windows.remove(0);
+        window.tabs[0].title = "Feed".into();
+        let settings = Settings::default();
+        let geometry = (1280, 820, 96, false);
+        let before = Snapshot::new(&window, &settings, geometry, None);
+        window.tabs[0].url = "https://feed.test:8443/articles?cursor=2".into();
+        let after = Snapshot::new(&window, &settings, geometry, Some(&before));
+        let old_tab = before.window.active_tab();
+        let new_tab = after.window.active_tab();
+        assert!(!caption_changed(old_tab, new_tab));
+        assert!(Address::Following.should_refresh(false, old_tab, new_tab));
+        let new_tab = new_tab.unwrap();
+        assert_eq!(new_tab.url, window.tabs[0].url);
+        let mut controls = Vec::new();
+        after.changed_controls(&before, |action| controls.push(action));
+        assert_eq!(controls, [Action::Select(window.active)]);
+
+        let mut changed = new_tab.clone();
+        changed.failed = true;
+        assert!(site_cue_changed(new_tab, &changed));
+        changed.failed = false;
+        changed.url = "https://feed.test:84430/articles?cursor=2".into();
+        assert!(site_cue_changed(new_tab, &changed));
+        changed.url = "https://feed.test:8443@other.test/articles".into();
+        assert!(site_cue_changed(new_tab, &changed));
+    }
+
+    #[test]
+    fn caption_compares_rendered_title_and_falls_back_to_the_current_origin() {
+        let before = Tab {
+            title: "\u{202e}".into(),
+            url: "https://feed.test/articles?cursor=1".into(),
+            ..Tab::default()
+        };
+        let mut after = before.clone();
+        after.url = "https://feed.test/articles?cursor=2".into();
+        assert!(!caption_changed(Some(&before), Some(&after)));
+        after.url = "https://other.test/articles?cursor=2".into();
+        assert!(caption_changed(Some(&before), Some(&after)));
+        after.title = "Latest articles".into();
+        assert!(caption_changed(Some(&before), Some(&after)));
+    }
+
+    #[test]
     fn layout_reuse_respects_loading_split_and_native_page_transitions() {
         let mut session = model::Session::default();
         let wid = session.new_window("https://example.org/".into());
@@ -2581,6 +2794,28 @@ mod tests {
             tooltip_text(Action::NewTab, &updated).as_deref(),
             Some("New tab  (Ctrl+B)")
         );
+    }
+
+    #[test]
+    fn frame_snapshot_refreshes_native_painter_preferences() {
+        let mut session = model::Session::default();
+        session.new_window(String::new());
+        let window = &session.windows[0];
+        let mut settings = Settings::default();
+        let geometry = (800, 600, 96, false);
+        let balanced = Snapshot::new(window, &settings, geometry, None);
+
+        settings.mode = "Performance".into();
+        assert!(!balanced.matches_settings(&settings));
+        let performance = Snapshot::new(window, &settings, geometry, Some(&balanced));
+        assert_eq!(performance.settings.mode, "Performance");
+        assert!(!performance.settings.lean_streaming);
+
+        settings.lean_streaming = true;
+        assert!(!performance.matches_settings(&settings));
+        let lean = Snapshot::new(window, &settings, geometry, Some(&performance));
+        assert_eq!(lean.settings.mode, "Performance");
+        assert!(lean.settings.lean_streaming);
     }
 
     #[test]

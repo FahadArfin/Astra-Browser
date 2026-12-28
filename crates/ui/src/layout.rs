@@ -14,6 +14,8 @@ pub struct Layout {
     /// Windows non-client hit codes share their bounds with the painted buttons.
     pub controls: [(RECT, u32); 3],
     drag: RECT,
+    /// Unoccupied title-band area available for the system backdrop.
+    pub(crate) caption_backdrop: RECT,
     pub(crate) toolbar: RECT,
     pub(crate) omnibox: RECT,
     pub(crate) chrome_count: usize,
@@ -151,6 +153,7 @@ impl Layout {
             last = tab.group;
         }
         self.add(rect(x, top, x + button, bottom), Action::NewTab);
+        self.caption_backdrop = rect((x + button).min(end), 0, end, self.drag.bottom);
     }
 
     fn vertical(&mut self, tabs: &[&Tab], w: &Window, s: &Settings, dpi: u32, height: i32) {
@@ -327,6 +330,12 @@ pub fn layout(
         let tabs = w.visible();
         if s.vertical {
             l.vertical(&tabs, w, s, dpi, height);
+            l.caption_backdrop = rect(
+                left.max(drag_from).min(controls_left),
+                0,
+                controls_left,
+                row,
+            );
         } else {
             l.horizontal(&tabs, w, s, dpi, controls_left - d(4));
         }
@@ -411,7 +420,19 @@ mod tests {
     #[test]
     fn integrated_controls_leave_a_drag_target_and_never_cover_browser_controls() {
         for dpi in [96, 120, 144, 192] {
-            for width in [344, 360, 424, 440, 600, 670, 920, 1280] {
+            // Allow for the native resize insets of a 330 by 240 outer frame.
+            let sizes = [
+                (312, 232),
+                (344, 580),
+                (360, 580),
+                (424, 580),
+                (440, 580),
+                (600, 580),
+                (670, 580),
+                (920, 580),
+                (1280, 580),
+            ];
+            for (width, height) in sizes {
                 for vertical in [false, true] {
                     for compact in [false, true] {
                         let s = Settings {
@@ -420,7 +441,7 @@ mod tests {
                             ..Default::default()
                         };
                         let w = window(100);
-                        let l = layout(px(width, dpi), px(580, dpi), dpi, &w, &s, false);
+                        let l = layout(px(width, dpi), px(height, dpi), dpi, &w, &s, false);
                         let y = px(20, dpi);
                         for (r, code) in l.controls {
                             assert_eq!(l.frame_hit((r.left + r.right) / 2, y), code);
@@ -440,6 +461,16 @@ mod tests {
                             longest = longest.max(span);
                         }
                         assert!(longest >= px(22, dpi));
+                        let backdrop = l.caption_backdrop;
+                        assert!(backdrop.right - backdrop.left >= px(22, dpi));
+                        assert!(backdrop.left >= l.drag.left && backdrop.right <= l.drag.right);
+                        assert!(backdrop.top >= l.drag.top && backdrop.bottom <= l.drag.bottom);
+                        assert!(l.hits.iter().all(|(r, _)| {
+                            r.right <= backdrop.left
+                                || r.left >= backdrop.right
+                                || r.top >= backdrop.bottom
+                                || r.bottom <= backdrop.top
+                        }));
                         assert!(l.address.right - l.address.left >= px(50, dpi));
                         hit_center(&l, Action::NewTab);
                         hit_center(&l, Action::Menu);
@@ -450,6 +481,7 @@ mod tests {
             }
         }
         let full = layout(1080, 720, 96, &window(1), &Settings::default(), true);
+        assert_eq!(full.caption_backdrop.bottom, full.caption_backdrop.top);
         assert_eq!(full.frame_hit(1070, 20), HTCLIENT);
         assert_eq!(full.frame_hit(500, 20), HTCLIENT);
     }

@@ -1,7 +1,9 @@
 //! On-demand WebView2 rendering and decoding diagnostics. No media is loaded or played.
 
+use crate::DocumentStamp;
 use serde_json::{json, Value};
 use std::{
+    borrow::Cow,
     cell::{Cell, RefCell},
     ptr::null_mut,
     rc::Rc,
@@ -405,11 +407,12 @@ fn append_estimate(text: &mut String, label: &str, row: &Value) {
 
 type Callback = Box<dyn FnOnce(String)>;
 
-/// Only static, shell-owned checks run in isolated top-level contexts. Share
+/// Only shell-owned checks run in isolated top-level contexts. Share
 /// the STA budget and watchdog across all on-demand media capability checks.
 pub(crate) struct Probe {
     pub world: &'static str,
-    pub expression: &'static str,
+    pub expression: Cow<'static, str>,
+    pub document: Option<DocumentStamp>,
     pub report: fn(&Value) -> String,
     pub failed: &'static str,
     pub timeout: &'static str,
@@ -446,7 +449,8 @@ pub fn inspect(core: &ICoreWebView2, cb: impl FnOnce(String) + 'static) {
         core,
         Probe {
             world: "AstraDecodingCheck",
-            expression: PROBE,
+            expression: PROBE.into(),
+            document: None,
             report,
             failed: FAILED,
             timeout: TIMEOUT,
@@ -493,6 +497,14 @@ impl Check {
     }
 
     fn call(self: &Rc<Self>, method: PCWSTR, parameters: Value, next: fn(&Rc<Self>, Value)) {
+        if self
+            .probe
+            .document
+            .as_ref()
+            .is_some_and(|document| !document.is_current())
+        {
+            return self.finish("The selected page changed. Open media controls again.".into());
+        }
         let weak = Rc::downgrade(self);
         let completed =
             CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |status, body| {
@@ -543,7 +555,7 @@ impl Check {
         self.call(
             w!("Runtime.evaluate"),
             json!({
-                "contextId": context, "expression": self.probe.expression,
+                "contextId": context, "expression": self.probe.expression.as_ref(),
                 "awaitPromise": true, "returnByValue": true, "silent": true,
                 "userGesture": false, "timeout": 4000
             }),

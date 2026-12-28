@@ -185,13 +185,18 @@ pub fn resolve_for_settings(input: &str, settings: &crate::Settings) -> Result<S
     }
 }
 
-fn tracking_parameter(field: &str) -> bool {
+fn tracking_parameter(field: &str, url: &Url) -> bool {
     let key = field.split('=').next().unwrap_or_default();
     let Some((decoded, _)) = url::form_urlencoded::parse(key.as_bytes()).next() else {
         return false;
     };
     let name = decoded.to_ascii_lowercase();
     name.starts_with("utm_")
+        || (name == "si"
+            && matches!(
+                crate::player::from_site(url.as_str()),
+                Some(crate::player::Target::YouTube(_))
+            ))
         || matches!(
             name.as_str(),
             "fbclid"
@@ -211,16 +216,17 @@ fn tracking_parameter(field: &str) -> bool {
         )
 }
 
-/// Preserve query order, duplicates, bare flags, escaping and fragments.
+/// Copy an eligible HTTP(S) URL with known trackers removed. Preserve query
+/// order, duplicates, bare flags, escaping and fragments.
 /// Never run this on an actual navigation or persisted session.
 pub fn clean(url: &str) -> String {
-    let Some(mut parsed) = web_url(url) else {
+    let Some(mut parsed) = storable_url(url) else {
         return String::new();
     };
     if let Some(query) = parsed.query() {
         let kept = query
             .split('&')
-            .filter(|p| !tracking_parameter(p))
+            .filter(|p| !tracking_parameter(p, &parsed))
             .collect::<Vec<_>>();
         let query = (!kept.is_empty()).then(|| kept.join("&"));
         parsed.set_query(query.as_deref());
@@ -730,6 +736,27 @@ mod tests {
             clean("https://example.org/?ref=abc"),
             "https://example.org/?ref=abc"
         );
+    }
+
+    #[test]
+    fn clean_removes_youtube_share_tracking_without_changing_playback_options() {
+        assert_eq!(
+            clean("https://www.youtube.com/watch?v=8aGhZQkoFbQ&%73i=fixture&t=4&list=PL42#part"),
+            "https://www.youtube.com/watch?v=8aGhZQkoFbQ&t=4&list=PL42#part"
+        );
+        assert_eq!(
+            clean("https://youtu.be/8aGhZQkoFbQ?si=fixture&t=4"),
+            "https://youtu.be/8aGhZQkoFbQ?t=4"
+        );
+        assert_eq!(
+            clean("https://www.youtube.com.example.org/watch?v=8aGhZQkoFbQ&si=value"),
+            "https://www.youtube.com.example.org/watch?v=8aGhZQkoFbQ&si=value"
+        );
+    }
+
+    #[test]
+    fn clean_rejects_signed_links() {
+        assert!(clean("https://example.org/download?signature=fixture&utm_source=ads").is_empty());
     }
 
     fn tab(url: &str) -> Tab {

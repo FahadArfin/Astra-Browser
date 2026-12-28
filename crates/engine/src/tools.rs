@@ -1,11 +1,13 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::Value;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2, ICoreWebView2Environment15, ICoreWebView2_16, ICoreWebView2_2, ICoreWebView2_25,
@@ -28,6 +30,10 @@ use windows::Win32::Foundation::{
 use windows::Win32::System::Com::{IStream, STREAM_SEEK_SET};
 use windows::Win32::System::Variant::VariantTimeToSystemTime;
 use windows::Win32::UI::Shell::SHCreateMemStream;
+use windows_sys::Win32::Security::Cryptography::{
+    CertCreateCertificateContext, CertFreeCertificateContext, CertGetCertificateContextProperty,
+    CERT_SHA256_HASH_PROP_ID, X509_ASN_ENCODING,
+};
 
 mod previews;
 pub use previews::{preview_player_route, tab_thumbnail, thumbnail};
@@ -403,13 +409,10 @@ fn read_connection(
 
 fn describe_certificate(origin: &str, result: Option<&Value>) -> String {
     let mut description = crate::security::connection_status(origin, result);
-    let Some(certificate) = result
+    let certificate = result
         .and_then(|event| event.pointer("/visibleSecurityState/certificateSecurityState"))
-        .filter(|cert| cert.as_object().is_some_and(|fields| !fields.is_empty()))
-    else {
-        description.push_str("\n\nWebView2 did not report certificate details for this page.");
-        return description;
-    };
+        .unwrap_or(&Value::Null);
+    let status_length = description.len();
     for (label, field) in [
         ("Subject", "subjectName"),
         ("Issuer", "issuer"),
@@ -443,7 +446,51 @@ fn describe_certificate(origin: &str, result: Option<&Value>) -> String {
             description.push_str(&format!("\n{label}: {time}"));
         }
     }
+    if let Some(fingerprint) = leaf_fingerprint(certificate) {
+        description.push_str("\nSHA-256 fingerprint: ");
+        description.push_str(&fingerprint);
+    }
+    if description.len() == status_length {
+        description.push_str("\n\nWebView2 did not report certificate details for this page.");
+    }
     description
+}
+
+fn leaf_fingerprint(certificate: &Value) -> Option<String> {
+    // WebView2 reports the DER chain as Base64, with the server leaf first.
+    // Use a temporary certificate context solely to read its fingerprint.
+    let leaf = certificate.pointer("/certificate/0")?.as_str()?;
+    if leaf.is_empty() || leaf.len() > 128 * 1024 {
+        return None;
+    }
+    let der = STANDARD.decode(leaf).ok()?;
+    let context =
+        unsafe { CertCreateCertificateContext(X509_ASN_ENCODING, der.as_ptr(), der.len() as u32) };
+    if context.is_null() {
+        return None;
+    }
+
+    let mut digest = [0u8; 32];
+    let mut length = digest.len() as u32;
+    let success = unsafe {
+        let success = CertGetCertificateContextProperty(
+            context,
+            CERT_SHA256_HASH_PROP_ID,
+            digest.as_mut_ptr().cast(),
+            &mut length,
+        );
+        CertFreeCertificateContext(context);
+        success
+    };
+    if success == 0 || length != digest.len() as u32 {
+        return None;
+    }
+
+    let mut fingerprint = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(fingerprint, "{byte:02X}");
+    }
+    Some(fingerprint)
 }
 
 fn format_utc(unix_seconds: f64) -> Option<String> {
@@ -520,5 +567,22 @@ mod certificate_tests {
         let unavailable = describe_certificate(source, None);
         assert!(unavailable.contains("Connection security is unknown"));
         assert!(unavailable.contains("did not report certificate details"));
+    }
+
+    #[test]
+    fn unusable_certificate_data_does_not_display_a_fingerprint() {
+        for chain in [
+            serde_json::json!([]),
+            serde_json::json!(["%%%"]),
+            serde_json::json!(["YWJj"]),
+            serde_json::json!(["A".repeat(128 * 1024 + 4)]),
+        ] {
+            let event = serde_json::json!({"visibleSecurityState": {
+                "certificateSecurityState": {"certificate": chain}
+            }});
+            let details = describe_certificate("https://example.org", Some(&event));
+            assert!(details.contains("did not report certificate details"));
+            assert!(!details.contains("SHA-256 fingerprint"));
+        }
     }
 }

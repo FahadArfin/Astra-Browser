@@ -1,11 +1,11 @@
 //! A per-video, read-only lookup against the public Return YouTube Dislike API.
 use super::App;
-use serde::Deserialize;
+mod provider;
+
 use std::{
     cell::RefCell,
-    ffi::c_void,
     mem::size_of,
-    ptr::{null, null_mut, NonNull},
+    ptr::null_mut,
     sync::mpsc::{self, Receiver, TryRecvError},
     thread,
     time::{Duration, Instant},
@@ -15,8 +15,7 @@ use url::Url;
 use windows_sys::{
     core::w,
     Win32::{
-        Foundation::{GetLastError, HWND},
-        Networking::WinHttp::*,
+        Foundation::HWND,
         UI::Controls::{
             TaskDialogIndirect, TASKDIALOGCONFIG, TASKDIALOG_BUTTON, TDCBF_CLOSE_BUTTON,
             TDF_ALLOW_DIALOG_CANCELLATION, TDF_POSITION_RELATIVE_TO_WINDOW,
@@ -27,18 +26,11 @@ use windows_sys::{
 
 const TITLE: &str = "Return YouTube Dislike";
 const PROJECT: &str = "https://www.returnyoutubedislike.com/";
-const SMALL_BODY: usize = 512;
-const MAX_BODY: usize = 8 * 1024;
-const REQUEST_BUDGET: Duration = Duration::from_secs(15);
-const RATE_LIMIT_BACKOFF: Duration = Duration::from_secs(60);
+const CACHE_SIZE: usize = 4;
 const ESTIMATE_LIFETIME: Duration = Duration::from_secs(120);
 const NO_ESTIMATE_LIFETIME: Duration = Duration::from_secs(30);
 const START_FAILED: &str = "Astra could not start the dislike lookup.";
-const BAD_RESPONSE: &str = "Return YouTube Dislike sent an invalid response.";
-const TIMED_OUT: &str = "The dislike lookup timed out. Try again later.";
 const NO_ESTIMATE: &str = "Return YouTube Dislike has no estimate for this video.";
-const SERVICE_UNAVAILABLE: &str =
-    "Return YouTube Dislike is temporarily unavailable. Try again later.";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct VideoId([u8; 11]);
@@ -143,7 +135,7 @@ type Reply = Result<EstimateOutcome, Failure>;
 
 enum PendingResult {
     Request(Receiver<Reply>),
-    Cached(EstimateOutcome),
+    Cached(CachedEstimate),
 }
 
 struct Pending {
@@ -154,36 +146,64 @@ struct Pending {
 }
 
 #[derive(Clone, Copy)]
-struct RecentLookup {
-    owner: HWND,
-    window: u64,
+struct CachedEstimate {
     video: VideoId,
     outcome: EstimateOutcome,
     recorded: Instant,
+}
+
+impl CachedEstimate {
+    fn is_fresh(self, now: Instant) -> bool {
+        let lifetime = match self.outcome {
+            EstimateOutcome::Available(_) => ESTIMATE_LIFETIME,
+            EstimateOutcome::NoEstimate => NO_ESTIMATE_LIFETIME,
+        };
+        now.saturating_duration_since(self.recorded) < lifetime
+    }
+}
+
+// Each Frame owns its cache. It allocates only after receiving a provider result
+// and drops the entries when its window closes, including in private browsing.
+#[derive(Default)]
+pub(super) struct Cache(RefCell<Vec<CachedEstimate>>);
+
+impl Cache {
+    fn find(&self, video: VideoId, now: Instant) -> Option<CachedEstimate> {
+        let mut entries = self.0.borrow_mut();
+        entries.retain(|entry| entry.is_fresh(now));
+        entries.iter().copied().find(|entry| entry.video == video)
+    }
+
+    fn remember(&mut self, video: VideoId, outcome: EstimateOutcome, now: Instant) {
+        let entries = self.0.get_mut();
+        entries.retain(|entry| entry.video != video && entry.is_fresh(now));
+        if entries.capacity() == 0 {
+            entries.reserve_exact(CACHE_SIZE);
+        }
+        if entries.len() == CACHE_SIZE {
+            entries.remove(0);
+        }
+        entries.push(CachedEstimate {
+            video,
+            outcome,
+            recorded: now,
+        });
+    }
 }
 
 struct Lookup {
     confirming: bool,
     pending: Option<Pending>,
     retry_at: Option<Instant>,
-    recent: Option<RecentLookup>,
 }
 
 thread_local! {
     static LOOKUP: RefCell<Lookup> = const {
-        RefCell::new(Lookup { confirming: false, pending: None, retry_at: None, recent: None })
+        RefCell::new(Lookup { confirming: false, pending: None, retry_at: None })
     };
 }
 
-pub(super) fn open(owner: HWND, window: u64, url: &str) {
-    let Some(video) = video_id(url) else {
-        dialog::info(
-            owner,
-            TITLE,
-            "Open a YouTube video to look up its estimated dislikes.",
-        );
-        return;
-    };
+pub(super) fn open(owner: HWND, window: u64, video: VideoId, cache: &Cache) {
     let should_confirm = LOOKUP.with(|lookup| {
         let mut lookup = lookup.borrow_mut();
         if let Some(pending) = &lookup.pending {
@@ -200,30 +220,20 @@ pub(super) fn open(owner: HWND, window: u64, url: &str) {
         if lookup.confirming {
             return Err("A dislike lookup is waiting for confirmation.".into());
         }
-        if lookup.recent.is_some_and(|recent| {
-            let lifetime = match recent.outcome {
-                EstimateOutcome::Available(_) => ESTIMATE_LIFETIME,
-                EstimateOutcome::NoEstimate => NO_ESTIMATE_LIFETIME,
-            };
-            recent.recorded.elapsed() >= lifetime
-        }) {
-            lookup.recent = None;
-        }
-        // Reuse the last known result only within its requesting window.
-        if let Some(recent) = lookup.recent.filter(|recent| {
-            recent.window == window && recent.owner == owner && recent.video == video
-        }) {
+        let now = Instant::now();
+        if let Some(estimate) = cache.find(video, now) {
             lookup.pending = Some(Pending {
                 owner,
                 window,
                 video,
-                result: PendingResult::Cached(recent.outcome),
+                result: PendingResult::Cached(estimate),
             });
             return Ok(false);
         }
         if let Some(remaining) = lookup
             .retry_at
-            .and_then(|deadline| deadline.checked_duration_since(Instant::now()))
+            .and_then(|deadline| deadline.checked_duration_since(now))
+            .filter(|remaining| !remaining.is_zero())
         {
             return Err(retry_message(remaining));
         }
@@ -256,7 +266,7 @@ pub(super) fn open(owner: HWND, window: u64, url: &str) {
     if thread::Builder::new()
         .name("dislike-lookup".into())
         .spawn(move || {
-            let _ = sender.send(fetch(video));
+            let _ = sender.send(provider::fetch(video));
         })
         .is_err()
     {
@@ -277,8 +287,10 @@ impl App {
     pub(super) fn poll_dislike_lookup(&mut self) {
         let completed = LOOKUP.with(|lookup| {
             let mut lookup = lookup.borrow_mut();
-            let (reply, from_cache) = match &lookup.pending.as_ref()?.result {
-                PendingResult::Cached(outcome) => (Ok(*outcome), true),
+            let (reply, cached_age) = match &lookup.pending.as_ref()?.result {
+                PendingResult::Cached(estimate) => {
+                    (Ok(estimate.outcome), Some(estimate.recorded.elapsed()))
+                }
                 PendingResult::Request(result) => {
                     let reply = match result.try_recv() {
                         Ok(reply) => reply,
@@ -287,37 +299,33 @@ impl App {
                             Err("The dislike lookup stopped unexpectedly.".into())
                         }
                     };
-                    (reply, false)
+                    (reply, None)
                 }
             };
             if let Err(Failure::RetryAfter(delay)) = &reply {
                 lookup.retry_at = Instant::now().checked_add(*delay);
             }
-            Some((lookup.pending.take()?, reply, from_cache))
+            Some((lookup.pending.take()?, reply, cached_age))
         });
-        let Some((request, reply, from_cache)) = completed else {
+        let Some((request, reply, cached_age)) = completed else {
             return;
         };
-        if self.closing.is_some()
-            || self
-                .frames
-                .get(&request.window)
-                .is_none_or(|frame| frame.hwnd != request.owner)
-        {
+        if self.closing.is_some() {
             return;
         }
-        if let (false, Ok(outcome)) = (from_cache, &reply) {
-            LOOKUP.with(|lookup| {
-                lookup.borrow_mut().recent = Some(RecentLookup {
-                    owner: request.owner,
-                    window: request.window,
-                    video: request.video,
-                    outcome: *outcome,
-                    recorded: Instant::now(),
-                });
-            });
+        let Some(frame) = self
+            .frames
+            .get_mut(&request.window)
+            .filter(|frame| frame.hwnd == request.owner)
+        else {
+            return;
+        };
+        if let (None, Ok(outcome)) = (cached_age, &reply) {
+            frame
+                .dislike_cache
+                .remember(request.video, *outcome, Instant::now());
         }
-        if !show_result(request.owner, request.video.as_str(), reply, from_cache) {
+        if !show_result(request.owner, request.video.as_str(), reply, cached_age) {
             return;
         }
 
@@ -344,16 +352,12 @@ fn wide(value: &str) -> Vec<u16> {
 }
 
 // Only an explicit visit action opens the project page.
-fn show_result(owner: HWND, video: &str, reply: Reply, from_cache: bool) -> bool {
+fn show_result(owner: HWND, video: &str, reply: Reply, cached_age: Option<Duration>) -> bool {
     let counts = match reply {
         Ok(EstimateOutcome::Available(counts)) => counts,
         Ok(EstimateOutcome::NoEstimate) => {
-            let message = if from_cache {
-                "A recent lookup in this window found no estimate for this video."
-            } else {
-                NO_ESTIMATE
-            };
-            dialog::info(owner, TITLE, message);
+            let detail = estimate_detail(video, cached_age);
+            dialog::info(owner, TITLE, &format!("{NO_ESTIMATE}\n\n{detail}"));
             return false;
         }
         Err(Failure::Unavailable(message)) => {
@@ -366,10 +370,8 @@ fn show_result(owner: HWND, video: &str, reply: Reply, from_cache: bool) -> bool
         }
     };
     let heading = format!("{} estimated dislikes", grouped_count(counts.dislikes));
-    let mut detail = format!("YouTube video {video}\nEstimate provided by Return YouTube Dislike.");
-    if from_cache {
-        detail.push_str("\nFrom a recent lookup in this window.");
-    }
+    let mut detail = estimate_detail(video, cached_age);
+    detail.push_str("\nCounts are estimates from Return YouTube Dislike.");
     if let Some(likes) = counts.likes {
         detail.push_str(&format!(
             "\nLikes reported by the service · {}",
@@ -412,6 +414,20 @@ fn show_result(owner: HWND, video: &str, reply: Reply, from_cache: bool) -> bool
     }
 }
 
+fn estimate_detail(video: &str, cached_age: Option<Duration>) -> String {
+    let mut detail = format!("YouTube video {video}");
+    if let Some(age) = cached_age {
+        let seconds = age.as_secs();
+        let timing = match seconds {
+            0 => "less than a second ago".into(),
+            1 => "1 second ago".into(),
+            _ => format!("{seconds} seconds ago"),
+        };
+        detail.push_str(&format!("\nResponse fetched for this window {timing}."));
+    }
+    detail
+}
+
 fn grouped_count(count: u64) -> String {
     let digits = count.to_string();
     let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
@@ -429,240 +445,69 @@ fn retry_message(remaining: Duration) -> String {
     format!("Return YouTube Dislike requests are paused. Try again in {seconds} seconds.")
 }
 
-struct Handle(NonNull<c_void>);
-
-impl Handle {
-    fn new(raw: *mut c_void) -> Result<Self, &'static str> {
-        NonNull::new(raw).map(Self).ok_or_else(network_error)
-    }
-
-    fn raw(&self) -> *mut c_void {
-        self.0.as_ptr()
-    }
-
-    fn set_option(&self, option: u32, value: u32) -> Result<(), &'static str> {
-        let value_ptr = (&value as *const u32).cast();
-        if unsafe { WinHttpSetOption(self.raw(), option, value_ptr, size_of::<u32>() as u32) } == 0
-        {
-            return Err(START_FAILED);
-        }
-        Ok(())
-    }
-}
-
-impl Drop for Handle {
-    fn drop(&mut self) {
-        unsafe { WinHttpCloseHandle(self.raw()) };
-    }
-}
-
-fn network_error() -> &'static str {
-    match unsafe { GetLastError() } {
-        ERROR_WINHTTP_TIMEOUT => TIMED_OUT,
-        ERROR_WINHTTP_SECURE_FAILURE => {
-            "Could not verify the secure connection to Return YouTube Dislike."
-        }
-        _ => "Could not reach Return YouTube Dislike. Check your connection and try again.",
-    }
-}
-
-fn fetch(video: VideoId) -> Reply {
-    let video = video.as_str();
-    let started = Instant::now();
-    let target = wide(&format!("/votes?videoId={video}"));
-    let types = [w!("application/json"), null()];
-    let session = Handle::new(unsafe {
-        WinHttpOpen(
-            w!("Astra"),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            null(),
-            null(),
-            0,
-        )
-    })?;
-    if unsafe { WinHttpSetTimeouts(session.raw(), 3_000, 4_000, 4_000, 5_000) } == 0 {
-        return Err(network_error().into());
-    }
-    session.set_option(WINHTTP_OPTION_CONNECT_RETRIES, 1)?;
-    session.set_option(
-        WINHTTP_OPTION_DISABLE_PROXY_AUTH_SCHEMES,
-        WINHTTP_PROXY_DISABLE_SCHEME_BASIC
-            | WINHTTP_PROXY_DISABLE_SCHEME_DIGEST
-            | WINHTTP_PROXY_DISABLE_SCHEME_NTLM
-            | WINHTTP_PROXY_DISABLE_SCHEME_KERBEROS
-            | WINHTTP_PROXY_DISABLE_SCHEME_NEGOTIATE,
-    )?;
-    let connection = Handle::new(unsafe {
-        WinHttpConnect(
-            session.raw(),
-            w!("returnyoutubedislikeapi.com"),
-            INTERNET_DEFAULT_HTTPS_PORT,
-            0,
-        )
-    })?;
-    let request = Handle::new(unsafe {
-        WinHttpOpenRequest(
-            connection.raw(),
-            w!("GET"),
-            target.as_ptr(),
-            null(),
-            null(),
-            types.as_ptr(),
-            WINHTTP_FLAG_SECURE,
-        )
-    })?;
-    request.set_option(
-        WINHTTP_OPTION_DISABLE_FEATURE,
-        WINHTTP_DISABLE_AUTHENTICATION
-            | WINHTTP_DISABLE_COOKIES
-            | WINHTTP_DISABLE_REDIRECTS
-            | WINHTTP_DISABLE_KEEP_ALIVE,
-    )?;
-    request.set_option(
-        WINHTTP_OPTION_AUTOLOGON_POLICY,
-        WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH,
-    )?;
-    request.set_option(WINHTTP_OPTION_MAX_RESPONSE_HEADER_SIZE, 16 * 1024)?;
-
-    if started.elapsed() >= REQUEST_BUDGET {
-        return Err(TIMED_OUT.into());
-    }
-    if unsafe { WinHttpSendRequest(request.raw(), null(), 0, null(), 0, 0, 0) } == 0 {
-        return Err(network_error().into());
-    }
-    if started.elapsed() >= REQUEST_BUDGET {
-        return Err(TIMED_OUT.into());
-    }
-    if unsafe { WinHttpReceiveResponse(request.raw(), null_mut()) } == 0 {
-        return Err(network_error().into());
-    }
-    if started.elapsed() >= REQUEST_BUDGET {
-        return Err(TIMED_OUT.into());
-    }
-    match status_code(&request)? {
-        200 => read_estimate(&request, video, started),
-        204 | 404 | 410 => Ok(EstimateOutcome::NoEstimate),
-        429 => Err(Failure::RetryAfter(
-            retry_delay(&request)
-                .unwrap_or_default()
-                .max(RATE_LIMIT_BACKOFF),
-        )),
-        503 => Err(retry_delay(&request).map_or(SERVICE_UNAVAILABLE.into(), Failure::RetryAfter)),
-        500..=502 | 504..=599 => Err(SERVICE_UNAVAILABLE.into()),
-        _ => Err("Return YouTube Dislike could not complete the lookup. Try again later.".into()),
-    }
-}
-
-fn status_code(request: &Handle) -> Result<u32, &'static str> {
-    let mut code = 0u32;
-    let mut size = size_of::<u32>() as u32;
-    if unsafe {
-        WinHttpQueryHeaders(
-            request.raw(),
-            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            null(),
-            (&mut code as *mut u32).cast(),
-            &mut size,
-            null_mut(),
-        )
-    } == 0
-    {
-        return Err(BAD_RESPONSE);
-    }
-    Ok(code)
-}
-
-fn retry_delay(request: &Handle) -> Option<Duration> {
-    let mut seconds = 0u32;
-    let mut size = size_of::<u32>() as u32;
-    let supplied = unsafe {
-        WinHttpQueryHeaders(
-            request.raw(),
-            WINHTTP_QUERY_RETRY_AFTER | WINHTTP_QUERY_FLAG_NUMBER,
-            null(),
-            (&mut seconds as *mut u32).cast(),
-            &mut size,
-            null_mut(),
-        )
-    } != 0;
-    (supplied && seconds > 0).then_some(Duration::from_secs(u64::from(seconds)))
-}
-
-#[derive(Deserialize)]
-struct Estimate<'a> {
-    id: &'a str,
-    dislikes: Option<u64>,
-    likes: Option<u64>,
-    deleted: bool,
-}
-
-fn read_estimate(request: &Handle, video: &str, started: Instant) -> Reply {
-    let mut small = [0; SMALL_BODY + 1];
-    let length = read_body(request, &mut small, 0, started)?;
-    if length <= SMALL_BODY {
-        return parse_estimate(&small[..length], video);
-    }
-
-    // The extra byte distinguishes a body at the limit from a truncated one.
-    let mut body = vec![0; MAX_BODY + 1];
-    body[..length].copy_from_slice(&small);
-    let length = read_body(request, &mut body, length, started)?;
-    if length > MAX_BODY {
-        return Err(BAD_RESPONSE.into());
-    }
-    parse_estimate(&body[..length], video)
-}
-
-fn read_body(
-    request: &Handle,
-    body: &mut [u8],
-    mut length: usize,
-    started: Instant,
-) -> Result<usize, &'static str> {
-    while length < body.len() {
-        if started.elapsed() >= REQUEST_BUDGET {
-            return Err(TIMED_OUT);
-        }
-        let mut read = 0;
-        if unsafe {
-            WinHttpReadData(
-                request.raw(),
-                body[length..].as_mut_ptr().cast(),
-                (body.len() - length) as u32,
-                &mut read,
-            )
-        } == 0
-        {
-            return Err(network_error());
-        }
-        if started.elapsed() >= REQUEST_BUDGET {
-            return Err(TIMED_OUT);
-        }
-        if read == 0 {
-            break;
-        }
-        length += read as usize;
-    }
-    Ok(length)
-}
-
-fn parse_estimate(body: &[u8], video: &str) -> Reply {
-    let estimate: Estimate<'_> = serde_json::from_slice(body).map_err(|_| BAD_RESPONSE)?;
-    if estimate.id != video {
-        return Err(BAD_RESPONSE.into());
-    }
-    if estimate.deleted {
-        return Ok(EstimateOutcome::NoEstimate);
-    }
-    Ok(EstimateOutcome::Available(Counts {
-        dislikes: estimate.dislikes.ok_or(BAD_RESPONSE)?,
-        likes: estimate.likes,
-    }))
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{parse_estimate, video_id, Counts, EstimateOutcome};
+    use super::*;
+
+    fn video(number: u8) -> VideoId {
+        VideoId::parse(&format!("video{number:06}")).unwrap()
+    }
+
+    fn estimate() -> EstimateOutcome {
+        EstimateOutcome::Available(Counts {
+            dislikes: 4,
+            likes: Some(16),
+        })
+    }
+
+    #[test]
+    fn alternating_videos_reuse_results_only_in_the_requesting_window() {
+        let mut first_window = Cache::default();
+        let second_window = Cache::default();
+        let now = Instant::now();
+        first_window.remember(video(1), estimate(), now);
+        first_window.remember(video(2), EstimateOutcome::NoEstimate, now);
+
+        let later = now + Duration::from_secs(10);
+        let saved = first_window.find(video(1), later).unwrap();
+        assert!(matches!(saved.outcome, EstimateOutcome::Available(_)));
+        assert_eq!(saved.recorded, now);
+        assert!(matches!(
+            first_window.find(video(2), later).unwrap().outcome,
+            EstimateOutcome::NoEstimate
+        ));
+        assert!(second_window.find(video(1), later).is_none());
+        assert!(second_window.find(video(2), later).is_none());
+
+        assert!(first_window
+            .find(video(2), now + NO_ESTIMATE_LIFETIME)
+            .is_none());
+        assert!(first_window
+            .find(video(1), now + NO_ESTIMATE_LIFETIME)
+            .is_some());
+        assert!(first_window
+            .find(video(1), now + ESTIMATE_LIFETIME)
+            .is_none());
+    }
+
+    #[test]
+    fn full_windows_evict_the_oldest_estimate_and_replace_the_same_video() {
+        let mut cache = Cache::default();
+        let now = Instant::now();
+        for number in 0..CACHE_SIZE as u8 {
+            cache.remember(video(number), estimate(), now);
+        }
+        cache.remember(video(0), EstimateOutcome::NoEstimate, now);
+        cache.remember(video(CACHE_SIZE as u8), estimate(), now);
+
+        assert!(matches!(
+            cache.find(video(0), now).unwrap().outcome,
+            EstimateOutcome::NoEstimate
+        ));
+        assert!(cache.find(video(1), now).is_none());
+        assert!(cache.find(video(CACHE_SIZE as u8), now).is_some());
+        assert_eq!(cache.0.borrow().len(), CACHE_SIZE);
+    }
 
     #[test]
     fn estimates_show_a_rounded_dislike_share_for_known_votes() {
@@ -683,17 +528,5 @@ mod tests {
         assert!(video_id(&local) == video_id(&watch));
         assert!(video_id(&format!("{local}?v={id}")).is_none());
         assert!(video_id(&format!("{}twitch/monstercat", model::player::ROOT)).is_none());
-    }
-
-    #[test]
-    fn estimates_reject_mismatched_ids_and_handle_deleted_records() {
-        let body = br#"{"id":"8aGhZQkoFbQ","deleted":true}"#;
-        assert!(matches!(
-            parse_estimate(body, "8aGhZQkoFbQ"),
-            Ok(EstimateOutcome::NoEstimate)
-        ));
-        assert!(parse_estimate(body, "dQw4w9WgXcQ").is_err());
-        let incomplete = br#"{"id":"8aGhZQkoFbQ","deleted":false}"#;
-        assert!(parse_estimate(incomplete, "8aGhZQkoFbQ").is_err());
     }
 }

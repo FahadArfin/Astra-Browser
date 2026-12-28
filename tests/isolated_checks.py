@@ -1,7 +1,8 @@
 """Run short Astra checks in individual, non-input Windows desktops.
 
 The parent owns a kill-on-close job per script. The child confirms its assigned
-desktop before importing the tests. Only the named local fixtures are accepted.
+desktop before importing the tests. Only named fixtures are accepted. The public TLS, download and installed
+browser cases require an explicit case selection.
 """
 
 import argparse
@@ -54,9 +55,32 @@ CHECKS = {
     "secure_navigation_live": [],
     "video_link_live": [],
     "address_ops_live": ["--search-only"],
+    "spellcheck_live": ["--spellcheck-only"],
     "reclaim_guards": [],
     "transfers": [],
     "auto_float": [],
+    "adaptive_stream_live": [],
+    "composition_resize_live": [],
+    "download_continuity": ["--test-download-continuity", "--timeout", "7"],
+    "frame_dpi_live": ["--dpi-only"],
+    "frame_effects_live": [],
+    "gpu_memory": [],
+    "gpu_memory_direct2d": ["--require-direct2d"],
+    "hdr_playback": [],
+    "ime_live": [],
+    "media_controls": [],
+    "native_tools": [],
+    "network_activity_live": [],
+    "origin_security_live": [],
+    "origin_security_public": ["--public-https"],
+    "passkeys_live": ["--passkeys-only"],
+    "permissions_live": [],
+    "renderer_sandbox_live": [],
+    "roundtrip_chrome": ["--source-browser", "chrome", "--timeout", "12", "--observe-seconds", "3"],
+    "roundtrip_edge": ["--source-browser", "edge", "--timeout", "12", "--observe-seconds", "3"],
+    "scroll_gpu_live": [],
+    "security_updates_live": [],
+    "smartscreen_live": [],
 }
 
 
@@ -84,7 +108,18 @@ def check_desktop():
 def child(options, case):
     check_desktop()
     os.chdir(ROOT)
-    name = "media_session_live" if case in ("media_session_keys", "media_session_astra") else case
+    name = {
+        "download_continuity": "transfers",
+        "media_session_keys": "media_session_live",
+        "media_session_astra": "media_session_live",
+        "origin_security_public": "origin_security_live",
+        "frame_dpi_live": "frame_effects_live",
+        "gpu_memory_direct2d": "gpu_memory",
+        "passkeys_live": "native_tools",
+        "roundtrip_chrome": "roundtrip",
+        "roundtrip_edge": "roundtrip",
+        "spellcheck_live": "address_ops_live",
+    }.get(case, case)
     script = HERE / f"{name}.py"
     sys.argv = [str(script), "--exe", str(options.exe), "--out", str(options.out / case), *CHECKS[case]]
     with (options.out / f"{case}.log").open("x", encoding="utf-8") as log:

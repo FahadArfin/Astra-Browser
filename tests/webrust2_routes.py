@@ -1,11 +1,12 @@
 r"""Verify Astra's standalone WebRust2 CLI routes on a private Windows desktop.
 
     python -B tests/webrust2_routes.py --engine mse --exe 'C:\Astra\astra.exe'
-    python -B tests/webrust2_routes.py --engine mse --exe 'C:\Astra\astra.exe' --usage-title
+    python -B tests/webrust2_routes.py --engine mse --exe 'C:\Astra\astra.exe' --usage-title --playback
     python -B tests/webrust2_routes.py --engine gecko --exe 'C:\Astra\astra.exe' --url $silentPublicVideo
 
 Stage the matching WebRust2 bundle beside the trusted Astra build. The default
-MSE workload uses a silent, resource-free loopback document. Gecko requires a
+MSE workload uses a resource-free loopback document. Optional playback adds a
+silent synthetic video generated with local FFmpeg. Gecko requires a
 direct public YouTube or Twitch URL. Choose a silent clip because the Astra
 route supplies only the URL and the Gecko launcher permits autoplay.
 """
@@ -57,17 +58,97 @@ CAPABILITY_TYPES = {
 CAPABILITY_KEYS = {"original_page", "media_source", "source_buffer", "media_source_object_url"} | {
     f"{prefix}_{codec}" for prefix in ("mse", "html") for codec in CAPABILITY_TYPES
 }
+PLAYBACK_KEYS = {"avc_appended", "avc_playing", "avc_frames_advanced"}
+PLAYBACK_BYTES = 256 * 1024
+PLAYBACK_SCRIPT = """
+    report.avc_appended = report.avc_playing = report.avc_frames_advanced = false;
+    const once = (target, event) => new Promise(resolve => {
+        target.addEventListener(event, resolve, { once: true });
+    });
+    async function playFixture() {
+        const response = await fetch(location.pathname.replace(/page$/, "clip"));
+        if (!response.ok) return;
+        const clip = await response.arrayBuffer();
+        const source = new MediaSource();
+        const opened = once(source, "sourceopen");
+        video.muted = true;
+        const url = URL.createObjectURL(source);
+        video.src = url;
+        try {
+            await opened;
+            const buffer = source.addSourceBuffer('video/mp4; codecs="avc1.42C01E"');
+            const updated = once(buffer, "updateend");
+            const failed = once(buffer, "error");
+            buffer.appendBuffer(clip);
+            await Promise.race([updated, failed.then(() => { throw new Error(); })]);
+            report.avc_appended = buffer.buffered.length > 0 && buffer.buffered.end(0) >= 1;
+            if (!report.avc_appended) return;
+            source.endOfStream();
+            await video.play();
+            report.avc_playing = video.videoWidth === 160 && video.videoHeight === 90
+                && !video.paused && !video.error;
+            const rendered = () => {
+                const quality = video.getVideoPlaybackQuality();
+                return quality.totalVideoFrames - quality.droppedVideoFrames;
+            };
+            const startTime = video.currentTime;
+            const startFrames = rendered();
+            while (!video.ended && !video.error) {
+                await new Promise(resolve => setTimeout(resolve, 50));
+                if (video.currentTime - startTime >= 0.25 && rendered() - startFrames >= 2) {
+                    report.avc_frames_advanced = true;
+                    return;
+                }
+            }
+        } finally {
+            video.pause();
+            URL.revokeObjectURL(url);
+        }
+    }
+    let playbackTimer;
+    try {
+        await Promise.race([playFixture(), new Promise(resolve => {
+            playbackTimer = setTimeout(resolve, 3500);
+        })]);
+    } catch (_) {
+        // The report identifies how far playback got.
+    } finally {
+        clearTimeout(playbackTimer);
+    }
+"""
 
 
 class RouteFailure(RuntimeError):
     """A launch check failed. Messages contain only test-defined text."""
 
 
+def playback_clip(explicit_ffmpeg):
+    from playback import ffmpeg_path
+
+    ffmpeg = explicit_ffmpeg or ffmpeg_path()
+    if ffmpeg is None or not ffmpeg.is_file():
+        raise RouteFailure("Playback requires an existing FFmpeg executable")
+    result = subprocess.run([
+        str(ffmpeg.resolve()), "-hide_banner", "-loglevel", "error", "-nostdin",
+        "-filter_threads", "1", "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=12",
+        "-t", "1.5", "-an", "-c:v", "libx264", "-preset", "ultrafast",
+        "-profile:v", "baseline", "-level:v", "3.0", "-pix_fmt", "yuv420p",
+        "-threads:v", "1", "-g", "12", "-sc_threshold", "0", "-bf", "0",
+        "-movflags", "+empty_moov+default_base_moof+frag_keyframe+skip_trailer",
+        "-fs", str(PLAYBACK_BYTES), "-f", "mp4", "pipe:1",
+    ], capture_output=True, timeout=4, creationflags=subprocess.CREATE_NO_WINDOW)
+    if result.returncode or not 0 < len(result.stdout) <= PLAYBACK_BYTES:
+        raise RouteFailure("FFmpeg did not produce the bounded fragmented AVC fixture")
+    return result.stdout
+
+
 @contextmanager
-def loopback_fixture():
+def loopback_fixture(clip=None):
     nonce = secrets.token_hex(24)
     page_path = f"/{nonce}/page"
     report_path = f"/{nonce}/report"
+    clip_path = f"/{nonce}/clip"
+    expected_keys = CAPABILITY_KEYS | PLAYBACK_KEYS if clip is not None else CAPABILITY_KEYS
     requested = Event()
     results = Queue(maxsize=1)
     page = f"""<!doctype html>
@@ -75,7 +156,7 @@ def loopback_fixture():
 <h1 id="fixture">Astra WebRust2 route fixture</h1>
 <video muted preload="none" width="320" height="180"></video>
 <script nonce="{nonce}">
-addEventListener("load", () => {{
+addEventListener("load", async () => {{
     const video = document.querySelector("video");
     const report = {{
         original_page: location.href === location.origin + {json.dumps(page_path)}
@@ -98,6 +179,7 @@ addEventListener("load", () => {{
         report["mse_" + codec] = report.media_source && MediaSource.isTypeSupported(mime);
         report["html_" + codec] = Boolean(video.canPlayType(mime));
     }}
+    {PLAYBACK_SCRIPT if clip is not None else ""}
     fetch({json.dumps(report_path)}, {{
         method: "POST",
         headers: {{ "Content-Type": "application/json" }},
@@ -114,22 +196,26 @@ addEventListener("load", () => {{
         def log_message(self, *_):
             pass
 
-        def reply(self, status, body=b""):
+        def reply(self, status, body=b"", content_type="text/html; charset=utf-8"):
             self.send_response(status)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             if body:
-                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Type", content_type)
                 self.send_header(
                     "Content-Security-Policy",
                     f"default-src 'none'; script-src 'nonce-{nonce}'; connect-src 'self'; "
-                    "base-uri 'none'; frame-ancestors 'none'",
+                    "media-src blob:; base-uri 'none'; frame-ancestors 'none'",
                 )
             self.end_headers()
             if body:
                 self.wfile.write(body)
 
         def do_GET(self):
+            if (self.headers.get("Host") == address and self.path == clip_path
+                    and clip is not None and requested.is_set()):
+                self.reply(200, clip, "video/mp4")
+                return
             if self.headers.get("Host") != address or self.path != page_path:
                 self.reply(404)
                 return
@@ -146,7 +232,7 @@ addEventListener("load", () => {{
                 if not 0 < length <= 2048 or self.headers.get_content_type() != "application/json":
                     raise ValueError
                 report = json.loads(self.rfile.read(length))
-                if (not isinstance(report, dict) or report.keys() != CAPABILITY_KEYS
+                if (not isinstance(report, dict) or report.keys() != expected_keys
                         or not all(type(value) is bool for value in report.values())):
                     raise ValueError
                 results.put_nowait(report)
@@ -229,6 +315,34 @@ def foreground_frame(job, engine):
     if engine == "gecko":
         return hwnd if job.api.class_name(hwnd) == "MozillaWindowClass" else None
     return hwnd if job.owned_title(hwnd) == SERVO_TITLE else None
+
+
+def verify_servo_policies(job, hwnd, report):
+    pid = job.api.pid(hwnd)
+    if not pid or pid not in set(job.pids()):
+        raise RouteFailure("Servo disappeared before the launch policy check")
+    handle = job.api.open_process(0x0400, False, pid)  # PROCESS_QUERY_INFORMATION
+    if not handle:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        query = runner.define(ctypes.WinDLL("kernel32", use_last_error=True),
+                              "GetProcessMitigationPolicy",
+                              [w.HANDLE, ctypes.c_int, ctypes.POINTER(w.DWORD), ctypes.c_size_t])
+        flags = {}
+        for key, kind in (("image_load", 10), ("child_process", 13)):
+            value = w.DWORD()
+            if not query(handle, kind, ctypes.byref(value), ctypes.sizeof(value)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            flags[key] = value.value
+        if pid != job.api.pid(hwnd) or pid not in set(job.pids()):
+            raise RouteFailure("Servo process changed during the policy check")
+        report["active_policy_flags"] = flags
+        if flags["image_load"] & 7 != 7:
+            raise RouteFailure("A required image protection was absent from the live Servo process")
+        if flags["child_process"] & 5 != 1:
+            raise RouteFailure("Servo did not inherit the requested child restriction")
+    finally:
+        job.api.close(handle)
 
 
 def sample_job(job, provenance, exe, host, window_image, engine, hwnd):
@@ -334,6 +448,8 @@ def observe(job, exe, host, window_image, engine, reports, env, timeout, report,
                         "media_source_object_url", "mse_h264", "mse_aac", "mse_vp8", "mse_opus")
             if not all(report["fixture"][key] for key in required):
                 raise RouteFailure("The browser did not confirm the original page and required MSE capabilities")
+            if not all(report["fixture"].get(key, True) for key in PLAYBACK_KEYS):
+                raise RouteFailure("The browser did not append and play advancing AVC frames through MSE")
         else:
             if not runner.wait_for(lambda: firefox_profile_active(env), 2):
                 raise RouteFailure("Firefox did not open a dedicated profile in the disposable environment")
@@ -341,6 +457,8 @@ def observe(job, exe, host, window_image, engine, reports, env, timeout, report,
         for _ in range(2):
             sample_job(job, provenance, exe, host, window_image, engine, hwnd)
             time.sleep(0.15)
+        if engine == "mse":
+            verify_servo_policies(job, hwnd, report)
         report["foreground_engine"] = window_image.name
         report["no_known_chromium_in_sampled_job"] = True
         if usage_title:
@@ -386,6 +504,8 @@ def main():
     parser.add_argument("--url", help="Gecko only. Supply a silent public YouTube or Twitch media URL.")
     parser.add_argument("--timeout", type=float, default=18, help="seconds for the window and local JavaScript")
     parser.add_argument("--usage-title", action="store_true", help="MSE only. Verify F8 usage readings and title restoration.")
+    parser.add_argument("--playback", action="store_true", help="MSE only. Append and play synthetic AVC.")
+    parser.add_argument("--ffmpeg", type=Path, help="Local FFmpeg executable for --playback.")
     args = parser.parse_args()
     if sys.platform != "win32" or ctypes.sizeof(w.HANDLE) != 8:
         parser.error("use 64-bit Python on Windows")
@@ -399,6 +519,10 @@ def main():
         parser.error("MSE uses its own silent loopback fixture")
     if args.usage_title and args.engine != "mse":
         parser.error("--usage-title requires the MSE loopback fixture")
+    if args.playback and args.engine != "mse":
+        parser.error("--playback requires the MSE loopback fixture")
+    if args.ffmpeg is not None and not args.playback:
+        parser.error("--ffmpeg requires --playback")
 
     report = {"engine": args.engine, "desktop": "private_non_input", "status": "incomplete"}
     try:
@@ -406,7 +530,8 @@ def main():
         report["astra_sha256"] = file_hash(exe)
         host = checked_host(exe, args.engine, report)
         window_image = checked_firefox(report) if args.engine == "gecko" else host
-        fixture = nullcontext((args.url, None)) if args.engine == "gecko" else loopback_fixture()
+        clip = playback_clip(args.ffmpeg) if args.playback else None
+        fixture = nullcontext((args.url, None)) if args.engine == "gecko" else loopback_fixture(clip)
         with fixture as (url, reports):
             run_on_desktop(lambda desktop: run(
                 exe, host, window_image, args.engine, url, reports, args.timeout, report, desktop,

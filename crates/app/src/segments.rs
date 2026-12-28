@@ -44,12 +44,10 @@ const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SEGMENTS: usize = 128;
 const DEADLINE: usize = 1;
 const LOOKUP_DONE: u32 = WM_APP + 1;
-const SEEK_DONE: u32 = WM_APP + 2;
 const STATUS: i32 = 101;
 const SEGMENTS: i32 = 102;
 const SKIP_CURRENT: i32 = 103;
-const NO_CURRENT_SEGMENT: LPARAM = 4;
-const CURRENT_JUMP_ROW: LPARAM = 5;
+const UNDO_JUMP: i32 = 104;
 // DWLP_USER follows the dialog result and procedure pointers.
 const DIALOG_STATE: i32 = 2 * size_of::<isize>() as i32;
 static LOOKUP_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -319,6 +317,52 @@ fn timestamp(seconds: f64) -> String {
 enum JumpTarget {
     Selected(Segment),
     Current,
+    Undo(ResumePoint),
+}
+
+#[derive(Clone, Copy, Deserialize, serde::Serialize)]
+struct ResumePoint {
+    position: f64,
+    duration: f64,
+}
+
+impl ResumePoint {
+    fn is_valid(&self) -> bool {
+        self.duration.is_finite()
+            && self.duration > 0.0
+            && (0.0..=self.duration).contains(&self.position)
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(tag = "result", rename_all = "snake_case")]
+enum SeekOutcome {
+    #[default]
+    Unavailable,
+    PageChanged,
+    TimingMismatch,
+    OutsideSegment,
+    AlreadyThere,
+    Jumped {
+        row: Option<usize>,
+        undo: Option<ResumePoint>,
+    },
+    Restored,
+}
+
+fn seek_outcome(body: &str, target: JumpTarget, segment_count: usize) -> SeekOutcome {
+    let outcome = serde_json::from_str(body).unwrap_or_default();
+    match (&outcome, target) {
+        (SeekOutcome::Jumped { row: None, .. }, JumpTarget::Selected(_)) => outcome,
+        (SeekOutcome::Jumped { row: Some(row), .. }, JumpTarget::Current)
+            if *row < segment_count =>
+        {
+            outcome
+        }
+        (SeekOutcome::Restored, JumpTarget::Undo(_)) => outcome,
+        (SeekOutcome::Jumped { .. } | SeekOutcome::Restored, _) => SeekOutcome::Unavailable,
+        _ => outcome,
+    }
 }
 
 fn seek(
@@ -336,14 +380,16 @@ fn seek(
     else {
         return;
     };
-    let timings: Vec<_> = match target {
-        JumpTarget::Selected(segment) => vec![segment.timing()],
-        JumpTarget::Current => state.segments.iter().map(Segment::timing).collect(),
-    };
     if !document.is_current() || current_video(core).as_ref() != Some(video) {
-        unsafe { PostMessageW(hwnd, SEEK_DONE, token, 2) };
+        complete_seek(hwnd, token, SeekOutcome::PageChanged);
         return;
     }
+    let segment_count = state.segments.len();
+    let (timings, undo) = match target {
+        JumpTarget::Selected(segment) => (vec![segment.timing()], None),
+        JumpTarget::Current => (state.segments.iter().map(Segment::timing).collect(), None),
+        JumpTarget::Undo(point) => (Vec::new(), Some(point)),
+    };
     // The dynamic inputs are a validated video ID, a supported route and timestamps.
     // Recheck the page and player in the same script that performs the seek.
     let Ok(args) = serde_json::to_string(&(
@@ -351,14 +397,20 @@ fn seek(
         video.page,
         matches!(target, JumpTarget::Current),
         timings,
+        undo,
     )) else {
-        unsafe { PostMessageW(hwnd, SEEK_DONE, token, 0) };
+        complete_seek(hwnd, token, SeekOutcome::Unavailable);
         return;
     };
     let script = HSTRING::from(format!("({SEEK_SCRIPT})(...{args})"));
     let callback = ExecuteScriptCompletedHandler::create(Box::new(move |status, body| {
-        let outcome = status.ok().and_then(|_| body.parse::<LPARAM>().ok());
-        unsafe { PostMessageW(hwnd, SEEK_DONE, token, outcome.unwrap_or_default()) };
+        let outcome = status
+            .ok()
+            .map(|_| seek_outcome(&body, target, segment_count))
+            .unwrap_or_default();
+        queue(Msg::Exec(Box::new(move || {
+            complete_seek(hwnd, token, outcome)
+        })));
         Ok(())
     }));
     let result = if video.page == VideoPage::Lightweight {
@@ -367,65 +419,11 @@ fn seek(
         unsafe { core.ExecuteScript(&script, &callback) }
     };
     if result.is_err() {
-        unsafe { PostMessageW(hwnd, SEEK_DONE, token, 0) };
+        complete_seek(hwnd, token, SeekOutcome::Unavailable);
     }
 }
 
-const SEEK_SCRIPT: &str = r#"(id, page, current, timings) => {
-    const allowed = ['https://youtube.com', 'https://www.youtube.com'];
-    const lightweight = page === 'lightweight';
-    // The native frame dispatcher verifies the exact embed URL and its Astra
-    // parent. Reject a top-level execution if the frame route is unavailable.
-    if ((window !== window.top) !== lightweight || !allowed.includes(location.origin)) return 2;
-    if (page === 'watch') {
-        const ids = new URLSearchParams(location.search).getAll('v');
-        if (location.pathname !== '/watch' || ids.length !== 1 || ids[0] !== id) return 2;
-    } else if (location.pathname !== `/${lightweight ? 'embed' : page}/${id}`) {
-        return 2;
-    }
-    const shorts = page === 'shorts';
-    const activeShorts = shorts ? document.querySelectorAll('ytd-reel-video-renderer[is-active]') : null;
-    if (shorts && activeShorts.length !== 1) return 0;
-    const player = shorts ? activeShorts[0].querySelector('#movie_player, #shorts-player.html5-video-player') :
-        document.querySelector('#movie_player');
-    const container = shorts ? activeShorts[0] : player?.closest('ytd-watch-flexy');
-    const video = player?.querySelector('video.html5-main-video');
-    if (!(video instanceof HTMLVideoElement) || video.readyState < 1 || video.error ||
-        video.mediaKeys || !Number.isFinite(video.duration) || video.duration <= 0 ||
-        player.matches('.ad-showing, .ad-interrupting, .ytp-live') ||
-        container?.hasAttribute('is-live')) return 0;
-    const playerId = player.getVideoData?.()?.video_id;
-    const containerId = container?.getAttribute('video-id');
-    if ((playerId && playerId !== id) || (containerId && containerId !== id)) return 2;
-    if (!playerId) return 0;
-    const ranges = video.seekable;
-    const now = video.currentTime;
-    let active = false;
-    let matchingDuration = false;
-    let destination = -1;
-    let row = -1;
-    for (let i = 0; i < timings.length; ++i) {
-        const [start, end, submittedDuration] = timings[i];
-        if (current && !(start <= now && now < end)) continue;
-        active = true;
-        if (end > video.duration || (submittedDuration !== null && submittedDuration > 0 &&
-            Math.abs(submittedDuration - video.duration) > 2.5)) continue;
-        matchingDuration = true;
-        if (end <= destination) continue;
-        for (let range = 0; range < ranges.length; ++range) {
-            if (ranges.start(range) <= end && end <= ranges.end(range)) {
-                destination = end;
-                row = i;
-                break;
-            }
-        }
-    }
-    if (!active) return 4;
-    if (!matchingDuration) return 3;
-    if (row < 0) return 0;
-    video.currentTime = destination;
-    return current ? row + 5 : 1;
-}"#;
+const SEEK_SCRIPT: &str = include_str!("segments/seek.js");
 
 type Reply = Result<Vec<Segment>, &'static str>;
 
@@ -438,6 +436,7 @@ struct Panel {
     receiver: Option<Receiver<Reply>>,
     segments: Vec<Segment>,
     seeking: bool,
+    undo: Option<ResumePoint>,
 }
 
 unsafe fn panel_state(hwnd: HWND) -> *mut Panel {
@@ -481,6 +480,7 @@ fn lookup(
         receiver: Some(receiver),
         segments: Vec::new(),
         seeking: false,
+        undo: None,
     }));
     let template = panel_template();
     // SAFETY: WM_INITDIALOG synchronously takes ownership of the state. The
@@ -546,7 +546,7 @@ fn panel_template() -> Vec<u32> {
     ];
     // Standard DLGTEMPLATE followed by no menu, the standard dialog class,
     // window title and font. Child records begin on DWORD boundaries.
-    words.extend([5, 0, 0, 350, 175, 0, 0]);
+    words.extend([6, 0, 0, 350, 175, 0, 0]);
     words.extend(TITLE.encode_utf16().chain([0, 9]));
     words.extend("Segoe UI".encode_utf16().chain([0]));
     let mut item = |class: u16, id: i32, style: u32, bounds: [u16; 4], text: &str| {
@@ -579,6 +579,13 @@ fn panel_template() -> Vec<u32> {
         WS_TABSTOP | WS_DISABLED,
         [12, 150, 104, 16],
         "Skip current segment",
+    );
+    item(
+        0x80,
+        UNDO_JUMP,
+        WS_TABSTOP | WS_DISABLED,
+        [122, 150, 84, 16],
+        "Undo last jump",
     );
     item(
         0x80,
@@ -622,19 +629,21 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
         WM_TIMER if wp == DEADLINE && !(*state).cancelled.load(Ordering::Acquire) => {
             finish_lookup(hwnd, &mut *state);
         }
-        SEEK_DONE if wp == (*state).token && (*state).seeking => {
-            finish_seek(hwnd, &mut *state, lp);
-        }
-        WM_COMMAND if matches!(i32::from(wp as u16), IDOK | SKIP_CURRENT) && !(*state).seeking => {
+        WM_COMMAND
+            if matches!(i32::from(wp as u16), IDOK | SKIP_CURRENT | UNDO_JUMP)
+                && !(*state).seeking =>
+        {
             let state = &mut *state;
-            let target = if i32::from(wp as u16) == SKIP_CURRENT {
-                (!state.segments.is_empty()).then_some(JumpTarget::Current)
-            } else {
-                let selected = SendDlgItemMessageW(hwnd, SEGMENTS, LB_GETCURSEL, 0, 0);
-                usize::try_from(selected)
-                    .ok()
-                    .and_then(|index| state.segments.get(index).copied())
-                    .map(JumpTarget::Selected)
+            let target = match i32::from(wp as u16) {
+                UNDO_JUMP => state.undo.map(JumpTarget::Undo),
+                SKIP_CURRENT => (!state.segments.is_empty()).then_some(JumpTarget::Current),
+                _ => {
+                    let selected = SendDlgItemMessageW(hwnd, SEGMENTS, LB_GETCURSEL, 0, 0);
+                    usize::try_from(selected)
+                        .ok()
+                        .and_then(|index| state.segments.get(index).copied())
+                        .map(JumpTarget::Selected)
+                }
             };
             let Some(target) = target else {
                 return 1;
@@ -648,9 +657,11 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             state.seeking = true;
             EnableWindow(GetDlgItem(hwnd, IDOK), 0);
             EnableWindow(GetDlgItem(hwnd, SKIP_CURRENT), 0);
+            EnableWindow(GetDlgItem(hwnd, UNDO_JUMP), 0);
             let status = match target {
                 JumpTarget::Selected(_) => "Jumping to the segment end…",
                 JumpTarget::Current => "Checking the current playback position…",
+                JumpTarget::Undo(_) => "Returning to the position before the last jump…",
             };
             set_status(hwnd, status);
             queue(Msg::Exec(Box::new(move || {
@@ -686,30 +697,55 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
     1
 }
 
-fn reported_row(outcome: LPARAM, segment_count: usize) -> Option<usize> {
-    let index = usize::try_from(outcome.checked_sub(CURRENT_JUMP_ROW)?).ok()?;
-    (index < segment_count).then_some(index)
+fn complete_seek(hwnd: HWND, token: usize, outcome: SeekOutcome) {
+    if PANEL.get() != hwnd {
+        return;
+    }
+    let Some(state) = (unsafe { panel_state(hwnd).as_mut() })
+        .filter(|state| state.token == token && state.seeking)
+    else {
+        return;
+    };
+    let outcome = if state.document.is_current()
+        && current_video(&state.core).as_ref() == Some(&state.video)
+    {
+        outcome
+    } else {
+        SeekOutcome::PageChanged
+    };
+    unsafe { finish_seek(hwnd, state, outcome) };
 }
 
-unsafe fn finish_seek(hwnd: HWND, state: &mut Panel, outcome: LPARAM) {
+unsafe fn finish_seek(hwnd: HWND, state: &mut Panel, outcome: SeekOutcome) {
     state.seeking = false;
     let status = match outcome {
-        1 => "Jumped to the segment end. Choose another segment or close this panel.",
-        2 => {
+        SeekOutcome::PageChanged => {
             SendDlgItemMessageW(hwnd, SEGMENTS, LB_RESETCONTENT, 0, 0);
             state.segments = Vec::new();
+            state.undo = None;
             EnableWindow(GetDlgItem(hwnd, SEGMENTS), 0);
             PAGE_CHANGED
         }
-        3 => "The segment timing does not match this version of the video.",
-        NO_CURRENT_SEGMENT => "Playback is outside the listed SponsorBlock segments.",
-        _ => match reported_row(outcome, state.segments.len()) {
-            Some(row) => {
+        SeekOutcome::TimingMismatch => {
+            "The requested position does not match this version of the video."
+        }
+        SeekOutcome::OutsideSegment => "Playback is outside the listed SponsorBlock segments.",
+        SeekOutcome::AlreadyThere => "Playback is already at the segment end.",
+        SeekOutcome::Jumped { row, undo } => {
+            state.undo = undo.filter(ResumePoint::is_valid);
+            if let Some(row) = row {
                 SendDlgItemMessageW(hwnd, SEGMENTS, LB_SETCURSEL, row, 0);
-                "Skipped the highlighted segment."
             }
-            None => PLAYER_UNAVAILABLE,
-        },
+            match row {
+                Some(_) => "Skipped the highlighted segment.",
+                None => "Jumped to the segment end.",
+            }
+        }
+        SeekOutcome::Restored => {
+            state.undo = None;
+            "Returned to the position before the last jump."
+        }
+        SeekOutcome::Unavailable => PLAYER_UNAVAILABLE,
     };
     let selected = SendDlgItemMessageW(hwnd, SEGMENTS, LB_GETCURSEL, 0, 0);
     EnableWindow(GetDlgItem(hwnd, IDOK), i32::from(selected >= 0));
@@ -717,6 +753,7 @@ unsafe fn finish_seek(hwnd: HWND, state: &mut Panel, outcome: LPARAM) {
         GetDlgItem(hwnd, SKIP_CURRENT),
         i32::from(!state.segments.is_empty()),
     );
+    EnableWindow(GetDlgItem(hwnd, UNDO_JUMP), i32::from(state.undo.is_some()));
     set_status(hwnd, status);
 }
 
@@ -1026,17 +1063,43 @@ mod tests {
 
     #[test]
     fn current_skip_only_highlights_rows_in_the_approved_results() {
-        assert_eq!(reported_row(NO_CURRENT_SEGMENT, MAX_SEGMENTS), None);
-        assert_eq!(reported_row(CURRENT_JUMP_ROW, 0), None);
-        assert_eq!(reported_row(CURRENT_JUMP_ROW, 1), Some(0));
-        assert_eq!(
-            reported_row(CURRENT_JUMP_ROW + MAX_SEGMENTS as LPARAM - 1, MAX_SEGMENTS),
-            Some(MAX_SEGMENTS - 1)
-        );
-        assert_eq!(
-            reported_row(CURRENT_JUMP_ROW + MAX_SEGMENTS as LPARAM, MAX_SEGMENTS),
-            None
-        );
-        assert_eq!(reported_row(LPARAM::MIN, MAX_SEGMENTS), None);
+        let reply = r#"{"result":"jumped","row":0,"undo":{"position":11.25,"duration":60}}"#;
+        assert!(matches!(
+            seek_outcome(reply, JumpTarget::Current, 0),
+            SeekOutcome::Unavailable
+        ));
+        assert!(matches!(
+            seek_outcome(reply, JumpTarget::Current, 1),
+            SeekOutcome::Jumped { row: Some(0), undo: Some(point) }
+                if point.is_valid() && point.position == 11.25
+        ));
+    }
+
+    #[test]
+    fn undo_requires_valid_position_and_an_explicit_undo_request() {
+        let point = ResumePoint {
+            position: 0.0,
+            duration: 60.0,
+        };
+        assert!(point.is_valid());
+        assert!(!ResumePoint {
+            position: 61.0,
+            ..point
+        }
+        .is_valid());
+        assert!(!ResumePoint {
+            position: f64::NAN,
+            ..point
+        }
+        .is_valid());
+        let reply = r#"{"result":"restored"}"#;
+        assert!(matches!(
+            seek_outcome(reply, JumpTarget::Undo(point), 1),
+            SeekOutcome::Restored
+        ));
+        assert!(matches!(
+            seek_outcome(reply, JumpTarget::Current, 1),
+            SeekOutcome::Unavailable
+        ));
     }
 }

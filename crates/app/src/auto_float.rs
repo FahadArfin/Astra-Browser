@@ -1,6 +1,8 @@
 //! Opt-in floating video on explicit tab switches. Media checks only queue a
 //! result. The app validates that the same document and switch are still current.
 
+mod window;
+
 use super::{media, navigation, queue, App, Frame, Live, Msg};
 use engine::DocumentStamp;
 use std::cell::Cell;
@@ -86,6 +88,15 @@ struct Floating {
     floating_group: Option<u64>,
 }
 
+pub(super) struct Presentation {
+    window: window::Window,
+    window_id: u64,
+    source: u64,
+    video: u64,
+    generation: u64,
+    document: media::AutoFloatProbe,
+}
+
 struct Flight {
     check: Check,
     started: Instant,
@@ -107,6 +118,7 @@ pub(super) struct AutoFloat {
     // obsolete script holds the slot until completion, timeout or teardown.
     pending: Option<Candidate>,
     in_flight: Option<Flight>,
+    presentation: Option<Presentation>,
     floating: Vec<Floating>,
 }
 
@@ -118,10 +130,31 @@ impl AutoFloat {
                 && candidate.document.is_current()
         })
     }
+
+    pub(super) fn presenting(&self, id: u64) -> bool {
+        self.presentation.as_ref().is_some_and(|p| p.video == id)
+    }
+
+    pub(super) fn placement(&self) -> Option<(u64, HWND, windows_sys::Win32::Foundation::RECT)> {
+        let presentation = self.presentation.as_ref()?;
+        Some((
+            presentation.video,
+            presentation.window.hwnd(),
+            presentation.window.client(),
+        ))
+    }
 }
 
 impl App {
     pub(super) fn expire_auto_float(&mut self) -> Result<(), String> {
+        if self
+            .auto_float
+            .presentation
+            .as_ref()
+            .is_some_and(|p| !self.presentation_current(p))
+        {
+            self.sync()?;
+        }
         let candidate = self
             .auto_float
             .pending
@@ -269,7 +302,7 @@ impl App {
                 .current_auto_float_check(check, Instant::now())
                 .is_some()
         {
-            return self.float_tab(check.window, check.video, true);
+            return self.present_auto_float(check, document);
         }
         self.release_auto_float_surface(check)
     }
@@ -321,6 +354,7 @@ impl App {
     fn auto_float_source(&self, wid: u64, id: u64) -> Option<(&Live, &str)> {
         if !self.state.settings.auto_float_video
             || self.closing.is_some()
+            || self.auto_float.presentation.is_some()
             || !self.auto_float.floating.is_empty()
         {
             return None;
@@ -368,7 +402,115 @@ impl App {
         });
     }
 
-    pub(super) fn float_tab(&mut self, wid: u64, id: u64, automatic: bool) -> Result<(), String> {
+    fn present_auto_float(
+        &mut self,
+        check: Check,
+        document: media::AutoFloatProbe,
+    ) -> Result<(), String> {
+        let source = &self.frames[&check.window];
+        let Some(bounds) = source.floating_bounds() else {
+            return self.release_auto_float_surface(check);
+        };
+        let owner = source.hwnd;
+        let window_id = self.state.session.alloc();
+        let tab = self.state.session.tab(check.video).unwrap();
+        let title = if tab.title.is_empty() {
+            "Playing video"
+        } else {
+            &tab.title
+        };
+        let Some(window) = window::Window::new(window_id, owner, bounds, title) else {
+            return self.release_auto_float_surface(check);
+        };
+        if !document.is_current()
+            || self
+                .current_auto_float_check(check, Instant::now())
+                .is_none()
+        {
+            return self.release_auto_float_surface(check);
+        }
+        let live = self.live.get_mut(&check.video).unwrap();
+        if reparent_player(live, window.hwnd()).is_err() {
+            return self.release_auto_float_surface(check);
+        }
+        self.auto_float.presentation = Some(Presentation {
+            window,
+            window_id,
+            source: check.window,
+            video: check.video,
+            generation: live.generation,
+            document,
+        });
+        self.sync()?;
+        if unsafe { GetForegroundWindow() } != owner {
+            self.return_auto_float(window_id)?;
+        } else if let Some(presentation) = &self.auto_float.presentation {
+            presentation.window.show();
+        }
+        Ok(())
+    }
+
+    fn presentation_current(&self, presentation: &Presentation) -> bool {
+        self.state.settings.auto_float_video
+            && presentation.document.is_current()
+            && self.live.get(&presentation.video).is_some_and(|live| {
+                live.generation == presentation.generation
+                    && live.parent == presentation.window.hwnd()
+            })
+            && self
+                .state
+                .session
+                .window(presentation.source)
+                .is_some_and(|source| {
+                    source.active != presentation.video
+                        && source.split != Some(presentation.video)
+                        && source
+                            .tabs
+                            .iter()
+                            .any(|tab| tab.id == presentation.video && !tab.loading && !tab.failed)
+                })
+    }
+
+    /// Hold the retired window until sync has reparented or released its controller.
+    pub(super) fn retire_invalid_presentation(&mut self) -> Option<Presentation> {
+        if self
+            .auto_float
+            .presentation
+            .as_ref()
+            .is_some_and(|p| !self.presentation_current(p))
+        {
+            return self.auto_float.presentation.take();
+        }
+        None
+    }
+
+    pub(super) fn resize_automatic_float(&mut self, wid: u64) -> bool {
+        let Some(p) = self
+            .auto_float
+            .presentation
+            .as_ref()
+            .filter(|p| p.window_id == wid)
+        else {
+            return false;
+        };
+        if let Some(live) = self
+            .live
+            .get_mut(&p.video)
+            .filter(|live| live.parent == p.window.hwnd())
+        {
+            let rect = p.window.client();
+            let coords = [rect.left, rect.top, rect.right, rect.bottom];
+            if live.bounds != Some(coords)
+                && super::browser::set_bounds(&live.view.controller, coords)
+            {
+                live.bounds = Some(coords);
+            }
+            let _ = unsafe { live.view.controller.NotifyParentWindowPositionChanged() };
+        }
+        true
+    }
+
+    pub(super) fn float_tab(&mut self, wid: u64, id: u64) -> Result<(), String> {
         self.prune_floating();
         let Some(source) = self.frames.get(&wid) else {
             return Ok(());
@@ -383,9 +525,6 @@ impl App {
         };
 
         if window.tabs.len() == 1 {
-            if automatic {
-                return self.sync();
-            }
             source.float_existing();
             self.dirty = true;
             return self.sync();
@@ -408,15 +547,14 @@ impl App {
             window,
             &self.state.settings,
             self.profile.private,
-            automatic,
+            false,
+            self.no_address_menu_clipboard,
         )
         .and_then(|frame| {
-            // Preserve the document, playback clock and buffered media on
-            // explicit detach too. A sleeping tab can still open manually.
+            // Preserve the document and playback on explicit detach. A
+            // sleeping tab can still open manually.
             if let Some(live) = self.live.get_mut(&id) {
                 reparent_player(live, frame.hwnd)?;
-            } else if automatic {
-                return Err("The player is unavailable.".to_string());
             }
             Ok(frame)
         });
@@ -432,9 +570,6 @@ impl App {
                 (source.active, source.split, source.workspace) = original_selection;
                 self.state.session.next_id = next_id;
                 self.sync()?;
-                if automatic {
-                    return Ok(());
-                }
                 return Err(error);
             }
         };
@@ -454,6 +589,16 @@ impl App {
 
     /// Closing a standalone detached float sends its tab back to the browser.
     pub(super) fn return_auto_float(&mut self, wid: u64) -> Result<bool, String> {
+        if self
+            .auto_float
+            .presentation
+            .as_ref()
+            .is_some_and(|p| p.window_id == wid)
+        {
+            let _retired = self.auto_float.presentation.take();
+            self.sync()?;
+            return Ok(true);
+        }
         let Some(id) = self
             .auto_float
             .floating
@@ -549,7 +694,7 @@ impl App {
     }
 }
 
-fn reparent_player(live: &mut Live, parent: HWND) -> Result<(), String> {
+pub(super) fn reparent_player(live: &mut Live, parent: HWND) -> Result<(), String> {
     if live.parent != parent {
         unsafe { live.view.controller.SetParentWindow(Parent(parent)) }
             .map_err(|error| format!("Could not move the live player. {error}"))?;

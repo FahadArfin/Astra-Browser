@@ -1,0 +1,96 @@
+name: Verify the Windows desktop
+on:
+  workflow_dispatch:
+    inputs:
+      build_run:
+        description: Successful build run for the current main commit
+        required: true
+        type: string
+permissions:
+  actions: read
+  contents: read
+jobs:
+  desktop:
+    if: github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        scope: [foreground, clipboard, edge]
+    runs-on: windows-2022
+    timeout-minutes: 6
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify the exact release candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_RUN: ${{ inputs.build_run }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or
+              $env:RUNNER_ARCH -cne 'X64') { throw 'A GitHub-hosted Windows x64 runner is required.' }
+          if ($env:BUILD_RUN -cnotmatch '^[0-9]{1,18}$') { throw 'Invalid build run' }
+          $runPath = "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:BUILD_RUN"
+          $run = gh api $runPath | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $run.status -ne 'completed' -or $run.conclusion -ne 'success' -or
+              $run.path -ne '.github/workflows/windows.yml' -or
+              $run.event -notin @('push', 'workflow_dispatch') -or
+              $run.head_repository.full_name -ne $env:GITHUB_REPOSITORY -or
+              $run.head_branch -ne 'main' -or $run.head_sha -ne $env:GITHUB_SHA) {
+            throw 'Use a successful build from this repository and commit.'
+          }
+          $artifacts = gh api "${runPath}/artifacts?name=Astra-windows-x64" | ConvertFrom-Json
+          $artifact = $artifacts.artifacts | Select-Object -First 1
+          if ($LASTEXITCODE -ne 0 -or $artifacts.total_count -ne 1 -or
+              $artifact.name -cne 'Astra-windows-x64' -or $artifact.expired -ne $false -or
+              $artifact.workflow_run.id -ne $run.id -or $artifact.workflow_run.head_sha -cne $env:GITHUB_SHA -or
+              $artifact.digest -cnotmatch '^sha256:[0-9a-f]{64}$') {
+            throw 'The selected run must have one current Windows artifact with a SHA-256 digest.'
+          }
+          $archive = Join-Path $env:RUNNER_TEMP "astra-build-$($artifact.id).zip"
+          $endpoint = "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY/actions/artifacts/$($artifact.id)/zip"
+          Invoke-WebRequest -Uri $endpoint -Headers @{ Authorization = "Bearer $env:GH_TOKEN" } -OutFile $archive
+          $archiveHash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ("sha256:$archiveHash" -cne $artifact.digest) { throw 'Artifact archive digest mismatch.' }
+          $directory = (New-Item -Path candidate -ItemType Directory).FullName
+          $zip = [IO.Compression.ZipFile]::OpenRead($archive)
+          try {
+            if ($zip.Entries.Count -ne 1 -or $zip.Entries[0].FullName -cne 'astra.exe') {
+              throw 'The Windows artifact must contain exactly one root-level astra.exe.'
+            }
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($zip.Entries[0], (Join-Path $directory 'astra.exe'))
+          } finally {
+            $zip.Dispose()
+          }
+          $digest = (Get-FileHash -LiteralPath candidate/astra.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "ASTRA_BUILD_SHA256=$digest" >> $env:GITHUB_ENV
+          "Build run $($run.id), artifact $($artifact.id), archive SHA-256 $archiveHash"
+          "Candidate SHA-256 $digest"
+      - name: Check foreground or private clipboard behavior
+        if: matrix.scope != 'edge'
+        timeout-minutes: 4
+        env:
+          ASTRA_DESKTOP_SCOPE: ${{ matrix.scope }}
+          PYTHONUTF8: '1'
+        run: python -B tests/hosted_desktop.py
+      - name: Prepare installed-browser verification
+        if: matrix.scope == 'edge'
+        timeout-minutes: 2
+        run: |
+          python -m pip install --disable-pip-version-check --no-input --only-binary=:all: playwright==1.66.1
+      - name: Verify an isolated Microsoft Edge export and import
+        if: matrix.scope == 'edge'
+        timeout-minutes: 3
+        env:
+          PYTHONUTF8: '1'
+        run: |
+          & ./tests/hosted_edge.ps1 -Exe 'candidate/astra.exe' -Out 'out/hosted-edge'
+          $result = $LASTEXITCODE
+          if (Test-Path -LiteralPath 'out/hosted-edge/hosted-edge-result.json') {
+            Get-Content -LiteralPath 'out/hosted-edge/hosted-edge-result.json'
+          }
+          exit $result

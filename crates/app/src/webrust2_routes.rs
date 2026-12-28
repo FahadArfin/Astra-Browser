@@ -50,13 +50,16 @@ impl Request {
 
     fn run(self) -> Result<(), String> {
         let mut child = host::launch(self.engine, &self.url)?;
-        if child.wait().is_ok_and(|status| status.success()) {
-            Ok(())
-        } else {
-            Err(format!(
-                "{} exited unsuccessfully. Check the installed runtime.",
+        match child.wait() {
+            Ok(status) if status.success() => Ok(()),
+            Ok(status) => Err(format!(
+                "{} exited unsuccessfully ({status}). Check the installed runtime.",
                 self.engine.title()
-            ))
+            )),
+            Err(error) => Err(format!(
+                "Could not wait for {}. {error}",
+                self.engine.title()
+            )),
         }
     }
 

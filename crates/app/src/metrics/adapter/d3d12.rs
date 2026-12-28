@@ -16,7 +16,11 @@ use windows::Win32::Graphics::{
         D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_12_0,
         D3D_FEATURE_LEVEL_12_1, D3D_FEATURE_LEVEL_12_2,
     },
-    Direct3D12::{ID3D12Device, D3D12_FEATURE_DATA_FEATURE_LEVELS, D3D12_FEATURE_FEATURE_LEVELS},
+    Direct3D12::{
+        ID3D12Device, D3D12_FEATURE_ARCHITECTURE, D3D12_FEATURE_ARCHITECTURE1,
+        D3D12_FEATURE_DATA_ARCHITECTURE, D3D12_FEATURE_DATA_ARCHITECTURE1,
+        D3D12_FEATURE_DATA_FEATURE_LEVELS, D3D12_FEATURE_FEATURE_LEVELS,
+    },
     Dxgi::{Common::*, IDXGIAdapter1, DXGI_QUERY_VIDEO_MEMORY_INFO},
 };
 use windows::Win32::Media::MediaFoundation::*;
@@ -88,7 +92,25 @@ struct Entry {
 #[derive(Clone, Copy)]
 struct Capabilities {
     level: Option<&'static str>,
+    node_count: u32,
+    memory: Option<MemoryArchitecture>,
     matrix: Option<DecodeMatrix>,
+}
+
+#[derive(Clone, Copy)]
+enum MemoryArchitecture {
+    Discrete,
+    Unified { cache_coherent: bool },
+}
+
+impl MemoryArchitecture {
+    fn from_flags(uma: bool, cache_coherent_uma: bool) -> Option<Self> {
+        match (uma, cache_coherent_uma) {
+            (true, cache_coherent) => Some(Self::Unified { cache_coherent }),
+            (false, false) => Some(Self::Discrete),
+            (false, true) => None,
+        }
+    }
 }
 
 impl Entry {
@@ -208,6 +230,13 @@ fn probe(adapter: &IDXGIAdapter1) -> Option<Capabilities> {
         ID3D12Device::from_raw(raw)
     };
     let level = feature_level(&device);
+    // DXGI usage and the video queries below both sample node 0.
+    let node_count = unsafe { device.GetNodeCount() };
+    let memory = if node_count > 0 {
+        memory_architecture(&device)
+    } else {
+        None
+    };
     let video = device.cast::<ID3D12VideoDevice>().ok();
     drop(device);
     let matrix = video.map(|video| {
@@ -217,7 +246,42 @@ fn probe(adapter: &IDXGIAdapter1) -> Option<Capabilities> {
             })
         })
     });
-    Some(Capabilities { level, matrix })
+    Some(Capabilities {
+        level,
+        node_count,
+        memory,
+        matrix,
+    })
+}
+
+fn memory_architecture(device: &ID3D12Device) -> Option<MemoryArchitecture> {
+    let mut query = D3D12_FEATURE_DATA_ARCHITECTURE1::default();
+    // NodeIndex defaults to zero. Both queries use their matching in/out structure.
+    let result = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_ARCHITECTURE1,
+            ptr::from_mut(&mut query).cast(),
+            size_of::<D3D12_FEATURE_DATA_ARCHITECTURE1>() as u32,
+        )
+    };
+    if result.is_ok() {
+        return MemoryArchitecture::from_flags(
+            query.UMA.as_bool(),
+            query.CacheCoherentUMA.as_bool(),
+        );
+    }
+
+    // Older runtimes expose the same memory flags through ARCHITECTURE.
+    let mut query = D3D12_FEATURE_DATA_ARCHITECTURE::default();
+    unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_ARCHITECTURE,
+            ptr::from_mut(&mut query).cast(),
+            size_of::<D3D12_FEATURE_DATA_ARCHITECTURE>() as u32,
+        )
+    }
+    .ok()?;
+    MemoryArchitecture::from_flags(query.UMA.as_bool(), query.CacheCoherentUMA.as_bool())
 }
 
 fn feature_level(device: &ID3D12Device) -> Option<&'static str> {
@@ -253,11 +317,26 @@ fn describe(result: Option<Capabilities>) -> String {
     // Successful creation confirms 11_0 even if the feature list was rejected.
     let level = entry.level.unwrap_or("11_0");
     // Reserve for the common four-row report and optional timestamp.
-    let mut text = String::with_capacity(if entry.matrix.is_some() { 768 } else { 160 });
+    let mut text = String::with_capacity(if entry.matrix.is_some() { 896 } else { 272 });
     let _ = write!(
         text,
         "Direct3D 12 • feature level {level} supported • capability only"
     );
+    text.push_str("\r\n    D3D12 memory architecture");
+    if entry.node_count > 0 {
+        let _ = write!(text, " • node 0 • {} total", entry.node_count);
+    }
+    let architecture = match entry.memory {
+        Some(MemoryArchitecture::Discrete) => "discrete • local VRAM • non-local system RAM",
+        Some(MemoryArchitecture::Unified {
+            cache_coherent: true,
+        }) => "cache-coherent UMA • local system RAM",
+        Some(MemoryArchitecture::Unified {
+            cache_coherent: false,
+        }) => "UMA • local system RAM",
+        None => "unavailable",
+    };
+    let _ = write!(text, " • {architecture}");
     let Some(matrix) = entry.matrix else {
         text.push_str("\r\n    D3D12 video decode queries unavailable");
         return text;
@@ -359,5 +438,33 @@ fn decode(
                 D3D12_VIDEO_DECODE_CONFIGURATION_FLAG_HEIGHT_ALIGNMENT_MULTIPLE_32_REQUIRED,
             ),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_driver_memory_architecture_for_the_sampled_node() {
+        for ((uma, coherent), description) in [
+            (
+                (false, false),
+                "discrete • local VRAM • non-local system RAM",
+            ),
+            ((true, false), "UMA • local system RAM"),
+            ((true, true), "cache-coherent UMA • local system RAM"),
+            ((false, true), "unavailable"),
+        ] {
+            let report = describe(Some(Capabilities {
+                level: Some("12_2"),
+                node_count: 2,
+                memory: MemoryArchitecture::from_flags(uma, coherent),
+                matrix: None,
+            }));
+            let line = format!("D3D12 memory architecture • node 0 • 2 total • {description}");
+            assert_eq!(report.lines().nth(1).map(str::trim), Some(line.as_str()));
+            assert!(report.contains("D3D12 video decode queries unavailable"));
+        }
     }
 }

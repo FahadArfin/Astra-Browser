@@ -191,8 +191,11 @@ export function portableHomePage(value) {
 function getTabUrl(tab, source) {
   const value = tab.url || tab.pendingUrl;
   const address = typeof value === 'string' ? value.toLowerCase() : '';
-  if (address === 'about:blank' || (source === 'chrome' &&
-      (address === 'chrome://newtab/' || address === 'chrome://new-tab-page/'))) {
+  const chromeNewTab = source === 'chrome' &&
+    (address === 'chrome://newtab/' || address === 'chrome://new-tab-page/');
+  const edgeNewTab = source === 'edge' &&
+    (address === 'edge://newtab' || address === 'edge://newtab/');
+  if (address === 'about:blank' || chromeNewTab || edgeNewTab) {
     // A blank page can be the placeholder for the tab's first navigation.
     // Transfer it as Astra's native Start tab if no web address is available.
     return portableUrl(tab.pendingUrl) ?? 'about:blank';

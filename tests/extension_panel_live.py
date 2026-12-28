@@ -1,4 +1,4 @@
-"""Exercise Astra's extension manager and panels in an isolated desktop."""
+"""Exercise Astra's extension panels and Task Manager attribution in an isolated desktop."""
 
 import argparse
 from contextlib import closing
@@ -7,6 +7,7 @@ from ctypes import wintypes as w
 import hashlib
 import json
 from pathlib import Path
+import re
 import sqlite3
 import subprocess
 import sys
@@ -14,7 +15,8 @@ import sys
 from features import GW_OWNER, LB_GETCOUNT, LB_GETTEXT, LB_SETCURSEL
 from isolated_checks import check_desktop
 from performance_settings import START_FRESH, SettingsBrowser, WM_COMMAND
-from smoke import WM_CLOSE, WM_SETTEXT, SmokeFailure, bind, loopback_fixture
+from smoke import VK_SHIFT, WM_CLOSE, WM_SETTEXT, SmokeFailure, bind, loopback_fixture
+from tabflows import VK_ESCAPE
 from wheel_live import IsolatedWheel
 from wizard import IDOK, WM_CHAR, WM_CONTEXTMENU, disposable_workspace
 
@@ -22,12 +24,20 @@ from wizard import IDOK, WM_CHAR, WM_CONTEXTMENU, disposable_workspace
 NAME = "Astra Panel Fixture"
 EMPTY = "Extensions · No add-ons installed"
 MANAGER = "Extensions for this profile"
+INSTALL = "Install or update from a folder…"
+INSTALL_TITLE = "Install and enable this extension?"
+IDCANCEL = 2
 ENABLED = f"Manage {NAME} · Enabled"
 DISABLED = f"Manage {NAME} · Disabled"
 OPTIONS = "Open extension settings…"
 POPUP = "Open extension action page…"
 PANEL_CLASS = "AstraExtensionPanel"
 SETTINGS_KEY = "WHERE kind=0 AND owner=0 AND position=0"
+TASK_MANAGER = "Browser Task Manager"
+TASK_INVENTORY = "Task Manager · Profile extensions"
+ATTRIBUTION = "Extension process attribution"
+EXTENSIONS_BUTTON = 115
+INSPECT_PROCESS = 101
 
 
 def make_extension(folder):
@@ -97,6 +107,17 @@ class PanelBrowser(SettingsBrowser):
         if len(matches) != 1 or self.scalar(control, LB_SETCURSEL, matches[0]) != matches[0]:
             raise SmokeFailure(f"Could not select {text!r} in the extension manager")
         self.post(dialog, WM_COMMAND, IDOK)
+        return rows[matches[0]]
+
+    def open_task_inventory(self, frame):
+        self.key(frame, VK_ESCAPE, VK_SHIFT)
+        manager = self.owned_dialog(frame, TASK_MANAGER)
+        self.post(manager, WM_COMMAND, EXTENSIONS_BUTTON)
+        return manager, self.owned_dialog(manager, TASK_INVENTORY)
+
+    def close_dialog(self, dialog):
+        self.post(dialog, WM_CLOSE)
+        self.wait("owned dialog to close", lambda: not self.owns(dialog))
 
     def choose_folder(self, frame, folder):
         def folder_dialog():
@@ -122,12 +143,15 @@ class PanelBrowser(SettingsBrowser):
         self.require_owned(button)
         self.post(dialog, WM_COMMAND, IDOK, button)
 
-    def confirm(self, frame, title, expected):
+    def checked_prompt(self, frame, title, expected):
         dialog = self.owned_dialog(frame, title)
-        detail = self.edit_text(self.control(dialog, 100))
+        detail = self.edit_text(self.control(dialog, 100)).replace("\r\n", "\n")
         if not all(fragment in detail for fragment in expected):
-            raise SmokeFailure(f"{title!r} did not identify the generated fixture")
-        self.post(dialog, WM_COMMAND, IDOK)
+            raise SmokeFailure(f"{title!r} did not show the expected fixture details")
+        return dialog
+
+    def confirm(self, frame, title, expected):
+        self.post(self.checked_prompt(frame, title, expected), WM_COMMAND, IDOK)
 
     def panels(self, frame):
         self.require_owned(frame)
@@ -178,19 +202,151 @@ def enable_extensions(exe, profile, out, port):
         db.execute(f"UPDATE session_rows SET payload=? {SETTINGS_KEY}", (json.dumps(settings),))
 
 
+def verify_task_counters(browser, frame, checks):
+    manager, inventory = browser.open_task_inventory(frame)
+    row = browser.choose(inventory, f"{NAME} · Enabled · ", prefix=True)
+    match = re.fullmatch(
+        rf"{re.escape(NAME)} · Enabled · ([1-9]\d*) matching renderers?"
+        r"(?: · Other frame addresses observed)? · ([a-p]{32})",
+        row,
+    )
+    if not match:
+        raise SmokeFailure(f"The live extension did not have a complete frame match: {row!r}")
+    renderer_count, extension_id = int(match[1]), match[2]
+    details_title = f"Extension details · {NAME}"
+    details = browser.owned_dialog(manager, details_title)
+    browser.choose(details, "View frame associations and process counters")
+    report_window = browser.owned_dialog(manager, ATTRIBUTION)
+    report = browser.edit_text(browser.control(report_window, 100)).replace("\r\n", "\n")
+    processes = re.findall(
+        r"(?m)^PID ([1-9]\d*) · CPU [^\n]+\n"
+        r"Working set [^\n]+ · Private working set (\d+\.\d+) MiB · Private commit (\d+\.\d+) MiB\n"
+        r"Dedicated GPU [^\n]+\nMatching frames ([1-9]\d*) · Other frame addresses (\d+)"
+        r"(?: · Unreadable frame addresses ([1-9]\d*))?$",
+        report,
+    )
+    pids = {pid for pid, *_ in processes}
+    if (
+        f"Extension ID\n{extension_id}\n" not in report
+        or len(processes) != renderer_count
+        or len(pids) != renderer_count
+        or sum(int(process[3]) for process in processes) != 2
+    ):
+        raise SmokeFailure(f"Expected both extension panels in the live renderer report: {report!r}")
+    for label, column in (("Private working set", 1), ("Private commit", 2)):
+        total = re.search(
+            rf"(?m)^{label} (\d+\.\d+) MiB \({renderer_count}/{renderer_count} readable\)$",
+            report,
+        )
+        per_process = sum(float(process[column]) for process in processes)
+        # The native report rounds each individual counter and its total independently.
+        if not total or float(total[1]) <= 0 or abs(float(total[1]) - per_process) > 0.051 * renderer_count:
+            raise SmokeFailure(f"The whole-process {label.lower()} did not reconcile: {report!r}")
+    browser.close_dialog(report_window)
+
+    inventory = browser.owned_dialog(manager, TASK_INVENTORY)
+    browser.choose(inventory, row)
+    details = browser.owned_dialog(manager, details_title)
+    pid = min(pids, key=int)
+    browser.choose(details, f"Find PID {pid} in Task Manager")
+    browser.wait("Task Manager to return from extension details", lambda: browser.is_enabled(manager))
+    browser.post(manager, WM_COMMAND, INSPECT_PROCESS)
+    inspection = browser.owned_dialog(manager, "Process details")
+    headers = [browser.edit_text(child).splitlines()
+               for child in browser.owned_windows(inspection)
+               if browser.class_of(child).lower() == "static"]
+    observed = next(process for process in processes if process[0] == pid)
+    if int(observed[4]):
+        roles = ("Mixed extension frames", "Shared extension frames")
+    elif observed[5]:
+        roles = ("Extension frame match",)
+    else:
+        roles = ("One extension observed",)
+    expected_headers = {f"{role} · PID {pid}" for role in roles}
+    if not any(
+        lines
+        and lines[0] in expected_headers
+        and any(line.startswith("Extensions snapshot · ") for line in lines)
+        and "Process counters cover the whole renderer." in lines
+        and not any(extension_id in line for line in lines)
+        for lines in headers
+    ):
+        raise SmokeFailure(f"Find PID {pid} did not show the expected extension snapshot attribution")
+    browser.close_dialog(inspection)
+    browser.close_dialog(manager)
+    checks.append(f"Task Manager matched both fixture panels to {renderer_count} renderer(s), "
+                  f"reconciled whole-process memory totals and verified the snapshot label for PID {pid}")
+    return extension_id
+
+
+def verify_disabled_attribution(browser, frame, extension_id, checks):
+    manager, inventory = browser.open_task_inventory(frame)
+    _, rows = browser.rows(inventory)
+    expected = {
+        f"{NAME} · Disabled · {status} · {extension_id}"
+        for status in ("No matching frame", "No match in readable frames")
+    }
+    if len(expected.intersection(rows)) != 1:
+        raise SmokeFailure(f"The disabled fixture still matched a renderer or lacked frame data: {rows!r}")
+    browser.close_dialog(inventory)
+    browser.close_dialog(manager)
+    checks.append("A fresh Task Manager snapshot listed the disabled extension without matching frames")
+
+
+def verify_permission_review(browser, frame, folder, checks):
+    manifest = folder / "manifest.json"
+    updated = json.loads(manifest.read_bytes())
+    optional_site = "https://scope-review.invalid/*"
+    identity = (
+        str(folder), NAME, "Version 1.0 (Manifest V3)", "No static content scripts declared.",
+        "\n\nSite access\nNone declared\n\n",
+    )
+    no_required = "\n\nPermissions\nNone declared\n\n"
+    optional_host = f'\n\nOptional site access\n"{optional_site}"\n\n'
+
+    def prompt(listing, *sections):
+        browser.choose(listing, INSTALL)
+        browser.choose_folder(frame, folder)
+        return browser.checked_prompt(frame, INSTALL_TITLE, (*identity, *sections))
+
+    initial = browser.open_manager(frame, EMPTY)
+    stale = prompt(initial, no_required, "\n\nOptional site access\nNone declared\n\n")
+    updated["permissions"] = ["storage"]
+    updated["optional_host_permissions"] = [optional_site]
+    manifest.write_text(json.dumps(updated), encoding="utf-8")
+    browser.post(stale, WM_COMMAND, IDOK)
+    error = browser.checked_prompt(frame, "Could not install the extension", (
+        "The extension has changed. Review its permissions again.",
+    ))
+    browser.close_dialog(error)
+    empty = browser.owned_dialog(frame, EMPTY)
+    checks.append("The native confirmation rejected the edited manifest and refreshed an empty inventory")
+
+    fresh = prompt(empty, '\n\nPermissions\n"storage"\n\n', optional_host)
+    browser.post(fresh, WM_COMMAND, IDCANCEL)
+    empty = browser.owned_dialog(frame, EMPTY)
+    browser.choose(empty, "Refresh extension list")
+    browser.wait("previous inventory dialog to close", lambda: not browser.owns(empty))
+    empty = browser.owned_dialog(frame, EMPTY)
+    checks.append("A fresh review separated the required API and optional site. "
+                  "Cancel left the refreshed inventory empty.")
+
+    del updated["permissions"]
+    manifest.write_text(json.dumps(updated), encoding="utf-8")
+    current = prompt(empty, no_required, optional_host)
+    browser.post(current, WM_COMMAND, IDOK)
+    enabled = browser.owned_dialog(frame, ENABLED)
+    checks.append("The native manager installed the freshly reviewed manifest declaring only optional site access")
+    return enabled
+
+
 def verify(browser, folder, url, checks):
     frame = browser.first_frame()
     browser.wait("browser address control", lambda: browser.address(frame))
     browser.navigate(frame, url)
     state = ("Astra Fixture One — Astra", url)
     browser.wait("loopback fixture tab", lambda: browser.state(frame) == state)
-    browser.choose(browser.open_manager(frame, EMPTY), "Install or update from a folder…")
-    browser.choose_folder(frame, folder)
-    browser.confirm(frame, "Install and enable this extension?", (
-        str(folder), NAME, "Version 1.0 (Manifest V3)", "No static content scripts declared.",
-        "Permissions\r\nNone declared", "Site access\r\nNone declared",
-    ))
-    browser.choose(browser.owned_dialog(frame, ENABLED), OPTIONS)
+    browser.choose(verify_permission_review(browser, frame, folder, checks), OPTIONS)
     options = browser.panel_ready(frame, "Extension settings")
     checks.append("The locally reviewed MV3 fixture opened its native settings panel")
 
@@ -205,11 +361,15 @@ def verify(browser, folder, url, checks):
     if browser.state(frame) != state:
         raise SmokeFailure("Opening the panels changed the selected browser tab")
     checks.append("The fixture opened its separate native action panel")
+    extension_id = verify_task_counters(browser, frame, checks)
 
     browser.choose(manage("Enabled", browser.open_manager(frame, MANAGER)), "Disable")
     listing = browser.owned_dialog(frame, MANAGER)
     browser.wait("both native panels to close on disable",
                  lambda: not browser.owns(options) and not browser.owns(popup))
+    browser.close_dialog(listing)
+    verify_disabled_attribution(browser, frame, extension_id, checks)
+    listing = browser.open_manager(frame, MANAGER)
     disabled = manage("Disabled", listing)
     _, rows = browser.rows(disabled)
     if OPTIONS in rows or POPUP in rows:

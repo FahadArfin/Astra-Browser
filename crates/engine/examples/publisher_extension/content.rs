@@ -1,17 +1,45 @@
-//! Local fixtures for the exact reviewed Dark Reader and uBlock Origin Lite builds.
+//! Local fixtures for reviewed publisher builds.
+
+#[path = "betterttv.rs"]
+mod betterttv;
+#[path = "content_bitwarden.rs"]
+pub(super) mod bitwarden;
+#[path = "frankerfacez.rs"]
+mod frankerfacez;
+#[path = "content/payload.rs"]
+mod payload;
+#[path = "content_reddit_enhancement_suite.rs"]
+mod reddit_enhancement_suite;
+#[path = "content/return_youtube_dislike.rs"]
+mod return_youtube_dislike;
+#[path = "seventv.rs"]
+mod seventv;
+
+pub(super) use reddit_enhancement_suite::check_options as check_reddit_options;
 
 use engine::View;
 use std::{
+    fs::File,
     io::{self, Write},
+    path::Path,
     sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
-use webview2_com::ExecuteScriptCompletedHandler;
-use windows::core::HSTRING;
+use webview2_com::{
+    take_pwstr, ExecuteScriptCompletedHandler, Microsoft::Web::WebView2::Win32::*,
+    WebResourceRequestedEventHandler,
+};
+use windows::{
+    core::{w, Interface, HSTRING, PWSTR},
+    Win32::{
+        Foundation::{E_NOINTERFACE, E_OUTOFMEMORY, E_POINTER},
+        UI::Shell::SHCreateMemStream,
+    },
+};
 
 const ORIGIN: &str = "http://astra-publisher.test";
-const VISIT_TIMEOUT: Duration = Duration::from_millis(1_400);
+const VISIT_TIMEOUT: Duration = Duration::from_millis(3_000);
 
 const DARK_READER_PAGE: &str = r#"<!doctype html>
 <meta charset="utf-8"><title>Dark Reader fixture</title>
@@ -32,6 +60,12 @@ const MATCHING_SCRIPT: &str = "document.documentElement.dataset.fixtureMatching 
 pub(super) enum Probe {
     DarkReader,
     UBlockOriginLite,
+    BetterTtv,
+    Bitwarden,
+    FrankerFaceZ,
+    RedditEnhancementSuite,
+    ReturnYouTubeDislike,
+    SevenTv,
 }
 
 #[derive(Clone, Copy)]
@@ -87,22 +121,36 @@ impl Probe {
             "d7be142d9661474d7437c8e5e825d572cfd1fdae59166357f1b55952b4b30a04",
         ) {
             Ok(Self::UBlockOriginLite)
+        } else if digest.eq_ignore_ascii_case(betterttv::MANIFEST) {
+            Ok(Self::BetterTtv)
+        } else if digest.eq_ignore_ascii_case(bitwarden::MANIFEST_SHA256) {
+            Ok(Self::Bitwarden)
+        } else if digest.eq_ignore_ascii_case(frankerfacez::MANIFEST_SHA256) {
+            Ok(Self::FrankerFaceZ)
+        } else if digest.eq_ignore_ascii_case(reddit_enhancement_suite::MANIFEST_SHA256) {
+            Ok(Self::RedditEnhancementSuite)
+        } else if digest.eq_ignore_ascii_case(return_youtube_dislike::MANIFEST_DIGEST) {
+            Ok(Self::ReturnYouTubeDislike)
+        } else if digest.eq_ignore_ascii_case(seventv::MANIFEST_SHA256) {
+            Ok(Self::SevenTv)
         } else {
-            Err("The content check requires the reviewed Dark Reader 4.9.138 or uBlock Origin Lite 2026.1223.54 manifest.".into())
+            Err("The content check requires a supported, reviewed publisher manifest.".into())
         }
     }
 
-    fn path(self) -> &'static str {
+    pub(super) fn pin_package(self, folder: &Path) -> Result<Vec<File>, String> {
         match self {
-            Self::DarkReader => "/dark-reader/",
-            Self::UBlockOriginLite => "/ublock-origin-lite/",
+            Self::BetterTtv => betterttv::pin_package(folder),
+            Self::RedditEnhancementSuite => reddit_enhancement_suite::pin_package(folder),
+            _ => Ok(Vec::new()),
         }
     }
 
-    fn page(self) -> &'static str {
+    fn http_fixture(self) -> Option<(&'static str, &'static str)> {
         match self {
-            Self::DarkReader => DARK_READER_PAGE,
-            Self::UBlockOriginLite => UBOL_PAGE,
+            Self::DarkReader => Some(("/dark-reader/", DARK_READER_PAGE)),
+            Self::UBlockOriginLite => Some(("/ublock-origin-lite/", UBOL_PAGE)),
+            _ => None,
         }
     }
 
@@ -110,14 +158,25 @@ impl Probe {
         match self {
             Self::DarkReader => "Dark Reader dynamic styling",
             Self::UBlockOriginLite => "uBlock Origin Lite default network rule",
+            Self::BetterTtv => "BetterTTV emote menu settings",
+            Self::Bitwarden => "Bitwarden vault-page installation acknowledgment",
+            Self::FrankerFaceZ => "FrankerFaceZ Twitch bootstrap and emote setting",
+            Self::RedditEnhancementSuite => {
+                "Reddit Enhancement Suite navigation and keyboard settings"
+            }
+            Self::ReturnYouTubeDislike => "Return YouTube Dislike outage handling",
+            Self::SevenTv => "7TV Twitch content loader",
         }
     }
 
     /// Serve an exact fixture URL directly from the loopback deny proxy.
     /// Returning false lets the caller send its usual 403. No requests are forwarded.
     pub(super) fn write_response(self, request: &[u8], mut out: impl Write) -> io::Result<bool> {
+        let Some((prefix, page)) = self.http_fixture() else {
+            return Ok(false);
+        };
         let Some((visit, resource)) = fixture_path(request)
-            .and_then(|path| path.strip_prefix(self.path()))
+            .and_then(|path| path.strip_prefix(prefix))
             .and_then(|path| path.split_once('/'))
         else {
             return Ok(false);
@@ -126,7 +185,7 @@ impl Probe {
             return Ok(false);
         }
         let (content_type, body) = match (self, resource) {
-            (_, "") => ("text/html; charset=utf-8", self.page()),
+            (_, "") => ("text/html; charset=utf-8", page),
             (Self::UBlockOriginLite, "fixture-control.js") => ("text/javascript", CONTROL_SCRIPT),
             (Self::UBlockOriginLite, "xpopup/xpopup.js") => ("text/javascript", MATCHING_SCRIPT),
             _ => return Ok(false),
@@ -141,13 +200,54 @@ impl Probe {
     }
 
     pub(super) fn check(self, view: &View, visit: Visit, deadline: Instant) -> Result<(), String> {
-        let deadline = deadline.min(Instant::now() + VISIT_TIMEOUT);
-        let url = format!("{ORIGIN}{}{}/", self.path(), visit.route());
         let context = format!("{} {}", self.name(), visit.label());
+        let baseline = matches!(visit, Visit::Baseline);
+        let url = match self {
+            Self::Bitwarden => return bitwarden::check(view, visit, deadline),
+            Self::BetterTtv => {
+                if baseline {
+                    betterttv::prepare(view)?;
+                }
+                format!("{}{}{}/", betterttv::ORIGIN, betterttv::PATH, visit.route())
+            }
+            Self::FrankerFaceZ => {
+                if baseline {
+                    frankerfacez::install(view).map_err(|error| {
+                        format!("Install the local FrankerFaceZ fixture: {error}")
+                    })?;
+                }
+                frankerfacez::url(visit)
+            }
+            Self::RedditEnhancementSuite => {
+                return reddit_enhancement_suite::check(view, visit, deadline)
+            }
+            Self::ReturnYouTubeDislike => {
+                if baseline {
+                    return_youtube_dislike::prepare(view)?;
+                }
+                return_youtube_dislike::url(visit)
+            }
+            Self::SevenTv => {
+                if baseline {
+                    seventv::prepare(view)?;
+                }
+                seventv::url(visit)
+            }
+            Self::DarkReader | Self::UBlockOriginLite => {
+                let (path, _) = self.http_fixture().ok_or("Missing HTTP fixture.")?;
+                format!("{ORIGIN}{path}{}/", visit.route())
+            }
+        };
+        let timeout = match self {
+            Self::ReturnYouTubeDislike => return_youtube_dislike::VISIT_TIMEOUT,
+            _ => VISIT_TIMEOUT,
+        };
+        let deadline = deadline.min(Instant::now() + timeout);
         // SAFETY: View and its callbacks belong to the worker's single UI apartment.
         unsafe { view.core.Navigate(&HSTRING::from(&url)) }
             .map_err(|error| format!("Navigate to the local fixture for {context}: {error}"))?;
 
+        let betterttv_check;
         let check = match self {
             Self::DarkReader if visit.active() => {
                 r#"const root = document.documentElement;
@@ -170,6 +270,15 @@ impl Probe {
                 r#"const {fixtureControl, fixtureMatching} = document.documentElement.dataset;
                 return fixtureControl === "loaded" && fixtureMatching === "loaded";"#
             }
+            Self::BetterTtv => {
+                betterttv_check = betterttv::assertion(visit);
+                &betterttv_check
+            }
+            Self::Bitwarden => unreachable!("Bitwarden performs its own fixture checks"),
+            Self::FrankerFaceZ => frankerfacez::check(visit),
+            Self::RedditEnhancementSuite => unreachable!("RES performs its own fixture checks"),
+            Self::ReturnYouTubeDislike => return_youtube_dislike::check(visit),
+            Self::SevenTv => seventv::assertion(visit.active()),
         };
         let script = HSTRING::from(format!(
             r#"(() => {{
@@ -205,4 +314,67 @@ fn fixture_path(request: &[u8]) -> Option<&str> {
     // matches the remaining path and query without decoding or normalizing.
     let path = target.strip_prefix(ORIGIN)?;
     path.starts_with('/').then_some(path)
+}
+
+/// Serve the selected fixture from memory in this disposable controller.
+/// The loopback deny proxy stays in place for all other requests.
+fn install_https_fixture(
+    view: &View,
+    filter: &str,
+    document: impl Fn(&str) -> Option<&'static str> + 'static,
+) -> windows::core::Result<()> {
+    let core = &view.core;
+    // SAFETY: The environment is read on the same STA as the view.
+    let env = unsafe { core.cast::<ICoreWebView2_2>()?.Environment()? };
+    let context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT;
+    let filter = HSTRING::from(filter);
+    let headers = HSTRING::from(concat!(
+        "Content-Type: text/html; charset=utf-8\r\n",
+        "Cache-Control: no-store\r\n",
+        "X-Content-Type-Options: nosniff\r\n",
+        "Referrer-Policy: no-referrer\r\n",
+    ));
+    let handler = WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
+        let args = args.ok_or(E_POINTER)?;
+        // SAFETY: The event is delivered on the same STA as the view and environment.
+        unsafe {
+            let mut requested_context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT::default();
+            args.ResourceContext(&mut requested_context)?;
+            if requested_context != context {
+                return Ok(());
+            }
+            let request = args.Request()?;
+            let mut raw_uri = PWSTR::null();
+            request.Uri(&mut raw_uri)?;
+            let uri = take_pwstr(raw_uri);
+            let Some(body) = document(&uri) else {
+                return Ok(());
+            };
+            let mut raw_method = PWSTR::null();
+            request.Method(&mut raw_method)?;
+            if take_pwstr(raw_method) != "GET" {
+                return Ok(());
+            }
+            let stream = SHCreateMemStream(Some(body.as_bytes())).ok_or(E_OUTOFMEMORY)?;
+            let response = env.CreateWebResourceResponse(&stream, 200, w!("OK"), &headers)?;
+            args.SetResponse(&response)
+        }
+    }));
+    // SAFETY: The fixture is registered before navigation on the view's STA.
+    // Closing the disposable controller releases the handler.
+    unsafe {
+        match core.cast::<ICoreWebView2_22>() {
+            Ok(modern) => modern.AddWebResourceRequestedFilterWithRequestSourceKinds(
+                &filter,
+                context,
+                COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_DOCUMENT,
+            )?,
+            Err(error) if error.code() == E_NOINTERFACE => {
+                core.AddWebResourceRequestedFilter(&filter, context)?;
+            }
+            Err(error) => return Err(error),
+        }
+        let mut token = 0;
+        core.add_WebResourceRequested(&handler, &mut token)
+    }
 }

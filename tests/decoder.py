@@ -22,6 +22,68 @@ class DiagnosticError(RuntimeError):
     """Fixed, safe error text only. Do not serialize remote responses or URLs."""
 
 
+COLOR_PROBE_IDS = (2, 3)
+PLAYBACK_COLOR_PROBE = """(() => {
+    const result = {};
+    for (const feature of ['dynamic-range', 'video-dynamic-range']) {
+        const standard = matchMedia(`(${feature}: standard)`).matches;
+        const high = matchMedia(`(${feature}: high)`).matches;
+        result[feature] = standard ? (high ? 'high' : 'standard')
+                                   : (high ? 'inconsistent' : 'unavailable');
+    }
+    const video = document.querySelector('video');
+    if (typeof VideoFrame !== 'function') {
+        result.frame = 'unsupported';
+    } else if (!video || video.paused || video.readyState < 2 || document.hidden) {
+        result.frame = 'not_playing';
+    } else {
+        try {
+            const frame = new VideoFrame(video);
+            try {
+                result.frame = {format: frame.format, color: frame.colorSpace.toJSON(),
+                                timestamp: frame.timestamp};
+            } finally {
+                frame.close();
+            }
+        } catch {
+            result.frame = 'unavailable';
+        }
+    }
+    return result;
+})()"""
+
+
+def playback_color_probe(message):
+    """Report allowlisted metadata only; never copy pixels or retain the frame."""
+    value = message.get("result", {}).get("result", {}).get("value")
+    if not isinstance(value, dict):
+        return {"display_range": "unavailable", "video_dynamic_range": "unavailable",
+                "frame": {"status": "unavailable"}}
+    ranges = ("standard", "high", "unavailable", "inconsistent")
+    sample = {output: value.get(feature) if value.get(feature) in ranges else "unavailable"
+              for output, feature in (("display_range", "dynamic-range"),
+                                      ("video_dynamic_range", "video-dynamic-range"))}
+    frame = value.get("frame")
+    if not isinstance(frame, dict):
+        sample["frame"] = {"status": frame if frame in ("unsupported", "not_playing") else "unavailable"}
+        return sample
+    formats = ("I420", "I420P10", "I420P12", "I422", "I422P10", "I422P12", "I444", "I444P10",
+               "I444P12", "NV12", "RGBA", "RGBX", "BGRA", "BGRX")
+    allowed = {"primaries": ("bt709", "bt470bg", "smpte170m", "bt2020", "smpte432"),
+               "transfer": ("bt709", "smpte170m", "iec61966-2-1", "linear", "pq", "hlg"),
+               "matrix": ("rgb", "bt709", "bt470bg", "smpte170m", "bt2020-ncl")}
+    color = frame.get("color")
+    color = color if isinstance(color, dict) else {}
+    timestamp = frame.get("timestamp")
+    sample["frame"] = {
+        "status": "observed", "format": frame.get("format") if frame.get("format") in formats else None,
+        "timestamp_us": timestamp if type(timestamp) is int and 0 <= timestamp <= 60_000_000 else None,
+        "color": {**{key: color.get(key) if color.get(key) in values else None for key, values in allowed.items()},
+                  "full_range": color.get("fullRange") if type(color.get("fullRange")) is bool else None},
+    }
+    return sample
+
+
 def require_owned(job, port):
     if not job.api.loopback_listener_owned(port, job.pids()):
         raise DiagnosticError("Listener is not on IPv4 loopback in the disposable job")
@@ -53,15 +115,52 @@ def target(job, port, url):
     return endpoint
 
 
-def update_player(players, message):
+def track_report(value):
+    """Extract Chromium's fixed color enums for a single reported video track."""
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return {"status": "unrecognized"}
+    if not isinstance(value, list):
+        return {"status": "unrecognized"}
+    if len(value) != 1:
+        return {"status": "no_tracks" if not value else "multiple_tracks"}
+    track = value[0]
+    if not isinstance(track, dict):
+        return {"status": "unrecognized"}
+    color = track.get("color space")
+    if track.get("codec") != "av1":
+        return {"status": "unexpected_codec"}
+    if not isinstance(color, dict):
+        return {"status": "color_unavailable"}
+    allowed = {
+        "primaries": ("BT709", "BT2020"),
+        "transfer": ("BT709", "SMPTEST2084", "ARIB_STD_B67"),
+        "matrix": ("BT709", "BT2020_NCL"),
+        "range": ("LIMITED", "FULL"),
+    }
+    fields = {key: color.get(key) if color.get(key) in values else None for key, values in allowed.items()}
+    return {"status": "reported" if all(fields.values()) else "incomplete_color", "color": fields}
+
+
+def update_player(players, message, tracks=None):
     if message.get("method") != "Media.playerPropertiesChanged":
         return
     params = message["params"]
     # Never write the ID, player URL, logs, arbitrary strings or raw CDP traffic.
-    player = players.setdefault(params["playerId"], {})
+    player_id = params["playerId"]
+    player = players.setdefault(player_id, {})
     for prop in params["properties"]:
         name = prop.get("name")
         value = prop.get("value")
+        if name == "kVideoTracks" and tracks is not None:
+            track = track_report(value)
+            if player_id in tracks and tracks[player_id] != track:
+                tracks[player_id] = {"status": "changed"}
+            else:
+                tracks[player_id] = track
+            continue
         if name == "kVideoDecoderName":
             if value not in ("D3D11VideoDecoder", "D3D12VideoDecoder", "MojoVideoDecoder",
                              "FFmpegVideoDecoder", "VpxVideoDecoder", "Dav1dVideoDecoder",
@@ -76,31 +175,41 @@ def update_player(players, message):
         player[name] = value
 
 
-def texture_evidence(message, markers):
+def texture_evidence(message, markers, selections=None, native_formats=None):
     """Keep only Chromium's fixed decoder output tags, never messages or URLs."""
     if message.get("method") != "Media.playerMessagesLogged":
         return
-    allowed = {
-        "D3DVideoDecoder is binding textures": "direct_texture_binding",
-        "D3DVideoDecoder is copying textures": "texture_copy",
-        "D3DVideoDecoder: Selected NV12": "NV12",
-        "D3DVideoDecoder: Selected P010LE": "P010LE",
-        "D3DVideoDecoder: Selected ARGB": "ARGB",
-        "D3DVideoDecoder: Selected XB30": "XB30",
-    }
     for entry in message.get("params", {}).get("messages", []):
         if isinstance(entry, dict) and isinstance(entry.get("message"), str):
-            tag = allowed.get(entry["message"].strip())
-            if tag:
-                markers.add(tag)
+            log = entry["message"].strip()
+            for prefix in ("D3DVideoDecoder", "D3D11VideoDecoder"):
+                if log == f"{prefix} is binding textures":
+                    markers.add("direct_texture_binding")
+                elif log == f"{prefix} is copying textures":
+                    markers.add("texture_copy")
+                elif log.startswith(f"{prefix}: Selected "):
+                    selected = log.removeprefix(f"{prefix}: Selected ")
+                    if selected in ("NV12", "P010LE", "ARGB", "XB30"):
+                        markers.add(selected)
+                        if selections is not None:
+                            selections.append(selected)
+                elif native_formats is not None and log.startswith(f"{prefix} producing "):
+                    native = log.removeprefix(f"{prefix} producing ")
+                    if native in ("NV12", "P010", "P016"):
+                        native_formats.append(native)
 
 
-def measure(job, port, wire, events, counters, result):
+def measure(job, port, wire, events, counters, result, *, report_track_color=False):
     wire.send('{"id":1,"method":"Media.enable"}')
     deadline = time.monotonic() + 15
     enabled = False
     players = {}
+    tracks = {} if report_track_color else None
     markers = set()
+    markers_by_player = {} if report_track_color else None
+    selections = {}
+    native_formats = {}
+    color_samples = {}
     begin = end = first_sample = next_sample = cpu_start = None
     while time.monotonic() < deadline:
         try:
@@ -127,6 +236,14 @@ def measure(job, port, wire, events, counters, result):
                 "private_ws_bytes", "private_commit_bytes", "dedicated_vram_bytes",
                 "shared_gpu_memory_bytes", "dedicated_vram_lower_bound_bytes",
                 "shared_gpu_memory_lower_bound_bytes")}
+            if report_track_color:
+                selected["private_ws_processes_sampled"] = sample["private_ws_processes_sampled"]
+                # Sample a current frame near the start and midpoint of foreground playback.
+                if len(result["samples"]) in (0, 2):
+                    wire.send(json.dumps({
+                        "id": COLOR_PROBE_IDS[len(result["samples"]) // 2], "method": "Runtime.evaluate",
+                        "params": {"expression": PLAYBACK_COLOR_PROBE, "returnByValue": True},
+                    }))
             result["samples"].append({"seconds_after_begin": seconds, **selected})
             next_sample = time.monotonic() + 1
         try:
@@ -137,12 +254,31 @@ def measure(job, port, wire, events, counters, result):
             if "error" in message:
                 raise DiagnosticError("This runtime rejected Media.enable")
             enabled = True
-        update_player(players, message)
-        texture_evidence(message, markers)
+        if report_track_color and message.get("id") in COLOR_PROBE_IDS:
+            color_samples[message["id"]] = playback_color_probe(message)
+        update_player(players, message, tracks)
+        if markers_by_player is None:
+            texture_evidence(message, markers)
+        elif message.get("method") == "Media.playerMessagesLogged":
+            player_id = message.get("params", {}).get("playerId")
+            if isinstance(player_id, str):
+                texture_evidence(message, markers_by_player.setdefault(player_id, set()),
+                                 selections.setdefault(player_id, []), native_formats.setdefault(player_id, []))
     require_owned(job, port)
     if not enabled or not begin or not end:
         raise DiagnosticError("Incomplete Media subscription or playback interval")
     result["players"] = list(players.values())
+    if report_track_color:
+        result["color_samples"] = [color_samples.get(probe_id, playback_color_probe({}))
+                                   for probe_id in COLOR_PROBE_IDS]
+        if len(players) == 1:
+            player_id = next(iter(players))
+            result["video_track"] = tracks.get(player_id, {"status": "not_reported"})
+            markers = markers_by_player.get(player_id, set())
+            result["decoder_format_selections"] = selections.get(player_id, [])
+            result["decoder_native_format_reports"] = native_formats.get(player_id, [])
+        else:
+            result["video_track"] = {"status": "unresolved_player"}
     result["decoder_output_tags"] = sorted(markers)
     result["foreground"] = playback.interval(begin, end)
     result["startup_drops"] = begin["dropped"]
@@ -185,7 +321,7 @@ def evidence(result):
     result["passed"] = all(checks.values())
 
 
-def diagnose(job, port, url, events, result):
+def diagnose(job, port, url, events, result, *, report_track_color=False):
     from websockets.sync.client import connect
 
     if not wait_for(lambda: job.api.loopback_listener_owned(port, job.pids()), 10):
@@ -202,11 +338,12 @@ def diagnose(job, port, url, events, result):
         with connect(endpoint, sock=sock, proxy=None, open_timeout=2, close_timeout=1) as wire:
             require_owned(job, port)
             with WindowsMetrics() as counters:
-                measure(job, port, wire, events, counters, result)
+                measure(job, port, wire, events, counters, result,
+                        report_track_color=report_track_color)
     evidence(result)
 
 
-def trial(api, browser, clip, result):
+def trial(api, browser, clip, result, *, report_track_color=False):
     with tempfile.TemporaryDirectory(prefix="astra-decoder-") as profile:
         with playback.fixture(clip, "autoplay") as (url, events):
             port = debug_port()
@@ -218,7 +355,8 @@ def trial(api, browser, clip, result):
                 raise DiagnosticError("Astra executable changed")
             with Job(api, argv, env) as job:
                 try:
-                    diagnose(job, port, url, events, result)
+                    diagnose(job, port, url, events, result,
+                             report_track_color=report_track_color)
                 finally:
                     result["graceful_exit"] = job.graceful_exit("Astra")
                 if not result["graceful_exit"]:

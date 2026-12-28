@@ -63,6 +63,27 @@ impl Panel {
             let _ = unsafe { controller.NotifyParentWindowPositionChanged() };
         }
     }
+
+    /// Run a fixed native diagnostic on the committed reviewed document.
+    /// The caller supplies its own script from native code.
+    #[doc(hidden)]
+    pub fn execute_diagnostic_script(
+        &self,
+        script: &HSTRING,
+        handler: &ICoreWebView2ExecuteScriptCompletedHandler,
+    ) -> WinResult<()> {
+        let controller = self.state.controller().ok_or(E_ACCESSDENIED)?;
+        // SAFETY: The controller and callback belong to the panel's UI apartment.
+        let (core, source) = unsafe {
+            let core = controller.CoreWebView2()?;
+            let source = crate::read_page_text(|out| core.Source(out), String::from_utf16_lossy)?;
+            (core, source)
+        };
+        if !self.state.address.matches(&source) {
+            return Err(E_ACCESSDENIED.into());
+        }
+        unsafe { core.ExecuteScript(script, handler) }
+    }
 }
 
 impl Drop for Panel {
@@ -77,15 +98,49 @@ struct Session {
     complete: Cell<Option<Complete>>,
     close: Box<dyn Fn()>,
     id: String,
-    url: String,
+    address: PanelAddress,
     navigation: Cell<Option<u64>>,
+}
+
+struct PanelAddress {
+    entry: String,
+    saw_entry: Cell<bool>,
+}
+
+impl PanelAddress {
+    fn new(entry: String) -> Self {
+        Self {
+            entry,
+            saw_entry: Cell::new(false),
+        }
+    }
+
+    fn observe(&self, source: &str, new_document: bool) -> bool {
+        if new_document {
+            // The first committed source must be the exact reviewed address.
+            // A fragment on a second document is never a same-document route.
+            return source == self.entry && !self.saw_entry.replace(true);
+        }
+        self.matches(source)
+    }
+
+    fn matches(&self, source: &str) -> bool {
+        source == self.entry
+            || (self.saw_entry.get() && document_part(source) == document_part(&self.entry))
+    }
+}
+
+fn document_part(address: &str) -> &str {
+    address
+        .split_once('#')
+        .map_or(address, |(document, _)| document)
 }
 
 impl Session {
     fn bind(
         owner: HWND,
         id: String,
-        url: String,
+        address: PanelAddress,
         close: Box<dyn Fn()>,
         complete: Complete,
     ) -> Option<Rc<Self>> {
@@ -95,7 +150,7 @@ impl Session {
             complete: Cell::new(Some(complete)),
             close,
             id,
-            url,
+            address,
             navigation: Cell::new(None),
         });
         // The subclass owns a strong reference until explicit retirement or
@@ -138,10 +193,14 @@ impl Session {
     }
 
     fn fail(self: &Rc<Self>, error: String) {
+        let was_active = self.active();
         let complete = self.complete.take();
         self.retire();
         if let Some(complete) = complete {
             complete(Err(error));
+        } else if was_active {
+            // A ready panel has no startup callback left. Close its native window.
+            (self.close)();
         }
     }
 
@@ -221,7 +280,7 @@ pub fn open_panel(
     let Some(session) = Session::bind(
         HWND(hwnd as *mut _),
         item.id.clone(),
-        url,
+        PanelAddress::new(url),
         Box::new(close),
         Box::new(complete),
     ) else {
@@ -351,7 +410,7 @@ fn configure(
         install_navigation(session, &core, extension)?;
         install_restrictions(session, &core, controller)?;
         if session.active() {
-            core.Navigate(&HSTRING::from(&session.url))?;
+            core.Navigate(&HSTRING::from(&session.address.entry))?;
         }
     }
     Ok(())
@@ -388,7 +447,7 @@ fn install_navigation(
                                     |out| args.Uri(out),
                                     String::from_utf16_lossy,
                                 )
-                                .is_ok_and(|uri| uri == session.url)
+                                .is_ok_and(|uri| uri == session.address.entry)
                         });
                 if let Some(session) = preferred {
                     let mut redirect = BOOL::default();
@@ -415,16 +474,23 @@ fn install_navigation(
             &mut token,
         )?;
         core.add_SourceChanged(
-            &SourceChangedEventHandler::create(Box::new(move |sender, _| {
+            &SourceChangedEventHandler::create(Box::new(move |sender, args| {
                 if let Some(session) = source
                     .upgrade()
                     .filter(|session| session.navigation.get().is_some())
                 {
-                    let current = crate::read_page_text(
-                        |out| sender.ok_or(E_POINTER)?.Source(out),
-                        String::from_utf16_lossy,
-                    );
-                    if !current.is_ok_and(|url| url == session.url) {
+                    let current = (|| {
+                        let mut new_document = BOOL::default();
+                        args.ok_or(E_POINTER)?.IsNewDocument(&mut new_document)?;
+                        let current = crate::read_page_text(
+                            |out| sender.ok_or(E_POINTER)?.Source(out),
+                            String::from_utf16_lossy,
+                        )?;
+                        Ok::<_, windows::core::Error>(
+                            session.address.observe(&current, new_document.as_bool()),
+                        )
+                    })();
+                    if !current.unwrap_or(false) {
                         session.fail("WebView2 changed the extension panel address.".into());
                     }
                 }
@@ -458,7 +524,7 @@ fn install_navigation(
                         crate::read_page_text(|out| core.Source(out), String::from_utf16_lossy)?;
                     if !success.as_bool()
                         || http_status >= 400
-                        || source != session.url
+                        || !session.address.matches(&source)
                         || !extension_enabled(&extension)?
                         || session.navigation.get() != Some(id)
                     {
@@ -645,5 +711,43 @@ fn install_restrictions(
             })),
             &mut token,
         )
+    }
+}
+
+#[cfg(test)]
+mod address_tests {
+    use super::PanelAddress;
+
+    const ENTRY: &str = "chrome-extension://abcdefghijklmnopabcdefghijklmnop/popup/index.html";
+
+    #[test]
+    fn verified_document_can_follow_internal_routes() {
+        let address = PanelAddress::new(ENTRY.into());
+        let login = format!("{ENTRY}#/login");
+        assert!(!address.observe(&login, false));
+        assert!(!address.observe(&login, true));
+        assert!(address.observe(ENTRY, true));
+        assert!(address.observe(&login, false));
+        assert!(address.matches(&login));
+        assert!(address.observe(ENTRY, false));
+        assert!(!address.observe(ENTRY, true));
+        assert!(!address.observe(&login, true));
+    }
+
+    #[test]
+    fn verifies_the_entire_address_before_the_fragment() {
+        let entry = format!("{ENTRY}#/reviewed?in=popup");
+        let address = PanelAddress::new(entry.clone());
+        assert!(address.observe(&entry, true));
+        assert!(address.observe(&format!("{ENTRY}#/menu"), false));
+        for source in [
+            format!("{ENTRY}?extra=1#/menu"),
+            format!("{ENTRY}.other#/menu"),
+            ENTRY.replace("/popup/", "/options/"),
+            ENTRY.replace("abcdefghijklmnop", "pppppppppppppppp"),
+            "https://example.invalid/popup/index.html#/menu".into(),
+        ] {
+            assert!(!address.observe(&source, false), "{source}");
+        }
     }
 }

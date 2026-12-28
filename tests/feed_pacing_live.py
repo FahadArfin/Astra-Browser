@@ -1,4 +1,4 @@
-"""Measure frame callbacks during native wheel delivery to a growing loopback feed."""
+"""Measure frame callbacks and asynchronous pagination during native feed scrolling."""
 
 import argparse
 from contextlib import contextmanager
@@ -23,6 +23,7 @@ SAMPLE_MS = 5500
 WHEEL_POSTS = 48
 WHEEL_INTERVAL_SECONDS = 0.1
 WHEEL_DELTA = -240
+FIRST_PAGE_DELAY_SECONDS = 0.25
 LIMITS = {"p95_gap_ms": 80, "max_gap_ms": 500}
 
 PAGE = b"""<!doctype html><meta charset="utf-8"><title>Astra feed pacing</title>
@@ -45,6 +46,10 @@ const gaps = [], movingGaps = [], seenNew = new Set();
 let cards = 0, start = null, lastStamp = null, lastY = 0, lastWheel = 0;
 let firstFrameDelay = null, firstMovement = null, lastMovement = null;
 let ready = false, finished = false, hidden = false, wheelCount = 0, imageErrors = 0;
+let loadingPage = false, loadedPages = 0, pageError = null;
+let firstPageRequest = null, firstPageAppend = null, firstPageBottom = null;
+let firstPageWheels = 0, wheelsDuringFirstPage = 0;
+let resumedAfterAppend = null;
 const report = (event, payload) => fetch('/progress', {
   method: 'POST', headers: {'Content-Type': 'application/json'},
   body: JSON.stringify({event, ...payload}),
@@ -52,16 +57,16 @@ const report = (event, payload) => fetch('/progress', {
 const layout = () => ({y: scrollY, height: document.scrollingElement.scrollHeight,
   viewport: innerHeight, visibility: document.visibilityState, cards, title: document.title});
 
-function appendBatch() {
+function appendBatch(indices) {
   const fragment = document.createDocumentFragment();
   const decoded = [];
-  for (let i = 0; i < batchSize; ++i) {
+  for (const index of indices) {
     const row = document.createElement('article');
-    row.dataset.card = cards;
-    row.innerHTML = `<span>Card ${cards + 1}</span>
-      <img src="/still/${cards}.png" alt="Color swatches" decoding="async">
-      ${i === 0 ? `<img src="/animation.gif?card=${cards}" alt="Alternating colors"
-                       class="animation" decoding="async">` : ''}`;
+    row.dataset.card = index;
+    row.innerHTML = `<span>Card ${index + 1}</span>
+      <img src="/still/${index}.png" alt="Color swatches" decoding="async">
+      ${index % batchSize === 0 ? `<img src="/animation.gif?card=${index}"
+        alt="Alternating colors" class="animation" decoding="async">` : ''}`;
     fragment.append(row);
     ++cards;
   }
@@ -78,6 +83,32 @@ function appendBatch() {
     history.replaceState(null, '', `?cursor=${cards}`);
   }
   return Promise.all(decoded);
+}
+
+async function loadNextPage(bottom) {
+  loadingPage = true;
+  const firstPage = loadedPages === 0;
+  if (firstPage) {
+    firstPageRequest = performance.now();
+    firstPageBottom = bottom;
+    firstPageWheels = wheelCount;
+  }
+  try {
+    const response = await fetch(`/page/${cards}`, {cache: 'no-store'});
+    if (!response.ok) throw Error(`HTTP ${response.status}`);
+    const indices = await response.json();
+    if (finished) return;
+    appendBatch(indices);
+    ++loadedPages;
+    if (firstPage) {
+      firstPageAppend = performance.now();
+      wheelsDuringFirstPage = wheelCount - firstPageWheels;
+    }
+  } catch (error) {
+    pageError = String(error);
+  } finally {
+    loadingPage = false;
+  }
 }
 
 function summary(samples) {
@@ -101,6 +132,9 @@ function sample(stamp) {
   if (y > lastY) {
     firstMovement ??= elapsed;
     lastMovement = elapsed;
+    if (firstPageAppend !== null && lastWheel > firstPageAppend && y > firstPageBottom + 2) {
+      resumedAfterAppend ??= performance.now() - firstPageAppend;
+    }
     const row = document.elementFromPoint(innerWidth / 2, innerHeight / 2)?.closest('article');
     if (row?.dataset.decoded === 'true' && Number(row.dataset.card) >= batchSize) {
       seenNew.add(Number(row.dataset.card));
@@ -117,6 +151,9 @@ function sample(stamp) {
   report('done', {...layout(), elapsed_ms: elapsed, input_span_ms: lastWheel - start,
     first_frame_delay_ms: firstFrameDelay, scroll_span_ms: lastMovement - firstMovement,
     trusted_wheels: wheelCount, hidden_during_sample: hidden, image_errors: imageErrors,
+    pagination: {loaded_pages: loadedPages, error: pageError, wheels_while_waiting: wheelsDuringFirstPage,
+      first_wait_ms: firstPageAppend === null ? null : firstPageAppend - firstPageRequest,
+      resume_after_append_ms: resumedAfterAppend},
     visible_appended_cards: seenNew.size, all_frames: summary(gaps), moving_frames: summary(movingGaps)});
 }
 
@@ -131,16 +168,18 @@ addEventListener('wheel', event => {
 }, {passive: true});
 
 addEventListener('scroll', () => {
-  if (start === null || finished || scrollY <= 0 || cards >= cardLimit) return;
-  const remaining = document.scrollingElement.scrollHeight - innerHeight - scrollY;
-  if (remaining <= innerHeight * 0.65) appendBatch();
+  if (start === null || finished || loadingPage || pageError || scrollY <= 0 || cards >= cardLimit) return;
+  const bottom = document.scrollingElement.scrollHeight - innerHeight;
+  // Hold the first load until the wheel reaches the current end. Later pages can prefetch.
+  const threshold = loadedPages === 0 ? 2 : innerHeight * 0.65;
+  if (bottom - scrollY <= threshold) loadNextPage(bottom);
 }, {passive: true});
 
 document.addEventListener('visibilitychange', () => {
   if (start !== null && !finished && document.visibilityState !== 'visible') hidden = true;
 });
 
-appendBatch().then(() => requestAnimationFrame(() => {
+appendBatch(Array.from({length: batchSize}, (_, index) => index)).then(() => requestAnimationFrame(() => {
   ready = true;
   report('ready', {...layout(), initial_image_errors: imageErrors, top_level: window === window.top});
 }));
@@ -149,10 +188,17 @@ appendBatch().then(() => requestAnimationFrame(() => {
 }).encode("ascii"))
 
 
+class PagingHandler(FixtureHandler):
+    def do_GET(self):
+        if self.path == f"/page/{CARDS_PER_BATCH}":
+            time.sleep(FIRST_PAGE_DELAY_SECONDS)
+        super().do_GET()
+
+
 @contextmanager
 def fixture():
     markers = [marker_png(colors) for colors in MARKER_COLORS]
-    with ThreadingHTTPServer(("127.0.0.1", 0), FixtureHandler) as server:
+    with ThreadingHTTPServer(("127.0.0.1", 0), PagingHandler) as server:
         server.events = []
         server.lock = threading.Lock()
         server.advance = {}
@@ -161,6 +207,9 @@ def fixture():
             server.resources[f"/still/{card}.png"] = "image/png", markers[card % len(markers)]
         for card in range(0, CARD_LIMIT, CARDS_PER_BATCH):
             server.resources[f"/animation.gif?card={card}"] = "image/gif", GIF
+        for offset in range(CARDS_PER_BATCH, CARD_LIMIT, CARDS_PER_BATCH):
+            cards = list(range(offset, offset + CARDS_PER_BATCH))
+            server.resources[f"/page/{offset}"] = "application/json", json.dumps(cards).encode("ascii")
         worker = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
         worker.start()
         try:
@@ -190,6 +239,15 @@ def check_sample(initial, result):
             or result["scroll_span_ms"] < 3000
             or result["y"] < 2 * initial["viewport"]):
         raise SmokeFailure("The trusted wheel stream did not advance the feed for several seconds")
+    pagination = result["pagination"]
+    if pagination["error"] is not None or pagination["loaded_pages"] < 2:
+        raise SmokeFailure(f"The feed did not finish repeated asynchronous page loads ({pagination})")
+    if (pagination["first_wait_ms"] is None
+            or pagination["first_wait_ms"] < FIRST_PAGE_DELAY_SECONDS * 1000
+            or pagination["wheels_while_waiting"] < 1
+            or pagination["resume_after_append_ms"] is None
+            or pagination["resume_after_append_ms"] > LIMITS["max_gap_ms"]):
+        raise SmokeFailure(f"Trusted wheel scrolling did not resume past the delayed page ({pagination})")
     if (result["cards"] < 3 * CARDS_PER_BATCH or result["height"] <= initial["height"]
             or result["visible_appended_cards"] < 2 or result["image_errors"]):
         raise SmokeFailure("Scrolling did not bring newly appended, decoded cards into view")
@@ -287,6 +345,7 @@ def main():
         "input": "posted WM_MOUSEWHEEL to the owned render widget",
         "limits": LIMITS,
         "requested_sample_ms": SAMPLE_MS,
+        "first_page_delay_ms": round(FIRST_PAGE_DELAY_SECONDS * 1000),
     }
     started = time.perf_counter()
     try:

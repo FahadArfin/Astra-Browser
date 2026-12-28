@@ -5,7 +5,7 @@ use std::{env, path::Path};
 use windows::core::Owned;
 use windows::Win32::System::{
     LibraryLoader::{SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS},
-    SystemServices::{PROCESS_MITIGATION_IMAGE_LOAD_POLICY, SE_TOKEN_USER},
+    SystemServices::{PROCESS_MITIGATION_IMAGE_LOAD_POLICY, SE_TOKEN_USER, SID_REVISION},
     Threading::{
         GetCurrentProcess, GetCurrentProcessId, GetProcessMitigationPolicy, OpenProcess,
         OpenProcessToken, ProcessImageLoadPolicy, SetProcessMitigationPolicy, WaitForSingleObject,
@@ -15,7 +15,8 @@ use windows::Win32::System::{
 use windows::Win32::{
     Foundation::{HANDLE, WAIT_TIMEOUT},
     Security::{
-        EqualSid, GetTokenInformation, TokenElevation, TokenSessionId, TokenUIAccess, TokenUser,
+        EqualSid, GetTokenInformation, TokenElevation, TokenIntegrityLevel, TokenSessionId,
+        TokenUIAccess, TokenUser, SECURITY_MANDATORY_LABEL_AUTHORITY, SID, TOKEN_MANDATORY_LABEL,
         TOKEN_QUERY,
     },
 };
@@ -61,6 +62,7 @@ pub(super) fn check_broker(core: &ICoreWebView2) -> Result<()> {
 #[derive(Clone, Copy)]
 struct TokenRights {
     session: u32,
+    integrity: u32,
     elevated: bool,
     ui_access: bool,
 }
@@ -69,6 +71,7 @@ impl TokenRights {
     fn permits_broker(self, broker: Self, same_user: bool) -> bool {
         same_user
             && self.session == broker.session
+            && broker.integrity <= self.integrity
             && !broker.ui_access
             && (self.elevated || !broker.elevated)
     }
@@ -124,10 +127,50 @@ fn token_rights(process: HANDLE, user: &mut SE_TOKEN_USER) -> Result<TokenRights
         };
         Ok(TokenRights {
             session: read(TokenSessionId)?,
+            integrity: token_integrity(*token)?,
             elevated: read(TokenElevation)? != 0,
             ui_access: read(TokenUIAccess)? != 0,
         })
     }
+}
+
+// A Windows mandatory label contains one S-1-16-RID SID. Its inline SID
+// lets us check the header and value without following an arbitrary pointer.
+#[repr(C)]
+#[derive(Default)]
+struct IntegrityLabel {
+    header: TOKEN_MANDATORY_LABEL,
+    sid: SID,
+}
+
+fn token_integrity(token: HANDLE) -> Result<u32> {
+    let mut label = IntegrityLabel::default();
+    let capacity = std::mem::size_of_val(&label);
+    let mut returned = 0;
+    // SAFETY: The caller holds the query-only token. The aligned label has
+    // room for the SDK header and its one-subauthority SID.
+    unsafe {
+        GetTokenInformation(
+            token,
+            TokenIntegrityLevel,
+            Some((&raw mut label).cast()),
+            capacity as u32,
+            &mut returned,
+        )?;
+    }
+    let minimum = std::mem::size_of::<TOKEN_MANDATORY_LABEL>() + std::mem::size_of::<SID>();
+    if !(minimum..=capacity).contains(&(returned as usize))
+        || !std::ptr::eq(label.header.Label.Sid.0.cast(), &raw const label.sid)
+        || u32::from(label.sid.Revision) != SID_REVISION
+        || label.sid.SubAuthorityCount != 1
+        || label.sid.IdentifierAuthority.Value != SECURITY_MANDATORY_LABEL_AUTHORITY.Value
+    {
+        return Err(Error::new(
+            E_ACCESSDENIED,
+            "Could not verify Windows token integrity for WebView2 startup",
+        ));
+    }
+    Ok(label.sid.SubAuthority[0])
 }
 
 // Applies to subsequent module loads in Astra itself. The WebView2 broker
@@ -414,10 +457,20 @@ mod tests {
     fn broker_must_match_account_and_session_even_with_lower_privileges() {
         let normal = TokenRights {
             session: 3,
+            integrity: 0x2000,
             elevated: false,
             ui_access: false,
         };
         let admin = TokenRights {
+            integrity: 0x3000,
+            elevated: true,
+            ..normal
+        };
+        let medium_plus = TokenRights {
+            integrity: 0x2100,
+            ..normal
+        };
+        let elevated = TokenRights {
             elevated: true,
             ..normal
         };
@@ -432,6 +485,8 @@ mod tests {
         assert!(normal.permits_broker(normal, true));
         assert!(admin.permits_broker(normal, true));
         assert!(!normal.permits_broker(admin, true));
+        assert!(!normal.permits_broker(medium_plus, true));
+        assert!(!normal.permits_broker(elevated, true));
         assert!(!admin.permits_broker(normal, false));
         assert!(!admin.permits_broker(other_session, true));
         assert!(!admin.permits_broker(ui_access, true));

@@ -12,18 +12,22 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 from isolated_checks import check_desktop
+from keyboard_nav import GuiThreadInfo
 from msaa_live import (
     Long, Pointer, ROLE_PAGE_TAB, S_FALSE, S_OK, STATE_SELECTED, Variant,
     byref, check, child_id, client_for, method, require,
 )
 from smoke import PW_RENDERFULLCONTENT, SmokeFailure, VK_CONTROL, WM_CLOSE, bind, win_error
 from tabflows import (
-    FixtureHandler, TabFlows, FixtureServer, GA_ROOT, MK_LBUTTON, WM_CANCELMODE,
-    WM_CHAR, WM_CONTEXTMENU, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    fixture_title, mouse_coordinates,
+    FixtureHandler, TabFlows, FixtureServer, GA_ROOT, MK_LBUTTON, VK_ESCAPE,
+    WM_CANCELMODE, WM_CHAR, WM_CONTEXTMENU, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    fixture_html, fixture_title, mouse_coordinates,
 )
+from titlebar import TitleBar
+from wheel_live import IsolatedWheel
 
 
 WM_SETTEXT, WM_GETTEXT, WM_COMMAND = 0x000C, 0x000D, 0x0111
@@ -31,10 +35,55 @@ LB_GETCOUNT, LB_GETTEXT, LB_GETTEXTLEN, LB_SETCURSEL = 0x018B, 0x0189, 0x018A, 0
 STATE_BUSY, STATE_EXPANDED, STATE_COLLAPSED = 0x800, 0x200, 0x400
 GROUP = "127.0.0.1"
 FOLDER = "Loopback group bookmarks"
+AUDIO_PAGE = 2
+AUDIO_ROUTE = "/tabflows/audio/"
+AUDIO_FIXTURE = """<script>
+let context;
+const report = state => fetch('/tabflows/audio/' + state, {cache: 'no-store'});
+document.addEventListener('click', async event => {
+    if (!event.isTrusted || !navigator.userActivation.hasBeenActive) return;
+    try {
+        if (context) {
+            await context.close();
+            await report('stopped');
+            return;
+        }
+        context = new AudioContext();
+        await context.resume();
+        const signal = context.createOscillator();
+        signal.frequency.value = 437;
+        const gain = context.createGain();
+        gain.gain.value = 0.015;
+        signal.connect(gain).connect(context.destination);
+        signal.start();
+        // Bound the output even if the native check stops before the second click.
+        signal.stop(context.currentTime + 12);
+        await report('playing');
+    } catch {
+        await report('failed');
+    }
+});
+</script>"""
 
 
 class SlowAsset(FixtureHandler):
     def do_GET(self):
+        if self.path.startswith(AUDIO_ROUTE):
+            state = self.path.removeprefix(AUDIO_ROUTE)
+            if state not in ("playing", "stopped", "failed"):
+                self.send_error(404)
+                return
+            with self.server.lock:
+                self.server.audio_state = state
+            self.respond("text/plain", "", "no-store")
+            return
+        if self.path == f"/tabflows/page/{AUDIO_PAGE:02d}":
+            with self.server.lock:
+                self.server.documents[AUDIO_PAGE] += 1
+                revision = self.server.documents[AUDIO_PAGE]
+            page = fixture_html(AUDIO_PAGE, revision).replace("</body>", AUDIO_FIXTURE + "</body>")
+            self.respond("text/html; charset=utf-8", page, "no-store")
+            return
         if self.path == "/tabflows/page/01":
             # A static page is eligible for Astra's actual suspension path.
             # The scripted fixture used by the other tabs is intentionally guarded.
@@ -58,6 +107,7 @@ class LocalTabs(FixtureServer):
     def __init__(self):
         self.requested = threading.Event()
         self.release = threading.Event()
+        self.audio_state = None
         # FixtureServer initializes the shared document, asset and ready counters.
         super().__init__()
         self.RequestHandlerClass = SlowAsset
@@ -114,6 +164,10 @@ class TabsLive(TabFlows):
             user32, "ScreenToClient", wintypes.BOOL, hwnd, ctypes.POINTER(point)
         )
         self.screen_metric = bind(user32, "GetSystemMetrics", ctypes.c_int, ctypes.c_int)
+        self.desktop_window = bind(user32, "GetDesktopWindow", hwnd)
+        self.gui_thread_info = bind(
+            user32, "GetGUIThreadInfo", wintypes.BOOL, wintypes.DWORD, ctypes.POINTER(GuiThreadInfo)
+        )
         self.set_window_pos = bind(
             user32, "SetWindowPos", wintypes.BOOL, hwnd, hwnd,
             ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT,
@@ -215,7 +269,7 @@ class TabsLive(TabFlows):
             raise win_error("EnumWindows")
         return matches[0] if len(matches) == 1 else None
 
-    def menu(self, submenu, item, *, tab=None, confirm=False):
+    def menu(self, mnemonic, item=None, *, tab=None, confirm=False):
         if tab is None:
             self.invoke("Astra menu")
         else:
@@ -224,12 +278,13 @@ class TabsLive(TabFlows):
                 self.frame, WM_CONTEXTMENU, self.frame, mouse_coordinates((x + w // 2, y + h // 2))
             )
         root = self.wait("an owned native menu", self.popup)
-        self.browser.post(root, WM_CHAR, ord(submenu), 1)
-        child = self.wait("an owned native submenu", lambda: self.window("#32768", exclude=root))
-        self.browser.post(child, WM_CHAR, ord(item), 1)
-        if confirm:
-            # The W mnemonic highlights the first of two matches.
-            self.browser.key(child, 0x0D)  # VK_RETURN
+        self.browser.post(root, WM_CHAR, ord(mnemonic), 1)
+        if item is not None:
+            child = self.wait("an owned native submenu", lambda: self.window("#32768", exclude=root))
+            self.browser.post(child, WM_CHAR, ord(item), 1)
+            if confirm:
+                # The W mnemonic highlights the first of two matches.
+                self.browser.key(child, 0x0D)  # VK_RETURN
         self.wait("the native menus to dismiss", lambda: not self.popup() and not self.window("#32768", exclude=root))
 
     def dialog(self, title):
@@ -298,6 +353,85 @@ class TabsLive(TabFlows):
         with client_for(self, self.frame) as client:
             return description(client, client.find(client.children(), title, ROLE_PAGE_TAB))
 
+    def audio_crop(self):
+        x, y, width, height = self.tab_rect(AUDIO_PAGE)
+        outer = wintypes.RECT()
+        if not self.native.window_rect(self.frame, byref(outer)):
+            raise win_error("GetWindowRect")
+        dpi = self.get_dpi(self.frame)
+        # The ordinary horizontal tab paints a 20-DIP speaker slot before the close button.
+        right = x + width - outer.left - (6 * dpi + 48) // 96 - (24 * dpi + 48) // 96
+        left = right - (20 * dpi + 48) // 96
+        top = y - outer.top + height // 4
+        bottom = y - outer.top + height - height // 4
+        capture = self.browser.capture(self.frame, PW_RENDERFULLCONTENT, top_height=bottom)
+        require(0 <= left < right <= capture.width and 0 <= top < bottom <= capture.height,
+                "The tab's speaker mark is outside the captured frame")
+        return tuple(
+            capture.pixels[offset:offset + 3]
+            for row in range(top, bottom)
+            for offset in range((row * capture.width + left) * 4, (row * capture.width + right) * 4, 4)
+        )
+
+    def audio_indicator(self):
+        title = self.tab_name(AUDIO_PAGE)
+        quiet_title = self.tab_name(1)
+        isolated = IsolatedWheel()
+
+        def selected():
+            role, state = self.layout().get(title, (0, 0))
+            return role == ROLE_PAGE_TAB and state & (STATE_SELECTED | STATE_BUSY) == STATE_SELECTED
+
+        self.wait("the selected audio fixture to finish loading", selected)
+
+        def click_fixture():
+            target, point = self.wait("the fixture's owned WebView2 render widget",
+                                      lambda: isolated.target(self.browser, self.frame))
+            if not self.screen_to_client(target, byref(point)):
+                raise win_error("ScreenToClient(audio fixture)")
+            coords = mouse_coordinates((point.x, point.y))
+            for message in (WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP):
+                flags = MK_LBUTTON if message == WM_LBUTTONDOWN else 0
+                if not self.native.post_message(target, message, flags, coords):
+                    raise win_error("PostMessageW(audio fixture)")
+
+        def observe(label, fixture_state, accept):
+            def visible():
+                with self.server.lock:
+                    state = self.server.audio_state
+                require(state != "failed", "The fixture could not start or stop its Web Audio signal")
+                if state != fixture_state or self.tab_description(title) != label:
+                    return None
+                require(self.tab_description(quiet_title) == "", "The silent tab reported an audio status")
+                pixels = self.audio_crop()
+                return pixels if accept(pixels) else None
+
+            return self.wait(f"tab description {label!r} and its corresponding speaker pixels", visible,
+                             diagnostic=lambda: {"fixture": self.server.audio_state,
+                                                 "description": self.tab_description(title)})
+
+        def changes(before, after):
+            require(len(before) == len(after), "The tab changed size during the audio check")
+            return sum(a != b for a, b in zip(before, after))
+
+        silent = observe("", None, bool)
+        click_fixture()
+        playing = observe("Audio playing", "playing", lambda crop: changes(silent, crop) >= 4)
+        self.menu("m", tab=AUDIO_PAGE)
+        muted = observe("Muted", "playing", lambda crop: changes(playing, crop) >= 4
+                        and changes(silent, crop) >= 4)
+        self.menu("m", tab=AUDIO_PAGE)
+        observe("Audio playing", "playing", lambda crop: crop == playing)
+        click_fixture()
+        observe("", "stopped", lambda crop: crop == silent)
+        self.passed("Tab audio indicator", {
+            "tab": title,
+            "observed_descriptions": ["", "Audio playing", "Muted", "Audio playing", ""],
+            "changed_speaker_pixels": {"silent_to_playing": changes(silent, playing),
+                                       "playing_to_muted": changes(playing, muted)},
+            "silent_neighbor": quiet_title,
+        })
+
     def sleeping(self):
         title = self.tab_name(1)
         self.menu("y", "s", tab=1)  # Tab memor&y → &Sleep tab
@@ -337,27 +471,46 @@ class TabsLive(TabFlows):
         self.case("Group bookmarking", lambda: self.group_bookmarks(members))
 
     def group_color(self, group, members):
-        tabs = [self.tab_rect(page) for page in (1, 2)]
-        outer = wintypes.RECT()
-        if not self.native.window_rect(self.frame, byref(outer)):
-            raise win_error("GetWindowRect")
-        capture = self.browser.capture(
-            self.frame, PW_RENDERFULLCONTENT,
-            top_height=max(y + h for _, y, _, h in tabs) - outer.top,
-        )
         rgb = bytes.fromhex(group["color"].removeprefix("#"))
         require(len(rgb) == 3, f"Invalid saved group color {group['color']!r}")
-        for x, y, w, h in tabs:
-            left, right = x - outer.left + w // 4, x - outer.left + 3 * w // 4
-            bottom = y + h - outer.top
-            require(0 <= left < right <= capture.width and 2 <= bottom <= capture.height, "Group tab is outside the owned capture")
-            color_pixels = sum(
-                capture.pixels[offset:offset + 3] == rgb[::-1]
-                for row in (bottom - 2, bottom - 1)
-                for offset in range((row * capture.width + left) * 4, (row * capture.width + right) * 4, 4)
-            )
-            require(color_pixels >= w // 4, f"Missing painted group color {group['color']} at {(x, y, w, h)}")
-        self.passed("Colored tab group", {"color": group["color"], "painted_tabs": members})
+        bgr = rgb[::-1]
+        observed = []
+
+        def painted():
+            tabs = [self.tab_rect(page) for page in (1, 2)]
+            outer = wintypes.RECT()
+            if not self.native.window_rect(self.frame, byref(outer)):
+                raise win_error("GetWindowRect")
+            observed.clear()
+            for flags in (PW_RENDERFULLCONTENT, 0):
+                capture = self.browser.capture(
+                    self.frame, flags,
+                    top_height=max(y + h for _, y, _, h in tabs) - outer.top + 8,
+                )
+                samples = []
+                for x, y, w, h in tabs:
+                    left, right = x - outer.left + w // 4, x - outer.left + 3 * w // 4
+                    bottom = y + h - outer.top
+                    require(
+                        0 <= left < right <= capture.width and 2 <= bottom <= capture.height,
+                        "Group tab is outside the owned capture",
+                    )
+                    matches = {}
+                    for row in range(max(0, bottom - 12), min(capture.height, bottom + 8)):
+                        pixels = capture.pixels[(row * capture.width + left) * 4:(row * capture.width + right) * 4]
+                        count = sum(pixels[offset:offset + 3] == bgr for offset in range(0, len(pixels), 4))
+                        if count:
+                            matches[row - bottom] = count
+                    samples.append({"bounds": (x, y, w, h), "matches_by_row": matches, "minimum": w // 4})
+                observation = {"print_window_flags": flags, "tabs": samples}
+                observed.append(observation)
+                if all(sum(tab["matches_by_row"].get(row, 0) for row in (-2, -1)) >= tab["minimum"] for tab in samples):
+                    return observation
+            return None
+
+        # Session storage and accessibility can update before the new strip is painted.
+        pixels = self.wait(f"both group underlines in {group['color']}", painted, diagnostic=lambda: observed)
+        self.passed("Colored tab group", {"color": group["color"], "painted_tabs": members, "pixels": pixels})
 
     def group_fold(self, saved_group):
         label = f"{GROUP} group"
@@ -401,16 +554,95 @@ class TabsLive(TabFlows):
         require({(link["folder"], link["url"]) for link in links} == {(FOLDER, url) for url in members}, f"Wrong group bookmarks {links}")
         self.passed("Group bookmarking", {"folder": FOLDER, "links": members})
 
+    def chrome_spacing(self, *, vertical, compact):
+        titlebar = TitleBar(self, self.frame)
+        px = titlebar.px
+        navigation_lanes = (
+            ("Back", "Forward", "Reload", "Home"),
+            ("Extensions", "Split view", "Bookmarks", "Downloads", "Astra menu"),
+        )
+        names = set(navigation_lanes[0] + navigation_lanes[1])
+        tabs, navigation = [], {}
+        new_tab = None
+        with client_for(self, self.frame) as client:
+            for child in client.children():
+                if client.integer(13, "accRole", child) == ROLE_PAGE_TAB:
+                    tabs.append(bounds(client, child))
+                    continue
+                name = client.name(child).partition("  (")[0]
+                if name == "New tab":
+                    require(new_tab is None, "Duplicate New tab button")
+                    new_tab = bounds(client, child)
+                elif name in names:
+                    require(name not in navigation, f"Duplicate navigation control {name}")
+                    navigation[name] = bounds(client, child)
+
+        require(len(tabs) >= 2 and new_tab is not None, "Expected at least two tabs and New tab")
+        require(
+            {"Back", "Reload", "Astra menu"} <= navigation.keys(),
+            f"Missing navigation controls: {navigation}",
+        )
+        axis = int(vertical)
+        tabs.sort(key=lambda rect: rect[axis])
+        strip = [*tabs, new_tab]
+        require(len({rect[1 - axis] for rect in strip}) == 1, f"Misaligned tab strip: {strip}")
+        tab_gaps = [b[axis] - a[axis] - a[axis + 2] for a, b in zip(strip, strip[1:])]
+        expected_gap = px(4 if vertical else 3)
+        require(
+            tab_gaps == [expected_gap] * len(tabs),
+            f"Expected {expected_gap}px between tabs and before New tab, got {tab_gaps}",
+        )
+
+        side = px(30 if compact else 34)
+        require(
+            all(r[2:] == (side, side) for r in navigation.values()),
+            f"Expected {side}px square navigation controls, got {navigation}",
+        )
+        require(
+            len({r[1] for r in navigation.values()}) == 1,
+            f"Misaligned navigation row: {navigation}",
+        )
+        nav_gaps = []
+        for lane in navigation_lanes:
+            visible = [name for name in lane if name in navigation]
+            row = [navigation[name] for name in visible]
+            gaps = [b[0] - a[0] - a[2] for a, b in zip(row, row[1:])]
+            require(all(gap == px(2) for gap in gaps), f"Uneven navigation gaps for {visible}: {gaps}")
+            nav_gaps.append({"controls": visible, "gaps_px": gaps})
+        spacing = {"dpi": titlebar.dpi, "tab_gaps_px": tab_gaps, "navigation_lanes": nav_gaps}
+        if vertical:
+            origin_x, origin_y = titlebar.screen_point(0, 0)
+            toolbar_height = px(40 if compact else 46)
+            back_left = navigation["Back"][0]
+            margins = {
+                "client_left_to_tabs_px": tabs[0][0] - origin_x,
+                "toolbar_bottom_to_first_tab_px": tabs[0][1] - origin_y - toolbar_height,
+                "tabs_to_back_button_px": [back_left - x - width for x, _, width, _ in strip],
+            }
+            expected = {
+                "client_left_to_tabs_px": px(6),
+                "toolbar_bottom_to_first_tab_px": px(4),
+                "tabs_to_back_button_px": [px(6) + px(8)] * len(strip),
+            }
+            require(margins == expected, f"Sidebar margins {margins}, expected {expected}")
+            spacing["sidebar_margins"] = margins
+        return spacing
+
     def settings(self):
+        spacing = {"horizontal": self.chrome_spacing(vertical=False, compact=False)}
         self.invoke("Use vertical tabs")
         self.wait("an expanded vertical sidebar", lambda: any(name.startswith("Collapse sidebar") for name in self.layout()))
         expanded = self.tab_rect(1)
+        spacing["vertical"] = self.chrome_spacing(vertical=True, compact=False)
         self.invoke("Collapse sidebar")
         self.wait("a collapsed vertical sidebar", lambda: any(name.startswith("Expand sidebar") for name in self.layout()))
-        collapsed = self.tab_rect(1)
-        require(collapsed[2] < expanded[2] // 2, f"The sidebar did not shrink: {expanded} → {collapsed}")
-        self.invoke("Expand sidebar")
-        self.wait("the sidebar to recover the original width", lambda: self.tab_rect(1) == expanded)
+        try:
+            collapsed = self.tab_rect(1)
+            require(collapsed[2] < expanded[2] // 2, f"The sidebar did not shrink: {expanded} → {collapsed}")
+            spacing["vertical_collapsed"] = self.chrome_spacing(vertical=True, compact=False)
+        finally:
+            self.invoke("Expand sidebar")
+            self.wait("the sidebar to recover the original width", lambda: self.tab_rect(1) == expanded)
         self.passed("Collapsible vertical sidebar", {"expanded_px": expanded[2], "collapsed_px": collapsed[2]})
 
         self.menu("v", "c")  # &View → &Compact mode
@@ -420,11 +652,13 @@ class TabsLive(TabFlows):
             return current if current[2] < expanded[2] and current[3] < expanded[3] else None
 
         compact = self.wait("a shorter and narrower compact tab", compact_rect)
+        spacing["vertical_compact"] = self.chrome_spacing(vertical=True, compact=True)
         self.menu("v", "c")
         self.wait("the ordinary tab bounds to return", lambda: self.tab_rect(1) == expanded)
         self.passed("Compact tab layout", {"normal_px": expanded[2:], "compact_px": compact[2:]})
         self.invoke("Use horizontal tabs")
         self.wait("horizontal tabs to be visible", lambda: self.tab_rect(1)[2] > self.tab_rect(1)[3] and not any("sidebar" in name for name in self.layout()))
+        self.passed("Consistent chrome spacing", spacing)
 
     def other_frame(self):
         frames = self.browser.frames()
@@ -476,21 +710,31 @@ class TabsLive(TabFlows):
         expected = (f"{self.tab_name(page)} \u2014 Astra", self.server.url(page))
         return self.browser.state(frame) == expected
 
-    def move_to_original(self, source):
-        # Keep both owned frames visible without activating or changing desktop.
+    def place_drag_frames(self, *frames):
+        # Keep the owned frames visible without activating or changing desktop.
         width = self.screen_metric(0) // 2 - 24  # SM_CXSCREEN
         height = min(560, self.screen_metric(1) - 80)  # SM_CYSCREEN
         require(width >= 400 and height >= 320, "The isolated desktop is too small for two visible Astra frames")
-        for frame, x in ((self.frame, 12), (source, width + 36)):
+        for index, frame in enumerate(frames):
             self.browser.require_owned(frame)
+            x = 12 + index * (width + 24)
             if not self.set_window_pos(frame, None, x, 30, width, height, 0x0014):
                 raise win_error("SetWindowPos")
-        x, y, w, h = self.tab_rect(3, source)
-        start = (x + w // 2, y + h // 2)
-        target = self.to_screen((width // 2, height // 2))
-        for expected, screen in ((source, start), (self.frame, (target.x, target.y))):
-            hit = self.window_from_point(wintypes.POINT(*screen))
-            require(hit and self.root_window(hit, GA_ROOT) == expected, "An owned drag surface is covered")
+        return width, height
+
+    def check_drag_point(self, frame, screen):
+        hit = self.window_from_point(wintypes.POINT(*screen))
+        if frame is None:
+            require(hit in (None, self.desktop_window()), "The tear-off point is covered on the isolated desktop")
+        else:
+            self.browser.require_owned(frame)
+            require(hit and self.root_window(hit, GA_ROOT) == frame, "An owned drag surface is covered")
+
+    def start_drag(self, source, page, finish, destination=None):
+        x, y, width, height = self.tab_rect(page, source)
+        start = (x + width // 2, y + height // 2)
+        self.check_drag_point(source, start)
+        self.check_drag_point(destination, finish)
 
         def local(screen):
             point = wintypes.POINT(*screen)
@@ -498,19 +742,98 @@ class TabsLive(TabFlows):
                 raise win_error("ScreenToClient")
             return mouse_coordinates((point.x, point.y))
 
-        finish = local((target.x, target.y))
+        end = local(finish)
         self.browser.post(source, WM_LBUTTONDOWN, MK_LBUTTON, local(start))
-        self.browser.post(source, WM_MOUSEMOVE, MK_LBUTTON, finish)
-        self.browser.post(source, WM_LBUTTONUP, 0, finish)
+        self.browser.post(source, WM_MOUSEMOVE, MK_LBUTTON, end)
+        return end
+
+    def move_to_original(self, source):
+        width, height = self.place_drag_frames(self.frame, source)
+        target = self.to_screen((width // 2, height // 2))
+        end = self.start_drag(source, 3, (target.x, target.y), self.frame)
+        self.browser.post(source, WM_LBUTTONUP, 0, end)
+
+    def drag_tear_off_and_insert(self):
+        url = self.server.url(3)
+        initial = self.rows(4)
+        original = [(owner, tab["id"]) for owner, tab in initial]
+        require(len(original) == 3 and all(owner == 0 for owner, _ in original),
+                "Expected three tabs in the original window")
+        tab_ids = {tab["url"]: tab["id"] for _, tab in initial}
+        moved = tab_ids.get(url)
+        anchor = tab_ids.get(self.server.url(2))
+        require(moved is not None and anchor is not None, "Missing committed fixture tab IDs")
+        self.active(3)
+
+        _, height = self.place_drag_frames(self.frame)
+        outside = (self.screen_metric(0) - 20, 30 + height // 2)
+        end = self.start_drag(self.frame, 3, outside)
+        self.browser.post(self.frame, WM_LBUTTONUP, 0, end)
+        detached = self.wait("the frame created by dropping a tab onto the desktop", self.other_frame)
+        self.wait("the torn-off tab in its new frame", lambda: self.secondary_at(detached, 3))
+
+        def committed():
+            return [(owner, tab["id"]) for owner, tab in self.rows(4)]
+
+        remaining = [row for row in original if row[1] != moved]
+        separated = [*remaining, (1, moved)]
+        self.wait("the torn-off tab ID in the second window", lambda: committed() == separated)
+        self.passed("Tear off tab by dragging", {"tab_id": moved, "destination_url": url})
+
+        width, height = self.place_drag_frames(self.frame, detached)
+        target = self.to_screen((width // 2, height // 2))
+        cancelled = self.start_drag(detached, 3, (target.x, target.y), self.frame)
+        thread = self.native.window_pid(detached, None)
+        require(thread, "Missing the detached window's GUI thread")
+
+        def captured_by_source():
+            info = GuiThreadInfo(size=ctypes.sizeof(GuiThreadInfo))
+            if not self.gui_thread_info(thread, byref(info)):
+                raise win_error("GetGUIThreadInfo")
+            return info.capture == detached
+
+        self.wait("the dragging frame to capture the pointer", captured_by_source)
+        self.browser.key(detached, VK_ESCAPE)
+        self.wait("Escape to release native drag capture", lambda: not captured_by_source())
+        self.browser.post(detached, WM_LBUTTONUP, 0, cancelled)
+        deadline = time.monotonic() + 0.35
+        while time.monotonic() < deadline:
+            require(self.other_frame() == detached and committed() == separated,
+                    "Releasing after Escape changed the drag source or committed tab placement")
+            time.sleep(0.05)
+        self.passed("Cancel tab drag with Escape", {"tab_id": moved, "capture_released": True})
+
+        x, y, width, height = self.tab_rect(2)
+        before_tab = (x + width // 5, y + height // 2)
+        end = self.start_drag(detached, 3, before_tab, self.frame)
+        self.browser.post(detached, WM_LBUTTONUP, 0, end)
+        self.active(3)
+        self.wait("the empty drag source to close", lambda: self.browser.frames() == [self.frame])
+        index = remaining.index((0, anchor))
+        expected = [*remaining[:index], (0, moved), *remaining[index:]]
+        self.wait("the same tab ID inserted ahead of fixture tab 2", lambda: committed() == expected)
+        self.passed("Insert tab into another window's strip", {"tab_id": moved, "order": [tab for _, tab in expected]})
+
+        x, y, width, height = self.tab_rect(2)
+        after_tab = (x + width * 3 // 4, y + height // 2)
+        end = self.start_drag(self.frame, 3, after_tab, self.frame)
+        self.browser.post(self.frame, WM_LBUTTONUP, 0, end)
+        index += 1
+        reordered = [*remaining[:index], (0, moved), *remaining[index:]]
+        self.wait("the same tab ID reordered after fixture tab 2", lambda: committed() == reordered)
+        require(self.browser.frames() == [self.frame], "Reordering opened another frame")
+        self.passed("Reorder a tab within its window", {"tab_id": moved, "order": [tab for _, tab in reordered]})
 
     def run(self):
         with self.session("native-tabs", (1, 2)):
+            self.case("Tab audio indicator", self.audio_indicator)
             self.case("Tab loading indicator", self.loading)
             self.case("Tab suspension indicator", self.sleeping)
             self.case("Tab search", self.search)
             self.case("Tab group setup", self.group)
             self.case("Tab layout", self.settings)
             self.case("Tab window transfer flow", self.window_transfers)
+            self.case("Tab drag tear-off and strip insertion", self.drag_tear_off_and_insert)
 
 
 def main():

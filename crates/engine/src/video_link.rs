@@ -1,30 +1,38 @@
 use crate::{DocumentStamp, View};
-use model::player;
+use model::{navigation, player};
 use std::rc::Rc;
 use webview2_com::{
     take_pwstr, ContextMenuRequestedEventHandler, CustomItemSelectedEventHandler,
     Microsoft::Web::WebView2::Win32::*,
 };
-use windows::core::{w, Interface, Result, BOOL, PWSTR};
+use windows::core::{w, Interface, Result, BOOL, PCWSTR, PWSTR};
+
+pub enum Command {
+    CopyClean(String),
+    OpenVideo(String),
+}
 
 /// Register once per ordinary view. The callback must enqueue the request and
 /// return so the shell can handle it after the WebView2 callback completes.
-pub fn register(view: &View, callback: impl Fn(String, DocumentStamp) + 'static) {
+pub fn register(
+    view: &View,
+    allow_video: bool,
+    callback: impl Fn(Command, DocumentStamp) + 'static,
+) {
     let Ok(core) = view.core.cast::<ICoreWebView2_11>() else {
         return;
     };
-    let profile = unsafe {
-        view.core
-            .cast::<ICoreWebView2_13>()
-            .and_then(|core| core.Profile())
-    };
-    let Ok(profile) = profile else {
-        return;
-    };
-    let mut private = BOOL::default();
-    if unsafe { profile.IsInPrivateModeEnabled(&mut private) }.is_err() || private.as_bool() {
-        return;
-    }
+    // Keep the external player handoff disabled for native InPrivate profiles.
+    let allow_video = allow_video
+        && unsafe {
+            view.core
+                .cast::<ICoreWebView2_13>()
+                .and_then(|core| core.Profile())
+                .is_ok_and(|profile| {
+                    let mut private = BOOL::default();
+                    profile.IsInPrivateModeEnabled(&mut private).is_ok() && !private.as_bool()
+                })
+        };
 
     let navigation = Rc::downgrade(&view.navigation);
     let callback = Rc::new(callback);
@@ -37,7 +45,7 @@ pub fn register(view: &View, callback: impl Fn(String, DocumentStamp) + 'static)
             revision: current.revision.get(),
         };
         if stamp.is_current() {
-            let _ = append_video_command(&core, &args, stamp, &callback);
+            let _ = append_link_commands(&core, &args, stamp, allow_video, &callback);
         }
         Ok(())
     }));
@@ -46,11 +54,12 @@ pub fn register(view: &View, callback: impl Fn(String, DocumentStamp) + 'static)
     let _ = unsafe { core.add_ContextMenuRequested(&handler, &mut token) };
 }
 
-fn append_video_command(
+fn append_link_commands(
     core: &ICoreWebView2,
     args: &ICoreWebView2ContextMenuRequestedEventArgs,
     stamp: DocumentStamp,
-    callback: &Rc<impl Fn(String, DocumentStamp) + 'static>,
+    allow_video: bool,
+    callback: &Rc<impl Fn(Command, DocumentStamp) + 'static>,
 ) -> Result<()> {
     // WebView2 supplies all menu targets and owns the menu display on this STA.
     unsafe {
@@ -69,37 +78,111 @@ fn append_video_command(
         let link = target.LinkUri(&mut raw);
         let uri = take_pwstr(raw);
         link?;
-        let Some(website) = player::focused_website(&uri) else {
+        // Signed and sensitive URLs retain WebView2's ordinary copy command.
+        let clean = navigation::clean(&uri);
+        if clean.is_empty() {
             return Ok(());
-        };
+        }
 
         let menu = args.MenuItems()?;
-        let mut count = 0;
-        menu.Count(&mut count)?;
         let env = core
             .cast::<ICoreWebView2_2>()?
             .Environment()?
             .cast::<ICoreWebView2Environment9>()?;
-        let command = env.CreateContextMenuItem(
-            w!("Open video in WebRust2…"),
-            None,
-            COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND,
-        )?;
 
-        // Bind the canonical URL to this menu. A later request gets a new command.
+        let index = after_copy_link(&menu)?;
+        if let Some(website) = allow_video.then(|| player::focused_website(&uri)).flatten() {
+            let _ = insert_command(
+                &menu,
+                &env,
+                index,
+                w!("Open video in WebRust2…"),
+                Command::OpenVideo(website),
+                stamp.clone(),
+                callback,
+            );
+        }
+        insert_command(
+            &menu,
+            &env,
+            index,
+            w!("Copy clean link"),
+            Command::CopyClean(clean),
+            stamp,
+            callback,
+        )
+    }
+}
+
+unsafe fn after_copy_link(menu: &ICoreWebView2ContextMenuItemCollection) -> Result<u32> {
+    let mut count = 0;
+    menu.Count(&mut count)?;
+    for index in 0..count {
+        let Ok(item) = menu.GetValueAtIndex(index) else {
+            continue;
+        };
+        let mut raw = PWSTR::null();
+        let status = item.Name(&mut raw);
+        let name = take_pwstr(raw);
+        // Item names are invariant. Some Evergreen builds use a different
+        // name for Copy link. The native label can still identify it on
+        // English desktops. It is only a position hint, never an action ID.
+        if status.is_ok()
+            && matches!(
+                name.as_str(),
+                "copyLink"
+                    | "copyLinkAddress"
+                    | "copyLinkLocation"
+                    | "copyLinkToClipboard"
+                    | "copyLinkUrl"
+            )
+        {
+            return Ok(index + 1);
+        }
+        if status.is_ok() && !matches!(name.as_str(), "extension" | "custom") {
+            let mut raw = PWSTR::null();
+            let status = item.Label(&mut raw);
+            let label = take_pwstr(raw);
+            if status.is_ok()
+                && matches!(
+                    label.replace('&', "").trim(),
+                    "Copy link" | "Copy link address"
+                )
+            {
+                return Ok(index + 1);
+            }
+        }
+    }
+    Ok(count)
+}
+
+fn insert_command(
+    menu: &ICoreWebView2ContextMenuItemCollection,
+    env: &ICoreWebView2Environment9,
+    index: u32,
+    label: PCWSTR,
+    action: Command,
+    stamp: DocumentStamp,
+    callback: &Rc<impl Fn(Command, DocumentStamp) + 'static>,
+) -> Result<()> {
+    unsafe {
+        let command =
+            env.CreateContextMenuItem(label, None, COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND)?;
+
+        // Bind the action and target to this menu. A later request gets a new command.
         let callback = Rc::downgrade(callback);
-        let mut selection = Some((website, stamp));
+        let mut selection = Some((action, stamp));
         let selected = CustomItemSelectedEventHandler::create(Box::new(move |_, _| {
-            let Some((website, stamp)) = selection.take() else {
+            let Some((action, stamp)) = selection.take() else {
                 return Ok(());
             };
             if let Some(callback) = callback.upgrade().filter(|_| stamp.is_current()) {
-                callback(website, stamp);
+                callback(action, stamp);
             }
             Ok(())
         }));
         let mut token = 0;
         command.add_CustomItemSelected(&selected, &mut token)?;
-        menu.InsertValueAtIndex(count, &command)
+        menu.InsertValueAtIndex(index, &command)
     }
 }

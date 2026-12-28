@@ -1,0 +1,74 @@
+((id, page, current, timings, undo) => {
+    const allowed = ['https://youtube.com', 'https://www.youtube.com'];
+    const lightweight = page === 'lightweight';
+    // The native frame dispatcher verifies the exact embed URL and its Astra
+    // parent. Reject a top-level execution if the frame route is unavailable.
+    if ((window !== window.top) !== lightweight || !allowed.includes(location.origin)) {
+        return { result: 'page_changed' };
+    }
+    if (page === 'watch') {
+        const ids = new URLSearchParams(location.search).getAll('v');
+        if (location.pathname !== '/watch' || ids.length !== 1 || ids[0] !== id) {
+            return { result: 'page_changed' };
+        }
+    } else if (location.pathname !== `/${lightweight ? 'embed' : page}/${id}`) {
+        return { result: 'page_changed' };
+    }
+    const shorts = page === 'shorts';
+    const activeShorts = shorts ? document.querySelectorAll('ytd-reel-video-renderer[is-active]') : null;
+    if (shorts && activeShorts.length !== 1) return { result: 'unavailable' };
+    const player = shorts ? activeShorts[0].querySelector('#movie_player, #shorts-player.html5-video-player') :
+        document.querySelector('#movie_player');
+    const container = shorts ? activeShorts[0] : player?.closest('ytd-watch-flexy');
+    const video = player?.querySelector('video.html5-main-video');
+    if (!(video instanceof HTMLVideoElement) || video.readyState < 1 || video.error ||
+        video.mediaKeys || !Number.isFinite(video.duration) || video.duration <= 0 ||
+        player.matches('.ad-showing, .ad-interrupting, .ytp-live') ||
+        container?.hasAttribute('is-live')) return { result: 'unavailable' };
+    const playerId = player.getVideoData?.()?.video_id;
+    const containerId = container?.getAttribute('video-id');
+    if ((playerId && playerId !== id) || (containerId && containerId !== id)) {
+        return { result: 'page_changed' };
+    }
+    if (!playerId) return { result: 'unavailable' };
+    const ranges = video.seekable;
+    const canSeek = time => {
+        for (let range = 0; range < ranges.length; ++range) {
+            if (ranges.start(range) <= time && time <= ranges.end(range)) return true;
+        }
+        return false;
+    };
+    if (undo) {
+        if (undo.position > video.duration || Math.abs(undo.duration - video.duration) > 2.5) {
+            return { result: 'timing_mismatch' };
+        }
+        if (!canSeek(undo.position)) return { result: 'unavailable' };
+        video.currentTime = undo.position;
+        return { result: 'restored' };
+    }
+    const now = video.currentTime;
+    let active = false;
+    let matchingDuration = false;
+    let destination = -1;
+    let row = -1;
+    for (let i = 0; i < timings.length; ++i) {
+        const [start, end, submittedDuration] = timings[i];
+        if (current && !(start <= now && now < end)) continue;
+        active = true;
+        if (end > video.duration || (submittedDuration !== null && submittedDuration > 0 &&
+            Math.abs(submittedDuration - video.duration) > 2.5)) continue;
+        matchingDuration = true;
+        if (end > destination && canSeek(end)) {
+            destination = end;
+            row = i;
+        }
+    }
+    if (!active) return { result: 'outside_segment' };
+    if (!matchingDuration) return { result: 'timing_mismatch' };
+    if (row < 0) return { result: 'unavailable' };
+    if (now === destination) return { result: 'already_there' };
+    const previous = now >= 0 && canSeek(now) && now <= video.duration
+        ? { position: now, duration: video.duration } : null;
+    video.currentTime = destination;
+    return { result: 'jumped', row: current ? row : null, undo: previous };
+})

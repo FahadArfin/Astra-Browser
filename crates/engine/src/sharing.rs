@@ -37,9 +37,13 @@ fn may_prompt(
     if kind != COREWEBVIEW2_FRAME_KIND_MAIN_FRAME || main_id == 0 || requester_id != main_id {
         return false;
     }
+    // A same-origin navigation can retain the main frame ID while changing
+    // its document. Reject a request that identifies a different source URI.
+    if requester != current {
+        return false;
+    }
     let origin = navigation::origin(requester);
     !origin.is_empty()
-        && origin == navigation::origin(current)
         && settings
             .try_borrow()
             .is_ok_and(|rules| !rules.blocked_screen_share.contains(&origin))
@@ -168,16 +172,15 @@ mod tests {
         }
         assert!(!may_prompt(&settings, main, 0, 0, page, page));
         assert!(!may_prompt(&settings, main, 1, 2, page, page));
-        for live in ["", "https://other.org", "https://example.org:8443"] {
+        for live in [
+            "",
+            "https://other.org",
+            "https://example.org:8443/meeting",
+            "https://example.org/another-meeting",
+            "https://example.org/meeting?session=2",
+        ] {
             assert!(!may_prompt(&settings, main, 1, 1, page, live));
         }
-        assert!(may_prompt(
-            &settings,
-            main,
-            1,
-            1,
-            page,
-            "https://example.org"
-        ));
+        assert!(may_prompt(&settings, main, 1, 1, page, page));
     }
 }

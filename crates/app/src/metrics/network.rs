@@ -43,7 +43,7 @@ struct Counters {
     at: Instant,
 }
 
-fn sample_interval(now: Instant, previous: Instant) -> Option<Duration> {
+pub(super) fn sample_interval(now: Instant, previous: Instant) -> Option<Duration> {
     let elapsed = now.checked_duration_since(previous)?;
     (Duration::from_millis(250)..=Duration::from_secs(5))
         .contains(&elapsed)

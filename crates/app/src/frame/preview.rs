@@ -138,10 +138,22 @@ impl Preview {
         let Some(id) = self.id.get() else {
             return;
         };
-        if self.popup.get().is_null()
-            || self.image.borrow().as_ref().is_none_or(|p| p.has_pixels)
-            || !ui::previews::recent(id)
-        {
+        let popup = self.popup.get();
+        let Some(image) = self.image.borrow().clone() else {
+            return;
+        };
+        if popup.is_null() {
+            return;
+        }
+        if let Some((_, bounds)) = image.thumbnail {
+            // The cache briefly may be busy when the popup first paints.
+            // Retry only the image area while the decoded capture is fresh.
+            if !image.thumbnail_drawn.get() && ui::previews::recent(id) {
+                InvalidateRect(popup, &bounds, 0);
+            }
+            return;
+        }
+        if !ui::previews::recent(id) {
             return;
         }
         let view = state.view.borrow().clone();
@@ -165,7 +177,7 @@ impl Preview {
         let mut dy = 0;
         GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dy);
         let dpi = dpi.clamp(96, 768);
-        let Some(image) = Picture::render(owner, state, view, t, dpi) else {
+        let Some(image) = Picture::build(owner, state, view, t, dpi) else {
             self.cancel(owner);
             return;
         };
@@ -184,7 +196,7 @@ impl Preview {
         };
         let existing = self.popup.get();
         if !existing.is_null() {
-            if image.has_pixels && self.id.get() == Some(id) {
+            if image.thumbnail.is_some() && self.id.get() == Some(id) {
                 self.image.replace(Some(Rc::new(image)));
                 SetWindowPos(
                     existing,
@@ -269,33 +281,25 @@ fn placement(
     })
 }
 
-struct Picture {
-    dc: HDC,
-    bitmap: HBITMAP,
-    original: HGDIOBJ,
-    has_pixels: bool,
-    width: i32,
-    height: i32,
+struct Label {
+    text: String,
+    bounds: RECT,
+    size: i32,
+    weight: i32,
 }
 
-impl Drop for Picture {
-    fn drop(&mut self) {
-        unsafe {
-            SelectObject(self.dc, self.original);
-            DeleteDC(self.dc);
-            DeleteObject(self.bitmap);
-        }
-    }
+struct Picture {
+    labels: Vec<Label>,
+    thumbnail: Option<(u64, RECT)>,
+    thumbnail_drawn: Cell<bool>,
+    width: i32,
+    height: i32,
+    ink: u32,
+    paper: u32,
 }
 
 impl Picture {
-    unsafe fn render(
-        owner: HWND,
-        state: &Host,
-        view: &Snapshot,
-        t: &Tab,
-        dpi: u32,
-    ) -> Option<Self> {
+    unsafe fn build(owner: HWND, state: &Host, view: &Snapshot, t: &Tab, dpi: u32) -> Option<Self> {
         if state.private {
             return None;
         }
@@ -303,93 +307,125 @@ impl Picture {
         let origin = fullscreen_origin(Some(t));
         let d = |n| pixels(n, dpi);
         let width = d(304);
-        let screen = GetDC(owner);
-        if screen.is_null() {
-            return None;
-        }
-        let dc = CreateCompatibleDC(screen);
-        if dc.is_null() {
-            ReleaseDC(owner, screen);
-            return None;
-        }
         let lines = if t.url.is_empty() {
             Vec::new()
         } else {
-            origin_lines(dc, &origin, d(12), width - d(12) * 2)
+            let dc = GetDC(owner);
+            if dc.is_null() {
+                return None;
+            }
+            let lines = origin_lines(dc, &origin, d(12), width - d(12) * 2);
+            ReleaseDC(owner, dc);
+            lines
         };
-        let thumbnail = can_draw_thumbnail(&view.window, t);
-        let dormancy = ui::TabDormancy::of(t);
-        let status_height = dormancy.map_or(0, |_| d(19));
-        let max_height =
-            d(42) + lines.len() as i32 * d(18) + status_height + if thumbnail { d(172) } else { 0 };
-        let bitmap = CreateCompatibleBitmap(screen, width, max_height);
-        ReleaseDC(owner, screen);
-        if bitmap.is_null() {
-            DeleteDC(dc);
-            return None;
-        }
-        let original = SelectObject(dc, bitmap);
-        let mut image = Self {
-            dc,
-            bitmap,
-            original,
-            width,
-            height: 0,
-            has_pixels: false,
-        };
-        if original.is_null() {
-            return None;
-        }
+        let thumbnail = can_draw_thumbnail(&view.window, t) && ui::previews::request(t.id);
+        let show_title = !title.is_empty() && (lines.is_empty() || title != origin);
         // ui::address_colors already substitutes the user's system colors
         // in high contrast. Use the full foreground for both labels.
-        let (ink, paper) = state.colors.get();
-        SetDCBrushColor(dc, paper);
-        FillRect(
-            dc,
-            &RECT {
-                left: 0,
-                top: 0,
-                right: width,
-                bottom: max_height,
-            },
-            GetStockObject(DC_BRUSH),
-        );
-        SetBkMode(dc, TRANSPARENT as i32);
-        SetTextColor(dc, ink);
+        Some(Self::layout(
+            dpi,
+            show_title.then_some(title),
+            lines,
+            ui::TabDormancy::of(t).map(|status| status.description()),
+            thumbnail.then_some(t.id),
+            state.colors.get(),
+        ))
+    }
+
+    fn layout(
+        dpi: u32,
+        title: Option<String>,
+        lines: Vec<String>,
+        status: Option<&str>,
+        thumbnail: Option<u64>,
+        (ink, paper): (u32, u32),
+    ) -> Self {
+        let d = |n| pixels(n, dpi);
+        let width = d(304);
+        let mut labels = Vec::with_capacity(lines.len() + 2);
         let mut row = RECT {
             left: d(12),
             top: d(9),
             right: width - d(12),
             bottom: d(9),
         };
-        if !title.is_empty() && (lines.is_empty() || title != origin) {
-            row.bottom = d(31);
-            draw_line(dc, &title, row, d(14), 600);
+        let mut add_label = |text, height, size, weight| {
+            row.top = row.bottom;
+            row.bottom += height;
+            labels.push(Label {
+                text,
+                bounds: row,
+                size,
+                weight,
+            });
+        };
+        if let Some(title) = title {
+            add_label(title, d(31) - d(9), d(14), 600);
         }
         for line in lines {
-            row.top = row.bottom;
-            row.bottom = row.top + d(18);
-            draw_line(dc, &line, row, d(12), 400);
+            add_label(line, d(18), d(12), 400);
         }
-        if let Some(status) = dormancy {
-            row.top = row.bottom;
-            row.bottom = row.top + status_height;
-            draw_line(dc, status.description(), row, d(12), 600);
+        if let Some(status) = status {
+            add_label(status.into(), d(19), d(12), 600);
         }
-        image.height = row.bottom + d(9);
-        if thumbnail {
-            let thumb = RECT {
-                left: row.left,
-                top: image.height,
-                right: row.right,
-                bottom: image.height + d(158),
-            };
-            if ui::previews::draw(dc, t.id, thumb) {
-                image.has_pixels = true;
-                image.height = thumb.bottom + d(12);
+        let text_height = row.bottom + d(9);
+        let thumbnail = thumbnail.map(|id| {
+            (
+                id,
+                RECT {
+                    left: row.left,
+                    top: text_height,
+                    right: row.right,
+                    bottom: text_height + d(158),
+                },
+            )
+        });
+        Self {
+            labels,
+            thumbnail,
+            thumbnail_drawn: Cell::new(false),
+            width,
+            height: thumbnail.map_or(text_height, |(_, r)| r.bottom + d(12)),
+            ink,
+            paper,
+        }
+    }
+
+    fn bounds(&self) -> RECT {
+        RECT {
+            left: 0,
+            top: 0,
+            right: self.width,
+            bottom: self.height,
+        }
+    }
+
+    unsafe fn paint(&self, dc: HDC, dirty: RECT) -> Option<bool> {
+        // Paint directly to the popup's redirected window surface. Use the
+        // paint clip to skip work for labels and thumbnails outside it.
+        let saved = SaveDC(dc);
+        if saved == 0 {
+            return None;
+        }
+        if IntersectClipRect(dc, dirty.left, dirty.top, dirty.right, dirty.bottom) <= NULLREGION {
+            RestoreDC(dc, saved);
+            return None;
+        }
+        SetDCBrushColor(dc, self.paper);
+        FillRect(dc, &dirty, GetStockObject(DC_BRUSH));
+        SetBkMode(dc, TRANSPARENT as i32);
+        SetTextColor(dc, self.ink);
+        for label in &self.labels {
+            if RectVisible(dc, &label.bounds) != 0 {
+                draw_line(dc, &label.text, label.bounds, label.size, label.weight);
             }
         }
-        Some(image)
+        let drawn = self
+            .thumbnail
+            .filter(|(_, r)| RectVisible(dc, r) != 0)
+            .map(|(id, r)| ui::previews::draw(dc, id, r));
+        RestoreDC(dc, saved);
+        drawn
     }
 }
 
@@ -480,19 +516,13 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
         WM_NCHITTEST => return HTTRANSPARENT as LRESULT,
         WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
         WM_ERASEBKGND => return 1,
+        WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED | WM_DWMCOMPOSITIONCHANGED => {
+            motion::apply_popup_preference(hwnd);
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
         WM_PRINTCLIENT if wp != 0 => {
             if let Some(image) = state.preview.image.borrow().clone() {
-                BitBlt(
-                    wp as HDC,
-                    0,
-                    0,
-                    image.width,
-                    image.height,
-                    image.dc,
-                    0,
-                    0,
-                    SRCCOPY,
-                );
+                let _ = image.paint(wp as HDC, image.bounds());
             }
             return 0;
         }
@@ -501,7 +531,9 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             let mut ps = PAINTSTRUCT::default();
             let dc = BeginPaint(hwnd, &mut ps);
             if let Some(image) = image {
-                BitBlt(dc, 0, 0, image.width, image.height, image.dc, 0, 0, SRCCOPY);
+                if let Some(drawn) = image.paint(dc, ps.rcPaint) {
+                    image.thumbnail_drawn.set(drawn);
+                }
             }
             EndPaint(hwnd, &ps);
         }
@@ -521,6 +553,51 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn laid_out_preview_preserves_text_and_thumbnail_dimensions() {
+        for dpi in [96, 120, 144, 192, 768] {
+            let d = |dip| pixels(dip, dpi);
+            let make = |thumbnail| {
+                Picture::layout(
+                    dpi,
+                    Some("Second tab".into()),
+                    vec!["https://example.org".into(), ":8080".into()],
+                    Some("Sleeping"),
+                    thumbnail,
+                    (0, 0),
+                )
+            };
+            let text_height = d(31) + 2 * d(18) + d(19) + d(9);
+            let text_only = make(None);
+            assert_eq!((text_only.width, text_only.height), (d(304), text_height));
+            assert!(text_only.thumbnail.is_none());
+            assert_eq!(text_only.labels.len(), 4);
+            assert_eq!(text_only.labels[0].bounds.top, d(9));
+            assert_eq!(text_only.labels[3].bounds.bottom, text_height - d(9));
+
+            let origin_only = Picture::layout(
+                dpi,
+                None,
+                vec!["https://example.org".into()],
+                None,
+                None,
+                (0, 0),
+            );
+            assert_eq!(origin_only.height, 2 * d(9) + d(18));
+            assert_eq!(origin_only.labels.len(), 1);
+
+            let picture = make(Some(42));
+            let (id, bounds) = picture.thumbnail.unwrap();
+            assert_eq!(id, 42);
+            assert_eq!((bounds.left, bounds.right), (d(12), d(304) - d(12)));
+            assert_eq!(
+                (bounds.top, bounds.bottom),
+                (text_height, text_height + d(158))
+            );
+            assert_eq!(picture.height, text_height + d(158) + d(12));
+        }
+    }
 
     #[test]
     fn only_inactive_web_tabs_can_use_a_thumbnail_even_when_asleep() {

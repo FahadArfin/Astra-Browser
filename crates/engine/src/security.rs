@@ -15,6 +15,22 @@ use windows::{
     Win32::Foundation::E_POINTER,
 };
 
+/// A browser policy veto. The notice carries no destination or content text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NavigationBlock {
+    UnsafeDestination,
+    ExternalApp,
+}
+
+impl NavigationBlock {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::UnsafeDestination => "Blocked unsafe navigation",
+            Self::ExternalApp => "Blocked external app launch",
+        }
+    }
+}
+
 fn popup_allowed(url: &str, block_popups: bool, user_initiated: bool) -> bool {
     (!block_popups || user_initiated) && allowed(url)
 }
@@ -390,26 +406,54 @@ pub(super) fn install(
             &mut token,
         )?;
         core.add_NavigationStarting(
-            &NavigationStartingEventHandler::create(Box::new(move |_, args| {
-                let args = args.ok_or(E_POINTER)?;
-                let mut uri = PWSTR::null();
-                let read = args.Uri(&mut uri);
-                let url = take_pwstr(uri);
-                if read.is_err() || !allowed(&url) {
-                    args.SetCancel(true)?;
-                    navigation(Event::Status(id, "Blocked unsafe navigation".into()));
-                } else {
-                    CERTIFICATE_ERRORS.with(|errors| errors.borrow_mut().remove(&certificate_key));
-                }
-                Ok(())
+            &NavigationStartingEventHandler::create(Box::new(move |sender, args| {
+                args.ok_or_else(|| windows::core::Error::from(E_POINTER))
+                    .and_then(|args| {
+                        let mut uri = PWSTR::null();
+                        let read = args.Uri(&mut uri);
+                        let url = take_pwstr(uri);
+                        if read.is_err() || !allowed(&url) {
+                            args.SetCancel(true)?;
+                            navigation(Event::NavigationBlocked(
+                                id,
+                                NavigationBlock::UnsafeDestination,
+                            ));
+                        } else {
+                            CERTIFICATE_ERRORS
+                                .with(|errors| errors.borrow_mut().remove(&certificate_key));
+                        }
+                        Ok(())
+                    })
+                    .inspect_err(|_| {
+                        if let Some(view) = sender {
+                            let _ = view.Stop();
+                        }
+                        navigation(Event::Failed(id));
+                    })
             })),
             &mut token,
         )?;
         // OS protocol launches can also originate in subframes.
+        let last_external_block = Cell::new(None::<std::time::Instant>);
         core.add_LaunchingExternalUriScheme(
-            &LaunchingExternalUriSchemeEventHandler::create(Box::new(move |_, args| {
-                args.ok_or(E_POINTER)?.SetCancel(true)?;
-                external(Event::Status(id, "Blocked external app launch".into()));
+            &LaunchingExternalUriSchemeEventHandler::create(Box::new(move |sender, args| {
+                args.ok_or_else(|| windows::core::Error::from(E_POINTER))
+                    .and_then(|args| args.SetCancel(true))
+                    .inspect_err(|_| {
+                        if let Some(view) = sender {
+                            let _ = view.Stop();
+                        }
+                        // Retire the controller if the runtime could not apply the veto.
+                        external(Event::Failed(id));
+                    })?;
+                // Always cancel the request, even when suppressing a repeated notice.
+                if last_external_block
+                    .get()
+                    .is_none_or(|at| at.elapsed().as_secs() >= 1)
+                {
+                    last_external_block.set(Some(std::time::Instant::now()));
+                    external(Event::NavigationBlocked(id, NavigationBlock::ExternalApp));
+                }
                 Ok(())
             })),
             &mut token,

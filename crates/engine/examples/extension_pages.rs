@@ -1,7 +1,7 @@
 //! Run with `cargo run -p engine --example extension_pages` from the workspace root.
 //! Probes two synthetic extension documents in a disposable WebView2 profile.
 
-use engine::{extensions, Environment, Event, SendEvent, View};
+use engine::{extensions, security::NavigationBlock, Environment, Event, SendEvent, View};
 use std::{
     env, fs,
     path::Path,
@@ -206,7 +206,7 @@ fn check_regular_tab(view: &View, events: &Receiver<Event>, url: &str) {
     }
     loop {
         match wait(events) {
-            Event::Status(1, message) if message == "Blocked unsafe navigation" => {
+            Event::NavigationBlocked(1, NavigationBlock::UnsafeDestination) => {
                 println!("Regular Astra tab: blocked {url}");
                 return;
             }

@@ -3,10 +3,9 @@
 use super::{Listing, Process};
 use std::{
     collections::BTreeMap,
-    os::windows::io::AsRawHandle,
-    process::Child,
     sync::{Mutex, MutexGuard},
 };
+use windows_sys::Win32::Foundation::HANDLE;
 
 pub(super) const ROLE: &str = "WebRust2 Servo";
 const DETAIL: &str = "Separate Servo window launched by Astra. Includes the page, JavaScript, media and graphics in one process. It has no browser security sandbox.";
@@ -22,9 +21,8 @@ pub(crate) struct Lease {
 }
 
 impl Lease {
-    pub(crate) fn new(child: &Child) -> Option<Self> {
-        let pid = child.id();
-        let start = Process::read_times(child.as_raw_handle())?.start;
+    pub(crate) fn new(pid: u32, process: HANDLE) -> Option<Self> {
+        let start = Process::read_times(process)?.start;
         registry().insert(pid, start);
         Some(Self { pid, start })
     }

@@ -194,6 +194,7 @@ const SLEEP_PROBE: PCWSTR = w!(r#"
     // Detect mounted chat during the bounded scan even if the site's SPA
     // changed routes while leaving its chat panel connected.
     let youtubeChat = false, youtubeWatch = false, youtubeLive = false, twitchChat = false;
+    let kickBlockers = '';
     const page = window.location;
     if (page?.protocol === 'https:' && !page.port) {
         const host = page.hostname.replace(/\.$/, '');
@@ -202,6 +203,15 @@ const SLEEP_PROBE: PCWSTR = w!(r#"
         youtubeWatch = youtubePlayer && (page.pathname === '/watch' || page.pathname === '/watch/');
         youtubeLive = youtubePlayer && /^\/live\/[A-Za-z0-9_-]+\/?$/.test(page.pathname);
         twitchChat = ['www.twitch.tv', 'm.twitch.tv', 'twitch.tv', 'dashboard.twitch.tv'].includes(host);
+        if (host === 'kick.com' || host === 'www.kick.com') {
+            kickBlockers = ',#channel-chatroom [data-testid="chat-input"]';
+            // A signed-out viewer can still receive live messages. Kick's
+            // replay pages share the message list, so only use it on channel
+            // and channel chat routes. An active composer can survive routing.
+            if (/^\/[A-Za-z0-9_-]+(?:\/chatroom)?\/?$/.test(page.pathname)) {
+                kickBlockers += ',#channel-chatroom #chatroom-messages';
+            }
+        }
     }
 
     // Only use the additional hint cases if the document-start edit watch
@@ -270,7 +280,8 @@ const SLEEP_PROBE: PCWSTR = w!(r#"
 
     // Never treat an incomplete scan as clearance. Count text and comment
     // nodes too, and share both limits across all open shadow trees.
-    let blockers = 'iframe,frame,object,embed,canvas,select,progress,[contenteditable],[shadowrootmode]';
+    let blockers = 'iframe,frame,object,embed,canvas,select,progress,[contenteditable],[shadowrootmode]'
+        + kickBlockers;
     if (twitchChat) {
         blockers += ',.chat-room,[data-a-target="chat-room-component-layout"],[data-a-target="chat-scroller"]'
             + ',[data-test-selector="chat-scrollable-area__message-container"]';
@@ -614,7 +625,7 @@ const PLAYBACK_WINDOW: &str = r#"
     const limit = 120000;
     const sameSource = (state, media) => state.src === media.currentSrc
         && (state.srcObject ? state.srcObject.deref() === media.srcObject : !media.srcObject);
-    function sampleResolution(state, media) {
+    function sampleResolution(state, media, now) {
         const width = media.videoWidth;
         const height = media.videoHeight;
         if (!width || !height || (width === state.width && height === state.height)) return;
@@ -625,6 +636,17 @@ const PLAYBACK_WINDOW: &str = r#"
             if (pixels > previousPixels) state.increases++;
             if (pixels < previousPixels) state.reductions++;
         }
+        // Keep only the latest three transitions. Read the playhead on change,
+        // using the same event-driven sampling as the aggregate counters.
+        const changes = state.recentChanges ??= [];
+        if (changes.length === 3) changes.shift();
+        changes.push({
+            from: [state.width, state.height],
+            to: [width, height],
+            elapsed_ms: Math.floor(now - state.start),
+            position_tenths: seconds(media.currentTime * 10),
+            during_seek: state.seeking
+        });
         state.width = width;
         state.height = height;
     }
@@ -658,6 +680,7 @@ const PLAYBACK_WINDOW: &str = r#"
             changes: state.changes, increases: state.increases, reductions: state.reductions,
             start_resolution: state.startResolution,
             end_resolution: [state.width, state.height],
+            recent_changes: state.recentChanges,
             waits: state.waits, wait_ms: Math.floor(state.waited + pending),
             longest_ms: Math.floor(Math.max(state.longest, pending)),
             min_ahead_tenths: state.minAhead,
@@ -682,11 +705,13 @@ const PLAYBACK_WINDOW: &str = r#"
         if (t - state.start >= limit || !m.isConnected || m.error || m.ended
             || m.paused || m.playbackRate <= 0 || document.hidden
             || !sameSource(state, m)) return stopObservation(state);
+        if (type === 'seeking' || type === 'seeked') state.seeking = true;
         if (!m.seeking && (type === 'resize' || type === 'playing' || type === 'seeked')) {
-            sampleResolution(state, m);
+            sampleResolution(state, m, t);
         }
         if (type === 'seeked') {
             // A seek inside buffered data can resume without another playing event.
+            state.seeking = m.seeking;
             state.running = !m.seeking && m.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA;
             return;
         }
@@ -734,7 +759,7 @@ const PLAYBACK_WINDOW: &str = r#"
                 && elapsed >= 0 && elapsed < limit) {
                 // The browser may have updated the dimensions before delivering resize.
                 if (!target.seeking) {
-                    sampleResolution(prior, target);
+                    sampleResolution(prior, target, now);
                     sampleBuffer(prior, bufferSample);
                 }
                 return report(prior, now, frames, prior.startWindow && seekableWindow(target));
@@ -753,6 +778,7 @@ const PLAYBACK_WINDOW: &str = r#"
             width: target.videoWidth, height: target.videoHeight,
             running: target.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA && target.played.length > 0,
             changes: 0, increases: 0, reductions: 0,
+            recentChanges: null, seeking: false,
             waits: 0, waitingSince: null, waited: 0, longest: 0,
             minAhead: bufferSample,
             startFrames: frames,
@@ -850,12 +876,43 @@ struct Adaptation {
     reductions: u16,
     start_resolution: [u32; 2],
     end_resolution: [u32; 2],
+    recent_changes: Option<Vec<ResolutionChange>>,
     waits: u16,
     wait_ms: u32,
     longest_ms: u32,
     min_ahead_tenths: Option<u32>,
     frame_delta: Option<[u32; 2]>,
     seekable_advance: Option<[u32; 2]>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResolutionChange {
+    from: [u32; 2],
+    to: [u32; 2],
+    elapsed_ms: u32,
+    position_tenths: Option<u32>,
+    during_seek: bool,
+}
+
+impl Adaptation {
+    fn valid_recent_changes(&self, changes: &[ResolutionChange]) -> bool {
+        let count = usize::from(self.changes);
+        if changes.len() != count.min(3) || changes.is_empty() {
+            return false;
+        }
+        (changes.len() < count || changes[0].from == self.start_resolution)
+            && changes[changes.len() - 1].to == self.end_resolution
+            && changes.iter().all(|change| {
+                !change.from.contains(&0)
+                    && !change.to.contains(&0)
+                    && change.from != change.to
+                    && change.elapsed_ms <= self.elapsed_ms
+            })
+            && changes
+                .windows(2)
+                .all(|pair| pair[0].to == pair[1].from && pair[0].elapsed_ms <= pair[1].elapsed_ms)
+    }
 }
 
 #[derive(Deserialize)]
@@ -978,6 +1035,7 @@ fn snapshot(json: &str, audio: Option<bool>, tab_muted: Option<bool>) -> Option<
             buffer.ranges,
         ));
     }
+    let mut recent_changes = None;
     if let Some(sample) = o.adaptation {
         let [start_width, start_height] = sample.start_resolution;
         let [end_width, end_height] = sample.end_resolution;
@@ -989,6 +1047,10 @@ fn snapshot(json: &str, audio: Option<bool>, tab_muted: Option<bool>) -> Option<
             || [start_width, start_height, end_width, end_height].contains(&0)
             || (sample.changes == 0 && sample.start_resolution != sample.end_resolution)
             || (sample.waits == 0 && sample.wait_ms != 0)
+            || sample
+                .recent_changes
+                .as_ref()
+                .is_some_and(|changes| !sample.valid_recent_changes(changes))
             || sample
                 .frame_delta
                 .is_some_and(|[dropped, total]| total == 0 || dropped > total)
@@ -1038,6 +1100,7 @@ fn snapshot(json: &str, audio: Option<bool>, tab_muted: Option<bool>) -> Option<
                     "Seekable window advanced (start +{start} s, end +{end} s)"
                 ));
             }
+            recent_changes = sample.recent_changes;
         }
     }
     let codecs = [
@@ -1059,6 +1122,31 @@ fn snapshot(json: &str, audio: Option<bool>, tab_muted: Option<bool>) -> Option<
         parts.push(format!("canPlayType: {}", codecs.join(", ")));
     }
     let mut summary = parts.join(" · ");
+    if let Some(changes) = recent_changes {
+        use std::fmt::Write as _;
+
+        summary.push_str("\nRecent resolution changes");
+        for change in changes {
+            let [from_width, from_height] = change.from;
+            let [to_width, to_height] = change.to;
+            let elapsed = f64::from(change.elapsed_ms) / 1000.0;
+            let _ = write!(
+                summary,
+                "\n{from_width}×{from_height} → {to_width}×{to_height} · +{elapsed:.1} s"
+            );
+            if let Some(position) = change.position_tenths {
+                let _ = write!(
+                    summary,
+                    " · media {}.{}",
+                    clock(position / 10),
+                    position % 10
+                );
+            }
+            if change.during_seek {
+                summary.push_str(" · after seek");
+            }
+        }
+    }
     if let Some(session) = o.session {
         let state = match session.state {
             WebPlaybackState::Playing => "Playing",
@@ -1687,6 +1775,30 @@ mod tests {
             check([filter, search], hint);
             check([filter, search, chatMessages], null);
             search.value = '';
+            const kickShell = new Element('div', { selectors: ['#channel-chatroom'] });
+            const kickMessages = new Element('div', {
+                selectors: ['#chatroom-messages', '#channel-chatroom #chatroom-messages']
+            });
+            const kickInput = new Element('div', {
+                selectors: ['#channel-chatroom [data-testid="chat-input"]']
+            });
+            for (const url of ['https://kick.com/example', 'https://www.kick.com/example/chatroom/']) {
+                win.location = new URL(url);
+                check([kickShell, video], hint);
+                check([kickMessages, video], null);
+                check([new Element('div', { selectors: ['#chatroom-messages'] }), video], hint);
+            }
+            for (const url of ['https://kick.com/example/videos/replay', 'https://kick.com/video/replay',
+                               'https://kick.com/category/just-chatting']) {
+                win.location = new URL(url);
+                check([kickMessages, video], hint);
+                check([kickInput, video], null);
+            }
+            for (const url of ['https://kick.com.example.org/example', 'https://kick.com:4433/example',
+                               'http://kick.com/example']) {
+                win.location = new URL(url);
+                check([kickMessages, kickInput, video], hint);
+            }
             doc.activeElement = search;
             check([search], null);
             doc.pictureInPictureElement = video;
@@ -1795,6 +1907,92 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success());
+    }
+
+    #[test]
+    fn resolution_timeline_keeps_recent_switches_and_marks_seeks() {
+        let fixture = r#"
+            const assert = require('node:assert/strict');
+            let now = 100;
+            const performance = { now: () => now };
+            const window = { addEventListener() {} };
+            const document = { addEventListener() {}, visibilityState: 'visible', hidden: false };
+            const HTMLMediaElement = { HAVE_FUTURE_DATA: 3 };
+            const setTimeout = () => 0;
+            const clearTimeout = () => {};
+            $WINDOW
+            const video = {
+                addEventListener() {}, isConnected: true, paused: false, ended: false,
+                currentSrc: 'blob:fixture', readyState: 3, playbackRate: 1, played: { length: 1 },
+                currentTime: 1, videoWidth: 1920, videoHeight: 1080
+            };
+            const fire = (type, isTrusted = true) =>
+                handleObservationEvent.call(document[key], { currentTarget: video, type, isTrusted });
+            const show = (width, height, time, ms) => {
+                Object.assign(video, { videoWidth: width, videoHeight: height, currentTime: time });
+                now = ms + 100;
+            };
+            assert.equal(observeAdaptation(video, null, null).recent_changes, null);
+            show(640, 360, 2, 1000);
+            fire('resize');
+            fire('resize'); // Duplicate event at the same size.
+            video.seeking = true;
+            fire('seeking');
+            show(1280, 720, 16.7, 3000);
+            fire('resize'); // No sample while seeking.
+            video.seeking = false;
+            fire('seeked');
+            show(640, 360, Infinity, 4000);
+            fire('resize');
+            show(1920, 1080, 18.7, 5000);
+            fire('resize', false);
+            assert.equal(document[key].changes, 3);
+            // The final size is available before the trusted resize event.
+            const observed = observeAdaptation(video, null, null);
+            assert.equal(observed.changes, 4);
+            assert.equal(observed.increases, 2);
+            assert.equal(observed.reductions, 2);
+            assert.deepEqual(observed.recent_changes, [
+                { from: [640, 360], to: [1280, 720], elapsed_ms: 3000,
+                  position_tenths: 167, during_seek: true },
+                { from: [1280, 720], to: [640, 360], elapsed_ms: 4000,
+                  position_tenths: null, during_seek: false },
+                { from: [640, 360], to: [1920, 1080], elapsed_ms: 5000,
+                  position_tenths: 187, during_seek: false }
+            ]);
+            assert.equal(document[key], undefined);
+        "#;
+        let status = std::process::Command::new("node")
+            .arg("-e")
+            .arg(fixture.replace("$WINDOW", PLAYBACK_WINDOW))
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    #[test]
+    fn reports_recent_resolution_changes_and_rejects_a_broken_timeline() {
+        let reading = IDLE.replace(
+            "\"frames\":null",
+            r#""frames":null,"adaptation":{"elapsed_ms":7000,"changes":2,"increases":1,
+            "reductions":1,"start_resolution":[640,360],"end_resolution":[640,360],
+            "waits":0,"wait_ms":0,"longest_ms":0,"recent_changes":[
+                {"from":[640,360],"to":[320,180],"elapsed_ms":2040,"position_tenths":61,"during_seek":false},
+                {"from":[320,180],"to":[640,360],"elapsed_ms":5360,"position_tenths":null,"during_seek":true}
+            ]}"#,
+        );
+        let result = snapshot(&reading, None, None).unwrap();
+        assert!(result.summary.contains(
+            "Recent resolution changes\n640×360 → 320×180 · +2.0 s · media 0:06.1\n320×180 → 640×360 · +5.4 s · after seek"
+        ));
+        for (valid, invalid) in [
+            (r#""from":[320,180]"#, r#""from":[320,181]"#),
+            (r#""elapsed_ms":5360"#, r#""elapsed_ms":1010"#),
+            (r#""elapsed_ms":5360"#, r#""elapsed_ms":7010"#),
+            (r#""changes":2"#, r#""changes":3"#),
+        ] {
+            assert!(snapshot(&reading.replace(valid, invalid), None, None).is_none());
+        }
     }
 
     #[test]

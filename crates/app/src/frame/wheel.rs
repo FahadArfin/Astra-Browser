@@ -68,74 +68,6 @@ impl Wheel {
     }
 }
 
-fn has_cycle_destination(view: &Snapshot) -> bool {
-    let active = view.window.active;
-    let mut tabs = view.tab_order.iter().filter(|tab| tab.in_workspace);
-    let Some(first) = tabs.next() else {
-        return false;
-    };
-    let Some(group) = first.group.filter(|id| {
-        view.window
-            .groups
-            .iter()
-            .any(|group| group.id == *id && group.collapsed)
-    }) else {
-        return first.id != active || tabs.next().is_some();
-    };
-    // A workspace containing only one collapsed group displays its active
-    // member. Cycling it would only sync the browser and refocus its WebView.
-    let mut active_is_member = first.id == active;
-    for tab in tabs {
-        if tab.group != Some(group) {
-            return true;
-        }
-        active_is_member |= tab.id == active;
-    }
-    !active_is_member
-}
-
-// A fast wheel can deliver several detents in one packet. Resolve just the
-// destination so that intermediate tabs never resume or acquire controllers.
-// Snapshot.window contains only the current page, so mirror Window::visible
-// over the compact full order, including active collapsed representatives.
-fn destination(view: &Snapshot, steps: i32) -> Option<u64> {
-    let active = view.window.active;
-    let collapsed: HashSet<_> = view
-        .window
-        .groups
-        .iter()
-        .filter(|g| g.collapsed)
-        .map(|g| g.id)
-        .collect();
-    let active_group = view.tab_order.iter().find(|t| t.id == active)?.group;
-    let visible = || {
-        let collapsed = &collapsed;
-        let mut seen = HashSet::new();
-        view.tab_order.iter().filter_map(move |tab| {
-            if !tab.in_workspace {
-                return None;
-            }
-            let Some(group) = tab.group.filter(|id| collapsed.contains(id)) else {
-                return Some(tab.id);
-            };
-            seen.insert(group)
-                .then_some(if Some(group) == active_group {
-                    active
-                } else {
-                    tab.id
-                })
-        })
-    };
-    let mut tabs = visible();
-    let index = tabs.position(|id| id == active)?;
-    let count = index + 1 + tabs.count();
-    let target = (index as i64 + i64::from(steps)).rem_euclid(count as i64) as usize;
-    if target == index {
-        return None;
-    }
-    visible().nth(target)
-}
-
 unsafe fn native_packet() -> bool {
     // DefWindowProc can propagate an unhandled wheel from a child. Only
     // process packets backed by an input device to avoid replaying that wheel.
@@ -228,18 +160,10 @@ pub(super) unsafe fn handle(
         return false;
     }
     let steps = state.wheel.steps(msg, wp, GetMessageTime() as u32);
-    let action = match steps {
-        0 => None,
-        _ if view.tab_order.len() < 2 => None,
-        1 | -1 => has_cycle_destination(view).then_some(if steps == 1 {
-            Action::NextTab
-        } else {
-            Action::PrevTab
-        }),
-        _ => destination(view, steps).map(Action::Select),
-    };
-    if let Some(action) = action {
-        queue(Msg::Act(view.window.id, action));
+    if steps != 0 && view.tab_order.len() >= 2 {
+        // Resolve the signed detents after earlier wheel commands have applied.
+        // Native callbacks can share a snapshot while a nested pump is active.
+        queue(Msg::TabWheel(view.window.id, steps));
     }
     true
 }

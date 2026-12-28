@@ -1,6 +1,6 @@
 [package]
 name = "astra"
-version = "0.1.16"
+version = "0.1.17"
 edition = "2021"
 
 [dependencies]
@@ -8,7 +8,7 @@ serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 url.workspace = true
 model.workspace = true
-windows-sys.workspace = true
+windows-sys = { workspace = true, features = ["Win32_System_Time"] }
 windows.workspace = true
 windows-core = "=0.61.2"
 webview2-com.workspace = true
@@ -16,6 +16,9 @@ engine = {path="../engine"}
 ui = {path="../ui"}
 storage = {path="../storage"}
 migration = {path="../migration"}
+
+[dev-dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_StationsAndDesktops"] }
 
 [build-dependencies]
 embed-resource = "3"

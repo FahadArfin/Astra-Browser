@@ -11,6 +11,7 @@ from unittest.mock import Mock, patch
 
 with patch.object(sys, "path", [str(Path(__file__).resolve().parent), *sys.path]):
     import decoder
+    import hdr_playback
 
 
 def player(name="D3D11VideoDecoder", platform=True):
@@ -99,7 +100,82 @@ class EvidenceTests(unittest.TestCase):
                     self.assertFalse(result["passed"])
 
 
+class HDRTests(unittest.TestCase):
+    def test_decoder_selection_and_general_display_range_cannot_prove_frame_format_or_video_range(self):
+        samples = [
+            {"display_range": "high", "video_dynamic_range": "unavailable",
+             "frame": {"status": "observed", "format": None, "color": hdr_playback.FRAME_COLORS["pq"],
+                       "timestamp_us": offset}}
+            for offset in (1000, 2000)
+        ]
+        result = trial(
+            foreground={"non_dropped_fps": 30}, graceful_exit=True,
+            checks={"frames": True, "stable_d3d11_platform_decoder": True, "decode_or_codec_activity": True},
+            samples=[], color_samples=samples, decoder_format_selections=["NV12", "P010LE"],
+            video_track={"status": "not_reported"},
+        )
+        hdr_playback.assess(result, "pq", "high")
+        self.assertTrue(result["accelerated_playback_passed"])
+        self.assertTrue(result["decoded_color_playback_passed"])
+        self.assertEqual(result["last_decoder_texture_selection"], "P010LE")
+        self.assertIsNone(result["observed_playback_frame_format"])
+        self.assertIsNone(result["reported_track_color_matches_fixture"])
+        self.assertFalse(result["passed"])
+
+        for sample in samples:
+            sample["video_dynamic_range"] = "high"
+            sample["frame"]["format"] = "I420P10"
+        hdr_playback.assess(result, "pq", "high")
+        self.assertTrue(result["passed"])
+        samples[1]["video_dynamic_range"] = "standard"
+        hdr_playback.assess(result, "pq", "high")
+        self.assertEqual(result["display_capabilities"]["video_dynamic_range"], "changed")
+        self.assertFalse(result["passed"])
+
+        samples[1]["frame"]["timestamp_us"] = samples[0]["frame"]["timestamp_us"]
+        hdr_playback.assess(result, "pq", None)
+        self.assertFalse(result["decoded_color_playback_passed"])
+        self.assertFalse(result["passed"])
+        result["checks"]["decode_or_codec_activity"] = False
+        hdr_playback.assess(result, "pq", None)
+        self.assertFalse(result["accelerated_playback_passed"])
+
+
 class EventTests(unittest.TestCase):
+    def test_track_color_requires_one_stable_track_and_omits_private_metadata(self):
+        expected = {"primaries": "BT2020", "transfer": "SMPTEST2084",
+                    "matrix": "BT2020_NCL", "range": "LIMITED"}
+        track = {"codec": "av1", "color space": {**expected, "private": "private-value"}}
+        players, color = {}, {}
+        decoder.update_player(players, properties(kVideoTracks=json.dumps([track])), color)
+        self.assertEqual(color, {"private-id": {"status": "reported", "color": expected}})
+        self.assertEqual(list(players.values()), [{}])
+
+        for ambiguous, status in (([track, track], "multiple_tracks"),
+                                  ([{**track, "codec": "vp9"}], "unexpected_codec"),
+                                  ([{**track, "color space": {**expected, "transfer": "private-value"}}],
+                                   "incomplete_color")):
+            with self.subTest(ambiguous=ambiguous):
+                report = decoder.track_report(ambiguous)
+                self.assertEqual(report["status"], status)
+                self.assertNotIn("private-", json.dumps(report))
+        changed = {**track, "color space": {**expected, "transfer": "BT709"}}
+        decoder.update_player(players, properties(kVideoTracks=[changed]), color)
+        decoder.update_player(players, properties(kVideoTracks=[track]), color)
+        self.assertEqual(color, {"private-id": {"status": "changed"}})
+
+    def test_frame_probe_retains_only_allowlisted_metadata(self):
+        value = {"dynamic-range": "standard", "video-dynamic-range": "private-range",
+                 "frame": {"format": "private-format", "color": {
+                     "primaries": "bt2020", "transfer": "pq", "matrix": "private-matrix", "fullRange": 1},
+                     "timestamp": 2_500_000, "url": "https://private.invalid"}, "other": "private-other"}
+        sample = decoder.playback_color_probe({"result": {"result": {"value": value}}})
+        self.assertEqual(sample, {"display_range": "standard", "video_dynamic_range": "unavailable",
+                                  "frame": {"status": "observed", "format": None, "timestamp_us": 2_500_000,
+                                            "color": {"primaries": "bt2020", "transfer": "pq", "matrix": None,
+                                                      "full_range": None}}})
+        self.assertEqual(decoder.playback_color_probe({})["frame"], {"status": "unavailable"})
+
     def test_change_is_sticky_even_if_the_original_value_returns(self):
         for changed in ({"kVideoDecoderName": "FFmpegVideoDecoder"}, {"kIsPlatformVideoDecoder": "false"}):
             with self.subTest(changed=changed):
@@ -130,6 +206,16 @@ class EventTests(unittest.TestCase):
         decoder.texture_evidence(invalid, tags)
         decoder.texture_evidence({**messages(bind), "method": "Media.playerEventsAdded"}, tags)
         self.assertFalse(tags)
+
+    def test_native_format_reports_and_texture_selections_keep_order_and_source_distinct(self):
+        tags, selections, native = set(), [], []
+        decoder.texture_evidence(messages("D3DVideoDecoder producing NV12", "D3DVideoDecoder: Selected NV12",
+                                          "D3D11VideoDecoder producing P010", "D3DVideoDecoder: Selected P010LE",
+                                          "D3DVideoDecoder producing P010 https://private.invalid"),
+                                 tags, selections, native)
+        self.assertEqual(tags, {"NV12", "P010LE"})
+        self.assertEqual(selections, ["NV12", "P010LE"])
+        self.assertEqual(native, ["NV12", "P010"])
 
     def test_report_excludes_raw_ids_unknown_properties_and_messages(self):
         # CDP can deliver player events before acknowledging Media.enable.

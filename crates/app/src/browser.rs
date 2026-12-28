@@ -112,6 +112,31 @@ fn move_outside(l: &mut Live) -> bool {
     true
 }
 
+// Chromium serializes ordinary same-document addresses with an absolute
+// origin and a slash before the path. An exact, already validated origin
+// followed by this restricted suffix cannot introduce a different authority
+// or any character rejected by the URL policy. Other forms use the parser.
+pub(super) fn has_serialized_origin(url: &str, origin: &str) -> bool {
+    !origin.is_empty()
+        && url.strip_prefix(origin).is_some_and(|path| {
+            path.starts_with('/')
+                && path
+                    .bytes()
+                    .all(|byte| byte.is_ascii_graphic() && byte != b'\\')
+        })
+}
+
+pub(super) fn validated_serialized_origin(url: &str) -> Option<&str> {
+    let (scheme, rest) = url.split_once("://")?;
+    let (authority, _) = rest.split_once('/')?;
+    let origin = &url[..scheme.len() + 3 + authority.len()];
+    (origin.len() <= 320
+        && has_serialized_origin(url, origin)
+        && navigation::web_url(origin)
+            .is_some_and(|parsed| &parsed[..url::Position::BeforePath] == origin))
+    .then_some(origin)
+}
+
 // A native dialog or resize can stall dispatch while a feed keeps updating
 // history. Compact only the uninterrupted tail, after queue() has replaced
 // any stale title. Never discard the last distinct hop (A -> B -> A must
@@ -155,27 +180,11 @@ fn compact_feed_tail(messages: &mut VecDeque<Msg>, token: u64, id: u64) {
     };
     // A feed can put a long cursor or serialized state in the query. Avoid
     // copying that data into a URL parser on the callback stack. Group only
-    // exact ASCII origins and leave full validation to metadata dispatch.
-    let Some((_, path)) = latest
-        .split_once("://")
-        .and_then(|(_, rest)| rest.split_once('/'))
-    else {
+    // exact serialized origins and leave other forms to metadata dispatch.
+    let Some(origin) = validated_serialized_origin(latest) else {
         return;
     };
-    let origin = &latest[..latest.len() - path.len() - 1];
-    if origin.len() > 320 || !path.bytes().all(|byte| byte.is_ascii_graphic()) {
-        return;
-    }
-    let matches_origin = |url: &str| {
-        url.strip_prefix(origin).is_some_and(|path| {
-            path.starts_with('/') && path.bytes().all(|byte| byte.is_ascii_graphic())
-        })
-    };
-    if matches_origin(previous)
-        && matches_origin(oldest)
-        && navigation::web_url(origin)
-            .is_some_and(|parsed| &parsed[..url::Position::BeforePath] == origin)
-    {
+    if has_serialized_origin(previous, origin) && has_serialized_origin(oldest, origin) {
         messages.remove(oldest_index);
     }
 }
@@ -226,6 +235,8 @@ impl App {
     }
 
     pub(super) fn sync(&mut self) -> Result<(), String> {
+        let _retired_presentation = self.retire_invalid_presentation();
+        let presentation = self.auto_float.placement();
         let s = &mut self.state.session;
         if s.windows.is_empty() {
             self.capture_pending = None;
@@ -243,7 +254,13 @@ impl App {
         let mut redraw = HashSet::new();
         for (wi, w) in s.windows.iter_mut().enumerate() {
             if !self.frames.contains_key(&w.id) {
-                let f = Frame::new(w, &self.state.settings, self.profile.private, self.size)?;
+                let f = Frame::new(
+                    w,
+                    &self.state.settings,
+                    self.profile.private,
+                    self.size,
+                    self.no_address_menu_clipboard,
+                )?;
                 self.frames.insert(w.id, f);
             }
             let frame = self.frames.get_mut(&w.id).unwrap();
@@ -287,13 +304,17 @@ impl App {
                 } else {
                     None
                 };
-                let shown = which.filter(|_| !minimized);
+                let placement = presentation.filter(|(id, _, _)| *id == t.id);
+                let shown = placement
+                    .map(|(_, _, rect)| rect)
+                    .or_else(|| which.filter(|_| !minimized));
+                let parent = placement.map_or(frame.hwnd, |(_, parent, _)| parent);
                 let explicit = eager.contains(&t.id);
                 let attached = self.live.contains_key(&t.id);
                 let reservation = self.creating.reconcile(t.id, shown.is_some(), explicit);
                 let pending = reservation == Some(true);
                 if attached || shown.is_some() || explicit || reservation.is_some() {
-                    locations.insert(t.id, (wi, ti, frame.hwnd));
+                    locations.insert(t.id, (wi, ti, parent));
                 }
                 if pending && (!t.loading || t.sleeping) {
                     t.loading = true;
@@ -346,13 +367,9 @@ impl App {
             let muted = t.muted || self.state.settings.muted_sites.contains(origin);
             let zoom = self.state.settings.page_zoom(origin);
             unsafe {
-                if parent != l.parent {
-                    if l.view.controller.SetParentWindow(Parent(parent)).is_err() {
-                        detached.push(id);
-                        continue;
-                    }
-                    l.parent = parent;
-                    l.bounds = None;
+                if parent != l.parent && super::auto_float::reparent_player(l, parent).is_err() {
+                    detached.push(id);
+                    continue;
                 }
                 if muted != l.muted {
                     if let Ok(core) = l.view.core.cast::<ICoreWebView2_8>() {
@@ -385,7 +402,7 @@ impl App {
                             detached.push(id);
                         }
                     }
-                    if l.shown {
+                    if l.shown && parent == self.frames[&w.id].hwnd {
                         self.frames[&w.id].track_pane(
                             id != w.active,
                             id,
@@ -473,6 +490,7 @@ impl App {
             if let Some(t) = s.tab_mut(id) {
                 t.failed = true;
                 t.loading = false;
+                t.audio = false;
                 t.title = "View unavailable. Reload to retry.".into();
                 redraw.insert(s.windows[locations[&id].0].id);
             }
@@ -722,9 +740,13 @@ impl App {
                         continue;
                     }
                     let live = self.live.get_mut(&id).unwrap();
-                    // Drop the parser's URL buffer before calling WebView or
-                    // rebuilding snapshots. Keep only a changed origin.
-                    let same_origin = {
+                    // Skip allocating and canonicalizing long feed cursors
+                    // when the source proves its previously validated origin.
+                    // Parse new documents and addresses outside that subset.
+                    let same_origin = if !new_document && has_serialized_origin(&url, &live.origin)
+                    {
+                        true
+                    } else {
                         let Some(parsed) = navigation::web_url(&url) else {
                             continue;
                         };
@@ -763,7 +785,7 @@ impl App {
                     }
                     // Loading edges reconcile controllers separately. History
                     // edits during a long load still need only the local frame.
-                    if new_document || !same_origin {
+                    if new_document || !same_origin || self.auto_float.presenting(id) {
                         self.dirty = true;
                         return self.sync();
                     }
@@ -809,10 +831,12 @@ impl App {
             | Complete(id, _)
             | Popup(id, _)
             | Notice(id, _)
+            | NotificationPermission(id, _)
             | Action(id, _)
             | MediaKey(id)
             | Fullscreen(id, _)
             | Status(id, _)
+            | NavigationBlocked(id, _)
             | DownloadWarning(id, _)
             | Failed(id) => Some(*id),
         };
@@ -894,11 +918,13 @@ impl App {
                 }
                 t.sleeping = false;
                 t.discarded = false;
-                if !self.profile.private {
-                    engine::video_link::register(&view, move |website, stamp| {
-                        queue(Msg::VideoLink(id, token, stamp, website));
-                    });
-                }
+                engine::video_link::register(
+                    &view,
+                    !self.profile.private,
+                    move |command, stamp| {
+                        queue(Msg::LinkMenu(id, token, stamp, command));
+                    },
+                );
                 let result = view
                     .update_preferences(&self.state.settings)
                     .map_err(|_| "Could not activate this tab’s content filters.")
@@ -1000,10 +1026,14 @@ impl App {
                 self.site_notice(id, notice);
                 return Ok(());
             }
+            NotificationPermission(id, request) => {
+                self.notification_permission(id, request);
+                return Ok(());
+            }
             Popup(id, url) => {
                 if navigation::allowed(&url) {
                     if let Some(wid) = session.window_for_tab(id) {
-                        session.new_tab(wid, url, true);
+                        session.new_tab(wid, url, !self.auto_float.presenting(id));
                         self.dirty = true;
                     }
                 }
@@ -1033,6 +1063,7 @@ impl App {
                 if let Some(t) = session.tab_mut(id) {
                     t.failed = true;
                     t.loading = false;
+                    t.audio = false;
                     t.title = "This tab stopped responding. Press F5 to restore.".into();
                 }
             }
@@ -1044,8 +1075,12 @@ impl App {
                     }
                 }
             }
-            DownloadWarning(id, text) => {
-                self.download_warning(id, text);
+            DownloadWarning(id, warning) => {
+                self.download_warning(id, warning);
+                return Ok(());
+            }
+            NavigationBlocked(id, reason) => {
+                self.navigation_block(id, reason);
                 return Ok(());
             }
             Status(id, text) => {
@@ -1115,32 +1150,57 @@ impl App {
             }
             Msg::Engine(token, e) => return self.engine(token, e),
             Msg::Go(wid, url) => return self.go(wid, &url),
-            Msg::VideoLink(id, generation, stamp, website) => {
+            Msg::CopyCleanAddress(wid, url) => {
+                if self
+                    .frames
+                    .get(&wid)
+                    .is_some_and(|frame| !platform::copy(frame.hwnd, &url))
+                {
+                    return Err("The clipboard is unavailable.".into());
+                }
+                return Ok(());
+            }
+            Msg::LinkMenu(id, generation, stamp, command) => {
                 // Dispatch outside the COM callback. The tab can navigate or
                 // be replaced while Chromium's menu or our prompt is open.
-                let Some(wid) = self.state.session.window_for_tab(id) else {
+                let session = &self.state.session;
+                let Some(wid) = session.window_for_tab(id) else {
+                    return Ok(());
+                };
+                let (Some(frame), Some(window)) = (self.frames.get(&wid), session.window(wid))
+                else {
                     return Ok(());
                 };
                 let valid = || {
-                    !self.profile.private
-                        && self.closing.is_none()
+                    self.closing.is_none()
                         && stamp.is_current()
-                        && self
-                            .live
-                            .get(&id)
-                            .is_some_and(|live| live.shown && live.generation == generation)
-                        && self
-                            .state
-                            .session
-                            .window(wid)
-                            .is_some_and(|w| w.active == id)
+                        && self.live.get(&id).is_some_and(|live| {
+                            live.shown && live.generation == generation && live.parent == frame.hwnd
+                        })
                 };
-                let Some(frame) = self.frames.get(&wid).filter(|_| valid()) else {
+                if !valid() {
                     return Ok(());
-                };
-                let request = webrust2_routes::offer_video(frame.hwnd, &website)?;
-                if let Some(request) = request.filter(|_| valid()) {
-                    return request.open_window();
+                }
+                match command {
+                    engine::video_link::Command::CopyClean(url) => {
+                        let secondary = !frame.fullscreen
+                            && window.split == Some(id)
+                            && window
+                                .tabs
+                                .iter()
+                                .any(|tab| tab.id == id && tab.workspace == window.workspace);
+                        if (window.active == id || secondary) && !platform::copy(frame.hwnd, &url) {
+                            return Err("The clipboard is unavailable.".into());
+                        }
+                    }
+                    engine::video_link::Command::OpenVideo(website) => {
+                        if !self.profile.private && window.active == id {
+                            let request = webrust2_routes::offer_video(frame.hwnd, &website)?;
+                            if let Some(request) = request.filter(|_| valid()) {
+                                return request.open_window();
+                            }
+                        }
+                    }
                 }
                 return Ok(());
             }
@@ -1161,6 +1221,9 @@ impl App {
                 return Ok(());
             }
             Msg::Resize(wid) => {
+                if self.resize_automatic_float(wid) {
+                    return Ok(());
+                }
                 let Some(frame) = self.frames.get(&wid) else {
                     return Ok(());
                 };
@@ -1195,6 +1258,17 @@ impl App {
             }
             Msg::Checked(token, id, risk, scroll) => return self.checked(token, id, risk, scroll),
             Msg::Act(wid, a) => return self.action(wid, a, None, None),
+            Msg::TabWheel(wid, steps) => {
+                let destination = self.state.session.window(wid).and_then(|window| {
+                    window
+                        .cycle_destination(steps)
+                        .filter(|&tab| tab != window.active)
+                });
+                if let Some(tab) = destination {
+                    return self.action(wid, Action::Select(tab), None, None);
+                }
+                return Ok(());
+            }
             Msg::AccessibilitySelect(wid, tab) => return self.select_accessible_tab(wid, tab),
             Msg::MediaControlsReady(result) => return self.finish_media_controls(result),
             Msg::ExtensionPages(id, pages) => {
@@ -1320,7 +1394,35 @@ impl App {
 
 #[cfg(test)]
 mod feed_tests {
-    use super::{compact_feed_tail, Event, Msg, VecDeque};
+    use super::{compact_feed_tail, has_serialized_origin, Event, Msg, VecDeque};
+
+    #[test]
+    fn feed_cursor_fast_path_requires_the_exact_validated_authority() {
+        let origin = "https://feed.test:8443";
+        let long_cursor = format!("{origin}/posts?cursor={}#post", "a%2Fb".repeat(8192));
+        for address in [
+            long_cursor.as_str(),
+            "https://feed.test:8443//other.test/path",
+            "https://feed.test:8443/%2E%2E/item",
+        ] {
+            assert!(has_serialized_origin(address, origin));
+            let parsed = model::navigation::web_url(address).unwrap();
+            assert_eq!(&parsed[..url::Position::BeforePath], origin);
+        }
+        for address in [
+            "https://feed.test:8443.other.test/posts",
+            "https://feed.test:8443@other.test/posts",
+            "https://feed.test:84430/posts",
+            "https://feed.test:8443?cursor=1",
+            "https://feed.test:8443/with space",
+            "https://feed.test:8443/path\\separator",
+            "https://feed.test:8443/posts\nnext",
+            "https://feed.test:8443/posts\u{202e}",
+        ] {
+            assert!(!has_serialized_origin(address, origin), "{address:?}");
+        }
+        assert!(!has_serialized_origin("/posts", ""));
+    }
 
     fn source(token: u64, url: &str, new_document: bool) -> Msg {
         Msg::Engine(

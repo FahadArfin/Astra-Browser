@@ -279,3 +279,76 @@ unsafe fn read_url(handle: HGLOBAL) -> Option<Url> {
         && url.as_str().len() <= MAX_UNITS * 2)
         .then_some(url)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{mem::size_of_val, ptr};
+    use windows_sys::Win32::{
+        Foundation::GlobalFree,
+        System::Memory::{GlobalAlloc, GMEM_MOVEABLE},
+    };
+
+    fn read_payload(units: &[u16]) -> Option<Url> {
+        // Use the same OLE memory representation without registering a drop target
+        // or reading or writing the clipboard.
+        unsafe {
+            let handle = GlobalAlloc(GMEM_MOVEABLE, size_of_val(units));
+            assert!(!handle.is_null(), "GlobalAlloc failed");
+            let memory = GlobalLock(handle).cast::<u16>();
+            if memory.is_null() {
+                GlobalFree(handle);
+                panic!("GlobalLock failed");
+            }
+            // Fill any allocation padding with a nonzero byte so an unterminated
+            // payload cannot accidentally pass because of allocator padding.
+            ptr::write_bytes(memory.cast::<u8>(), b'A', GlobalSize(handle));
+            ptr::copy_nonoverlapping(units.as_ptr(), memory, units.len());
+            GlobalUnlock(handle);
+            let result = read_url(handle);
+            assert!(GlobalFree(handle).is_null(), "GlobalFree failed");
+            result
+        }
+    }
+
+    fn utf16(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain([0]).collect()
+    }
+
+    #[test]
+    fn ole_link_payload_canonicalizes_the_prompt_origin() {
+        let url = read_payload(&utf16("  HTTPS://BÜCHER.example:444/path?q=one#two  ")).unwrap();
+        assert_eq!(
+            url.as_str(),
+            "https://xn--bcher-kva.example:444/path?q=one#two"
+        );
+        assert_eq!(
+            url.origin().ascii_serialization(),
+            "https://xn--bcher-kva.example:444"
+        );
+    }
+
+    #[test]
+    fn ole_link_payload_rejects_invalid_text() {
+        for invalid in [
+            "http://example.test/",
+            "file:///C:/drop.txt",
+            "https://example.test/\r\nhttps://another.test/",
+            "https://example.test\\another.test/",
+            "https://example.test/\u{202e}text",
+            "https://name:pass@example.test/",
+            "https://",
+        ] {
+            assert!(
+                read_payload(&utf16(invalid)).is_none(),
+                "accepted {invalid:?}"
+            );
+        }
+        let mut malformed = utf16("https://example.test/");
+        malformed.insert(malformed.len() - 1, 0xd800);
+        assert!(read_payload(&malformed).is_none());
+        let unterminated: Vec<_> = "https://example.test/".encode_utf16().collect();
+        assert!(read_payload(&unterminated).is_none());
+        assert!(read_payload(&vec![b'A' as u16; MAX_UNITS + 2]).is_none());
+    }
+}

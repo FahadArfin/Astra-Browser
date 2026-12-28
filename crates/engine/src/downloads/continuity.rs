@@ -113,6 +113,15 @@ impl Control {
                 COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_TOO_SHORT
                 | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_CONTENT_LENGTH_MISMATCH,
             ) => "Resume · Incomplete response",
+            Command::ResumeInterrupted(COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_FAILED) => {
+                "Resume · Could not save the file"
+            }
+            Command::ResumeInterrupted(
+                COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_DISCONNECTED,
+            ) => "Resume · Network disconnected",
+            Command::ResumeInterrupted(COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_TIMEOUT) => {
+                "Resume · Network timed out"
+            }
             Command::ResumeInterrupted(_) => "Resume interrupted",
             Command::ReviewInterrupted(COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED) => {
                 "Paused · Resume unavailable"
@@ -123,6 +132,18 @@ impl Control {
             Command::ReviewInterrupted(
                 COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_ACCESS_DENIED,
             ) => "Interrupted · Destination access denied",
+            Command::ReviewInterrupted(COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_FAILED) => {
+                "Interrupted · Could not save the file"
+            }
+            Command::ReviewInterrupted(
+                COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_HASH_MISMATCH,
+            ) => "Interrupted · File integrity check failed",
+            Command::ReviewInterrupted(
+                COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_DISCONNECTED,
+            ) => "Interrupted · Network disconnected",
+            Command::ReviewInterrupted(COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_TIMEOUT) => {
+                "Interrupted · Network timed out"
+            }
             Command::ReviewInterrupted(_) => "Interrupted · Resume unavailable",
         };
         self.describe(action)
@@ -170,6 +191,9 @@ impl Control {
             Command::ResumeInterrupted(COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_NO_RANGE) => {
                 "The server did not accept resuming from the previous position. WebView2 may start the transfer over. Resume this download?"
             }
+            Command::ResumeInterrupted(COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_FAILED) => {
+                "Check that the destination folder is available. WebView2 may transfer some or all of the file again. Resume this download?"
+            }
             Command::ResumePaused | Command::ResumeInterrupted(_) => {
                 "WebView2 may transfer some or all of the file again. Resume this download?"
             }
@@ -190,6 +214,10 @@ impl Control {
                     "Free space on the destination drive, then refresh Downloads to check whether WebView2 can resume.",
                 COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_ACCESS_DENIED =>
                     "Restore write access to the destination folder, then refresh Downloads to check whether WebView2 can resume.",
+                COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_FAILED =>
+                    "Check that the destination folder is available, then refresh Downloads to check whether WebView2 can resume.",
+                COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_HASH_MISMATCH =>
+                    "The partial file failed WebView2's integrity check. WebView2 may restart the transfer. Refresh Downloads to check its status.",
                 _ => "WebView2 cannot resume this download right now. Refresh Downloads to check again.",
             });
         }
@@ -199,10 +227,10 @@ impl Control {
             if !crate::reputation_checks_required(core).unwrap_or(false) {
                 return Err("WebView2 could not confirm the reputation check setting.");
             }
-            ensure_destination_available(&self.path)?;
-            if !self.matches_path(&transfer) || !self.matches_command(&transfer) {
+            if !self.matches_command(&transfer) || !self.matches_path(&transfer) {
                 return Err(STALE);
             }
+            ensure_destination_available(&self.path)?;
             unsafe { transfer.download.Resume() }
         };
         owner.check(&transfer);
@@ -335,24 +363,35 @@ fn command(download: &ICoreWebView2DownloadOperation) -> Result<Option<Command>>
         COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED => {
             let mut reason = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON::default();
             unsafe { download.InterruptReason(&mut reason)? };
-            if reason != COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED
-                && !recoverable_interruption(reason)
-            {
-                return Ok(None);
-            }
-            let mut can_resume = BOOL::default();
-            let can_resume =
-                unsafe { download.CanResume(&mut can_resume) }.is_ok() && can_resume.as_bool();
-            Ok(Some(if !can_resume {
-                Command::ReviewInterrupted(reason)
-            } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED {
-                Command::ResumePaused
-            } else {
-                Command::ResumeInterrupted(reason)
+            Ok(interrupted_command(reason, || {
+                let mut can_resume = BOOL::default();
+                unsafe { download.CanResume(&mut can_resume) }.is_ok() && can_resume.as_bool()
             }))
         }
         _ => Ok(None),
     }
+}
+
+fn interrupted_command(
+    reason: COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON,
+    can_resume: impl FnOnce() -> bool,
+) -> Option<Command> {
+    if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_HASH_MISMATCH {
+        // The runtime may restart after discarding the partial file. Allow
+        // review and cancellation during that transition, never a host retry.
+        return Some(Command::ReviewInterrupted(reason));
+    }
+    let paused = reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED;
+    if !paused && !recoverable_interruption(reason) {
+        return None;
+    }
+    Some(if !can_resume() {
+        Command::ReviewInterrupted(reason)
+    } else if paused {
+        Command::ResumePaused
+    } else {
+        Command::ResumeInterrupted(reason)
+    })
 }
 
 fn result_path(download: &ICoreWebView2DownloadOperation) -> Option<PathBuf> {
@@ -388,6 +427,34 @@ fn ensure_destination_available(path: &Path) -> std::result::Result<(), &'static
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retryable_save_error_requires_native_resume_availability() {
+        let reason = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_FAILED;
+        assert!(interrupted_command(reason, || false) == Some(Command::ReviewInterrupted(reason)));
+        assert!(interrupted_command(reason, || true) == Some(Command::ResumeInterrupted(reason)));
+    }
+
+    #[test]
+    fn automatic_integrity_recovery_can_be_reviewed_without_enabling_host_retry() {
+        let reason = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_HASH_MISMATCH;
+        assert!(
+            interrupted_command(reason, || panic!("the runtime owns the restart"))
+                == Some(Command::ReviewInterrupted(reason))
+        );
+        for reason in [
+            COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_MALICIOUS,
+            COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_BLOCKED_BY_POLICY,
+            COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_SECURITY_CHECK_FAILED,
+            COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_CERTIFICATE_PROBLEM,
+            COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_SHUTDOWN,
+        ] {
+            assert!(
+                interrupted_command(reason, || panic!("this interruption cannot be retried"))
+                    .is_none()
+            );
+        }
+    }
 
     #[test]
     fn access_denied_resume_confirmation_identifies_the_destination() {

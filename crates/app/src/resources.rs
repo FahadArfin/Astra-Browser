@@ -74,12 +74,20 @@ impl App {
         if self.gpu_report.is_some() {
             return;
         }
+        let address_paint = self
+            .frames
+            .values()
+            .find(|frame| frame.hwnd == hwnd)
+            .map_or_else(
+                || "Native address background unavailable.".into(),
+                |frame| frame.address_paint_summary(),
+            );
         let metrics::gpu_snapshot::Snapshot {
             gpu,
             commit_mib: mb,
             system_load: load,
             resident,
-        } = metrics::gpu_snapshot::sample(self.env.as_ref().map(|e| &e.raw));
+        } = metrics::gpu_snapshot::sample(self.env.as_ref().map(|e| &e.raw), hwnd);
         let status = Pressure::from_usage(&self.state.settings, mb, load);
         let suspended = self
             .live
@@ -118,7 +126,7 @@ impl App {
             Some(false) => "Off",
         };
         let summary=format!(
-            "{resident}\nCompact JavaScript    {compact}\nLean streaming    {lean} · {skipped} artwork requests skipped across loaded tabs\nBrowser private commit    {mb} MiB · system RAM in use {load}%\nPressure    {status:?} · {suspended} suspended · {unloaded} unloaded\n{}\n{}\n{}",
+            "{resident}\nCompact JavaScript    {compact}\nLean streaming    {lean} · {skipped} artwork requests skipped across loaded tabs\nBrowser private commit    {mb} MiB · system RAM in use {load}%\nPressure    {status:?} · {suspended} suspended · {unloaded} unloaded\n{}\n{}\n{}\n\n{address_paint}",
             cache("Previews",previews::stats()),cache("Icons",icons::stats()),self.reclaim.summary()
         );
         let codecs = Rc::new(Cell::new(None));

@@ -13,15 +13,24 @@ import tempfile
 from threading import Timer
 import uuid
 
-from smoke import Smoke, SmokeFailure, bind, loopback_fixture
+from keyboard_nav import Keyboard
+from smoke import Smoke, SmokeFailure, VK_CONTROL, WM_SETTEXT, bind, loopback_fixture, win_error
+from titlebar import TitleBar
+from visual import resize
 
 
 S_OK, S_FALSE = 0, 1
-OBJID_CLIENT = 0xFFFFFFFC
-VT_I4, VT_DISPATCH = 3, 9
-ROLE_PAGE_TAB, ROLE_PUSH_BUTTON = 37, 43
+OBJID_CLIENT = -4
+EVENT_OBJECT_LOCATIONCHANGE = 0x800B
+EVENT_OBJECT_SELECTION = 0x8006
+WINEVENT_OUTOFCONTEXT, PM_REMOVE = 0, 1
+GW_OWNER = 4
+VT_EMPTY, VT_I4, VT_DISPATCH = 0, 3, 9
+ROLE_LIST, ROLE_LIST_ITEM = 33, 34
+ROLE_PAGE_TAB, ROLE_PUSH_BUTTON, ROLE_MENU_BUTTON = 37, 43, 57
 STATE_FOCUSED, STATE_SELECTED = 4, 2
 TAKE_FOCUS, TAKE_SELECTION = 1, 2
+VK_DOWN = 0x28
 IID_ACCESSIBLE = "618736e0-3c3d-11cf-810c-00aa00389b71"
 IID_ENUM_VARIANT = "00020404-0000-0000-c000-000000000046"
 IID_OLE_WINDOW = "00000114-0000-0000-c000-000000000046"
@@ -181,18 +190,21 @@ class Client:
                     require(self.next(enumerator, 1) == ids[:1], "Clone moved the original cursor")
         return ids
 
-    def name(self, child):
+    def string(self, slot, operation, child):
         value = Pointer()
         try:
-            status = method(self.obj, 10, Variant, ctypes.POINTER(Pointer))(
+            status = method(self.obj, slot, Variant, ctypes.POINTER(Pointer))(
                 self.obj, child_id(child), byref(value)
             )
-            check(status, "accName", (S_OK, S_FALSE))
+            check(status, operation, (S_OK, S_FALSE))
             return ctypes.wstring_at(value, self.string_length(value)) if value.value else ""
         finally:
             self.free_string(value)
 
-    def integer(self, slot, operation, child=None):
+    def name(self, child):
+        return self.string(10, "accName", child)
+
+    def integer(self, slot, operation, child=None, *, empty=False):
         value = Variant()
         invoke = (ctypes.POINTER(Variant),)
         arguments = ()
@@ -201,6 +213,8 @@ class Client:
             arguments = (child_id(child),)
         try:
             check(method(self.obj, slot, *invoke)(self.obj, *arguments, byref(value)), operation)
+            if empty and value.kind == VT_EMPTY:
+                return None
             require(value.kind == VT_I4, f"{operation} did not return a simple child value")
             return value.integer
         finally:
@@ -223,6 +237,15 @@ class Client:
 
     def invoke(self, child):
         check(method(self.obj, 25, Variant)(self.obj, child_id(child)), "accDoDefaultAction")
+
+    def location(self, child):
+        bounds = [Long() for _ in range(4)]
+        get_location = method(self.obj, 22, *([ctypes.POINTER(Long)] * 4), Variant)
+        check(get_location(self.obj, *(byref(value) for value in bounds), child_id(child)),
+              "accLocation")
+        x, y, width, height = (value.value for value in bounds)
+        require(width > 0 and height > 0, "Painted control has empty screen bounds")
+        return x, y, width, height
 
     def verify_selection(self, selected, focused, other):
         require(self.integer(19, "accSelection") == selected, "Incorrect selected child")
@@ -253,13 +276,144 @@ def client_for(smoke, frame):
     try:
         obj = Pointer()
         check(
-            open_client(frame, OBJID_CLIENT, guid(IID_ACCESSIBLE), byref(obj)),
+            open_client(frame, UInt(OBJID_CLIENT), guid(IID_ACCESSIBLE), byref(obj)),
             "AccessibleObjectFromWindow",
         )
         with reference(obj, "AccessibleObjectFromWindow"):
             yield Client(obj, accessibility, automation)
     finally:
         uninitialize()
+
+
+@contextmanager
+def watch_child_event(smoke, frame, event):
+    smoke.browser.require_owned(frame)
+    user = ctypes.WinDLL("user32", use_last_error=True)
+    procedure = ctypes.WINFUNCTYPE(
+        None, wintypes.HANDLE, UInt, wintypes.HWND, Long, Long, UInt, UInt,
+    )
+    install = bind(user, "SetWinEventHook", wintypes.HANDLE,
+                   UInt, UInt, wintypes.HMODULE, procedure, UInt, UInt, UInt)
+    unhook = bind(user, "UnhookWinEvent", wintypes.BOOL, wintypes.HANDLE)
+    peek = bind(user, "PeekMessageW", wintypes.BOOL,
+                ctypes.POINTER(wintypes.MSG), wintypes.HWND, UInt, UInt, UInt)
+    dispatch = bind(user, "DispatchMessageW", ctypes.c_ssize_t, ctypes.POINTER(wintypes.MSG))
+    seen = set()
+
+    @procedure
+    def record(_hook, _event, hwnd, object_id, child, _thread, _time):
+        if hwnd == frame and object_id == OBJID_CLIENT and child > 0:
+            seen.add(child)
+
+    hook = install(event, event, None, record, smoke.browser.process.pid, 0, WINEVENT_OUTOFCONTEXT)
+    if not hook:
+        raise win_error("SetWinEventHook")
+
+    def received(child):
+        # Out-of-context WinEvents are delivered on the thread that installed the hook.
+        message = wintypes.MSG()
+        for _ in range(64):
+            if not peek(byref(message), None, 0, 0, PM_REMOVE):
+                break
+            dispatch(byref(message))
+        return child in seen
+
+    try:
+        yield received
+    finally:
+        if not unhook(hook):
+            raise win_error("UnhookWinEvent")
+
+
+def verify_location_events(smoke, frame, client):
+    title = TitleBar(smoke, frame)
+
+    def menu():
+        return client.find(client.children(), "Astra menu", ROLE_MENU_BUTTON, prefix=True)
+
+    # Use two wide layouts to keep the same toolbar controls at every tested DPI.
+    start = title.px(1200)
+    end = title.px(1250)
+    left, top, right, bottom = title.bounds(frame)
+    before_x = client.location(menu())[0]
+    resize(smoke, frame, start, bottom - top)
+    expected_x = before_x + start - (right - left)
+
+    def settled_menu():
+        child = menu()
+        return child if client.location(child)[0] == expected_x else None
+
+    child = smoke.wait("Astra menu to reach the starting width", settled_menu)
+    before = client.location(child)
+
+    with watch_child_event(smoke, frame, EVENT_OBJECT_LOCATIONCHANGE) as received:
+        resize(smoke, frame, end, bottom - top)
+        smoke.wait("location change WinEvent for the painted Astra menu", lambda: received(child))
+        require(menu() == child, "Resize replaced the menu child")
+        x, y, width, height = before
+        require(client.location(child) == (x + end - start, y, width, height),
+                "Menu location event did not describe the new screen bounds")
+    smoke.passed("Cross-process MSAA received the menu location event and read its resized bounds")
+
+
+def verify_suggestions(smoke, frame):
+    keyboard = Keyboard(smoke, frame)
+    keyboard.key(ord("L"), VK_CONTROL)
+    smoke.wait("focus in the address edit", lambda: keyboard.focus() == keyboard.edit)
+    search = ctypes.create_unicode_buffer(smoke.server.url(""))
+    require(smoke.browser.send(keyboard.edit, WM_SETTEXT, 0, search), "Address edit rejected fixture")
+
+    owner = bind(ctypes.WinDLL("user32"), "GetWindow", wintypes.HWND, wintypes.HWND, UInt)
+
+    def popup():
+        matches = []
+
+        @smoke.native.enumerator
+        def visit(hwnd, _):
+            if (smoke.browser.owns(hwnd) and smoke.native.visible(hwnd)
+                    and owner(hwnd, GW_OWNER) == frame):
+                kind = ctypes.create_unicode_buffer(64)
+                smoke.native.class_name(hwnd, kind, len(kind))
+                if kind.value == "Astra.NavigationSuggestions":
+                    matches.append(hwnd)
+            return True
+
+        smoke.native.enum_windows(visit, 0)
+        return matches[0] if matches else None
+
+    window = smoke.wait("the owned suggestion list", popup)
+    with client_for(smoke, window) as client:
+        require(client.owner() == window, "IOleWindow did not return the suggestion popup")
+        require(client.name(0) == "Address suggestions", "Incorrect suggestion list name")
+        require(client.integer(13, "accRole", 0) == ROLE_LIST, "Incorrect suggestion list role")
+        count = Long()
+        check(method(client.obj, 8, ctypes.POINTER(Long))(client.obj, byref(count)), "accChildCount")
+        destinations = {
+            client.string(11, "accValue", child): child for child in range(1, count.value + 1)
+        }
+        require(all(smoke.server.url(page) in destinations for page in ("one", "two")),
+                "Address list omitted fixture destinations")
+        one, two = (destinations[smoke.server.url(page)] for page in ("one", "two"))
+        require(client.name(one).endswith("Astra Fixture One"), "Incorrect suggestion name")
+        require(client.integer(13, "accRole", one) == ROLE_LIST_ITEM, "Incorrect suggestion row role")
+        require(client.string(20, "accDefaultAction", one) == "Open", "Missing suggestion action")
+        require(client.integer(19, "accSelection", empty=True) is None, "Initial selection exists")
+        with watch_child_event(smoke, window, EVENT_OBJECT_SELECTION) as received:
+            keyboard.key(VK_DOWN)
+            smoke.wait("selection WinEvent for the keyboard-highlighted row", lambda: received(1))
+        require(client.integer(19, "accSelection") == 1, "Down did not select the first row")
+        client.select(two, TAKE_SELECTION)
+        require(client.integer(19, "accSelection") == two, "MSAA selection did not move")
+        require(client.integer(14, "accState", two) & STATE_SELECTED, "Selected state is missing")
+        require(not client.integer(14, "accState", one) & STATE_SELECTED, "Stale selected state")
+        require(keyboard.focus() == keyboard.edit, "Selection moved focus out of the address edit")
+        client.select(one, TAKE_SELECTION)
+        client.invoke(one)
+        smoke.page(frame, "one")
+        smoke.wait("the suggestion list to dismiss after invocation", lambda: popup() is None)
+        check(method(client.obj, 8, ctypes.POINTER(Long))(client.obj, byref(count)), "accChildCount")
+        require(count.value == 0, "Dismissed list retained stale children")
+    smoke.passed("Cross-process MSAA tracked keyboard selection and opened an address suggestion")
 
 
 def run(smoke):
@@ -304,6 +458,8 @@ def run(smoke):
         one, two = tabs()
         client.verify_selection(selected=two, focused=two, other=one)
         smoke.passed("Combined MSAA selection and focus stayed on the chosen painted tab")
+        verify_location_events(smoke, frame, client)
+    verify_suggestions(smoke, frame)
 
 
 def main():

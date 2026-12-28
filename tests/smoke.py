@@ -274,7 +274,7 @@ class Native:
 
 
 class Browser:
-    def __init__(self, native, exe, profile, output, restore):
+    def __init__(self, native, exe, profile, output, restore, *, launch_args=()):
         self.native = native
         args = [
             str(exe),
@@ -286,6 +286,7 @@ class Browser:
         ]
         if not restore:
             args.append("--no-restore")
+        args.extend(launch_args)
         log = output / ("restarted-process.log" if restore else "first-process.log")
         with log.open("wb") as stream:
             self.process = subprocess.Popen(
@@ -308,7 +309,7 @@ class Browser:
         if not self.owns(hwnd):
             raise SmokeFailure("Astra's owned window disappeared")
 
-    def frames(self):
+    def frames(self, *, extra_classes=()):
         handles = []
 
         @self.native.enumerator
@@ -316,7 +317,7 @@ class Browser:
             if self.owns(hwnd) and self.native.visible(hwnd):
                 name = ctypes.create_unicode_buffer(256)
                 self.native.class_name(hwnd, name, len(name))
-                if name.value == FRAME_CLASS:
+                if name.value == FRAME_CLASS or name.value in extra_classes:
                     handles.append(hwnd)
             return True
 

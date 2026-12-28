@@ -2,6 +2,32 @@
 
 Astra uses a native Rust window and WebView2 Evergreen for web content. An empty start page can avoid launching a renderer. Opening a site starts a [browser process group](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/process-model) with a browser broker, renderer processes, GPU services and utility processes. Site isolation can put frames from one page in different processes. One tab does not imply one renderer.
 
+## Astra 0.1.17 and WebRust2 MSE
+
+The [matching optional player](https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.3) opens the official public YouTube or Twitch player without a Chromium tab. Follow the [setup instructions](../README.md#play-a-public-stream-without-webview2). Type the public link, press **Ctrl+Shift+F9** before Enter and review the destination. The player has no browser sandbox. Avoid sign-ins and sensitive URLs.
+
+### What changed in system RAM
+
+* **Media sample ownership.** In a 42-sample MediaSource replay, the older GStreamer plugin still held all 42 compressed samples at shutdown. The fixed plugin delivered all 42 and retained zero. [The ownership regression](https://github.com/FahadArfin/WebRust2/blob/mse-v0.1.3/mse/tests/check-mse-sample-ownership.ps1) checks a specific source of growth. It cannot establish an upper bound for a long stream.
+* **JavaScript.** The focused player requests one shrinking collection per active runtime after playback begins. With the 0.1.2 binary, switching this on reduced observed private resident memory from 202.0 to 180.0 MiB for YouTube 720p AV1 and from 323.4 to 266.0 MiB for Twitch 1080p H.264 in one paired run each. The corresponding private commit readings went from 507.1 to 485.2 MiB and from 604.2 to 589.8 MiB. In separate diagnostic runs, one YouTube runtime reported about 14 ms in collection and Twitch runtimes reported about 25 ms combined. A script can pause briefly. Set `WEBRUST2_STARTUP_GC=0` in the launching process for the control.
+* **Reusable responses.** In focused mode, the 0.1.3 HTTP cache admits complete bodies and limits their retained capacity to 32 MiB per cache instance. One URL can occupy at most 512 KiB across its variants. Replaying 512 KiB caused one network request and 512 KiB plus one byte caused two. Replacing a cached small response with a large one forced the next request back to the server. Active readers, JavaScript, media buffers and metadata have separate lifetimes. A generated 14-second MediaSource check also observed the earliest buffered time advance twice after playback with a six-second back buffer. With eviction disabled the full interval remained. These controls apply to WebRust2. Evergreen WebView2 owns its own media buffers.
+
+### Official player results with WebRust2 MSE 0.1.3
+
+| Official player | Ordinary cache | Bounded cache | Private commit, bounded | Dedicated GPU, bounded | Shared GPU, bounded |
+|---|---:|---:|---:|---:|---:|
+| YouTube 720p AV1 | 176.8 | 176.2 | 480.5 | 277.0 | 6.8 |
+| Twitch 1080p H.264, first pair | 262.1 | 308.9 | 590.0 | 255.2 | 13.8 |
+| Twitch 1080p H.264, reversed order | 261.8 | 257.3 | 581.1 | 255.2 | 13.8 |
+
+The two cache columns are private resident RAM in MiB. All figures are medians of three one-second playback samples near the end of short runs on Windows 11 with a Radeon RX 9070 XT. Each run used a fresh muted process, compact JavaScript, a one-time startup collection per eligible runtime and no heap diagnostics. Measurements exclude the Astra shell and observer. GPU counters may overlap other counters.
+
+All six runs showed advancing frames, D3D11 hardware decoding, zero reported drops, no detected Chromium process and no video bridge readbacks. The bridge still copies textures on the GPU. The variation between Twitch runs is larger than the effect we can attribute to the cache. The limit bounds what the cache retains and can increase network traffic. It does not establish a lower steady working set.
+
+### D3D11 and D3D12
+
+The [decoder comparison](../benchmarks/D3D-DECODE.md) holds each clip constant while changing the decoder and output memory. Those counts include the decoder process alone. In the actual player, the GPU holds decoded surfaces and compositing resources. JavaScript objects, the DOM, networking, compressed segments and parts of the graphics driver still use system RAM. Private working set measures resident private pages. Commit measures the backing Windows has promised. Neither number should be added to GPU counters to estimate physical RAM.
+
 ## Astra 0.1.16 and WebRust2 MSE
 
 Use the [matching optional 0.1.1 player](https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.1) with the [setup steps](../README.md#play-a-public-stream-without-webview2). To avoid loading the watch page, type a supported link and press **Ctrl+Shift+F9** before pressing Enter, then review and confirm. The player has no browser security sandbox. Keep it to public test media.

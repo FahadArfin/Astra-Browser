@@ -31,6 +31,52 @@ pub fn any_active() -> bool {
     !active_counts().is_empty()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Warning {
+    ReputationRequired,
+    ControlsUnavailable,
+    CancellationFailed,
+    Malicious,
+    PolicyBlocked,
+    SecurityCheckFailed,
+    CertificateProblem,
+    IntegrityFailure,
+}
+
+impl Warning {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::ReputationRequired => {
+                "Download canceled. WebView2 could not confirm the reputation check setting."
+            }
+            Self::ControlsUnavailable => "Download controls unavailable. Do not open the file.",
+            Self::CancellationFailed => {
+                "Reputation settings unavailable. Cancellation failed. Do not open the file."
+            }
+            Self::Malicious => "WebView2 flagged a malicious file. Do not open it.",
+            Self::PolicyBlocked => "A security policy blocked the download.",
+            Self::SecurityCheckFailed => "The file security check failed. Do not open the file.",
+            Self::CertificateProblem => "Download interrupted by a server certificate problem.",
+            Self::IntegrityFailure => "The downloaded data failed an integrity check.",
+        }
+    }
+
+    pub fn takes_precedence_over(self, other: Self) -> bool {
+        self.priority() > other.priority()
+    }
+
+    fn priority(self) -> u8 {
+        match self {
+            Self::Malicious => 2,
+            Self::CancellationFailed
+            | Self::ControlsUnavailable
+            | Self::SecurityCheckFailed
+            | Self::IntegrityFailure => 1,
+            Self::ReputationRequired | Self::PolicyBlocked | Self::CertificateProblem => 0,
+        }
+    }
+}
+
 pub fn install(core: &ICoreWebView2, id: u64, send: crate::SendEvent) -> Result<()> {
     let key = core.as_raw() as usize;
     let registration = OnceCell::new();
@@ -44,7 +90,7 @@ pub fn install(core: &ICoreWebView2, id: u64, send: crate::SendEvent) -> Result<
             let _ = get_registration().transfers().track(None);
             send(crate::Event::DownloadWarning(
                 id,
-                "Download controls unavailable. Do not open the file.",
+                Warning::ControlsUnavailable,
             ));
             return Err(windows::Win32::Foundation::E_POINTER.into());
         };
@@ -63,18 +109,13 @@ pub fn install(core: &ICoreWebView2, id: u64, send: crate::SendEvent) -> Result<
                 args.SetCancel(true)
                     .or_else(|_| args.DownloadOperation()?.Cancel())
             };
-            if cancel.is_err() {
+            let warning = if cancel.is_err() {
                 let _ = get_registration().transfers().track(None);
-                send(crate::Event::DownloadWarning(
-                    id,
-                    "Reputation settings unavailable. Cancellation failed. Do not open the file.",
-                ));
+                Warning::CancellationFailed
             } else {
-                send(crate::Event::DownloadWarning(
-                    id,
-                    "Download canceled. WebView2 could not confirm the reputation check setting.",
-                ));
-            }
+                Warning::ReputationRequired
+            };
+            send(crate::Event::DownloadWarning(id, warning));
             return cancel;
         }
         let registration = get_registration();
@@ -342,8 +383,8 @@ impl Observer {
         let mut reason = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON::default();
         unsafe { self.download.InterruptReason(&mut reason)? };
         if self.warning.replace(Some(reason)) != Some(reason) {
-            if let Some(text) = security_warning(reason) {
-                (self.send)(crate::Event::DownloadWarning(self.id, text));
+            if let Some(warning) = security_warning(reason) {
+                (self.send)(crate::Event::DownloadWarning(self.id, warning));
             }
         }
         let finished = interruption_finished(reason, || {
@@ -374,6 +415,7 @@ fn recoverable_interruption(reason: COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON) -> b
             | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_FAILED
             | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_NO_RANGE
             | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_CONTENT_LENGTH_MISMATCH
+            | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_FAILED
             | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_ACCESS_DENIED
             | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_NO_SPACE
             | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_TOO_SHORT
@@ -383,25 +425,19 @@ fn recoverable_interruption(reason: COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON) -> b
 
 // Report only native interruption reasons. A policy block or incomplete
 // security check is distinct from a malicious-file verdict.
-fn security_warning(reason: COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON) -> Option<&'static str> {
-    match reason {
-        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_MALICIOUS => {
-            Some("WebView2 flagged a malicious file. Do not open it.")
-        }
-        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_BLOCKED_BY_POLICY => {
-            Some("A security policy blocked the download.")
-        }
+fn security_warning(reason: COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON) -> Option<Warning> {
+    Some(match reason {
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_MALICIOUS => Warning::Malicious,
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_BLOCKED_BY_POLICY => Warning::PolicyBlocked,
         COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_SECURITY_CHECK_FAILED => {
-            Some("The file security check failed. Do not open the file.")
+            Warning::SecurityCheckFailed
         }
         COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_CERTIFICATE_PROBLEM => {
-            Some("Download interrupted by a server certificate problem.")
+            Warning::CertificateProblem
         }
-        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_HASH_MISMATCH => {
-            Some("The downloaded data failed an integrity check.")
-        }
-        _ => None,
-    }
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_HASH_MISMATCH => Warning::IntegrityFailure,
+        _ => return None,
+    })
 }
 
 fn interruption_finished(
@@ -428,16 +464,31 @@ mod tests {
 
     #[test]
     fn distinguishes_malware_from_policy_and_failed_checks() {
-        let malicious = security_warning(COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_MALICIOUS);
-        assert!(malicious.is_some());
-        for reason in [
-            COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_BLOCKED_BY_POLICY,
-            COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_SECURITY_CHECK_FAILED,
-            COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_CERTIFICATE_PROBLEM,
-            COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_HASH_MISMATCH,
+        assert_eq!(
+            security_warning(COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_MALICIOUS),
+            Some(Warning::Malicious),
+        );
+        for (reason, warning) in [
+            (
+                COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_BLOCKED_BY_POLICY,
+                Warning::PolicyBlocked,
+            ),
+            (
+                COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_SECURITY_CHECK_FAILED,
+                Warning::SecurityCheckFailed,
+            ),
+            (
+                COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_CERTIFICATE_PROBLEM,
+                Warning::CertificateProblem,
+            ),
+            (
+                COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_HASH_MISMATCH,
+                Warning::IntegrityFailure,
+            ),
         ] {
-            assert!(security_warning(reason).is_some());
-            assert_ne!(security_warning(reason), malicious);
+            assert_eq!(security_warning(reason), Some(warning));
+            assert!(Warning::Malicious.takes_precedence_over(warning));
+            assert!(!warning.takes_precedence_over(Warning::Malicious));
         }
         for reason in [
             COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_TIMEOUT,
@@ -474,9 +525,12 @@ mod tests {
     }
 
     #[test]
-    fn destination_access_denied_is_eligible_for_native_recovery() {
+    fn destination_io_errors_are_eligible_for_native_recovery() {
         assert!(recoverable_interruption(
             COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_ACCESS_DENIED,
+        ));
+        assert!(recoverable_interruption(
+            COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_FAILED,
         ));
         assert!(!recoverable_interruption(
             COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_BLOCKED_BY_POLICY,

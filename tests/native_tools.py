@@ -3,6 +3,7 @@
     python -B tests/native_tools.py --exe target/release/astra.exe --out out/native-tools
 
 Uses a disposable profile, a loopback fixture, and process-owned window messages.
+Use --passkeys-only to run the Windows Hello and WebAuthn capability checks alone.
 """
 
 import argparse
@@ -15,7 +16,7 @@ import subprocess
 import sys
 import tempfile
 
-from features import FeatureRun, IDOK, WM_COMMAND
+from features import FeatureRun, GW_OWNER, IDOK, WM_COMMAND
 from smoke import (
     SmokeFailure,
     VK_CONTROL,
@@ -30,8 +31,16 @@ from smoke import (
 
 PASSKEYS = "Passkeys and Windows Hello"
 SETTINGS_PROMPT = "Open Windows Settings to manage passkeys for all sites?"
+SHARING = "Screen sharing permission"
+PAUSED = "Paused for all sites"
+PAUSE_ROW = "Pause new requests for all sites until exit…"
+RESUME_ROW = "Resume using site settings for all sites…"
+PAUSE_PROMPT = "Pause new screen sharing requests for all sites until you resume or exit Astra?"
+RESUME_PROMPT = "Resume using saved site settings in this Astra session?"
 SELECTION = "Le navigateur affiche un texte local."
 IDCANCEL = 2
+DM_GETDEFID = 0x0400
+DC_HASDEFID = 0x534B
 CB_GETCOUNT = 0x0146
 CB_GETCURSEL = 0x0147
 GWL_STYLE = -16
@@ -45,31 +54,84 @@ const signal = name => fetch('/smoke/ready/' + name, {cache:'no-store'});
 const range = document.createRange();
 range.selectNodeContents(document.getElementById('sample'));
 window.getSelection().addRange(range);
+
+async function passkeyCapability() {
+    const credential = window.PublicKeyCredential;
+    if (typeof credential !== 'function' ||
+        typeof navigator.credentials?.create !== 'function' ||
+        typeof navigator.credentials?.get !== 'function') return ['four'];
+    if (typeof credential.isUserVerifyingPlatformAuthenticatorAvailable !== 'function') {
+        return ['two', 'four'];
+    }
+    try {
+        const available = await credential.isUserVerifyingPlatformAuthenticatorAvailable();
+        return [available ? 'two' : 'three'];
+    } catch {
+        return ['three', 'four'];
+    }
+}
+
 (async () => {
     if (!isSecureContext || window.getSelection().toString() !== range.toString()) return;
-    const credential = window.PublicKeyCredential;
-    if (typeof credential !== 'function' || !navigator.credentials?.create ||
-        !navigator.credentials?.get) {
-        await signal('four');
-    } else if (typeof credential.isUserVerifyingPlatformAuthenticatorAvailable !== 'function') {
-        await Promise.all([signal('two'), signal('four')]);
-    } else {
-        const available = await credential.isUserVerifyingPlatformAuthenticatorAvailable();
-        await signal(available ? 'two' : 'three');
+    const real = await passkeyCapability();
+    const replacementAvailable = real.length !== 1 || real[0] !== 'two';
+    class FixtureCredential {
+        static async isUserVerifyingPlatformAuthenticatorAvailable() {
+            return replacementAvailable;
+        }
     }
+    Object.defineProperty(window, 'PublicKeyCredential', {value: FixtureCredential});
+    Object.defineProperty(navigator, 'credentials', {
+        value: {
+            create() { throw new Error('Fixture has no credential creation'); },
+            get() { throw new Error('Fixture has no credential retrieval'); },
+        },
+    });
+    // Signal readiness only after the page's replacement gives a different result.
+    const replacement = await passkeyCapability();
+    if (replacement.join() !== (replacementAvailable ? 'two' : 'three')) return;
+    await Promise.all(real.map(signal));
     await signal('one');
 })();
 </script>"""
 
 PASSKEY_STATES = {
     ("two",): "A built-in authenticator such as Windows Hello is available.",
-    ("three",): "WebAuthn is supported, but no built-in authenticator is available.",
+    ("three",): (
+        "WebAuthn is supported, but no built-in authenticator is available. "
+        "The site may still let you use a phone or a security key."
+    ),
     ("four",): "WebView2 does not expose WebAuthn on this page.",
     (
         "two",
         "four",
     ): "WebAuthn is supported, but this runtime cannot check for a built-in authenticator.",
+    ("three", "four"): (
+        "Could not check WebAuthn availability in this page's WebView2 context."
+    ),
 }
+
+
+def windows_authenticator_capability():
+    # Search System32 only. This API queries capability without opening a prompt.
+    load_library_search_system32 = 0x00000800
+    try:
+        webauthn = ctypes.WinDLL("webauthn.dll", winmode=load_library_search_system32)
+        available = bind(
+            webauthn,
+            "WebAuthNIsUserVerifyingPlatformAuthenticatorAvailable",
+            ctypes.c_long,
+            ctypes.POINTER(w.BOOL),
+        )
+    except (OSError, AttributeError):
+        return "The Windows authenticator availability API could not be loaded."
+
+    present = w.BOOL()
+    if available(ctypes.byref(present)) != 0:
+        return "Windows could not check built-in authenticator availability."
+    if present.value:
+        return "Windows reports an available built-in authenticator."
+    return "Windows reports no available built-in authenticator."
 
 
 class NativeToolsRun(FeatureRun):
@@ -116,7 +178,7 @@ class NativeToolsRun(FeatureRun):
         return self.dialog("Site information")
 
     def check_passkeys(self, evidence):
-        # The fixture sends its readiness beacon after recording the outcome.
+        # The fixture records the genuine result before replacing its own API.
         state = tuple(
             name for name in ("two", "three", "four") if self.fixture.beacons(name)
         )
@@ -125,6 +187,12 @@ class NativeToolsRun(FeatureRun):
             raise SmokeFailure(
                 "The fixture did not report a recognized WebAuthn capability"
             )
+        windows = windows_authenticator_capability()
+        evidence["passkeys_fixture"] = {
+            "browser_capability": expected,
+            "page_replacement_reports_available": state != ("two",),
+            "windows_capability": windows,
+        }
         self.select_row(self.open_site_information(), PASSKEYS)
         dialog = self.dialog(PASSKEYS)
         detail = self.wait(
@@ -132,19 +200,34 @@ class NativeToolsRun(FeatureRun):
         )
         message = self.text(detail)
         evidence["passkeys_dialog"] = message
-        paragraphs = message.splitlines()
         origin = self.fixture.url("one").rsplit("/smoke/", 1)[0]
-        if not paragraphs or paragraphs[0] != origin:
+        normalized = "\n".join(message.splitlines())
+        if not normalized.startswith(f"{origin}\n\n"):
             raise SmokeFailure("The passkey dialog did not identify the fixture origin")
-        if expected not in message:
-            raise SmokeFailure("The passkey dialog disagreed with the page capability")
-        if "This check does not look for saved passkeys." not in message:
+        if f"\n\nBrowser capability\n{expected}\n\n" not in normalized:
+            raise SmokeFailure(
+                "The browser capability disagreed with the genuine WebAuthn result"
+            )
+        if f"\n\nWindows capability\n{windows}\n\n" not in normalized:
+            raise SmokeFailure("The Windows capability disagreed with the system API")
+        website_guidance = (
+            "\n\nWebsite sign-in\n"
+            "Check the website's sign-in options to see whether it accepts passkeys. "
+            "This check does not look for saved passkeys."
+        )
+        if website_guidance not in normalized:
             raise SmokeFailure(
                 "The dialog did not describe the scope of the passkey check"
             )
 
         cancel = self.item(dialog, IDCANCEL, required=False)
+        default_button = self.scalar(dialog, DM_GETDEFID)
         if SETTINGS_PROMPT in message:
+            if default_button != ((DC_HASDEFID << 16) | IDCANCEL):
+                raise SmokeFailure(
+                    "Windows Settings confirmation must default to No"
+                )
+            evidence["passkeys_default_button"] = "No"
             if not cancel or self.text(cancel) != "No":
                 raise SmokeFailure(
                     "Windows Settings confirmation is missing its No button"
@@ -156,6 +239,9 @@ class NativeToolsRun(FeatureRun):
             self.cancel(dialog)
             evidence["windows_settings"] = "Declined the Windows Settings launch"
         else:
+            if default_button != ((DC_HASDEFID << 16) | IDOK):
+                raise SmokeFailure("Passkey information must default to Close")
+            evidence["passkeys_default_button"] = "Close"
             if cancel or self.text(self.item(dialog, IDOK)) != "Close":
                 raise SmokeFailure("The passkey information dialog should offer Close")
             self.close_dialog(dialog)
@@ -170,30 +256,126 @@ class NativeToolsRun(FeatureRun):
             "dialog to close after cancellation", lambda: dialog not in self.windows()
         )
 
+    def sharing_permissions(self, origin, expected_state):
+        self.select_row(self.open_site_information(), "Site permissions")
+        permissions = self.dialog(f"Site permissions · {origin}")
+        _, rows = self.list_rows(permissions)
+        sharing = [row for row in rows if row.startswith("Screen sharing · ")]
+        expected = f"Screen sharing · {expected_state}"
+        if sharing != [expected]:
+            raise SmokeFailure(f"Expected {expected!r}, got {sharing!r}")
+        return permissions, expected
+
+    def sharing_choice(self, origin, state, choice):
+        permissions, label = self.sharing_permissions(origin, state)
+        self.select_row(permissions, label)
+        settings = self.dialog(SHARING)
+        target = f"{choice} · {origin}"
+        if target not in self.list_rows(settings)[1]:
+            raise SmokeFailure(f"Missing screen sharing choice {target!r}")
+        self.select_row(settings, target)
+        self.wait(
+            "screen sharing settings to close", lambda: settings not in self.windows()
+        )
+        return label
+
     def check_screen_sharing(self, evidence):
         origin = self.fixture.url("one").rsplit("/smoke/", 1)[0]
-        states = []
-        evidence["screen_sharing"] = states
-        for before, after in (("Ask", "Block"), ("Block", "Ask"), ("Ask", None)):
-            self.select_row(self.open_site_information(), "Site permissions")
-            permissions = self.dialog(f"Site permissions · {origin}")
-            _, rows = self.list_rows(permissions)
-            sharing = [row for row in rows if row.startswith("Screen sharing · ")]
-            states.extend(sharing)
-            expected = f"Screen sharing · {before}"
-            if sharing != [expected]:
-                raise SmokeFailure(f"Expected {expected!r}, got {sharing!r}")
-            if after is None:
-                self.cancel(permissions)
-                return
+        block = self.sharing_choice(origin, "Ask", "Block")
+        restore = self.sharing_choice(origin, "Block", "Ask")
+        permissions, restored = self.sharing_permissions(origin, "Ask")
+        self.cancel(permissions)
+        evidence["screen_sharing"] = [block, restore, restored]
 
-            self.select_row(permissions, expected)
-            settings = self.dialog("Screen sharing permission")
-            self.select_row(settings, f"{after} · {origin}")
+    def sharing_override(self, origin, saved, *, paused, approve):
+        permissions, label = self.sharing_permissions(origin, PAUSED if paused else saved)
+        self.select_row(permissions, label)
+        settings = self.dialog(SHARING)
+        _, rows = self.list_rows(settings)
+        suffix = " (when resumed)" if paused else ""
+        if not rows or rows[0] != f"{saved} · {origin}{suffix}":
+            raise SmokeFailure(f"Picker did not identify the saved {saved} rule for {origin}")
+        action = RESUME_ROW if paused else PAUSE_ROW
+        if action not in rows:
+            raise SmokeFailure(f"Missing screen sharing choice {action!r}")
+        self.select_row(settings, action)
+
+        prompt = RESUME_PROMPT if paused else PAUSE_PROMPT
+
+        def find_confirmation():
+            for hwnd in self.windows():
+                if (
+                    self.title(hwnd) != SHARING
+                    or self.class_name(hwnd) != "#32770"
+                    or self.get_window(hwnd, GW_OWNER) != self.frame
+                ):
+                    continue
+                detail = self.item(hwnd, 100, required=False)
+                if detail and prompt in self.text(detail):
+                    return hwnd
+            return None
+
+        confirmation = self.wait("the owned screen sharing confirmation", find_confirmation)
+        if (
+            self.text(self.item(confirmation, IDOK)) != "Yes"
+            or self.text(self.item(confirmation, IDCANCEL)) != "No"
+        ):
+            raise SmokeFailure("Screen sharing confirmation must offer Yes and No")
+        self.browser.post(confirmation, WM_COMMAND, IDOK if approve else IDCANCEL)
+        self.wait(
+            "screen sharing confirmation to close", lambda: confirmation not in self.windows()
+        )
+
+    def check_screen_sharing_pause(self, evidence):
+        first_url = self.fixture.url("one")
+        first_origin = first_url.rsplit("/smoke/", 1)[0]
+        self.sharing_override(first_origin, "Ask", paused=False, approve=False)
+        declined_pause = self.sharing_choice(first_origin, "Ask", "Block")
+        self.sharing_override(first_origin, "Block", paused=False, approve=True)
+        permissions, paused_first = self.sharing_permissions(first_origin, PAUSED)
+        self.cancel(permissions)
+
+        with loopback_fixture() as second:
+            second.html = PAGE
+            second_url = second.url("one")
+            second_origin = second_url.rsplit("/smoke/", 1)[0]
+            self.press(ord("T"), VK_CONTROL)
             self.wait(
-                "screen sharing settings to close",
-                lambda: settings not in self.windows(),
+                "a new tab after pausing sharing",
+                lambda: self.browser.state(self.frame) == ("New tab — Astra", ""),
             )
+            self.browser.navigate(self.frame, second_url)
+            self.wait(
+                "the second loopback origin",
+                lambda: second.beacons("one")
+                and self.browser.state(self.frame) == ("Astra Fixture One — Astra", second_url),
+            )
+
+            self.sharing_override(second_origin, "Ask", paused=True, approve=False)
+            permissions, paused_second = self.sharing_permissions(second_origin, PAUSED)
+            self.cancel(permissions)
+            self.sharing_override(second_origin, "Ask", paused=True, approve=True)
+            permissions, resumed_second = self.sharing_permissions(second_origin, "Ask")
+            self.cancel(permissions)
+
+            self.press(ord("W"), VK_CONTROL)
+            self.wait(
+                "the original loopback tab after closing the second",
+                lambda: self.browser.state(self.frame) == ("Astra Fixture One — Astra", first_url),
+            )
+
+        resumed_first = self.sharing_choice(first_origin, "Block", "Ask")
+        permissions, _ = self.sharing_permissions(first_origin, "Ask")
+        self.cancel(permissions)
+        evidence["screen_sharing_session_pause"] = {
+            "declined_pause": declined_pause,
+            "first_origin": {
+                "origin": first_origin, "paused": paused_first, "resumed": resumed_first,
+            },
+            "second_origin": {
+                "origin": second_origin, "declined_resume": paused_second, "resumed": resumed_second,
+            },
+        }
 
     def check_translation(self, evidence):
         self.press(ord("Y"), VK_CONTROL, VK_SHIFT)
@@ -265,16 +447,24 @@ class NativeToolsRun(FeatureRun):
     def verify(self, evidence):
         with self.session("loopback"):
             self.check_passkeys(evidence)
-            self.check_translation(evidence)
-            self.check_screen_sharing(evidence)
+            if not self.args.passkeys_only:
+                self.check_translation(evidence)
+                self.check_screen_sharing(evidence)
+                self.check_screen_sharing_pause(evidence)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
         "--live-translation",
         action="store_true",
         help="Send only the fixed dictionary query Hello from English to Spanish to MyMemory",
+    )
+    mode.add_argument(
+        "--passkeys-only",
+        action="store_true",
+        help="Check only the Windows Hello and WebAuthn capability dialog",
     )
     parser.add_argument("--exe", type=Path, required=True)
     parser.add_argument("--out", type=Path, default=Path("out/native-tools"))

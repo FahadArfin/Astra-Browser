@@ -1,6 +1,7 @@
 //! Windows owns the credential editor. Astra only reads profile preferences.
-use super::{confirm, info, Site};
+use super::{confirm, info, pick, Site};
 use engine::extensions::{browser_autofill, BrowserAutofill};
+use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2;
 use windows::{
     core::{w, PCWSTR},
     Win32::{
@@ -8,11 +9,14 @@ use windows::{
         UI::Shell::{IOpenControlPanel, OpenControlPanel},
     },
 };
+use windows_sys::Win32::Foundation::HWND;
 
 pub(super) const TITLE: &str = "Password storage and Windows Credential Manager";
+const PROFILE_TITLE: &str = "Passwords and autofill";
+const STATUS_TITLE: &str = "Built-in password and autofill status";
 
-fn prompt(state: Option<BrowserAutofill>) -> String {
-    let profile = match state {
+fn profile_status(state: Option<BrowserAutofill>) -> &'static str {
+    match state {
         None => "Astra could not verify this profile's password and autofill preferences.",
         Some(BrowserAutofill {
             password_autosave: false,
@@ -27,11 +31,50 @@ fn prompt(state: Option<BrowserAutofill>) -> String {
             ..
         }) => "Warning. Built-in password saving is on. General autofill is off.",
         Some(_) => "Warning. General autofill is on. Built-in password saving is off.",
-    };
+    }
+}
+
+fn prompt(state: Option<BrowserAutofill>) -> String {
+    let profile = profile_status(state);
     format!(
         "{profile}\n\nWindows Credential Manager lets you add and manage credentials for your \
          Windows account across apps and profiles. Astra does not read those entries or use \
          them to fill website forms.\n\nOpen Windows Credential Manager?"
+    )
+}
+
+/// Return true when the user chooses Astra's extension manager.
+pub(crate) fn show_profile(hwnd: HWND, core: Option<&ICoreWebView2>) -> bool {
+    let actions = [
+        "View built-in password and autofill status".into(),
+        "Open Extensions to review a password manager…".into(),
+        "Open Windows Credential Manager…".into(),
+    ];
+    loop {
+        match pick(hwnd, PROFILE_TITLE, &actions) {
+            Some(0) => {
+                let state = core.and_then(browser_autofill);
+                info(hwnd, STATUS_TITLE, &profile_report(state));
+            }
+            Some(1) => return true,
+            Some(2) => {
+                if confirm(hwnd, TITLE, &prompt(core.and_then(browser_autofill))) {
+                    open_or_report(hwnd);
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
+fn profile_report(state: Option<BrowserAutofill>) -> String {
+    let profile = profile_status(state);
+    format!(
+        "{profile}\n\nAstra has no built-in password vault. A trusted extension may provide its \
+         own vault and website autofill, depending on WebView2 compatibility.\n\nWindows Credential \
+         Manager stores entries for your Windows account across apps and profiles. Its entries \
+         are not used for Astra website autofill."
     )
 }
 
@@ -40,12 +83,15 @@ pub(super) fn show(site: &Site) {
         return;
     }
     let message = prompt(browser_autofill(&site.core));
-    if confirm(site.hwnd, TITLE, &message)
-        && site.checked_source().is_some()
-        && open_manager().is_err()
-    {
+    if confirm(site.hwnd, TITLE, &message) && site.checked_source().is_some() {
+        open_or_report(site.hwnd);
+    }
+}
+
+fn open_or_report(hwnd: HWND) {
+    if open_manager().is_err() {
         info(
-            site.hwnd,
+            hwnd,
             TITLE,
             "Windows could not open Credential Manager. Look for it in Control Panel.",
         );
@@ -88,5 +134,14 @@ mod tests {
             }));
             assert!(message.contains("Warning"));
         }
+    }
+
+    #[test]
+    fn blank_start_reports_unavailable_status_and_storage_scope() {
+        let report = profile_report(None);
+        assert!(report.starts_with("Astra could not verify"));
+        assert!(report.contains("across apps and profiles"));
+        assert!(report.contains("depending on WebView2 compatibility"));
+        assert!(report.contains("are not used for Astra website autofill"));
     }
 }

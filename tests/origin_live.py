@@ -17,10 +17,17 @@ from features import FeatureRun, GW_OWNER, IDOK, WM_COMMAND
 from isolated_checks import check_desktop
 from msaa_live import ROLE_PAGE_TAB, ROLE_PUSH_BUTTON, client_for, require
 from smoke import Browser, SmokeFailure, WM_GETTEXT
+from wizard import WM_CHAR, WM_CONTEXTMENU
 
 
 TITLE = "Astra Origin Fixture"
 IDCANCEL = 2
+DM_GETDEFID = 0x0400
+DC_HASDEFID = 0x534B
+CREDENTIAL_STORAGE = "Password storage and Windows Credential Manager"
+PASSWORD_TOOLS = "Passwords and autofill"
+PASSWORD_STATUS = "Built-in password and autofill status"
+PASSWORD_OFF = "Built-in password saving and general autofill are off for this profile."
 QUERY = "fixture-query="
 FRAGMENT = "#fixture-fragment"
 PROBES = {
@@ -254,10 +261,65 @@ class OriginRun(FeatureRun):
         self.probe(server, "location", "location-denied")
         self.close_dialog(self.permissions(server, "Block"))
 
+    def open_password_tools(self):
+        def menu(exclude=None):
+            return next((hwnd for hwnd in self.windows()
+                         if hwnd != exclude and self.class_name(hwnd) == "#32768"), None)
+
+        self.browser.post(self.frame, WM_CONTEXTMENU, self.frame, -1)
+        main = self.wait("Astra's main menu", menu)
+        self.browser.post(main, WM_CHAR, ord("o"), 1)  # T&ools
+        tools = self.wait("Astra's Tools submenu", lambda: menu(main))
+        self.browser.post(tools, WM_CHAR, ord("w"), 1)  # Pass&words and autofill
+        return self.dialog(PASSWORD_TOOLS)
+
+    def read_password_tools(self, expected_status):
+        self.select_row(self.open_password_tools(), "View built-in password and autofill status")
+        dialog = self.dialog(PASSWORD_STATUS)
+        content = self.detail(dialog)
+        require(content.startswith(expected_status)
+                and "no built-in password vault" in content
+                and "depending on WebView2 compatibility" in content,
+                "Profile password status overstated credential storage or autofill support")
+        self.close_dialog(dialog)
+        return self.dialog(PASSWORD_TOOLS)
+
+    def decline_credential_manager(self):
+        dialog = self.dialog(CREDENTIAL_STORAGE)
+        lines = self.detail(dialog).splitlines()
+        require(bool(lines) and lines[0] == PASSWORD_OFF,
+                "The credential manager handoff did not confirm the WebView2 preferences are off")
+        require("Windows account across apps and profiles" in " ".join(lines)
+                and lines[-1] == "Open Windows Credential Manager?",
+                "The handoff prompt did not identify the Windows account scope")
+        require(self.scalar(dialog, DM_GETDEFID) == ((DC_HASDEFID << 16) | IDCANCEL),
+                "The handoff confirmation does not default to No")
+        # Exercise only the cancellation path. Never launch or inspect the OS vault.
+        self.browser.post(dialog, WM_COMMAND, IDCANCEL)
+        self.wait("the password storage confirmation to close", lambda: dialog not in self.windows())
+
+    def cancel_credential_manager(self, server):
+        before = self.browser.state(self.frame)
+        self.open_site_action(server, CREDENTIAL_STORAGE)
+        self.decline_credential_manager()
+        require(self.browser.frames() == [self.frame] and self.browser.state(self.frame) == before,
+                "Canceling the handoff changed the active browsing context")
+        return {
+            "webview2_password_saving": "off",
+            "webview2_general_autofill": "off",
+            "windows_credential_manager": "Account-wide handoff defaulted to No and was canceled.",
+        }
+
     def run(self, first, second, checks):
         self.browser = Browser(self.native, self.args.exe, self.profile, self.args.out, restore=False)
         try:
             self.frame = self.wait("Astra main frame", self.first_frame)
+            password_tools = self.read_password_tools("Astra could not verify")
+            self.select_row(password_tools, "Open Extensions to review a password manager")
+            review = self.dialog("Extensions are turned off")
+            require("Review a local folder without installing…" in self.list_rows(review)[1],
+                    "The profile handoff did not offer existing extension review")
+            self.close_dialog(review)
             self.probe(first, "seed", "seeded")
             first_address = self.site_address(first)
             self.probe(second, "seed", "seeded")
@@ -286,6 +348,18 @@ class OriginRun(FeatureRun):
             self.probe(second, "read", "stored")
             self.close_dialog(self.permissions(second, "Ask"))
             checks["ASTRA-0609"] = "Astra saved Block for one origin, its synthetic location request was denied, and the second origin retained Ask. Vendor prompt presentation was not exercised."
+            checks["ASTRA-0622"] = self.cancel_credential_manager(second)
+            before = self.browser.state(self.frame)
+            password_tools = self.read_password_tools(PASSWORD_OFF)
+            self.select_row(password_tools, "Open Windows Credential Manager")
+            self.decline_credential_manager()
+            self.close_dialog(self.dialog(PASSWORD_TOOLS))
+            require(self.browser.frames() == [self.frame] and self.browser.state(self.frame) == before,
+                    "The profile password tools changed the browsing context")
+            checks["ASTRA-0622"]["profile_password_tools"] = (
+                "Opened on native start, reported unavailable status, and reached extension review. "
+                "A live tab reported both preferences off. The Windows handoff was canceled."
+            )
         finally:
             try:
                 self.dismiss_dialogs()

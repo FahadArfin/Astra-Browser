@@ -8,12 +8,27 @@ import unittest
 
 from native_streaming_support.playback import (
     MAX_JS_RUNTIME_ROWS,
+    SUSTAINED_BUFFER_OUTPUT,
     Probe,
+    heap_optimization_observed,
     normalize,
     normalize_memory,
 )
 
 
+START = {"event": "start", "muted": True}
+END = {"event": "end"}
+ANGLE = {"angleDirectUnlocks": 10, "angleLocalCopies": 0, "angleDirectFallbacks": 0}
+HEAP_OPTIMIZATION = {
+    "event": "heapOptimization",
+    "status": "complete",
+    "apiSuccess": True,
+    "elapsedMs": 10000,
+    "durationMicros": 250,
+    "committedBytesBefore": 10_000_000,
+    "committedBytesAfter": 10_100_000,
+    "win32Error": None,
+}
 RUNTIME_BYTES = {
     "jsGcHeapUsed": 11,
     "jsGcHeapUnused": 12,
@@ -45,7 +60,109 @@ def runtime(kind="window", **overrides):
     }
 
 
+def playing_sample(index, counters):
+    return normalize({
+        "event": "sample",
+        "elapsedMs": index * 1000,
+        "expectedDocument": True,
+        "blocked": False,
+        "primary": True,
+        "nativeBuffers": counters,
+        "video": {
+            "paused": False, "ended": False, "muted": True, "seeking": False,
+            "readyState": 4, "width": 1280, "height": 720, "currentTime": index,
+            "totalVideoFrames": index * 30, "droppedVideoFrames": 0,
+        },
+    }, False, index)
+
+
+class PlaybackExperimentTests(unittest.TestCase):
+    def test_legacy_playback_accepts_missing_angle_counters(self):
+        probe = Probe(None, gecko=False)
+        probe.rows = [playing_sample(index, {}) for index in range(1, 5)]
+        result = probe.result()
+        self.assertEqual(result["status"], "video_progress_observed")
+        self.assertNotIn("angle_direct", result["native_d3d11"])
+        probe.angle_direct = True
+        self.assertEqual(probe.result()["native_d3d11"]["angle_direct"]["status"],
+                         "counters_unavailable")
+
+    def test_direct_texture_unlocks_must_advance_across_the_verified_window(self):
+        probe = Probe(None, gecko=False, angle_direct=True)
+        probe.rows = [
+            playing_sample(index, {**ANGLE, "angleDirectUnlocks": index * 30})
+            for index in range(1, 5)
+        ]
+        evidence = probe.result()["native_d3d11"]["angle_direct"]
+        self.assertEqual(evidence["status"], SUSTAINED_BUFFER_OUTPUT)
+        self.assertEqual(evidence["buffers_per_interval"], {"angleDirectUnlocks": [30, 30, 30]})
+        self.assertEqual(evidence["sample_elapsed_ms"], [1000, 2000, 3000, 4000])
+
+        # An earlier valid window cannot attest to a later mode switch.
+        for changes in (
+            {"angleDirectUnlocks": 120}, {"angleLocalCopies": 1},
+            {"angleDirectFallbacks": 1}, {"angleLocalCopies": True},
+            {"angleDirectFallbacks": "private text"}, {"angleDirectUnlocks": 2**53},
+        ):
+            with self.subTest(changes=changes):
+                last = playing_sample(5, {**ANGLE, "angleDirectUnlocks": 150, **changes})
+                probe.rows.append(last)
+                self.assertNotEqual(probe.result()["native_d3d11"]["angle_direct"]["status"],
+                                    SUSTAINED_BUFFER_OUTPUT)
+                probe.rows.pop()
+
+    def read_heap_optimization(self, *events):
+        with TemporaryDirectory() as tmp:
+            source = Path(tmp) / "playback.jsonl"
+            source.write_text("".join(json.dumps(row) + "\n" for row in (START, *events, END)),
+                              encoding="utf-8")
+            probe = Probe(source, gecko=False)
+            probe.read(time.perf_counter(), final=True)
+            return probe.heap_optimization
+
+    def test_heap_report_keeps_only_fixed_fields_and_does_not_require_savings(self):
+        event = self.read_heap_optimization({**HEAP_OPTIMIZATION, "details": "private text"})
+        self.assertEqual(event, {
+            "status": "complete",
+            "api_success": True,
+            "elapsed_ms": 10000,
+            "duration_micros": 250,
+            "committed_bytes_before": 10_000_000,
+            "committed_bytes_after": 10_100_000,
+            "win32_error": None,
+        })
+        self.assertTrue(heap_optimization_observed(event))
+        self.assertIsNone(self.read_heap_optimization())
+        self.assertFalse(heap_optimization_observed({}))
+
+    def test_heap_report_rejects_duplicate_success_and_invalid_evidence(self):
+        with self.assertRaisesRegex(ValueError, "Duplicate Servo heap optimization"):
+            self.read_heap_optimization(HEAP_OPTIMIZATION, HEAP_OPTIMIZATION)
+        for changes in (
+            {"status": "thread_unavailable"}, {"apiSuccess": False}, {"apiSuccess": 1},
+            {"elapsedMs": 7999}, {"durationMicros": True}, {"committedBytesBefore": None},
+            {"committedBytesAfter": 2**53},
+        ):
+            with self.subTest(changes=changes):
+                event = self.read_heap_optimization({**HEAP_OPTIMIZATION, **changes})
+                self.assertFalse(heap_optimization_observed(event))
+
+
 class MemorySummaryTests(unittest.TestCase):
+    def test_startup_collection_requires_complete_consistent_observations(self):
+        def group(*rows):
+            report = normalize_memory({**MEMORY, "jsRuntimeBreakdown": list(rows)})
+            return report["js_runtime_summary"]["window"]
+
+        ran = runtime(startupGcCount=1, startupGcMicros=2500)
+        off = runtime(startupGcCount=0, startupGcMicros=0)
+        self.assertEqual(group(ran, ran, off)["startup_gc_micros"], 5000)
+        self.assertEqual(group(ran, off)["startup_gc_count"], 1)
+        for other in (runtime(), runtime(startupGcCount=0, startupGcMicros=15),
+                      runtime(startupGcCount=True, startupGcMicros=0),
+                      runtime(startupGcCount=2, startupGcMicros=0)):
+            self.assertNotIn("startup_gc_count", group(ran, other))
+
     def test_probe_propagates_only_fixed_runtime_totals(self):
         memory = {
             **MEMORY,

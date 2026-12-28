@@ -187,6 +187,7 @@ enum Control {
     ShowTab,
     PauseOtherTabs,
     EncryptedCapabilities,
+    EncryptedComponent,
     StreamingTools,
     PauseTab,
     SetTabMute(bool),
@@ -196,7 +197,7 @@ enum Control {
 #[derive(Clone, Copy)]
 enum StreamingTool {
     Segments,
-    Dislikes,
+    Dislikes(crate::dislikes::VideoId),
     Emotes,
 }
 
@@ -442,7 +443,7 @@ impl App {
             return Ok(());
         };
         if let Some(target) = primary.get(index) {
-            return self.control_media_tab(wid, hwnd, &targets, target);
+            return self.control_media_tab(hwnd, &targets, target);
         }
         let action = index - primary.len();
         if action == global.len() && !other.is_empty() {
@@ -450,7 +451,7 @@ impl App {
             if let Some(target) =
                 dialog::pick(hwnd, "Find a loaded tab", &labels).and_then(|index| other.get(index))
             {
-                return self.control_media_tab(wid, hwnd, &targets, target);
+                return self.control_media_tab(hwnd, &targets, target);
             }
             return Ok(());
         }
@@ -471,7 +472,6 @@ impl App {
 
     fn control_media_tab(
         &mut self,
-        wid: u64,
         hwnd: HWND,
         targets: &[Target],
         target: &Target,
@@ -497,10 +497,16 @@ impl App {
             ("Go to tab", Control::ShowTab),
         ];
         if !target.lightweight {
-            choices.push((
-                "Encrypted media capabilities…",
-                Control::EncryptedCapabilities,
-            ));
+            choices.extend([
+                (
+                    "Encrypted media capabilities…",
+                    Control::EncryptedCapabilities,
+                ),
+                (
+                    "Encrypted media component check…",
+                    Control::EncryptedComponent,
+                ),
+            ]);
         }
         if targets.len() > 1 {
             choices.push((
@@ -547,7 +553,7 @@ impl App {
             Control::Pip => toggle_page_pip(hwnd, core),
             Control::Float => {
                 if let Some(window) = self.state.session.window_for_tab(target.id) {
-                    return self.float_tab(window, target.id, false);
+                    return self.float_tab(window, target.id);
                 }
             }
             Control::Statistics => playback_statistics(hwnd, core, target.document.clone()),
@@ -596,7 +602,42 @@ impl App {
                     document_note(hwnd, "Encrypted media capabilities", summary, document);
                 });
             }
-            Control::StreamingTools => self.streaming_tools(wid, hwnd, target, core),
+            Control::EncryptedComponent => {
+                use engine::eme::Component;
+                let Some((component, report_title)) = pick(
+                    hwnd,
+                    "Check an encrypted media component",
+                    &[
+                        (
+                            "Widevine",
+                            (Component::Widevine, "Widevine component check"),
+                        ),
+                        (
+                            "PlayReady (recommendation)",
+                            (Component::PlayReady, "PlayReady component check"),
+                        ),
+                        (
+                            "Clear Key",
+                            (Component::ClearKey, "Clear Key component check"),
+                        ),
+                    ],
+                ) else {
+                    return Ok(());
+                };
+                let Some(core) = target.core(self) else {
+                    dialog::info(
+                        hwnd,
+                        TITLE,
+                        "The selected page changed. Open media controls again.",
+                    );
+                    return Ok(());
+                };
+                let document = target.document.clone();
+                engine::eme::inspect_component(core, document.clone(), component, move |summary| {
+                    document_note(hwnd, report_title, summary, document);
+                });
+            }
+            Control::StreamingTools => self.streaming_tools(hwnd, target, core),
         }
         Ok(())
     }
@@ -689,7 +730,7 @@ impl App {
         Ok(())
     }
 
-    fn streaming_tools(&self, wid: u64, hwnd: HWND, target: &Target, core: &ICoreWebView2) {
+    fn streaming_tools(&self, hwnd: HWND, target: &Target, core: &ICoreWebView2) {
         let Some(tab) = self.state.session.tab(target.id) else {
             return;
         };
@@ -697,8 +738,11 @@ impl App {
         if crate::segments::available(core) {
             choices.push(("SponsorBlock segments…", StreamingTool::Segments));
         }
-        if crate::dislikes::video_id(&tab.url).is_some() {
-            choices.push(("Look up YouTube dislikes…", StreamingTool::Dislikes));
+        if let Some(video) = crate::dislikes::video_id(&tab.url) {
+            choices.push((
+                "Estimated YouTube dislikes…",
+                StreamingTool::Dislikes(video),
+            ));
         }
         choices.push(("Chat emote codes…", StreamingTool::Emotes));
         let Some(tool) = pick(hwnd, "Streaming tools", &choices) else {
@@ -714,8 +758,15 @@ impl App {
         }
         match tool {
             StreamingTool::Segments => crate::segments::open(hwnd, core, target.document.clone()),
-            StreamingTool::Dislikes => crate::dislikes::open(hwnd, wid, &tab.url),
-            StreamingTool::Emotes => crate::emotes::open(hwnd),
+            StreamingTool::Dislikes(video) => {
+                // The media picker can target a tab in another window.
+                if let Some(window) = self.state.session.window_for_tab(target.id) {
+                    if let Some(frame) = self.frames.get(&window) {
+                        crate::dislikes::open(frame.hwnd, window, video, &frame.dislike_cache);
+                    }
+                }
+            }
+            StreamingTool::Emotes => crate::emotes::open(hwnd, &tab.url),
         }
     }
 }

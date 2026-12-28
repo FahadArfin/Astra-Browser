@@ -9,7 +9,13 @@ use engine::{privacy, tools};
 use model::Action::*;
 use model::PageTheme;
 
-fn about_astra(hwnd: HWND, environment: Option<&Environment>, private: bool) {
+enum AboutOutcome {
+    Dismissed,
+    ExitRequested,
+}
+
+fn about_astra(hwnd: HWND, environment: Option<&Environment>, private: bool) -> AboutOutcome {
+    use engine::runtime_updates::InstalledVersion;
     use std::{mem::size_of, ptr::null_mut};
     use windows_sys::w;
     use windows_sys::Win32::UI::{
@@ -28,18 +34,26 @@ fn about_astra(hwnd: HWND, environment: Option<&Environment>, private: bool) {
     const OPEN_ASTRA_RELEASES: i32 = 101;
     const OPEN_WEBRUST2_RELEASES: i32 = 102;
     const CHECK_ASTRA_RELEASE: i32 = 103;
+    const EXIT_FOR_WEBVIEW2_UPDATE: i32 = 104;
 
     let report = engine::runtime_updates::report(environment);
     let guidance = if report.restart {
-        "WebView2 has a new version available. Save your work and finish downloads. Close all Astra windows, including private windows and other profiles, then reopen Astra. Private tabs will be lost."
+        "WebView2 has a new version available. Save your work and finish downloads. \
+         Close all Astra windows, including private windows and other profiles, then reopen Astra. \
+         Private tabs will be lost. The close action exits only this profile or private session."
     } else if environment.is_none() {
-        "WebView2 is inactive. Open a webpage to start the runtime and enable update notifications."
-    } else if !report.listening {
-        "Live runtime update notices are unavailable. Reopen About to check local versions again."
-    } else if report.running.is_none() || report.installed.is_none() {
-        "Astra could not read both versions. WebView2 update notifications are active."
+        "WebView2 is inactive. Open a webpage to start the runtime."
+    } else if !report.compared {
+        "Astra could not compare the running and installed WebView2 versions."
     } else {
-        "Astra is listening for WebView2 update notifications. No restart has been requested."
+        "The local check found no newer WebView2 version."
+    };
+    let notices = match (environment.is_some(), report.listening) {
+        (_, true) => "Live WebView2 update notices are active.",
+        (true, false) => {
+            "Live runtime update notices are unavailable. Reopen About to check local versions again."
+        }
+        (false, false) => "WebView2 update notices begin when the runtime starts.",
     };
     let running = report
         .running
@@ -49,11 +63,16 @@ fn about_astra(hwnd: HWND, environment: Option<&Environment>, private: bool) {
         } else {
             "Inactive"
         });
-    let installed = report.installed.as_deref().unwrap_or("Unknown");
+    let installed: &str = match &report.installed {
+        InstalledVersion::Available(version) => version,
+        InstalledVersion::Unavailable => "Unavailable",
+        InstalledVersion::SkippedByOverride => "Skipped because a WebView2 launch override is set",
+    };
     let heading = concat!("Astra Browser ", env!("CARGO_PKG_VERSION"));
     let details = format!(
-        "{guidance}\n\nRunning WebView2    {running}\nInstalled WebView2    {installed}\n\n\
-         Microsoft services the Evergreen WebView2 Runtime. This check reads local versions only."
+        "{guidance}\n{notices}\n\nRunning WebView2    {running}\nInstalled WebView2    {installed}\n\n\
+         Microsoft services the Evergreen WebView2 Runtime. This check reads local versions only. \
+         Install Astra releases manually."
     );
     let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<_>>();
     let title = wide(TITLE);
@@ -81,6 +100,12 @@ fn about_astra(hwnd: HWND, environment: Option<&Environment>, private: bool) {
             pszButtonText: w!("Check for Astra updates"),
         });
     }
+    if report.restart {
+        buttons.push(TASKDIALOG_BUTTON {
+            nButtonID: EXIT_FOR_WEBVIEW2_UPDATE,
+            pszButtonText: w!("Close this Astra session"),
+        });
+    }
     let content = wide(&content);
     let config = TASKDIALOGCONFIG {
         cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
@@ -100,15 +125,20 @@ fn about_astra(hwnd: HWND, environment: Option<&Environment>, private: bool) {
     let mut selected = IDCLOSE;
     let result = unsafe { TaskDialogIndirect(&config, &mut selected, null_mut(), null_mut()) };
     if result < 0 {
+        let exit_hint = if report.restart {
+            "\n\nChoose Exit in the main menu to close this Astra session."
+        } else {
+            ""
+        };
         dialog::report(
             hwnd,
             TITLE,
             &format!(
                 "{heading}\n\n{details}\n\nMicrosoft WebView2\n{WEBVIEW2_UPDATES}\n\n\
-                 Astra releases\n{ASTRA_RELEASES}\n\nOptional WebRust2 releases\n{WEBRUST2_RELEASES}"
+                 Astra releases\n{ASTRA_RELEASES}\n\nOptional WebRust2 releases\n{WEBRUST2_RELEASES}{exit_hint}"
             ),
         );
-        return;
+        return AboutOutcome::Dismissed;
     }
     let destination = match selected {
         OPEN_WEBVIEW2_UPDATES => WEBVIEW2_UPDATES,
@@ -116,9 +146,10 @@ fn about_astra(hwnd: HWND, environment: Option<&Environment>, private: bool) {
         OPEN_WEBRUST2_RELEASES => WEBRUST2_RELEASES,
         CHECK_ASTRA_RELEASE if !private => {
             astra_updates::check(hwnd, ASTRA_RELEASES);
-            return;
+            return AboutOutcome::Dismissed;
         }
-        _ => return,
+        EXIT_FOR_WEBVIEW2_UPDATE if report.restart => return AboutOutcome::ExitRequested,
+        _ => return AboutOutcome::Dismissed,
     };
     if !platform::open_external(hwnd, destination) {
         dialog::info(
@@ -127,6 +158,7 @@ fn about_astra(hwnd: HWND, environment: Option<&Environment>, private: bool) {
             &format!("Windows could not open the default browser.\n\n{destination}"),
         );
     }
+    AboutOutcome::Dismissed
 }
 
 fn note(hwnd: HWND, title: &'static str, msg: String) {
@@ -273,6 +305,7 @@ impl App {
                     | Bookmarks
                     | History
                     | Extensions
+                    | PasswordManagers
                     | Profiles
                     | Translate
                     | SignIn
@@ -396,7 +429,7 @@ impl App {
                 }
             }
             Streaming => streaming::open(hwnd, &mut self.state.session, wid),
-            Float => self.float_tab(wid, id, false)?,
+            Float => self.float_tab(wid, id)?,
             Pip => {
                 if let Some(live) = self.live.get(&id) {
                     toggle_page_pip(hwnd, &live.view.core);
@@ -464,7 +497,8 @@ impl App {
                 }
             }
             CopyClean => {
-                if !url.is_empty() && !platform::copy(hwnd, &navigation::clean(&url)) {
+                let clean = navigation::clean(&url);
+                if !clean.is_empty() && !platform::copy(hwnd, &clean) {
                     return Err("The clipboard is unavailable.".into());
                 }
             }
@@ -585,7 +619,11 @@ impl App {
                     }
                 }
             }
-            About => about_astra(hwnd, self.env.as_ref(), private),
+            About => {
+                if let AboutOutcome::ExitRequested = about_astra(hwnd, self.env.as_ref(), private) {
+                    return self.request_close(wid, Operation::Exit);
+                }
+            }
             Help => dialog::info(
                 hwnd,
                 "Astra keyboard shortcuts",
@@ -797,6 +835,13 @@ impl App {
             }
             Translate => translation::open(hwnd, self.live.get(&id).map(|l| &l.view.core)),
             ClearData | Extensions => return self.request_profile_tool(wid, a),
+            PasswordManagers => {
+                let core = self.live.get(&id).map(|live| &live.view.core);
+                if site_ui::show_password_managers(hwnd, core) {
+                    return self.request_profile_tool(wid, Extensions);
+                }
+                return Ok(());
+            }
             Downloads => self.open_downloads(w, hwnd, id)?,
             Media => return self.media_controls(wid, hwnd, id),
             _ => {

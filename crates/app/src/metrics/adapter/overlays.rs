@@ -18,8 +18,9 @@ use windows::{
     Win32::Graphics::{
         Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL},
         Direct3D11::{
-            ID3D11Device, D3D11_CREATE_DEVICE_FLAG, D3D11_CREATE_DEVICE_SINGLETHREADED,
-            D3D11_SDK_VERSION,
+            ID3D11Device, D3D11_CREATE_DEVICE_FLAG,
+            D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS,
+            D3D11_CREATE_DEVICE_SINGLETHREADED, D3D11_SDK_VERSION,
         },
         Dxgi::{Common::*, *},
     },
@@ -101,12 +102,12 @@ struct Sample {
 const REUSE: Duration = Duration::from_secs(30);
 static RECENT: Mutex<[Option<Sample>; 8]> = Mutex::new([None; 8]);
 
-fn recent(key: OutputKey, supported: bool) -> Option<Sample> {
+fn recent(key: OutputKey, eligible: bool) -> Option<Sample> {
     let mut cache = RECENT.lock().ok()?;
     let slot = cache.iter_mut().find(|slot| {
         slot.is_some_and(|s| s.key.adapter == key.adapter && s.key.monitor == key.monitor)
     })?;
-    if !supported || slot.is_some_and(|s| s.key != key || s.time.elapsed() >= REUSE) {
+    if !eligible || slot.is_some_and(|s| s.key != key || s.time.elapsed() >= REUSE) {
         *slot = None;
     }
     *slot
@@ -182,23 +183,31 @@ impl<'a> Probe<'a> {
             let export = GetProcAddress(handle, s!("D3D11CreateDevice"))?;
             let create =
                 std::mem::transmute::<unsafe extern "system" fn() -> isize, Create>(export);
-            let mut raw = ptr::null_mut();
-            let status = create(
-                self.adapter.as_raw(),
-                D3D_DRIVER_TYPE_UNKNOWN,
-                Default::default(),
-                D3D11_CREATE_DEVICE_SINGLETHREADED,
-                ptr::null(),
-                0,
-                D3D11_SDK_VERSION,
-                &mut raw,
-                ptr::null_mut(),
-                ptr::null_mut(),
+            // This device answers synchronous DXGI queries and submits no work.
+            // Ask the runtime and driver to omit additional worker threads.
+            // Drivers that reject the flag retain the standard hardware probe.
+            let single_threaded = D3D11_CREATE_DEVICE_SINGLETHREADED;
+            let query_only = D3D11_CREATE_DEVICE_FLAG(
+                single_threaded.0 | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS.0,
             );
-            if status.is_err() || raw.is_null() {
-                return None;
-            }
-            ID3D11Device::from_raw(raw)
+            [query_only, single_threaded]
+                .into_iter()
+                .find_map(|flags| {
+                    let mut raw = ptr::null_mut();
+                    let status = create(
+                        self.adapter.as_raw(),
+                        D3D_DRIVER_TYPE_UNKNOWN,
+                        Default::default(),
+                        flags,
+                        ptr::null(),
+                        0,
+                        D3D11_SDK_VERSION,
+                        &mut raw,
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                    );
+                    (status.is_ok() && !raw.is_null()).then(|| ID3D11Device::from_raw(raw))
+                })?
         };
         Some(Device {
             interface,
@@ -229,7 +238,7 @@ impl<'a> Probe<'a> {
             };
             let _ = write!(
                 line,
-                "\r\n    Overlay support {support} • format queries unavailable"
+                "\r\n    DXGI primary-adapter overlay check • {support} • format queries unavailable"
             );
         }
     }
@@ -242,40 +251,37 @@ impl<'a> Probe<'a> {
         line: &mut String,
     ) {
         let supported = unsafe { output.SupportsOverlays() }.as_bool();
+        // The DXGI boolean is specific to the primary adapter. Query the
+        // desktop source limits independently, even when DXGI returns false.
+        let planes = signal.and_then(|(adapter, desc)| planes::limits(adapter, &desc.DeviceName));
         let key = signal.and_then(|(adapter, desc)| {
-            (!desc.Monitor.0.is_null()).then(|| OutputKey {
+            (!desc.Monitor.0.is_null()).then_some(OutputKey {
                 adapter,
                 monitor: desc.Monitor.0 as usize,
                 bounds: desc.DesktopCoordinates,
                 rotation: desc.Rotation,
                 bits: desc.BitsPerColor,
                 space: desc.ColorSpace,
-                planes: if supported {
-                    planes::limits(adapter, &desc.DeviceName)
-                } else {
-                    None
-                },
+                planes,
             })
         });
-        let cached = key.and_then(|key| recent(key, supported));
-        if !supported {
-            line.push_str("\r\n    Overlay support no");
-            return;
-        }
-        line.push_str("\r\n    Overlay support yes");
-        let planes = key.and_then(|key| key.planes);
+        let skip = planes::format_probe_skip(planes, supported);
+        let cached = key.and_then(|key| recent(key, skip.is_none()));
+        let support = if supported { "yes" } else { "no" };
+        let _ = write!(
+            line,
+            "\r\n    DXGI primary-adapter overlay check • {support}"
+        );
         if let Some(limits) = planes {
             limits.append(line);
-            if limits.total == 0 {
-                line.push_str("\r\n    Format probes skipped • no planes currently reported");
-                return;
-            }
-            if !Yuv.reported(planes) && !Rgb.reported(planes) {
-                line.push_str("\r\n    Format probes skipped • no YUV or RGB planes reported");
-                return;
-            }
+        } else {
+            line.push_str("\r\n    Desktop source plane limits unavailable");
         }
-        line.push_str("\r\n    Video overlay capability • actual use unknown");
+        if let Some(reason) = skip {
+            let _ = write!(line, "\r\n    Format probes skipped • {reason}");
+            return;
+        }
+        line.push_str("\r\n    Windowed overlay formats • WebView2 presentation mode unknown");
         let limited = (
             "SDR BT.709 limited",
             DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
@@ -336,7 +342,7 @@ impl<'a> Probe<'a> {
             let results = formats.map(|(_, family, format, spaces)| {
                 // The cache key includes the live plane counts. A newly
                 // available family always gets fresh format and color queries.
-                if !family.reported(planes) {
+                if !family.allows_probe(planes) {
                     return Support::default();
                 }
                 let result = check_format(output, color_output, device, format, spaces);
@@ -354,8 +360,12 @@ impl<'a> Probe<'a> {
         };
         for ((name, family, _, spaces), result) in formats.into_iter().zip(capabilities) {
             let _ = write!(line, "\r\n      {name} • ");
-            if !family.reported(planes) {
-                let _ = write!(line, "skipped • no {} planes reported", family.name());
+            if !family.allows_probe(planes) {
+                let _ = write!(
+                    line,
+                    "skipped • no {} overlay plane alongside the desktop primary",
+                    family.name()
+                );
                 continue;
             }
             let Some(flags) = result.modes else {

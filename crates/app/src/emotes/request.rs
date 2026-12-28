@@ -44,11 +44,11 @@ impl Drop for InternetHandle {
     }
 }
 
-pub(super) fn get_codes(
+pub(super) fn get_entries<T>(
     endpoint: &str,
     closed: &AtomicBool,
-    decode: super::Decoder,
-) -> Result<Vec<String>, &'static str> {
+    decode: super::Decode<T>,
+) -> Result<Vec<T>, &'static str> {
     let response = get_body(endpoint, closed)?;
     limit_json_structure(&response)?;
     decode(&response).map_err(|_| BAD_DATA)

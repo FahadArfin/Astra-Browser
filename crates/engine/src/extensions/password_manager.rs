@@ -1,7 +1,7 @@
 //! Local declarations only. Never dispatch a vault command or inspect form data.
 
 use super::{
-    broad_site, extension_profile,
+    broad_site,
     review_guard::{sha256, Pins},
     Item, Manifest,
 };
@@ -11,28 +11,31 @@ use std::fmt::Write;
 use std::fs::OpenOptions;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
-use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2;
-use windows::core::BOOL;
+use webview2_com::Microsoft::Web::WebView2::Win32::{ICoreWebView2, ICoreWebView2Settings8};
+use windows::core::{Interface, BOOL};
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
     FILE_SHARE_READ, FILE_SHARE_WRITE,
 };
 
-/// Built-in WebView2 preferences for the same profile as the listed extension.
+/// Built-in WebView2 preferences for this view's profile.
 pub struct BrowserAutofill {
     pub password_autosave: bool,
     pub general_autofill: bool,
 }
 
 pub fn browser_autofill(core: &ICoreWebView2) -> Option<BrowserAutofill> {
-    let profile = extension_profile(core).ok()?;
-    let mut password_autosave = BOOL::default();
-    let mut general_autofill = BOOL::default();
+    // Read the same interface that security::install configures and verifies.
+    // The profile's password state is independent of extension management.
+    let settings = unsafe { core.Settings() }.ok()?;
+    let settings = settings.cast::<ICoreWebView2Settings8>().ok()?;
+    let mut password_autosave = BOOL::from(true);
+    let mut general_autofill = BOOL::from(true);
     unsafe {
-        profile
+        settings
             .IsPasswordAutosaveEnabled(&mut password_autosave)
             .ok()?;
-        profile
+        settings
             .IsGeneralAutofillEnabled(&mut general_autofill)
             .ok()?;
     }

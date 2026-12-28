@@ -1,7 +1,9 @@
+use crate::frame::motion;
 use std::{
     cell::RefCell,
     mem::{size_of, size_of_val},
     ptr::null_mut,
+    rc::{Rc, Weak},
     sync::OnceLock,
 };
 use windows_sys::{
@@ -11,7 +13,9 @@ use windows_sys::{
         Graphics::{Dwm::*, Gdi::*},
         System::LibraryLoader::GetModuleHandleW,
         UI::{
-            Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
+            Accessibility::{
+                IsWinEventHookInstalled, NotifyWinEvent, HCF_HIGHCONTRASTON, HIGHCONTRASTW,
+            },
             Controls::WM_MOUSELEAVE,
             HiDpi::GetDpiForWindow,
             Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT},
@@ -24,10 +28,24 @@ const ROW_HEIGHT: i32 = 48;
 const INSET: i32 = 5;
 const MAX_ROWS: usize = 8;
 
-#[derive(Default)]
+mod accessibility;
+
 pub struct Suggestions {
     // The window procedure holds a pointer to this allocation until WM_NCDESTROY.
-    popup: Box<RefCell<Popup>>,
+    popup: Rc<RefCell<Popup>>,
+}
+
+impl Default for Suggestions {
+    fn default() -> Self {
+        Self {
+            popup: Rc::new_cyclic(|weak| {
+                RefCell::new(Popup {
+                    weak: weak.clone(),
+                    ..Popup::default()
+                })
+            }),
+        }
+    }
 }
 
 impl Suggestions {
@@ -63,17 +81,24 @@ impl Suggestions {
         }
 
         items.truncate(placement.rows);
-        {
+        let changed = {
             let mut popup = self.popup.borrow_mut();
-            if popup.wid != wid || popup.items != items {
+            let changed = popup.edit != edit || popup.items != items;
+            if changed {
                 popup.clear();
                 popup.items = items;
                 popup.wid = wid;
+                popup.edit = edit;
             }
             popup.dpi = placement.dpi;
             popup.width = placement.width;
-        }
+            changed
+        };
         unsafe {
+            let was_visible = IsWindowVisible(window) != 0;
+            if !was_visible {
+                motion::apply_popup_preference(window);
+            }
             if SetWindowPos(
                 window,
                 HWND_TOP,
@@ -87,19 +112,17 @@ impl Suggestions {
                 self.hide();
                 return;
             }
+            if !was_visible {
+                notify(window, EVENT_OBJECT_SHOW, 0);
+            } else if changed {
+                notify(window, EVENT_OBJECT_REORDER, 0);
+            }
         }
         self.invalidate();
     }
 
     pub fn hide(&mut self) {
-        let window = {
-            let mut popup = self.popup.borrow_mut();
-            popup.clear();
-            popup.window
-        };
-        if !window.is_null() {
-            unsafe { ShowWindow(window, SW_HIDE) };
-        }
+        hide(&self.popup);
     }
 
     pub fn is_visible(&self) -> bool {
@@ -107,21 +130,20 @@ impl Suggestions {
     }
 
     pub fn step(&mut self, forward: bool) {
-        {
-            let mut popup = self.popup.borrow_mut();
+        let row = {
+            let popup = self.popup.borrow();
             let count = popup.items.len();
             if count == 0 {
                 return;
             }
-            popup.selected = Some(match (popup.selected, forward) {
+            match (popup.selected, forward) {
                 (Some(row), true) => (row + 1) % count,
                 (Some(row), false) => (row + count - 1) % count,
                 (None, true) => 0,
                 (None, false) => count - 1,
-            });
-            popup.hovered = None;
-        }
-        self.invalidate();
+            }
+        };
+        select(&self.popup, row);
     }
 
     pub fn value(&self) -> Option<String> {
@@ -167,7 +189,7 @@ impl Suggestions {
                 owner,
                 null_mut(),
                 instance,
-                std::ptr::from_ref(self.popup.as_ref()).cast(),
+                Rc::as_ptr(&self.popup).cast(),
             );
             if !window.is_null() {
                 let corners = DWMWCP_ROUNDSMALL;
@@ -194,8 +216,10 @@ impl Drop for Suggestions {
 
 #[derive(Default)]
 struct Popup {
+    weak: Weak<RefCell<Popup>>,
     window: HWND,
     owner: HWND,
+    edit: HWND,
     wid: u64,
     items: Vec<(String, String)>,
     selected: Option<usize>,
@@ -210,6 +234,7 @@ impl Popup {
     fn clear(&mut self) {
         self.items.clear();
         self.wid = 0;
+        self.edit = null_mut();
         self.selected = None;
         self.hovered = None;
         self.pressed = None;
@@ -218,6 +243,10 @@ impl Popup {
     fn hit(&self, position: LPARAM) -> Option<usize> {
         let x = position as i16 as i32;
         let y = (position >> 16) as i16 as i32;
+        self.hit_point(x, y)
+    }
+
+    fn hit_point(&self, x: i32, y: i32) -> Option<usize> {
         let inset = px(INSET, self.dpi);
         if self.items.is_empty() || x < inset || x >= self.width - inset || y < inset {
             return None;
@@ -225,6 +254,57 @@ impl Popup {
         let row = ((y - inset) / px(ROW_HEIGHT, self.dpi)) as usize;
         (row < self.items.len()).then_some(row)
     }
+}
+
+fn select(data: &RefCell<Popup>, row: usize) {
+    let (window, changed) = {
+        let mut popup = data.borrow_mut();
+        let changed = popup.selected.replace(row) != Some(row);
+        popup.hovered = None;
+        (popup.window, changed)
+    };
+    unsafe {
+        InvalidateRect(window, std::ptr::null(), 0);
+    }
+    if changed {
+        notify(window, EVENT_OBJECT_SELECTION, row as i32 + 1);
+    }
+}
+
+fn hide(data: &RefCell<Popup>) {
+    let (window, had_items) = {
+        let mut popup = data.borrow_mut();
+        let had_items = !popup.items.is_empty();
+        popup.clear();
+        (popup.window, had_items)
+    };
+    if !window.is_null() {
+        unsafe { ShowWindow(window, SW_HIDE) };
+        if had_items {
+            notify(window, EVENT_OBJECT_HIDE, 0);
+        }
+    }
+}
+
+fn notify(window: HWND, event: u32, child: i32) {
+    unsafe {
+        if IsWinEventHookInstalled(event) != 0 {
+            NotifyWinEvent(event, window, OBJID_CLIENT, child);
+        }
+    }
+}
+
+fn activate(data: &RefCell<Popup>, row: usize) -> bool {
+    let (wid, url) = {
+        let popup = data.borrow();
+        let Some((_, url)) = popup.items.get(row) else {
+            return false;
+        };
+        (popup.wid, url.clone())
+    };
+    hide(data);
+    crate::queue(crate::Msg::Go(wid, url));
+    true
 }
 
 struct Placement {
@@ -306,8 +386,17 @@ unsafe extern "system" fn window_proc(
         return DefWindowProcW(hwnd, message, wparam, lparam);
     };
     match message {
+        WM_GETOBJECT if lparam as i32 == OBJID_CLIENT => {
+            let weak = data.borrow().weak.clone();
+            accessibility::object(hwnd, wparam, weak)
+                .unwrap_or_else(|| DefWindowProcW(hwnd, message, wparam, lparam))
+        }
         WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
         WM_ERASEBKGND => 1,
+        WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED | WM_DWMCOMPOSITIONCHANGED => {
+            motion::apply_popup_preference(hwnd);
+            DefWindowProcW(hwnd, message, wparam, lparam)
+        }
         WM_PAINT => {
             let mut paint = PAINTSTRUCT::default();
             let dc = BeginPaint(hwnd, &mut paint);
@@ -353,21 +442,15 @@ unsafe extern "system" fn window_proc(
             0
         }
         WM_LBUTTONUP => {
-            let navigate = {
+            let row = {
                 let mut popup = data.borrow_mut();
-                let row = popup
+                popup
                     .pressed
                     .take()
-                    .filter(|&row| popup.hit(lparam) == Some(row));
-                row.map(|row| {
-                    let target = (popup.wid, popup.items.swap_remove(row).1);
-                    popup.clear();
-                    target
-                })
+                    .filter(|&row| popup.hit(lparam) == Some(row))
             };
-            if let Some((wid, url)) = navigate {
-                ShowWindow(hwnd, SW_HIDE);
-                crate::queue(crate::Msg::Go(wid, url));
+            if let Some(row) = row {
+                activate(data, row);
             }
             0
         }

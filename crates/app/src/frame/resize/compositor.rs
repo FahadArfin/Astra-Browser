@@ -48,7 +48,7 @@ impl Clock {
     pub(super) fn completed(&self) -> Option<u64> {
         let mut id = 0;
         let status = unsafe { (self.get_id)(COMPOSITION_FRAME_ID_COMPLETED, &mut id) };
-        (status == 0).then_some(id)
+        (status == 0 && id != 0).then_some(id)
     }
 }
 

@@ -1,4 +1,4 @@
-//! On-demand spelling suggestions for plain-text address bar searches.
+//! Native address menu and on-demand spelling suggestions for plain-text searches.
 
 use std::{ops::Range, ptr};
 use windows::{
@@ -158,18 +158,29 @@ impl Popup {
     }
 }
 
-/// Returns true if the suggestions menu took ownership of WM_CONTEXTMENU.
+pub(crate) enum AddressMenu {
+    Handled,
+    CopyClean(String),
+    PasteGo,
+}
+
+/// Return `None` to let EDIT show its stock menu.
 pub(crate) unsafe fn context_menu(
     edit: HWND,
     position: LPARAM,
     read_text: impl Fn(HWND) -> Vec<u16>,
-) -> bool {
-    let len = GetWindowTextLengthW(edit);
+    clipboard: bool,
+) -> Option<AddressMenu> {
     let read_only = GetWindowLongPtrW(edit, GWL_STYLE) as u32 & ES_READONLY as u32 != 0;
-    if len <= 0 || len as usize > MAX_TEXT || read_only {
-        return false;
+    if read_only {
+        return None;
     }
+    let focus = GetFocus();
     let text = read_text(edit);
+    let clean = String::from_utf16(&text)
+        .map(|address| model::navigation::clean(&address))
+        .unwrap_or_default();
+    let can_paste = clipboard && IsClipboardFormatAvailable(u32::from(CF_UNICODETEXT)) != 0;
     let (mut start, mut end) = (0u32, 0u32);
     SendMessageW(
         edit,
@@ -184,50 +195,57 @@ pub(crate) unsafe fn context_menu(
         y: (position >> 16) as i16 as i32,
     };
     let target = if keyboard {
-        if GetCaretPos(&mut anchor) == 0 {
+        if focus != edit || GetCaretPos(&mut anchor) == 0 {
             anchor = POINT::default();
         }
         let mut rect = RECT::default();
         GetClientRect(edit, &mut rect);
         anchor.y = rect.bottom;
         if ClientToScreen(edit, &mut anchor) == 0 {
-            return false;
+            return None;
         }
         start as usize..end as usize
     } else {
         let mut client = anchor;
         if ScreenToClient(edit, &mut client) == 0 {
-            return false;
+            return None;
         }
         let packed = (u32::from(client.y as u16) << 16) | u32::from(client.x as u16);
         let hit = SendMessageW(edit, EM_CHARFROMPOS, 0, packed as LPARAM) as u16 as usize;
         hit..hit
     };
-    let Some((word, replacements)) = corrections(&text, target, keyboard) else {
-        return false;
+    let spelling = if clean.is_empty() && focus == edit && text.len() <= MAX_TEXT {
+        corrections(&text, target, keyboard)
+    } else {
+        None
     };
+    if clipboard && clean.is_empty() && !can_paste && spelling.is_none() {
+        return None;
+    }
     // COM can dispatch messages while consulting the installed dictionary.
-    if GetFocus() != edit || read_text(edit) != text {
-        return false;
+    if GetFocus() != focus || read_text(edit) != text {
+        return None;
     }
 
     let handle = CreatePopupMenu();
     if handle.is_null() {
-        return false;
+        return None;
     }
     let menu = Popup(handle);
-    for (index, replacement) in replacements.iter().enumerate() {
-        let label = if replacement.is_empty() {
-            "Remove misspelling".to_owned()
-        } else {
-            replacement.replace('&', "&&")
-        };
-        if !menu.item(index + 1, &label, true) {
-            return false;
+    if let Some((_, replacements)) = &spelling {
+        for (index, replacement) in replacements.iter().enumerate() {
+            let label = if replacement.is_empty() {
+                "Remove misspelling".to_owned()
+            } else {
+                replacement.replace('&', "&&")
+            };
+            if !menu.item(index + 1, &label, true) {
+                return None;
+            }
         }
-    }
-    if AppendMenuW(menu.0, MF_SEPARATOR, 0, ptr::null()) == 0 {
-        return false;
+        if AppendMenuW(menu.0, MF_SEPARATOR, 0, ptr::null()) == 0 {
+            return None;
+        }
     }
     const UNDO: usize = 100;
     const CUT: usize = 101;
@@ -235,18 +253,25 @@ pub(crate) unsafe fn context_menu(
     const PASTE: usize = 103;
     const DELETE: usize = 104;
     const SELECT_ALL: usize = 105;
+    const COPY_CLEAN: usize = 106;
+    const PASTE_GO: usize = 107;
     let can_undo = SendMessageW(edit, EM_CANUNDO, 0, 0) != 0;
-    let can_paste = IsClipboardFormatAvailable(u32::from(CF_UNICODETEXT)) != 0;
     for (id, label, enabled) in [
         (UNDO, "&Undo", can_undo),
-        (CUT, "Cu&t", has_selection),
-        (COPY, "&Copy", has_selection),
+        (CUT, "Cu&t", clipboard && has_selection),
+        (COPY, "&Copy", clipboard && has_selection),
+        (
+            COPY_CLEAN,
+            "Copy clean &link",
+            clipboard && !clean.is_empty(),
+        ),
         (PASTE, "&Paste", can_paste),
+        (PASTE_GO, "Paste and &go", can_paste),
         (DELETE, "&Delete", has_selection),
         (SELECT_ALL, "Select &all", true),
     ] {
         if !menu.item(id, label, enabled) {
-            return false;
+            return None;
         }
     }
     let selected = TrackPopupMenuEx(
@@ -257,28 +282,32 @@ pub(crate) unsafe fn context_menu(
         edit,
         ptr::null(),
     ) as usize;
-    if selected == 0 || GetFocus() != edit || read_text(edit) != text {
-        return true;
+    if selected == 0 || GetFocus() != focus || read_text(edit) != text {
+        return Some(AddressMenu::Handled);
     }
     let message = match selected {
         UNDO => EM_UNDO,
-        CUT => WM_CUT,
-        COPY => WM_COPY,
-        PASTE => WM_PASTE,
+        CUT if clipboard => WM_CUT,
+        COPY if clipboard => WM_COPY,
+        COPY_CLEAN if clipboard && !clean.is_empty() => return Some(AddressMenu::CopyClean(clean)),
+        PASTE if clipboard => WM_PASTE,
+        PASTE_GO if can_paste => return Some(AddressMenu::PasteGo),
         DELETE => WM_CLEAR,
         SELECT_ALL => {
             SendMessageW(edit, EM_SETSEL, 0, -1);
-            return true;
+            return Some(AddressMenu::Handled);
         }
         index => {
-            if let Some(replacement) = replacements.get(index - 1) {
-                let replacement: Vec<u16> = replacement.encode_utf16().chain([0]).collect();
-                SendMessageW(edit, EM_SETSEL, word.start, word.end as LPARAM);
-                SendMessageW(edit, EM_REPLACESEL, 1, replacement.as_ptr() as LPARAM);
+            if let Some((word, replacements)) = spelling {
+                if let Some(replacement) = replacements.get(index - 1) {
+                    let replacement: Vec<u16> = replacement.encode_utf16().chain([0]).collect();
+                    SendMessageW(edit, EM_SETSEL, word.start, word.end as LPARAM);
+                    SendMessageW(edit, EM_REPLACESEL, 1, replacement.as_ptr() as LPARAM);
+                }
             }
-            return true;
+            return Some(AddressMenu::Handled);
         }
     };
     SendMessageW(edit, message, 0, 0);
-    true
+    Some(AddressMenu::Handled)
 }

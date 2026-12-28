@@ -2,7 +2,10 @@
 #[path = "composition.rs"]
 mod composition;
 
-use super::{instance_pid, players, processes, GpuMap, GpuQuery, GpuUsage, Process};
+use super::{
+    adapter, gpu_engine_label, instance_pid, players, processes, GpuMap, GpuMemory, GpuQuery,
+    GpuUsage, Process,
+};
 use std::{
     collections::{BTreeMap, HashMap},
     mem::size_of,
@@ -16,7 +19,7 @@ use std::{
 use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment;
 use windows::core::PWSTR;
 use windows_sys::Win32::{
-    Foundation::FILETIME,
+    Foundation::{FILETIME, HWND},
     System::{Performance::*, SystemInformation::GetSystemTimePreciseAsFileTime},
 };
 
@@ -82,7 +85,8 @@ impl Resident {
 
 // Use the same enumeration for memory and GPU counters. In particular,
 // never add per-tab working sets for tabs sharing a renderer process.
-pub(crate) fn sample(env: Option<&ICoreWebView2Environment>) -> Snapshot {
+pub(crate) fn sample(env: Option<&ICoreWebView2Environment>, hwnd: HWND) -> Snapshot {
+    let window_output = adapter::WindowOutput::capture(hwnd);
     // Keep WebView2 on its apartment. Reject PIDs created after enumeration began,
     // including reuse before the worker first opens the process.
     let mut now = FILETIME::default();
@@ -115,14 +119,17 @@ pub(crate) fn sample(env: Option<&ICoreWebView2Environment>) -> Snapshot {
         }
     }
     Snapshot {
-        gpu: start_worker(pids),
+        gpu: start_worker(pids, window_output),
         commit_mib: commit / 1048576,
         system_load: super::system_memory_load(),
         resident: resident.describe(count),
     }
 }
 
-fn start_worker(pids: Vec<(u32, u64, &'static str)>) -> Option<Receiver<(String, String)>> {
+fn start_worker(
+    pids: Vec<(u32, u64, &'static str)>,
+    window_output: Option<adapter::WindowOutput>,
+) -> Option<Receiver<(String, String)>> {
     ACTIVE
         .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
         .ok()?;
@@ -153,11 +160,13 @@ fn start_worker(pids: Vec<(u32, u64, &'static str)>) -> Option<Receiver<(String,
                 .collect();
             if lines.is_empty() {
                 lines.push("WebView2 GPU process counters unavailable.".into());
+            } else {
+                lines.push("GPU memory marked ≥ is a lower bound.".into());
             }
             lines.push(composition::report(composition_start));
             // Device creation and adapter enumeration can wait on the graphics
             // driver. Keep them off the UI thread and outside the sample window.
-            let adapters = super::adapter::report();
+            let adapters = adapter::report(window_output.as_ref());
             let _ = tx.try_send((lines.join("\r\n"), adapters));
         })
         .ok()?;
@@ -174,8 +183,8 @@ fn collect(targets: &mut GpuMap) -> Option<EngineMap> {
     }
     let begin = Instant::now();
     let query = GpuQuery::open()?;
-    // The memory sample primes the rate counter too. Read only engines on
-    // the second collection, since memory values accumulate across adapters.
+    // The first collection measures memory and primes the engine rate.
+    // Collect again for the rate without mixing the two memory snapshots.
     if !query.sample(targets, false)
         || query.engines.is_null()
         || begin.elapsed() + INTERVAL >= BUDGET
@@ -236,32 +245,8 @@ fn record(engines: &mut EngineMap, targets: &GpuMap, name: &str, percent: f64) {
     let Some(pid) = instance_pid(name).filter(|pid| targets.contains_key(pid)) else {
         return;
     };
-    let Some((instance, kind)) = name.split_once("_engtype_") else {
+    let Some(label) = gpu_engine_label(name) else {
         return;
-    };
-    let Some((_, index)) = instance.rsplit_once("_eng_") else {
-        return;
-    };
-    if index.parse::<u32>().is_err() {
-        return;
-    }
-    // Windows can suffix duplicate instances with #n. Drivers also vary
-    // spaces and numbering, including AMD's combined Video Codec Engine.
-    let kind = match kind.split_once('#') {
-        Some((kind, suffix)) if suffix.parse::<u32>().is_ok() => kind,
-        Some(_) => return,
-        None => kind,
-    };
-    let kind = kind.replace([' ', '_', '-'], "").to_ascii_lowercase();
-    let label = match kind.trim_end_matches(|ch: char| ch.is_ascii_digit()) {
-        "3d" => "3D",
-        "compute" => "Compute",
-        "copy" => "Copy",
-        "videodecode" | "videodecodeengine" => "Video decode",
-        "videoencode" | "videoencodeengine" => "Video encode",
-        "videocodec" | "videocodecengine" => "Video codec (combined)",
-        "videoprocessing" => "Video processing",
-        _ => return,
     };
     // Engines can run concurrently. Show the busiest instance of each type
     // across adapters for this PID, never the sum of their percentages.
@@ -279,14 +264,14 @@ fn report(
     let usage = reading
         .filter(|(start, _)| Some(*start) == current_start)
         .map(|(_, usage)| usage);
-    let amount = |bytes: Option<u64>| match bytes {
-        Some(bytes) => format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0)),
+    let amount = |reading: Option<GpuMemory>| match reading {
+        Some(reading) => format!("{} MiB", reading.mib_label()),
         None => "Unknown".into(),
     };
     let summary = format!(
         "{label} (PID {pid})    {} dedicated · {} shared",
-        amount(usage.and_then(|u| u.dedicated)),
-        amount(usage.and_then(|u| u.shared))
+        amount(usage.and_then(|u| u.dedicated.reading())),
+        amount(usage.and_then(|u| u.shared.reading()))
     );
     let Some(engines) = usage.and(engines).filter(|e| !e.is_empty()) else {
         return format!("{summary}\r\nGPU engine usage unavailable for this process.");
@@ -328,13 +313,11 @@ mod tests {
     #[test]
     fn reports_each_counter_independently_and_rejects_pid_reuse() {
         let engines = Engines::from([("3D", 8.5)]);
-        let reading = (
-            42,
-            GpuUsage {
-                dedicated: Some(3 * 1024 * 1024 / 2),
-                ..Default::default()
-            },
-        );
+        let reading = (42, {
+            let mut usage = GpuUsage::default();
+            usage.dedicated.record(Some(3 * 1024 * 1024 / 2));
+            usage
+        });
         let text = report("WebView2 GPU", 7, Some(&reading), Some(42), Some(&engines));
         assert_eq!(
             text.lines().next(),
@@ -386,10 +369,9 @@ mod tests {
 
     #[test]
     fn failed_engine_readings_preserve_memory_and_do_not_imply_zero() {
-        let usage = GpuUsage {
-            shared: Some(1024 * 1024),
-            ..Default::default()
-        };
+        let mut usage = GpuUsage::default();
+        usage.shared.record(Some(1024 * 1024));
+        usage.shared.record(Some(512 * 1024));
         let targets = GpuMap::from([(7, (42, usage))]);
         let mut engines = EngineMap::new();
         let name = "pid_7_luid_0x0_0x1_phys_0_eng_0_engtype_3D";
@@ -405,7 +387,7 @@ mod tests {
             Some(42),
             engines.get(&7),
         );
-        assert!(text.contains("1.0 MiB shared"));
+        assert!(text.contains("≥1.0 MiB shared"));
         assert!(text.contains("GPU engine usage unavailable"));
         assert!(!text.contains('%'));
     }

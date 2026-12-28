@@ -29,53 +29,71 @@ if ([Acc]::AccessibleObjectFromWindow($list,4294967292,[ref]$iid,[ref]$o) -ne 0)
 }
 $count = [Acc]::SendMessageW($list, 0x1004, [IntPtr]::Zero, [IntPtr]::Zero).ToInt32()
 for ($index=1; $index -le $count; $index++) {
-    if ($o.accName($index) -eq "Renderer" -and
-        $o.accDescription($index) -match '(?:^|, )PID: RENDERER_PID(?:,|$)') {
+    $role = $o.accName($index)
+    if ($role -cin ROLE_LIST -and
+        $o.accDescription($index) -match '(?:^|, )PID: ([1-9][0-9]*)(?:,|$)') {
+        $pidFound = [uint32]$Matches[1]
+        if (EXPECTED_PID -ne 0 -and $pidFound -ne EXPECTED_PID) { continue }
         [void]$o.accSelect(2, [int]$index)
+        Write-Output "$role|$pidFound"
         exit 0
     }
 }
-throw "Mapped renderer missing from the process table"
+throw "Expected WebView2 process missing from the process table"
 """
 
 
-class SiteIsolation(quick_sleep.QuickSleep):
-    def inspect_renderer(self, manager, pid):
+class ProcessInspection(quick_sleep.QuickSleep):
+    def renderer_details(self, manager, pid):
+        _, _, details = self.process_details(manager, ("Renderer",), pid)
+        return details
+
+    def process_details(self, manager, roles, pid=None):
+        role_list = "@(" + ",".join("'" + role.replace("'", "''") + "'" for role in roles) + ")"
         script = (
             SELECT_PROCESS.replace("DIALOG_HANDLE", str(manager))
             .replace("ASTRA_PID", str(self.browser.process.pid))
-            .replace("RENDERER_PID", str(pid))
+            .replace("ROLE_LIST", role_list)
+            .replace("EXPECTED_PID", str(pid or 0))
         )
-        subprocess.run(
+        selection = subprocess.run(
             ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
             timeout=15,
             check=True,
+            stdout=subprocess.PIPE,
+            text=True,
             creationflags=subprocess.CREATE_NO_WINDOW,
+        ).stdout.strip()
+        role, observed_pid = selection.split("|")
+        observed_pid = int(observed_pid)
+        lifecycle.require(
+            role in roles and (pid is None or observed_pid == pid),
+            f"Wrong process selection {selection!r}",
         )
         self.browser.post(manager, quick_sleep.WM_COMMAND, INSPECT_PROCESS)
-        dialog = self.wait("renderer details", lambda: self.dialog("Process details"))
+        dialog = self.wait(f"{role} process details", lambda: self.dialog("Process details"))
         try:
             # The message box also contains a static icon control.
             control = None
             while control := self.native.find_child(dialog, control, "Static", None):
                 text = ctypes.create_unicode_buffer(8192)
                 self.browser.send(control, smoke.WM_GETTEXT, len(text), text)
-                if not text.value.startswith(f"Renderer · PID {pid}\r\n"):
-                    continue
-                match = re.search(
-                    r"Cross-site pairs on different renderers (\d+) · Same renderer (\d+)",
-                    text.value,
-                )
-                lifecycle.require(match, "Missing frame placement observations")
-                return {
-                    "pid": pid,
-                    "separate": int(match[1]),
-                    "together": int(match[2]),
-                }
-            raise smoke.SmokeFailure(f"Could not confirm inspected renderer {pid}")
+                if text.value.startswith(f"{role} · PID {observed_pid}\r\n"):
+                    return role, observed_pid, text.value
+            raise smoke.SmokeFailure(f"Could not confirm inspected {role} process {observed_pid}")
         finally:
             self.browser.post(dialog, smoke.WM_CLOSE)
-            self.wait("renderer details to close", lambda: not self.dialog("Process details"))
+            self.wait(f"{role} process details to close", lambda: not self.dialog("Process details"))
+
+
+class SiteIsolation(ProcessInspection):
+    def inspect_renderer(self, manager, pid):
+        match = re.search(
+            r"Cross-site pairs on different renderers (\d+) · Same renderer (\d+)",
+            self.renderer_details(manager, pid),
+        )
+        lifecycle.require(match, "Missing frame placement observations")
+        return {"pid": pid, "separate": int(match[1]), "together": int(match[2])}
 
     def run(self, reader, report):
         self.report = report

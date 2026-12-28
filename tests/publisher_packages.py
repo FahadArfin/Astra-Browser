@@ -32,6 +32,7 @@ class Package:
     asset: str
     sha256: str
     version: str
+    require_release_digest: bool = True
 
     @property
     def release(self) -> str:
@@ -63,6 +64,13 @@ PACKAGES = {
         "darkreader/darkreader", "v4.9.138", "darkreader-chrome-mv3.zip",
         "78670b6509aa75776e21d85d9587cb8e9c77450df98dc17d46f05e4c2ed1ab19", "4.9.138",
     ),
+    # This historical publisher release has no digest in GitHub's asset metadata.
+    # The download must still match the SHA-256 pinned from the publisher ZIP.
+    "7tv": Package(
+        "SevenTV/Extension", "v3.1.6", "7tv-webextension-mv3.zip",
+        "a117dd42f3aa5b1ca65347f900b3e585f93f01ce8a7617294706c628279cad71", "3.1.6",
+        require_release_digest=False,
+    ),
     "reddit-enhancement-suite": Package(
         "honestbleeps/Reddit-Enhancement-Suite", "v5.26.3", "chrome.zip",
         "9c41dabc5388124d99645e9b3b0b23f4bf885f837ab0249aba0e6b330f49d6d4", "5.26.3",
@@ -93,8 +101,12 @@ def verify_release(package: Package) -> int:
     expected_url = f"https://github.com/{package.repo}/releases/download/{package.tag}/{package.asset}"
     if asset.get("browser_download_url") != expected_url or asset.get("state") != "uploaded":
         raise ValueError("selected asset does not match the publisher release URL")
-    if asset.get("digest") != f"sha256:{package.sha256}":
-        raise ValueError("published SHA-256 is absent or differs from the pinned digest")
+    digest = asset.get("digest")
+    if digest is None:
+        if package.require_release_digest:
+            raise ValueError("published SHA-256 is absent")
+    elif digest != f"sha256:{package.sha256}":
+        raise ValueError("published SHA-256 differs from the pinned digest")
     size = asset.get("size")
     if type(size) is not int or not 0 < size <= MAX_ZIP_BYTES:
         raise ValueError("published ZIP size exceeds the staging limits")

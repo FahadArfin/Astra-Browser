@@ -1,4 +1,4 @@
-# Astra Browser 0.1.16
+# Astra Browser 0.1.17
 
 Astra is a local Windows x64 browser built in Rust. Its frame, address field, tabs, start page, menus, preferences, import wizard and task manager use Win32. Microsoft Edge WebView2 Evergreen renders websites. A new empty window starts without a web renderer.
 
@@ -8,14 +8,14 @@ Astra is a local Windows x64 browser built in Rust. Its frame, address field, ta
 
 ![Astra 0.1.15 running on Windows with a single title and tab row](assets/new-tab.png)
 
-[How Astra uses RAM and VRAM, with YouTube and Twitch measurements](docs/RAM-AND-VIDEO.md)
+[How Astra uses RAM and VRAM, including YouTube and Twitch measurements](docs/RAM-AND-VIDEO.md)
 
 ## Play a public stream without WebView2
 
-**Experimental, for public test videos only.** The separate [WebRust2 MSE player](https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.1) runs a patched Servo engine and GStreamer. It presents official YouTube and Twitch embeds. It has no browser security sandbox. Avoid private URLs, sign-ins and credentials. Your URL appears in process arguments.
+**Experimental, for public test videos only.** WebRust2 MSE runs official YouTube and Twitch embeds in a separate player built with Servo and GStreamer. It has no browser security sandbox. Avoid private URLs, sign-ins and credentials. Your URL appears in process arguments.
 
-1. Extract the portable Astra 0.1.16 ZIP into a fresh user-writable directory. Use WebRust2 MSE 0.1.1 with this version. Keep older installations separate.
-2. [Download the MSE package and its checksum](https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.1). Follow the [verification and setup instructions](https://github.com/FahadArfin/WebRust2/blob/mse-v0.1.1/mse/package/INSTALL.md) for PowerShell 7.3 or later. Use the Astra directory option. The installer checks the required GStreamer packages and puts the private runtime under WebRust2\mse.
+1. Extract the portable Astra 0.1.17 ZIP into a fresh user-writable directory on a local drive. This version requires WebRust2 MSE 0.1.3 for optional native playback. Keep older installations separate.
+2. Verify the MSE ZIP and use the installer from x64 PowerShell 7.3 or later. Pass `-AstraDirectory` with the folder containing astra.exe. The installer checks the required GStreamer packages and puts the private runtime under `WebRust2\mse`. [MSE 0.1.3 download and checksum](https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.3) · [Verification and setup](https://github.com/FahadArfin/WebRust2/blob/mse-v0.1.3/mse/package/INSTALL.md)
 3. From the folder containing astra.exe, run one of these commands.
 
 ~~~powershell
@@ -25,10 +25,14 @@ Astra is a local Windows x64 browser built in Rust. Its frame, address field, ta
 
 Click Play if prompted. The command starts only the selected host and its launcher. The focused player uses compact JavaScript, D3D11 video and ANGLE composition on supported systems. The site chooses playback quality.
 
+WebRust2 MSE 0.1.2 fixed excess retention of GStreamer samples. Version 0.1.3 adds a compact response cache for focused playback. The cache has a 32 MiB budget for completed response bodies.
+
+Astra requests one shrinking JavaScript garbage collection per eligible runtime after focused playback begins. For troubleshooting, close Astra and set `$env:WEBRUST2_STARTUP_GC = '0'` in PowerShell before launching Astra from that prompt. In a standalone MSE launch, set `$env:WEBRUST2_COMPACT_CACHE = '0'` before starting `webrust2-mse.exe --lightweight` to restore standard cache admission. Astra uses the compact cache for focused MSE playback.
+
 - **From a blank Astra window**, press **Ctrl+Shift+F9** or choose **Tools → WebRust2 · Servo MSE** and paste a public link. You can also type the link in the address bar and press the shortcut before pressing Enter. Review the proposed address. The video opens without first loading the site in a WebView2 tab.
 - **On a supported YouTube or Twitch link**, right-click and choose **Open video in WebRust2**. Review the public address and confirm. This option is unavailable in a private window.
 - **From an open video page**, check that the separate player works. Then choose **Tools → Unload this video tab** in Astra to release the original page. This stops playback and chat in that tab, clears its back history and retains the link. Select the tab to load the site again.
-- **In the Servo player**, press **F8** to display private system RAM, private commit, dedicated VRAM and shared GPU memory for its process. The first reading can take a few seconds. Press F8 again to switch it off. See [measured memory and graphics path](docs/RAM-AND-VIDEO.md).
+- **In the Servo player**, press **F8** to display private system RAM, private commit, dedicated VRAM and shared GPU memory for its process. The first reading can take a few seconds. Press F8 again to switch it off. See [earlier memory and graphics measurements](docs/RAM-AND-VIDEO.md).
 
 **Another option** is the [Gecko launcher](https://github.com/FahadArfin/WebRust2/releases/tag/gecko-v0.1.0). Put the verified executable at `WebRust2\gecko\webrust2-gecko.exe` relative to astra.exe. It needs the standard Windows installation of Firefox. Select **Tools → WebRust2 · Firefox Gecko** or use --webrust2-gecko with a public video URL. Both optional launchers require the matching pinned versions. They never silently switch to WebView2.
 
@@ -91,10 +95,18 @@ Turn on **Tools → Lean streaming** and reload a YouTube watch page or Twitch c
 
 Lean streaming also defers extra launch URLs until you select them, lowers the native preview budget and allows quiet hidden pages to request lower memory after 15 seconds. Activity checks, sleep delays and exclusions still apply. **Tools → Free memory now** checks for idle tabs it can unload. Disable Lean streaming and reload to restore artwork. The launch option `--lean-streaming` turns it on for the selected profile. Use `--lazy` for a single launch with deferred background URLs only.
 
-## More in 0.1.16
+## Introduced in 0.1.17
+
+- Play public streams with the optional pinned WebRust2 MSE 0.1.3 host. Astra verifies its native libraries, enforces image-load and child-process policies and can show the player in Task Manager.
+- Focused playback uses a bounded HTTP body cache and requests a one-time JavaScript collection. [Measured memory](docs/RAM-AND-VIDEO.md) and [the D3D11 and D3D12 comparison](benchmarks/D3D-DECODE.md) explain the scope and trade-offs.
+- Review changed extension permissions, manage action and settings panels, and inspect extension renderer memory. Video statistics track recent resolution changes.
+- Automatic floating video can keep the original page in a resizable companion. The source tab reuses its existing WebView. Page compatibility varies.
+- Use **Copy clean link** in the page menu on supported links. Astra preserves the original command and suppresses cleanup for links it identifies as sensitive or signed.
+
+## Introduced in 0.1.16
 
 - **Task Manager** tracks the separate WebRust2 Servo player launched from Astra. The row covers the whole player process, including its scripts, graphics and media. Closing the player removes it.
-- **HTTPS-only** now intercepts HTTP document requests during redirects as well as checking navigation. The setting is optional and allows numeric loopback for local applications. [Scope and limits](SECURITY.md#https-only-navigation).
+- **HTTPS-only** intercepts HTTP document requests during redirects as well as checking navigation. The setting is optional and allows numeric loopback for local applications. [Scope and limits](SECURITY.md#https-only-navigation).
 - **Hover and focus** follow the active monitor refresh rate. The frame disables fades in high contrast or when Windows animations are off.
 
 ## Also available
@@ -111,7 +123,7 @@ Use Windows 11 x64 with the [WebView2 Evergreen Runtime](https://developer.micro
 
 - Run **astra.exe** to use regular storage in `%LOCALAPPDATA%\Astra`. A first-run dialog offers import or a fresh start.
 - For portable use, extract the entire ZIP to a writable directory and open **Launch Astra Portable.cmd**. This launcher keeps the data root in the adjacent `profile` folder. Opening the EXE directly uses regular local storage. Keep portable profiles private. Website sessions protected by Windows may not transfer between computers.
-- For a per-user installation, run **Astra-Browser-0.1.16-win-x64-Setup.exe**. Remove Astra from Windows **Settings → Apps → Installed apps**. The uninstaller leaves browsing data intact. Setup does not change the default browser.
+- For a per-user installation, run **Astra-Browser-0.1.17-win-x64-Setup.exe**. Remove Astra from Windows **Settings → Apps → Installed apps**. The uninstaller leaves browsing data intact. Setup does not change the default browser.
 
 For an isolated trial from a PowerShell prompt in the extracted folder, run
 

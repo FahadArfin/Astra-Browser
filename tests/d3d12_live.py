@@ -1,8 +1,9 @@
-"""Check Astra's D3D12 driver queries and reuse in two live GPU reports.
+"""Check Astra's D3D12 driver queries, reuse, and host memory in two live GPU reports.
 
     python -B tests/d3d12_live.py --exe target/release/astra.exe
 
-Requires Windows and a D3D12 video adapter. Leaves the playback backend alone.
+Requires Windows and a D3D12 video adapter. Use --require-d3d11-rendering
+and --require-unloaded-runtime on a machine configured for both checks.
 """
 
 import argparse
@@ -13,8 +14,10 @@ import re
 import subprocess
 import sys
 
-from gpu_memory import GpuMemoryRun, profile
+from features import powershell
+from gpu_memory import GpuMemoryRun
 from smoke import SmokeFailure, loopback_fixture
+from wizard import disposable_workspace
 
 
 def adapters(report):
@@ -32,12 +35,22 @@ def adapters(report):
         age = re.search(r"(?m)^ +D3D12 probe attempted (\d+) s ago$", body)
         if age:
             item["age_seconds"] = int(age[1])
-        if "D3D12 hardware decode • node 0 • playback unverified" not in lines:
-            continue
-        if not re.fullmatch(
+        if re.fullmatch(
             r"Direct3D 12 • feature level (11_[01]|12_[012]) supported • capability only",
             header,
         ):
+            prefix = "D3D12 memory architecture • "
+            architecture = [line[len(prefix):] for line in lines if line.startswith(prefix)]
+            if len(architecture) != 1 or not re.fullmatch(
+                r"(?:node 0 • [1-9][0-9]* total • (?:discrete • local VRAM • non-local system RAM"
+                r"|(?:cache-coherent )?UMA • local system RAM|unavailable)|unavailable)",
+                architecture[0],
+            ):
+                raise SmokeFailure(f"Missing or invalid D3D12 memory architecture on adapter {ordinal}")
+            item["memory_architecture"] = architecture[0]
+        if "D3D12 hardware decode • node 0 • playback unverified" not in lines:
+            continue
+        if "memory_architecture" not in item:
             raise SmokeFailure(f"Missing D3D12 feature level on adapter {ordinal}")
         matrix = item["decode"] = {}
         for height, rate, aligned in ((1080, 8, 1088), (2160, 40, 2176)):
@@ -62,9 +75,40 @@ def adapters(report):
     return found
 
 
-def snapshot(run):
+def host_modules(run):
+    # Query only the test's own Astra process. Keep module paths out of the result.
+    run.browser.ensure_running()
+    pid = run.browser.process.pid
+    return powershell(f"""
+$astraTestProcess = Get-Process -Id {pid} -ErrorAction Stop
+$astraTestProcess | Select-Object -ExpandProperty Modules -ErrorAction Stop |
+    Where-Object ModuleName -in 'd3d12.dll', 'd3d12core.dll' |
+    ForEach-Object {{ $_.ModuleName.ToLowerInvariant() }} |
+    Sort-Object -Unique
+""").splitlines()
+
+
+def snapshot(run, observation):
     dialog, report = run.snapshot()
     try:
+        # The app reads this Windows private working set before dispatching the
+        # GPU worker. The second report therefore samples after the first probe.
+        resident = re.search(r"(?m)^ +Host ([\d.]+) · Renderers ", report)
+        if not resident or float(resident[1]) <= 0:
+            raise SmokeFailure("No positive Astra host private working set in GPU report")
+        observation["host_private_resident_mib_before_report_worker"] = float(resident[1])
+        graphics = report.partition("Page graphics · WebView2\n")[2].splitlines()
+        if len(graphics) >= 2 and graphics[0].startswith("WebGL 2 · "):
+            renderer = graphics[1]
+            observation["webgl_renderer"] = renderer
+            observation["d3d11_webgl2_readback"] = bool(
+                re.search(r"\b(?:Direct3D11|D3D11)\b", renderer, re.I)
+                and graphics[0] == "WebGL 2 · likely hardware accelerated"
+                and any(
+                    re.fullmatch(r"WebGL 2 instanced draw and pixel readback +Passed", line)
+                    for line in graphics[2:]
+                )
+            )
         return adapters(report)
     finally:
         run.close_dialog(dialog)
@@ -72,7 +116,16 @@ def snapshot(run):
 
 def verify(run, evidence):
     with run.session("loopback"):
-        first = evidence["initial"] = snapshot(run)
+        before = host_modules(run)
+        observations = evidence["host_observations"] = {
+            "before_first_report": {"d3d12_modules": before},
+            "initial": {},
+            "refresh": {},
+        }
+        initial = observations["initial"]
+        refresh = observations["refresh"]
+        first = evidence["initial"] = snapshot(run, initial)
+        initial["d3d12_modules_after_dialog"] = host_modules(run)
         candidates = [
             key for key, item in first.items()
             if "age_seconds" not in item
@@ -82,15 +135,29 @@ def verify(run, evidence):
         ]
         if not candidates:
             raise SmokeFailure("No fresh, complete D3D12 video matrix with a supported stream")
-        second = evidence["refresh"] = snapshot(run)
+        if all(first[key]["memory_architecture"].endswith("unavailable") for key in candidates):
+            raise SmokeFailure("D3D12 memory architecture unavailable for all supported adapters")
+        second = evidence["refresh"] = snapshot(run, refresh)
+        refresh["d3d12_modules_after_dialog"] = host_modules(run)
         for key in candidates:
             item = second.get(key, {})
             age = item.get("age_seconds")
             if age is None or not 0 <= age <= 60:
                 raise SmokeFailure(f"No cached D3D12 probe for adapter {key}")
-            if any(item.get(k) != first[key][k] for k in ("name", "status", "decode")):
+            if any(
+                item.get(k) != first[key][k]
+                for k in ("name", "status", "memory_architecture", "decode")
+            ):
                 raise SmokeFailure(f"D3D12 capability changed during reuse for adapter {key}")
         evidence["verified_adapters"] = candidates
+        if run.args.require_d3d11_rendering and not all(
+            item.get("d3d11_webgl2_readback") for item in (initial, refresh)
+        ):
+            raise SmokeFailure("Both reports must show D3D11 WebGL 2 hardware draw and readback")
+        module_samples = (before, initial["d3d12_modules_after_dialog"],
+                          refresh["d3d12_modules_after_dialog"])
+        if run.args.require_unloaded_runtime and any("d3d12.dll" in row for row in module_samples):
+            raise SmokeFailure("Astra host mapped d3d12.dll outside the GPU report worker")
 
 
 def main():
@@ -98,6 +165,14 @@ def main():
     parser.add_argument("--exe", type=Path, required=True)
     parser.add_argument("--out", type=Path, default=Path("out/d3d12-live"))
     parser.add_argument("--timeout", type=float, default=12)
+    parser.add_argument(
+        "--require-d3d11-rendering", action="store_true",
+        help="require hardware D3D11 WebGL 2 pixel readback in both reports",
+    )
+    parser.add_argument(
+        "--require-unloaded-runtime", action="store_true",
+        help="require d3d12.dll absent from the host outside the probe",
+    )
     args = parser.parse_args()
     args.exe = args.exe.resolve()
     if sys.platform != "win32" or not args.exe.is_file():
@@ -108,7 +183,7 @@ def main():
     with args.exe.open("rb") as binary:
         evidence = {"sha256": hashlib.file_digest(binary, "sha256").hexdigest()}
     try:
-        with profile() as temp, loopback_fixture() as server:
+        with disposable_workspace() as temp, loopback_fixture() as server:
             verify(GpuMemoryRun(args, server, temp), evidence)
         evidence["status"] = "passed"
     except (OSError, SmokeFailure, subprocess.SubprocessError) as error:

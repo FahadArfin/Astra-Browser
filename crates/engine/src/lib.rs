@@ -71,12 +71,14 @@ pub enum Event {
     Audio(u64, bool),
     Popup(u64, String),
     Notice(u64, notification::Notice),
+    NotificationPermission(u64, notification::PermissionRequest),
     Action(u64, Action),
     MediaKey(u64),
     Failed(u64),
     Fullscreen(u64, bool),
     Status(u64, String),
-    DownloadWarning(u64, &'static str),
+    NavigationBlocked(u64, security::NavigationBlock),
+    DownloadWarning(u64, downloads::Warning),
 }
 
 #[derive(Clone)]
@@ -475,8 +477,16 @@ impl View {
         }
         privacy::set_tracking(&view.core, &settings.tracking)?;
         downloads::install(&view.core, id, send.clone())?;
-        // Let older runtimes use their own permission-controlled UI.
-        let _ = notification::install(&view.core, id, send.clone());
+        // WebView2 does not display a built-in notification permission prompt.
+        // Offer our prompt only when the host can display the resulting notices.
+        if notification::install(&view.core, id, send.clone()).is_ok() && !private {
+            let _ = notification::install_permission_prompt(
+                &view.core,
+                id,
+                view.navigation.clone(),
+                send.clone(),
+            );
+        }
         // An unavailable icon must never prevent a page from opening.
         view.icons = icons::watch(&view.core, id, send.clone()).ok();
         view.navigation_events(id, send.clone())?;

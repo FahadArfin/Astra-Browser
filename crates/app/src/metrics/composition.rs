@@ -101,7 +101,7 @@ pub(super) fn sample() -> Option<Sample> {
         )
     };
     let mut id = 0;
-    if unsafe { get_id(COMPOSITION_FRAME_ID_COMPLETED, &mut id) } != 0 {
+    if unsafe { get_id(COMPOSITION_FRAME_ID_COMPLETED, &mut id) } != 0 || id == 0 {
         return None;
     }
     let at = Instant::now();
@@ -140,6 +140,7 @@ fn describe(before: Option<&Sample>, end: &Sample) -> String {
     let mut split = 0;
     let mut peak = None;
     let mut sampled = 0;
+    let mut timestamped = 0;
     for (target, stats) in &end.targets {
         let display = target.displayAdapterLuid;
         let render = target.renderAdapterLuid;
@@ -152,13 +153,15 @@ fn describe(before: Option<&Sample>, end: &Sample) -> String {
         }
         if let Some(stats) = stats {
             sampled += 1;
+            timestamped += usize::from(stats.presentTime != 0);
             peak = Some(stats.outstandingPresents.max(peak.unwrap_or_default()));
         }
     }
     let unknown = count - same - split;
     let presents = match peak {
         Some(n) => format!(
-            "Most outstanding presents on one target    {n} ({sampled}/{count} targets sampled)"
+            "Most outstanding presents on one target    {n} ({sampled}/{count} targets sampled)\r\n\
+             Targets with a present timestamp in this desktop frame    {timestamped}/{sampled}"
         ),
         None => "Outstanding presents unavailable".into(),
     };
@@ -180,6 +183,13 @@ fn describe(before: Option<&Sample>, end: &Sample) -> String {
         let _ = write!(
             report,
             "\r\nSame completed desktop frame at both samples ({ms} ms apart)"
+        );
+        return report;
+    }
+    if end.id < start.id {
+        let _ = write!(
+            report,
+            "\r\nCompleted desktop frame ID moved backwards ({ms} ms apart). Counter changes unavailable."
         );
         return report;
     }
@@ -224,4 +234,51 @@ fn describe(before: Option<&Sample>, end: &Sample) -> String {
         );
     }
     report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn counts_present_timestamps_only_on_queried_desktop_targets() {
+        let present = COMPOSITION_TARGET_STATS {
+            presentTime: 123,
+            ..Default::default()
+        };
+        let end = Sample {
+            at: Instant::now(),
+            id: 1,
+            targets: vec![
+                (Default::default(), Some(present)),
+                (
+                    Default::default(),
+                    Some(COMPOSITION_TARGET_STATS::default()),
+                ),
+                (Default::default(), None),
+            ],
+        };
+        let report = describe(None, &end);
+        assert!(report.contains("2/3 targets sampled"));
+        assert!(report.contains("Targets with a present timestamp in this desktop frame    1/2"));
+    }
+
+    #[test]
+    fn backwards_composition_frame_id_does_not_report_target_deltas() {
+        let at = Instant::now();
+        let start = Sample {
+            at,
+            id: 10,
+            targets: vec![],
+        };
+        let end = Sample {
+            at: at + Duration::from_millis(400),
+            id: 1,
+            targets: vec![],
+        };
+        let report = describe(Some(&start), &end);
+        assert!(report.contains("Counter changes unavailable"));
+        assert!(!report.contains("Desktop counter changes"));
+    }
 }

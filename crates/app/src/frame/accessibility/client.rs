@@ -3,7 +3,7 @@
 use super::super::{
     host,
     keyboard::{activate, layout_controls, Control, Target},
-    label, page_title, tooltip_text, Host, Snapshot,
+    label, page_title, same_rect, tooltip_text, Host, Snapshot,
 };
 use crate::{queue, Msg};
 use model::{shortcuts, Action, Group, Tab};
@@ -47,10 +47,10 @@ use windows_sys::Win32::{
         Input::KeyboardAndMouse::{GetFocus, IsWindowEnabled},
         WindowsAndMessaging::{
             EVENT_OBJECT_DEFACTIONCHANGE, EVENT_OBJECT_DESCRIPTIONCHANGE, EVENT_OBJECT_FOCUS,
-            EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_REORDER, EVENT_OBJECT_SELECTION,
-            EVENT_OBJECT_SELECTIONWITHIN, EVENT_OBJECT_STATECHANGE, OBJID_CLIENT,
-            STATE_SYSTEM_BUSY, STATE_SYSTEM_COLLAPSED, STATE_SYSTEM_EXPANDED, STATE_SYSTEM_FOCUSED,
-            STATE_SYSTEM_SELECTABLE, STATE_SYSTEM_SELECTED,
+            EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_REORDER,
+            EVENT_OBJECT_SELECTION, EVENT_OBJECT_SELECTIONWITHIN, EVENT_OBJECT_STATECHANGE,
+            OBJID_CLIENT, STATE_SYSTEM_BUSY, STATE_SYSTEM_COLLAPSED, STATE_SYSTEM_EXPANDED,
+            STATE_SYSTEM_FOCUSED, STATE_SYSTEM_SELECTABLE, STATE_SYSTEM_SELECTED,
         },
     },
 };
@@ -77,7 +77,7 @@ fn group(view: &Snapshot, id: u64) -> Option<&Group> {
     view.window.groups.iter().find(|group| group.id == id)
 }
 
-fn tab_status(tab: &Tab) -> [Option<&'static str>; 3] {
+fn tab_status(view: &Snapshot, tab: &Tab) -> [Option<&'static str>; 3] {
     let lifecycle = if tab.failed {
         Some("Page failed to load")
     } else {
@@ -85,6 +85,8 @@ fn tab_status(tab: &Tab) -> [Option<&'static str>; 3] {
     };
     let audio = if tab.muted {
         Some("Muted")
+    } else if view.site_muted_tabs.contains(&tab.id) {
+        Some("Muted by site")
     } else {
         tab.audio.then_some("Audio playing")
     };
@@ -161,6 +163,10 @@ pub(in crate::frame) unsafe fn layout_changed(
         .eq(controls(current).map(|c| c.target));
     if reordered {
         NotifyWinEvent(EVENT_OBJECT_REORDER, hwnd, OBJID_CLIENT, 0);
+    } else if IsWinEventHookInstalled(EVENT_OBJECT_LOCATIONCHANGE) != 0 {
+        // Reordering invalidates cached child IDs. With stable IDs, tell clients
+        // which painted controls changed bounds relative to the frame.
+        locations_changed(hwnd, previous, current);
     }
     let old_index = focused_index(previous, old_focus);
     let new_index = focused_index(current, focus);
@@ -199,6 +205,28 @@ pub(in crate::frame) unsafe fn layout_changed(
         );
     } else if previous_selection.is_some() {
         NotifyWinEvent(EVENT_OBJECT_SELECTIONWITHIN, hwnd, OBJID_CLIENT, 0);
+    }
+}
+
+unsafe fn locations_changed(hwnd: RawHwnd, previous: &Snapshot, current: &Snapshot) {
+    let mut moved = controls(previous)
+        .zip(controls(current))
+        .enumerate()
+        .filter(|(_, (old, new))| !same_rect(old.bounds, new.bounds))
+        .peekable();
+    if moved.peek().is_none() {
+        return;
+    }
+    let Ok(native) = standard(hwnd).and_then(|native| native.accChildCount()) else {
+        return;
+    };
+    for (index, _) in moved {
+        NotifyWinEvent(
+            EVENT_OBJECT_LOCATIONCHANGE,
+            hwnd,
+            OBJID_CLIENT,
+            native + index as i32 + 1,
+        );
     }
 }
 
@@ -265,7 +293,8 @@ pub(in crate::frame) unsafe fn properties_changed(
             && (old.title != new.title || old.url != new.url)
             && page_title(old) != page_title(new);
         let busy_changed = states && old.loading != new.loading;
-        let description_changed = descriptions && tab_status(old) != tab_status(new);
+        let description_changed =
+            descriptions && tab_status(previous, old) != tab_status(current, new);
         if !name_changed && !busy_changed && !description_changed {
             continue;
         }
@@ -675,7 +704,7 @@ impl IAccessible_Impl for Client_Impl {
                 .tab()
                 .and_then(|id| tab(&view, id))
                 .ok_or(S_FALSE)?;
-            let mut statuses = tab_status(tab).into_iter().flatten();
+            let mut statuses = tab_status(&view, tab).into_iter().flatten();
             let first = statuses.next().ok_or(S_FALSE)?;
             let Some(second) = statuses.next() else {
                 return Ok(first.into());
@@ -885,5 +914,48 @@ impl Client {
         let mut child = VARIANT::default();
         self.native_children(id - 1, std::slice::from_mut(&mut child))?;
         Ok(child)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn site_mute_updates_only_matching_tabs_without_rebuilding_layout() {
+        let mut session = model::Session::default();
+        let wid = session.new_window("https://example.test:8443/player".into());
+        let other = session.new_tab(wid, "https://example.test:9443/player".into(), false);
+        let mut window = session.windows.remove(0);
+        let active = window.active;
+        window.tabs[0].audio = true;
+        window.tabs[1].muted = true;
+        let mut settings = model::Settings::default();
+        let geometry = (1440, 900, 96, false);
+        let before = Snapshot::new(&window, &settings, geometry, None);
+        let audio_status = |view: &Snapshot, id| tab_status(view, tab(view, id).unwrap())[2];
+        assert_eq!(audio_status(&before, active), Some("Audio playing"));
+        assert_eq!(audio_status(&before, other), Some("Muted"));
+
+        settings
+            .muted_sites
+            .insert("https://example.test:8443".into());
+        assert!(before.matches_settings(&settings));
+        assert!(before.matches_window(&window));
+        assert!(!before.matches_site_mutes(&settings));
+        let muted = Snapshot::new(&window, &settings, geometry, Some(&before));
+        assert!(muted.matches_site_mutes(&settings));
+        assert!(Rc::ptr_eq(&muted.layout, &before.layout));
+        assert_eq!(audio_status(&muted, active), Some("Muted by site"));
+        assert_eq!(audio_status(&muted, other), Some("Muted"));
+        let mut redraw = Vec::new();
+        muted.changed_controls(&before, |action| redraw.push(action));
+        assert_eq!(redraw, [Action::Select(active)]);
+
+        settings.muted_sites.clear();
+        let unmuted = Snapshot::new(&window, &settings, geometry, Some(&muted));
+        assert_eq!(audio_status(&unmuted, active), Some("Audio playing"));
+        assert_eq!(audio_status(&unmuted, other), Some("Muted"));
+        assert!(!window.tabs[0].muted);
     }
 }

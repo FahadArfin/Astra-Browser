@@ -1,11 +1,14 @@
-//! Owner-bound Win32 banners for site notifications and native download warnings.
+//! Owner-bound Win32 banners for site notifications and browser warnings.
 
+use crate::frame::motion;
+use engine::{downloads::Warning, security::NavigationBlock};
+use std::cell::Cell;
 use std::mem::size_of;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
 
-use windows_sys::core::w;
+use windows_sys::core::{w, PCWSTR};
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     ClientToScreen, CreateFontW, DeleteObject, GetMonitorInfoW, MonitorFromWindow, COLOR_BTNFACE,
@@ -15,6 +18,9 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+#[cfg(test)]
+mod tests;
 
 const ORIGIN: u16 = 100;
 const TITLE: u16 = 101;
@@ -46,29 +52,85 @@ impl Drop for Banner {
     }
 }
 
-thread_local! {
-    // One transient native warning per UI thread. No paths, URLs or file
-    // metadata are retained, and site banners cannot cover the warning.
-    static WARNING_OWNER: std::cell::Cell<HWND> = const { std::cell::Cell::new(null_mut()) };
+#[derive(Clone, Copy)]
+struct DownloadBanner {
+    owner: HWND,
+    hwnd: HWND,
+    warning: Warning,
 }
 
-pub(super) fn download_warning(owner: HWND, body: &'static str) -> bool {
-    if !WARNING_OWNER.get().is_null() {
+#[derive(Clone, Copy)]
+struct NavigationBanner {
+    owner: HWND,
+    hwnd: HWND,
+}
+
+thread_local! {
+    // A stronger warning can replace the open banner. The retained state is
+    // limited to one banner and contains no download metadata.
+    static DOWNLOAD_BANNER: Cell<Option<DownloadBanner>> = const { Cell::new(None) };
+    static NAVIGATION_BANNER: Cell<Option<NavigationBanner>> = const { Cell::new(None) };
+}
+
+pub(super) fn download_warning(owner: HWND, warning: Warning) -> bool {
+    let current = DOWNLOAD_BANNER.get();
+    if current.is_some_and(|banner| !warning.takes_precedence_over(banner.warning)) {
         return false;
     }
-    WARNING_OWNER.set(owner);
-    let shown = show_banner(
+    let Some(hwnd) = show_banner(
         owner,
+        w!("Astra download protection"),
         "Astra",
         "Download protection",
-        body,
-        true,
-        Box::new(|_| WARNING_OWNER.set(null_mut())),
-    );
-    if shown.is_none() {
-        WARNING_OWNER.set(null_mut());
+        warning.message(),
+        None,
+    ) else {
+        return false;
+    };
+    DOWNLOAD_BANNER.set(Some(DownloadBanner {
+        owner,
+        hwnd,
+        warning,
+    }));
+    if let Some(previous) = current {
+        unsafe { DestroyWindow(previous.hwnd) };
     }
-    shown.is_some()
+    if let Some(navigation) = NAVIGATION_BANNER
+        .get()
+        .filter(|banner| banner.owner == owner)
+    {
+        unsafe { DestroyWindow(navigation.hwnd) };
+    }
+    true
+}
+
+pub(super) fn navigation_block(owner: HWND, reason: NavigationBlock) -> bool {
+    // Coalesce repeated page requests. Download protection takes precedence.
+    if NAVIGATION_BANNER.get().is_some()
+        || DOWNLOAD_BANNER
+            .get()
+            .is_some_and(|banner| banner.owner == owner)
+    {
+        return false;
+    }
+    let body = match reason {
+        NavigationBlock::UnsafeDestination => {
+            "Tab navigation requires a valid HTTP or HTTPS address."
+        }
+        NavigationBlock::ExternalApp => "You can continue browsing in this tab.",
+    };
+    let Some(hwnd) = show_banner(
+        owner,
+        w!("Astra navigation protection"),
+        "Astra",
+        reason.message(),
+        body,
+        None,
+    ) else {
+        return false;
+    };
+    NAVIGATION_BANNER.set(Some(NavigationBanner { owner, hwnd }));
+    true
 }
 
 /// Shows a site notification aligned to the owning browser window on its UI thread.
@@ -80,19 +142,32 @@ pub fn show(
     body: &str,
     finish: Box<dyn FnOnce(bool)>,
 ) -> Option<HWND> {
-    if WARNING_OWNER.get() == owner {
+    if DOWNLOAD_BANNER
+        .get()
+        .is_some_and(|banner| banner.owner == owner)
+        || NAVIGATION_BANNER
+            .get()
+            .is_some_and(|banner| banner.owner == owner)
+    {
         return None;
     }
-    show_banner(owner, origin, title, body, false, finish)
+    show_banner(
+        owner,
+        w!("Astra site notification"),
+        origin,
+        title,
+        body,
+        Some(finish),
+    )
 }
 
 fn show_banner(
     owner: HWND,
+    caption: PCWSTR,
     origin: &str,
     title: &str,
     body: &str,
-    warning: bool,
-    finish: Box<dyn FnOnce(bool)>,
+    finish: Option<Box<dyn FnOnce(bool)>>,
 ) -> Option<HWND> {
     unsafe {
         if GetWindowThreadProcessId(owner, null_mut()) != GetCurrentThreadId() {
@@ -121,11 +196,7 @@ fn show_banner(
         let hwnd = CreateWindowExW(
             WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
             w!("AstraSiteNotification"),
-            if warning {
-                w!("Astra download protection")
-            } else {
-                w!("Astra site notification")
-            },
+            caption,
             WS_POPUP | WS_BORDER | WS_CLIPCHILDREN,
             x,
             y,
@@ -140,16 +211,17 @@ fn show_banner(
             return None;
         }
 
-        if !populate(hwnd, dpi, origin, title, body, warning)
+        if !populate(hwnd, dpi, origin, title, body, finish.is_some())
             || SetTimer(hwnd, EXPIRE, 8_000, None) == 0
             || SetTimer(hwnd, REPOSITION, 125, None) == 0
         {
             DestroyWindow(hwnd);
             return None;
         }
+        motion::apply_popup_preference(hwnd);
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         let banner = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Banner;
-        banner.as_mut()?.finish = Some(finish);
+        banner.as_mut()?.finish = finish;
         Some(hwnd)
     }
 }
@@ -255,7 +327,7 @@ unsafe fn populate(
     origin: &str,
     title: &str,
     body: &str,
-    warning: bool,
+    can_open: bool,
 ) -> bool {
     let banner = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Banner;
     let Some(banner) = banner.as_ref() else {
@@ -316,7 +388,7 @@ unsafe fn populate(
         55,
         SS_EDITCONTROL,
         normal_font,
-    ) && (warning || button(OPEN, w!("Open"), open_x))
+    ) && (!can_open || button(OPEN, w!("Open"), open_x))
         && button(DISMISS, w!("Dismiss"), dismiss_x)
 }
 
@@ -399,9 +471,17 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
             1
         }
         WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
+        WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED | WM_DWMCOMPOSITIONCHANGED => {
+            motion::apply_popup_preference(hwnd);
+            DefWindowProcW(hwnd, message, wp, lp)
+        }
         WM_COMMAND if (wp >> 16) as u32 == BN_CLICKED => {
             let id = wp as u16;
             if !matches!(id, OPEN | DISMISS) {
+                return DefWindowProcW(hwnd, message, wp, lp);
+            }
+            let button = GetDlgItem(hwnd, i32::from(id));
+            if button.is_null() || lp != button as LPARAM {
                 return DefWindowProcW(hwnd, message, wp, lp);
             }
             let banner = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Banner;
@@ -430,6 +510,18 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
             0
         }
         WM_NCDESTROY => {
+            if DOWNLOAD_BANNER
+                .get()
+                .is_some_and(|banner| banner.hwnd == hwnd)
+            {
+                DOWNLOAD_BANNER.set(None);
+            }
+            if NAVIGATION_BANNER
+                .get()
+                .is_some_and(|banner| banner.hwnd == hwnd)
+            {
+                NAVIGATION_BANNER.set(None);
+            }
             KillTimer(hwnd, EXPIRE);
             KillTimer(hwnd, REPOSITION);
             let data = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *mut Banner;

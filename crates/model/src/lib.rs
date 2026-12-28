@@ -271,6 +271,7 @@ pub enum Action {
     Compact,
     Import,
     Extensions,
+    PasswordManagers,
     ClearData,
     Split,
     Pin,

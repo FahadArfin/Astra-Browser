@@ -143,6 +143,35 @@ test('keeps Chrome new tabs as native placeholders and exports groups that conta
   assert.equal(counts.omittedUrls, 2);
 });
 
+test('keeps Edge new tabs without exporting other Edge internal addresses', async () => {
+  const api = mockApi({
+    windows: [
+      { id: 1, tabs: [tab(10, { url: 'edge://newtab', title: 'New tab' })] },
+      { id: 2, tabs: [
+        tab(20, { url: 'edge://newtab/', groupId: 7 }),
+        tab(21, { index: 1, active: false, url: 'edge://newtab/', pendingUrl: 'https://example.test/' }),
+        tab(22, { index: 2, active: false, url: 'edge://settings/' }),
+        tab(23, { index: 3, active: false, url: 'edge://newtab/?token=synthetic' }),
+      ] },
+    ],
+    groups: [{ id: 7, windowId: 2, title: 'Work', color: 'blue', collapsed: false }],
+  });
+
+  const choices = await listExportWindows(api, 'edge');
+  assert.deepEqual(choices.map(({ id, tabCount }) => [id, tabCount]), [[1, 1], [2, 2]]);
+
+  const { session, counts } = await collectSession(api, { source: 'edge', selection: {} });
+  assert.equal(session.source, 'edge');
+  assert.deepEqual(session.windows[0].tabs.map(({ url, title, active }) => [url, title, active]), [
+    ['about:blank', '', true],
+  ]);
+  assert.deepEqual(session.windows[1].tabs.map(({ url, groupId }) => [url, groupId]), [
+    ['about:blank', 7], ['https://example.test/', -1],
+  ]);
+  assert.deepEqual(session.windows[1].groups, [{ id: 7, title: 'Work', color: 'blue', collapsed: false }]);
+  assert.equal(counts.omittedUrls, 2);
+});
+
 test('exports chosen windows with their state and counts closed or ineligible choices', async () => {
   const api = mockApi({
     windows: [

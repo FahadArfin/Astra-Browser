@@ -497,6 +497,18 @@ pub fn stats() -> (usize, usize) {
     (state.recent.len(), state.bytes())
 }
 
+/// Record interest in a card, including misses, and check whether it can
+/// currently use a thumbnail. A later paint still checks the cache again.
+pub fn request(id: u64) -> bool {
+    let Ok(mut state) = STATE.try_lock() else {
+        return false;
+    };
+    if state.budget != 0 {
+        state.last_request = Some(Instant::now());
+    }
+    state.get(id).is_some()
+}
+
 // Fit to the bounds without stretching.
 fn fit(w: usize, h: usize, max_w: usize, max_h: usize) -> (usize, usize) {
     if w * max_h >= h * max_w {
@@ -665,9 +677,6 @@ pub unsafe fn draw(dc: HDC, id: u64, rect: RECT) -> bool {
     let Ok(mut state) = STATE.try_lock() else {
         return false;
     };
-    if state.budget != 0 {
-        state.last_request = Some(Instant::now());
-    }
     let Some(entry) = state.recent.iter_mut().rev().find(|entry| entry.id == id) else {
         return false;
     };

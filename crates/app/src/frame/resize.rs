@@ -24,9 +24,18 @@ fn surface_interval(pixels: u64) -> Duration {
     .min(SLOWEST)
 }
 
-// Consult DWM once on the first real size change of a drag. Its desktop
-// rate is a pacing hint only. Never block the window thread on a present.
-fn preview_interval() -> Duration {
+fn refresh_interval(n: u32, d: u32) -> Option<Duration> {
+    if n == 0 || d == 0 {
+        return None;
+    }
+    Some(
+        Duration::from_nanos((u64::from(d) * 1_000_000_000).div_ceil(u64::from(n)))
+            .clamp(FASTEST, SLOWEST),
+    )
+}
+
+// Desktop timing is a fallback when the window's monitor mode is unavailable.
+fn desktop_interval() -> Duration {
     let mut timing = DWM_TIMING_INFO {
         cbSize: size_of::<DWM_TIMING_INFO>() as u32,
         ..Default::default()
@@ -35,12 +44,7 @@ fn preview_interval() -> Duration {
         return FASTEST;
     }
     let rate = timing.rateCompose;
-    let (n, d) = (rate.uiNumerator, rate.uiDenominator);
-    if n == 0 || d == 0 {
-        return FASTEST;
-    }
-    Duration::from_nanos((u64::from(d) * 1_000_000_000).div_ceil(u64::from(n)))
-        .clamp(FASTEST, SLOWEST)
+    refresh_interval(rate.uiNumerator, rate.uiDenominator).unwrap_or(FASTEST)
 }
 
 struct Pane {
@@ -79,11 +83,12 @@ pub(super) struct Resize {
     moved: Cell<bool>,
     relayout: Cell<bool>,
     active: Cell<bool>,
+    size_changed: Cell<bool>,
     busy: Cell<bool>,
     pending: Cell<bool>,
     armed: Cell<bool>,
     next: Cell<Option<Instant>>,
-    interval: Cell<Duration>,
+    cadence: Cell<Option<(HMONITOR, Duration)>>,
     clock: Cell<Option<compositor::Clock>>,
     clock_attempted: Cell<bool>,
     submitted: Cell<Option<(u64, Instant)>>,
@@ -144,6 +149,13 @@ pub(super) unsafe fn place_edit(edit: HWND, r: RECT, fullscreen: bool) {
 }
 
 impl Resize {
+    pub(super) fn clear_preview(&self) -> bool {
+        // Full sync replaces the preview with its own measured client size.
+        // The next preview must compare against that published snapshot.
+        self.geometry.set(None);
+        self.layout.take().is_some()
+    }
+
     pub(super) fn request(&self, wid: u64, moved: bool) {
         let pending = self.moved.get() || self.relayout.get();
         if moved {
@@ -157,9 +169,11 @@ impl Resize {
     }
 
     fn reset_pacing(&self) {
+        self.size_changed.set(false);
         self.pending.set(false);
         self.next.set(None);
         self.geometry.set(None);
+        self.display_changed();
         self.submitted.set(None);
         self.clock.set(None);
         self.clock_attempted.set(false);
@@ -168,6 +182,22 @@ impl Resize {
     pub(super) fn begin(&self) {
         self.reset_pacing();
         self.active.set(true);
+    }
+
+    pub(super) fn display_changed(&self) {
+        self.cadence.set(None);
+    }
+
+    fn preview_interval(&self, hwnd: HWND) -> Duration {
+        let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+        if let Some((_, interval)) = self.cadence.get().filter(|&(cached, _)| cached == monitor) {
+            return interval;
+        }
+        let interval = motion::display_frequency(monitor)
+            .and_then(|hz| refresh_interval(hz, 1))
+            .unwrap_or_else(desktop_interval);
+        self.cadence.set(Some((monitor, interval)));
+        interval
     }
 
     // A missing export or failed query disables the counter for this drag.
@@ -203,12 +233,23 @@ impl Resize {
     }
 
     pub(super) unsafe fn end(&self, hwnd: HWND, wid: u64) {
-        let previewed = self.geometry.get().is_some();
+        let size_changed = self.size_changed.get();
         self.stop(hwnd);
-        // Preserve submitted bounds until collect_panes reconciles them,
-        // including a restore that returns to the exact pre-drag size.
-        if previewed {
+        // Reconcile even if the last client size was still waiting for its
+        // preview timer or the final size equals the pre-drag size.
+        if size_changed {
             self.request(wid, false);
+        }
+    }
+
+    pub(super) unsafe fn size(&self, hwnd: HWND, edit: HWND, view: &Snapshot) {
+        if self.active.get() {
+            // A full sync could submit bounds around the compositor timer
+            // if the app queue is serviced during sizing.
+            self.size_changed.set(true);
+            self.update(hwnd, edit, view);
+        } else {
+            self.request(view.window.id, false);
         }
     }
 
@@ -256,7 +297,7 @@ impl Resize {
         self.armed.get()
     }
 
-    pub(super) unsafe fn update(&self, hwnd: HWND, edit: HWND, view: &Snapshot) {
+    unsafe fn update(&self, hwnd: HWND, edit: HWND, view: &Snapshot) {
         if !self.active.get() {
             return;
         }
@@ -285,12 +326,13 @@ impl Resize {
         // Keep exactly one trailing wakeup for the latest client rectangle.
         // A fixed short timer can fire twice before a slow desktop refresh.
         let now = Instant::now();
-        if let Some(next) = self.next.get() {
-            if now < next && self.schedule(hwnd, next - now) {
-                return;
-            }
-        } else {
-            self.interval.set(preview_interval());
+        if self
+            .next
+            .get()
+            .filter(|&next| now < next)
+            .is_some_and(|next| self.schedule(hwnd, next - now))
+        {
+            return;
         }
         // Once the deadline passes, no counter value can defer this update.
         let previous = self.submitted.get();
@@ -305,6 +347,7 @@ impl Resize {
         }
         self.disarm(hwnd);
         self.busy.set(true);
+        let cadence = self.preview_interval(hwnd);
         let stretched = self
             .geometry
             .replace(Some(geometry))
@@ -387,9 +430,8 @@ impl Resize {
         // Leave input and paint room when a slow bounds call consumes the
         // entire composition interval. Never run a burst of overdue previews.
         let finished = Instant::now();
-        let desktop = self.interval.get();
-        let interval = desktop.max(surface_interval(resized_pixels));
-        let next = (now + interval).max(finished + desktop / 2);
+        let interval = cadence.max(surface_interval(resized_pixels));
+        let next = (now + interval).max(finished + cadence / 2);
         // Large surfaces can already span the full deferral window. Open
         // DirectComposition only when another resize could arrive sooner.
         let baseline = if self.active.get() && resized_pixels != 0 && next < now + SLOWEST {
@@ -410,6 +452,19 @@ impl Resize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_interval_accepts_fractional_refresh_and_bounds_the_cadence() {
+        assert_eq!(refresh_interval(0, 1), None);
+        assert_eq!(refresh_interval(60, 0), None);
+        assert_eq!(refresh_interval(280, 1), Some(FASTEST));
+        assert_eq!(
+            refresh_interval(60_000, 1_001),
+            Some(Duration::from_nanos(16_683_334))
+        );
+        assert_eq!(refresh_interval(50, 1), Some(Duration::from_millis(20)));
+        assert_eq!(refresh_interval(24, 1), Some(SLOWEST));
+    }
 
     #[test]
     fn only_visible_nonempty_panes_submit_changed_bounds() {
@@ -436,12 +491,31 @@ mod tests {
     }
 
     #[test]
+    fn full_sync_clears_preview_geometry_without_cancelling_drag() {
+        let resize = Resize::default();
+        resize.begin();
+        resize.size_changed.set(true);
+        resize.geometry.set(Some((1024, 768, 96)));
+        resize.layout.replace(Some((Rc::default(), 96)));
+        let deadline = Instant::now() + FASTEST;
+        resize.next.set(Some(deadline));
+
+        assert!(resize.clear_preview());
+        assert!(resize.layout.borrow().is_none());
+        assert!(resize.geometry.get().is_none());
+        assert!(resize.active.get());
+        assert!(resize.size_changed.get());
+        assert_eq!(resize.next.get(), Some(deadline));
+    }
+
+    #[test]
     fn interrupted_drag_drops_pacing_but_keeps_layout_for_reconciliation() {
         let resize = Resize::default();
         resize.begin();
         resize.pending.set(true);
         resize.clock_attempted.set(true);
         resize.geometry.set(Some((1024, 768, 96)));
+        resize.cadence.set(Some((null_mut(), FASTEST)));
         resize.layout.replace(Some((Rc::default(), 96)));
         resize.submitted.set(Some((1, Instant::now())));
         resize.next.set(Some(Instant::now() + SLOWEST));
@@ -451,6 +525,7 @@ mod tests {
         assert!(!resize.pending.get());
         assert!(!resize.clock_attempted.get());
         assert!(resize.geometry.get().is_none());
+        assert!(resize.cadence.get().is_none());
         assert!(resize.submitted.get().is_none());
         assert!(resize.next.get().is_none());
         assert!(resize.layout.borrow().is_some());

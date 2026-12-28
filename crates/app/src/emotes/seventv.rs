@@ -1,7 +1,7 @@
 use std::fmt;
 
 use serde::{
-    de::{DeserializeOwned, IgnoredAny, MapAccess, SeqAccess, Visitor},
+    de::{IgnoredAny, MapAccess, SeqAccess, Visitor},
     Deserialize, Deserializer,
 };
 use serde_json::value::RawValue;
@@ -10,6 +10,7 @@ use super::MAX_CODE_BYTES;
 
 pub(super) const API: &str = "https://7tv.io/v3/emote-sets/global";
 const CHANNEL_API: &str = "https://7tv.io/v3/users/twitch/";
+const KICK_CHANNEL_API: &str = "https://api.7tv.app/v3/users/kick/";
 const SET_API: &str = "https://7tv.io/v3/emote-sets/";
 const SET_PAGE: &str = "https://7tv.app/emote-sets/";
 const PROFILE_API: &str = "https://api.7tv.app/v3/users/";
@@ -19,11 +20,19 @@ const MAX_RECORDS: usize = 10_000;
 const MAX_ALIAS_TOKEN_BYTES: usize = MAX_CODE_BYTES * 6 + 2;
 
 pub(super) fn channel_endpoint(input: &str) -> Option<String> {
+    numeric_channel_endpoint(input, CHANNEL_API)
+}
+
+pub(super) fn kick_channel_endpoint(input: &str) -> Option<String> {
+    numeric_channel_endpoint(input, KICK_CHANNEL_API)
+}
+
+fn numeric_channel_endpoint(input: &str, api: &str) -> Option<String> {
     if !input.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
     let channel_id = input.parse::<std::num::NonZeroU64>().ok()?;
-    Some(format!("{CHANNEL_API}{channel_id}"))
+    Some(format!("{api}{channel_id}"))
 }
 
 pub(super) fn set_endpoint(input: &str) -> Option<String> {
@@ -68,11 +77,23 @@ pub(super) fn codes(response: &[u8]) -> serde_json::Result<Vec<String>> {
 }
 
 pub(super) fn profile_codes(response: &[u8]) -> serde_json::Result<Vec<String>> {
-    let profile: Profile = parse_catalog(response)?;
-    Ok(profile.connections.map_or_else(Vec::new, |codes| codes.0))
+    let profile: Profile<'_> = parse_catalog(response)?;
+    attached_codes(profile.connections.and_then(|sets| sets.twitch))
 }
 
-fn parse_catalog<T: DeserializeOwned>(response: &[u8]) -> serde_json::Result<T> {
+pub(super) fn kick_profile_codes(response: &[u8]) -> serde_json::Result<Vec<String>> {
+    let profile: Profile<'_> = parse_catalog(response)?;
+    attached_codes(profile.connections.and_then(|sets| sets.kick))
+}
+
+fn attached_codes(set: Option<&RawValue>) -> serde_json::Result<Vec<String>> {
+    match set {
+        Some(set) => serde_json::from_str::<EmoteSet>(set.get()).map(EmoteSet::into_codes),
+        None => Ok(Vec::new()),
+    }
+}
+
+fn parse_catalog<'a, T: Deserialize<'a>>(response: &'a [u8]) -> serde_json::Result<T> {
     let json =
         std::str::from_utf8(response).map_err(<serde_json::Error as serde::de::Error>::custom)?;
     serde_json::from_str(json)
@@ -84,51 +105,70 @@ struct Channel {
 }
 
 #[derive(Deserialize)]
-struct Profile {
-    connections: Option<TwitchProfileCodes>,
+struct Profile<'a> {
+    #[serde(borrow)]
+    connections: Option<ProfileSets<'a>>,
 }
 
 #[derive(Deserialize)]
 struct ProfileConnection<'a> {
-    #[serde(borrow)]
-    platform: Option<&'a str>,
+    platform: Option<ProfilePlatform>,
     #[serde(borrow)]
     emote_set: Option<&'a RawValue>,
 }
 
-struct TwitchProfileCodes(Vec<String>);
+#[derive(Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+enum ProfilePlatform {
+    Twitch,
+    Kick,
+    #[serde(other)]
+    Other,
+}
 
-impl<'de> Deserialize<'de> for TwitchProfileCodes {
+#[derive(Default)]
+struct ProfileSets<'a> {
+    twitch: Option<&'a RawValue>,
+    kick: Option<&'a RawValue>,
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for ProfileSets<'a> {
     fn deserialize<D: Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
-        decoder.deserialize_seq(TwitchProfileConnections)
+        decoder.deserialize_seq(ProfileSetList)
     }
 }
 
-struct TwitchProfileConnections;
+struct ProfileSetList;
 
-impl<'de> Visitor<'de> for TwitchProfileConnections {
-    type Value = TwitchProfileCodes;
+impl<'de> Visitor<'de> for ProfileSetList {
+    type Value = ProfileSets<'de>;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("a list of 7TV profile connections")
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut connections: A) -> Result<Self::Value, A::Error> {
+        let mut sets = ProfileSets::default();
         while let Some(connection) = connections.next_element::<Option<ProfileConnection<'de>>>()? {
             let Some(ProfileConnection {
-                platform: Some("TWITCH"),
+                platform: Some(platform),
                 emote_set: Some(set),
             }) = connection
             else {
                 continue;
             };
-            let set: EmoteSet =
-                serde_json::from_str(set.get()).map_err(<A::Error as serde::de::Error>::custom)?;
-            // The profile can repeat its active set on every platform connection.
-            while connections.next_element::<IgnoredAny>()?.is_some() {}
-            return Ok(TwitchProfileCodes(set.into_codes()));
+            match platform {
+                ProfilePlatform::Twitch => sets.twitch.get_or_insert(set),
+                ProfilePlatform::Kick => sets.kick.get_or_insert(set),
+                ProfilePlatform::Other => continue,
+            };
+            if sets.twitch.is_some() && sets.kick.is_some() {
+                // The profile can repeat its active set on every platform connection.
+                while connections.next_element::<IgnoredAny>()?.is_some() {}
+                break;
+            }
         }
-        Ok(TwitchProfileCodes(Vec::new()))
+        Ok(sets)
     }
 }
 
@@ -272,6 +312,58 @@ fn active_code(name: &RawValue) -> Option<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn kick_endpoint_accepts_only_a_numeric_user_id() {
+        assert_eq!(
+            kick_channel_endpoint("000123").as_deref(),
+            Some("https://api.7tv.app/v3/users/kick/123")
+        );
+        for input in [
+            "",
+            "0",
+            "-1",
+            "+1",
+            "123/456",
+            "123?name=x",
+            "https://kick.com/name",
+            "18446744073709551616",
+        ] {
+            assert!(kick_channel_endpoint(input).is_none(), "accepted {input:?}");
+        }
+    }
+
+    #[test]
+    fn kick_channel_returns_top_level_active_aliases() {
+        let response = br#"{
+            "id": "123",
+            "platform": "KICK",
+            "emote_set": {"emotes": [{"name": "KickAlias", "data": {"name": "Canonical"}}]},
+            "user": {"emote_sets": [{"emotes": [{"name": "Unlinked"}]}]}
+        }"#;
+        assert_eq!(channel_codes(response).unwrap(), ["KickAlias"]);
+        assert!(channel_codes(br#"{"platform":"KICK","emote_set":null}"#)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn kick_profile_returns_only_the_activated_kick_aliases() {
+        let response = br#"{
+            "connections": [
+                {"platform": "TWITCH", "emote_set": {"emotes": [{"name": "TwitchAlias"}]}},
+                {"platform": "KICK", "emote_set": null},
+                {"emote_set": {"emotes": [{"name": "KickAlias"}]}, "platform": "KICK"},
+                {"platform": "KICK", "emote_set": {"emotes": [{"name": "LaterAlias"}]}}
+            ],
+            "emote_sets": [{"emotes": [{"name": "UnlinkedAlias"}]}]
+        }"#;
+        assert_eq!(kick_profile_codes(response).unwrap(), ["KickAlias"]);
+        assert_eq!(profile_codes(response).unwrap(), ["TwitchAlias"]);
+        assert!(kick_profile_codes(br#"{"connections":[{"platform":"TWITCH","emote_set":{"emotes":[{"name":"TwitchOnly"}]}}]}"#)
+            .unwrap()
+            .is_empty());
+    }
 
     #[test]
     fn profile_endpoint_uses_only_the_validated_user_id() {

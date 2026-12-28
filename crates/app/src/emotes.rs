@@ -31,17 +31,45 @@ const STATUS: i32 = 102;
 const COPY: i32 = 103;
 const PREVIOUS: i32 = 104;
 const NEXT: i32 = 105;
+const COPY_LINK: i32 = 106;
 const TIMER: usize = 1;
 const DWLP_USER: i32 = (2 * size_of::<isize>()) as i32;
 const MAX_CODE_BYTES: usize = 128;
 const SEARCH_LIMIT: usize = 128;
 const PAGE_SIZE: usize = 64;
+const CHANNEL_DISCLOSURE: &str =
+    "The provider receives your network IP address and the requested channel identifier.";
 
-type Decoder = fn(&[u8]) -> serde_json::Result<Vec<String>>;
+type Decode<T> = fn(&[u8]) -> serde_json::Result<Vec<T>>;
+
+#[derive(Clone, Copy)]
+enum Decoder {
+    Codes(Decode<String>),
+    BetterTtv(Decode<bttv::Emote>),
+}
+
+impl Decoder {
+    fn load(self, endpoint: &str, closed: &AtomicBool) -> Reply {
+        match self {
+            Self::Codes(decode) => {
+                let codes = request::get_entries(endpoint, closed, decode)?;
+                normalize(codes.into_iter().map(|text| (text, None)), false)
+            }
+            Self::BetterTtv(decode) => {
+                let emotes = request::get_entries(endpoint, closed, decode)?;
+                normalize(emotes.into_iter().map(|emote| (emote.code, emote.id)), true)
+            }
+        }
+    }
+}
 
 enum Target {
     Global(&'static str),
     Channel {
+        prompt: &'static str,
+        build_url: fn(&str) -> Option<String>,
+    },
+    PublicProfile {
         prompt: &'static str,
         build_url: fn(&str) -> Option<String>,
     },
@@ -66,17 +94,17 @@ static CATALOGS: &[Catalog] = &[
     Catalog {
         label: "BetterTTV · Global",
         target: Target::Global(bttv::API),
-        decode: bttv::codes,
+        decode: Decoder::BetterTtv(bttv::emotes),
     },
     Catalog {
         label: "FrankerFaceZ · Global",
         target: Target::Global(ffz::API),
-        decode: ffz::codes,
+        decode: Decoder::Codes(ffz::codes),
     },
     Catalog {
         label: "7TV · Global",
         target: Target::Global(seventv::API),
-        decode: seventv::codes,
+        decode: Decoder::Codes(seventv::codes),
     },
     Catalog {
         label: "7TV · Channel by Twitch ID",
@@ -84,15 +112,31 @@ static CATALOGS: &[Catalog] = &[
             prompt: "Enter the channel's numeric Twitch ID.",
             build_url: seventv::channel_endpoint,
         },
-        decode: seventv::channel_codes,
+        decode: Decoder::Codes(seventv::channel_codes),
+    },
+    Catalog {
+        label: "7TV · Channel by Kick user ID",
+        target: Target::Channel {
+            prompt: "Enter the Kick broadcaster's numeric user ID.",
+            build_url: seventv::kick_channel_endpoint,
+        },
+        decode: Decoder::Codes(seventv::channel_codes),
     },
     Catalog {
         label: "7TV · Twitch set from a 7TV profile",
-        target: Target::Channel {
+        target: Target::PublicProfile {
             prompt: "Enter the channel's 7TV profile ID or its HTTPS 7TV profile link.",
             build_url: seventv::profile_endpoint,
         },
-        decode: seventv::profile_codes,
+        decode: Decoder::Codes(seventv::profile_codes),
+    },
+    Catalog {
+        label: "7TV · Kick set from a 7TV profile",
+        target: Target::PublicProfile {
+            prompt: "Enter the channel's 7TV profile ID or its HTTPS 7TV profile link.",
+            build_url: seventv::profile_endpoint,
+        },
+        decode: Decoder::Codes(seventv::kick_profile_codes),
     },
     Catalog {
         label: "7TV · Public emote set",
@@ -100,27 +144,27 @@ static CATALOGS: &[Catalog] = &[
             prompt: "Enter a public 7TV emote-set ID or paste its HTTPS link.",
             build_url: seventv::set_endpoint,
         },
-        decode: seventv::codes,
+        decode: Decoder::Codes(seventv::codes),
     },
     Catalog {
         label: "BetterTTV · Channel by Twitch ID",
         target: BTTV_CHANNEL,
-        decode: bttv::channel_codes,
+        decode: Decoder::BetterTtv(bttv::channel_emotes),
     },
     Catalog {
         label: "BetterTTV · Channel-owned emotes by Twitch ID",
         target: BTTV_CHANNEL,
-        decode: bttv::owned_channel_codes,
+        decode: Decoder::BetterTtv(bttv::owned_channel_emotes),
     },
     Catalog {
         label: "BetterTTV · Shared channel emotes by Twitch ID",
         target: BTTV_CHANNEL,
-        decode: bttv::shared_channel_codes,
+        decode: Decoder::BetterTtv(bttv::shared_channel_emotes),
     },
     Catalog {
         label: "BetterTTV · Still-image emotes by Twitch ID",
         target: BTTV_CHANNEL,
-        decode: bttv::still_channel_codes,
+        decode: Decoder::BetterTtv(bttv::still_channel_emotes),
     },
     Catalog {
         label: "BetterTTV · YouTube channel",
@@ -128,7 +172,7 @@ static CATALOGS: &[Catalog] = &[
             prompt: "Enter a YouTube channel ID starting with UC or its HTTPS /channel/ link.",
             build_url: bttv::youtube_channel_endpoint,
         },
-        decode: bttv::channel_codes,
+        decode: Decoder::BetterTtv(bttv::channel_emotes),
     },
     Catalog {
         label: "FrankerFaceZ · Channel by Twitch login or link",
@@ -136,7 +180,7 @@ static CATALOGS: &[Catalog] = &[
             prompt: "Enter a Twitch login or an HTTPS Twitch channel or chat link.",
             build_url: ffz::channel_endpoint,
         },
-        decode: ffz::channel_codes,
+        decode: Decoder::Codes(ffz::channel_codes),
     },
     Catalog {
         label: "FrankerFaceZ · Channel by Twitch ID",
@@ -144,17 +188,33 @@ static CATALOGS: &[Catalog] = &[
             prompt: "Enter the channel's numeric Twitch ID.",
             build_url: ffz::channel_id_endpoint,
         },
-        decode: ffz::channel_codes,
+        decode: Decoder::Codes(ffz::channel_codes),
     },
 ];
 
-pub(crate) fn open(owner: HWND) {
-    let choices: Vec<String> = CATALOGS
+pub(crate) fn open(owner: HWND, page_url: &str) {
+    let channel = ffz::current_channel_login(page_url);
+    let choices: Vec<String> = channel
         .iter()
-        .map(|catalog| catalog.label.into())
+        .map(|login| format!("FrankerFaceZ · This Twitch channel · {login}"))
+        .chain(CATALOGS.iter().map(|catalog| catalog.label.into()))
         .collect();
     let Some(index) = dialog::pick(owner, "Chat emote codes", &choices) else {
         return;
+    };
+    let index = match (index, channel) {
+        (0, Some(login)) => {
+            confirm_and_show(
+                owner,
+                &choices[0],
+                ffz::login_endpoint(&login),
+                CHANNEL_DISCLOSURE,
+                Decoder::Codes(ffz::channel_codes),
+            );
+            return;
+        }
+        (index, Some(_)) => index - 1,
+        (index, None) => index,
     };
     let Some(catalog) = CATALOGS.get(index) else {
         return;
@@ -167,17 +227,18 @@ pub(crate) fn open(owner: HWND) {
             "The provider receives your network IP address.",
         ),
         target @ (Target::Channel { prompt, build_url }
+        | Target::PublicProfile { prompt, build_url }
         | Target::PublicSet { prompt, build_url }) => {
-            let (invalid, disclosure) = if matches!(target, Target::PublicSet { .. }) {
-                (
+            let (invalid, disclosure) = match target {
+                Target::PublicSet { .. } => (
                     "Invalid emote-set identifier",
                     "The provider receives your network IP address and the requested emote-set identifier.",
-                )
-            } else {
-                (
-                    "Invalid channel identifier",
-                    "The provider receives your network IP address and the requested channel identifier.",
-                )
+                ),
+                Target::PublicProfile { .. } => (
+                    "Invalid 7TV profile identifier",
+                    "7TV receives your network IP address and the requested 7TV profile identifier.",
+                ),
+                _ => ("Invalid channel identifier", CHANNEL_DISCLOSURE),
             };
             let endpoint = loop {
                 let Some(input) = dialog::ask(owner, catalog.label, prompt, "") else {
@@ -196,6 +257,10 @@ pub(crate) fn open(owner: HWND) {
             )
         }
     };
+    confirm_and_show(owner, &title, endpoint, disclosure, catalog.decode);
+}
+
+fn confirm_and_show(owner: HWND, title: &str, endpoint: String, disclosure: &str, decode: Decoder) {
     if dialog::confirm(
         owner,
         "Load emote codes?",
@@ -203,13 +268,14 @@ pub(crate) fn open(owner: HWND) {
             "Astra will request the public emote list at {endpoint}.\n\n{disclosure} Astra sends no sign-in information, page address or search text.",
         ),
     ) {
-        show(owner, &title, endpoint, catalog.decode);
+        show(owner, title, endpoint, decode);
     }
 }
 
 struct Code {
     text: Box<str>,
     lowercase: Option<Box<str>>,
+    bttv_id: Option<bttv::EmoteId>,
 }
 
 impl Code {
@@ -236,6 +302,22 @@ impl Drop for Dialog {
 }
 
 fn show(owner: HWND, title: &str, endpoint: String, decode: Decoder) {
+    let supports_links = matches!(decode, Decoder::BetterTtv(_));
+    let [previous, next, copy, close] = if supports_links {
+        [
+            [12, 205, 68, 16],
+            [85, 205, 59, 16],
+            [149, 205, 64, 16],
+            [288, 205, 44, 16],
+        ]
+    } else {
+        [
+            [12, 205, 75, 16],
+            [93, 205, 75, 16],
+            [174, 205, 96, 16],
+            [276, 205, 56, 16],
+        ]
+    };
     let mut template = Template::new(title, 344, 230);
     template.add(
         0x82,
@@ -243,7 +325,11 @@ fn show(owner: HWND, title: &str, endpoint: String, decode: Decoder) {
         0,
         0,
         [12, 11, 320, 22],
-        "Copy an emote code to paste into chat. Display depends on the chat client.",
+        if supports_links {
+            "Copy a code for chat or a link to the emote's BetterTTV page. Display in chat depends on the chat client."
+        } else {
+            "Copy an emote code to paste into chat. Display depends on the chat client."
+        },
     );
     template.add(0x82, u16::MAX, 0, 0, [12, 38, 320, 10], "&Search codes");
     template.add(
@@ -276,7 +362,7 @@ fn show(owner: HWND, title: &str, endpoint: String, decode: Decoder) {
         PREVIOUS as u16,
         WS_TABSTOP | WS_DISABLED,
         0,
-        [12, 205, 75, 16],
+        previous,
         "&Previous page",
     );
     template.add(
@@ -284,7 +370,7 @@ fn show(owner: HWND, title: &str, endpoint: String, decode: Decoder) {
         NEXT as u16,
         WS_TABSTOP | WS_DISABLED,
         0,
-        [93, 205, 75, 16],
+        next,
         "&Next page",
     );
     template.add(
@@ -292,17 +378,20 @@ fn show(owner: HWND, title: &str, endpoint: String, decode: Decoder) {
         COPY as u16,
         WS_TABSTOP | WS_DISABLED | BS_DEFPUSHBUTTON as u32,
         0,
-        [174, 205, 96, 16],
+        copy,
         "&Copy code",
     );
-    template.add(
-        0x80,
-        IDCANCEL as u16,
-        WS_TABSTOP,
-        0,
-        [276, 205, 56, 16],
-        "Close",
-    );
+    if supports_links {
+        template.add(
+            0x80,
+            COPY_LINK as u16,
+            WS_TABSTOP | WS_DISABLED,
+            0,
+            [218, 205, 65, 16],
+            "Copy &link",
+        );
+    }
+    template.add(0x80, IDCANCEL as u16, WS_TABSTOP, 0, close, "Close");
 
     let state = Dialog {
         endpoint,
@@ -348,7 +437,7 @@ unsafe fn start(hwnd: HWND, state: &Dialog) -> Result<(), &'static str> {
     let worker = std::thread::Builder::new()
         .name("twitch-emotes".into())
         .spawn(move || {
-            let reply = request::get_codes(&endpoint, &closed, decode).and_then(normalize);
+            let reply = decode.load(&endpoint, &closed);
             drop(slot);
             let _ = tx.send(reply);
         });
@@ -360,37 +449,46 @@ unsafe fn start(hwnd: HWND, state: &Dialog) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn normalize(mut codes: Vec<String>) -> Reply {
-    codes.retain(|code| {
-        !code.is_empty()
-            && code.len() <= MAX_CODE_BYTES
-            && !code.starts_with(['/', '.'])
-            && !code.chars().any(|c| {
-                c.is_control()
-                    || c.is_whitespace()
-                    || matches!(
-                        c,
-                        '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-                            | '\u{2066}'..='\u{2069}' | '\u{feff}'
-                    )
-            })
-    });
-    if codes.is_empty() {
-        return Err("The provider returned no usable emote codes.");
-    }
-    let mut codes: Vec<_> = codes
-        .into_iter()
-        .map(|text| {
+fn normalize(
+    entries: impl Iterator<Item = (String, Option<bttv::EmoteId>)>,
+    preserve_duplicate_order: bool,
+) -> Reply {
+    let mut codes: Vec<_> = entries
+        .filter(|(code, _)| {
+            !code.is_empty()
+                && code.len() <= MAX_CODE_BYTES
+                && !code.starts_with(['/', '.'])
+                && !code.chars().any(|c| {
+                    c.is_control()
+                        || c.is_whitespace()
+                        || matches!(
+                            c,
+                            '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                                | '\u{2066}'..='\u{2069}' | '\u{feff}'
+                        )
+                })
+        })
+        .map(|(text, bttv_id)| {
             let lowercase = (!text.is_ascii()
                 || text.bytes().any(|byte| byte.is_ascii_uppercase()))
             .then(|| text.to_lowercase().into_boxed_str());
             Code {
                 text: text.into_boxed_str(),
                 lowercase,
+                bttv_id,
             }
         })
         .collect();
-    codes.sort_unstable_by(|a, b| a.search_key().cmp(b.search_key()).then(a.text.cmp(&b.text)));
+    if codes.is_empty() {
+        return Err("The provider returned no usable emote codes.");
+    }
+    let compare = |a: &Code, b: &Code| a.search_key().cmp(b.search_key()).then(a.text.cmp(&b.text));
+    if preserve_duplicate_order {
+        // For an exact alias collision, keep the first record (owned before shared).
+        codes.sort_by(compare);
+    } else {
+        codes.sort_unstable_by(compare);
+    }
     codes.dedup_by(|a, b| a.text == b.text);
     Ok(codes)
 }
@@ -403,13 +501,32 @@ unsafe fn set_status(hwnd: HWND, text: &str) {
     SetDlgItemTextW(hwnd, STATUS, wide(text).as_ptr());
 }
 
-unsafe fn selected(hwnd: HWND, state: &Dialog) -> Option<&str> {
+unsafe fn selected(hwnd: HWND, state: &Dialog) -> Option<&Code> {
     let row = SendDlgItemMessageW(hwnd, RESULTS, LB_GETCURSEL, 0, 0);
     if row < 0 {
         return None;
     }
     let index = SendDlgItemMessageW(hwnd, RESULTS, LB_GETITEMDATA, row as usize, 0);
-    Some(state.codes.get()?.get(index as usize)?.text.as_ref())
+    state.codes.get()?.get(index as usize)
+}
+
+unsafe fn update_copy_actions(hwnd: HWND, code: Option<&Code>) {
+    EnableWindow(GetDlgItem(hwnd, COPY), code.is_some().into());
+    let copy_link = GetDlgItem(hwnd, COPY_LINK);
+    if !copy_link.is_null() {
+        EnableWindow(
+            copy_link,
+            code.is_some_and(|code| code.bttv_id.is_some()).into(),
+        );
+    }
+}
+
+unsafe fn copy_selection(hwnd: HWND, value: &str, success: &str) {
+    if crate::platform::copy(hwnd, value) {
+        set_status(hwnd, success);
+    } else {
+        set_status(hwnd, "The clipboard is unavailable. Try again.");
+    }
 }
 
 unsafe fn refresh(hwnd: HWND, state: &Dialog, page: usize) {
@@ -421,7 +538,7 @@ unsafe fn refresh(hwnd: HWND, state: &Dialog, page: usize) {
     let input = String::from_utf16_lossy(&buf[..len]);
     let query = input.trim().to_lowercase();
     SendDlgItemMessageW(hwnd, RESULTS, LB_RESETCONTENT, 0, 0);
-    EnableWindow(GetDlgItem(hwnd, COPY), 0);
+    update_copy_actions(hwnd, None);
     EnableWindow(GetDlgItem(hwnd, PREVIOUS), (page > 0).into());
     EnableWindow(GetDlgItem(hwnd, NEXT), 0);
     state.page.set(page);
@@ -464,10 +581,7 @@ unsafe fn refresh(hwnd: HWND, state: &Dialog, page: usize) {
     EnableWindow(GetDlgItem(hwnd, NEXT), (first + shown < match_count).into());
     if match_count == 1 {
         SendDlgItemMessageW(hwnd, RESULTS, LB_SETCURSEL, 0, 0);
-        EnableWindow(
-            GetDlgItem(hwnd, COPY),
-            selected(hwnd, state).is_some().into(),
-        );
+        update_copy_actions(hwnd, selected(hwnd, state));
     }
     let status = if match_count == 0 {
         "No matching emote codes.".into()
@@ -509,17 +623,17 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 refresh(hwnd, state, page);
             }
             RESULTS if (wp >> 16) as u32 == LBN_SELCHANGE => {
-                EnableWindow(
-                    GetDlgItem(hwnd, COPY),
-                    selected(hwnd, state).is_some().into(),
-                );
+                update_copy_actions(hwnd, selected(hwnd, state));
             }
-            COPY if (wp >> 16) as u32 == BN_CLICKED => {
+            id @ (COPY | COPY_LINK)
+                if (wp >> 16) as u32 == BN_CLICKED
+                    && IsWindowEnabled(GetDlgItem(hwnd, id)) != 0 =>
+            {
                 if let Some(code) = selected(hwnd, state) {
-                    if crate::platform::copy(hwnd, code) {
-                        set_status(hwnd, "Emote code copied.");
-                    } else {
-                        set_status(hwnd, "The clipboard is unavailable. Try again.");
+                    if id == COPY {
+                        copy_selection(hwnd, &code.text, "Emote code copied.");
+                    } else if let Some(emote_id) = code.bttv_id {
+                        copy_selection(hwnd, &emote_id.page_url(), "BetterTTV emote link copied.");
                     }
                 }
             }
@@ -560,4 +674,33 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         _ => return 0,
     }
     1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn betterttv_link_stays_with_the_owned_alias_after_sorting_and_deduplication() {
+        let emotes = bttv::channel_emotes(
+            br#"{
+            "sharedEmotes":[
+                {"code":"ChatCode","id":"bbbbbbbbbbbbbbbbbbbbbbbb"},
+                {"code":"Another"}
+            ],
+            "channelEmotes":[{"code":"ChatCode","id":"aaaaaaaaaaaaaaaaaaaaaaaa"}]
+        }"#,
+        )
+        .unwrap();
+        let codes =
+            normalize(emotes.into_iter().map(|emote| (emote.code, emote.id)), true).unwrap();
+        assert_eq!(codes.len(), 2);
+        assert_eq!(codes[0].text.as_ref(), "Another");
+        assert!(codes[0].bttv_id.is_none());
+        assert_eq!(codes[1].text.as_ref(), "ChatCode");
+        assert_eq!(
+            codes[1].bttv_id.unwrap().page_url(),
+            "https://betterttv.com/emotes/aaaaaaaaaaaaaaaaaaaaaaaa"
+        );
+    }
 }

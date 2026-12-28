@@ -62,7 +62,16 @@ fn valid_login(login: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
-fn login_endpoint(login: &str) -> String {
+pub(super) fn current_channel_login(address: &str) -> Option<String> {
+    use model::player::{self, Target};
+
+    match player::local(address).or_else(|| player::from_site(address))? {
+        Target::Twitch(login) => Some(login),
+        Target::YouTube(_) | Target::Vod(_) => None,
+    }
+}
+
+pub(super) fn login_endpoint(login: &str) -> String {
     let mut endpoint = format!("{ROOM_API}{login}");
     endpoint[ROOM_API.len()..].make_ascii_lowercase();
     endpoint
@@ -102,7 +111,6 @@ struct Set<'a> {
 struct Emote<'a> {
     #[serde(borrow)]
     name: &'a RawValue,
-    public: bool,
     hidden: bool,
     modifier_flags: Option<u64>,
 }
@@ -111,12 +119,6 @@ struct Emote<'a> {
 #[serde(transparent)]
 struct JsonText<'a>(#[serde(borrow)] Cow<'a, str>);
 
-#[derive(Clone, Copy)]
-enum Scope {
-    Global,
-    Channel,
-}
-
 pub(super) fn channel_codes(bytes: &[u8]) -> serde_json::Result<Vec<String>> {
     // Login and Twitch ID lookups return the same room and sets envelope.
     let catalog: Catalog<'_> = serde_json::from_slice(bytes)?;
@@ -124,7 +126,7 @@ pub(super) fn channel_codes(bytes: &[u8]) -> serde_json::Result<Vec<String>> {
         .room
         .and_then(object::<Room<'_>>)
         .and_then(|room| set_id(room.set));
-    collect_codes(catalog.sets, room_set.as_slice(), Scope::Channel)
+    collect_codes(catalog.sets, room_set.as_slice())
 }
 
 pub(super) fn codes(bytes: &[u8]) -> serde_json::Result<Vec<String>> {
@@ -147,7 +149,7 @@ pub(super) fn codes(bytes: &[u8]) -> serde_json::Result<Vec<String>> {
             count += 1;
         }
     })?;
-    collect_codes(catalog.sets, &ids[..count], Scope::Global)
+    collect_codes(catalog.sets, &ids[..count])
 }
 
 fn object<'a, T: Deserialize<'a>>(raw: &'a RawValue) -> Option<T> {
@@ -167,11 +169,7 @@ fn set_id(id: &RawValue) -> Option<u64> {
     json.parse().ok()
 }
 
-fn collect_codes(
-    sets: Option<&RawValue>,
-    ids: &[u64],
-    scope: Scope,
-) -> serde_json::Result<Vec<String>> {
+fn collect_codes(sets: Option<&RawValue>, ids: &[u64]) -> serde_json::Result<Vec<String>> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -191,7 +189,7 @@ fn collect_codes(
             continue;
         };
         remaining -= scan_array(list, remaining, |record| {
-            if let Some(code) = emote_code(record, scope) {
+            if let Some(code) = emote_code(record) {
                 codes.push(code);
             }
         })?;
@@ -265,14 +263,11 @@ impl<'de, F: FnMut(&'de RawValue)> Visitor<'de> for ArrayScanner<F> {
     }
 }
 
-fn emote_code(raw: &RawValue, scope: Scope) -> Option<String> {
+fn emote_code(raw: &RawValue) -> Option<String> {
     let emote: Emote<'_> = object(raw)?;
-    // The room's primary set is usable by its viewers. `public` controls
-    // whether others can independently add the emote to their collections.
-    if (matches!(scope, Scope::Global) && !emote.public)
-        || emote.hidden
-        || emote.modifier_flags.unwrap_or(0) & HIDDEN_MODIFIER != 0
-    {
+    // The declared sets determine chat availability. The provider's `public`
+    // flag controls adding the emote to other collections.
+    if emote.hidden || emote.modifier_flags.unwrap_or(0) & HIDDEN_MODIFIER != 0 {
         return None;
     }
     let encoded = emote.name.get();
@@ -310,7 +305,7 @@ mod tests {
                     {"name": "RoomOnly", "public": false, "hidden": false},
                     {"name": "Hidden", "public": false, "hidden": true},
                     {"name": "HiddenEffect", "public": false, "hidden": false, "modifier_flags": 1},
-                    {"name": "UnknownAccess", "hidden": false}
+                    {"name": "UnknownVisibility", "public": true}
                 ]}
             }
         });
@@ -334,6 +329,31 @@ mod tests {
         assert!(channel_endpoint("foo/bar").is_none());
         assert!(channel_id_endpoint("+420").is_none());
         assert!(channel_id_endpoint("0").is_none());
+    }
+
+    #[test]
+    fn suggests_twitch_channel_pages_and_focused_players() {
+        for address in [
+            "https://www.twitch.tv/Example_Stream?ref=example#chat",
+            "https://io.github.fahadarfin.astrabrowser/twitch/example_stream",
+        ] {
+            let login = current_channel_login(address).unwrap();
+            assert_eq!(login, "example_stream");
+            assert_eq!(
+                login_endpoint(&login),
+                "https://api.frankerfacez.com/v1/room/example_stream"
+            );
+        }
+        for address in [
+            "https://www.twitch.tv/directory",
+            "https://www.twitch.tv/videos/42",
+            "https://io.github.fahadarfin.astrabrowser/vod/42",
+            "https://user@www.twitch.tv/example_stream",
+            "https://twitch.tv.example/example_stream",
+            "https://www.youtube.com/watch?v=12345678901",
+        ] {
+            assert!(current_channel_login(address).is_none(), "{address}");
+        }
     }
 
     #[test]
@@ -364,7 +384,7 @@ mod tests {
     }
 
     #[test]
-    fn reads_public_visible_codes_in_default_set_order() {
+    fn reads_visible_codes_in_default_set_order_with_any_collection_sharing_policy() {
         let response = json!({
             "default_sets": [9, "3", "9", 7],
             "sets": {
@@ -372,7 +392,7 @@ mod tests {
                     {"name": "Second", "public": true, "hidden": false, "modifier_flags": 2},
                     {"name": "Hidden", "public": true, "hidden": true},
                     {"name": "HiddenEffect", "public": true, "hidden": false, "modifier_flags": 3},
-                    {"name": "Private", "public": false, "hidden": false}
+                    {"name": "CollectionRestricted", "public": false, "hidden": false}
                 ]},
                 "5": {"emoticons": [{"name": "UserOnly", "public": true, "hidden": false}]},
                 "9": {"emoticons": [{"name": "First", "public": true, "hidden": false}]}
@@ -381,7 +401,7 @@ mod tests {
 
         assert_eq!(
             codes(&response),
-            vec!["First".to_owned(), "Second".to_owned()]
+            ["First", "Second", "CollectionRestricted"]
         );
     }
 
@@ -393,7 +413,6 @@ mod tests {
                 "1": {"emoticons": true},
                 "2": {"emoticons": [
                     {"name": "UnknownVisibility", "public": true},
-                    {"name": "UnknownAccess", "hidden": false},
                     {"name": "InvalidFlags", "public": true, "hidden": false, "modifier_flags": "1"},
                     {"name": "x".repeat(MAX_CODE_BYTES + 1), "public": true, "hidden": false},
                     {"name": "Valid", "public": true, "hidden": false, "modifier_flags": null}

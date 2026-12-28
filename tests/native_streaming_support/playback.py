@@ -15,8 +15,10 @@ NATIVE_BUFFER_COUNTERS = (
     "surfaceReadbacks", "interopFallbacks", "createdTextures", "reusedTextures",
     "failedTransfers", "failedRegistrations", "failedUnlocks", "sameFrameHits",
 )
+ANGLE_COUNTERS = ("angleDirectUnlocks", "angleLocalCopies", "angleDirectFallbacks")
 NETWORK_BUFFER_COUNTERS = ("streamedResponses", "streamedBytes")
 SUSTAINED_BUFFER_OUTPUT = "sustained_buffer_output"
+HEAP_OPTIMIZATION_MIN_ELAPSED_MS = 8000
 
 
 def number(value):
@@ -49,6 +51,9 @@ def normalize(row, gecko, observed):
         counters = row.get("nativeBuffers")
         counters = counters if isinstance(counters, dict) else {}
         native_buffers = {key: count(counters.get(key)) for key in NATIVE_BUFFER_COUNTERS}
+        native_buffers.update({
+            key: value for key in ANGLE_COUNTERS if (value := count(counters.get(key))) is not None
+        })
         network = row.get("networkBuffers")
         if isinstance(network, dict):
             network_buffers = {
@@ -137,6 +142,55 @@ def gpu_evidence(windows):
     return {"status": "gpu_presentation_unconfirmed"}
 
 
+def angle_direct_evidence(windows):
+    if not windows:
+        return {"status": "no_qualified_playback_window"}
+    status = "counters_unavailable"
+    for window in windows:
+        counters = [row["native_buffers"] for row in window]
+        if any(key not in row for row in counters for key in ANGLE_COUNTERS):
+            continue
+        status = "angle_direct_unconfirmed"
+        # These counters are cumulative. Compare consecutive samples from the
+        # same window that verified video progress.
+        if any(
+            before[key] != after[key]
+            for before, after in zip(counters, counters[1:])
+            for key in ("angleLocalCopies", "angleDirectFallbacks")
+        ):
+            continue
+        evidence = buffer_evidence([window], ("angleDirectUnlocks",))
+        if evidence["status"] == SUSTAINED_BUFFER_OUTPUT:
+            return evidence
+    return {"status": status}
+
+
+def normalize_heap_optimization(row):
+    status = row.get("status")
+    if status not in ("complete", "heap_unavailable", "thread_unavailable"):
+        raise ValueError("Invalid Servo heap optimization report")
+    return {
+        "status": status,
+        "api_success": flag(row.get("apiSuccess")),
+        "elapsed_ms": count(row.get("elapsedMs")),
+        "duration_micros": count(row.get("durationMicros")),
+        "committed_bytes_before": count(row.get("committedBytesBefore")),
+        "committed_bytes_after": count(row.get("committedBytesAfter")),
+        "win32_error": count(row.get("win32Error")),
+    }
+
+
+def heap_optimization_observed(event):
+    elapsed = event.get("elapsed_ms")
+    return (
+        event.get("status") == "complete" and event.get("api_success") is True
+        and elapsed is not None and elapsed >= HEAP_OPTIMIZATION_MIN_ELAPSED_MS
+        and all(event.get(key) is not None for key in (
+            "duration_micros", "committed_bytes_before", "committed_bytes_after",
+        ))
+    )
+
+
 MEMORY_CATEGORIES = (
     "canvasBackingBuffer", "domOutOfTree", "domTreeNodes", "httpCache",
     "imageCache", "jsGcHeapAdmin", "jsGcHeapDecommitted", "jsGcHeapUnused",
@@ -183,6 +237,12 @@ def summarize_js_runtimes(rows):
         group["runtime_count"] += 1
         group.update(counters)
         group.update(byte_counts)
+        collections = count(row.get("startupGcCount"))
+        elapsed = count(row.get("startupGcMicros"))
+        if collections in (0, 1) and elapsed is not None and (collections or not elapsed):
+            group["gc_reports"] += 1
+            group["startup_gc_count"] += collections
+            group["startup_gc_micros"] += elapsed
 
     result = {}
     for kind in JS_RUNTIME_KINDS:
@@ -195,6 +255,9 @@ def summarize_js_runtimes(rows):
             # Suppress out-of-range byte totals rather than rounding or clipping.
             "bytes": {key: group[key] for key in JS_RUNTIME_BYTES if count(group[key]) is not None},
         }
+        if group["gc_reports"] == group["runtime_count"] and count(group["startup_gc_micros"]) is not None:
+            result[kind]["startup_gc_count"] = group["startup_gc_count"]
+            result[kind]["startup_gc_micros"] = group["startup_gc_micros"]
     return result or None
 
 
@@ -224,9 +287,10 @@ def normalize_memory(row):
 class Probe:
     """Timestamp complete new lines to match playback with job measurements."""
 
-    def __init__(self, path, gecko):
+    def __init__(self, path, gecko, angle_direct=False):
         self.path = path
         self.gecko = gecko
+        self.angle_direct = angle_direct
         self.prefix = b""
         self.rows = []
         self.configuration = {}
@@ -234,6 +298,7 @@ class Probe:
         self.ended = False
         self.errors = []
         self.memory = None
+        self.heap_optimization = None
 
     def read(self, started, final=False):
         try:
@@ -261,6 +326,10 @@ class Probe:
                     if self.started or item.get("muted") is not True:
                         raise ValueError("Unexpected Servo startup report")
                     self.configuration = {key: flag(item.get(key)) for key in ("compactJs", "angleBuild")}
+                    if "compactCache" in item:
+                        self.configuration["compactCache"] = flag(item["compactCache"])
+                    if "startupGc" in item:
+                        self.configuration["startupGc"] = flag(item["startupGc"])
                     if "streamUncached" in item:
                         self.configuration["streamUncached"] = flag(item["streamUncached"])
                     self.started = True
@@ -268,6 +337,10 @@ class Probe:
                     if self.memory is not None:
                         raise ValueError("Duplicate Servo memory snapshot")
                     self.memory = normalize_memory(item)
+                elif event == "heapOptimization":
+                    if self.heap_optimization is not None:
+                        raise ValueError("Duplicate Servo heap optimization report")
+                    self.heap_optimization = normalize_heap_optimization(item)
                 elif event == "end":
                     self.ended = True
                 elif event == "error":
@@ -341,4 +414,8 @@ class Probe:
                 "conversion": buffer_evidence(native_windows, (D3D11_CONVERT_COUNTER,)),
                 "gpu_path": gpu_evidence(native_windows),
             }
+            if self.angle_direct or any(
+                key in row["native_buffers"] for row in self.rows for key in ANGLE_COUNTERS
+            ):
+                playback["native_d3d11"]["angle_direct"] = angle_direct_evidence(native_windows)
         return playback

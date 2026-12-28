@@ -1,7 +1,11 @@
-"""Verify native Astra address operations on a clipboard-isolated Windows station.
+"""Verify native Astra address operations on an isolated Windows desktop.
 
     python tests/isolated_checks.py --exe target/release/astra.exe --out out/search address_ops_live
     python tests/address_ops_live.py --exe target/release/astra.exe --out out/address-ops-live
+    python tests/address_ops_live.py --exe target/release/astra.exe --out out/paste-go --paste-go-only
+    python tests/address_ops_live.py --exe target/release/astra.exe --out out/copy-clean --copy-clean-only
+    python tests/address_ops_live.py --exe target/release/astra.exe --out out/spellcheck --spellcheck-only
+    python tests/isolated_checks.py --exe target/release/astra.exe --out out/spellcheck spellcheck_live
 """
 
 import argparse
@@ -20,11 +24,12 @@ import sys
 import tempfile
 from unittest.mock import patch
 
-from features import FeatureRun
+from features import FeatureRun, VK_ESCAPE
 from isolated_checks import check_desktop
+from isolated_desktop import run_on_desktop
 from performance_settings import CB_ERR, CB_GETCURSEL, CB_GETLBTEXT, CB_SELECTSTRING, SETTINGS_TITLE
 from performance_settings import TAB_CONTROL, TCM_GETCURSEL
-from smoke import Browser, FixtureHandler, SmokeFailure, VK_CONTROL, VK_SHIFT, WM_SETTEXT
+from smoke import Browser, FixtureHandler, SmokeFailure, VK_CONTROL, VK_RETURN, VK_SHIFT, WM_SETTEXT
 from smoke import bind, loopback_fixture, win_error
 from wheel_live import IsolatedWheel
 from wizard import BM_CLICK, IDOK, WM_CHAR, WM_CONTEXTMENU, assert_equal
@@ -34,16 +39,33 @@ ADDRESS_CONTROL = 100
 SEARCH_CONTROL = 122
 STARTUP_PANE = 1
 TCM_SETCURFOCUS = 0x1330
+EM_GETSEL = 0x00B0
 EM_SETSEL = 0x00B1
+EM_CANUNDO = 0x00C6
+EM_UNDO = 0x00C7
+VK_DOWN = 0x28
+OBJID_CLIENT = -4
+MF_BYPOSITION = 0x0400
+MF_HILITE = 0x0080
+MF_UNAVAILABLE = 0x0003  # MF_DISABLED | MF_GRAYED
 WM_CUT = 0x0300
 WM_COPY = 0x0301
 WM_PASTE = 0x0302
+CWF_CREATE_ONLY = 1
+WINSTA_ALL_ACCESS = 0x037F
+WSF_VISIBLE = 1
+WAIT_TIMEOUT = 258
 STATION_ENV = "ASTRA_ADDRESS_TEST_STATION"
 PROFILE_ENV = "ASTRA_ADDRESS_TEST_PROFILE"
 
 
 class UserObjectFlags(ctypes.Structure):
     _fields_ = [("inherit", w.BOOL), ("reserved", w.BOOL), ("flags", w.DWORD)]
+
+
+class MenuBarInfo(ctypes.Structure):
+    _fields_ = [("size", w.DWORD), ("rect", w.RECT), ("menu", w.HMENU),
+                ("submenu_window", w.HWND), ("focus_flags", w.DWORD)]
 
 
 def current_station(user):
@@ -66,33 +88,33 @@ def private_station():
     if not previous_station or not previous_desktop:
         raise win_error("GetProcessWindowStation/GetThreadDesktop")
 
-    # Non-administrators cannot choose a window station name. Windows can
-    # supply one. CWF_CREATE_ONLY guarantees an existing object is never used.
+    # Prefer the logon-derived name. Either attempt must create a fresh station;
+    # Windows only permits a unique named fallback to accounts already authorized.
     desktop_name = "AstraTest" + secrets.token_hex(16)
-    station = create_station(None, 1, 0x037F, None)  # WINSTA_ALL_ACCESS
+    station = create_station(None, CWF_CREATE_ONLY, WINSTA_ALL_ACCESS, None)
     if not station:
-        raise win_error("CreateWindowStationW")
+        default_code = ctypes.get_last_error()
+        default_error = win_error("CreateWindowStationW(logon-derived name)")
+        if default_code not in (5, 183):
+            raise default_error
+        station = create_station("AstraClipboard" + secrets.token_hex(16),
+                                 CWF_CREATE_ONLY, WINSTA_ALL_ACCESS, None)
+        if not station:
+            named_error = win_error("CreateWindowStationW(unique name)")
+            raise SmokeFailure(f"{default_error} {named_error}")
     desktop = None
     try:
-        info = bind(user, "GetUserObjectInformationW", w.BOOL, w.HANDLE, ctypes.c_int,
-                    w.LPVOID, w.DWORD, ctypes.POINTER(w.DWORD))
-        name = ctypes.create_unicode_buffer(128)
-        flags = UserObjectFlags()
-        if (not info(station, 2, name, ctypes.sizeof(name), None)
-                or not info(station, 1, ctypes.byref(flags), ctypes.sizeof(flags), None)):
-            raise win_error("GetUserObjectInformationW(private station)")
-        station_name = name.value
-        if (flags.flags & 1 or station_name.lower() == "winsta0"
-                or not re.fullmatch(r"[a-zA-Z0-9$_.-]{1,127}", station_name)):
-            raise SmokeFailure("Expected a newly created noninteractive station")
-        if not set_station(station):
-            raise win_error("SetProcessWindowStation(private)")
         try:
+            info = bind(user, "GetUserObjectInformationW", w.BOOL, w.HANDLE, ctypes.c_int,
+                        w.LPVOID, w.DWORD, ctypes.POINTER(w.DWORD))
+            station_name = noninteractive_station_name(info, station)
+            if not set_station(station):
+                raise win_error("SetProcessWindowStation(private)")
             desktop = create_desktop(desktop_name, None, None, 0, 0x00FF, None)
             if not desktop:
                 raise win_error("CreateDesktopW(private)")
         finally:
-            if not set_station(previous_station):
+            if current_station(user) != previous_station and not set_station(previous_station):
                 raise win_error("SetProcessWindowStation(restore)")
             if thread_desktop(thread) != previous_desktop and not set_desktop(previous_desktop):
                 raise win_error("SetThreadDesktop(restore)")
@@ -103,20 +125,86 @@ def private_station():
         close_station(station)
 
 
-def require_private_station(isolated):
-    expected = os.environ.get(STATION_ENV, "")
-    if expected.lower() == "winsta0" or not re.fullmatch(r"[a-zA-Z0-9$_.-]{1,127}", expected):
-        raise SmokeFailure("Launch the worker through the address operations runner")
-    isolated.require_desktop(isolated.current_thread())
-    station = current_station(isolated.user)
+def noninteractive_station_name(info, station):
     name = ctypes.create_unicode_buffer(128)
     flags = UserObjectFlags()
-    if not station or not isolated.object_info(station, 2, name, ctypes.sizeof(name), None):
+    if not station or not info(station, 2, name, ctypes.sizeof(name), None):
         raise win_error("GetUserObjectInformationW(window station name)")
-    if not isolated.object_info(station, 1, ctypes.byref(flags), ctypes.sizeof(flags), None):
+    if not info(station, 1, ctypes.byref(flags), ctypes.sizeof(flags), None):
         raise win_error("GetUserObjectInformationW(window station flags)")
-    if name.value != expected or flags.flags & 1:  # WSF_VISIBLE
+    if (flags.flags & WSF_VISIBLE or name.value.lower() == "winsta0"
+            or not re.fullmatch(r"[a-zA-Z0-9$_.-]{1,127}", name.value)):
+        raise SmokeFailure("Expected a newly created noninteractive station")
+    return name.value
+
+
+def require_private_station(isolated):
+    isolated.require_desktop(isolated.current_thread())
+    actual = noninteractive_station_name(isolated.object_info, current_station(isolated.user))
+    if actual != os.environ.get(STATION_ENV):
         raise SmokeFailure("Clipboard operations require the new, noninteractive window station")
+    return actual
+
+
+def launch_desktop_job(command, env, desktop):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "benchmarks"))
+    from runner import Job, Windows
+
+    return Job(Windows(), command, env, desktop=desktop)
+
+
+def job_exit_code(job, milliseconds):
+    handle = job.process.process
+    result = job.api.wait_handle(handle, milliseconds)
+    if result == WAIT_TIMEOUT:
+        return None
+    if result != 0:
+        raise win_error("WaitForSingleObject")
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    exit_code = bind(kernel, "GetExitCodeProcess", w.BOOL, w.HANDLE, ctypes.POINTER(w.DWORD))
+    status = w.DWORD()
+    if not exit_code(handle, ctypes.byref(status)):
+        raise win_error("GetExitCodeProcess")
+    return status.value
+
+
+class StationProcess:
+    """Expose the process operations Browser uses for its owned-window checks."""
+
+    def __init__(self, command, env, desktop):
+        self.command = command
+        self.job = launch_desktop_job(command, env, desktop)
+        self.pid = self.job.process.pid
+
+    def poll(self):
+        return job_exit_code(self.job, 0)
+
+    def wait(self, timeout):
+        status = job_exit_code(self.job, int(timeout * 1000))
+        if status is None:
+            raise subprocess.TimeoutExpired(self.command, timeout)
+        return status
+
+    def kill(self):
+        if not self.job.api.terminate_process(self.job.process.process, 1) and self.poll() is None:
+            raise win_error("TerminateProcess(Astra fixture)")
+
+
+class StationBrowser(Browser):
+    def __init__(self, native, exe, profile, env, isolated):
+        self.native = native
+        station = require_private_station(isolated)
+        command = [str(exe), "--data-dir", str(profile), "--no-first-run",
+                   "--size", "1280x800", "--no-restore"]
+        # Set STARTUPINFO.lpDesktop explicitly for Astra too. This avoids
+        # relying on inherited desktop handles when a station is named.
+        self.process = StationProcess(command, env, f"{station}\\{isolated.desktop}")
+
+    def cleanup(self):
+        try:
+            super().cleanup()
+        finally:
+            self.process.job.close()
 
 
 class AddressFixture(FixtureHandler):
@@ -140,19 +228,16 @@ class AddressRun(FeatureRun):
         self.browser.require_owned(child)
         return child
 
-    def menu(self, key, submenu=None):
-        def popup(exclude=None):
-            return next((window for window in self.windows()
-                         if window != exclude and self.class_name(window) == "#32768"), None)
-
-        self.browser.post(self.frame, WM_CONTEXTMENU, self.frame, -1)
-        main = self.wait("Astra browser menu", popup)
+    def menu(self, key, submenu=None, *, owner=None):
+        owner = self.frame if owner is None else owner
+        self.browser.post(owner, WM_CONTEXTMENU, owner, -1)
+        main = self.wait("owned Astra context menu", self.popup_window)
         menu = main
         if submenu:
             self.browser.post(main, WM_CHAR, ord(submenu), 1)
-            menu = self.wait("Astra Page submenu", lambda: popup(main))
+            menu = self.wait("Astra Page submenu", lambda: self.popup_window(exclude=main))
         self.browser.post(menu, WM_CHAR, ord(key), 1)
-        self.wait("Astra menu to close", lambda: not popup())
+        self.wait("Astra menu to close", lambda: not self.popup_window())
 
     def edit_text(self, value):
         if not self.browser.send(self.edit, WM_SETTEXT, 0, ctypes.create_unicode_buffer(value)):
@@ -162,8 +247,137 @@ class AddressRun(FeatureRun):
         state = self.browser.state(self.frame)
         return state[1] if state else None
 
+    def popup_window(self, *, exclude=None):
+        popup = None
+        name = ctypes.create_unicode_buffer(64)
+
+        @self.native.enumerator
+        def visit(hwnd, _):
+            nonlocal popup
+            # A popup can close while windows are being enumerated. Read its
+            # class here and treat a vanished window as no longer visible.
+            if popup is None and hwnd != exclude and self.browser.owns(hwnd):
+                if (self.native.class_name(hwnd, name, len(name)) and name.value == "#32768"
+                        and self.native.visible(hwnd)):
+                    popup = hwnd
+            return True
+
+        if not self.native.enum_windows(visit, 0):
+            raise win_error("EnumWindows")
+        return popup
+
+    @contextmanager
+    def address_popup(self, text, token):
+        assert_equal(self.popup_window(), None, "Popup before opening address context menu")
+        thread = self.isolated.window_thread(self.browser, self.frame)
+        self.wait("native address edit focus", lambda: self.isolated.active_edit(thread, self.frame, self.edit))
+        self.edit_text(text)
+        offset = text.index(token)
+        start = len(text[:offset].encode("utf-16-le")) // 2
+        stop = len(text[:offset + len(token)].encode("utf-16-le")) // 2
+        self.scalar(self.edit, EM_SETSEL, start, stop)
+        assert_equal(self.scalar(self.edit, EM_GETSEL), (stop << 16) | start,
+                     "Native address menu selection in UTF-16 units")
+        self.browser.post(self.edit, WM_CONTEXTMENU, self.edit, -1)
+        popup = self.wait("owned native address context menu", self.popup_window)
+        self.isolated.window_thread(self.browser, popup)
+        try:
+            yield popup
+        finally:
+            if self.popup_window() == popup:
+                self.browser.stroke(popup, VK_ESCAPE, True)
+                self.wait("address context menu dismissal", lambda: not self.popup_window())
+
+    def check_spellcheck(self):
+        user = self.isolated.user
+        bar_info = bind(user, "GetMenuBarInfo", w.BOOL, w.HWND, w.LONG, w.LONG, ctypes.POINTER(MenuBarInfo))
+        item_count = bind(user, "GetMenuItemCount", ctypes.c_int, w.HMENU)
+        item_text = bind(user, "GetMenuStringW", ctypes.c_int, w.HMENU, w.UINT, w.LPWSTR, ctypes.c_int, w.UINT)
+        item_state = bind(user, "GetMenuState", w.UINT, w.HMENU, w.UINT, w.UINT)
+
+        def items(popup):
+            self.browser.require_owned(popup)
+            info = MenuBarInfo(size=ctypes.sizeof(MenuBarInfo))
+            if not bar_info(popup, OBJID_CLIENT, 0, ctypes.byref(info)) or not info.menu:
+                raise win_error("GetMenuBarInfo for the owned popup")
+            count = item_count(info.menu)
+            if not 1 <= count <= 20:
+                raise SmokeFailure(f"Unexpected address menu item count {count}")
+            labels = []
+            for index in range(count):
+                label = ctypes.create_unicode_buffer(300)
+                item_text(info.menu, index, label, len(label), MF_BYPOSITION)
+                labels.append(label.value)
+            if not any(labels):
+                raise SmokeFailure("Could not read the native address menu labels")
+            return info.menu, labels
+
+        def assert_clipboard_commands_unavailable(menu, labels):
+            for label in ("Cu&t", "&Copy", "Copy clean &link", "&Paste", "Paste and &go"):
+                if label not in labels:
+                    raise SmokeFailure(f"Expected the native {label!r} command")
+                state = item_state(menu, labels.index(label), MF_BYPOSITION)
+                if state == 0xFFFFFFFF or not state & MF_UNAVAILABLE:
+                    raise SmokeFailure(f"The native {label!r} command was available")
+
+        original = "\U0001f9ea check speling now"
+        corrected = "\U0001f9ea check spelling now"
+        url = "https://speling.invalid/"
+        evidence = self.report["L235"] = {"fixture": original, "expected_correction": corrected}
+        with self.address_popup(url, "speling") as popup:
+            menu, url_items = items(popup)
+            assert_equal(
+                url_items,
+                ["&Undo", "Cu&t", "&Copy", "Copy clean &link", "&Paste",
+                 "Paste and &go", "&Delete", "Select &all"],
+                "Native address commands without spelling suggestions for a URL",
+            )
+            assert_clipboard_commands_unavailable(menu, url_items)
+        assert_equal(self.address_text(), url, "Untouched URL after context menu dismissal")
+        evidence["url_edit_commands"] = url_items
+
+        with self.address_popup(original, "speling") as popup:
+            menu, labels = items(popup)
+            assert_clipboard_commands_unavailable(menu, labels)
+            evidence["suggestion_menu"] = labels
+            suggestions = labels[:labels.index("")] if "" in labels else labels
+            if "spelling" not in suggestions:
+                raise SmokeFailure(
+                    "Expected an English Windows dictionary suggestion for 'speling'. "
+                    f"Check the keyboard language and installed dictionary. Menu labels: {labels!r}"
+                )
+            index = suggestions.index("spelling")
+            # TrackPopupMenu opens without highlighting an item. Down selects
+            # the first suggestion and then moves through the other suggestions.
+            for _ in range(index + 1):
+                self.browser.stroke(popup, VK_DOWN, True)
+
+            def correction_focused():
+                self.browser.require_owned(popup)
+                state = item_state(menu, index, MF_BYPOSITION)
+                return state != 0xFFFFFFFF and state & MF_HILITE
+
+            self.wait("the spelling suggestion to be highlighted", correction_focused)
+            self.browser.stroke(popup, VK_RETURN, True)
+            self.wait("spelling suggestion menu to close", lambda: not self.popup_window())
+        self.wait("only the misspelled address word to change", lambda: self.address_text() == corrected)
+        caret = len(corrected[:corrected.index("spelling") + len("spelling")].encode("utf-16-le")) // 2
+        assert_equal(self.scalar(self.edit, EM_GETSEL), (caret << 16) | caret,
+                     "Native caret after the corrected word in UTF-16 units")
+        evidence["activated_suggestion"] = suggestions[index]
+        evidence["corrected_text"] = self.address_text()
+        evidence["corrected_caret_utf16"] = caret
+        assert_equal(bool(self.scalar(self.edit, EM_CANUNDO)), True, "Native edit can undo the correction")
+        if not self.scalar(self.edit, EM_UNDO):
+            raise SmokeFailure("Native edit could not undo the correction")
+        assert_equal(self.address_text(), original, "Original search text after native undo")
+        evidence["restored_text"] = self.address_text()
+        evidence["clipboard_commands_disabled"] = True
+
     def authorize_clipboard(self):
         # Desktop isolation alone would share the interactive station's clipboard.
+        if not self.args.clipboard_ops:
+            raise SmokeFailure("Clipboard operations are disabled for this fixture")
         require_private_station(self.isolated)
         for hwnd in (self.frame, self.edit):
             self.browser.require_owned(hwnd)
@@ -174,46 +388,153 @@ class AddressRun(FeatureRun):
         self.scalar(self.edit, message)
 
     def copy_text(self, text, message=WM_COPY):
+        before = self.clipboard_sequence()
         self.edit_text(text)
         self.scalar(self.edit, EM_SETSEL, 0, -1)
         self.clipboard_message(message)
+        self.wait("a new value on the private clipboard",
+                  lambda: self.clipboard_sequence() not in (0, before))
+
+    def clipboard_sequence(self):
+        self.authorize_clipboard()
+        return bind(self.isolated.user, "GetClipboardSequenceNumber", w.DWORD)()
 
     def check_clipboard(self):
-        copied = "Astra clipboard fixture \u03a9 \u6c34 \U0001f680"
-        self.copy_text(copied)
-        self.edit_text("")
-        self.clipboard_message(WM_PASTE)
-        assert_equal(self.address_text(), copied, "Native Unicode copy/paste")
+        prefix, suffix = "[start]", "[end]"
+        checks = {}
+        for message, name, text in (
+            (WM_COPY, "copy_paste", "\u03a9 \u6c34 \U0001f680"),
+            (WM_CUT, "cut_paste", "\u00e9 \u2603 \U0001f642"),
+        ):
+            before = self.clipboard_sequence()
+            original = prefix + text + suffix
+            self.edit_text(original)
+            selection_end = len(prefix) + len(text.encode("utf-16-le")) // 2
+            self.scalar(self.edit, EM_SETSEL, len(prefix), selection_end)
+            self.clipboard_message(message)
+            after_edit = original if message == WM_COPY else prefix + suffix
+            assert_equal(self.address_text(), after_edit, f"Native selection after {name}")
 
-        cut = "Astra cut fixture \u00e9 \u2603"
-        self.copy_text(cut, WM_CUT)
-        assert_equal(self.address_text(), "", "Edit text after native cut")
-        self.clipboard_message(WM_PASTE)
-        assert_equal(self.address_text(), cut, "Native Unicode cut/paste")
-        self.report["L232"] = {"copy_paste": copied, "cut_paste": cut}
+            self.edit_text(prefix + suffix)
+            self.scalar(self.edit, EM_SETSEL, len(prefix), len(prefix))
+            self.clipboard_message(WM_PASTE)
+            assert_equal(self.address_text(), original, f"Native Unicode {name} at the caret")
+            after = self.clipboard_sequence()
+            if not after or after == before:
+                raise SmokeFailure(f"The private Windows clipboard did not change after {name}")
+            checks[name] = {"selection": text, "station_clipboard_changed": True}
+        self.report["L232"] = checks
 
-    def check_paste_and_clean_copy(self):
+    def check_paste_and_search(self):
+        query = "astra caf\u00e9 & tea"
+        expected = "https://www.google.com/search?q=astra+caf%C3%A9+%26+tea"
+        authority = "www.google.com:443"
+        self.copy_text(query)
+        self.edit_text(self.fixture.url("one"))
+        self.press(ord("L"), VK_CONTROL)
+        thread = self.isolated.window_thread(self.browser, self.frame)
+        self.wait(
+            "address edit focus for Paste and go",
+            lambda: self.isolated.active_edit(thread, self.frame, self.edit),
+        )
+        before = self.proxy_connects(authority)
+        self.authorize_clipboard()
+        self.menu("g", owner=self.edit)  # Paste and &go in the native address edit
+        self.wait(
+            "Paste and go to search for the clipboard text",
+            lambda: self.address_text() == expected and self.proxy_connects(authority) > before,
+        )
+        return {
+            "address": expected,
+            "new_loopback_proxy_connects": self.proxy_connects(authority) - before,
+        }
+
+    def tracked_addresses(self):
         target = self.fixture.url("two")
         dirty = target + "?utm_source=fixture&keep=a%2Fb&fbclid=fixture&keep=2&flag#target"
         clean = target + "?keep=a%2Fb&keep=2&flag#target"
+        return dirty, clean
+
+    def tracked_page_ready(self, dirty, before):
+        return (self.browser.state(self.frame) == ("Astra Fixture Two \u2014 Astra", dirty)
+                and self.fixture.beacons("two") > before)
+
+    def check_paste_and_go(self):
+        search = self.check_paste_and_search()
+        self.report["L217"] = {"address_menu_search": search}
+        dirty, clean = self.tracked_addresses()
         self.copy_text(dirty)
         self.edit_text(self.fixture.url("one"))
         before = self.fixture.beacons("two")
         self.authorize_clipboard()
         self.press(ord("L"), VK_CONTROL, VK_SHIFT)
-        self.wait("Paste and go to render the tracked loopback address", lambda: (
-            self.browser.state(self.frame) == ("Astra Fixture Two \u2014 Astra", dirty)
-            and self.fixture.beacons("two") > before
-        ))
-        self.report["L217"] = {"address": dirty, "new_ready_beacons": self.fixture.beacons("two") - before}
+        self.wait("Paste and go to render the tracked loopback address",
+                  lambda: self.tracked_page_ready(dirty, before))
+        self.report["L217"].update({
+            "address": dirty,
+            "new_ready_beacons": self.fixture.beacons("two") - before,
+        })
+        return dirty, clean
 
-        self.authorize_clipboard()
+    def check_paste_and_clean_copy(self):
+        dirty, clean = self.check_paste_and_go()
+        self.check_clean_copy(dirty, clean)
+
+    def check_clean_copy_only(self):
+        dirty, clean = self.tracked_addresses()
+        before = self.fixture.beacons("two")
+        self.browser.navigate(self.frame, dirty)
+        self.wait("the tracked loopback address to render",
+                  lambda: self.tracked_page_ready(dirty, before))
+        self.check_clean_copy(dirty, clean)
+
+    def check_clean_copy(self, dirty, clean):
+        before = self.fixture.beacons("two")
+        title = self.title(self.frame)
+        previous_clipboard = self.clipboard_sequence()
         self.menu("c", submenu="p")  # &Page > Copy &clean link
-        assert_equal(self.address_text(), dirty, "Current address after Copy clean link")
+        self.wait(
+            "the Page menu to copy a clean link",
+            lambda: self.clipboard_sequence() not in (0, previous_clipboard),
+        )
+        assert_equal(self.browser.state(self.frame), (title, dirty), "Page after Copy clean link")
         self.edit_text("")
         self.clipboard_message(WM_PASTE)
         assert_equal(self.address_text(), clean, "Native Copy clean link clipboard contents")
-        self.report["L218/L587"] = {"current_address": dirty, "clipboard_address": clean}
+        assert_equal(self.fixture.beacons("two"), before, "Ready beacons after copying the page link")
+        self.report["L218"] = {"page_menu": {"current_address": dirty, "clipboard_address": clean}}
+        self.check_copy_clean_draft()
+
+    def check_copy_clean_draft(self):
+        target = self.fixture.url("one")
+        draft = target + "?utm_medium=fixture&keep=x%2Fy#draft"
+        clean = target + "?keep=x%2Fy#draft"
+        title = self.title(self.frame)
+        before = self.fixture.beacons("one")
+        self.press(ord("L"), VK_CONTROL)
+        thread = self.isolated.window_thread(self.browser, self.frame)
+        self.wait(
+            "address edit focus for Copy clean link",
+            lambda: self.isolated.active_edit(thread, self.frame, self.edit),
+        )
+        self.edit_text(draft)
+        self.scalar(self.edit, EM_SETSEL, 1, 5)
+        selection = self.scalar(self.edit, EM_GETSEL)
+        assert_equal(selection, (5 << 16) | 1, "Selected substring before copying the full address")
+        previous_clipboard = self.clipboard_sequence()
+        self.menu("l", owner=self.edit)  # Copy clean &link in the native address edit
+        self.wait(
+            "the address menu to copy a clean draft",
+            lambda: self.clipboard_sequence() not in (0, previous_clipboard),
+        )
+        assert_equal(self.address_text(), draft, "Address draft after Copy clean link")
+        assert_equal(self.scalar(self.edit, EM_GETSEL), selection, "Address selection after Copy clean link")
+        assert_equal(self.title(self.frame), title, "Page title after Copy clean link")
+        assert_equal(self.fixture.beacons("one"), before, "Ready beacons for the unsubmitted address")
+        self.edit_text("")
+        self.clipboard_message(WM_PASTE)
+        assert_equal(self.address_text(), clean, "Native Copy clean link clipboard contents for the draft")
+        self.report["L218"]["draft_address_menu"] = {"draft": draft, "clipboard_address": clean}
 
     def check_provider(self):
         self.menu("s")  # &Settings
@@ -238,9 +559,17 @@ class AddressRun(FeatureRun):
         expected = "https://www.bing.com/search?q=astra+address+fixture"
         self.browser.navigate(self.frame, query)
         self.wait("the native address edit to show the Bing query URL", lambda: self.address_text() == expected)
-        self.wait("the rejecting loopback proxy to receive Bing CONNECT", self.bing_connects)
-        self.report["L212"] = {"initial_provider": before, "selected_provider": "Bing",
-                               "address": expected, "loopback_proxy_connects": self.bing_connects()}
+        authority = "www.bing.com:443"
+        self.wait(
+            "the rejecting loopback proxy to receive Bing CONNECT",
+            lambda: self.proxy_connects(authority),
+        )
+        self.report["L212"] = {
+            "initial_provider": before,
+            "selected_provider": "Bing",
+            "address": expected,
+            "loopback_proxy_connects": self.proxy_connects(authority),
+        }
 
     def combo_label(self, choice):
         index = self.scalar(choice, CB_GETCURSEL)
@@ -249,9 +578,9 @@ class AddressRun(FeatureRun):
             raise SmokeFailure("Could not read the current native Search engine label")
         return label.value
 
-    def bing_connects(self):
+    def proxy_connects(self, authority):
         with self.fixture.lock:
-            return self.fixture.connects["www.bing.com:443"]
+            return self.fixture.connects[authority]
 
     def run(self):
         env = {key: value for key, value in os.environ.items() if not key.upper().startswith("WEBVIEW2_")}
@@ -259,20 +588,36 @@ class AddressRun(FeatureRun):
             "--disable-background-networking "
             f"--proxy-server=http://127.0.0.1:{self.fixture.server_port}"
         )
-        with patch.dict(os.environ, env, clear=True):
-            self.browser = Browser(self.native, self.args.exe, self.profile, self.args.out, restore=False)
+        if self.args.clipboard_ops:
+            self.browser = StationBrowser(self.native, self.args.exe, self.profile, env, self.isolated)
+        else:
+            launch_args = ("--no-address-menu-clipboard",) if self.args.spellcheck_only else ()
+            with patch.dict(os.environ, env, clear=True):
+                self.browser = Browser(
+                    self.native, self.args.exe, self.profile, self.args.out,
+                    restore=False, launch_args=launch_args,
+                )
         try:
             self.frame = self.wait("an owned Astra frame and edit", self.first_frame)
             self.edit = self.control(self.frame, ADDRESS_CONTROL)
             assert_equal(self.class_name(self.edit), "Edit", "Native address control class")
-            if not self.args.search_only:
+            if self.args.clipboard_ops:
                 self.authorize_clipboard()
             self.browser.navigate(self.frame, self.fixture.url("one"))
             self.wait("the initial loopback page", lambda: self.fixture.beacons("one"))
             self.press(ord("L"), VK_CONTROL)
             thread = self.isolated.window_thread(self.browser, self.frame)
             self.wait("address edit focus", lambda: self.isolated.active_edit(thread, self.frame, self.edit))
-            if not self.args.search_only:
+            if self.args.spellcheck_only:
+                self.check_spellcheck()
+                return
+            if self.args.paste_go_only:
+                self.check_paste_and_go()
+                return
+            if self.args.copy_clean_only:
+                self.check_clean_copy_only()
+                return
+            if self.args.clipboard_ops:
                 self.check_clipboard()
                 self.check_paste_and_clean_copy()
             self.check_provider()
@@ -283,15 +628,16 @@ class AddressRun(FeatureRun):
                 self.browser.cleanup()
 
 
-def worker(args, report, search_profile=None):
+def worker(args, report, disposable_profile=None):
     check_desktop()
     isolated = IsolatedWheel()
-    if args.search_only:
-        isolated.require_desktop(isolated.current_thread())
-        profile = Path(search_profile).resolve()
-    else:
+    if args.clipboard_ops:
         require_private_station(isolated)
+        report["isolated_clipboard"] = True
         profile = Path(os.environ[PROFILE_ENV]).resolve()
+    else:
+        isolated.require_desktop(isolated.current_thread())
+        profile = Path(disposable_profile).resolve()
     if not profile.is_dir() or any(profile.iterdir()):
         raise SmokeFailure("The address operations worker requires an empty disposable profile")
     with loopback_fixture() as fixture:
@@ -302,38 +648,48 @@ def worker(args, report, search_profile=None):
         test.run()
 
 
-def launch(args):
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "benchmarks"))
-    from runner import Job, Windows
+def launch_worker(args, startup_desktop, desktop, **extra_env):
+    command = [sys.executable, "-B", str(Path(__file__).resolve()), "--worker",
+               "--exe", str(args.exe), "--out", str(args.out)]
+    if args.spellcheck_only:
+        command.append("--spellcheck-only")
+    if args.paste_go_only:
+        command.append("--paste-go-only")
+    if args.copy_clean_only:
+        command.append("--copy-clean-only")
+    env = {**os.environ, **extra_env, "ASTRA_DIAGNOSTIC_DESKTOP": desktop, "PYTHONUTF8": "1"}
+    with launch_desktop_job(command, env, startup_desktop) as job:
+        status = job_exit_code(job, 35000)
+        if status is None:
+            raise SmokeFailure("The isolated address operations worker exceeded 35 seconds")
+        return status
 
+
+def launch(args):
+    if args.spellcheck_only:
+        return run_on_desktop(lambda desktop: launch_worker(args, desktop, desktop))
     with private_station() as (station, desktop), tempfile.TemporaryDirectory(
         prefix="astra-address-ops-", ignore_cleanup_errors=True
     ) as profile:
-        command = [sys.executable, "-B", str(Path(__file__).resolve()), "--worker",
-                   "--exe", str(args.exe), "--out", str(args.out)]
-        env = {**os.environ, STATION_ENV: station, PROFILE_ENV: profile,
-               "ASTRA_DIAGNOSTIC_DESKTOP": desktop, "PYTHONUTF8": "1"}
-        with Job(Windows(), command, env, desktop=f"{station}\\{desktop}") as job:
-            wait = job.api.wait_handle(job.process.process, 35000)
-            if wait == 258:
-                raise SmokeFailure("The clipboard-isolated address operations worker exceeded 35 seconds")
-            if wait != 0:
-                raise win_error("WaitForSingleObject(address operations worker)")
-            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-            exit_code = bind(kernel, "GetExitCodeProcess", w.BOOL, w.HANDLE, ctypes.POINTER(w.DWORD))
-            status = w.DWORD()
-            if not exit_code(job.process.process, ctypes.byref(status)):
-                raise win_error("GetExitCodeProcess(address operations worker)")
-            return status.value
+        return launch_worker(args, f"{station}\\{desktop}", desktop,
+                             **{STATION_ENV: station, PROFILE_ENV: profile})
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--search-only", action="store_true", help="Check search selection on an isolated desktop without clipboard access")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--search-only", action="store_true", help="Check search selection on an isolated desktop without clipboard access")
+    modes.add_argument("--paste-go-only", action="store_true",
+                       help="Check the native Paste and go menu and shortcut on a private clipboard station")
+    modes.add_argument("--copy-clean-only", action="store_true",
+                       help="Check Page and address draft copy commands on a private clipboard station")
+    modes.add_argument("--spellcheck-only", action="store_true",
+                       help="Check native suggestions on a non-input desktop with an English Windows dictionary")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    args.clipboard_ops = not (args.search_only or args.spellcheck_only)
     args.exe, args.out = args.exe.resolve(), args.out.resolve()
     args.timeout = 6
     if sys.platform != "win32" or not args.exe.is_file() or args.exe.name.lower() != "astra.exe":
@@ -341,7 +697,8 @@ def main():
     result_path = args.out / "results.json"
     if not args.worker:
         args.out.mkdir(parents=True, exist_ok=False)
-    if not args.worker and not args.search_only:
+    needs_desktop = args.spellcheck_only and not os.environ.get("ASTRA_DIAGNOSTIC_DESKTOP")
+    if not args.worker and (args.clipboard_ops or needs_desktop):
         try:
             status = launch(args)
             if result_path.is_file():
@@ -349,17 +706,24 @@ def main():
                 return status
             raise SmokeFailure(f"The worker exited with code {status} without reporting results")
         except (OSError, SmokeFailure, subprocess.SubprocessError) as error:
+            with args.exe.open("rb") as executable:
+                sha256 = hashlib.file_digest(executable, "sha256").hexdigest()
+            report = {"exe": str(args.exe), "sha256": sha256, "status": "failed",
+                      "phase": "worker setup", "failure": str(error)}
+            result_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
             print(f"FAIL  {error}", file=sys.stderr)
             return 1
 
     with args.exe.open("rb") as executable:
         report = {"exe": str(args.exe), "sha256": hashlib.file_digest(executable, "sha256").hexdigest()}
+    if args.spellcheck_only:
+        report["scope"] = "Windows dictionary and native address menu correction/undo on a non-input desktop"
     try:
-        if args.search_only:
-            with tempfile.TemporaryDirectory(prefix="astra-search-", ignore_cleanup_errors=True) as profile:
-                worker(args, report, profile)
-        else:
+        if args.clipboard_ops:
             worker(args, report)
+        else:
+            with tempfile.TemporaryDirectory(prefix="astra-address-proof-", ignore_cleanup_errors=True) as profile:
+                worker(args, report, profile)
         report["status"] = "passed"
     except (OSError, SmokeFailure, subprocess.SubprocessError, KeyError) as error:
         report.update(status="failed", failure=str(error))

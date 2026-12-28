@@ -2,8 +2,10 @@
 
     python -B tests/eme_live.py --exe target/release/astra.exe --out out/eme-live
 
-Uses a disposable profile and an interactive Windows desktop. The fixture
-requests temporary configurations without creating MediaKeys or sessions.
+Uses a disposable profile and an interactive Windows desktop. The loopback
+fixture negotiates the baseline and all reported encrypted streaming profiles.
+A separate Clear Key fixture checks detached MediaKeys initialization. Neither
+fixture opens sessions or requests licenses.
 """
 
 import argparse
@@ -23,6 +25,8 @@ from wizard import disposable_workspace
 
 
 REPORT_TITLE = "Encrypted media capabilities"
+COMPONENT_TITLE = "Encrypted media component check"
+COMPONENT_PICKER = "Check an encrypted media component"
 BASELINES = {
     "widevine": "Widevine",
     "playready": "PlayReady (recommendation)",
@@ -32,6 +36,27 @@ STATUS_TEXT = {
     "accepted": "Configuration accepted",
     "unsupported": "Configuration unavailable",
     "denied": "Access denied",
+}
+ESTIMATE_STATUS_TEXT = {
+    **STATUS_TEXT,
+    "skipped-after-denial": "Skipped after key system access was denied",
+    "absent": "Decoding estimates unavailable",
+    "mse-video-unavailable": "Video type unsupported in Media Source",
+    "mse-audio-unavailable": "Audio type unsupported in Media Source",
+    "unknown": "Unknown",
+}
+ESTIMATE_SECTIONS = {
+    "1080p60 MP4 estimates · Media Source Extensions\n"
+    "H.264 High at 6 Mb/s · Stereo AAC-LC at 128 kb/s · cenc": {
+        "widevine-avc-aac": "Widevine",
+        "playready-avc-aac": "PlayReady",
+    },
+    "4K60 MP4 video estimates · Media Source Extensions · 18 Mb/s": {
+        "widevine-av1": "Widevine · AV1 · cenc",
+        "widevine-hevc": "Widevine · HEVC Main 10 · cenc",
+        "playready-hevc": "PlayReady · HEVC Main 10 · cenc",
+        "playready-hevc-cbcs": "PlayReady · HEVC Main 10 · cbcs",
+    },
 }
 POLICY_TEXT = "This page’s permissions policy blocks encrypted media."
 
@@ -46,45 +71,151 @@ PROBE = b"""(async () => {
     };
     if (result.secure && result.allowed !== false && result.exposed) {
         result.systems = {};
-        const contentType = 'video/mp4; codecs="avc1.42E01E"';
+        result.estimates = {};
+        const baselineType = 'video/mp4; codecs="avc1.42E01E"';
         const systems = {
             widevine: "com.widevine.alpha",
             playready: "com.microsoft.playready.recommendation",
             clearkey: "org.w3.clearkey"
         };
-        await Promise.all(Object.entries(systems).map(async ([name, system]) => {
+
+        const restrictions = {
+            distinctiveIdentifier: "not-allowed",
+            persistentState: "not-allowed",
+            sessionTypes: ["temporary"]
+        };
+        const mp4Video = (codec, width, height, bitrate) => ({
+            contentType: 'video/mp4; codecs="' + codec + '"', width, height, bitrate, framerate: 60
+        });
+        const avc = mp4Video("avc1.64002A", 1920, 1080, 6000000);
+        const av1 = mp4Video("av01.0.13M.08", 3840, 2160, 18000000);
+        const hevc = mp4Video("hvc1.2.4.L153.B0", 3840, 2160, 18000000);
+        const aac = {
+            contentType: 'audio/mp4; codecs="mp4a.40.2"',
+            channels: "2", samplerate: 48000, bitrate: 128000
+        };
+        const profiles = {
+            widevine: [
+                ["widevine-avc-aac", avc, "cenc", aac],
+                ["widevine-av1", av1, "cenc"],
+                ["widevine-hevc", hevc, "cenc"]
+            ],
+            playready: [
+                ["playready-avc-aac", avc, "cenc", aac],
+                ["playready-hevc", hevc, "cenc"],
+                ["playready-hevc-cbcs", hevc, "cbcs"]
+            ],
+            clearkey: []
+        };
+
+        function errorStatus(error) {
+            if (error?.name === "NotSupportedError") return "unsupported";
+            if (["SecurityError", "NotAllowedError"].includes(error?.name)) return "denied";
+            return "unknown";
+        }
+
+        function matchesTracks(selected, expected, scheme) {
+            if (!expected) return (selected?.length ?? 0) === 0;
+            return selected?.length === 1 && selected[0].contentType === expected &&
+                (scheme === undefined || selected[0].encryptionScheme === scheme);
+        }
+
+        function matchesAccess(access, system, videoType, audioType, scheme) {
+            if (access?.keySystem !== system) return false;
+            const selected = access.getConfiguration();
+            return selected.distinctiveIdentifier === "not-allowed" &&
+                selected.persistentState === "not-allowed" &&
+                selected.sessionTypes?.length === 1 && selected.sessionTypes[0] === "temporary" &&
+                selected.initDataTypes?.length === 1 && selected.initDataTypes[0] === "cenc" &&
+                matchesTracks(selected.videoCapabilities, videoType, scheme) &&
+                matchesTracks(selected.audioCapabilities, audioType, scheme);
+        }
+
+        async function baseline(system, initialize) {
             try {
                 const access = await navigator.requestMediaKeySystemAccess(system, [{
-                    distinctiveIdentifier: "not-allowed",
-                    persistentState: "not-allowed",
-                    sessionTypes: ["temporary"],
+                    ...restrictions,
                     initDataTypes: ["cenc"],
-                    videoCapabilities: [{contentType}]
+                    videoCapabilities: [{contentType: baselineType}]
                 }]);
-                const selected = access.getConfiguration();
-                const matched = access.keySystem === system &&
-                    selected.distinctiveIdentifier === "not-allowed" &&
-                    selected.persistentState === "not-allowed" &&
-                    selected.sessionTypes?.length === 1 && selected.sessionTypes[0] === "temporary" &&
-                    selected.initDataTypes?.length === 1 && selected.initDataTypes[0] === "cenc" &&
-                    selected.videoCapabilities?.length === 1 &&
-                    selected.videoCapabilities[0].contentType === contentType &&
-                    (selected.audioCapabilities?.length ?? 0) === 0;
-                result.systems[name] = matched ? "accepted" : "unexpected-configuration";
+                if (!matchesAccess(access, system, baselineType)) return "unexpected-configuration";
+                if (!initialize) return "accepted";
+                try {
+                    return (await access.createMediaKeys()) instanceof MediaKeys
+                        ? "initialized" : "initialization-unknown";
+                } catch (error) {
+                    return error?.name === "QuotaExceededError" ? "quota" : "initialization-" + errorStatus(error);
+                }
             } catch (error) {
-                if (error?.name === "NotSupportedError") result.systems[name] = "unsupported";
-                else if (["SecurityError", "NotAllowedError"].includes(error?.name)) {
-                    result.systems[name] = "denied";
-                } else result.systems[name] = "unknown";
+                return errorStatus(error);
             }
-        }));
+        }
+
+        function rejectsTrack(track) {
+            try {
+                return globalThis.MediaSource?.isTypeSupported?.(track.contentType) === false;
+            } catch {
+                return false;
+            }
+        }
+
+        async function estimate(system, video, scheme, audio, denied) {
+            const capabilities = navigator.mediaCapabilities;
+            if (typeof capabilities?.decodingInfo !== "function") return {status: "absent"};
+            if (rejectsTrack(video)) return {status: "mse-video-unavailable"};
+            if (audio && rejectsTrack(audio)) return {status: "mse-audio-unavailable"};
+            if (denied) return {status: "skipped-after-denial"};
+
+            const configuration = {
+                type: "media-source", video,
+                keySystemConfiguration: {
+                    ...restrictions, keySystem: system, initDataType: "cenc",
+                    video: {encryptionScheme: scheme}
+                }
+            };
+            if (audio) {
+                configuration.audio = audio;
+                configuration.keySystemConfiguration.audio = {encryptionScheme: scheme};
+            }
+            try {
+                const info = await capabilities.decodingInfo(configuration);
+                if (info.supported === false) return {status: "unsupported"};
+                if (info.supported !== true || !matchesAccess(
+                    info.keySystemAccess, system, video.contentType, audio?.contentType, scheme
+                )) return {status: "unknown"};
+                return {
+                    status: "accepted", smooth: info.smooth ?? null,
+                    powerEfficient: info.powerEfficient ?? null
+                };
+            } catch (error) {
+                return {status: errorStatus(error)};
+            }
+        }
+
+        if (location.pathname === "/components") {
+            result.component = await baseline(systems.clearkey, true);
+        } else {
+            await Promise.all(Object.entries(systems).map(async ([name, system]) => {
+                result.systems[name] = await baseline(system, false);
+                let denied = result.systems[name] === "denied";
+                for (const [profile, video, scheme, audio] of profiles[name]) {
+                    const outcome = await estimate(system, video, scheme, audio, denied);
+                    result.estimates[profile] = outcome;
+                    denied ||= outcome.status === "denied";
+                }
+            }));
+        }
     }
     await fetch(location.pathname, {
         method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(result)
     });
 })();"""
 
-TITLES = {"/allowed": "Astra EME allowed fixture", "/blocked": "Astra EME blocked fixture"}
+TITLES = {
+    "/allowed": "Astra EME allowed fixture",
+    "/blocked": "Astra EME blocked fixture",
+    "/components": "Astra EME Clear Key fixture",
+}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -149,7 +280,7 @@ def fixture():
             thread.join()
 
 
-def observe(browser, frame, server, path):
+def observe(browser, frame, server, path, *, component=False):
     url = f"http://127.0.0.1:{server.server_port}{path}"
     title = TITLES[path]
 
@@ -160,14 +291,21 @@ def observe(browser, frame, server, path):
     browser.navigate(frame, url)
     page = browser.wait(f"capability response from {title}", read_page)
     browser.wait(f"native title for {title}", lambda: browser.state(frame) == (f"{title} — Astra", url))
+    return page, read_report(browser, frame, title, component=component)
+
+
+def read_report(browser, frame, page_title, *, component=False):
+    menu_title = COMPONENT_TITLE if component else REPORT_TITLE
     browser.open_media_controls(frame)
-    browser.choose("Control media on a tab", title, single=True)
-    browser.choose("Media controls", f"{REPORT_TITLE}…")
-    dialog = browser.dialog(REPORT_TITLE)
+    browser.choose("Control media on a tab", page_title, single=True)
+    browser.choose("Media controls", f"{menu_title}…")
+    if component:
+        browser.choose(COMPONENT_PICKER, "Clear Key")
+    dialog = browser.dialog("Clear Key component check" if component else REPORT_TITLE)
     text = browser.edit_text(browser.control(dialog, DIALOG_TEXT)).strip()
     browser.post(dialog, WM_CLOSE)
     browser.wait("EME dialog to close", lambda: dialog not in browser.owned_windows())
-    return page, text
+    return text
 
 
 def verify_allowed(page, text):
@@ -182,12 +320,71 @@ def verify_allowed(page, text):
         raise SmokeFailure("The fixture did not return all three EME capability outcomes")
     if "Selected page · Temporary sessions only" not in text or "cannot confirm protected playback" not in text:
         raise SmokeFailure("The native report omitted the EME checks' scope")
-    lines = text.splitlines()
+    normalized = "\n".join(text.splitlines())
+    _, _, after_heading = normalized.partition("Baseline · H.264 in MP4 · CENC initialization data\n")
+    lines = after_heading.partition("\n\n")[0].splitlines()
     for name, label in BASELINES.items():
         outcome = STATUS_TEXT.get(systems[name])
         if outcome is None or f"{label}    {outcome}" not in lines:
             raise SmokeFailure(f"The native report and independent negotiation did not agree for {label}")
     return systems
+
+
+def verify_estimates(estimates, text):
+    profile_names = {name for rows in ESTIMATE_SECTIONS.values() for name in rows}
+    if not isinstance(estimates, dict) or estimates.keys() != profile_names:
+        raise SmokeFailure("The fixture did not return all six encrypted streaming estimates")
+
+    normalized = "\n".join(text.splitlines())
+    for heading, rows in ESTIMATE_SECTIONS.items():
+        expected = []
+        for name, label in rows.items():
+            outcome = estimates[name]
+            if not isinstance(outcome, dict) or not isinstance(outcome.get("status"), str):
+                raise SmokeFailure(f"Invalid loopback estimate for {name}: {outcome!r}")
+            status = ESTIMATE_STATUS_TEXT.get(outcome["status"])
+            if status is None:
+                raise SmokeFailure(f"Unexpected loopback estimate for {name}: {outcome!r}")
+            expected.append(f"{label}    {status}")
+            if outcome["status"] == "accepted":
+                flags = []
+                for field in ("smooth", "powerEfficient"):
+                    value = outcome.get(field)
+                    if field not in outcome or (value is not None and not isinstance(value, bool)):
+                        raise SmokeFailure(f"Invalid {field} estimate for {name}: {outcome!r}")
+                    flags.append({True: "Yes", False: "No", None: "Unknown"}[value])
+                expected.append(f"  Smooth {flags[0]}    Power efficient {flags[1]}")
+
+        _, separator, after_heading = normalized.partition(f"\n\n{heading}\n")
+        actual = after_heading.partition("\n\n")[0].splitlines()
+        if not separator or actual != expected:
+            raise SmokeFailure(
+                f"Encrypted streaming estimates disagreed for {heading.splitlines()[0]!r}. "
+                f"Expected {expected!r}. Read {actual!r}"
+            )
+
+
+def verify_component(page, text):
+    if page.get("secure") is not True or page.get("allowed") is not True:
+        raise SmokeFailure("The Clear Key fixture did not have EME permission")
+    if page.get("exposed") is False:
+        if text != "WebView2 does not expose the EME API on this page.":
+            raise SmokeFailure("The component report disagreed with the unavailable EME API")
+        return
+    outcome = page.get("component")
+    expected = {
+        "initialized": "Component initialization    MediaKeys created",
+        "quota": "Component initialization    Resource limit reached",
+        "initialization-unsupported": "Component initialization    Initialization unavailable",
+        "initialization-denied": "Component initialization    Access denied",
+        "initialization-unknown": "Component initialization    Unknown",
+        "unsupported": "Temporary H.264/MP4 configuration    Configuration unavailable",
+        "denied": "Temporary H.264/MP4 configuration    Access denied",
+    }.get(outcome)
+    if expected is None or expected != text.partition("\n")[0].rstrip("\r"):
+        raise SmokeFailure(f"Clear Key component check disagreed with WebView2's {outcome!r}: {text!r}")
+    if "Protected playback requires a separate test" not in text:
+        raise SmokeFailure("The component check omitted the scope of its result")
 
 
 def verify(args, report):
@@ -199,11 +396,22 @@ def verify(args, report):
             page, text = observe(browser, frame, server, "/allowed")
             report["allowed_report"] = text
             report["baseline"] = verify_allowed(page, text)
+            if report["baseline"] is not None:
+                report["streaming_estimates"] = page.get("estimates")
+                verify_estimates(report["streaming_estimates"], text)
 
             page, text = observe(browser, frame, server, "/blocked")
             report["blocked_report"] = text
             if page.get("secure") is not True or page.get("allowed") is not False or text != POLICY_TEXT:
                 raise SmokeFailure("The native dialog did not report the loopback Permissions-Policy denial")
+            report["blocked_component_report"] = read_report(browser, frame, TITLES["/blocked"], component=True)
+            if report["blocked_component_report"] != POLICY_TEXT:
+                raise SmokeFailure("The component check did not honor the loopback Permissions-Policy denial")
+
+            page, text = observe(browser, frame, server, "/components", component=True)
+            report["clearkey_component"] = page.get("component")
+            report["clearkey_component_report"] = text
+            verify_component(page, text)
         finally:
             browser.cleanup()
 
@@ -231,6 +439,10 @@ def main():
         report["accepted_temporary_configurations"] = accepted
         print("PASS  Native EME capability and policy reports agreed with WebView2")
         print("Accepted temporary configurations: " + (", ".join(accepted) or "none observed"))
+        if "streaming_estimates" in report:
+            print("Compared six encrypted streaming estimates with WebView2")
+        if report["clearkey_component"] == "initialized":
+            print("Clear Key initialized a detached MediaKeys object")
     (args.out / "eme-live-result.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     return int(report["status"] != "passed")
 

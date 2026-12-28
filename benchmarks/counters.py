@@ -169,6 +169,24 @@ def _gpu_utilization(rows: CounterRows | None, pids: set[int]) -> dict[str, Metr
     }
 
 
+def _gpu_3d_utilization(rows: CounterRows | None, pids: set[int]) -> Metric:
+    """Return the busiest valid 3D engine instance among these processes."""
+    if rows is None:
+        return None
+    peak = None
+    for name, percent in rows:
+        match = _GPU_ENGINE_PATTERN.fullmatch(name)
+        if not match or int(match["pid"]) not in pids:
+            continue
+        kind = re.sub(r"[\s_-]+", "", match["kind"].casefold())
+        if not re.fullmatch(r"3d\d*", kind):
+            continue
+        if percent is None or percent > 100:
+            return None
+        peak = percent if peak is None else max(peak, percent)
+    return peak
+
+
 def _sum_complete(values: Iterable[int | None]) -> int | None:
     total = 0
     for value in values:
@@ -263,7 +281,7 @@ class _GpuCounters:
             return rows
         return None
 
-    def sample(self, pids: set[int]) -> dict[str, Metric]:
+    def sample(self, pids: set[int], *, graphics_pids: set[int] | None = None) -> dict[str, Metric]:
         result = dict.fromkeys(
             (
                 _GPU_DEDICATED,
@@ -274,6 +292,8 @@ class _GpuCounters:
             ),
             None,
         )
+        if graphics_pids is not None:
+            result["gpu_3d_percent"] = None
         if not self._query or not self._counters:
             return result
         if self._pdh.PdhCollectQueryData(self._query) != 0:
@@ -287,7 +307,10 @@ class _GpuCounters:
             self._array(_GPU_SHARED), pids
         )
         if self._has_baseline:
-            result.update(_gpu_utilization(self._array(_GPU_ENGINE), pids))
+            rows = self._array(_GPU_ENGINE)
+            result.update(_gpu_utilization(rows, pids))
+            if graphics_pids is not None:
+                result["gpu_3d_percent"] = _gpu_3d_utilization(rows, graphics_pids)
         self._has_baseline = True
         return result
 
@@ -347,10 +370,17 @@ class WindowsMetrics:
         finally:
             self._kernel.CloseHandle(process)
 
-    def sample(self, pids: Iterable[int]) -> dict[str, Metric]:
+    def sample(
+        self, pids: Iterable[int], *, graphics_pids: Iterable[int] | None = None,
+    ) -> dict[str, Metric]:
         """Sample each distinct PID and leave incomplete process-tree totals blank."""
         owned_pids = set(pids)
         memory = [self._process_memory(pid) for pid in sorted(owned_pids)]
+        gpu = (
+            self._gpu.sample(owned_pids)
+            if graphics_pids is None
+            else self._gpu.sample(owned_pids, graphics_pids=owned_pids.intersection(graphics_pids))
+        )
         return {
             "process_count": len(owned_pids),
             "private_ws_bytes": _sum_complete(private_ws for private_ws, _ in memory),
@@ -359,5 +389,5 @@ class WindowsMetrics:
             "private_commit_processes_sampled": sum(commit is not None for _, commit in memory),
             # Process working sets do not identify physical pages shared across PIDs.
             "unique_tree_ws_bytes": None,
-            **self._gpu.sample(owned_pids),
+            **gpu,
         }

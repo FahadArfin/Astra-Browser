@@ -41,6 +41,24 @@ impl Window {
             .find(|tab| tab.id == self.active && tab.workspace == self.workspace)
     }
 
+    /// Find the final tab for a signed number of detents in the current workspace.
+    pub fn cycle_destination(&self, steps: i32) -> Option<u64> {
+        if steps == 0 {
+            return None;
+        }
+        let visible = self.visible();
+        let target = match visible.iter().position(|tab| tab.id == self.active) {
+            Some(index) => {
+                let index = (index as i64 + i64::from(steps)).rem_euclid(visible.len() as i64);
+                visible.get(index as usize)
+            }
+            None if steps == 1 => visible.first(),
+            None if steps == -1 => visible.last(),
+            None => None,
+        };
+        target.map(|tab| tab.id)
+    }
+
     pub fn workspaces(&self) -> BTreeSet<&str> {
         self.tabs
             .iter()
@@ -213,13 +231,7 @@ impl Session {
 
     pub fn cycle(&mut self, wid: u64, forward: bool) -> Option<u64> {
         let window = self.window_mut(wid)?;
-        let visible = window.visible();
-        let id = match visible.iter().position(|tab| tab.id == window.active) {
-            Some(index) if forward => visible[(index + 1) % visible.len()].id,
-            Some(index) => visible[(index + visible.len() - 1) % visible.len()].id,
-            None if forward => visible.first()?.id,
-            None => visible.last()?.id,
-        };
+        let id = window.cycle_destination(if forward { 1 } else { -1 })?;
         window.select_tab(id);
         Some(id)
     }
@@ -996,6 +1008,29 @@ mod tests {
         session.select(first);
         assert_eq!(session.window(wid).unwrap().workspace, "");
         assert_eq!(session.window(wid).unwrap().visible()[0].id, first);
+    }
+
+    #[test]
+    fn consecutive_wheel_packets_use_the_current_workspace_selection() {
+        let mut session = Session::default();
+        let wid = session.new_window("https://first.test/".into());
+        let first = session.window(wid).unwrap().active;
+        let member = session.new_tab(wid, "https://member.test/".into(), true);
+        let middle = session.new_tab(wid, "https://middle.test/".into(), false);
+        let last = session.new_tab(wid, "https://last.test/".into(), false);
+        let hidden = session.new_tab(wid, "https://hidden.test/".into(), false);
+        session.move_to_workspace(hidden, "Other".into());
+        let group = session
+            .create_group(first, "Sources".into(), "#395BD9".into())
+            .unwrap();
+        session.set_group(member, Some(group));
+        session.toggle_group(wid, group);
+
+        for (steps, expected) in [(2, last), (2, middle), (-2, last), (3, last), (1, first)] {
+            let target = session.window(wid).unwrap().cycle_destination(steps);
+            assert_eq!(target, Some(expected));
+            session.select(expected);
+        }
     }
 
     #[test]

@@ -11,3 +11,5 @@ README.md -text whitespace=cr-at-eol
 KNOWN_LIMITATIONS.md -text whitespace=cr-at-eol
 SECURITY.md -text whitespace=cr-at-eol
 extensions/companion/** -text whitespace=cr-at-eol
+# A unified diff retains context prefixes on empty lines.
+benchmarks/d3d12/decoder-only.patch text eol=lf whitespace=-blank-at-eol

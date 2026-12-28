@@ -1,4 +1,4 @@
-# Astra 0.1.16 evaluation limits
+# Astra 0.1.17 evaluation limits
 
 Astra uses WebView2 for normal tabs and its built-in lightweight player. The separate WebRust2 MSE package uses Servo and GStreamer. The optional Gecko launcher uses an installed Firefox. The stock Servo preview is a fourth option. Each has a separate graphics path. Playback quality and availability depend on the provider, stream and device.
 
@@ -6,11 +6,11 @@ Astra can browse the web and recover local workspaces. Keep your primary browser
 
 ## Experimental WebRust2
 
-Astra 0.1.16 pins WebRust2 MSE 0.1.1. The player is a separate download. Keep each version in a fresh folder with its matching runtime. The player can retain compressed samples longer than necessary. Short playback checks cannot establish the memory cost of a long session.
+Astra 0.1.17 pins the optional WebRust2 MSE 0.1.3 release. Install it in a fresh folder with its matching runtime. WebRust2 MSE 0.1.2 fixed excess GStreamer sample retention. Version 0.1.3 adds a compact cache for completed response bodies during focused playback. Active transfers, cache metadata and other player allocations are outside the cache budget. Short playback checks cannot establish the memory cost of a long session. [WebRust2 MSE 0.1.3](https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.3)
 
 Both Servo hosts are experimental and lack a security sandbox. Use public test content only. A Windows job can manage process lifetime but provides no website isolation. Neither Servo host inherits WebView2 permission controls, extensions, logins or profile state. Direct launch starts a separate session. The starting URL is visible to local processes. Normal browser protections do not apply to later requests in Servo. Abnormal termination may leave temporary files.
 
-WebRust2 MSE played short public YouTube and Twitch samples with D3D11 hardware decoding on an RX 9070 XT. It can still use software decoding or transfer frames through system memory on unsupported configurations. No claim is made about protected content, every stream, other GPUs, long sessions, live chat or sign-in. The stock Servo preview lacks MSE. The Gecko launcher depends on a supported Firefox installation.
+Earlier WebRust2 MSE 0.1.0 and 0.1.1 checks played short public YouTube and Twitch samples with D3D11 hardware decoding on an RX 9070 XT. On unsupported configurations the player can use software decoding or transfer frames through system memory. Coverage is limited to the tested streams, hardware and session lengths. Protected content, live chat and sign-in remain outside this evaluation. The stock Servo preview lacks MSE. The Gecko launcher depends on a supported Firefox installation. [Earlier playback measurements](docs/RAM-AND-VIDEO.md)
 
 ## Compact JavaScript
 

@@ -1,4 +1,4 @@
-"""Exercise one WebView2 chat socket across native memory reclaim on Windows.
+"""Exercise one WebView2 chat socket across reclaim and Streaming workspace changes.
 
 python -B tests/chat_connection_live.py --exe target/release/astra.exe
 """
@@ -21,8 +21,11 @@ from websockets.sync.server import serve
 
 from isolated_checks import check_desktop
 from isolated_desktop import run_on_desktop
+from multitask import split_bounds
 from quick_sleep import TaskRows
 from reclaim_guards import runner, task_rows
+from session_layout import SessionWindow
+from streaming_workspace import open_streaming
 from tab_memory import cells
 
 
@@ -43,8 +46,12 @@ function reportVisibility() {
 socket.addEventListener('open', reportVisibility);
 document.addEventListener('visibilitychange', reportVisibility);
 socket.addEventListener('message', event => {
-    document.querySelector('[role=log]').textContent = 'Fixture message ' + event.data;
-    socket.send(JSON.stringify({...visibility(), message: event.data}));
+    const log = document.querySelector('[role=log]');
+    const entry = document.createElement('li');
+    entry.textContent = event.data;
+    log.append(entry);
+    const transcript = Array.from(log.children, item => item.textContent);
+    socket.send(JSON.stringify({...visibility(), message: event.data, transcript}));
 });
 </script>
 """
@@ -74,7 +81,7 @@ class Page(BaseHTTPRequestHandler):
         title = f"{TITLES[page]} {visit}"
         body = f"<!doctype html><meta charset=utf-8><title>{title}</title><h1>{title}</h1>"
         if page == CHAT:
-            body += '<p role="log" aria-live="polite"></p>'
+            body += '<ol role="log" aria-live="polite"></ol>'
             body += CHAT_SCRIPT.replace("SOCKET_URL", json.dumps(fixture.socket_url))
         data = body.encode("utf-8")
         self.send_response(200)
@@ -127,6 +134,7 @@ class Fixture(ThreadingHTTPServer):
                             {
                                 "connection": identity,
                                 "message": data["message"],
+                                "transcript": data["transcript"],
                                 "visibility": self.visibility,
                             }
                         )
@@ -192,15 +200,16 @@ def local_chat():
 
 
 def exercise(job, fixture, reader, report):
-    deadline = job.started + 12
+    deadline = job.started + 16
+    window = SessionWindow(job, fixture, "streaming", report["streaming"])
+    window.deadline = deadline
+    frame = window.frame
 
     def expect(description, condition):
         result = runner.wait_for(condition, deadline - time.perf_counter(), 0.05)
         if not result:
             raise RuntimeError(f"Expected {description}. Fixture: {fixture.snapshot()!r}")
         return result
-
-    frame = expect("an owned Astra window", lambda: job.main_window("Astra"))
 
     def at(page, visit):
         return job.owned_title(frame) == f"{TITLES[page]} {visit} — Astra"
@@ -221,12 +230,18 @@ def exercise(job, fixture, reader, report):
         expect(f"the original socket while chat is {visibility}", ready)
         with fixture.lock:
             connection = fixture.connection
-            message = str(len(fixture.acks) + 1)
+            sequence = len(fixture.acks) + 1
+        message = str(sequence)
         if connection is None:
             raise RuntimeError("The original chat socket closed before message delivery")
         connection.send(message)
 
-        expected_ack = {"connection": 1, "message": message, "visibility": visibility}
+        expected_ack = {
+            "connection": 1,
+            "message": message,
+            "transcript": [str(index) for index in range(1, sequence + 1)],
+            "visibility": visibility,
+        }
 
         def acknowledged():
             acks = fixture.snapshot()["acknowledgments"]
@@ -275,13 +290,45 @@ def exercise(job, fixture, reader, report):
     select(QUIET, visit=2)
     select(CHAT)
     deliver("restored", "visible")
+
+    open_streaming(window)
+    window.choose(
+        "Choose a stream for the left pane",
+        f"Move here   ·   {TITLES[FRONT]} 1   ·   {fixture.origin}",
+    )
+    window.choose(
+        "Choose a page for the right pane",
+        f"Move here   ·   {TITLES[CHAT]} 1   ·   {fixture.origin}",
+    )
+
+    def streaming_panes():
+        if at(FRONT, 1):
+            return split_bounds(job, frame)
+
+    paired = expect("the original pages in split view", streaming_panes)
+    window.evidence["paired_bounds"] = paired
+    deliver("paired", "visible")
+
+    window.switch_workspace("Default")
+    expect(
+        "the Default workspace's quiet control without a split",
+        lambda: at(QUIET, 2) and not split_bounds(job, frame),
+    )
+    deliver("outside_streaming", "hidden")
+
+    open_streaming(window)
+    window.choose("Streaming workspace", "Resume the streaming workspace")
+    expect("the original split view resumed", lambda: streaming_panes() == paired)
+    window.evidence["resumed_bounds"] = paired
+    deliver("resumed_streaming", "visible")
+
     final = fixture.snapshot()
     if (
         final["visits"] != {CHAT: 1, QUIET: 2, FRONT: 1}
         or final["connections"] != 1
         or not final["chat_open"]
         or final["protocol_error"]
-        or len(final["acknowledgments"]) != 4
+        or len(final["acknowledgments"]) != 7
     ):
         raise RuntimeError(f"Unexpected document or socket changes: {final!r}")
 
@@ -328,7 +375,8 @@ def main():
         "status": "failed",
         "action": "Ctrl+Shift+F8",
         "delivery": {},
-        "scope": "A WebView2 loopback chat page and the manual memory reclaim path.",
+        "streaming": {},
+        "scope": "A WebView2 loopback chat across manual reclaim and Streaming workspace changes.",
     }
     try:
         if "ASTRA_DIAGNOSTIC_DESKTOP" in os.environ:
@@ -343,7 +391,7 @@ def main():
     finally:
         report["seconds"] = round(time.perf_counter() - started, 3)
         (args.out / "results.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    print(f"One chat socket survived native reclaim in {report['seconds']:.2f}s")
+    print(f"One chat socket survived reclaim and workspace changes in {report['seconds']:.2f}s")
 
 
 if __name__ == "__main__":

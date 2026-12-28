@@ -1,14 +1,15 @@
-//! Read token properties and Windows mitigation flags for the selected renderer.
+//! Read token properties and Windows mitigation flags for selected WebView2 processes.
 //! Never ask for an identity, privileges, or access to modify the token.
-use super::Process;
+use super::{processes, Process};
 use std::{
     fmt::Write,
     mem::size_of,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     ptr::{addr_of_mut, null_mut},
 };
+use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment;
 use windows_sys::Win32::{
-    Foundation::{CompareObjectHandles, HANDLE, STILL_ACTIVE},
+    Foundation::{CompareObjectHandles, HANDLE, WAIT_TIMEOUT},
     Security::{
         GetTokenInformation, TokenElevation, TokenHasRestrictions, TokenIntegrityLevel,
         TokenIsAppContainer, TokenIsLessPrivilegedAppContainer, TokenIsRestricted,
@@ -24,23 +25,85 @@ use windows_sys::Win32::{
             SECURITY_MANDATORY_UNTRUSTED_RID, SID_REVISION,
         },
         Threading::{
-            GetExitCodeProcess, GetProcessId, GetProcessMitigationPolicy, OpenProcess,
-            OpenProcessToken, ProcessChildProcessPolicy, ProcessControlFlowGuardPolicy,
+            GetProcessId, GetProcessMitigationPolicy, OpenProcess, OpenProcessToken,
+            ProcessChildProcessPolicy, ProcessControlFlowGuardPolicy,
             ProcessExtensionPointDisablePolicy, ProcessImageLoadPolicy,
-            ProcessSystemCallDisablePolicy, PROCESS_MITIGATION_POLICY, PROCESS_QUERY_INFORMATION,
+            ProcessSystemCallDisablePolicy, WaitForSingleObject, PROCESS_MITIGATION_POLICY,
+            PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
         },
     },
 };
 
-pub(super) fn observation(process: &Process) -> Option<String> {
-    let token = renderer_token(process);
-    let query = mitigation_process(process);
-    let job = job_membership(query.as_ref().unwrap_or(process));
-    if token.is_none() && query.is_none() && job.is_none() {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Role {
+    Renderer,
+    Gpu,
+    Utility,
+}
+
+impl Role {
+    pub(super) fn from_label(label: &str) -> Option<Self> {
+        match label {
+            "Renderer" | "Extension renderer" => Some(Self::Renderer),
+            "GPU" => Some(Self::Gpu),
+            "Utility" | "Network service" => Some(Self::Utility),
+            _ => None,
+        }
+    }
+
+    fn runtime_label(self) -> &'static str {
+        match self {
+            Self::Renderer => "Renderer",
+            Self::Gpu => "GPU",
+            Self::Utility => "Utility",
+        }
+    }
+
+    pub(super) fn unavailable(self) -> &'static str {
+        match self {
+            Self::Renderer => "Renderer token information unavailable.",
+            Self::Gpu => "GPU isolation observations unavailable.",
+            Self::Utility => "Utility isolation observations unavailable.",
+        }
+    }
+}
+
+pub(super) fn inspect(
+    env: Option<&ICoreWebView2Environment>,
+    pid: u32,
+    started_at: u64,
+    role: Role,
+) -> Option<String> {
+    // A display subtype does not establish identity or ownership. Require a
+    // matching base role in the current WebView2 environment before opening it.
+    if processes(env).get(&pid)?.description.0 != role.runtime_label() {
         return None;
     }
-    let (mut detail, token_check) =
-        token.unwrap_or_else(|| ("Renderer token unavailable".to_owned(), None));
+    let handle = unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            0,
+            pid,
+        )
+    };
+    if handle.is_null() {
+        return None;
+    }
+    let process = Process(handle);
+    if process.times()?.start != started_at {
+        return None;
+    }
+    let detail = observation(&process, role)?;
+    // A zero-time wait distinguishes termination from a live process even if
+    // its actual exit code is STILL_ACTIVE. Treat wait failure as unavailable.
+    (unsafe { WaitForSingleObject(process.0, 0) } == WAIT_TIMEOUT).then_some(detail)
+}
+
+fn observation(process: &Process, role: Role) -> Option<String> {
+    let name = role.runtime_label();
+    let token = token_observation(process, role);
+    let query = mitigation_process(process);
+    let job = job_membership(query.as_ref().unwrap_or(process));
     let flags = |policy| mitigation_flags(query.as_ref()?, policy);
     let calls = flags(ProcessSystemCallDisablePolicy);
     let child_policy = flags(ProcessChildProcessPolicy);
@@ -59,24 +122,38 @@ pub(super) fn observation(process: &Process) -> Option<String> {
     let remote = restriction(images, 1, 1 << 3);
     let low = restriction(images, 1 << 1, 1 << 4);
     let system32 = enabled(images.map(|bits| bits >> 2));
-    // The renderer can exit during inspection, leaving a readable token
-    // behind. Suppress the snapshot if the process is no longer live.
-    let mut exit = 0;
-    if unsafe { GetExitCodeProcess(process.0, &mut exit) } == 0 || exit != STILL_ACTIVE as u32 {
+    if token.is_none()
+        && job.is_none()
+        && [calls, child_policy, control_flow, extension_points, images]
+            .iter()
+            .all(Option::is_none)
+    {
         return None;
     }
-    let summary = match all_observed([
-        token_check,
-        job,
-        mitigation_check(calls, child_policy, control_flow, extension_points, images),
-    ]) {
-        Some(true) => "observed token, job and mitigation checks met",
-        Some(false) => "review required for one or more observed settings",
-        None => "incomplete because required observations were unavailable",
+    let (mut detail, token_check) =
+        token.unwrap_or_else(|| (format!("{name} token unavailable"), None));
+    let (heading, summary) = if role == Role::Renderer {
+        let check = match all_observed([
+            token_check,
+            job,
+            mitigation_check(calls, child_policy, control_flow, extension_points, images),
+        ]) {
+            Some(true) => "observed token, job and mitigation checks met",
+            Some(false) => "review required for one or more observed settings",
+            None => "incomplete because required observations were unavailable",
+        };
+        ("Renderer isolation check", check)
+    } else {
+        // GPU and utility policies depend on the runtime and service subtype.
+        (
+            "Process isolation observations",
+            "WebView2 selects policies by process role",
+        )
     };
     let job = match job {
         Some(true) => "yes (limits unknown)",
-        Some(false) => "no (review renderer isolation)",
+        Some(false) if role == Role::Renderer => "no (review renderer isolation)",
+        Some(false) => "no",
         None => "unavailable",
     };
     write!(
@@ -86,7 +163,7 @@ pub(super) fn observation(process: &Process) -> Option<String> {
          Control Flow Guard {cfg} · Legacy extension point blocking {extensions}\r\n\
          Executable image blocking · Remote {remote} · Low integrity {low}\r\n\
          Prefer System32 for DLL loading {system32}\r\n\
-         Renderer isolation check · {summary}\r\n\
+         {heading} · {summary}\r\n\
          These observations alone cannot confirm sandbox enforcement."
     )
     .ok()?;
@@ -185,7 +262,7 @@ fn restriction(flags: Option<u32>, block: u32, audit: u32) -> &'static str {
     }
 }
 
-fn renderer_token(process: &Process) -> Option<(String, Option<bool>)> {
+fn token_observation(process: &Process, role: Role) -> Option<(String, Option<bool>)> {
     let mut raw = null_mut();
     if unsafe { OpenProcessToken(process.0, TOKEN_QUERY, &mut raw) } == 0 || raw.is_null() {
         return None;
@@ -205,26 +282,45 @@ fn renderer_token(process: &Process) -> Option<(String, Option<bool>)> {
         value => yes_no(value),
     };
     // TokenHasRestrictions records filtering history, not current sandbox status.
-    let filtered = yes_no(read(TokenHasRestrictions));
+    let filtered = read(TokenHasRestrictions);
     let restricted = read(TokenIsRestricted);
     let elevated = read(TokenElevation);
     let ui_access = read(TokenUIAccess);
     let no_write_up =
         read(TokenMandatoryPolicy).map(|bits| bits & TOKEN_MANDATORY_POLICY_NO_WRITE_UP);
-    // Append mitigations to the same buffer. A renderer can have multiple
-    // concerns at once, including medium integrity without UAC elevation.
+    if rid.is_none()
+        && [
+            container,
+            filtered,
+            restricted,
+            elevated,
+            ui_access,
+            no_write_up,
+        ]
+        .iter()
+        .all(Option::is_none)
+    {
+        return None;
+    }
+    let name = role.runtime_label();
     let mut detail = String::with_capacity(512);
     write!(
         detail,
-        "Renderer token · integrity {level} · AppContainer {container_label}\r\n\
-         Filtered {filtered} · Restricted token {} · \
+        "{name} token · integrity {level} · AppContainer {container_label}\r\n\
+         Filtered {} · Restricted token {} · \
          Elevated {} · UIAccess {} · No-write-up {}",
+        yes_no(filtered),
         yes_no(restricted),
         yes_no(elevated),
         yes_no(ui_access),
         enabled(no_write_up),
     )
     .ok()?;
+    if role != Role::Renderer {
+        return Some((detail, None));
+    }
+    // A renderer can have multiple concerns at once, including medium
+    // integrity without UAC elevation.
     let mut separator = "\r\nReview renderer isolation · ";
     for (observed, concern) in [
         (
@@ -329,6 +425,48 @@ fn integrity_level(rid: i32) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_supported_webview_roles_request_isolation_inspection() {
+        for (label, runtime_role) in [
+            ("Renderer", "Renderer"),
+            ("Extension renderer", "Renderer"),
+            ("GPU", "GPU"),
+            ("Utility", "Utility"),
+            ("Network service", "Utility"),
+        ] {
+            assert_eq!(
+                Role::from_label(label).unwrap().runtime_label(),
+                runtime_role
+            );
+        }
+        for role in [
+            "Browser UI",
+            "Browser",
+            "Sandbox helper",
+            "WebView2",
+            "Plugin",
+        ] {
+            assert_eq!(Role::from_label(role), None);
+        }
+    }
+
+    #[test]
+    fn unsupported_runtime_or_wrong_runtime_kind_cannot_expose_isolation_details() {
+        for role in [Role::Renderer, Role::Gpu, Role::Utility] {
+            let row = super::super::Row {
+                pid: std::process::id(),
+                started_at: Some(1),
+                role: role.runtime_label().into(),
+                detail: "Selected process".into(),
+                ..Default::default()
+            };
+            assert_eq!(
+                row.inspection_detail(None),
+                format!("Selected process\r\n\r\n{}", role.unavailable())
+            );
+        }
+    }
 
     #[test]
     fn incomplete_inspection_never_passes_or_hides_observed_gaps() {

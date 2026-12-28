@@ -47,6 +47,73 @@ impl ExtensionFrames {
         let id = <&[u8; 32]>::try_from(id.as_bytes()).ok()?;
         self.by_id.get(id)
     }
+
+    fn roles<'a>(
+        &self,
+        profile_ids: impl Iterator<Item = &'a str>,
+    ) -> HashMap<u32, ExtensionFrameRole> {
+        let mut matches = HashMap::<u32, (usize, usize)>::new();
+        let mut seen = HashSet::new();
+        for id in profile_ids.filter(|id| seen.insert(*id)) {
+            if let Some(pids) = self.matching_renderers(id) {
+                for (&pid, &count) in pids {
+                    let (origins, frames) = matches.entry(pid).or_default();
+                    *origins += 1;
+                    *frames += count;
+                }
+            }
+        }
+        matches
+            .into_iter()
+            .map(|(pid, (origins, matching))| {
+                let counts = &self.renderers[&pid];
+                let role = if origins > 1 {
+                    ExtensionFrameRole::Shared
+                } else if counts.known > matching {
+                    ExtensionFrameRole::Mixed
+                } else if self.incomplete || counts.unreadable > 0 {
+                    ExtensionFrameRole::Match
+                } else {
+                    ExtensionFrameRole::SingleExtension
+                };
+                (pid, role)
+            })
+            .collect()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExtensionFrameRole {
+    Shared,
+    Mixed,
+    Match,
+    SingleExtension,
+}
+
+impl ExtensionFrameRole {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Shared => "Shared extension frames",
+            Self::Mixed => "Mixed extension frames",
+            Self::Match => "Extension frame match",
+            Self::SingleExtension => "One extension observed",
+        }
+    }
+
+    pub(crate) fn detail(self) -> &'static str {
+        match self {
+            Self::Shared => "Frame addresses in this renderer matched multiple profile extensions.",
+            Self::Mixed => {
+                "This renderer had a profile extension frame and frames with other readable addresses."
+            }
+            Self::Match => {
+                "A profile extension frame matched this renderer. Frame coverage was incomplete."
+            }
+            Self::SingleExtension => {
+                "All captured frame addresses in this renderer matched one profile extension."
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -75,12 +142,11 @@ pub(crate) struct TaskInventory {
 }
 
 impl TaskInventory {
-    pub(crate) fn frame_pids(&self) -> impl Iterator<Item = u32> + '_ {
-        let frames = self.frames.as_ref().ok();
-        self.items
-            .iter()
-            .filter_map(move |item| frames?.matching_renderers(&item.id))
-            .flat_map(|pids| pids.keys().copied())
+    pub(crate) fn frame_roles(&self) -> HashMap<u32, ExtensionFrameRole> {
+        self.frames.as_ref().map_or_else(
+            |_| HashMap::new(),
+            |frames| frames.roles(self.items.iter().map(|item| item.id.as_str())),
+        )
     }
 }
 
@@ -820,8 +886,15 @@ impl Manager {
     fn manage(self: &Rc<Self>, item: &Item) -> bool {
         let name = display(&item.name);
         let id = display(&item.id);
+        let pages = reviewed_pages(item);
+        let popup_needs_review = pages.as_ref().is_some_and(Pages::popup_needs_review);
+        let popup_note = if popup_needs_review {
+            "\n\nReview and reinstall the same unpacked package to reopen its action page after restarting Astra."
+        } else {
+            ""
+        };
         let details = format!(
-            "{name}\n\nExtension ID\n{id}\n\n{}",
+            "{name}\n\nExtension ID\n{id}\n\n{}{popup_note}",
             state_label(item.enabled)
         );
         if item.is_runtime_component() {
@@ -835,7 +908,12 @@ impl Manager {
 
         let password_manager = extensions::is_password_manager_candidate(item);
         let mut choices = vec![
-            "View extension details".into(),
+            if popup_needs_review {
+                "View details · action page needs review"
+            } else {
+                "View extension details"
+            }
+            .into(),
             if item.enabled { "Disable" } else { "Enable…" }.into(),
             if password_manager {
                 "Compare and review a password manager folder…"
@@ -847,7 +925,7 @@ impl Manager {
         ];
         let first_page = choices.len();
         let mut kinds = Vec::with_capacity(2);
-        if let Some(pages) = reviewed_pages(item) {
+        if let Some(pages) = pages {
             for (kind, label) in [
                 (PageKind::Options, "Open extension settings…"),
                 (PageKind::Popup, "Open extension action page…"),
@@ -1148,5 +1226,53 @@ mod task_inventory_tests {
         let report = frame_report(&capture, ID, &|_| None);
         assert!(report.contains("Totals cover the captured matches."));
         assert!(report.contains("PID 42 · Process counters unavailable"));
+        assert_eq!(
+            capture
+                .map(|frames| frames.roles([ID].into_iter()))
+                .unwrap_or_default(),
+            HashMap::from([(42, ExtensionFrameRole::Match)])
+        );
+    }
+
+    #[test]
+    fn renderer_labels_describe_observed_frames_and_require_profile_matches() {
+        let counts = |known, unreadable| FrameCounts { known, unreadable };
+        let frames = ExtensionFrames {
+            by_id: HashMap::from([
+                (
+                    *b"abcdefghijklmnopabcdefghijklmnop",
+                    BTreeMap::from([(1, 2), (2, 1), (3, 1), (4, 1)]),
+                ),
+                (
+                    *b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    BTreeMap::from([(4, 2)]),
+                ),
+                (
+                    *b"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    BTreeMap::from([(5, 1)]),
+                ),
+            ]),
+            renderers: HashMap::from([
+                (1, counts(2, 0)),
+                (2, counts(2, 0)),
+                (3, counts(1, 1)),
+                (4, counts(3, 0)),
+                (5, counts(1, 0)),
+            ]),
+            ..ExtensionFrames::default()
+        };
+        assert_eq!(
+            frames.roles([ID, ID, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"].into_iter()),
+            HashMap::from([
+                (1, ExtensionFrameRole::SingleExtension),
+                (2, ExtensionFrameRole::Mixed),
+                (3, ExtensionFrameRole::Match),
+                (4, ExtensionFrameRole::Shared),
+            ])
+        );
+        assert_eq!(
+            frames.roles([ID].into_iter())[&4],
+            ExtensionFrameRole::Mixed
+        );
     }
 }

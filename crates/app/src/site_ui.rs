@@ -4,6 +4,8 @@ mod cookies;
 mod credentials;
 mod passkeys;
 
+pub(crate) use credentials::show_profile as show_password_managers;
+
 use std::rc::Rc;
 
 use engine::{

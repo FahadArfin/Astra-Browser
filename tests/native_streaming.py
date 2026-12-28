@@ -11,6 +11,8 @@ known blocking overlays, but cannot identify every ad or guarantee content ident
 Use --firefox-diagnostics to record observed Gecko process exit codes.
 Use --d3d11-convert to request the optional Servo conversion sink and
 --require-d3d11-decode to require sustained decoder buffers during playback.
+Use --angle-direct to verify the opt-in ANGLE shared texture path. Use
+--optimize-heap with --lightweight --startup-gc for the post-collection heap experiment.
 --memory takes three Windows memory maps and one Servo heap snapshot. The collection
 can perturb playback and is deliberately omitted from regular benchmarks.
 """
@@ -29,7 +31,7 @@ from site_efficiency import WindowsMetrics, public_url, runner
 from native_streaming_support.firefox_diagnostics import FirefoxDiagnostics
 from native_streaming_support.metrics import sample, summarize
 from native_streaming_support.memory_map import capture_memory_map
-from native_streaming_support.playback import Probe, SUSTAINED_BUFFER_OUTPUT
+from native_streaming_support.playback import Probe, SUSTAINED_BUFFER_OUTPUT, heap_optimization_observed
 from native_streaming_support.provenance import Provenance
 from native_streaming_support.shutdown import close_job
 
@@ -115,7 +117,9 @@ def observe(job, counters, probe, report, diagnostics=None):
 def run(exe, url, desktop, report, firefox_diagnostics=False, lightweight=False):
     profile = runner.disposable_profile()
     try:
-        probe = Probe(profile / "playback.jsonl", report["executable"] == GECKO)
+        angle_direct = report.get("angle_direct_requested", False)
+        optimize_heap = report.get("optimize_heap_requested", False)
+        probe = Probe(profile / "playback.jsonl", report["executable"] == GECKO, angle_direct=angle_direct)
         argv = [str(exe), "--probe", "--muted", "--report", str(probe.path), url]
         if lightweight and not probe.gecko:
             argv.insert(1, "--lightweight")
@@ -123,18 +127,26 @@ def run(exe, url, desktop, report, firefox_diagnostics=False, lightweight=False)
         if report.get("memory_requested") and not probe.gecko:
             argv.insert(1, "--memory")
         child_environment = environment(profile)
+        if report.get("compact_cache") is not None and not probe.gecko:
+            child_environment["WEBRUST2_COMPACT_CACHE"] = "1" if report["compact_cache"] else "0"
+        if report.get("startup_gc") is not None and not probe.gecko:
+            child_environment["WEBRUST2_STARTUP_GC"] = "1" if report["startup_gc"] else "0"
         if report.get("stream_uncached") is not None and not probe.gecko:
             child_environment["WEBRUST2_STREAM_UNCACHED"] = "1" if report["stream_uncached"] else "0"
         if report.get("compact_js") is not None and not probe.gecko:
             child_environment["WEBRUST2_COMPACT_JS"] = "1" if report["compact_js"] else "0"
         if report.get("all_plugins") and not probe.gecko:
             child_environment["WEBRUST2_ALL_PLUGINS"] = "1"
-        if report.get("d3d11_interop_requested") and not probe.gecko:
+        if (report.get("d3d11_interop_requested") or angle_direct) and not probe.gecko:
             child_environment["WEBRUST2_D3D11_INTEROP"] = "1"
         elif not probe.gecko and (report.get("cpu_handoff") or report.get("d3d11_convert_requested")):
             child_environment["WEBRUST2_D3D11_INTEROP"] = "0"
         if report.get("d3d11_convert_requested") and not probe.gecko:
             child_environment["WEBRUST2_D3D11_CONVERT"] = "1"
+        if angle_direct and not probe.gecko:
+            child_environment["WEBRUST2_ANGLE_DIRECT"] = "1"
+        if optimize_heap and not probe.gecko:
+            child_environment["WEBRUST2_OPTIMIZE_HEAP"] = "1"
         with WindowsMetrics() as counters, runner.Job(
             runner.Windows(), argv, child_environment, desktop=desktop,
         ) as job:
@@ -149,6 +161,8 @@ def run(exe, url, desktop, report, firefox_diagnostics=False, lightweight=False)
             report["configuration"] = probe.configuration
         if report.get("memory_requested") and not probe.gecko:
             report["servo_memory"] = probe.memory or {"status": "unavailable"}
+        if not probe.gecko and (optimize_heap or probe.heap_optimization is not None):
+            report["heap_optimization"] = probe.heap_optimization or {"status": "not_observed"}
         report["playback"] = probe.result()
     finally:
         report["temporary_directory_removed"] = runner.remove_profile(profile)
@@ -175,6 +189,20 @@ def assess(report, require_d3d11_decode=False):
         "clean_exit": report["shutdown"]["graceful_exit"] and not report["timeout"],
         "temporary_directory_removed": report["temporary_directory_removed"],
     }
+    if report.get("compact_cache") is not None:
+        checks["compact_cache_setting"] = (
+            report.get("configuration", {}).get("compactCache") is report["compact_cache"]
+        )
+    if report.get("startup_gc") is not None:
+        checks["startup_gc_setting"] = (
+            report.get("configuration", {}).get("startupGc") is report["startup_gc"]
+        )
+        if report.get("memory_requested"):
+            runtimes = (report.get("servo_memory") or {}).get("js_runtime_summary") or {}
+            counts = [row.get("startup_gc_count") for row in runtimes.values()]
+            checks["startup_gc_observed"] = (
+                bool(counts) and None not in counts and bool(sum(counts)) == report["startup_gc"]
+            )
     if report.get("stream_uncached") is not None:
         checks["response_streaming_setting"] = (
             report.get("configuration", {}).get("streamUncached") is report["stream_uncached"]
@@ -186,6 +214,17 @@ def assess(report, require_d3d11_decode=False):
     if report.get("d3d11_interop_requested") and report["executable"] == SERVO:
         native = report["playback"]["native_d3d11"]
         checks["d3d11_interop"] = native["gpu_path"]["status"] == SUSTAINED_BUFFER_OUTPUT
+    if report.get("angle_direct_requested"):
+        native = report["playback"]["native_d3d11"]
+        checks["angle_direct"] = (
+            report.get("configuration", {}).get("angleBuild") is True
+            and native.get("angle_direct", {}).get("status") == SUSTAINED_BUFFER_OUTPUT
+        )
+    if report.get("optimize_heap_requested"):
+        checks["heap_optimization"] = (
+            report.get("startup_gc") is True
+            and heap_optimization_observed(report.get("heap_optimization", {}))
+        )
     requested_js = report.get("compact_js")
     if requested_js is not None:
         checks["compact_js"] = report.get("configuration", {}).get("compactJs") is requested_js
@@ -195,19 +234,26 @@ def assess(report, require_d3d11_decode=False):
 
 def session(exe, url, firefox_diagnostics=False, lightweight=False,
             d3d11_convert=False, require_d3d11_decode=False, memory=False, interop=False,
-            compact_js=None, all_plugins=False, cpu_handoff=False, stream_uncached=None):
+            compact_js=None, all_plugins=False, cpu_handoff=False, stream_uncached=None, startup_gc=None,
+            compact_cache=None, angle_direct=False, optimize_heap=False):
     executable = exe.name.lower()
     report = {
         "started_utc": runner.timestamp(), "executable": executable,
         "timeout": False, "status": "incomplete",
         "memory_requested": memory,
+        "compact_cache": compact_cache if executable == SERVO else None,
+        "startup_gc": startup_gc if lightweight and executable == SERVO else None,
         "stream_uncached": stream_uncached if executable == SERVO else None,
         "compact_js": compact_js if lightweight and executable == SERVO else None,
         "cpu_handoff": cpu_handoff and executable == SERVO,
         "all_plugins": all_plugins and lightweight and executable == SERVO,
         "d3d11_interop_requested": interop and executable == SERVO,
-        "d3d11_convert_requested": d3d11_convert and executable == SERVO,
+        "d3d11_convert_requested": (d3d11_convert or angle_direct) and executable == SERVO,
     }
+    if angle_direct and executable == SERVO:
+        report["angle_direct_requested"] = True
+    if optimize_heap and executable == SERVO:
+        report["optimize_heap_requested"] = True
     try:
         with exe.open("rb") as binary:
             report["sha256"] = runner.hashlib_file(binary)
@@ -255,6 +301,10 @@ def main():
     js = parser.add_mutually_exclusive_group()
     js.add_argument("--compact-js", action="store_true", default=None, help="request baseline JS and WebAssembly")
     js.add_argument("--full-jit", action="store_false", dest="compact_js", help="enable optimizing JS and WebAssembly compilers")
+    parser.add_argument("--compact-cache", action=argparse.BooleanOptionalAction, default=None,
+                        help="require bounded HTTP cache admission or its full-cache control")
+    parser.add_argument("--startup-gc", action=argparse.BooleanOptionalAction, default=None,
+                        help="compare the post-startup shrinking collection in compact Servo playback")
     parser.add_argument("--stream-uncached", action=argparse.BooleanOptionalAction, default=None,
                         help="require the requested Servo setting for forwarding uncached responses")
     parser.add_argument("--all-plugins", action="store_true", help="run with the full media plugin set")
@@ -262,6 +312,14 @@ def main():
     parser.add_argument(
         "--d3d11-interop", action="store_true",
         help="request D3D11 GPU presentation in Servo and require active hardware counters without readbacks",
+    )
+    parser.add_argument(
+        "--angle-direct", action="store_true",
+        help="require sustained direct ANGLE texture unlocks without local copies or fallbacks",
+    )
+    parser.add_argument(
+        "--optimize-heap", action="store_true",
+        help="require a Windows default heap optimization after eligible playback with --startup-gc",
     )
     parser.add_argument(
         "--d3d11-convert", action="store_true",
@@ -277,12 +335,23 @@ def main():
     args = parser.parse_args()
     if args.cpu_handoff and args.d3d11_interop:
         parser.error("choose either --cpu-handoff or --d3d11-interop")
+    if args.cpu_handoff and args.angle_direct:
+        parser.error("choose either --cpu-handoff or --angle-direct")
     if (args.compact_js is not None or args.all_plugins) and not args.lightweight:
         parser.error("--compact-js, --full-jit and --all-plugins apply to --lightweight")
+    if args.startup_gc is not None and (not args.lightweight or args.compact_js is False):
+        parser.error("--[no-]startup-gc requires --lightweight and compact JavaScript")
+    if args.optimize_heap and args.startup_gc is not True:
+        parser.error("--optimize-heap requires --startup-gc")
     if all(p.name.lower() != SERVO for p in args.exe):
+        if args.compact_cache is not None:
+            parser.error("--[no-]compact-cache requires the Servo host")
         if args.stream_uncached is not None:
             parser.error("--[no-]stream-uncached requires the Servo host")
-        for option in ("cpu_handoff", "lightweight", "compact_js", "all_plugins", "d3d11_convert", "require_d3d11_decode", "d3d11_interop"):
+        for option in (
+            "cpu_handoff", "lightweight", "compact_js", "all_plugins", "d3d11_convert",
+            "require_d3d11_decode", "d3d11_interop", "angle_direct", "optimize_heap",
+        ):
             if getattr(args, option) or (option == "compact_js" and args.compact_js is not None):
                 parser.error(f"--{option.replace('_', '-')} requires the Servo host")
     engines = [path.resolve() for path in args.exe]
@@ -299,6 +368,8 @@ def main():
             exe, args.url, args.firefox_diagnostics, args.lightweight,
             compact_js=args.compact_js, all_plugins=args.all_plugins, cpu_handoff=args.cpu_handoff,
             memory=args.memory, interop=args.d3d11_interop, stream_uncached=args.stream_uncached,
+            startup_gc=args.startup_gc, compact_cache=args.compact_cache,
+            angle_direct=args.angle_direct, optimize_heap=args.optimize_heap,
             d3d11_convert=args.d3d11_convert or args.d3d11_interop,
             require_d3d11_decode=args.require_d3d11_decode or args.d3d11_interop,
         )

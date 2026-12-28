@@ -61,9 +61,9 @@ impl Watch {
         true
     }
 
-    fn observe_local_versions(&self, running: Option<&str>, installed: Option<&str>) {
+    fn observe_local_versions(&self, running: Option<&str>, installed: Option<&str>) -> bool {
         let Some((current, next)) = running.zip(installed) else {
-            return;
+            return false;
         };
         let mut order = 0;
         let compared = unsafe {
@@ -71,9 +71,11 @@ impl Watch {
         };
         // Keep the last confirmed comparison if the loader cannot compare the
         // versions. A later successful About check may revise this result.
-        if compared.is_ok() {
-            self.local_pending.set(Some(order < 0));
+        if compared.is_err() {
+            return false;
         }
+        self.local_pending.set(Some(order < 0));
+        true
     }
 
     fn restart_pending(&self) -> bool {
@@ -105,9 +107,26 @@ impl Environment {
 
 pub struct Report {
     pub running: Option<String>,
-    pub installed: Option<String>,
+    pub installed: InstalledVersion,
+    /// Whether this request compared both local versions successfully.
+    pub compared: bool,
     pub restart: bool,
     pub listening: bool,
+}
+
+pub enum InstalledVersion {
+    Available(String),
+    Unavailable,
+    SkippedByOverride,
+}
+
+impl InstalledVersion {
+    fn as_deref(&self) -> Option<&str> {
+        match self {
+            Self::Available(version) => Some(version),
+            Self::Unavailable | Self::SkippedByOverride => None,
+        }
+    }
 }
 
 fn read_version(read: impl FnOnce(&mut PWSTR) -> Result<()>) -> Option<String> {
@@ -122,7 +141,7 @@ fn read_version(read: impl FnOnce(&mut PWSTR) -> Result<()>) -> Option<String> {
     unsafe { version.to_string().ok() }.filter(|value| !value.is_empty())
 }
 
-fn installed_version() -> Option<String> {
+fn installed_version() -> InstalledVersion {
     // About can run before launch validation. The loader also honors these
     // inherited overrides during a version query, including executable paths.
     if [
@@ -132,7 +151,7 @@ fn installed_version() -> Option<String> {
     .into_iter()
     .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
     {
-        return None;
+        return InstalledVersion::SkippedByOverride;
     }
     // Match initialize's stable channel, with no explicit browser folder.
     read_version(|version| unsafe {
@@ -141,6 +160,7 @@ fn installed_version() -> Option<String> {
         let options: ICoreWebView2EnvironmentOptions = options.into();
         GetAvailableCoreWebView2BrowserVersionStringWithOptions(PCWSTR::null(), &options, version)
     })
+    .map_or(InstalledVersion::Unavailable, InstalledVersion::Available)
 }
 
 fn running_version(environment: &Environment) -> Option<String> {
@@ -155,13 +175,14 @@ pub fn report(environment: Option<&Environment>) -> Report {
         running_version(env)
     });
     let installed = installed_version();
-    if let Some(env) = environment {
+    let compared = environment.is_some_and(|env| {
         env.updates
-            .observe_local_versions(running.as_deref(), installed.as_deref());
-    }
+            .observe_local_versions(running.as_deref(), installed.as_deref())
+    });
     Report {
         running,
         installed,
+        compared,
         restart: environment.is_some_and(|env| env.updates.restart_pending()),
         listening: environment.is_some_and(|env| env.updates.token.is_some()),
     }

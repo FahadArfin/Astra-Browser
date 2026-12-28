@@ -1,15 +1,18 @@
 //! Explicit, per-tab Encrypted Media Extensions diagnostics. The selected
 //! top-level document and WebView2 determine which configurations are allowed.
 
-use crate::gpu_capabilities::{inspect_isolated, Probe};
+use crate::{
+    gpu_capabilities::{inspect_isolated, Probe},
+    DocumentStamp,
+};
 use serde_json::Value;
 use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2;
 
 const FAILED: &str = "WebView2 could not check encrypted media on the selected page.";
 
 // Keep the inputs fixed and the results in the on-demand browser dialog.
-// No MediaKeys, media elements, sessions or license requests are created.
-const PROBE: &str = r#"(async () => {
+// Only the separate component check creates a detached MediaKeys object.
+const PROBE: &str = r#"(async (component) => {
     if (!isSecureContext) return {state: "insecure"};
     const policy = document.permissionsPolicy ?? document.featurePolicy;
     if (policy?.allowsFeature?.("encrypted-media") === false) return {state: "policy"};
@@ -103,14 +106,18 @@ const PROBE: &str = r#"(async () => {
         }
     }
 
+    async function baselineAccess(system) {
+        const access = await navigator.requestMediaKeySystemAccess(system, [{
+            ...restrictions,
+            initDataTypes: ["cenc"],
+            videoCapabilities: [{contentType: baselineVideo}]
+        }]);
+        return wasSelected(access, system, baselineVideo) ? access : null;
+    }
+
     async function baseline(system) {
         try {
-            const access = await navigator.requestMediaKeySystemAccess(system, [{
-                ...restrictions,
-                initDataTypes: ["cenc"],
-                videoCapabilities: [{contentType: baselineVideo}]
-            }]);
-            return wasSelected(access, system, baselineVideo) ? "accepted" : "unknown";
+            return await baselineAccess(system) ? "accepted" : "unknown";
         } catch (error) {
             return status(error);
         }
@@ -148,8 +155,7 @@ const PROBE: &str = r#"(async () => {
         }
     }
 
-    // Allow one native capability request per key system. Stop scheduling
-    // queued profiles at the deadline because the browser APIs cannot abort.
+    const deadline = performance.now() + 3000;
     let expired = false;
     let timer;
     const timeout = new Promise(resolve => {
@@ -158,6 +164,56 @@ const PROBE: &str = r#"(async () => {
             resolve();
         }, 3000);
     });
+
+    if (component !== null) {
+        const componentResult = {state: "component", stage: "configuration", status: "timeout"};
+        const activeMedia = () => {
+            for (const tag of ["video", "audio"]) {
+                const elements = document.getElementsByTagName(tag);
+                for (let i = 0; i < elements.length; i++) {
+                    if (!elements[i].paused && !elements[i].ended) return true;
+                }
+            }
+            return false;
+        };
+        const check = async () => {
+            try {
+                if (activeMedia()) {
+                    componentResult.status = "deferred";
+                    return;
+                }
+                if (performance.now() >= deadline) return;
+                const access = await baselineAccess(systems[component]);
+                if (expired || performance.now() >= deadline) return;
+                if (!access) {
+                    componentResult.status = "unknown";
+                    return;
+                }
+                if (activeMedia()) {
+                    componentResult.status = "deferred";
+                    return;
+                }
+                if (performance.now() >= deadline) return;
+                componentResult.stage = "initialization";
+                // Drop the detached result immediately. Never attach it or create a session.
+                const initialized = (await access.createMediaKeys()) instanceof MediaKeys;
+                if (!expired && performance.now() < deadline) {
+                    componentResult.status = initialized ? "initialized" : "unknown";
+                }
+            } catch (error) {
+                if (!expired && performance.now() < deadline) {
+                    componentResult.status = componentResult.stage === "initialization" &&
+                        error?.name === "QuotaExceededError" ? "quota" : status(error);
+                }
+            }
+        };
+        await Promise.race([check(), timeout]);
+        clearTimeout(timer);
+        return componentResult;
+    }
+
+    // Allow one native capability request per key system. Stop scheduling
+    // queued profiles at the deadline because the browser APIs cannot abort.
     const checks = Object.entries(systems).map(async ([name, system]) => {
         for (const [key, video, , audio] of profiles[name]) {
             streaming[key] = {status: initialEstimateStatus(video, audio)};
@@ -185,7 +241,14 @@ const PROBE: &str = r#"(async () => {
     await Promise.race([Promise.all(checks), timeout]);
     clearTimeout(timer);
     return {...results, streaming};
-})()"#;
+})"#;
+
+#[derive(Clone, Copy)]
+pub enum Component {
+    Widevine,
+    PlayReady,
+    ClearKey,
+}
 
 fn configuration_status(value: &Value) -> &'static str {
     match value.as_str() {
@@ -225,18 +288,25 @@ fn append_estimates(text: &mut String, streaming: &Value, rows: &[(&str, &str)])
     }
 }
 
-fn report(reply: &Value) -> String {
+fn checked_result(reply: &Value) -> Result<&Value, &'static str> {
     if reply.get("exceptionDetails").is_some() {
-        return FAILED.into();
+        return Err(FAILED);
     }
     let result = &reply["result"]["value"];
     match result["state"].as_str() {
-        Some("insecure") => return "Encrypted media requires a secure page. Try HTTPS.".into(),
-        Some("policy") => return "This page’s permissions policy blocks encrypted media.".into(),
-        Some("absent") => return "WebView2 does not expose the EME API on this page.".into(),
-        Some("checked") => {}
-        _ => return FAILED.into(),
+        Some("insecure") => Err("Encrypted media requires a secure page. Try HTTPS."),
+        Some("policy") => Err("This page’s permissions policy blocks encrypted media."),
+        Some("absent") => Err("WebView2 does not expose the EME API on this page."),
+        _ => Ok(result),
     }
+}
+
+fn report(reply: &Value) -> String {
+    let result = match checked_result(reply) {
+        Ok(result) if result["state"].as_str() == Some("checked") => result,
+        Ok(_) => return FAILED.into(),
+        Err(message) => return message.into(),
+    };
     let mut text = String::from(
         "Selected page · Temporary sessions only\n\
          Persistent state and distinctive identifiers are disallowed for all checks.\n\n\
@@ -282,13 +352,68 @@ fn report(reply: &Value) -> String {
     text
 }
 
+fn component_report(reply: &Value) -> String {
+    let result = match checked_result(reply) {
+        Ok(result) if result["state"].as_str() == Some("component") => result,
+        Ok(_) => return FAILED.into(),
+        Err(message) => return message.into(),
+    };
+    let stage = match result["stage"].as_str() {
+        Some("configuration") => "Temporary H.264/MP4 configuration",
+        Some("initialization") => "Component initialization",
+        _ => return FAILED.into(),
+    };
+    let status = match (result["stage"].as_str(), result["status"].as_str()) {
+        (Some("configuration"), Some("deferred")) => {
+            return "Pause playback on the selected page to check this component.".into();
+        }
+        (Some("initialization"), Some("initialized")) => "MediaKeys created",
+        (Some("initialization"), Some("quota")) => "Resource limit reached",
+        (Some("initialization"), Some("unsupported")) => "Initialization unavailable",
+        _ => configuration_status(&result["status"]),
+    };
+    format!(
+        "{stage}    {status}\n\n\
+         This check allows only temporary sessions and disallows persistent state and distinctive \
+         identifiers. It starts no sessions and requests no licenses. Protected playback requires \
+         a separate test."
+    )
+}
+
+/// Test one component on demand without starting playback or opening a session.
+pub fn inspect_component(
+    core: &ICoreWebView2,
+    document: DocumentStamp,
+    component: Component,
+    cb: impl FnOnce(String) + 'static,
+) {
+    let system = match component {
+        Component::Widevine => "widevine",
+        Component::PlayReady => "playready",
+        Component::ClearKey => "clearkey",
+    };
+    inspect_isolated(
+        core,
+        Probe {
+            world: "AstraEncryptedMediaCheck",
+            expression: format!(r#"{PROBE}("{system}")"#).into(),
+            document: Some(document),
+            report: component_report,
+            failed: FAILED,
+            timeout: "The WebView2 encrypted media component check timed out.",
+        },
+        cb,
+    );
+}
+
 /// Run only on demand on the tab's WebView2 STA.
 pub fn inspect(core: &ICoreWebView2, cb: impl FnOnce(String) + 'static) {
     inspect_isolated(
         core,
         Probe {
             world: "AstraEncryptedMediaCheck",
-            expression: PROBE,
+            expression: format!("{PROBE}(null)").into(),
+            document: None,
             report,
             failed: FAILED,
             timeout: "The WebView2 encrypted media check timed out.",
@@ -325,6 +450,28 @@ mod tests {
                 "exceptionDetails": {}, "result": {"value": {"state": "checked"}}
             })),
             FAILED
+        );
+    }
+
+    #[test]
+    fn component_report_distinguishes_initialization_from_configuration() {
+        let reply = |stage, status| {
+            json!({"result": {"value": {
+                "state": "component", "stage": stage, "status": status
+            }}})
+        };
+        let initialized = component_report(&reply("initialization", "initialized"));
+        assert!(initialized.contains("Component initialization    MediaKeys created"));
+        assert!(initialized.contains("Protected playback requires a separate test"));
+        assert!(
+            !component_report(&reply("configuration", "initialized")).contains("MediaKeys created")
+        );
+        assert!(
+            component_report(&reply("initialization", "quota")).contains("Resource limit reached")
+        );
+        assert!(component_report(&reply("configuration", "deferred")).contains("Pause playback"));
+        assert!(
+            !component_report(&reply("initialization", "private error")).contains("private error")
         );
     }
 }

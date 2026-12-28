@@ -53,6 +53,7 @@ fn live_windows_overlay_capabilities() -> windows::core::Result<()> {
             }
             attached += 1;
             let mut report = String::new();
+            let device_was_initialized = probe.device.get().is_some();
             probe.append(
                 &output,
                 Some(&extended),
@@ -60,55 +61,93 @@ fn live_windows_overlay_capabilities() -> windows::core::Result<()> {
                 &mut report,
             );
             println!("Adapter {index}, output {output_index}{report}");
-            if !unsafe { extended.SupportsOverlays() }.as_bool() {
-                assert!(report.contains("Overlay support no"));
+            let limits = planes::limits(adapter_desc.AdapterLuid, &desc.DeviceName);
+            if let Some(limits) = limits {
+                let mut expected = String::new();
+                limits.append(&mut expected);
+                assert!(report.contains(&expected));
+            } else {
+                assert!(report.contains("Desktop source plane limits unavailable"));
+            }
+            let primary_support = unsafe { extended.SupportsOverlays() }.as_bool();
+            let support = if primary_support { "yes" } else { "no" };
+            assert!(report.contains(&format!("DXGI primary-adapter overlay check • {support}")));
+            if let Some(reason) = planes::format_probe_skip(limits, primary_support) {
+                assert!(report.contains(&format!("Format probes skipped • {reason}")));
+                assert_eq!(probe.device.get().is_some(), device_was_initialized);
                 continue;
             }
-            assert!(report.contains("Overlay support yes"));
-            if report.contains("Format probes skipped") || report.contains("NV12 • skipped") {
-                println!("No YUV planes reported for this output");
-                continue;
-            }
+            assert!(!report.contains("Format probes skipped"));
             let device = &probe
                 .device
                 .get()
                 .and_then(Option::as_ref)
                 .expect("the overlay probe must obtain a hardware D3D11 device")
                 .interface;
-            for (name, format, label, space) in [
+            for (name, family, format, label, space) in [
                 (
                     "NV12",
+                    Yuv,
                     DXGI_FORMAT_NV12,
                     "SDR BT.709 limited",
                     DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
                 ),
                 (
                     "NV12",
+                    Yuv,
                     DXGI_FORMAT_NV12,
                     "SDR BT.601 limited",
                     DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601,
                 ),
                 (
                     "P010",
+                    Yuv,
                     DXGI_FORMAT_P010,
                     "PQ BT.2020 left",
                     DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020,
                 ),
                 (
                     "P010",
+                    Yuv,
                     DXGI_FORMAT_P010,
                     "PQ BT.2020 top-left",
                     DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_TOPLEFT_P2020,
                 ),
+                (
+                    "YUY2",
+                    Yuv,
+                    DXGI_FORMAT_YUY2,
+                    "SDR BT.709 limited",
+                    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+                ),
+                (
+                    "BGRA8",
+                    Rgb,
+                    DXGI_FORMAT_B8G8R8A8_UNORM,
+                    "SDR BT.709",
+                    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+                ),
+                (
+                    "RGB10A2",
+                    Rgb,
+                    DXGI_FORMAT_R10G10B10A2_UNORM,
+                    "PQ BT.2020",
+                    DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+                ),
             ] {
-                let next = if name == "NV12" { "P010" } else { "YUY2" };
-                let row = report
+                let remaining = report
                     .split_once(&format!("\r\n      {name} • "))
                     .expect("format row")
-                    .1
-                    .split_once(&format!("\r\n      {next} • "))
-                    .expect("following row")
-                    .0;
+                    .1;
+                let end = remaining
+                    .match_indices("\r\n      ")
+                    .find(|(start, marker)| !remaining[start + marker.len()..].starts_with("  "))
+                    .map_or(remaining.len(), |(start, _)| start);
+                let row = &remaining[..end];
+                if !family.allows_probe(limits) {
+                    assert!(row.starts_with("skipped"));
+                    continue;
+                }
                 let modes = match unsafe { extended.CheckOverlaySupport(format, device) } {
                     Ok(modes) => modes,
                     Err(error) => {

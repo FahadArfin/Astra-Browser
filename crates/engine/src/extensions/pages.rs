@@ -17,6 +17,7 @@ pub enum PageKind {
 pub struct Pages {
     options: Option<PackagePage>,
     popup: Option<PackagePage>,
+    popup_needs_review: bool,
 }
 
 impl Pages {
@@ -29,16 +30,36 @@ impl Pages {
             .action
             .as_ref()
             .and_then(|action| action.default_popup.as_deref())
-            .and_then(PackagePage::parse);
-        Self { options, popup }
+            .and_then(PackagePage::parse_popup);
+        Self {
+            options,
+            popup,
+            popup_needs_review: false,
+        }
     }
 
-    /// Treat profile storage as untrusted, just like the original manifest.
+    /// Treat profile storage as untrusted. A popup hash route needs a fresh
+    /// manifest review because the route can select a different in-page action.
     pub fn restore([options, popup]: &[Option<String>; 2]) -> Self {
+        let declaration = popup.as_deref();
+        let popup = declaration.and_then(PackagePage::parse);
+        let popup_needs_review =
+            popup.is_none() && declaration.and_then(PackagePage::parse_popup).is_some();
         Self {
             options: options.as_deref().and_then(PackagePage::parse),
-            popup: popup.as_deref().and_then(PackagePage::parse),
+            popup,
+            popup_needs_review,
         }
+    }
+
+    /// A saved action route can be displayed as needing review, but cannot open.
+    pub fn popup_needs_review(&self) -> bool {
+        self.popup_needs_review
+    }
+
+    /// For inspecting a fresh package. Never use a stored hash route as approval.
+    pub fn supports_popup_declaration(path: &str) -> bool {
+        PackagePage::parse_popup(path).is_some()
     }
 
     pub fn paths(&self) -> [Option<String>; 2] {
@@ -75,6 +96,33 @@ struct PackagePage(String);
 
 impl PackagePage {
     fn parse(path: &str) -> Option<Self> {
+        Self::validate_document(path)?;
+        Some(Self(path.to_owned()))
+    }
+
+    fn parse_popup(path: &str) -> Option<Self> {
+        let Some((document, route)) = path.split_once("#/") else {
+            return Self::parse(path);
+        };
+        // A hash route stays in the reviewed HTML document. Use only literal
+        // URL characters so WebView2 can compare the exact approved address.
+        if path.len() > MAX_PATH_BYTES
+            || !route
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphanumeric)
+            || !route.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric()
+                    || matches!(byte, b'-' | b'_' | b'/' | b'?' | b'&' | b'=')
+            })
+        {
+            return None;
+        }
+        Self::validate_document(document)?;
+        Some(Self(path.to_owned()))
+    }
+
+    fn validate_document(path: &str) -> Option<()> {
         if path.len() > MAX_PATH_BYTES || path.contains("__MSG_") {
             return None;
         }
@@ -91,7 +139,7 @@ impl PackagePage {
         if parts.clone().count() >= MAX_PATH_PARTS || !parts.all(package_path_part) {
             return None;
         }
-        Some(Self(path.to_owned()))
+        Some(())
     }
 }
 
@@ -164,6 +212,41 @@ mod tests {
             pages.extension_url(ID, PageKind::Popup),
             Some(format!("chrome-extension://{ID}/toolbar/menu-main.htm"))
         );
+    }
+
+    #[test]
+    fn opens_the_reviewed_seventv_popup_route_in_its_package_document() {
+        let popup = "index.html#/popup?noheader=1";
+        let pages = reviewed_pages(json!({
+            "action": { "default_popup": popup },
+            "options_ui": { "page": popup }
+        }));
+        assert_eq!(
+            pages.extension_url(ID, PageKind::Popup),
+            Some(format!("chrome-extension://{ID}/{popup}"))
+        );
+        assert!(!pages.has(PageKind::Options));
+        assert!(!pages.popup_needs_review());
+        let restored = Pages::restore(&pages.paths());
+        assert!(!restored.has(PageKind::Popup));
+        assert!(restored.popup_needs_review());
+
+        for popup in [
+            "../index.html#/popup",
+            "ui/%2findex.html#/popup",
+            "index.html?other=1#/popup",
+            "index.html#//example.com",
+            "index.html#/popup#next",
+            "index.html#/popup?next=https://example.com",
+            "index.html#/popup?next=%2f",
+            "index.html#/popup\n",
+            "index.html#/",
+        ] {
+            let pages = reviewed_pages(json!({"action": {"default_popup": popup}}));
+            assert!(!pages.has(PageKind::Popup), "{popup:?}");
+            let stored = [None, Some(popup.into())];
+            assert!(!Pages::restore(&stored).popup_needs_review(), "{popup:?}");
+        }
     }
 
     #[test]

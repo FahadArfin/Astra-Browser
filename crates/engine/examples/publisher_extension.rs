@@ -1,8 +1,12 @@
 //! Review a staged publisher package or opt in to a disposable WebView2 check.
-//! cargo run -p engine --release --example publisher_extension -- <absolute folder> <manifest SHA-256> [--install-reviewed [--verify-content]]
+//! cargo run -p engine --release --example publisher_extension -- <absolute folder> <manifest SHA-256> [--install-reviewed [--verify-content | --verify-sponsorblock-options]]
 
 #[path = "publisher_extension/content.rs"]
 mod content;
+#[path = "publisher_extension/permission_review_619.rs"]
+mod permission_review_619;
+#[path = "publisher_extension/sponsorblock_options_l564.rs"]
+mod sponsorblock_options;
 
 use content::{Probe, Visit};
 use engine::{extensions, Event, SendEvent, View};
@@ -46,17 +50,48 @@ use windows_sys::Win32::{
 };
 
 const USAGE: &str =
-    "Usage: publisher_extension <absolute folder> <manifest SHA-256> [--install-reviewed [--verify-content]]";
+    "Usage: publisher_extension <absolute folder> <manifest SHA-256> [--install-reviewed [--verify-content | --verify-sponsorblock-options]]";
 const PROFILE_PREFIX: &str = "astra-publisher-extension-";
 const PROXY_ENV: &str = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS";
 const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
-const PARENT_TIMEOUT: Duration = Duration::from_millis(7_250);
-const WORKER_TIMEOUT: Duration = Duration::from_millis(6_800);
-const PAGE_TIMEOUT: Duration = Duration::from_millis(1_400);
+const PARENT_TIMEOUT: Duration = Duration::from_millis(13_000);
+const WORKER_TIMEOUT: Duration = Duration::from_millis(12_400);
+const PAGE_TIMEOUT: Duration = Duration::from_millis(3_100);
 const WORKER_START: [u8; 1] = [1];
 const PROXY_RESPONSE: &[u8] =
     b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 type Completion<T> = Box<dyn FnOnce(Result<T, String>)>;
+
+#[derive(Clone, Copy)]
+enum Verification {
+    Content(Probe),
+    SponsorBlockOptions,
+}
+
+impl Verification {
+    fn flag(self) -> &'static str {
+        match self {
+            Self::Content(_) => "--verify-content",
+            Self::SponsorBlockOptions => "--verify-sponsorblock-options",
+        }
+    }
+
+    fn content_probe(self) -> Option<Probe> {
+        match self {
+            Self::Content(probe) => Some(probe),
+            Self::SponsorBlockOptions => None,
+        }
+    }
+
+    fn deadline(mode: Option<Self>, start: Instant, budget: Duration) -> Instant {
+        // RES adds a second options controller and two fresh documents.
+        if matches!(mode, Some(Self::Content(Probe::RedditEnhancementSuite))) {
+            start + budget + Duration::from_secs(6)
+        } else {
+            start + budget
+        }
+    }
+}
 
 struct Approved {
     manifest: Value,
@@ -149,7 +184,13 @@ impl Approved {
             }).collect::<Vec<_>>(),
             "pages": {
                 "options": show_page(self.options()),
-                "popup": show_page(self.popup()),
+                "popup": self.popup().and_then(Value::as_str).map(|popup| {
+                    if extensions::Pages::supports_popup_declaration(popup) {
+                        popup
+                    } else {
+                        "<unsupported declaration>"
+                    }
+                }),
                 "side_panel": show_page(manifest["side_panel"].get("default_path")),
             },
             "flags": {
@@ -253,7 +294,7 @@ fn run() -> Result<(), String> {
                 && install == "--install-reviewed" =>
         {
             let (folder, expected) = arguments(folder, expected)?;
-            let probe = content_option(options, expected)?;
+            let verification = verification_option(options, expected)?;
             let port = port
                 .to_str()
                 .and_then(|port| port.parse::<u16>().ok())
@@ -264,8 +305,8 @@ fn run() -> Result<(), String> {
                 &folder,
                 expected,
                 port,
-                probe,
-                start + WORKER_TIMEOUT,
+                verification,
+                Verification::deadline(verification, start, WORKER_TIMEOUT),
             )
         }
         [folder, expected] => {
@@ -276,18 +317,29 @@ fn run() -> Result<(), String> {
         [folder, expected, flag, options @ ..] if flag == "--install-reviewed" => {
             let (folder, expected) = arguments(folder, expected)?;
             let approved = Approved::open(&folder, expected)?;
-            let probe = content_option(options, &approved.digest)?;
+            let verification = verification_option(options, &approved.digest)?;
             approved.describe();
-            launch_worker(&folder, &approved.digest, probe, start + PARENT_TIMEOUT)
+            launch_worker(
+                &folder,
+                &approved.digest,
+                verification,
+                Verification::deadline(verification, start, PARENT_TIMEOUT),
+            )
         }
         _ => Err(USAGE.into()),
     }
 }
 
-fn content_option(options: &[OsString], digest: &str) -> Result<Option<Probe>, String> {
+fn verification_option(options: &[OsString], digest: &str) -> Result<Option<Verification>, String> {
     match options {
         [] => Ok(None),
-        [flag] if flag == "--verify-content" => Probe::from_manifest_digest(digest).map(Some),
+        [flag] if flag == "--verify-content" => {
+            Probe::from_manifest_digest(digest).map(|probe| Some(Verification::Content(probe)))
+        }
+        [flag] if flag == "--verify-sponsorblock-options" => {
+            sponsorblock_options::validate_manifest(digest)?;
+            Ok(Some(Verification::SponsorBlockOptions))
+        }
         _ => Err(USAGE.into()),
     }
 }
@@ -314,7 +366,7 @@ fn proxy_arguments(port: u16) -> String {
 fn launch_worker(
     folder: &Path,
     expected: &str,
-    probe: Option<Probe>,
+    verification: Option<Verification>,
     deadline: Instant,
 ) -> Result<(), String> {
     let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
@@ -348,8 +400,8 @@ fn launch_worker(
             .stdin(Stdio::piped())
             .env_clear()
             .env(PROXY_ENV, proxy_arguments(port));
-        if probe.is_some() {
-            command.arg("--verify-content");
+        if let Some(verification) = verification {
+            command.arg(verification.flag());
         }
         // Keep Windows runtime discovery and the same temporary-directory
         // location without passing unrelated environment values to the worker.
@@ -374,6 +426,7 @@ fn launch_worker(
         let mut worker = command
             .spawn()
             .map_err(|error| format!("Start extension worker: {error}"))?;
+        let probe = verification.and_then(Verification::content_probe);
         let result = start_job_worker(&job, &mut worker)
             .and_then(|()| wait_for_worker(&mut worker, &proxy, probe, deadline));
         // Only the parent owns a handle to this job. Closing it after the
@@ -388,7 +441,7 @@ fn launch_worker(
         }
         Ok(())
     })();
-    let cleanup = remove_profile(&root, deadline + Duration::from_millis(425));
+    let cleanup = remove_profile(&root, Instant::now() + Duration::from_millis(2_500));
     if let Err(error) = &cleanup {
         eprintln!(
             "Disposable profile cleanup pending at {} ({error}).",
@@ -533,7 +586,7 @@ fn run_worker(
     folder: &Path,
     expected: &str,
     port: u16,
-    probe: Option<Probe>,
+    verification: Option<Verification>,
     deadline: Instant,
 ) -> Result<(), String> {
     checked_root(root)?;
@@ -549,6 +602,8 @@ fn run_worker(
     }
     verify_proxy(port).map_err(|error| format!("Verify the loopback deny proxy: {error}"))?;
     let approved = Approved::open(folder, expected)?;
+    let probe = verification.and_then(Verification::content_probe);
+    let _package_pins = probe.map(|probe| probe.pin_package(folder)).transpose()?;
     let profiles = root.join("profiles");
     let profile = profiles.join("Default");
     fs::create_dir(&profiles)
@@ -561,7 +616,10 @@ fn run_worker(
         println!("WebView2 runtime {version}");
     }
     println!("Using a fresh Default profile and loopback deny proxy.");
-    lifecycle(&view, folder, &approved, probe, deadline)
+    if matches!(probe, Some(Probe::UBlockOriginLite)) {
+        permission_review_619::check(root, &view, &approved, deadline)?;
+    }
+    lifecycle(&view, folder, &approved, verification, deadline)
 }
 
 fn verify_proxy(port: u16) -> io::Result<()> {
@@ -660,9 +718,10 @@ fn lifecycle(
     view: &View,
     folder: &Path,
     approved: &Approved,
-    probe: Option<Probe>,
+    verification: Option<Verification>,
     deadline: Instant,
 ) -> Result<(), String> {
+    let probe = verification.and_then(Verification::content_probe);
     let initial = await_result(deadline, "initial extension inventory", |done| {
         extensions::list(&view.core, done);
     })?;
@@ -687,6 +746,7 @@ fn lifecycle(
 
     let mut all_content_verified = verify_visit(probe, view, Visit::Installed, deadline);
     let mut all_pages_loaded = true;
+    let mut options_result = Ok(());
     for (kind, label, declared) in [
         (extensions::PageKind::Options, "Options", approved.options()),
         (extensions::PageKind::Popup, "Popup", approved.popup()),
@@ -694,18 +754,34 @@ fn lifecycle(
         if pages.has(kind) {
             let page_deadline = deadline.min(Instant::now() + PAGE_TIMEOUT);
             let opened = HiddenHost::new().and_then(|host| {
-                let panel = await_result(page_deadline, label, |done| {
-                    extensions::open_panel(
-                        &view.core,
-                        host.0 .0 as isize,
-                        &installed,
-                        &pages,
-                        kind,
-                        || {},
-                        done,
-                    );
-                })?;
-                drop(panel);
+                let open = |deadline| {
+                    await_result(deadline, label, |done| {
+                        extensions::open_panel(
+                            &view.core,
+                            host.0 .0 as isize,
+                            &installed,
+                            &pages,
+                            kind,
+                            || {},
+                            done,
+                        );
+                    })
+                };
+                let panel = open(page_deadline)?;
+                if kind == extensions::PageKind::Popup && matches!(probe, Some(Probe::Bitwarden)) {
+                    return content::bitwarden::check_popup(&panel, &id, &pages, deadline);
+                }
+                if kind == extensions::PageKind::Options {
+                    options_result = match verification {
+                        Some(Verification::SponsorBlockOptions) => {
+                            sponsorblock_options::check(panel, &id, &pages, open, deadline)
+                        }
+                        Some(Verification::Content(Probe::RedditEnhancementSuite)) => {
+                            content::check_reddit_options(view, panel, &id, &pages, open, deadline)
+                        }
+                        _ => Ok(()),
+                    };
+                }
                 Ok(())
             });
             match opened {
@@ -745,14 +821,15 @@ fn lifecycle(
     }
     println!("Removed {id}. The final inventory contains no user extensions.");
     all_content_verified &= verify_visit(probe, view, Visit::Removed, deadline);
-    match (all_pages_loaded, all_content_verified) {
+    let existing_result = match (all_pages_loaded, all_content_verified) {
         (true, true) => Ok(()),
         (false, true) => Err("One or more declared extension documents did not load.".into()),
         (true, false) => Err("One or more local extension content checks failed.".into()),
         (false, false) => {
             Err("Declared extension documents and local content checks failed.".into())
         }
-    }
+    };
+    existing_result.and(options_result)
 }
 
 fn verify_visit(probe: Option<Probe>, view: &View, visit: Visit, deadline: Instant) -> bool {

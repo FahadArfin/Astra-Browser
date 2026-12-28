@@ -114,6 +114,7 @@ impl App {
         selected: u64,
         tabs: impl Iterator<Item = u64> + Clone,
     ) -> Result<(), String> {
+        let mut applied_action = false;
         loop {
             let mut choices = Vec::new();
             for id in tabs.clone() {
@@ -131,6 +132,9 @@ impl App {
                 );
             }
             if choices.is_empty() {
+                if applied_action {
+                    return Ok(());
+                }
                 break;
             }
             let mut labels = vec![
@@ -179,11 +183,10 @@ impl App {
                         choice.apply(&live.view.core)
                     }
                 });
-            if let Err(message) = result {
-                dialog::info(hwnd, TITLE, message);
-                continue;
+            match result {
+                Ok(()) => applied_action = true,
+                Err(message) => dialog::info(hwnd, TITLE, message),
             }
-            return Ok(());
         }
 
         let panel_view = tabs

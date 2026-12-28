@@ -1,4 +1,4 @@
-Astra Browser for Windows x64
+Astra Browser 0.1.17 for Windows x64
 Unsigned local evaluation build. See KNOWN_LIMITATIONS.md before use.
 
 Astra uses the Microsoft Edge WebView2 Evergreen Runtime. If it is missing,
@@ -22,10 +22,11 @@ Optional native streaming
 
 WebRust2 MSE is an experimental player for public test videos. It runs
 outside a browser security sandbox. Do not sign in or use confidential URLs.
-Use WebRust2 MSE 0.1.1 with Astra 0.1.16 in a fresh folder.
-It is a separate download. Verify the ZIP and install the matching release
-with -AstraDirectory pointing to the folder containing this astra.exe.
-https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.1
+Use the separate WebRust2 MSE 0.1.3 release with Astra 0.1.17. Extract Astra
+to a fresh folder on a local drive. Verify the MSE ZIP, then use the MSE
+installer in x64 PowerShell 7.3 or later. Pass -AstraDirectory with the
+folder containing this astra.exe.
+https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.3
 
 Press Ctrl+Shift+F9 in a regular blank Astra window to paste a YouTube video
 or Twitch channel URL. You can type the link in the address bar and press
@@ -34,6 +35,11 @@ Review the address. In the Servo player, F8 toggles memory readings.
 If the original page is also open, check the player first, save any edits,
 then choose Tools > Unload this video tab in Astra. The tab retains its link.
 Selecting it loads a fresh page. Unloading stops media and chat in that tab.
+
+To skip the early JavaScript garbage collection, set
+$env:WEBRUST2_STARTUP_GC = '0' in PowerShell before launching Astra from
+that prompt. For a standalone focused MSE launch, set
+$env:WEBRUST2_COMPACT_CACHE = '0' to restore standard cache admission.
 
 Isolated smoke test
 

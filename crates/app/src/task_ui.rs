@@ -1,18 +1,14 @@
-use crate::extension_ui::{self, TaskInventoryAction, TaskLookup};
+use crate::extension_ui::{self, ExtensionFrameRole, TaskInventoryAction, TaskLookup};
 use crate::metrics::{
     self,
     attribution::{frame_id, Sampler, Usage},
-    Row,
+    interface_traffic::{Reading as LinkReading, Sampler as LinkSampler},
+    GpuMemory, Row,
 };
 use engine::video_info::PlaybackWatch;
 use model::{Action, State};
 use std::{
-    cell::RefCell,
-    cmp::Ordering,
-    collections::{HashMap, HashSet},
-    mem::size_of,
-    ptr::null_mut,
-    time::Instant,
+    cell::RefCell, cmp::Ordering, collections::HashMap, mem::size_of, ptr::null_mut, time::Instant,
 };
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2, ICoreWebView2Environment, ICoreWebView2_8,
@@ -58,7 +54,7 @@ const TAB_ACTIONS: [(u16, &str, i32, Action); 7] = [
     (110, "De&vTools", 87, Action::DevTools),
 ];
 
-const PROCESS_COLUMNS: [(&str, i32); 9] = [
+const PROCESS_COLUMNS: [(&str, i32); 11] = [
     ("Process", 183),
     ("PID", 62),
     ("CPU %", 76),
@@ -68,8 +64,12 @@ const PROCESS_COLUMNS: [(&str, i32); 9] = [
     ("Dedicated GPU", 126),
     ("Shared GPU", 111),
     ("TCP", 64),
+    ("Video decode %", 125),
+    ("Combined codec %", 136),
 ];
 const PROCESS_WORKING_SET_COLUMN: usize = 3;
+const PROCESS_VIDEO_DECODE_COLUMN: usize = 9;
+const PROCESS_VIDEO_CODEC_COLUMN: usize = 10;
 const TAB_COLUMNS: [(&str, i32); 9] = [
     ("Tab", 192),
     ("Activity", 128),
@@ -271,6 +271,7 @@ struct Controls {
     investigate: HWND,
     extensions: HWND,
     metrics_note: HWND,
+    network_note: HWND,
     tab_label: HWND,
     find_renderer: HWND,
     tabs: HWND,
@@ -286,11 +287,13 @@ struct Manager {
     extension_core: Option<ICoreWebView2>,
     extension_lookup: Option<ExtensionLookup>,
     extension_inventory_open: bool,
+    extension_roles: ExtensionRoles,
     tabs: Vec<TabRow>,
     playback_watches: [Option<(u64, PlaybackObservation)>; 3],
     extra_playback_tab: Option<u64>,
     processes: Vec<Row>,
     process_sampler: metrics::ProcessSampler,
+    link_sampler: LinkSampler,
     process_sample: u64,
     renderer_sampler: Sampler,
     controls: Controls,
@@ -306,6 +309,8 @@ struct ExtensionLookup {
     process_births: HashMap<u32, u64>,
 }
 
+type ExtensionRoles = HashMap<u32, (u64, ExtensionFrameRole)>;
+
 struct ExtensionSnapshot {
     inventory: Result<extension_ui::TaskInventory, String>,
     samples: HashMap<u32, ExtensionProcessSample>,
@@ -318,8 +323,8 @@ pub(crate) struct ExtensionProcessSample {
     working: Option<u64>,
     pub(crate) private: Option<u64>,
     pub(crate) commit: Option<u64>,
-    dedicated: Option<u64>,
-    shared: Option<u64>,
+    dedicated: Option<GpuMemory>,
+    shared: Option<GpuMemory>,
 }
 
 impl ExtensionProcessSample {
@@ -327,14 +332,10 @@ impl ExtensionProcessSample {
         let cpu = self
             .cpu
             .map_or_else(|| "—".into(), |value| format!("{value:.1}"));
-        let [working, private, commit, dedicated, shared] = [
-            self.working,
-            self.private,
-            self.commit,
-            self.dedicated,
-            self.shared,
-        ]
-        .map(memory_label);
+        let [working, private, commit] =
+            [self.working, self.private, self.commit].map(memory_label);
+        let dedicated = gpu_memory_label(self.dedicated);
+        let shared = gpu_memory_label(self.shared);
         format!(
             "PID {pid} · CPU {cpu} (% of system)\n\
              Working set {working} MiB · Private working set {private} MiB · Private commit {commit} MiB\n\
@@ -436,11 +437,13 @@ pub fn show(
             .cloned(),
         extension_lookup: None,
         extension_inventory_open: false,
+        extension_roles: ExtensionRoles::new(),
         tabs,
         playback_watches: Default::default(),
         extra_playback_tab: None,
         processes: Vec::new(),
         process_sampler: metrics::ProcessSampler::new(),
+        link_sampler: LinkSampler::default(),
         process_sample: 0,
         renderer_sampler: Sampler::default(),
         controls: Controls::default(),
@@ -566,8 +569,8 @@ unsafe extern "system" fn dialog_proc(
                         return 0;
                     };
                     manager.extension_inventory_open = false;
+                    manager.refresh_processes(true);
                     if let Some(action) = action {
-                        manager.refresh_processes(true);
                         match action {
                             TaskInventoryAction::Refresh => {
                                 manager.start_extension_lookup();
@@ -712,8 +715,9 @@ impl Manager {
         self.controls.extensions = button(dialog, EXTENSIONS, "E&xtensions");
         self.controls.metrics_note = label(
             dialog,
-            "Process samples refresh every 2 seconds. Memory is in MiB. A dash means unavailable.\nRenderer RAM is the mapped processes' working set. Shared renderers have no per-tab total.\nGPU memory is measured per process. Inspect a process for memory scope and network details.",
+            "Process samples refresh every 2 seconds. Memory is in MiB. A dash means unavailable.\nRenderer RAM is the mapped processes' working set. Shared renderers have no per-tab total.\nGPU counters cover whole processes. GPU memory marked ≥ is a lower bound.\nExtension frame labels describe the last Extensions snapshot.",
         );
+        self.controls.network_note = label(dialog, "");
         self.controls.tab_label = label(
             dialog,
             "Tabs · Activity at opening · Live playback and renderer samples",
@@ -832,9 +836,9 @@ impl Manager {
         }
         let close_row = row + i32::from(x > close_x);
         let bottom = rect.bottom - px(42) - close_row * row_height;
-        let process_height = ((bottom - px(144)) * 3 / 5).max(0);
+        let process_height = ((bottom - px(177)) * 3 / 5).max(0);
         let process_bottom = px(48) + process_height;
-        let tab_top = process_bottom + px(95);
+        let tab_top = process_bottom + px(128);
         let place = |control, x, y, w: i32, h: i32| {
             MoveWindow(control, x, y, w.max(0), h.max(0), 1);
         };
@@ -867,7 +871,14 @@ impl Manager {
             px(14),
             process_bottom + px(6),
             width,
-            px(58),
+            px(65),
+        );
+        place(
+            self.controls.network_note,
+            px(14),
+            process_bottom + px(72),
+            width,
+            px(20),
         );
         place(
             self.controls.tab_label,
@@ -912,17 +923,22 @@ impl Manager {
         let list = self.controls.processes;
         let selected = selected_index(list)
             .and_then(|index| self.processes.get(index))
-            .map(|row| row.pid);
+            .map(|row| (row.pid, row.started_at));
         let old_count = self.processes.len();
         if resample {
             self.processes = self.process_sampler.rows(self.env.as_ref());
+            let network_note = network_note(self.link_sampler.sample());
+            SetWindowTextW(self.controls.network_note, wide(&network_note).as_ptr());
             self.process_sample = self.process_sample.wrapping_add(1);
         }
-        self.processes
-            .sort_by(|left, right| compare_process(left, right, self.process_sort));
+        let extension_roles = &self.extension_roles;
+        let sort = self.process_sort;
+        self.processes.sort_by(|left, right| {
+            compare_process(left, right, sort, |row| process_role(extension_roles, row))
+        });
         SendMessageW(list, WM_SETREDRAW, 0, 0);
         for (index, row) in self.processes.iter().enumerate() {
-            let cells = process_cells(row);
+            let cells = process_cells(row, process_role(extension_roles, row));
             set_row(
                 list,
                 index,
@@ -933,8 +949,12 @@ impl Manager {
         for index in (self.processes.len()..old_count).rev() {
             SendMessageW(list, LVM_DELETEITEM, index, 0);
         }
-        if let Some(pid) = selected {
-            let selected = self.processes.iter().position(|row| row.pid == pid);
+        if let Some((pid, started_at)) = selected {
+            let selected = self.processes.iter().position(|row| {
+                row.pid == pid
+                    && row.started_at == started_at
+                    && (!resample || started_at.is_some())
+            });
             if selected != selected_index(list) {
                 select_row(list, None);
                 if let Some(index) = selected {
@@ -1216,11 +1236,10 @@ impl Manager {
         let inventory = self.extension_lookup.as_ref()?.inventory.take_ready()?;
         let lookup = self.extension_lookup.take()?;
         SetWindowTextW(self.controls.extensions, w!("E&xtensions"));
-        let pids = inventory
+        let frame_roles = inventory
             .as_ref()
-            .into_iter()
-            .flat_map(|inventory| inventory.frame_pids())
-            .collect::<HashSet<_>>();
+            .map_or_else(|_| HashMap::new(), extension_ui::TaskInventory::frame_roles);
+        let mut extension_roles = ExtensionRoles::new();
         let mut unmatched = Vec::new();
         // Match PID and creation time on both sides of the frame query.
         let samples = self
@@ -1228,15 +1247,19 @@ impl Manager {
             .iter()
             .filter_map(|row| {
                 let started_at = row.started_at?;
-                let has_frames = pids.contains(&row.pid);
+                let frame_role = frame_roles.get(&row.pid);
                 let classified = row.role == "Extension renderer";
-                if (!has_frames && !classified)
+                if !matches!(row.role.as_str(), "Renderer" | "Extension renderer")
                     || lookup.process_births.get(&row.pid).copied()? != started_at
                 {
                     return None;
                 }
-                if !has_frames {
+                if let Some(&role) = frame_role {
+                    extension_roles.insert(row.pid, (started_at, role));
+                } else if classified {
                     unmatched.push(row.pid);
+                } else {
+                    return None;
                 }
                 Some((
                     row.pid,
@@ -1246,12 +1269,13 @@ impl Manager {
                         working: row.memory_available.then_some(row.working_set_bytes),
                         private: row.private_available.then_some(row.private_bytes),
                         commit: row.memory_available.then_some(row.committed_bytes),
-                        dedicated: row.dedicated_gpu_bytes,
-                        shared: row.shared_gpu_bytes,
+                        dedicated: row.dedicated_gpu,
+                        shared: row.shared_gpu,
                     },
                 ))
             })
             .collect();
+        self.extension_roles = extension_roles;
         Some(ExtensionSnapshot {
             inventory,
             samples,
@@ -1294,7 +1318,19 @@ impl Manager {
         let row = self
             .processes
             .get(selected_index(self.controls.processes)?)?;
-        let [role, pid, cpu, working, private, commit, dedicated, shared, tcp] = process_cells(row);
+        let role = process_role(&self.extension_roles, row);
+        let [role, pid, cpu, working, private, commit, dedicated, shared, tcp, decode, codec] =
+            process_cells(row, role);
+        let extension_scope =
+            extension_frame_role(&self.extension_roles, row).map_or_else(String::new, |role| {
+                format!(
+                    "\r\n\r\nExtensions snapshot · {}\r\nProcess counters cover the whole renderer.",
+                    role.detail()
+                )
+            });
+        let gpu_age = row.gpu_sampled_at.map_or_else(String::new, |at| {
+            format!("\r\nGPU sample age: {:.1} s", at.elapsed().as_secs_f64())
+        });
         let scope = match row.role.as_str() {
             "Renderer" => renderer_scope(row.pid, &self.tabs),
             "Extension renderer" => self.extension_renderer_scope(),
@@ -1304,7 +1340,7 @@ impl Manager {
             _ => String::new(),
         };
         Some(format!(
-            "{role} · PID {pid}\r\n{}{scope}\r\n\r\nCPU (% of system): {cpu}\r\nWorking set (MiB): {working} · private and shared pages in RAM\r\nPrivate working set (MiB): {private} · private pages in RAM\r\nPrivate commit (MiB): {commit} · private committed virtual memory\r\nDedicated GPU memory (MiB): {dedicated} · dedicated graphics memory\r\nShared GPU memory (MiB): {shared} · system RAM used for graphics\r\nEstablished TCP connections: {tcp}\r\n\r\nMemory counters can overlap. A dash means the sample is unavailable.\r\nUDP counts bound endpoints. TCP rates require continuing connections.",
+            "{role} · PID {pid}\r\n{}{extension_scope}{scope}\r\n\r\nCPU (% of system): {cpu}\r\nWorking set (MiB): {working} · private and shared pages in RAM\r\nPrivate working set (MiB): {private} · private pages in RAM\r\nPrivate commit (MiB): {commit} · private committed virtual memory\r\nDedicated GPU memory (MiB): {dedicated} · dedicated graphics memory\r\nShared GPU memory (MiB): {shared} · system RAM used for graphics\r\nBusiest video decode engine (%): {decode}\r\nBusiest combined video codec engine (%): {codec} · may include encoding and decoding{gpu_age}\r\nEstablished TCP connections: {tcp}\r\n\r\nGPU memory marked ≥ is a lower bound. Memory counters can overlap. A dash means the sample is unavailable.\r\nUDP counts bound endpoints. TCP rates require continuing connections.",
             row.inspection_detail(self.env.as_ref())
         ))
     }
@@ -1319,6 +1355,7 @@ impl Controls {
             self.investigate,
             self.extensions,
             self.metrics_note,
+            self.network_note,
             self.tab_label,
             self.find_renderer,
             self.tabs,
@@ -1326,6 +1363,30 @@ impl Controls {
         .into_iter()
         .chain(self.actions)
         .chain([self.close])
+    }
+}
+
+fn network_note(reading: LinkReading) -> String {
+    let detail = match reading {
+        LinkReading::Unavailable => "Counters unavailable".into(),
+        LinkReading::NoActiveAdapters => "None active".into(),
+        LinkReading::Waiting => "Waiting for comparable samples".into(),
+        LinkReading::Rate { received, sent } => format!(
+            "{} received · {} sent",
+            format_byte_rate(received),
+            format_byte_rate(sent)
+        ),
+    };
+    format!("System network · Physical adapters · {detail}")
+}
+
+fn format_byte_rate(rate: f64) -> String {
+    if rate >= 1_048_576.0 {
+        format!("{:.1} MiB/s", rate / 1_048_576.0)
+    } else if rate >= 1024.0 {
+        format!("{:.1} KiB/s", rate / 1024.0)
+    } else {
+        format!("{rate:.0} B/s")
     }
 }
 
@@ -1402,7 +1463,23 @@ fn compare_tab(left: &TabRow, right: &TabRow, sort: ColumnSort) -> Ordering {
     comparison.then(left.id.cmp(&right.id))
 }
 
-fn compare_process(left: &Row, right: &Row, sort: ColumnSort) -> Ordering {
+fn extension_frame_role(roles: &ExtensionRoles, row: &Row) -> Option<ExtensionFrameRole> {
+    let &(started_at, role) = roles.get(&row.pid)?;
+    (row.started_at == Some(started_at)
+        && matches!(row.role.as_str(), "Renderer" | "Extension renderer"))
+    .then_some(role)
+}
+
+fn process_role<'a>(roles: &ExtensionRoles, row: &'a Row) -> &'a str {
+    extension_frame_role(roles, row).map_or(row.role.as_str(), |role| role.label())
+}
+
+fn compare_process(
+    left: &Row,
+    right: &Row,
+    sort: ColumnSort,
+    role: impl Fn(&Row) -> &str,
+) -> Ordering {
     let number = |left, right| {
         compare_available(left, right, sort.descending, |left: u64, right| {
             left.cmp(&right)
@@ -1410,8 +1487,8 @@ fn compare_process(left: &Row, right: &Row, sort: ColumnSort) -> Ordering {
     };
     let comparison = match sort.index {
         0 => compare_available(
-            Some(&left.role),
-            Some(&right.role),
+            Some(role(left)),
+            Some(role(right)),
             sort.descending,
             |left, right| left.cmp(right),
         ),
@@ -1431,11 +1508,29 @@ fn compare_process(left: &Row, right: &Row, sort: ColumnSort) -> Ordering {
             left.memory_available.then_some(left.committed_bytes),
             right.memory_available.then_some(right.committed_bytes),
         ),
-        6 => number(left.dedicated_gpu_bytes, right.dedicated_gpu_bytes),
-        7 => number(left.shared_gpu_bytes, right.shared_gpu_bytes),
+        6 => number(
+            left.dedicated_gpu.map(GpuMemory::bytes),
+            right.dedicated_gpu.map(GpuMemory::bytes),
+        ),
+        7 => number(
+            left.shared_gpu.map(GpuMemory::bytes),
+            right.shared_gpu.map(GpuMemory::bytes),
+        ),
         8 => number(
             left.tcp_connections.map(u64::from),
             right.tcp_connections.map(u64::from),
+        ),
+        PROCESS_VIDEO_DECODE_COLUMN => compare_available(
+            left.video_decode,
+            right.video_decode,
+            sort.descending,
+            |left, right| left.total_cmp(&right),
+        ),
+        PROCESS_VIDEO_CODEC_COLUMN => compare_available(
+            left.video_codec,
+            right.video_codec,
+            sort.descending,
+            |left, right| left.total_cmp(&right),
         ),
         _ => Ordering::Equal,
     };
@@ -1451,7 +1546,7 @@ fn heaviest_renderer(processes: &[Row], usage: &Usage) -> Option<usize> {
         .iter()
         .enumerate()
         .filter(|(_, row)| row.role == "Renderer" && usage.pids.contains(&row.pid))
-        .min_by(|(_, left), (_, right)| compare_process(left, right, sort))
+        .min_by(|(_, left), (_, right)| compare_process(left, right, sort, |row| row.role.as_str()))
         .map(|(index, _)| index)
 }
 
@@ -1510,6 +1605,14 @@ fn memory_label(bytes: Option<u64>) -> String {
     )
 }
 
+fn gpu_memory_label(reading: Option<GpuMemory>) -> String {
+    reading.map_or_else(|| "—".into(), GpuMemory::mib_label)
+}
+
+fn utilization_label(reading: Option<f64>) -> String {
+    reading.map_or_else(|| "—".into(), |value| format!("{value:.1}"))
+}
+
 fn renderer_cells(usage: &Usage) -> [String; 2] {
     let pids = if usage.pids.is_empty() {
         "—".into()
@@ -1529,19 +1632,20 @@ fn renderer_cells(usage: &Usage) -> [String; 2] {
     [pids, ram]
 }
 
-fn process_cells(row: &Row) -> [String; PROCESS_COLUMNS.len()] {
+fn process_cells(row: &Row, role: &str) -> [String; PROCESS_COLUMNS.len()] {
     [
-        row.role.clone(),
+        role.into(),
         row.pid.to_string(),
-        row.cpu
-            .map_or_else(|| "—".into(), |value| format!("{value:.1}")),
+        utilization_label(row.cpu),
         memory_label(row.memory_available.then_some(row.working_set_bytes)),
         memory_label(row.private_available.then_some(row.private_bytes)),
         memory_label(row.memory_available.then_some(row.committed_bytes)),
-        memory_label(row.dedicated_gpu_bytes),
-        memory_label(row.shared_gpu_bytes),
+        gpu_memory_label(row.dedicated_gpu),
+        gpu_memory_label(row.shared_gpu),
         row.tcp_connections
             .map_or_else(|| "—".into(), |count| count.to_string()),
+        utilization_label(row.video_decode),
+        utilization_label(row.video_codec),
     ]
 }
 
@@ -1743,6 +1847,54 @@ fn wide(text: &str) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extension_snapshot_label_requires_the_same_renderer_identity() {
+        let roles = ExtensionRoles::from([(42, (123, ExtensionFrameRole::Shared))]);
+        let mut row = Row {
+            pid: 42,
+            started_at: Some(123),
+            role: "Renderer".into(),
+            ..Row::default()
+        };
+        assert_eq!(process_role(&roles, &row), "Shared extension frames");
+        row.started_at = Some(124);
+        assert_eq!(process_role(&roles, &row), "Renderer");
+        row.started_at = None;
+        assert_eq!(process_role(&roles, &row), "Renderer");
+        row.started_at = Some(123);
+        row.role = "GPU".into();
+        assert_eq!(process_role(&roles, &row), "GPU");
+    }
+
+    #[test]
+    fn gpu_process_cells_keep_lower_bounds_combined_activity_and_missing_values_distinct() {
+        let codec = Row {
+            dedicated_gpu: Some(GpuMemory::AtLeast(2 * 1_048_576)),
+            shared_gpu: Some(GpuMemory::Measured(0)),
+            video_codec: Some(17.5),
+            ..Row::default()
+        };
+        let decode = Row {
+            video_decode: Some(0.0),
+            ..Row::default()
+        };
+        let cells = process_cells(&codec, &codec.role);
+        assert_eq!(cells[6], "≥2.0");
+        assert_eq!(cells[7], "0.0");
+        assert_eq!(cells[PROCESS_VIDEO_DECODE_COLUMN], "—");
+        assert_eq!(cells[PROCESS_VIDEO_CODEC_COLUMN], "17.5");
+        for descending in [false, true] {
+            let sort = ColumnSort {
+                index: PROCESS_VIDEO_DECODE_COLUMN,
+                descending,
+            };
+            assert_eq!(
+                compare_process(&decode, &codec, sort, |row| row.role.as_str()),
+                Ordering::Less
+            );
+        }
+    }
 
     #[test]
     fn find_renderer_prefers_the_largest_available_working_set() {

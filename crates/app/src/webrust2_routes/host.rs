@@ -1,5 +1,7 @@
 #[path = "runtime.rs"]
 mod runtime;
+#[path = "servo_process.rs"]
+mod servo_process;
 
 use super::Engine;
 use std::{
@@ -28,8 +30,8 @@ use windows_sys::Win32::{
 
 // Set a pin only after reviewing and testing the corresponding host release.
 const MSE_SHA256: Option<[u8; 32]> = Some([
-    0x30, 0x1a, 0x2b, 0x02, 0xd5, 0x4f, 0x8d, 0xc8, 0xfb, 0xe2, 0xe3, 0xc5, 0x58, 0x89, 0xe5, 0x90,
-    0x8c, 0x0a, 0xa9, 0xa5, 0x72, 0x93, 0x11, 0xd4, 0x2e, 0xf2, 0x8d, 0xad, 0x03, 0x27, 0x66, 0x58,
+    0x22, 0xd9, 0x9a, 0x16, 0x5f, 0x98, 0x4e, 0x56, 0xdf, 0xf8, 0x05, 0x14, 0xcd, 0x50, 0xe9, 0x0c,
+    0x30, 0x1a, 0x6c, 0x0f, 0x69, 0x81, 0xbd, 0x42, 0xfe, 0x4f, 0x76, 0x75, 0x27, 0xa4, 0x44, 0x73,
 ]);
 const MSE_RUNTIME: Option<&str> = Some(include_str!("mse-runtime.sha256"));
 const GECKO_SHA256: Option<[u8; 32]> = Some([
@@ -39,14 +41,22 @@ const GECKO_SHA256: Option<[u8; 32]> = Some([
 
 pub(super) struct HostProcess {
     _metrics: Option<crate::metrics::players::Lease>,
-    child: Child,
+    child: Player,
     // Servo can load verified libraries and plugins after CreateProcess returns.
     _runtime_locks: Vec<File>,
 }
 
+enum Player {
+    Servo(servo_process::Process),
+    Gecko(Child),
+}
+
 impl HostProcess {
     pub(super) fn wait(&mut self) -> io::Result<ExitStatus> {
-        self.child.wait()
+        match &mut self.child {
+            Player::Servo(process) => process.wait(),
+            Player::Gecko(child) => child.wait(),
+        }
     }
 }
 
@@ -110,22 +120,34 @@ pub(super) fn launch(engine: Engine, url: &str) -> Result<HostProcess, String> {
     let player = super::policy::lightweight_target(engine, url);
     if player.is_some() {
         command.arg("--lightweight");
+        // The verified Servo host staggers one shrinking collection per
+        // eligible JS runtime after playback starts. Forward no arbitrary
+        // environment values to the isolated player.
+        if matches!(engine, Engine::Mse)
+            && env::var_os("WEBRUST2_STARTUP_GC").as_deref() != Some(std::ffi::OsStr::new("0"))
+        {
+            command.env("WEBRUST2_STARTUP_GC", "1");
+        }
     }
-    let child = command
-        .arg(player.as_deref().unwrap_or(url))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .map_err(|err| format!("Could not start the WebRust2 {label} host. {err}"))?;
+    command.arg(player.as_deref().unwrap_or(url));
+    let child = match engine {
+        Engine::Mse => servo_process::Process::spawn(&command).map(Player::Servo),
+        Engine::Gecko => command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map(Player::Gecko),
+    }
+    .map_err(|err| format!("Could not start the WebRust2 {label} host. {err}"))?;
     if inventory.is_some() {
         runtime_locks.extend([root_lock, folder_lock, file]);
     }
     // Gecko's launcher process does not own the Firefox renderers.
-    let metrics = match engine {
-        Engine::Mse => crate::metrics::players::Lease::new(&child),
-        Engine::Gecko => None,
+    let metrics = match &child {
+        Player::Servo(process) => process.lease(),
+        Player::Gecko(_) => None,
     };
     Ok(HostProcess {
         _metrics: metrics,

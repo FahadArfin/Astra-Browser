@@ -67,7 +67,7 @@ class ServoSwitch(UnloadLive):
         require(pid in self.job_members(), "The Servo window is outside the isolated job")
         self.isolated.window_thread(self.browser, hwnd)
         # Hold the specific process through teardown so its PID cannot be reused.
-        access = 0x00101000  # SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION
+        access = 0x00100400  # SYNCHRONIZE | PROCESS_QUERY_INFORMATION
         process = self.api.open_process(access, False, pid)
         if not process:
             raise win_error("OpenProcess(Servo)")
@@ -103,6 +103,23 @@ class ServoSwitch(UnloadLive):
             get_exit_code(process, ctypes.byref(result)) and result.value == 0,
             "The pinned Servo host did not exit cleanly",
         )
+
+    def servo_image_policy(self, process):
+        get_policy = bind(
+            ctypes.WinDLL("kernel32", use_last_error=True), "GetProcessMitigationPolicy",
+            wintypes.BOOL, wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, ctypes.c_size_t,
+        )
+        flags = wintypes.DWORD()
+        if not get_policy(process, 10, ctypes.byref(flags), ctypes.sizeof(flags)):
+            raise win_error("GetProcessMitigationPolicy(ProcessImageLoadPolicy)")
+        observed = {"block_remote_images": bool(flags.value & 1),
+                    "block_low_integrity_images": bool(flags.value & 2),
+                    "prefer_system32": bool(flags.value & 4)}
+        if not get_policy(process, 13, ctypes.byref(flags), ctypes.sizeof(flags)):
+            raise win_error("GetProcessMitigationPolicy(ProcessChildProcessPolicy)")
+        observed["block_child_processes"] = flags.value & 5 == 1
+        require(all(observed.values()), f"The pinned Servo process lacks launch policies: {observed}")
+        return observed
 
     def sample(self, stage):
         result = job_processes(self.browser.process.pid)
@@ -176,6 +193,7 @@ class ServoSwitch(UnloadLive):
             pid, process = self.servo_process(hwnd, binary)
             manager = None
             try:
+                report["servo_image_policy"] = self.servo_image_policy(process)
                 try:
                     capabilities = fixture.get(timeout=self.args.timeout)
                 except Empty:

@@ -1,4 +1,4 @@
-"""Check automatic video detachment or its background guard with a local muted stream."""
+"""Check automatic floating video and its background guard with a local muted stream."""
 
 import argparse
 from collections import Counter
@@ -21,11 +21,24 @@ from lifecycle import require
 from wheel_live import IsolatedWheel
 
 
+CASES = {"on": True, "off": False, "opt-out": True}
+AUTOMATIC_CLASS = "AstraAutomaticVideoWindow"
+GW_OWNER = 4
+GWL_EXSTYLE = -20
+GWL_STYLE = -16
+WS_EX_TOPMOST = 0x00000008
+WS_EX_NOACTIVATE = 0x08000000
+WS_THICKFRAME = 0x00040000
+SWP_NOMOVE = 0x0002
+SWP_NOZORDER = 0x0004
+SWP_NOACTIVATE = 0x0010
+SWP_ASYNCWINDOWPOS = 0x4000
 VIDEO = b"""<!doctype html><title>Floating video</title>
 <style>body { margin:0; background:#15203a } video { width:100vw; height:100vh }</style>
 <video autoplay muted playsinline></video>
 <script>
 const video = document.querySelector("video");
+fetch(`pip-opt-out/${video.disablePictureInPicture === true}`);
 const canvas = document.createElement("canvas");
 canvas.width = 640;
 canvas.height = 360;
@@ -55,22 +68,43 @@ function frame(now, metadata) {
     video.requestVideoFrameCallback(frame);
 }
 video.requestVideoFrameCallback(frame);
+if (location.pathname.startsWith('/on/')) {
+    const timer = setInterval(async () => {
+        if ((await fetch('advance')).status !== 204) return;
+        clearInterval(timer);
+        location.assign('navigated');
+    }, 250);
+}
 </script>"""
 
 
 class Fixture(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         parts = self.path.strip("/").split("/")
-        if len(parts) < 2 or parts[0] not in ("on", "off"):
+        if len(parts) < 2 or parts[0] not in CASES:
             return self.send_error(404)
         case, page, *data = parts
         if page == "video":
             body = VIDEO
+            if case == "opt-out":
+                body = body.replace(
+                    b"<video autoplay", b"<video disablepictureinpicture autoplay"
+                )
         elif page == "prepare":
             body = b"<!doctype html><title>Setup</title>"
         elif page == "other":
             body = b"<!doctype html><title>Destination</title><h1>Second tab</h1>"
+        elif page == "navigated":
+            body = b"<!doctype html><title>Navigated video tab</title>"
+        elif page == "advance" and case == "on":
+            if not self.server.advance.is_set():
+                self.send_response(202)
+                self.end_headers()
+                return
+            body = b""
         elif page == "frame" and len(data) == 4 and all(n.isdigit() for n in data[1:]):
+            body = b""
+        elif page == "pip-opt-out" and data in (["true"], ["false"]):
             body = b""
         else:
             return self.send_error(404)
@@ -81,10 +115,15 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/html")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(body)
+        if body:
+            self.wfile.write(body)
 
     def log_message(self, *args):
         pass
+
+
+class ForegroundUnavailable(smoke.SmokeFailure):
+    pass
 
 
 class AutoFloat(smoke.Smoke):
@@ -93,6 +132,14 @@ class AutoFloat(smoke.Smoke):
         self.isolated = isolated
         if isolated:
             self.native = isolated.native()
+        user = ctypes.WinDLL("user32", use_last_error=True)
+        self.get_foreground = smoke.bind(user, "GetForegroundWindow", wintypes.HWND)
+        self.activate = smoke.bind(
+            user, "SetForegroundWindow", wintypes.BOOL, wintypes.HWND
+        )
+        self.get_style = smoke.bind(
+            user, "GetWindowLongW", wintypes.LONG, wintypes.HWND, ctypes.c_int
+        )
 
     def launch(self):
         self.start(restore=False)
@@ -104,14 +151,17 @@ class AutoFloat(smoke.Smoke):
     def close(self):
         # Astra checks documents asynchronously. Finish each window close
         # before sending the next request.
-        for hwnd in self.browser.frames():
+        for hwnd in self.windows():
             if hwnd != self.main:
                 self.browser.post(hwnd, smoke.WM_CLOSE)
                 self.wait("floating window close", lambda: not self.browser.owns(hwnd))
         self.browser.post(self.main, smoke.WM_CLOSE)
         require(
-            self.browser.process.wait(timeout=3) == 0, "Astra failed to close cleanly"
+            self.browser.process.wait(timeout=5) == 0, "Astra failed to close cleanly"
         )
+
+    def windows(self):
+        return self.browser.frames(extra_classes=(AUTOMATIC_CLASS,))
 
     def configure(self, enabled):
         require(self.browser.process.poll() == 0, "Profile is still in use")
@@ -130,52 +180,76 @@ class AutoFloat(smoke.Smoke):
                 "UPDATE session_rows SET payload=?" + where, (json.dumps(settings),)
             )
 
-    def topmost(self, hwnd):
+    def style(self, hwnd, index):
         self.browser.require_owned(hwnd)
-        style = smoke.bind(
-            ctypes.WinDLL("user32", use_last_error=True),
-            "GetWindowLongW",
-            wintypes.LONG,
-            wintypes.HWND,
-            ctypes.c_int,
-        )
         ctypes.set_last_error(0)
-        flags = style(hwnd, -20)  # GWL_EXSTYLE
+        flags = self.get_style(hwnd, index)
         if not flags and ctypes.get_last_error():
             raise smoke.win_error("GetWindowLongW")
-        return bool(flags & 8)  # WS_EX_TOPMOST
+        return flags
+
+    def topmost(self, hwnd):
+        return bool(self.style(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST)
+
+    def resize_companion(self, hwnd):
+        user = ctypes.WinDLL("user32", use_last_error=True)
+        get_window = smoke.bind(user, "GetWindow", wintypes.HWND, wintypes.HWND, wintypes.UINT)
+        self.browser.require_owned(hwnd)
+        require(get_window(hwnd, GW_OWNER) == self.main, "Companion has the wrong owner")
+        require(self.style(hwnd, GWL_EXSTYLE) & WS_EX_NOACTIVATE, "Companion can activate")
+        require(self.style(hwnd, GWL_STYLE) & WS_THICKFRAME, "Companion is not resizable")
+
+        def bounds():
+            self.browser.require_owned(hwnd)
+            rect = wintypes.RECT()
+            if not self.browser.native.window_rect(hwnd, ctypes.byref(rect)):
+                raise smoke.win_error("GetWindowRect")
+            return rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top
+
+        before = bounds()
+        left, top, width, height = before
+        after = left, top, width * 7 // 8, height * 7 // 8
+        set_window_pos = smoke.bind(
+            user, "SetWindowPos", wintypes.BOOL, wintypes.HWND, wintypes.HWND,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT,
+        )
+        flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
+        self.browser.require_owned(hwnd)
+        if not set_window_pos(hwnd, None, 0, 0, *after[2:], flags):
+            raise smoke.win_error("SetWindowPos")
+        self.wait("the video companion to resize", lambda: bounds() == after)
+        return {"before": before, "after": after}
 
     def foreground(self, phase):
         self.browser.require_owned(self.main)
-        user = ctypes.WinDLL("user32", use_last_error=True)
-        get = smoke.bind(user, "GetForegroundWindow", wintypes.HWND)
-        if get() == self.main:
+        if self.get_foreground() == self.main:
             return
-        activate = smoke.bind(
-            user, "SetForegroundWindow", wintypes.BOOL, wintypes.HWND
+        self.activate(self.main)
+        if self.get_foreground() == self.main:
+            return
+        print(
+            f"Select the disposable Astra window within 15 seconds ({phase}).",
+            flush=True,
         )
-        detail = ""
-        if not activate(self.main):
-            detail = " after Windows declined SetForegroundWindow"
-            print(
-                "Select the disposable Astra window to continue the auto-float check.",
-                flush=True,
-            )
-        self.wait(
-            f"Astra to be foreground {phase}{detail}", lambda: get() == self.main
-        )
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            self.browser.require_owned(self.main)
+            if self.get_foreground() == self.main:
+                return
+            time.sleep(0.1)
+        raise ForegroundUnavailable(f"Astra did not become foreground {phase}")
 
     def require_background(self):
         self.browser.require_owned(self.main)
         self.isolated.window_thread(self.browser, self.main)
-        get = smoke.bind(self.isolated.user, "GetForegroundWindow", wintypes.HWND)
-        require(get() != self.main, "The isolated Astra frame became foreground")
+        require(self.get_foreground() != self.main, "The isolated Astra frame became foreground")
 
-    def exercise(self, enabled, result):
+    def exercise(self, case, result):
+        enabled = CASES[case]
+        opted_out = case == "opt-out"
         self.configure(enabled)
         self.launch()
         browser, main = self.browser, self.main
-        case = "on" if enabled else "off"
         base = f"http://127.0.0.1:{self.server.server_port}/{case}/"
         destination = ("Destination \u2014 Astra", base + "other")
         playing = ("Floating video \u2014 Astra", base + "video")
@@ -195,6 +269,10 @@ class AutoFloat(smoke.Smoke):
             result["ready_state"] = int(newest[-2])
             result["quality_total_frames"] = int(newest[-1])
             return int(newest[-3])
+
+        def video_policy():
+            with self.server.lock:
+                return self.server.ready[f"/{case}/pip-opt-out/{str(opted_out).lower()}"]
 
         # Prepare tab two before playback, so Ctrl+Tab is the only possible
         # transition away from the playing document.
@@ -218,10 +296,16 @@ class AutoFloat(smoke.Smoke):
             self.foreground("before starting video playback")
         browser.navigate(main, playing[1])
         self.wait(
-            "muted playback", lambda: browser.state(main) == playing and latest() >= 3
+            "muted playback with the expected PiP policy",
+            lambda: browser.state(main) == playing
+            and video_policy()
+            and latest() >= 3
+            and result["ready_state"] >= 2
+            and result["quality_total_frames"] >= 3,
         )
+        result["page_opted_out"] = opted_out
         require(
-            browser.frames() == [main] and not self.topmost(main),
+            self.windows() == [main] and not self.topmost(main),
             "Unexpected initial window",
         )
         if self.isolated:
@@ -231,28 +315,52 @@ class AutoFloat(smoke.Smoke):
         result["frame_before_switch"] = latest()
         browser.key(main, 9, smoke.VK_CONTROL)  # Ctrl+Tab
         self.wait("Ctrl+Tab destination", lambda: browser.state(main) == destination)
-        expect_float = enabled and not self.isolated
+        expect_float = enabled and not opted_out and self.isolated is None
+        floating = None
         if expect_float:
-            frames = self.wait("two Astra frames", lambda: self.window_count(2))
-            (floating,) = (f for f in frames if f != main)
-            self.wait(
-                "topmost video",
-                lambda: self.topmost(floating) and browser.state(floating) == playing,
-            )
+            def companion():
+                handles = self.windows()
+                if len(handles) != 2 or main not in handles or browser.frames() != [main]:
+                    return None
+                return next(
+                    (hwnd for hwnd in handles if hwnd != main and self.topmost(hwnd)), None
+                )
+
+            floating = self.wait("topmost video companion", companion)
             baseline = latest()
-            self.wait("continued visible playback", lambda: latest() >= baseline + 3)
+            decoded = result["quality_total_frames"]
+            self.wait(
+                "continued visible playback",
+                lambda: latest() >= baseline + 3
+                and result["quality_total_frames"] >= decoded + 3,
+            )
             result["frame_after_float"] = latest()
+            result["resize_window_pixels"] = self.resize_companion(floating)
+            baseline = latest()
+            decoded = result["quality_total_frames"]
+            self.wait(
+                "continued visible playback after resizing",
+                lambda: latest() >= baseline + 3
+                and result["quality_total_frames"] >= decoded + 3,
+            )
+            result["frame_after_resize"] = latest()
             result["floating_topmost"] = self.topmost(floating)
             require(result["floating_topmost"], "Floating window lost topmost style")
+            result["source_kept_focus"] = self.get_foreground() == main
+            require(result["source_kept_focus"], "Automatic float changed foreground focus")
             browser.capture(floating, smoke.PW_RENDERFULLCONTENT).save(
                 self.args.out / "floating.png"
             )
         else:
-            reason = "the background guard" if self.isolated else "the disabled setting"
+            reason = "the disabled setting"
+            if opted_out:
+                reason = "the page's PiP opt-out"
+            elif self.isolated:
+                reason = "the background guard"
             until = time.monotonic() + 2.05
             while time.monotonic() < until:
                 require(
-                    browser.frames() == [main] and not self.topmost(main),
+                    self.windows() == [main] and not self.topmost(main),
                     f"Astra floated the video despite {reason}",
                 )
                 time.sleep(0.05)
@@ -260,23 +368,52 @@ class AutoFloat(smoke.Smoke):
             browser.state(main) == destination and not self.topmost(main),
             "Destination window changed",
         )
+        result["windows"] = len(self.windows())
+        require(
+            result["windows"] == (2 if expect_float else 1), "Unexpected window count after switch"
+        )
         if self.isolated:
             self.require_background()
+        else:
+            require(self.get_foreground() == main, "The source window lost foreground focus")
+        baseline = latest()
+        decoded = result["quality_total_frames"]
+        browser.key(main, ord("1"), smoke.VK_CONTROL)
+        self.wait(
+            "the original video document to resume rendering in the source window",
+            lambda: browser.state(main) == playing
+            and self.windows() == [main]
+            and latest() >= baseline + 3
+            and result["quality_total_frames"] >= decoded + 3,
+        )
+        result["frame_after_return"] = latest()
+        if expect_float:
+            require(not browser.owns(floating), "Selecting the original tab did not close PiP")
+            require(self.get_foreground() == main, "Returning to the original tab changed foreground focus")
+            browser.key(main, 9, smoke.VK_CONTROL)
+            floating = self.wait("companion after switching away again", companion)
+            browser.post(floating, smoke.WM_CLOSE)
+            self.wait("companion dismissal", lambda: self.windows() == [main])
+            result["destination_preserved_after_dismissal"] = browser.state(main) == destination
+            require(result["destination_preserved_after_dismissal"], "Dismissing PiP changed the selected tab")
+            require(self.get_foreground() == main, "Dismissing PiP changed foreground focus")
+            browser.key(main, ord("1"), smoke.VK_CONTROL)
             baseline = latest()
-            decoded = result["quality_total_frames"]
+            self.wait("video resumed before navigation case", lambda: browser.state(main) == playing and latest() > baseline)
+            browser.key(main, 9, smoke.VK_CONTROL)
+            self.wait("companion before its page navigates", companion)
+            self.server.advance.set()
+            self.wait("navigation retires the companion", lambda: self.windows() == [main])
+            require(browser.state(main) == destination, "Video navigation changed the source selection")
+            require(self.get_foreground() == main, "Video navigation changed foreground focus")
             browser.key(main, ord("1"), smoke.VK_CONTROL)
             self.wait(
-                "the original video document to resume rendering",
-                lambda: browser.state(main) == playing
-                and latest() >= baseline + 3
-                and result["quality_total_frames"] >= decoded + 3,
+                "navigated document remains on the original tab",
+                lambda: browser.state(main) == ("Navigated video tab \u2014 Astra", base + "navigated"),
             )
-            result["frame_after_return"] = latest()
+            result["navigation_returned_to_original_tab"] = True
+        if self.isolated:
             self.require_background()
-        result["windows"] = len(browser.frames())
-        require(
-            result["windows"] == (2 if expect_float else 1), "Unexpected final window count"
-        )
         with self.server.lock:
             result["video_requests"] = self.server.ready[f"/{case}/video"]
         require(result["video_requests"] == 1, "Video page was requested again")
@@ -285,7 +422,7 @@ class AutoFloat(smoke.Smoke):
             "background guard and resumed playback" if self.isolated else "foreground auto-float"
         )
         self.passed(
-            f"{description}, auto_float_video={enabled}, {result['windows']} window(s), one video request"
+            f"{description}, case={case}, {result['windows']} window(s) after switch, one video request"
         )
 
 
@@ -317,6 +454,7 @@ def main():
         ):
             server.ready = Counter()
             server.lock = threading.Lock()
+            server.advance = threading.Event()
             worker = threading.Thread(
                 target=server.serve_forever, args=(0.05,), daemon=True
             )
@@ -325,16 +463,17 @@ def main():
             try:
                 test.launch()
                 test.close()
-                for enabled in (True, False):
-                    test.exercise(
-                        enabled, report.setdefault("on" if enabled else "off", {})
-                    )
+                for case in ("on", "off") if isolated else CASES:
+                    test.exercise(case, report.setdefault(case, {}))
                 report["status"] = "passed"
             finally:
                 if test.browser:
                     test.browser.cleanup()
                 server.shutdown()
                 worker.join()
+    except ForegroundUnavailable as error:
+        report.update(status="inconclusive", error=str(error))
+        raise SystemExit(str(error)) from error
     except Exception as error:
         report["error"] = str(error)
         raise

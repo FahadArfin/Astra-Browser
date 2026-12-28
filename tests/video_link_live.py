@@ -1,4 +1,4 @@
-"""Check the public video link command through the isolated Windows runner."""
+"""Check Astra's native WebView2 link commands on an isolated desktop."""
 
 import argparse
 import ctypes
@@ -27,24 +27,34 @@ from wizard import BM_CLICK
 
 
 MENU_ITEM = "Open video in WebRust2…"
+CLEAN_COPY = "Copy clean link"
+STANDARD_COPY = {"Copy link", "Copy link address"}
 PROMPT = "WebRust2 · Servo MSE"
 SHARED = "https://www.youtube.com/watch?v=8aGhZQkoFbQ&si=fixture"
 CLEAN = "https://www.youtube.com/watch?v=8aGhZQkoFbQ"
+ORDINARY_CLEAN = "/unvisited?q=%2F%20&flag&q=a+b&si=record-value#part"
 WM_RBUTTONDOWN, WM_RBUTTONUP, MK_RBUTTON = 0x0204, 0x0205, 0x0002
 EDIT_ID, IDCANCEL = 100, 2
 VK_F9 = 0x78
+WM_PASTE = 0x0302
 
-PAGES = {"/video": ("Astra fixture public video", SHARED),
-         "/ordinary": ("Astra fixture ordinary link", "/unvisited")}
+PAGES = {
+    "/video": ("Astra fixture public video", SHARED),
+    "/ordinary": (
+        "Astra fixture tracked link",
+        "/unvisited?q=%2F%20&utm_source=fixture&flag&q=a+b&si=record-value#part",
+    ),
+    "/signed": ("Astra fixture signed link", "/unvisited?signature=fixture&utm_source=fixture"),
+}
 
 
 class VideoFixture(FixtureHandler):
     def do_GET(self):
         path = self.path
         if path not in PAGES:
-            if path == "/unvisited":
+            if path.partition("?")[0] == "/unvisited":
                 with self.server.lock:
-                    self.server.ready[path] += 1
+                    self.server.ready["/unvisited"] += 1
             return self.send_error(404)
         title, href = PAGES[path]
         page = f"""<!doctype html><meta charset="utf-8"><title>{title}</title>
@@ -86,9 +96,15 @@ addEventListener('load', () => mark('ready'));
         self.send_error(403)
 
 
-def inspect_link_menu(windows, invoke):
+def inspect_link_menu(windows, invoke, isolated):
     handles = ",".join(str(hwnd) for hwnd in windows)
-    should_invoke = "$true" if invoke else "$false"
+    if invoke not in (None, MENU_ITEM, CLEAN_COPY):
+        raise ValueError("Only Astra fixture commands may be invoked")
+    if invoke == CLEAN_COPY:
+        from address_ops_live import require_private_station
+
+        require_private_station(isolated)
+    command = invoke or ""
     try:
         return json.loads(powershell(rf"""
 $ErrorActionPreference = 'Stop'
@@ -106,13 +122,20 @@ do {{
             $items = @($root.FindAll($scope, $condition))
             $names = @($items | ForEach-Object {{ $_.Current.Name }})
             if (-not ($names | Where-Object {{ $linkCommands -contains $_ }})) {{ continue }}
-            $matches = @($items | Where-Object {{ $_.Current.Name -ceq '{MENU_ITEM}' }})
+            $invokePattern = [Windows.Automation.InvokePattern]::Pattern
+            $actionable = @($items | Where-Object {{
+                $pattern = $null
+                $_.Current.IsEnabled -and $_.TryGetCurrentPattern($invokePattern, [ref]$pattern)
+            }} | ForEach-Object {{ $_.Current.Name }})
+            $matches = @($items | Where-Object {{ $_.Current.Name -ceq '{command}' }})
             $invoked = $false
-            if ({should_invoke} -and $matches.Count -eq 1) {{
+            if ('{command}' -and $matches.Count -eq 1) {{
                 $matches[0].GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
                 $invoked = $true
             }}
-            ConvertTo-Json -Compress -InputObject @{{ hwnd=$hwnd; names=$names; invoked=$invoked }}
+            ConvertTo-Json -Compress -InputObject @{{
+                hwnd=$hwnd; names=$names; actionable=$actionable; invoked=$invoked
+            }}
             exit
         }} catch [Windows.Automation.ElementNotAvailableException] {{}}
     }}
@@ -174,7 +197,11 @@ class LinkCheck:
         ))
         return state
 
-    def choose(self, frame, path, invoke):
+    def choose(self, frame, path, *, invoke=None):
+        if invoke == CLEAN_COPY:
+            self.require_clipboard_station(frame)
+            sequence = bind(self.isolated.user, "GetClipboardSequenceNumber", w.DWORD)
+            clipboard_before = sequence()
         target, point = self.wait("the owned WebView2 render widget", lambda: self.isolated.target(self.browser, frame))
         pids = {self.browser.process.pid, self.native.pid(target)} - {None}
         existing = self.windows(pids)
@@ -195,9 +222,22 @@ class LinkCheck:
         windows = [*popups, target, frame]
         for window in windows:
             self.isolated.window_thread(self.browser, window)
-        menu = inspect_link_menu(windows, invoke)
-        if menu["names"].count(MENU_ITEM) != int(invoke) or menu["invoked"] != invoke:
-            raise SmokeFailure(f"Unexpected link menu items for {path}: {menu['names']!r}")
+        if invoke == CLEAN_COPY:
+            self.require_clipboard_station(frame)
+            if sequence() != clipboard_before:
+                raise SmokeFailure("The link context menu changed the private clipboard before invocation")
+        menu = inspect_link_menu(windows, invoke, self.isolated)
+        names = menu["names"]
+        if (names.count(MENU_ITEM) != int(path == "/video") or menu["invoked"] != bool(invoke)
+                or names.count(CLEAN_COPY) != int(path != "/signed") or STANDARD_COPY.isdisjoint(names)):
+            raise SmokeFailure(f"Unexpected link menu items for {path}: {names!r}")
+        custom = [name for name in (CLEAN_COPY, MENU_ITEM) if name in names]
+        if custom:
+            after_copy = next(index + 1 for index, name in enumerate(names) if name in STANDARD_COPY)
+            if names[after_copy:after_copy + len(custom)] != custom:
+                raise SmokeFailure(f"Link actions did not follow the standard copy command: {names!r}")
+            if any(name not in menu["actionable"] for name in custom):
+                raise SmokeFailure(f"Custom link action was disabled or missing Invoke: {menu!r}")
         menu_window = menu.pop("hwnd")
         if not invoke:
             self.isolated.window_thread(self.browser, menu_window)
@@ -206,6 +246,37 @@ class LinkCheck:
             if not self.native.post_message(menu_window, WM_KEYDOWN, VK_ESCAPE, 1):
                 raise win_error("PostMessageW(Escape to link menu)")
         return menu
+
+    def require_clipboard_station(self, *windows):
+        from address_ops_live import require_private_station
+
+        require_private_station(self.isolated)
+        for hwnd in windows:
+            self.browser.require_owned(hwnd)
+            self.isolated.window_thread(self.browser, hwnd)
+
+    def check_copied_link(self, frame, source, path, expected):
+        edit = self.browser.address(frame)
+        self.require_clipboard_station(frame, edit)
+        sequence = bind(self.isolated.user, "GetClipboardSequenceNumber", w.DWORD)
+        before = sequence()
+        menu = self.choose(frame, path, invoke=CLEAN_COPY)
+        self.wait("new clipboard contents on the private station", lambda: sequence() != before)
+        if self.browser.frames() != [frame] or self.browser.state(frame) != source:
+            raise SmokeFailure(f"Copying the link from {path} changed the source view")
+
+        self.require_clipboard_station(frame, edit)
+        if not self.browser.send(edit, WM_SETTEXT, 0, ctypes.create_unicode_buffer("")):
+            raise SmokeFailure("Could not prepare the address field for the clipboard readback")
+        self.browser.post(edit, WM_PASTE)
+        observed = self.wait("the clean link in the native address field", lambda: (
+            state[1] if (state := self.browser.state(frame)) and state[1] else None
+        ))
+        if observed != expected:
+            raise SmokeFailure(f"Copy clean link returned the wrong fixture URL for {path}")
+        if not self.browser.send(edit, WM_SETTEXT, 0, ctypes.create_unicode_buffer(source[1])):
+            raise SmokeFailure("Could not restore the loopback address text")
+        return menu, observed
 
     def cancel_prompt(self, frame):
         def prompt():
@@ -252,36 +323,87 @@ class LinkCheck:
             raise SmokeFailure("Could not restore the loopback address text")
         return prompt
 
-    def run(self, report):
+    def run(self, report, clipboard):
         frame = self.wait("the isolated Astra frame", lambda: next(iter(self.browser.frames()), None))
         self.isolated.window_thread(self.browser, frame)
         source = self.load(frame, "/video")
-        report["address_shortcut"] = self.check_shortcut(frame, source)
-        report["video_menu"] = self.choose(frame, "/video", True)
-        report["prompt"] = self.cancel_prompt(frame)
-        if self.browser.frames() != [frame] or self.browser.state(frame) != source:
-            raise SmokeFailure("Cancelling WebRust2 changed the original browser view")
+        if clipboard:
+            report["video_copy_menu"], report["copied_video_url"] = self.check_copied_link(
+                frame, source, "/video", CLEAN,
+            )
+        else:
+            report["address_shortcut"] = self.check_shortcut(frame, source)
+            report["video_menu"] = self.choose(frame, "/video", invoke=MENU_ITEM)
+            report["prompt"] = self.cancel_prompt(frame)
+            if self.browser.frames() != [frame] or self.browser.state(frame) != source:
+                raise SmokeFailure("Cancelling WebRust2 changed the original browser view")
         ordinary = self.load(frame, "/ordinary")
-        report["ordinary_menu"] = self.choose(frame, "/ordinary", False)
-        if self.browser.state(frame) != ordinary or self.fixture.beacons("/unvisited"):
+        if clipboard:
+            expected = f"http://127.0.0.1:{self.fixture.server_port}{ORDINARY_CLEAN}"
+            report["ordinary_menu"], report["copied_url"] = self.check_copied_link(
+                frame, ordinary, "/ordinary", expected,
+            )
+        else:
+            report["ordinary_menu"] = self.choose(frame, "/ordinary")
+            if self.browser.state(frame) != ordinary:
+                raise SmokeFailure("Opening the tracked link menu changed the source page")
+        signed = self.load(frame, "/signed")
+        if clipboard:
+            self.require_clipboard_station(frame)
+            sequence = bind(self.isolated.user, "GetClipboardSequenceNumber", w.DWORD)
+            before = sequence()
+        report["signed_menu"] = self.choose(frame, "/signed")
+        if clipboard:
+            self.require_clipboard_station(frame)
+            if sequence() != before:
+                raise SmokeFailure("Opening the signed link menu changed the private clipboard")
+            report["signed_clipboard_unchanged"] = True
+        if self.browser.state(frame) != signed or self.fixture.beacons("/unvisited"):
             raise SmokeFailure("The unrelated link was unexpectedly followed")
         if self.fixture.beacons("video_connects"):
             raise SmokeFailure("The WebView2 test attempted to connect to the video site")
+
+
+def launch_clipboard_worker(args):
+    from address_ops_live import STATION_ENV, job_exit_code, launch_desktop_job, private_station
+
+    with private_station() as (station, desktop):
+        command = [sys.executable, "-B", str(Path(__file__).resolve()), "--clipboard-worker",
+                   "--exe", str(args.exe), "--out", str(args.out)]
+        env = {**os.environ, STATION_ENV: station, "ASTRA_DIAGNOSTIC_DESKTOP": desktop,
+               "PYTHONUTF8": "1"}
+        with launch_desktop_job(command, env, f"{station}\\{desktop}") as job:
+            status = job_exit_code(job, 35000)
+            if status is None:
+                raise SmokeFailure("The isolated clipboard worker exceeded 35 seconds")
+            if not (args.out / "results.json").is_file():
+                raise SmokeFailure(f"The isolated clipboard worker exited without results ({status})")
+            return status
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--clipboard", action="store_true", help="Check exact copy on a new private Windows station")
+    mode.add_argument("--clipboard-worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     args.exe, args.out = args.exe.resolve(), args.out.resolve()
     if sys.platform != "win32" or not args.exe.is_file():
         parser.error("Provide an existing Windows Astra executable")
-    check_desktop()
+    if args.clipboard:
+        try:
+            args.out.mkdir(parents=True)
+            return launch_clipboard_worker(args)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+            print(f"FAIL  {error}", file=sys.stderr)
+            return 1
     args.out.mkdir(parents=True, exist_ok=True)
     with args.exe.open("rb") as executable:
         report = {"sha256": hashlib.file_digest(executable, "sha256").hexdigest(), "status": "failed"}
     try:
+        check_desktop()
         isolated = IsolatedWheel()
         with (tempfile.TemporaryDirectory(prefix="astra-video-link-", ignore_cleanup_errors=True) as temp,
               loopback_fixture() as fixture):
@@ -298,15 +420,23 @@ def main():
                 "--disable-background-networking "
                 f"--proxy-server=http://127.0.0.1:{fixture.server_port}"
             )
-            with patch.dict(os.environ, env, clear=True):
-                browser = Browser(isolated.native(), executable, root / "profile", args.out, restore=False)
+            if args.clipboard_worker:
+                from address_ops_live import StationBrowser
+
+                browser = StationBrowser(isolated.native(), executable, root / "profile", env, isolated)
+            else:
+                with patch.dict(os.environ, env, clear=True):
+                    browser = Browser(isolated.native(), executable, root / "profile", args.out, restore=False)
             try:
-                LinkCheck(browser, isolated, fixture).run(report)
+                LinkCheck(browser, isolated, fixture).run(report, args.clipboard_worker)
             finally:
-                close(browser)
+                if args.clipboard_worker:
+                    browser.cleanup()
+                else:
+                    close(browser)
                 report["blocked_external_connects"] = fixture.beacons("blocked_connects")
         report["status"] = "passed"
-    except (OSError, RuntimeError, subprocess.SubprocessError, ValueError) as error:
+    except (OSError, RuntimeError, subprocess.SubprocessError, ValueError, KeyError) as error:
         report["error"] = str(error)
         print(f"FAIL  {error}", file=sys.stderr)
     (args.out / "results.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")

@@ -1,6 +1,7 @@
-"""Check media controls on a synthetic 1080p AV1 clip in an isolated Astra profile."""
+"""Check media controls and renderer playback reporting on a local AV1 clip."""
 
 import argparse
+import os
 import ctypes
 import hashlib
 import json
@@ -11,14 +12,16 @@ import shutil
 import subprocess
 import sys
 import time
-from unittest.mock import patch
 from urllib.parse import urlsplit
 
 import codec_comparison
 import playback
+from gpu_memory import gpu_process_memory
 from performance_settings import START_FRESH, WM_COMMAND, SettingsBrowser
+from quick_sleep import TaskRows
 from smoke import PW_RENDERFULLCONTENT, SmokeFailure, VK_CONTROL, VK_SHIFT, WM_CLOSE, WM_SETTEXT
-from wizard import IDOK, WM_CHAR, WM_CONTEXTMENU, disposable_workspace
+from tab_memory import cells
+from wizard import BM_CLICK, IDOK, WM_CHAR, WM_CONTEXTMENU, disposable_workspace
 
 
 PICKER_RESULTS = 102
@@ -33,7 +36,9 @@ CLIP_SECONDS = 18
 PLAYBACK_TITLE = "Astra playback check"
 STATISTICS_TITLE = "Playback statistics"
 VOLUME_TITLE = "Set volume"
-VOLUME_PROBE = b"""<script>
+MEDIA_CONTROLS_PAGE = playback.PAGE + b"""<script>
+// Keep the player running through the native Task Manager refreshes.
+v.loop = true;
 let lastVolume = v.volume;
 v.addEventListener("volumechange", () => {
     if (v.volume === lastVolume) return;
@@ -43,6 +48,8 @@ v.addEventListener("volumechange", () => {
 </script>"""
 DECODER = re.compile(r"\bD3D11(?:VideoDecoder)?\b", re.IGNORECASE)
 VIDEO_SIZE = re.compile(r"\b1920\s*[×x]\s*1080\b", re.IGNORECASE)
+INSPECT_PROCESS = 101
+FIND_RENDERER = 111
 
 
 class MediaBrowser(SettingsBrowser):
@@ -187,17 +194,41 @@ def verify_media_shortcuts(browser, frame, report):
         return int(stamp.group(1))
 
     start = position("before_seek")
-    browser.post(frame, WM_APPCOMMAND, frame, 49 << 16)
+    isolated = bool(os.environ.get("ASTRA_DIAGNOSTIC_DESKTOP"))
+    if isolated:
+        from isolated_checks import check_desktop
+        check_desktop()
+        # The OS transport handler accepts input only on the foreground
+        # frame. Exercise the same seek actions through the owned picker.
+        evidence["transport"] = "Astra media controls"
+        browser.post(frame, WM_APPCOMMAND, frame, 49 << 16)
+        if position("background_seek_guard") != start:
+            raise SmokeFailure("A background window accepted the global media command")
+    else:
+        evidence["transport"] = "Windows media keys"
+
+    def seek(direction, code):
+        if isolated:
+            browser.open_media_controls(frame)
+            browser.choose("Control media on a tab", PLAYBACK_TITLE, single=True)
+            browser.choose("Media controls", direction + " 10 seconds")
+        else:
+            browser.post(frame, WM_APPCOMMAND, frame, code << 16)
+
+    seek("Forward", 49)
     forward = position("after_forward")
-    browser.post(frame, WM_APPCOMMAND, frame, 50 << 16)
+    seek("Back", 50)
     back = position("after_back")
     if forward != start + 10 or abs(back - start) > 1:
         raise SmokeFailure(f"Unexpected seek positions {start}, {forward}, {back}")
-    print("PASS  Windows ten-second seek commands moved the paused video", flush=True)
-    browser.post(frame, WM_APPCOMMAND, frame, APPCOMMAND_MEDIA_PLAY_PAUSE << 16)
+    print(f"PASS  {evidence['transport']} moved the paused video by ten seconds", flush=True)
+    if isolated:
+        browser.key(frame, VK_SPACE, VK_CONTROL, VK_SHIFT)
+    else:
+        browser.post(frame, WM_APPCOMMAND, frame, APPCOMMAND_MEDIA_PLAY_PAUSE << 16)
     evidence["resumed_statistics"] = browser.shortcut_statistics(frame)
     verify_playback_state(evidence["resumed_statistics"], "Playing")
-    print("PASS  The window media play/pause command resumed playback", flush=True)
+    print("PASS  The play/pause command resumed playback", flush=True)
 
 
 def verify_exact_volume(browser, frame, events):
@@ -227,14 +258,64 @@ def verify_exact_volume(browser, frame, events):
     return volume
 
 
+def wait_task_playback_row(browser, reader, manager, url, expected, evidence):
+    def observe():
+        rows = reader.read(manager, browser.process.pid)
+        evidence["rows"] = rows
+        if len(rows) != 1 or rows[0]["name"] != PLAYBACK_TITLE:
+            return None
+        row = cells(rows[0])
+        if (
+            row.get("Address") == url
+            and row.get("Playback") == expected
+            and re.fullmatch(r"[1-9]\d*", row.get("Renderer PID(s)", ""))
+        ):
+            return row
+
+    return browser.wait(f"the mapped fixture tab to show {expected!r}", observe)
+
+
+def verify_renderer_playback(browser, manager, row, evidence):
+    find_renderer = browser.control(manager, FIND_RENDERER)
+    browser.wait("Find renderer to be enabled", lambda: browser.is_enabled(find_renderer))
+    browser.post(find_renderer, BM_CLICK)
+    inspect = browser.control(manager, INSPECT_PROCESS)
+    browser.wait("Inspect process to be enabled", lambda: browser.is_enabled(inspect))
+    browser.post(inspect, BM_CLICK)
+    dialog = browser.dialog("Process details")
+    try:
+        pid = int(row["Renderer PID(s)"])
+        heading = f"Renderer · PID {pid}"
+        static_messages = (
+            browser.edit_text(control)
+            for control in browser.owned_windows(dialog)
+            if browser.class_of(control).lower() == "static"
+        )
+        details = next((text for text in static_messages if " · PID " in text), "")
+        evidence["renderer_details"] = details
+        if not details.startswith(heading + "\r\n"):
+            raise SmokeFailure(f"Expected process heading {heading!r}. Read {details!r}")
+        expected = f"  {PLAYBACK_TITLE} (window {row['Window']}) · {row['Playback']}"
+        if expected not in details.splitlines():
+            raise SmokeFailure(f"Renderer {pid} did not report {expected!r}. Read {details!r}")
+        working_set = re.search(r"\bWorking set \(MiB\): (\d+(?:\.\d+)?)", details)
+        if not working_set or float(working_set[1]) <= 0:
+            raise SmokeFailure(f"Renderer {pid} did not report a positive working set")
+        if "RAM measurements cover the whole renderer" not in details:
+            raise SmokeFailure("Renderer details did not identify the scope of the RAM sample")
+        evidence.update(renderer_pid=pid, working_set_mib=float(working_set[1]))
+    finally:
+        browser.close_statistics(dialog)
+
+
 def run(exe, out, timeout, ffmpeg, ffprobe, report):
     with disposable_workspace() as workspace:
         clip, report["fixture"] = codec_comparison.make(
             ffmpeg, ffprobe, workspace, "av1", 1080, duration=CLIP_SECONDS
         )
         with (
-            patch.object(playback, "PAGE", playback.PAGE + VOLUME_PROBE),
-            playback.fixture(clip, "autoplay") as (url, events),
+            playback.fixture(clip, "autoplay", document=MEDIA_CONTROLS_PAGE) as (url, events),
+            TaskRows() as reader,
         ):
             browser = MediaBrowser(
                 exe, workspace / "data", out, urlsplit(url).port, timeout
@@ -264,11 +345,17 @@ def run(exe, out, timeout, ffmpeg, ffprobe, report):
 
                 browser.key(frame, 0x1B, VK_SHIFT)
                 manager = browser.dialog("Browser Task Manager")
+                active = report["task_renderer_playing"] = {}
+                row = wait_task_playback_row(
+                    browser, reader, manager, url, "Playing · quiet", active
+                )
+                verify_renderer_playback(browser, manager, row, active)
+                print("PASS  Task Manager paired quiet playback with its renderer's RAM", flush=True)
                 playback_button = browser.control(manager, 109)
                 browser.capture(manager, PW_RENDERFULLCONTENT).save(
                     out / "task-playback.png"
                 )
-                browser.post(playback_button, 0x00F5)  # BM_CLICK
+                browser.post(playback_button, BM_CLICK)
                 dialog, report["task_playback"] = browser.statistics()
                 verify_statistics(report["task_playback"])
                 browser.close_statistics(dialog)
@@ -294,20 +381,29 @@ def run(exe, out, timeout, ffmpeg, ffprobe, report):
                 browser.key(frame, ord("G"), VK_CONTROL, VK_SHIFT)
                 dialog = browser.dialog("GPU and memory")
                 report["gpu_report"] = browser.edit_text(browser.control(dialog, DIALOG_TEXT))
-                gpu = re.search(
-                    r"WebView2 GPU \(PID (\d+)\) +([\d.]+) MiB dedicated · ([\d.]+) MiB shared",
-                    report["gpu_report"],
-                )
-                if not gpu:
+                gpu_processes = gpu_process_memory(report["gpu_report"])
+                gpu = next((row for row in gpu_processes if row["role"] == "WebView2 GPU"), None)
+                if gpu is None:
                     raise SmokeFailure("WebView2 GPU process counters unavailable on this machine")
-                report["gpu_process"] = {
-                    "pid": int(gpu[1]), "dedicated_mib": float(gpu[2]), "shared_mib": float(gpu[3]),
-                }
-                if report["gpu_process"]["dedicated_mib"] <= 0:
+                report["gpu_process"] = gpu
+                if max(gpu["dedicated_mib"] or 0.0, gpu["dedicated_lower_bound_mib"] or 0.0) <= 0:
                     raise SmokeFailure("Expected a positive dedicated GPU reading during Radeon playback")
                 browser.capture(dialog, PW_RENDERFULLCONTENT).save(out / "av1-gpu.png")
                 browser.close_statistics(dialog)
                 print("PASS  Read WebView2 GPU process counters during playback", flush=True)
+
+                browser.key(frame, VK_SPACE, VK_CONTROL, VK_SHIFT)
+                paused = report["task_renderer_paused"] = {}
+                paused["statistics"] = browser.shortcut_statistics(frame)
+                verify_playback_state(paused["statistics"], "Paused or ended")
+                browser.key(frame, 0x1B, VK_SHIFT)
+                manager = browser.dialog("Browser Task Manager")
+                row = wait_task_playback_row(
+                    browser, reader, manager, url, "No active playback", paused
+                )
+                verify_renderer_playback(browser, manager, row, paused)
+                browser.post(manager, WM_CLOSE)
+                print("PASS  Task Manager and renderer details reported the paused player", flush=True)
             finally:
                 browser.cleanup()
 

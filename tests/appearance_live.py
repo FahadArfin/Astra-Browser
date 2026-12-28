@@ -1,6 +1,7 @@
 """Exercise Astra's native appearance settings on an isolated Windows desktop."""
 
 import argparse
+from collections import Counter
 import ctypes
 from ctypes import wintypes
 import hashlib
@@ -12,6 +13,7 @@ import sys
 import time
 import winreg
 
+from chrome_icon_probe import verify_chrome_icons
 from isolated_checks import check_desktop
 from performance_settings import CB_ERR, CB_SELECTSTRING, SETTINGS_TITLE, START_FRESH, SettingsBrowser
 from smoke import (
@@ -36,6 +38,11 @@ GW_OWNER = 4
 SPI_GETHIGHCONTRAST = 0x0042
 HCF_HIGHCONTRASTON = 1
 COLOR_WINDOW = 5
+COLOR_WINDOWTEXT = 8
+PW_CLIENTONLY = 1
+EM_POSFROMCHAR = 0x00D6
+ADDRESS_FONT_PREFIX = "|||"
+ADDRESS_FONT_SAMPLES = tuple(glyph * 12 for glyph in "WiMlm08")
 
 
 class HighContrast(ctypes.Structure):
@@ -51,8 +58,17 @@ def windows_appearance(user):
     if not query(SPI_GETHIGHCONTRAST, info.size, ctypes.byref(info), 0):
         raise win_error("SPI_GETHIGHCONTRAST")
     if info.flags & HCF_HIGHCONTRASTON:
-        color = bind(user, "GetSysColor", wintypes.DWORD, ctypes.c_int)(COLOR_WINDOW)
-        return {"contrast": True, "window_rgb": [(color >> shift) & 255 for shift in (0, 8, 16)]}
+        get_color = bind(user, "GetSysColor", wintypes.DWORD, ctypes.c_int)
+
+        def system_rgb(index):
+            color = get_color(index)
+            return [(color >> shift) & 255 for shift in (0, 8, 16)]
+
+        return {
+            "contrast": True,
+            "window_rgb": system_rgb(COLOR_WINDOW),
+            "window_text_rgb": system_rgb(COLOR_WINDOWTEXT),
+        }
     registry_path = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, registry_path) as registry:
@@ -149,17 +165,177 @@ def geometry(smoke, title, edit, *, during_resize=False):
         "caption_hits": caption_hits,
         "caption_gap_in_capture": [gap_x - left, gap_y - top],
         "caption_gap_hit": gap_hit,
+        "opaque_chrome_in_capture": [origin_x - left + title.px(3), gap_y - top],
         "address_hit": title.verify_address(edit),
     }
 
 
-def capture(smoke, title, edit, name, theme, windows, *, expect_accent=True, during_resize=False):
+def rounded_chrome_pixels(image, title, state, density):
+    """Sample the painted silhouettes of the selected tab and address field."""
+    px = title.px
+    compact = density == "compact"
+    origin_x, origin_y = state["client_origin_in_capture"]
+
+    def sample(x, y):
+        return pixel(image, origin_x + x, origin_y + y)
+
+    def near(first, second):
+        return all(abs(a - b) <= 1 for a, b in zip(first, second))
+
+    toolbar_top = px(34 if compact else 40)
+    edit = state["address_edit_in_client"]
+    center_x = edit["left"] + edit["width"] // 2
+    center_y = edit["top"] + edit["height"] // 2
+    surface = sample(center_x, toolbar_top + px(2))
+    tray = pixel(image, *state["opaque_chrome_in_capture"])
+
+    # In this wide layout the site info and bookmark buttons flank the edit.
+    side = px(30 if compact else 34)
+    pad = 0 if compact else px(1)
+    left = edit["left"] - px(4) - side
+    right = edit["left"] + edit["width"] + px(4) + side
+    top = center_y - side // 2 - pad
+    bottom = top + side + 2 * pad
+    outer_rows = (top + px(3), bottom - 1 - px(3))
+    outer_columns = (left + px(2), right - 1 - px(2))
+    address = {
+        "bounds_in_client": [left, top, right, bottom],
+        "toolbar_rgb": surface,
+        "corner_rgb": [sample(x, y) for y in outer_rows for x in outer_columns],
+        "center_rgb": [sample(center_x, y) for y in outer_rows],
+    }
+    address["passed"] = (
+        all(near(rgb, surface) for rgb in address["corner_rgb"])
+        and all(not near(rgb, surface) for rgb in address["center_rgb"])
+        and near(*address["center_rgb"])
+    )
+
+    # A flat row near the tab base locates the actual selected tab edges.
+    # The upper corners should expose the tray while the base joins the toolbar.
+    base_y = toolbar_top - px(2)
+    span = [x for x in range(state["client_width"]) if near(sample(x, base_y), surface)]
+    tab = {"tray_rgb": tray, "base_fill_width": len(span), "passed": False}
+    if span and len(span) >= px(80) and len(span) == span[-1] - span[0] + 1:
+        left, right = span[0], span[-1]
+        top_y = px(4 if compact else 6) + px(1)
+        tab.update(
+            base_span_in_client=[left, right],
+            corner_rgb=[sample(left + px(1), top_y), sample(right - px(1), top_y)],
+            top_center_rgb=sample((left + right) // 2, top_y),
+            join_rgb=[sample(left, toolbar_top - 1), sample(right, toolbar_top - 1)],
+        )
+        tab["passed"] = (
+            not near(surface, tray)
+            and all(near(rgb, tray) for rgb in tab["corner_rgb"])
+            and near(tab["top_center_rgb"], surface)
+            and all(near(rgb, surface) for rgb in tab["join_rgb"])
+        )
+    return {"address_field": address, "selected_tab": tab}
+
+
+def reference_address_advances(native, height, family):
+    gdi = ctypes.WinDLL("gdi32", use_last_error=True)
+    create_font = bind(gdi, "CreateFontW", wintypes.HANDLE, *([ctypes.c_int] * 5),
+                       *([wintypes.DWORD] * 8), wintypes.LPCWSTR)
+    get_face = bind(gdi, "GetTextFaceW", ctypes.c_int, wintypes.HDC,
+                    ctypes.c_int, wintypes.LPWSTR)
+    measure = bind(gdi, "GetTextExtentPoint32W", wintypes.BOOL, wintypes.HDC,
+                   wintypes.LPCWSTR, ctypes.c_int, ctypes.POINTER(wintypes.SIZE))
+    dc = native.create_dc(None)
+    if not dc:
+        raise win_error("CreateCompatibleDC for address font reference")
+    font = previous = None
+    try:
+        # Normal weight, DEFAULT_CHARSET and CLEARTYPE_QUALITY in physical pixels.
+        font = create_font(-height, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, family)
+        if not font:
+            raise win_error(f"CreateFontW({family})")
+        previous = native.select_object(dc, font)
+        if not previous or previous == ctypes.c_void_p(-1).value:
+            previous = None
+            raise win_error(f"SelectObject({family})")
+        face = ctypes.create_unicode_buffer(64)
+        if not get_face(dc, len(face), face):
+            raise win_error(f"GetTextFaceW({family})")
+
+        def width(text):
+            size = wintypes.SIZE()
+            if not measure(dc, text, len(text), ctypes.byref(size)):
+                raise win_error(f"GetTextExtentPoint32W({family})")
+            return size.cx
+
+        leading = width(ADDRESS_FONT_PREFIX)
+        return {"resolved_face": face.value,
+                "advances_px": [width(ADDRESS_FONT_PREFIX + sample) - leading
+                                for sample in ADDRESS_FONT_SAMPLES]}
+    finally:
+        if previous:
+            native.select_object(dc, previous)
+        if font:
+            native.delete_object(font)
+        native.delete_dc(dc)
+
+
+def verify_address_typography(smoke, title, edit, report):
+    browser = smoke.browser
+    width = edit_rect(smoke, title.frame, edit)["width"]
+    original = browser.edit_text(edit)
+    check = report["native_address_typography"] = {
+        "dpi": title.dpi, "reference_height_px": title.px(14),
+        "samples": ADDRESS_FONT_SAMPLES, "observed_advances_px": [],
+    }
+
+    def trailing_position(sample):
+        # Measure the same trailing glyph with and without the sample so the
+        # edit's left inset and the common prefix cancel out.
+        content = ADDRESS_FONT_PREFIX + sample
+        fixture = content + "|"
+        if not browser.send(edit, WM_SETTEXT, 0, ctypes.create_unicode_buffer(fixture)):
+            raise SmokeFailure("The native address edit rejected the typography fixture")
+        assert_equal(browser.edit_text(edit), fixture, "Native address typography input")
+        result = browser.scalar(edit, EM_POSFROMCHAR, len(content))
+        if result == -1:
+            raise SmokeFailure("Native address edit rejected the trailing glyph index")
+        return ctypes.c_short(result & 0xffff).value
+
+    try:
+        left = trailing_position("")
+        for sample in ADDRESS_FONT_SAMPLES:
+            right = trailing_position(sample)
+            if not 0 <= left < right < width:
+                raise SmokeFailure(f"Typography fixture is clipped in the address edit: {left}, {right}, {width}")
+            check["observed_advances_px"].append(right - left)
+    finally:
+        if not browser.send(edit, WM_SETTEXT, 0, ctypes.create_unicode_buffer(original)):
+            raise SmokeFailure("The native address edit could not restore its initial text")
+
+    references = check["references"] = {}
+    for family in ("Segoe UI", "Segoe UI Variable Text", "Consolas"):
+        sample = reference_address_advances(smoke.native, title.px(14), family)
+        error = max(abs(actual - expected) for actual, expected in zip(
+            check["observed_advances_px"], sample["advances_px"], strict=True,
+        ))
+        references[family] = {**sample, "max_error_px": error}
+    matches = [
+        family for family, sample in references.items()
+        if family.startswith("Segoe UI") and sample["resolved_face"].startswith("Segoe UI")
+        and sample["max_error_px"] <= 1
+    ]
+    if not matches or references["Consolas"]["max_error_px"] <= 1:
+        raise SmokeFailure(f"Native address advances do not distinguish a Segoe UI reference: {check}")
+    check["matching_references"] = matches
+
+
+def capture(smoke, title, edit, name, theme, windows, *, expect_accent=True,
+            during_resize=False, check_rounding=None):
     attempts = {}
 
     def inspect(image, state, flags):
         if [image.width, image.height] != state["window_size"]:
             return None
-        x, y = state["caption_gap_in_capture"]
+        # The caption grip may expose system material. Sample the solid gutter
+        # beside the vertical-tabs button to verify the underlying palette.
+        x, y = state["opaque_chrome_in_capture"]
         color = pixel(image, x, y)
         if windows["contrast"]:
             correct = list(color) == windows["window_rgb"]
@@ -178,9 +354,16 @@ def capture(smoke, title, edit, name, theme, windows, *, expect_accent=True, dur
                       for dx in range(cx - radius, cx + radius + 1)
                       for dy in range(cy - radius, cy + radius + 1)}
             glyph_colors[button] = len(colors)
-        result = {**state, "requested_palette": theme, "caption_gap_rgb": color,
+        result = {**state, "requested_palette": theme, "opaque_chrome_rgb": color,
+                  "caption_gap_rgb": pixel(image, *state["caption_gap_in_capture"]),
                   "custom_accent_pixels": accent_count, "caption_color_counts": glyph_colors,
                   "print_window_flags": flags}
+        if check_rounding and not windows["contrast"]:
+            corners = rounded_chrome_pixels(image, title, state, check_rounding)
+            result["rounded_chrome"] = corners
+            correct = correct and all(control["passed"] for control in corners.values())
+        elif check_rounding:
+            result["rounded_chrome"] = {"status": "unverified", "reason": "Windows contrast theme is active"}
         attempts[flags] = image, result
         if correct and all(count >= 2 for count in glyph_colors.values()):
             return image, result
@@ -218,6 +401,63 @@ def capture(smoke, title, edit, name, theme, windows, *, expect_accent=True, dur
     return {**result, "screenshot": filename}
 
 
+def verify_contrast_address_hint(smoke, title, edit, windows, report):
+    result = report["contrast_address_hint"] = {"status": "unverified"}
+    if not windows["contrast"]:
+        result["reason"] = "Windows contrast themes are off in this session"
+        return
+
+    paper, ink = windows["window_rgb"], windows["window_text_rgb"]
+    channel = max(range(3), key=lambda i: abs(ink[i] - paper[i]))
+    distance = abs(ink[channel] - paper[channel])
+    if distance < 16:
+        result["reason"] = "System window colors differ too little for a dimming check"
+        return
+    direction = 1 if ink[channel] > paper[channel] else -1
+    attempts = result["captures"] = {}
+
+    def painted():
+        assert_equal(smoke.browser.edit_text(edit), "", "Empty native address edit")
+        last_error = None
+        for flags in (PW_CLIENTONLY, PW_CLIENTONLY | PW_RENDERFULLCONTENT):
+            try:
+                image = smoke.browser.capture(edit, flags)
+            except OSError as error:
+                last_error = error
+                continue
+            end = min(image.width // 2, title.px(230))
+            if end <= title.px(12) or image.height < title.px(12):
+                continue
+            # Avoid the caret at the left and sample the separate empty region
+            # for the background. Test repeated ink pixels to allow for antialiasing.
+            counts = Counter(
+                pixel(image, x, y)[channel]
+                for y in range(image.height // 4, image.height * 3 // 4)
+                for x in range(title.px(4), end)
+            )
+            closest = max(
+                ((value - paper[channel]) * direction for value, count in counts.items() if count >= 3),
+                default=0,
+            )
+            background = pixel(image, image.width * 7 // 8, image.height // 2)
+            attempts[flags] = {
+                "background_rgb": background,
+                "channel_toward_expected_ink": round(closest / distance, 3),
+            }
+            # The original hint blends only 75% of the system ink. Allow
+            # a coverage margin for glyph antialiasing and COLORREF rounding.
+            if list(background) == paper and closest * 100 >= distance * 83:
+                return image, flags
+        if not attempts and last_error:
+            raise last_error
+        return None
+
+    image, flags = smoke.wait("system foreground in the high contrast address hint", painted)
+    screenshot = "high-contrast-address-hint.png"
+    image.save(smoke.args.out / screenshot)
+    result.update(status="verified", screenshot=screenshot, print_window_flags=flags)
+
+
 def exercise(smoke, isolated, database, report):
     browser = smoke.browser
     setup = browser.dialog("Astra setup")
@@ -236,12 +476,28 @@ def exercise(smoke, isolated, database, report):
     system_theme = windows.get("app_theme", "contrast")
     cases = report["captures"] = {}
     baseline = cases["system_before"] = capture(
-        smoke, title, edit, "system-before", system_theme, windows, expect_accent=False,
+        smoke, title, edit, "system-before", system_theme, windows,
+        expect_accent=False, check_rounding="regular",
     )
+    verify_contrast_address_hint(smoke, title, edit, windows, report)
+    verify_address_typography(smoke, title, edit, report)
 
     dialog = browser.settings(isolated)
     assert_equal(browser.mode(browser.control(dialog, THEME_CONTROL)), "Follow system", "Initial theme")
     assert_equal(browser.checkbox_state(browser.control(dialog, COMPACT_CONTROL)), False, "Initial density")
+    for theme in ("Light", "Dark"):
+        browser.select_theme(dialog, theme)
+        browser.save(dialog)
+        palette = theme.lower()
+        regular = cases[f"{palette}_regular"] = capture(
+            smoke, title, edit, f"{palette}-regular", palette, windows,
+            expect_accent=False, check_rounding="regular",
+        )
+        assert_equal(regular["address_edit_in_client"]["top"],
+                     baseline["address_edit_in_client"]["top"], f"{theme} regular address edit position")
+        verify_address_typography(smoke, title, edit, regular)
+        dialog = browser.settings(isolated)
+
     browser.select_theme(dialog, "Light")
     browser.set_checkbox(dialog, MICA_CONTROL, False)
     browser.set_checkbox(dialog, COMPACT_CONTROL, True)
@@ -254,17 +510,26 @@ def exercise(smoke, isolated, database, report):
         )
 
     smoke.wait("compact address edit to move up within the client", compact_layout)
-    cases["light_compact"] = capture(smoke, title, edit, "light-compact", "light", windows)
+    cases["light_compact"] = capture(
+        smoke, title, edit, "light-compact", "light", windows, check_rounding="compact",
+    )
+    verify_address_typography(smoke, title, edit, cases["light_compact"])
+    verify_chrome_icons(smoke, title, cases["light_compact"], windows, report)
 
     dialog = browser.settings(isolated)
     browser.select_theme(dialog, "Dark")
     browser.save(dialog)
-    cases["dark_compact"] = capture(smoke, title, edit, "dark-compact", "dark", windows)
+    cases["dark_compact"] = capture(
+        smoke, title, edit, "dark-compact", "dark", windows, check_rounding="compact",
+    )
+    verify_address_typography(smoke, title, edit, cases["dark_compact"])
+    verify_chrome_icons(smoke, title, cases["dark_compact"], windows, report)
 
     dialog = browser.settings(isolated)
     browser.select_theme(dialog, "Follow system")
     browser.save(dialog)
     cases["system_compact"] = capture(smoke, title, edit, "system-compact", system_theme, windows)
+    verify_address_typography(smoke, title, edit, cases["system_compact"])
     widths = [cases["system_compact"]["address_edit_in_client"]["width"]]
     resize_samples = report["live_resize"] = []
 
@@ -323,7 +588,10 @@ def main():
         "status": "failed",
         "scope": (
             "One isolated desktop at its current DPI and Windows appearance. When contrast is active, "
-            "pixel checks cover the system palette and the picker is verified through its control and SQLite. "
+            "pixel checks cover the system palette and address hint, and the picker is verified "
+            "through its control and SQLite. "
+            "Address edit character advances are compared with Windows font references at that DPI "
+            "in regular and compact density for system, light and dark theme settings. "
             "The resize samples exercise native layout while the sizing state is active. Desktop presentation, "
             "Snap flyout, Mica appearance, cross-monitor transitions, and frame pacing are outside this check."
         ),
@@ -341,7 +609,8 @@ def main():
             finally:
                 browser.cleanup()
         report["status"] = "passed"
-        print("PASS  Native appearance controls, title bar pixels, compact layout, and in-progress resize")
+        print("PASS  Native appearance controls, address typography, title bar pixels, compact layout, "
+              "and in-progress resize")
     except (OSError, RuntimeError, sqlite3.Error, subprocess.SubprocessError) as error:
         report["error"] = str(error)
         print(f"FAIL  {error}", file=sys.stderr)

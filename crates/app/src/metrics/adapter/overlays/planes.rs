@@ -19,12 +19,17 @@ pub(super) enum Family {
 }
 
 impl Family {
-    pub(super) fn reported(self, limits: Option<Limits>) -> bool {
+    pub(super) fn allows_probe(self, limits: Option<Limits>) -> bool {
         // Older drivers can lack the plane query entirely. Let DXGI answer
         // in that case rather than treating missing counts as zero.
-        limits.is_none_or(|limits| match self {
-            Self::Yuv => limits.yuv > 0,
-            Self::Rgb => limits.rgb > 0,
+        limits.is_none_or(|limits| {
+            // WDDM includes the DWM primary plane in the total and RGB
+            // maxima. A windowed overlay must coexist with that plane.
+            limits.total > 1
+                && match self {
+                    Self::Yuv => limits.yuv > 0,
+                    Self::Rgb => limits.rgb > 1,
+                }
         })
     }
 
@@ -36,10 +41,25 @@ impl Family {
     }
 }
 
+pub(super) fn format_probe_skip(
+    limits: Option<Limits>,
+    primary_support: bool,
+) -> Option<&'static str> {
+    // SupportsOverlays also returns false for outputs on non-primary
+    // adapters. A reported source plane warrants per-device format queries.
+    if !primary_support && limits.is_none() {
+        return Some("primary-adapter check returned no and desktop source limits are unavailable");
+    }
+    if !Family::Yuv.allows_probe(limits) && !Family::Rgb.allows_probe(limits) {
+        return Some("no overlay plane alongside the desktop primary");
+    }
+    None
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct Limits {
     source: u32,
-    pub(super) total: u32,
+    total: u32,
     rgb: u32,
     yuv: u32,
     flags: u32,
@@ -103,14 +123,14 @@ impl Limits {
         const SHARED: u32 = 1 << 8;
         let _ = write!(
             line,
-            "\r\n    Current plane limits • {} total • {} YUV • {} RGB",
+            "\r\n    Current plane limits • {} total • {} YUV • {} RGB • total and RGB include the desktop primary",
             self.total, self.yuv, self.rgb
         );
         if self.flags & SHARED != 0 {
-            line.push_str(" • shared across outputs");
+            line.push_str(" • shared across desktop sources");
         }
-        if self.yuv > 0 && self.flags & STRETCH_YUV != 0 {
-            line.push_str("\r\n    YUV scaling supported");
+        if Family::Yuv.allows_probe(Some(self)) && self.flags & STRETCH_YUV != 0 {
+            line.push_str("\r\n    YUV overlay stretching supported");
         }
         if self.total > 0
             && self.stretch.is_finite()
@@ -124,5 +144,39 @@ impl Limits {
                 self.stretch, self.shrink
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windowed_overlay_counts_account_for_the_primary_plane() {
+        let mut limits = Limits {
+            source: 0,
+            total: 1,
+            rgb: 1,
+            yuv: 1,
+            flags: 0,
+            stretch: 0.0,
+            shrink: 0.0,
+        };
+        assert!(Family::Yuv.allows_probe(None));
+        assert!(Family::Rgb.allows_probe(None));
+        assert!(!Family::Yuv.allows_probe(Some(limits)));
+        assert!(!Family::Rgb.allows_probe(Some(limits)));
+        assert!(format_probe_skip(Some(limits), true).is_some());
+        assert!(format_probe_skip(Some(limits), false).is_some());
+        assert!(format_probe_skip(None, true).is_none());
+        assert!(format_probe_skip(None, false).is_some());
+        limits.total = 2;
+        assert!(Family::Yuv.allows_probe(Some(limits)));
+        assert!(!Family::Rgb.allows_probe(Some(limits)));
+        assert!(format_probe_skip(Some(limits), false).is_none());
+        limits.rgb = 2;
+        limits.yuv = 0;
+        assert!(!Family::Yuv.allows_probe(Some(limits)));
+        assert!(Family::Rgb.allows_probe(Some(limits)));
     }
 }
