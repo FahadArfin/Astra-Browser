@@ -1,4 +1,4 @@
-# Astra Browser 0.1.14
+# Astra Browser 0.1.15
 
 Astra is a local Windows x64 browser built in Rust. Its frame, address field, tabs, start page, menus, preferences, import wizard and task manager use Win32. Microsoft Edge WebView2 Evergreen renders websites. A new empty window starts without a web renderer.
 
@@ -6,13 +6,34 @@ Astra is a local Windows x64 browser built in Rust. Its frame, address field, ta
 
 [Download the latest Windows release](https://github.com/FahadArfin/Astra-Browser/releases/latest) · [Privacy and security](SECURITY.md) · [Limitations](KNOWN_LIMITATIONS.md)
 
-![Astra 0.1.9 running on Windows with a single title and tab row](assets/new-tab.png)
+![Astra 0.1.15 running on Windows with a single title and tab row](assets/new-tab.png)
 
 [How Astra uses RAM and VRAM, with YouTube and Twitch measurements](docs/RAM-AND-VIDEO.md)
 
-## WebRust2 Player
+## Play a public stream without WebView2
 
-Astra 0.1.14 includes the [WebRust2 Media library](https://github.com/FahadArfin/WebRust2/tree/0898cdbd1c7b69cdece91b4e15f18b2769344299/media). It creates a local, script-free page with one official YouTube or Twitch player. The media backend uses WebView2 with the standard Windows D3D11 path. It starts without loading Servo. No separate engine installation is required for this mode.
+**Experimental, for public test videos only.** The separate [WebRust2 MSE player](https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.0) runs a patched Servo engine and GStreamer. It presents official YouTube and Twitch embeds. It has no browser security sandbox. Avoid private URLs, sign-ins and credentials. Your URL appears in process arguments.
+
+1. Extract the portable Astra ZIP into a user-writable directory.
+2. [Download the MSE package and its checksum](https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.0). Follow the [verification and setup instructions](https://github.com/FahadArfin/WebRust2/blob/mse-v0.1.0/mse/package/INSTALL.md) for PowerShell 7.3 or later. Use the Astra directory option. The installer checks the required GStreamer packages and puts the private runtime under WebRust2\mse.
+3. From the folder containing astra.exe, run one of these commands.
+
+~~~powershell
+.\astra.exe --webrust2-mse "https://www.youtube.com/watch?v=8aGhZQkoFbQ"
+.\astra.exe --webrust2-mse "https://www.twitch.tv/crittervision"
+~~~
+
+Click Play if prompted. The command starts only the selected host and its launcher. The focused player uses compact JavaScript, D3D11 video and ANGLE composition on supported systems. The site chooses playback quality.
+
+- **From a blank Astra window**, press **Ctrl+Shift+F9** or choose **Tools → WebRust2 · Servo MSE** and paste a public link. The video opens without first loading the site in a WebView2 tab.
+- **From an open video page**, check that the separate player works. Then choose **Tools → Unload this video tab** in Astra to release the original page. This stops playback and chat in that tab, clears its back history and retains the link. Select the tab to load the site again.
+- **In the Servo player**, press **F8** to display private system RAM, private commit, dedicated VRAM and shared GPU memory for its process. The first reading can take a few seconds. Press F8 again to switch it off. See [measured memory and graphics path](docs/RAM-AND-VIDEO.md).
+
+**Another option** is the [Gecko launcher](https://github.com/FahadArfin/WebRust2/releases/tag/gecko-v0.1.0). Put the verified executable at `WebRust2\gecko\webrust2-gecko.exe` relative to astra.exe. It needs the standard Windows installation of Firefox. Select **Tools → WebRust2 · Firefox Gecko** or use --webrust2-gecko with a public video URL. Both optional launchers require the matching pinned versions. They never silently switch to WebView2.
+
+## WebRust2 Player with WebView2
+
+Astra includes the [WebRust2 Media library](https://github.com/FahadArfin/WebRust2/tree/0898cdbd1c7b69cdece91b4e15f18b2769344299/media). It creates a local, script-free page with one official YouTube or Twitch player. The media backend uses WebView2 with the standard Windows D3D11 path. It starts without loading Servo. No separate engine installation is required for this mode.
 
 Open **Tools → Open in WebRust2 (experimental)**, review the public video or channel URL, and choose playback. Switching the current full page asks first, then releases its old controller. Inside Astra this uses the current browser profile. Use the command line for a single fresh private session without extensions, preview captures or restored tabs.
 
@@ -24,9 +45,9 @@ Open **Tools → Open in WebRust2 (experimental)**, review the public video or c
 
 Use plain public HTTPS links without extra parameters. The last option requests V8 memory saver in addition to size optimization for that private session. It may increase CPU use or stutter, and Evergreen can ignore it. The app never changes stream resolution to save memory. Leave out both flags to use runtime defaults. **Ctrl+Shift+U** shows playback and decoder details. **Ctrl+Shift+G** shows memory and the requested mode.
 
-## WebRust2 Servo preview
+## Stock Servo preview
 
-Astra can open a public page in a dedicated [WebRust2](https://github.com/FahadArfin/WebRust2) window. This uses [Servo 0.9.0](https://github.com/servo/servo/releases/tag/v0.9.0). It is an optional experiment. The normal browser and lightweight players keep the WebView2 graphics and video pipeline.
+Astra can open a public page in a dedicated [WebRust2](https://github.com/FahadArfin/WebRust2) window. This uses [Servo 0.9.0](https://github.com/servo/servo/releases/tag/v0.9.0). It is an optional experiment. Ordinary browser tabs and WebRust2 Player use WebView2. The separate MSE build above adds streaming support to Servo.
 
 1. Extract the portable Astra ZIP. Extract [WebRust2-win-x64.zip](https://github.com/FahadArfin/WebRust2/releases/download/v0.1.0/WebRust2-win-x64.zip) beside astra.exe. The archive adds a WebRust2 folder.
 2. In PowerShell 7, from the directory with astra.exe, run the setup helper once. It fetches the official Windows runtime and verifies the archive before unpacking it.
@@ -38,7 +59,7 @@ Astra can open a public page in a dedicated [WebRust2](https://github.com/FahadA
 
 Direct launch bypasses Astra profiles and WebView2. Choosing Servo in **Tools → Open in WebRust2 (experimental)** keeps your original tab open and lets you review the URL. Both engines can then use memory. The command is unavailable in private windows.
 
-Use public test pages only. Servo has a separate session and different security properties. Avoid passwords, private links and accounts. Servo 0.9.0 lacks Media Source Extensions. Choose WebRust2 Player or the regular browser for YouTube and Twitch. Close the Servo window to end its session. To remove this preview, remove the optional WebRust2 folder after closing all Servo windows.
+Use public test pages only. Servo has a separate session and different security properties. Avoid passwords, private links and accounts. Stock Servo 0.9.0 lacks Media Source Extensions. Choose the separate WebRust2 MSE build above for native streaming. Close the Servo window to end its session. To remove this preview, remove the optional WebRust2 folder after closing all Servo windows.
 
 ## Lightweight player
 
@@ -69,9 +90,17 @@ Turn on **Tools → Lean streaming** and reload a YouTube watch page or Twitch c
 
 Lean streaming also defers extra launch URLs until you select them, lowers the native preview budget and allows quiet hidden pages to request lower memory after 15 seconds. Activity checks, sleep delays and exclusions still apply. **Tools → Free memory now** checks for idle tabs it can unload. Disable Lean streaming and reload to restore artwork. The launch option `--lean-streaming` turns it on for the selected profile. Use `--lazy` for a single launch with deferred background URLs only.
 
+## More in 0.1.15
+
+- **Tab memory → Unload tab** releases the page while preserving its URL, title and tab position. It opens a blank native tab when you unload the active page. Save edits first. Pinned tabs, Keep awake tabs, split views and pending transfers are protected.
+- **Extensions** opens settings and action pages declared by reviewed unpacked extensions. These are separate windows. Disabling or removing an extension closes its panels. Keep the installed folder intact.
+- **Media controls** lets you choose a playing tab and share playback with Windows. It can send its title and artist to the system and respond to Play and Pause. Disconnect from the same menu. Sharing is off by default and unavailable in private windows.
+- **Downloads** can keep Astra open until pending transfers finish. Cancel stops waiting and leaves the tabs open. Review paused or interrupted transfers before closing.
+- **About Astra and updates** can check the latest stable Astra release on GitHub at your request. Installation is manual.
+
 ## Launch on Windows
 
-Use Windows 11 x64 with the [WebView2 Evergreen Runtime](https://developer.microsoft.com/microsoft-edge/webview2/). Windows 10 compatibility is unverified. All packages use the installed runtime.
+Use Windows 11 x64 with the [WebView2 Evergreen Runtime](https://developer.microsoft.com/microsoft-edge/webview2/). Windows 10 compatibility is unverified. Regular Astra pages use the installed runtime. The optional MSE host runs separately.
 
 - Run **astra.exe** to use regular storage in `%LOCALAPPDATA%\Astra`. A first-run dialog offers import or a fresh start.
 - For portable use, extract the entire ZIP to a writable directory and open **Launch Astra Portable.cmd**. This launcher keeps the data root in the adjacent `profile` folder. Opening the EXE directly uses regular local storage. Keep portable profiles private. Website sessions protected by Windows may not transfer between computers.
@@ -145,7 +174,7 @@ Use **Find renderer** in Task Manager to select the largest measured renderer fo
 
 Right-click a tab to pin, group, mute, suspend, move or duplicate it. Drag between Astra windows in the same profile. **… → View** controls vertical tabs, split view, compact mode and always-on-top. Use the streaming workspace in **Tabs and workspaces** to choose a player and a second page. Moving an existing tab retains its live controller. **Tools → Float this tab above other windows** keeps a page visible in a resizable browser window. The website's own picture-in-picture API depends on its player and user-activation rules.
 
-For automatic floating, select **Settings → Appearance → Float playing videos when switching tabs**. With a video playing in the main page, switch tabs or open a new tab. Astra moves the live tab into a resizable window near the lower right of the monitor. This setting starts off. It skips split views, fullscreen, minimized windows and players inside embedded frames. Hold Shift while resizing to retain the current window proportions. Closing a single-tab automatic float returns its tab to the original window when available. A manually floated window closes normally.
+For automatic floating, select **Settings → Appearance → Float playing videos when switching tabs**. With a video playing in the main page, switch tabs or open a new tab. Astra moves the live tab into a resizable window near the lower right of the monitor. This setting starts off. It skips split views, fullscreen, minimized windows and players inside embedded frames. Hold Shift while resizing to retain the current window proportions. Closing a detached single-tab float returns the live tab to its original window when that window still exists. This works for manual and automatic floating. Floating a single existing window in place keeps normal close behavior.
 
 On this machine, ordinary muted file video paused in hidden WebViews even before the sleep timer. Keep video visible in a split or floating window when continuity matters. Tab-level **Keep awake** prevents Astra's automatic suspension. It cannot override a site's playback rules. Some authenticated Google flows, Twitch and extension features remain limited. The engine accepts supported unpacked extensions after opt-in and restart. No Web Store installation or extension toolbar compatibility is promised.
 

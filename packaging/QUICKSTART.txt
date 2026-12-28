@@ -18,6 +18,20 @@ Portable.cmd to put browsing data in the profile folder beside astra.exe.
 Close all portable Astra windows before moving the folder. Treat the profile
 as private, since it can contain history and signed-in sessions.
 
+Optional native streaming
+
+WebRust2 MSE is an experimental player for public test videos. It runs
+outside a browser security sandbox. Do not sign in or use confidential URLs.
+It is a separate download. Verify the ZIP and install the matching release
+with -AstraDirectory pointing to the folder containing this astra.exe.
+https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.0
+
+Press Ctrl+Shift+F9 in a regular blank Astra window to paste a YouTube video
+or Twitch channel URL. In the Servo player, F8 toggles memory readings.
+If the original page is also open, check the player first, save any edits,
+then choose Tools > Unload this video tab in Astra. The tab retains its link.
+Selecting it loads a fresh page. Unloading stops media and chat in that tab.
+
 Isolated smoke test
 
 Run this command from PowerShell in the extracted folder.

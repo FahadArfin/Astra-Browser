@@ -30,9 +30,31 @@ fn comment_sort(command: RedditCommand) -> Option<&'static str> {
 }
 
 #[derive(Clone, Copy)]
+enum FeedScope<'a> {
+    Home,
+    Community(&'a str),
+    Custom { user: &'a str, name: &'a str },
+}
+
+impl FeedScope<'_> {
+    fn path(self, sort: Option<&str>) -> String {
+        let mut path = match self {
+            Self::Home => String::from("/"),
+            Self::Community(name) => format!("/r/{name}/"),
+            Self::Custom { user, name } => format!("/user/{user}/m/{name}/"),
+        };
+        if let Some(sort) = sort {
+            path.push_str(sort);
+            path.push('/');
+        }
+        path
+    }
+}
+
+#[derive(Clone, Copy)]
 enum Page<'a> {
     Feed {
-        subreddit: Option<&'a str>,
+        scope: FeedScope<'a>,
         sort: Option<&'a str>,
     },
     Search {
@@ -50,14 +72,19 @@ enum Page<'a> {
 }
 
 impl<'a> Page<'a> {
-    fn parent_community(self) -> Option<&'a str> {
+    fn parent_feed(self) -> Option<FeedScope<'a>> {
         match self {
             Self::Feed {
-                subreddit,
+                scope: scope @ (FeedScope::Community(_) | FeedScope::Custom { .. }),
                 sort: Some(_),
+            } => Some(scope),
+            Self::Search {
+                subreddit: Some(name),
             }
-            | Self::Search { subreddit }
-            | Self::Thread { subreddit, .. } => subreddit,
+            | Self::Thread {
+                subreddit: Some(name),
+                ..
+            } => Some(FeedScope::Community(name)),
             _ => None,
         }
     }
@@ -66,7 +93,7 @@ impl<'a> Page<'a> {
         match command {
             RedditCommand::Classic => url.host_str() != Some(CLASSIC),
             RedditCommand::Modern => url.host_str() != Some(MODERN),
-            RedditCommand::Community => self.parent_community().is_some(),
+            RedditCommand::Community => self.parent_feed().is_some(),
             RedditCommand::NewPosts => {
                 matches!(self, Self::Feed { sort, .. } if sort != Some("new"))
             }
@@ -189,7 +216,7 @@ fn page(url: &Url) -> Option<Page<'_>> {
 
     match first {
         "" if url.path() == "/" => Some(Page::Feed {
-            subreddit: None,
+            scope: FeedScope::Home,
             sort: None,
         }),
         "r" => {
@@ -198,7 +225,7 @@ fn page(url: &Url) -> Option<Page<'_>> {
                 .filter(|feed| feed.split('+').all(subreddit_name))?;
             match segments.next() {
                 None => Some(Page::Feed {
-                    subreddit: Some(subreddit),
+                    scope: FeedScope::Community(subreddit),
                     sort: None,
                 }),
                 Some("comments") if !subreddit.contains('+') => thread(segments, Some(subreddit)),
@@ -208,7 +235,7 @@ fn page(url: &Url) -> Option<Page<'_>> {
                     })
                 }
                 Some(sort) if feed_sort(sort) && segments.next().is_none() => Some(Page::Feed {
-                    subreddit: Some(subreddit),
+                    scope: FeedScope::Community(subreddit),
                     sort: Some(sort),
                 }),
                 _ => None,
@@ -219,6 +246,17 @@ fn page(url: &Url) -> Option<Page<'_>> {
         "u" | "user" => {
             let user = segments.next().filter(|name| user_name(name))?;
             let section = segments.next();
+            if section == Some("m") {
+                let name = segments.next().filter(|name| subreddit_name(name))?;
+                let sort = segments.next();
+                if sort.is_some_and(|sort| !feed_sort(sort)) || segments.next().is_some() {
+                    return None;
+                }
+                return Some(Page::Feed {
+                    scope: FeedScope::Custom { user, name },
+                    sort,
+                });
+            }
             if !matches!(section, None | Some("overview" | "submitted" | "comments"))
                 || segments.next().is_some()
             {
@@ -227,7 +265,7 @@ fn page(url: &Url) -> Option<Page<'_>> {
             Some(Page::Profile { user, section })
         }
         sort if feed_sort(sort) && segments.next().is_none() => Some(Page::Feed {
-            subreddit: None,
+            scope: FeedScope::Home,
             sort: Some(sort),
         }),
         _ => None,
@@ -244,6 +282,15 @@ pub(super) fn commands(raw: &str) -> Vec<(&'static str, RedditCommand)> {
     COMMANDS
         .into_iter()
         .filter(|&(_, command)| page.supports(&url, command))
+        .map(|(label, command)| {
+            if command == RedditCommand::Community
+                && matches!(page.parent_feed(), Some(FeedScope::Custom { .. }))
+            {
+                ("Open custom feed", command)
+            } else {
+                (label, command)
+            }
+        })
         .collect()
 }
 
@@ -314,6 +361,13 @@ pub(super) fn destination(raw: &str, command: RedditCommand) -> Option<Url> {
     match command {
         RedditCommand::Classic | RedditCommand::Modern => match page {
             Page::Search { .. } => copy_search_options(&source, &mut destination),
+            Page::Feed {
+                scope: scope @ FeedScope::Custom { .. },
+                sort,
+            } => {
+                destination.set_path(&scope.path(sort));
+                copy_view_options(&source, &mut destination, None, false);
+            }
             Page::Profile { user, section } => {
                 let path = match section {
                     Some(section) => format!("/user/{user}/{section}/"),
@@ -325,12 +379,12 @@ pub(super) fn destination(raw: &str, command: RedditCommand) -> Option<Url> {
             _ => copy_view_options(&source, &mut destination, None, false),
         },
         RedditCommand::Community => {
-            destination.set_path(&format!("/r/{}/", page.parent_community()?));
+            destination.set_path(&page.parent_feed()?.path(None));
             destination.set_query(None);
             destination.set_fragment(None);
         }
         RedditCommand::NewPosts | RedditCommand::TopPosts | RedditCommand::TopPostsThisWeek => {
-            let Page::Feed { subreddit, .. } = page else {
+            let Page::Feed { scope, .. } = page else {
                 return None;
             };
             let sort = if command == RedditCommand::NewPosts {
@@ -338,11 +392,7 @@ pub(super) fn destination(raw: &str, command: RedditCommand) -> Option<Url> {
             } else {
                 "top"
             };
-            let path = match subreddit {
-                Some(name) => format!("/r/{name}/{sort}/"),
-                None => format!("/{sort}/"),
-            };
-            destination.set_path(&path);
+            destination.set_path(&scope.path(Some(sort)));
             destination.set_query((command == RedditCommand::TopPostsThisWeek).then_some("t=week"));
             destination.set_fragment(None);
         }
@@ -370,9 +420,40 @@ mod tests {
             "https://www.reddit.com:8443/r/rust/",
             "https://www.reddit.com/r/rust/s/sharecode",
             "https://www.reddit.com/account/login/",
+            "https://www.reddit.com/user/alex/m/programming/about/edit/",
         ] {
             assert!(commands(raw).is_empty(), "{raw}");
             assert!(destination(raw, RedditCommand::Classic).is_none(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn custom_feed_navigation_keeps_owner_and_feed_name() {
+        let raw = "https://www.reddit.com/u/alex-dev/m/programming/top/?t=week&shareid=abc";
+        let menu = commands(raw);
+        assert!(menu.contains(&("Open custom feed", RedditCommand::Community)));
+        assert!(!menu.iter().any(|&(_, command)| {
+            matches!(
+                command,
+                RedditCommand::TopPostsThisWeek | RedditCommand::BestComments
+            )
+        }));
+
+        for (command, expected) in [
+            (
+                RedditCommand::Classic,
+                "https://old.reddit.com/user/alex-dev/m/programming/top/?t=week",
+            ),
+            (
+                RedditCommand::Community,
+                "https://www.reddit.com/user/alex-dev/m/programming/",
+            ),
+            (
+                RedditCommand::NewPosts,
+                "https://www.reddit.com/user/alex-dev/m/programming/new/",
+            ),
+        ] {
+            assert_eq!(destination(raw, command).unwrap().as_str(), expected);
         }
     }
 

@@ -117,35 +117,40 @@ fn move_outside(l: &mut Live) -> bool {
 // any stale title. Never discard the last distinct hop (A -> B -> A must
 // still invalidate the old preview, scroll offset and sleep request).
 fn compact_feed_tail(messages: &mut VecDeque<Msg>, token: u64, id: u64) {
-    let title = matches!(messages.back(), Some(Msg::Engine(k, Event::Title(tab, _)))
-        if *k == token && *tab == id);
-    let end = messages.len() - usize::from(title);
-    if end < 2 {
+    if messages.len() < 2 {
         return;
     }
-    let tail = &*messages;
-    let source = |index: usize| match &tail[index] {
-        Msg::Engine(
-            k,
-            Event::Source {
-                id: tab,
-                url,
-                new_document: false,
-            },
-        ) if *k == token && *tab == id => Some(url.as_str()),
+    // A title may arrive between history edits. The dispatcher processes it
+    // in the same batch, so keep it in place and look past it. Inspect at
+    // most three sources and the one title that queue() retains.
+    let mut tail = messages.iter().enumerate().rev().take(4).filter(|(_, msg)| {
+        !matches!(msg, Msg::Engine(k, Event::Title(tab, _)) if *k == token && *tab == id)
+    });
+    let mut source = || match tail.next()? {
+        (
+            index,
+            Msg::Engine(
+                k,
+                Event::Source {
+                    id: tab,
+                    url,
+                    new_document: false,
+                },
+            ),
+        ) if *k == token && *tab == id => Some((index, url.as_str())),
         _ => None,
     };
-    let (Some(previous), Some(latest)) = (source(end - 2), source(end - 1)) else {
+    let Some((_, latest)) = source() else {
+        return;
+    };
+    let Some((previous_index, previous)) = source() else {
         return;
     };
     if previous == latest {
-        messages.remove(end - 2);
+        messages.remove(previous_index);
         return;
     }
-    if end < 3 {
-        return;
-    }
-    let Some(oldest) = source(end - 3) else {
+    let Some((oldest_index, oldest)) = source() else {
         return;
     };
     // A feed can put a long cursor or serialized state in the query. Avoid
@@ -171,22 +176,21 @@ fn compact_feed_tail(messages: &mut VecDeque<Msg>, token: u64, id: u64) {
         && navigation::web_url(origin)
             .is_some_and(|parsed| &parsed[..url::Position::BeforePath] == origin)
     {
-        messages.remove(end - 3);
+        messages.remove(oldest_index);
     }
 }
 
 fn page_events(token: u64, id: u64) -> engine::SendEvent {
     Rc::new(move |event| {
-        let feed = matches!(
+        let history_edit = matches!(
             event,
-            Event::Title(..)
-                | Event::Source {
-                    new_document: false,
-                    ..
-                }
+            Event::Source {
+                new_document: false,
+                ..
+            }
         );
         queue(Msg::Engine(token, event));
-        if feed {
+        if history_edit {
             QUEUE.with(|queue| compact_feed_tail(&mut queue.borrow_mut(), token, id));
         }
     })
@@ -1152,9 +1156,33 @@ impl App {
                 }
                 return self.request_close(wid, Operation::Window);
             }
+            Msg::UnloadChecked(check, risk, scroll) => {
+                return self.finish_unload(*check, risk, scroll)
+            }
             Msg::Checked(token, id, risk, scroll) => return self.checked(token, id, risk, scroll),
             Msg::Act(wid, a) => return self.action(wid, a, None, None),
+            Msg::AccessibilitySelect(wid, tab) => return self.select_accessible_tab(wid, tab),
             Msg::MediaControlsReady(result) => return self.finish_media_controls(result),
+            Msg::ExtensionPages(id, pages) => {
+                if !self.profile.private && self.extensions {
+                    let known = &mut self.state.settings.extension_pages;
+                    if let Some(pages) = pages {
+                        known.insert(id, pages.paths());
+                    } else {
+                        known.remove(&id);
+                    }
+                    self.dirty = true;
+                }
+                return Ok(());
+            }
+            Msg::TransportSnapshot(cookie, snapshot) => {
+                self.accept_transport_snapshot(cookie, snapshot);
+                return Ok(());
+            }
+            Msg::TransportButton(wid, cookie, command) => {
+                self.transport_button(wid, cookie, command);
+                return Ok(());
+            }
             Msg::MediaKeyReady(request) => {
                 self.media_key_ready(request);
                 return Ok(());
@@ -1297,18 +1325,54 @@ mod feed_tests {
     }
 
     #[test]
+    fn interleaved_title_survives_return_navigation_without_duplicate_urls() {
+        let mut messages = VecDeque::from([
+            source(7, "https://feed.test/a", false),
+            source(7, "https://feed.test/b", false),
+            Msg::Engine(7, Event::Title(1, "Feed".into())),
+            source(7, "https://feed.test/a", false),
+        ]);
+        compact_feed_tail(&mut messages, 7, 1);
+        assert_eq!(messages.len(), 3);
+        assert!(matches!(
+            &messages[0], Msg::Engine(_, Event::Source { url, .. }) if url.ends_with("/b")
+        ));
+        assert!(matches!(
+            &messages[1], Msg::Engine(7, Event::Title(1, text)) if text == "Feed"
+        ));
+        assert!(matches!(
+            &messages[2], Msg::Engine(_, Event::Source { url, .. }) if url.ends_with("/a")
+        ));
+    }
+
+    #[test]
+    fn duplicate_source_across_a_title_keeps_the_latest_event_order() {
+        let mut messages = VecDeque::from([
+            source(7, "https://feed.test/a", false),
+            Msg::Engine(7, Event::Title(1, "Current".into())),
+            source(7, "https://feed.test/a", false),
+        ]);
+        compact_feed_tail(&mut messages, 7, 1);
+        assert_eq!(messages.len(), 2);
+        assert!(matches!(&messages[0], Msg::Engine(7, Event::Title(1, _))));
+        assert!(matches!(&messages[1], Msg::Engine(7, Event::Source { .. })));
+    }
+
+    #[test]
     fn feed_compaction_respects_navigation_and_controller_boundaries() {
         for middle in [
             source(7, "https://feed.test/b", true),
             source(8, "https://feed.test/b", false),
             source(7, "https://feed.test.evil/b", false),
             source(7, "https://feed.test@other.test/b", false),
+            Msg::Engine(8, Event::Title(1, "Other controller".into())),
+            Msg::Engine(7, Event::Title(2, "Other tab".into())),
             Msg::Engine(7, Event::Loading(1, true)),
         ] {
             let mut messages = VecDeque::from([
                 source(7, "https://feed.test/a", false),
                 middle,
-                source(7, "https://feed.test/c", false),
+                source(7, "https://feed.test/a", false),
             ]);
             compact_feed_tail(&mut messages, 7, 1);
             assert_eq!(messages.len(), 3);

@@ -5,7 +5,7 @@ use std::{env, path::Path};
 use windows::core::Owned;
 use windows::Win32::System::{
     LibraryLoader::{SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS},
-    SystemServices::PROCESS_MITIGATION_IMAGE_LOAD_POLICY,
+    SystemServices::{PROCESS_MITIGATION_IMAGE_LOAD_POLICY, SE_TOKEN_USER},
     Threading::{
         GetCurrentProcess, GetCurrentProcessId, GetProcessMitigationPolicy, OpenProcess,
         OpenProcessToken, ProcessImageLoadPolicy, SetProcessMitigationPolicy, WaitForSingleObject,
@@ -14,7 +14,10 @@ use windows::Win32::System::{
 };
 use windows::Win32::{
     Foundation::{HANDLE, WAIT_TIMEOUT},
-    Security::{GetTokenInformation, TokenElevation, TokenUIAccess, TOKEN_QUERY},
+    Security::{
+        EqualSid, GetTokenInformation, TokenElevation, TokenSessionId, TokenUIAccess, TokenUser,
+        TOKEN_QUERY,
+    },
 };
 
 const ARGUMENTS: &str = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS";
@@ -39,11 +42,10 @@ pub(super) fn check_broker(core: &ICoreWebView2) -> Result<()> {
             false,
             pid,
         )?);
-        let (elevated, ui_access) = token_rights(*process)?;
-        if ui_access || (elevated && !token_rights(GetCurrentProcess())?.0) {
+        if !broker_matches_host(*process)? {
             return Err(Error::new(
                 E_ACCESSDENIED,
-                "WebView2 requested unexpected browser process privileges",
+                "Unexpected WebView2 browser account, session or privileges",
             ));
         }
         if WaitForSingleObject(*process, 0) != WAIT_TIMEOUT {
@@ -56,14 +58,56 @@ pub(super) fn check_broker(core: &ICoreWebView2) -> Result<()> {
     Ok(())
 }
 
-fn token_rights(process: HANDLE) -> Result<(bool, bool)> {
+#[derive(Clone, Copy)]
+struct TokenRights {
+    session: u32,
+    elevated: bool,
+    ui_access: bool,
+}
+
+impl TokenRights {
+    fn permits_broker(self, broker: Self, same_user: bool) -> bool {
+        same_user
+            && self.session == broker.session
+            && !broker.ui_access
+            && (self.elevated || !broker.elevated)
+    }
+}
+
+fn broker_matches_host(process: HANDLE) -> Result<bool> {
+    // TokenUser returns pointers into these buffers. Keep both in place for
+    // EqualSid and discard them immediately. Never log or persist account data.
+    let mut host_user = SE_TOKEN_USER::default();
+    let mut broker_user = SE_TOKEN_USER::default();
+    // SAFETY: GetCurrentProcess supplies a borrowed pseudo-handle. Successful
+    // queries fill the TOKEN_USER headers and their variable-length SIDs.
+    unsafe {
+        let host = token_rights(GetCurrentProcess(), &mut host_user)?;
+        let broker = token_rights(process, &mut broker_user)?;
+        let same_user = EqualSid(
+            host_user.Anonymous1.User.Sid,
+            broker_user.Anonymous1.User.Sid,
+        );
+        Ok(host.permits_broker(broker, same_user.is_ok()))
+    }
+}
+
+fn token_rights(process: HANDLE, user: &mut SE_TOKEN_USER) -> Result<TokenRights> {
     let mut handle = HANDLE::default();
     // SAFETY: The token is query-only and closed on every return path.
-    // TOKEN_ELEVATION and TokenUIAccess each return one DWORD.
+    // SE_TOKEN_USER holds the largest user SID. Each scalar is one DWORD.
     unsafe {
         OpenProcessToken(process, TOKEN_QUERY, &mut handle)?;
         let token = Owned::new(handle);
-        let read = |class| -> Result<bool> {
+        let mut returned = 0;
+        GetTokenInformation(
+            *token,
+            TokenUser,
+            Some(std::ptr::from_mut(user).cast()),
+            std::mem::size_of::<SE_TOKEN_USER>() as u32,
+            &mut returned,
+        )?;
+        let read = |class| -> Result<u32> {
             let mut value = 0u32;
             let mut bytes = 0;
             GetTokenInformation(
@@ -73,9 +117,16 @@ fn token_rights(process: HANDLE) -> Result<(bool, bool)> {
                 std::mem::size_of::<u32>() as u32,
                 &mut bytes,
             )?;
-            Ok(value != 0)
+            if bytes != std::mem::size_of::<u32>() as u32 {
+                return Err(E_ACCESSDENIED.into());
+            }
+            Ok(value)
         };
-        Ok((read(TokenElevation)?, read(TokenUIAccess)?))
+        Ok(TokenRights {
+            session: read(TokenSessionId)?,
+            elevated: read(TokenElevation)? != 0,
+            ui_access: read(TokenUIAccess)? != 0,
+        })
     }
 }
 
@@ -276,14 +327,17 @@ fn fixture_options(dir: &Path, args: &str) -> bool {
     }
     // A debugging endpoint can control an entire profile. Only the disposable
     // benchmark and decoder directories directly under TEMP may request one.
-    if !local_diagnostics(args)
-        || !root
-            .file_name()
-            .and_then(|s| s.to_str())
-            .is_some_and(|name| {
-                name.starts_with("astra-benchmark-") || name.starts_with("astra-decoder-")
-            })
-    {
+    let Some(name) = root.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let publisher = name.starts_with("astra-publisher-extension-")
+        && cli
+            .next()
+            .is_some_and(|arg| arg == "--publisher-extension-worker")
+        && publisher_proxy(args);
+    let benchmark = local_diagnostics(args)
+        && (name.starts_with("astra-benchmark-") || name.starts_with("astra-decoder-"));
+    if !publisher && !benchmark {
         return false;
     }
     let Ok(temp) = env::temp_dir().canonicalize() else {
@@ -323,6 +377,16 @@ fn loopback_proxy(args: &str) -> bool {
         .is_some_and(port)
 }
 
+// Only the disposable publisher worker may request that loopback traffic
+// also be denied through its proxy. Never accept arbitrary bypass rules.
+fn publisher_proxy(args: &str) -> bool {
+    args.strip_suffix(" --proxy-bypass-list=<-loopback>")
+        .and_then(|arg| {
+            arg.strip_prefix("--disable-background-networking --proxy-server=http://127.0.0.1:")
+        })
+        .is_some_and(port)
+}
+
 fn local_diagnostics(args: &str) -> bool {
     let Some(tail) = args.strip_prefix("--remote-debugging-port=") else {
         return false;
@@ -347,12 +411,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn broker_must_match_account_and_session_even_with_lower_privileges() {
+        let normal = TokenRights {
+            session: 3,
+            elevated: false,
+            ui_access: false,
+        };
+        let admin = TokenRights {
+            elevated: true,
+            ..normal
+        };
+        let other_session = TokenRights {
+            session: 4,
+            ..normal
+        };
+        let ui_access = TokenRights {
+            ui_access: true,
+            ..normal
+        };
+        assert!(normal.permits_broker(normal, true));
+        assert!(admin.permits_broker(normal, true));
+        assert!(!normal.permits_broker(admin, true));
+        assert!(!admin.permits_broker(normal, false));
+        assert!(!admin.permits_broker(other_session, true));
+        assert!(!admin.permits_broker(ui_access, true));
+    }
+
+    #[test]
+    fn current_process_token_can_be_compared_without_retaining_sids() {
+        // Exercise the real Windows query path independently of WebView2.
+        let process = unsafe { GetCurrentProcess() };
+        let mut user = SE_TOKEN_USER::default();
+        let rights = token_rights(process, &mut user).unwrap();
+        assert_eq!(broker_matches_host(process).unwrap(), !rights.ui_access);
+    }
+
+    #[test]
     fn proxy_scope_is_exact() {
         let proxy = "--disable-background-networking --proxy-server=http://127.0.0.1:49232";
         assert!(loopback_proxy(proxy));
         assert!(loopback_proxy(&format!(
             "{proxy} --proxy-bypass-list=127.0.0.1"
         )));
+        let publisher = format!("{proxy} --proxy-bypass-list=<-loopback>");
+        assert!(publisher_proxy(&publisher));
+        assert!(!loopback_proxy(&publisher));
+        assert!(!publisher_proxy(&format!("{publisher} --extra")));
+        assert!(!publisher_proxy(&publisher.replace("<-loopback>", "*")));
+        assert!(!publisher_proxy(proxy));
         assert!(!loopback_proxy(&format!("{proxy} --extra")));
         assert!(!loopback_proxy(&proxy.replace("127.0.0.1", "example.org")));
     }

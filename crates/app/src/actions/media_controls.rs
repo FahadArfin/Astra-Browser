@@ -178,6 +178,7 @@ enum PauseScope {
 
 #[derive(Clone, Copy)]
 enum Control {
+    WindowsTransport,
     Transport(media::Command),
     Pip,
     Float,
@@ -520,6 +521,14 @@ impl App {
         if targets.len() > 1 {
             choices.push(("Mute other loaded tabs", Control::MuteOtherTabs));
         }
+        if !self.profile.private {
+            let caption = if self.has_transport(target.id) {
+                "Disconnect Windows controls"
+            } else {
+                "Share playback with Windows"
+            };
+            choices.push((caption, Control::WindowsTransport));
+        }
         let Some(control) = pick(hwnd, TITLE, &choices) else {
             return Ok(());
         };
@@ -534,6 +543,7 @@ impl App {
 
         match control {
             Control::Transport(command) => media::command(core, command),
+            Control::WindowsTransport => self.toggle_transport(target.id),
             Control::Pip => toggle_page_pip(hwnd, core),
             Control::Float => {
                 if let Some(window) = self.state.session.window_for_tab(target.id) {

@@ -2,6 +2,45 @@
 
 Astra uses a native Rust window and WebView2 Evergreen for web content. An empty start page can avoid launching a renderer. Opening a site starts a [browser process group](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/process-model) with a browser broker, renderer processes, GPU services and utility processes. Site isolation can put frames from one page in different processes. One tab does not imply one renderer.
 
+## Astra 0.1.15 and WebRust2 MSE
+
+[WebRust2 MSE 0.1.0](https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.0) runs official YouTube and Twitch players in a Rust window using Servo and GStreamer. It requires separate installation. Use it only for public test media because the host lacks a browser security sandbox. Starting directly with --webrust2-mse or pasting a link from a blank Astra window with **Ctrl+Shift+F9** avoids loading an extra page in WebView2. See [installation and commands](../README.md#play-a-public-stream-without-webview2).
+
+### Same codec and resolution, three optimized native builds
+
+The measurements below are in MiB. Private RAM means the resident working set private to the player process. Commit includes private allocations that may be paged out. Dedicated VRAM and shared GPU memory use [Windows graphics counters](https://devblogs.microsoft.com/directx/gpus-in-the-task-manager/). The columns can overlap. Adding them would double count some memory.
+
+| Build | Player | Private RAM | Commit | Dedicated VRAM | Shared GPU | CPU |
+|---|---|---:|---:|---:|---:|---:|
+| [WGL](https://github.com/FahadArfin/WebRust2/actions/runs/52231728218) | YouTube 720p AV1 | 393.7 | 972.3 | 397.3 | 9.4 | 0.98% |
+| [ANGLE](https://github.com/FahadArfin/WebRust2/actions/runs/52234640404) | YouTube 720p AV1 | 205.2 | 509.1 | 276.2 | 6.8 | 0.39% |
+| [Release](https://github.com/FahadArfin/WebRust2/actions/runs/52240802523) | YouTube 720p AV1 | **204.1** | 509.0 | 276.2 | 6.8 | 0.59% |
+| WGL | Twitch 1080p H.264 | 637.9 | 1029.7 | 334.3 | 12.4 | 0.88% |
+| ANGLE | Twitch 1080p H.264 | 345.9 | 624.4 | 248.7 | 9.8 | 1.07% |
+| Release | Twitch 1080p H.264 | **325.4** | 605.7 | 255.2 | 13.8 | 0.68% |
+
+Each optimized GitHub package ran separately on Windows 11 with an RX 9070 XT. The [native streaming check](../tests/native_streaming.py) started a real muted window on a private, non-input desktop. It sampled the owned process tree and checked every observable process and module against known WebView2 and Chromium components. Each run contained one player process. The measurements exclude the observer and any separately open Astra window. Each row gives medians from the final three one-second samples during progressing playback. CPU is a fraction of whole-system capacity. The site chose quality. Live content and ads can change between runs.
+
+The release showed D3D11 AV1 output for [YouTube](https://www.youtube.com/watch?v=8aGhZQkoFbQ) and D3D11 H.264 output for [Twitch](https://www.twitch.tv/crittervision). The final observations were 317 and 455 video frames, respectively, with zero reported drops. The bridge recorded 182 and 474 GPU texture handoffs, zero video-surface readbacks and zero fallback transfers. The separate [graphics checks](../GPU_VIDEO.md) inspect decoded pixels and resolution changes. No driver-wide zero-copy claim follows from those counters.
+
+The WGL-to-release difference was **189.6 MiB on YouTube** and **312.5 MiB on Twitch**. The larger step coincided with switching the compositor to ANGLE over D3D11. Both builds already used D3D11 decoding. A separate graphics trace showed a large private address reservation around AMD OpenGL initialization. A reservation alone costs no equivalent amount of RAM. Parts became resident during playback. These observations suggest a driver and compositor contribution, without assigning every byte to the driver.
+
+The release limits the young JavaScript heap to 4 MiB per runtime in focused mode, performs earlier garbage collection and avoids some optimizing compilers. This is a ceiling on the nursery only. The last two builds differed by 1.1 MiB on YouTube and 20.5 MiB on Twitch. One short run per build cannot separate tuning effects from site variation. The earlier WebView2 memory-saver result below was 320.3 MiB on Twitch. These data do not establish that Servo always beats the lightest WebView2 configuration.
+
+### Why the GPU cannot take every byte
+
+D3D11 can keep decoded surfaces, color conversion and compositor textures in GPU memory. The player still executes provider JavaScript, runs the DOM and layout, processes network responses, queues compressed media, and maintains audio, fonts and driver state in system memory. One separate diagnostic on the first ANGLE build found four JavaScript runtimes on Twitch. Servo reported 78.5 MiB in JavaScript malloc allocations, 27.1 MiB used in the garbage-collected heap and 57.7 MiB of non-heap JavaScript memory. These internal figures have different accounting from Windows resident bytes. They should not be added to the table.
+
+Focused playback bounds individual append sizes, limits SourceBuffers, and trims older media on subsequent appends. These controls target compressed data. They cannot bound live page code or a driver allocation. A hardware AV1 encoder is useful for producing video. Watching an already encoded stream uses a decoder. The [mpv hardware decoding and demuxer settings](https://mpv.io/manual/stable/) and [Streamlink buffer controls](https://streamlink.github.io/cli.html) illustrate approaches for direct streams. WebRust2 keeps the sites' players, playback rules and controls, so a bare-file player's memory use is a different baseline.
+
+### Release the original page
+
+If the full site is already open, start the separate player and check it first. Choose **Tools → Unload this video tab** or right-click the tab and choose **Tab memory → Unload tab**. Playback, calls and chat in the original page stop. Astra retains the link for a fresh reload and clears that tab's back history. Save edits first. The command does not unload protected tabs or pending transfers.
+
+In [a two-page local check](../tests/unload_live.py) private RAM across the Astra process tree went from 97.5 MiB to 3.4 MiB two seconds after both tabs were unloaded. All seven WebView2 processes exited. The native shell remained open, and reselecting each tab reloaded its original URL once. A separate [menu-launch check](../tests/servo_switch_live.py) loaded a local capability page in Servo alongside a regular Astra tab. Unloading the original left both windows open and closed all six WebView2 processes. These are local lifecycle checks. The 3.4 MiB reading excludes video playback.
+
+Press **F8** in the installed MSE window to see its own process metrics. The monitor is off at startup and samples on a worker while visible. Press F8 again to stop it. An unavailable reading is shown as a dash.
+
 ## Astra 0.1.14 and WebRust2 Player
 
 For Twitch, try the private player with the experimental memory saver. For YouTube start with defaults. Click Play if necessary. Use plain public links without extra query parameters. URLs are visible in process arguments.
@@ -36,7 +75,7 @@ Three runs missed the harness's four-second shutdown deadline after measurement.
 
 ### Native Servo
 
-The [direct Servo developer build](https://github.com/FahadArfin/WebRust2/actions/runs/52215841865) merges duplicate wakeups and redraw requests and suppresses hidden paints. On an isolated desktop a local page reported a computed width, responded to pointer and keyboard input and resumed after minimize and restore. The capture lacked visual detail, so this only establishes behavior. The page reported MediaSource as undefined. Keep streaming on the WebView2 player. A Servo process that fails to play the video cannot provide a valid RAM comparison.
+The [direct Servo developer build](https://github.com/FahadArfin/WebRust2/actions/runs/52215841865) merges duplicate wakeups and redraw requests and suppresses hidden paints. On an isolated desktop a local page reported a computed width, responded to pointer and keyboard input and resumed after minimize and restore. The capture lacked visual detail, so this only establishes behavior. That stock build reported MediaSource as undefined. The separate patched MSE build above now supports streaming. A Servo process that fails to play the video cannot provide a valid RAM comparison.
 
 ## Astra 0.1.12 playback and WebRust2
 

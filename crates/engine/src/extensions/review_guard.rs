@@ -16,6 +16,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 pub(super) struct Review {
+    pub pages: super::Pages,
     pub folder: PathBuf,
     pub summary: String,
     _pins: Pins,
@@ -76,7 +77,11 @@ pub(super) fn parse<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, S
     serde_json::from_slice(bytes).map_err(|error| error.to_string())
 }
 
-pub(super) fn open(dir: &Path, installed_id: Option<&str>) -> Result<Review, String> {
+pub(super) fn open(
+    dir: &Path,
+    installed_id: Option<&str>,
+    shortcut_settings: Option<&model::Settings>,
+) -> Result<Review, String> {
     let folder = std::path::absolute(dir).map_err(|error| error.to_string())?;
     let drive = match folder.components().next() {
         Some(Component::Prefix(prefix)) => prefix.kind(),
@@ -125,7 +130,7 @@ pub(super) fn open(dir: &Path, installed_id: Option<&str>) -> Result<Review, Str
     if name.trim().is_empty() || name.chars().count() > 256 {
         return Err("The extension display name is empty or too long to review.".into());
     }
-    let mut summary = summary(&manifest, &name);
+    let mut summary = summary(&manifest, &name, shortcut_settings);
     if let Some(installed_id) = installed_id {
         password_manager::append_folder_identity(
             manifest.key.as_deref(),
@@ -143,6 +148,7 @@ pub(super) fn open(dir: &Path, installed_id: Option<&str>) -> Result<Review, Str
     }
     summary.push_str("\nThis review does not verify the publisher or the extension’s code.");
     Ok(Review {
+        pages: super::Pages::from_manifest(&manifest),
         folder,
         summary,
         _pins: pins,

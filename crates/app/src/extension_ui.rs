@@ -1,3 +1,5 @@
+mod window;
+
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
@@ -6,7 +8,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use crate::task_ui::ExtensionProcessSample;
-use engine::extensions::{self, Item};
+use engine::extensions::{self, Item, PageKind, Pages};
 use ui::dialog;
 use webview2_com::{
     CoTaskMemPWSTR, GetProcessExtendedInfosCompletedHandler,
@@ -26,14 +28,25 @@ type OpenUrl = Rc<dyn Fn(&'static str)>;
 const BITWARDEN_VAULT_CHOICE: &str = "Open Bitwarden cloud web vault…";
 
 thread_local! {
+    // Each regular browser process owns exactly one profile. Keep the
+    // manager's view of reviewed pages current across overlapping dialogs.
+    static PAGE_REGISTRY: RefCell<Option<HashMap<String, Pages>>> = const { RefCell::new(None) };
     static OPEN_MANAGERS: RefCell<HashSet<HWND>> = RefCell::new(HashSet::new());
 }
 
 #[derive(Default)]
 struct ExtensionFrames {
-    by_id: HashMap<String, BTreeMap<u32, usize>>,
+    by_id: HashMap<[u8; 32], BTreeMap<u32, usize>>,
     renderers: HashMap<u32, FrameCounts>,
     unreadable: bool,
+    incomplete: bool,
+}
+
+impl ExtensionFrames {
+    fn matching_renderers(&self, id: &str) -> Option<&BTreeMap<u32, usize>> {
+        let id = <&[u8; 32]>::try_from(id.as_bytes()).ok()?;
+        self.by_id.get(id)
+    }
 }
 
 #[derive(Default)]
@@ -66,7 +79,7 @@ impl TaskInventory {
         let frames = self.frames.as_ref().ok();
         self.items
             .iter()
-            .filter_map(move |item| frames?.by_id.get(&item.id))
+            .filter_map(move |item| frames?.matching_renderers(&item.id))
             .flat_map(|pids| pids.keys().copied())
     }
 }
@@ -137,55 +150,89 @@ impl TaskLookup {
 fn extension_frames(infos: ICoreWebView2ProcessExtendedInfoCollection) -> Option<ExtensionFrames> {
     let mut frames = ExtensionFrames::default();
     // Bound the on-demand snapshot, since pages can create arbitrary frame trees.
-    let mut remaining = 1_024usize;
+    const CAPTURE_LIMIT: u32 = 1_024;
+    let mut remaining = CAPTURE_LIMIT;
     unsafe {
         let mut count = 0;
         infos.Count(&mut count).ok()?;
-        if count > 1_024 {
-            return None;
-        }
-        for index in 0..count {
-            let process = infos.GetValueAtIndex(index).ok()?;
-            let info = process.ProcessInfo().ok()?;
+        frames.incomplete = count > CAPTURE_LIMIT;
+        for index in 0..count.min(CAPTURE_LIMIT) {
+            if remaining == 0 {
+                frames.incomplete = true;
+                break;
+            }
+            let Ok(process) = infos.GetValueAtIndex(index) else {
+                frames.incomplete = true;
+                continue;
+            };
+            let Ok(info) = process.ProcessInfo() else {
+                frames.incomplete = true;
+                continue;
+            };
             let mut kind = COREWEBVIEW2_PROCESS_KIND(-1);
-            info.Kind(&mut kind).ok()?;
+            if info.Kind(&mut kind).is_err() {
+                frames.incomplete = true;
+                continue;
+            }
             if kind != COREWEBVIEW2_PROCESS_KIND_RENDERER {
                 continue;
             }
             let mut pid = 0;
-            info.ProcessId(&mut pid).ok()?;
-            let pid = u32::try_from(pid).ok().filter(|&pid| pid > 0)?;
+            if info.ProcessId(&mut pid).is_err() || pid <= 0 {
+                frames.incomplete = true;
+                continue;
+            }
+            let pid = pid as u32;
             let mut counts = FrameCounts::default();
             let mut has_extension = false;
-            let iter = process.AssociatedFrameInfos().ok()?.GetIterator().ok()?;
+            let Ok(iter) = process
+                .AssociatedFrameInfos()
+                .and_then(|list| list.GetIterator())
+            else {
+                frames.incomplete = true;
+                continue;
+            };
             let mut current = BOOL::default();
-            iter.HasCurrent(&mut current).ok()?;
+            if iter.HasCurrent(&mut current).is_err() {
+                frames.incomplete = true;
+                continue;
+            }
             while current.as_bool() {
-                remaining = remaining.checked_sub(1)?;
-                let frame = iter
-                    .GetCurrent()
-                    .ok()?
-                    .cast::<ICoreWebView2FrameInfo2>()
-                    .ok()?;
-                let mut source = PWSTR::null();
-                let source_result = frame.Source(&mut source);
-                let _source_owner = CoTaskMemPWSTR::from(source);
-                let address = if source_result.is_ok() && !source.is_null() {
-                    source.as_wide()
-                } else {
-                    &[]
-                };
-                if address.is_empty() {
-                    counts.unreadable += 1;
-                } else {
-                    counts.known += 1;
-                    if let Some(id) = extension_origin_id(address) {
-                        let pids = frames.by_id.entry(id).or_default();
-                        *pids.entry(pid).or_default() += 1;
-                        has_extension = true;
-                    }
+                if remaining == 0 {
+                    frames.incomplete = true;
+                    break;
                 }
-                iter.MoveNext(&mut current).ok()?;
+                remaining -= 1;
+                match iter
+                    .GetCurrent()
+                    .and_then(|frame| frame.cast::<ICoreWebView2FrameInfo2>())
+                {
+                    Ok(frame) => {
+                        let mut source = PWSTR::null();
+                        let source_result = frame.Source(&mut source);
+                        let _source_owner = CoTaskMemPWSTR::from(source);
+                        let address = if source_result.is_ok() && !source.is_null() {
+                            source.as_wide()
+                        } else {
+                            &[]
+                        };
+                        if address.is_empty() {
+                            counts.unreadable += 1;
+                        } else {
+                            counts.known += 1;
+                            if let Some(id) = extension_origin_id(address) {
+                                let pids = frames.by_id.entry(id).or_default();
+                                *pids.entry(pid).or_default() += 1;
+                                has_extension = true;
+                            }
+                        }
+                    }
+                    Err(_) => counts.unreadable += 1,
+                }
+                if iter.MoveNext(&mut current).is_err() {
+                    frames.incomplete = true;
+                    break;
+                }
             }
             frames.unreadable |= counts.unreadable > 0;
             if has_extension {
@@ -196,7 +243,7 @@ fn extension_frames(infos: ICoreWebView2ProcessExtendedInfoCollection) -> Option
     Some(frames)
 }
 
-fn extension_origin_id(source: &[u16]) -> Option<String> {
+fn extension_origin_id(source: &[u16]) -> Option<[u8; 32]> {
     const PREFIX: &[u8] = b"chrome-extension://";
     let (scheme, path) = source.split_at_checked(PREFIX.len())?;
     if !scheme
@@ -207,14 +254,17 @@ fn extension_origin_id(source: &[u16]) -> Option<String> {
         return None;
     }
     let (id, suffix) = path.split_at_checked(32)?;
-    if suffix.first() != Some(&u16::from(b'/'))
-        || !id
-            .iter()
-            .all(|unit| (u16::from(b'a')..=u16::from(b'p')).contains(unit))
-    {
+    if suffix.first() != Some(&u16::from(b'/')) {
         return None;
     }
-    String::from_utf16(id).ok()
+    let mut bytes = [0; 32];
+    for (byte, &unit) in bytes.iter_mut().zip(id) {
+        if !(u16::from(b'a')..=u16::from(b'p')).contains(&unit) {
+            return None;
+        }
+        *byte = unit as u8;
+    }
+    Some(bytes)
 }
 
 pub(crate) enum TaskInventoryAction {
@@ -289,7 +339,7 @@ pub(crate) fn show_task_inventory<'a>(
         let sampled_pids = frames
             .as_ref()
             .ok()
-            .and_then(|frames| frames.by_id.get(&item.id))
+            .and_then(|frames| frames.matching_renderers(&item.id))
             .into_iter()
             .flat_map(|pids| pids.keys().copied())
             .filter(|&pid| process_sample(pid).is_some())
@@ -370,8 +420,10 @@ fn frame_status(capture: &FrameCapture, id: &str) -> String {
     let Ok(frames) = capture else {
         return "Frame data unavailable".into();
     };
-    let Some(pids) = frames.by_id.get(id) else {
-        return if frames.unreadable {
+    let Some(pids) = frames.matching_renderers(id) else {
+        return if frames.incomplete {
+            "No match in captured frames · Partial capture".into()
+        } else if frames.unreadable {
             "No match in readable frames".into()
         } else {
             "No matching frame".into()
@@ -387,7 +439,12 @@ fn frame_status(capture: &FrameCapture, id: &str) -> String {
     } else {
         ""
     };
-    format!("{count} matching {noun}{sharing}")
+    let capture = if frames.incomplete {
+        " · Partial capture"
+    } else {
+        ""
+    };
+    format!("{count} matching {noun}{sharing}{capture}")
 }
 
 fn frame_report<'a>(
@@ -399,10 +456,13 @@ fn frame_report<'a>(
         Ok(frames) => frames,
         Err(reason) => return (*reason).into(),
     };
-    let Some(pids) = frames.by_id.get(id) else {
+    let Some(pids) = frames.matching_renderers(id) else {
         return format!("{} in this snapshot.", frame_status(capture, id));
     };
     let mut report = String::from("Renderer processes with matching frames at capture");
+    if frames.incomplete {
+        report.push_str("\nFrame capture was partial. Totals cover the captured matches.");
+    }
     append_memory_totals(&mut report, pids.keys().copied().map(process_sample));
     for (&pid, &matches) in pids {
         let counts = &frames.renderers[&pid];
@@ -462,8 +522,15 @@ fn append_memory_totals<'a>(
     );
 }
 
-pub fn disabled(hwnd: HWND, inventory: &[String], post: Post, open_url: OpenUrl) {
+pub fn disabled(
+    hwnd: HWND,
+    inventory: &[String],
+    post: Post,
+    open_url: OpenUrl,
+    settings: &model::Settings,
+) {
     let inventory = inventory.to_vec();
+    let shortcut_settings = shortcut_snapshot(settings);
     post(Box::new(move || {
         if unsafe { IsWindow(hwnd) } == 0 {
             return;
@@ -474,21 +541,40 @@ pub fn disabled(hwnd: HWND, inventory: &[String], post: Post, open_url: OpenUrl)
             "Extensions are turned off",
             "Enable extension support in Settings and restart Astra to load unpacked extensions.",
             open_url.as_ref(),
+            &shortcut_settings,
         );
     }));
 }
 
-pub fn show(hwnd: HWND, core: &ICoreWebView2, inventory: &[String], post: Post, open_url: OpenUrl) {
+pub fn show(
+    hwnd: HWND,
+    core: &ICoreWebView2,
+    inventory: &[String],
+    post: Post,
+    open_url: OpenUrl,
+    settings: &model::Settings,
+) {
     if !OPEN_MANAGERS.with(|open| open.borrow_mut().insert(hwnd)) {
         return;
     }
 
+    PAGE_REGISTRY.with(|registry| {
+        registry.borrow_mut().get_or_insert_with(|| {
+            settings
+                .extension_pages
+                .iter()
+                .filter(|(id, _)| valid_id(id))
+                .map(|(id, stored)| (id.clone(), Pages::restore(stored)))
+                .collect()
+        });
+    });
     let manager = Rc::new(Manager {
         hwnd,
         core: core.clone(),
         inventory: inventory.to_vec(),
         post: post.clone(),
         open_url,
+        shortcut_settings: shortcut_snapshot(settings),
     });
     post(Box::new(move || {
         if unsafe { IsWindow(hwnd) } != 0 {
@@ -497,12 +583,48 @@ pub fn show(hwnd: HWND, core: &ICoreWebView2, inventory: &[String], post: Post, 
     }));
 }
 
+fn shortcut_snapshot(settings: &model::Settings) -> model::Settings {
+    model::Settings {
+        shortcuts: settings.shortcuts.clone(),
+        ..model::Settings::default()
+    }
+}
+
+fn valid_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| matches!(b, b'a'..=b'p'))
+}
+
+fn remember_pages(id: String, pages: Option<Pages>) {
+    if !valid_id(&id) {
+        return;
+    }
+    window::close_for(&id);
+    PAGE_REGISTRY.with(|registry| {
+        let mut all = registry.borrow_mut();
+        let known = all.get_or_insert_with(HashMap::new);
+        if let Some(pages) = &pages {
+            known.insert(id.clone(), pages.clone());
+        } else {
+            known.remove(&id);
+        }
+    });
+    crate::queue(crate::Msg::ExtensionPages(id, pages));
+}
+
+fn reviewed_pages(item: &Item) -> Option<Pages> {
+    if !item.enabled || item.is_runtime_component() {
+        return None;
+    }
+    PAGE_REGISTRY.with(|registry| registry.borrow().as_ref()?.get(&item.id).cloned())
+}
+
 struct Manager {
     hwnd: HWND,
     core: ICoreWebView2,
     inventory: Vec<String>,
     post: Post,
     open_url: OpenUrl,
+    shortcut_settings: model::Settings,
 }
 
 impl Drop for Manager {
@@ -533,6 +655,7 @@ impl Manager {
                     "Could not list extensions",
                     &error,
                     self.open_url.as_ref(),
+                    &self.shortcut_settings,
                 );
                 return;
             }
@@ -597,7 +720,7 @@ impl Manager {
             let pending = match choice {
                 0 => self.install(),
                 1 => {
-                    review_folder(self.hwnd);
+                    review_folder(self.hwnd, None, &self.shortcut_settings);
                     false
                 }
                 2 => {
@@ -640,7 +763,7 @@ impl Manager {
             "WebView2 {}\nThis profile reported {enabled} enabled and {disabled} disabled add-ons. Built-in components are listed separately.\n\n\
              Select a trusted publisher’s unpacked Manifest V3 folder containing manifest.json. Keep the folder available. To update, review and install the new build manually. The same ID replaces the existing installation.\n\n\
              Store installs, CRX files and toolbar popups are unavailable here. An enabled state does not verify site behavior, native messaging or individual API support. Test on a fresh page and compare with the extension disabled.\n\n\
-             Folder reviews show whether a package declares an options page and how it expects the browser to present it. WebView2 provides no options launcher in the extension manager.\n\n\
+             Choose an enabled extension to open its reviewed settings or action page in a separate window. Reinstall packages added before this feature to register their pages. Actions that require a browser toolbar or an active tab may be unavailable.\n\n\
              A folder review describes the selected files. WebView2 does not report current site grants here.",
             display(&version)
         ));
@@ -650,7 +773,7 @@ impl Manager {
         let Some(folder) = dialog::folder(self.hwnd) else {
             return false;
         };
-        let Some(summary) = review(self.hwnd, &folder, None) else {
+        let Some(summary) = review(self.hwnd, &folder, None, &self.shortcut_settings) else {
             return false;
         };
         let prompt = format!(
@@ -663,18 +786,22 @@ impl Manager {
             return false;
         }
 
-        extensions::add_reviewed_with_id(
+        extensions::add_reviewed_with_pages(
             &self.core,
             &folder,
             &summary,
+            Some(&self.shortcut_settings),
             self.defer(Self::after_install),
         );
         true
     }
 
-    fn after_install(self: Rc<Self>, result: Result<Option<String>, String>) {
+    fn after_install(self: Rc<Self>, result: Result<Option<(String, Pages)>, String>) {
         match result {
-            Ok(Some(id)) => self.refresh_for(Some(id)),
+            Ok(Some((id, pages))) => {
+                remember_pages(id.clone(), Some(pages));
+                self.refresh_for(Some(id));
+            }
             Ok(None) => {
                 dialog::info(
                     self.hwnd,
@@ -707,7 +834,7 @@ impl Manager {
         }
 
         let password_manager = extensions::is_password_manager_candidate(item);
-        let choices = [
+        let mut choices = vec![
             "View extension details".into(),
             if item.enabled { "Disable" } else { "Enable…" }.into(),
             if password_manager {
@@ -718,6 +845,19 @@ impl Manager {
             .into(),
             "Remove…".into(),
         ];
+        let first_page = choices.len();
+        let mut kinds = Vec::with_capacity(2);
+        if let Some(pages) = reviewed_pages(item) {
+            for (kind, label) in [
+                (PageKind::Options, "Open extension settings…"),
+                (PageKind::Popup, "Open extension action page…"),
+            ] {
+                if pages.has(kind) {
+                    choices.push(label.into());
+                    kinds.push(kind);
+                }
+            }
+        }
         let title = format!("Manage {name} · {}", state_label(item.enabled));
 
         while let Some(choice) = dialog::pick(self.hwnd, &title, &choices) {
@@ -736,14 +876,19 @@ impl Manager {
                     {
                         continue;
                     }
+                    if item.enabled {
+                        window::close_for(&item.id);
+                    }
                     item.enable(
                         !item.enabled,
                         self.after_change("Could not change the extension state"),
                     );
                     return true;
                 }
-                2 if password_manager => review_folder_for(self.hwnd, Some(&item.id)),
-                2 => review_folder(self.hwnd),
+                2 if password_manager => {
+                    review_folder(self.hwnd, Some(&item.id), &self.shortcut_settings);
+                }
+                2 => review_folder(self.hwnd, None, &self.shortcut_settings),
                 3 => {
                     if dialog::confirm(
                         self.hwnd,
@@ -752,8 +897,24 @@ impl Manager {
                             "{details}\n\nThe extension will stop running in all open tabs in this profile."
                         ),
                     ) {
-                        item.remove(self.after_change("Could not remove the extension"));
+                        let id = item.id.clone();
+                        window::close_for(&id);
+                        item.remove(self.defer(move |manager, result| {
+                            match result {
+                                Ok(()) => remember_pages(id, None),
+                                Err(error) => dialog::info(manager.hwnd, "Could not remove the extension", &error),
+                            }
+                            manager.refresh();
+                        }));
                         return true;
+                    }
+                }
+                index if index >= first_page => {
+                    let Some(kind) = kinds.get(index - first_page) else { break };
+                    let Some(pages) = reviewed_pages(item) else { break };
+                    match window::open(self.hwnd, &self.core, item, &pages, *kind) {
+                        Ok(()) => return true,
+                        Err(error) => dialog::info(self.hwnd, "Extension page unavailable", &error),
                     }
                 }
                 _ => break,
@@ -819,6 +980,7 @@ fn review_only(
     title: &str,
     reason: &str,
     open_url: &dyn Fn(&'static str),
+    shortcut_settings: &model::Settings,
 ) {
     let mut choices = vec![
         "Review a local folder without installing…".into(),
@@ -833,7 +995,7 @@ fn review_only(
     }
     while let Some(index) = dialog::pick(hwnd, title, &choices) {
         match index {
-            0 => review_folder(hwnd),
+            0 => review_folder(hwnd, None, shortcut_settings),
             1 => dialog::info(hwnd, title, reason),
             2 => {
                 if open_bitwarden_vault(hwnd, open_url) {
@@ -869,15 +1031,11 @@ fn open_bitwarden_vault(hwnd: HWND, open_url: &dyn Fn(&'static str)) -> bool {
     true
 }
 
-fn review_folder(hwnd: HWND) {
-    review_folder_for(hwnd, None);
-}
-
-fn review_folder_for(hwnd: HWND, installed_id: Option<&str>) {
+fn review_folder(hwnd: HWND, installed_id: Option<&str>, shortcut_settings: &model::Settings) {
     let Some(folder) = dialog::folder(hwnd) else {
         return;
     };
-    if let Some(summary) = review(hwnd, &folder, installed_id) {
+    if let Some(summary) = review(hwnd, &folder, installed_id, shortcut_settings) {
         dialog::report(
             hwnd,
             "Declared permissions and compatibility",
@@ -890,10 +1048,15 @@ fn review_folder_for(hwnd: HWND, installed_id: Option<&str>) {
     }
 }
 
-fn review(hwnd: HWND, folder: &Path, installed_id: Option<&str>) -> Option<String> {
+fn review(
+    hwnd: HWND,
+    folder: &Path,
+    installed_id: Option<&str>,
+    shortcut_settings: &model::Settings,
+) -> Option<String> {
     let result = match installed_id {
-        Some(id) => extensions::review_against_id(folder, id),
-        None => extensions::review(folder),
+        Some(id) => extensions::review_against_id(folder, id, shortcut_settings),
+        None => extensions::review_with_shortcuts(folder, shortcut_settings),
     };
     match result {
         Ok(summary) => Some(summary),
@@ -931,4 +1094,59 @@ fn state_label(enabled: bool) -> &'static str {
 fn display(value: &str) -> String {
     // Escape control characters and invisible formatting while preserving Windows paths.
     value.escape_debug().to_string().replace("\\\\", "\\")
+}
+
+#[cfg(test)]
+mod task_inventory_tests {
+    use super::*;
+
+    const ID: &str = "abcdefghijklmnopabcdefghijklmnop";
+
+    #[test]
+    fn extension_origins_use_exact_fixed_width_ids() {
+        let url: Vec<u16> = format!("chrome-extension://{ID}/popup.html")
+            .encode_utf16()
+            .collect();
+        assert_eq!(
+            extension_origin_id(&url),
+            Some(*b"abcdefghijklmnopabcdefghijklmnop")
+        );
+        for url in [
+            format!("https://{ID}/popup.html"),
+            format!("chrome-extension://{ID}.example/"),
+            format!("chrome-extension://{ID}@example/"),
+            "chrome-extension://qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq/".into(),
+        ] {
+            let url = url.encode_utf16().collect::<Vec<_>>();
+            assert_eq!(extension_origin_id(&url), None);
+        }
+    }
+
+    #[test]
+    fn partial_capture_keeps_verified_matches_and_marks_missing_coverage() {
+        let id = *b"abcdefghijklmnopabcdefghijklmnop";
+        let capture = Ok(ExtensionFrames {
+            by_id: HashMap::from([(id, BTreeMap::from([(42, 2)]))]),
+            renderers: HashMap::from([(
+                42,
+                FrameCounts {
+                    known: 2,
+                    unreadable: 0,
+                },
+            )]),
+            incomplete: true,
+            ..ExtensionFrames::default()
+        });
+        assert_eq!(
+            frame_status(&capture, ID),
+            "1 matching renderer · Partial capture"
+        );
+        assert_eq!(
+            frame_status(&capture, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            "No match in captured frames · Partial capture"
+        );
+        let report = frame_report(&capture, ID, &|_| None);
+        assert!(report.contains("Totals cover the captured matches."));
+        assert!(report.contains("PID 42 · Process counters unavailable"));
+    }
 }

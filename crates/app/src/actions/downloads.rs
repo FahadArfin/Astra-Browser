@@ -1,6 +1,9 @@
 use super::*;
 use engine::downloads;
 
+mod waiting;
+use crate::closing::DownloadDecision;
+
 const TITLE: &str = "Downloads";
 const MAX_CHOICES: usize = 64;
 
@@ -25,22 +28,53 @@ impl App {
         wid: u64,
         hwnd: HWND,
         affected: &[u64],
-    ) -> Result<bool, String> {
+    ) -> Result<DownloadDecision, String> {
         let options = [
             "Keep these pages open".to_owned(),
             "Review downloads".to_owned(),
+            "Wait for pending downloads, then review closing".to_owned(),
             "Close anyway. Pending downloads may be lost.".to_owned(),
         ];
         match dialog::pick(hwnd, "Closing may interrupt downloads", &options) {
-            Some(2) => return Ok(true),
+            Some(3) => return Ok(DownloadDecision::Close),
+            Some(2) => {
+                if waiting::wait(hwnd, affected)?
+                    && !self.pending_downloads(affected)
+                    && dialog::confirm(
+                        hwnd,
+                        "Continue closing?",
+                        "These pages have no pending downloads. Check for edits and continue closing?",
+                    )
+                {
+                    return Ok(DownloadDecision::CheckAgain);
+                }
+            }
             Some(1) => {
                 if let Some(window) = self.state.session.window(wid) {
                     self.open_downloads_for(window, hwnd, window.active, affected.iter().copied())?;
+                    if !self.pending_downloads(affected)
+                        && dialog::confirm(
+                            hwnd,
+                            "Continue closing?",
+                            "The affected pages have no pending downloads. Close these pages?",
+                        )
+                    {
+                        return Ok(DownloadDecision::CheckAgain);
+                    }
                 }
             }
             _ => {}
         }
-        Ok(false)
+        Ok(DownloadDecision::Stay)
+    }
+
+    fn pending_downloads(&self, affected: &[u64]) -> bool {
+        affected.iter().copied().any(|id| {
+            if let Some(live) = self.live.get(&id) {
+                downloads::refresh(&live.view.core);
+            }
+            downloads::active(id)
+        })
     }
 
     fn open_downloads_for(
@@ -100,7 +134,7 @@ impl App {
                 }
             } else if choice
                 .resume_confirmation()
-                .is_some_and(|message| !dialog::confirm(hwnd, "Resume download?", message))
+                .is_some_and(|message| !dialog::confirm(hwnd, "Resume download?", &message))
             {
                 continue;
             }
@@ -122,12 +156,18 @@ impl App {
             return Ok(());
         }
 
-        let shown = window
-            .tabs
-            .iter()
-            .filter_map(|tab| self.live.get(&tab.id))
-            .find(|live| live.shown);
-        let panel_view = self.live.get(&selected).filter(|live| live.shown).or(shown);
+        let panel_view = tabs
+            .filter(|&id| downloads::active(id))
+            .filter_map(|id| self.live.get(&id))
+            .find(|live| live.shown)
+            .or_else(|| self.live.get(&selected).filter(|live| live.shown))
+            .or_else(|| {
+                window
+                    .tabs
+                    .iter()
+                    .filter_map(|tab| self.live.get(&tab.id))
+                    .find(|live| live.shown)
+            });
         if let Some(live) = panel_view {
             check(tools::downloads(&live.view.core))?;
         } else {

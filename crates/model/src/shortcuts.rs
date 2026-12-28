@@ -138,6 +138,11 @@ const SHORTCUTS: &[Shortcut] = &[
         "Toggle lightweight player",
         "Ctrl+Shift+K"
     ),
+    shortcut!(
+        WebRust2Mse,
+        "Open a public link in WebRust2 Servo MSE",
+        "Ctrl+Shift+F9"
+    ),
     shortcut!(PlaybackStats, "Playback statistics", "Ctrl+Shift+U"),
     shortcut!(Fullscreen, "Toggle full screen", "F11"),
     shortcut!(DevTools, "Developer tools", "F12", "Ctrl+Shift+I"),
@@ -374,14 +379,27 @@ pub fn validate(action_name: &str, binding: &str) -> bool {
 /// Find an action that already uses the proposed chord.
 pub fn conflict(action_name: &str, binding: &str, settings: &Settings) -> Option<String> {
     let action = action_named(action_name)?;
+    binding_owner(binding, settings, Some(action)).map(|(_, label)| label)
+}
+
+/// Find the current Astra action for a chord supplied by an extension.
+pub fn extension_conflict(binding: &str, settings: &Settings) -> Option<(Action, String)> {
+    binding_owner(binding, settings, None)
+}
+
+fn binding_owner(
+    binding: &str,
+    settings: &Settings,
+    excluded: Option<Action>,
+) -> Option<(Action, String)> {
     let Remap::Bind(chord) = parse_remap(binding)? else {
         return None;
     };
-    let occupied = chord.key_events().find_map(|(vk, shift)| {
-        resolve(vk, chord.ctrl, shift, chord.alt, settings, Some(action))
-    })?;
+    let occupied = chord
+        .key_events()
+        .find_map(|(vk, shift)| resolve(vk, chord.ctrl, shift, chord.alt, settings, excluded))?;
 
-    SHORTCUTS
+    let label = SHORTCUTS
         .iter()
         .find(|shortcut| shortcut.action == occupied)
         .map(|shortcut| shortcut.label.to_owned())
@@ -389,7 +407,8 @@ pub fn conflict(action_name: &str, binding: &str, settings: &Settings) -> Option
             configured_shortcuts(settings)
                 .find(|(_, _, action, _)| *action == occupied)
                 .map(|(name, _, _, _)| name.trim().to_owned())
-        })
+        })?;
+    Some((occupied, label))
 }
 
 fn is_active(action: Action, chord: Chord, settings: &Settings) -> bool {
@@ -498,6 +517,7 @@ mod tests {
             (u32::from(b'F'), true, false, false, Action::Find),
             (0x72, false, false, false, Action::FindNext),
             (0x72, false, true, false, Action::FindPrevious),
+            (0x78, true, true, false, Action::WebRust2Mse),
             (u32::from(b'G'), true, false, false, Action::FindNext),
             (u32::from(b'G'), true, true, false, Action::GpuMemory),
             (u32::from(b'P'), true, false, false, Action::Print),

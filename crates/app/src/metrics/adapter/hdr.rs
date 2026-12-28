@@ -15,6 +15,13 @@ use windows::Win32::{
         ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_NOT_SUPPORTED, ERROR_SUCCESS, LUID,
         WIN32_ERROR,
     },
+    Graphics::Dxgi::Common::{
+        DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020,
+        DXGI_COLOR_SPACE_TYPE, DXGI_COLOR_SPACE_YCBCR_FULL_GHLG_TOPLEFT_P2020,
+        DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020,
+        DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_TOPLEFT_P2020,
+        DXGI_COLOR_SPACE_YCBCR_STUDIO_GHLG_TOPLEFT_P2020,
+    },
     Graphics::Gdi::{
         DISPLAYCONFIG_COLOR_ENCODING, DISPLAYCONFIG_COLOR_ENCODING_INTENSITY,
         DISPLAYCONFIG_COLOR_ENCODING_RGB, DISPLAYCONFIG_COLOR_ENCODING_YCBCR420,
@@ -30,6 +37,7 @@ const HDR_SUPPORTED: u32 = 1 << 4;
 const HDR_USER_ENABLED: u32 = 1 << 5;
 const LIMITED_BY_POLICY: u32 = 1 << 3;
 const LEGACY_WIDE_COLOR_ENABLED: u32 = 1 << 2;
+const ADVANCED_COLOR_ACTIVE: u32 = 1 << 1;
 const ACTIVE_MODE_HDR: i32 = 2;
 
 #[repr(C)]
@@ -121,7 +129,13 @@ impl Displays {
         Self(Ok(targets))
     }
 
-    pub(super) fn append(&self, adapter: LUID, name: &[u16], line: &mut String) {
+    pub(super) fn append(
+        &self,
+        adapter: LUID,
+        name: &[u16],
+        desktop_color_space: Option<DXGI_COLOR_SPACE_TYPE>,
+        line: &mut String,
+    ) {
         let targets = match &self.0 {
             Ok(targets) => targets,
             Err(error) => {
@@ -163,13 +177,14 @@ impl Displays {
         let target = matches.next().unwrap_or(source);
         if matches.peek().is_none() {
             line.push_str("\r\n    ");
-            target.append_color_info(line);
+            target.append_color_info(desktop_color_space, line);
             return;
         }
         for (index, target) in std::iter::once(target).chain(matches).enumerate() {
             let _ = write!(line, "\r\n    Mirrored target {} • ", index + 1);
             target.append_name(line);
-            target.append_color_info(line);
+            // The DXGI desktop signal is shared by the mirrored source.
+            target.append_color_info(None, line);
         }
     }
 }
@@ -255,17 +270,25 @@ impl Target {
         }
     }
 
-    fn append_color_info(&self, line: &mut String) {
+    fn append_color_info(
+        &self,
+        desktop_color_space: Option<DXGI_COLOR_SPACE_TYPE>,
+        line: &mut String,
+    ) {
         if !self.available {
             line.push_str("Windows HDR state unavailable (display target unavailable)");
             return;
         }
-        if !self.append_advanced_color(line) {
+        if !self.append_advanced_color(desktop_color_space, line) {
             self.append_legacy_color(line);
         }
     }
 
-    fn append_advanced_color(&self, line: &mut String) -> bool {
+    fn append_advanced_color(
+        &self,
+        desktop_color_space: Option<DXGI_COLOR_SPACE_TYPE>,
+        line: &mut String,
+    ) -> bool {
         let mut info = AdvancedColorInfo2 {
             header: self.header(
                 GET_ADVANCED_COLOR_INFO_2,
@@ -291,10 +314,12 @@ impl Target {
         } else {
             "unavailable"
         };
-        let mode = match info.active_color_mode {
-            0 => "SDR",
-            1 => "wide color gamut",
-            ACTIVE_MODE_HDR => "HDR",
+        let advanced_color_active = info.flags & ADVANCED_COLOR_ACTIVE != 0;
+        let mode = match (info.active_color_mode, advanced_color_active) {
+            (0, false) => "SDR",
+            (1, true) => "wide color gamut",
+            (ACTIVE_MODE_HDR, true) => "HDR",
+            (0 | 1 | ACTIVE_MODE_HDR, _) => "indeterminate (Windows flag and mode differ)",
             _ => "unknown",
         };
         let _ = write!(
@@ -305,7 +330,10 @@ impl Target {
         if info.flags & LIMITED_BY_POLICY != 0 {
             line.push_str(" • advanced color limited by policy");
         }
-        if info.active_color_mode == ACTIVE_MODE_HDR {
+        if info.active_color_mode == ACTIVE_MODE_HDR && advanced_color_active {
+            if desktop_color_space.is_some_and(has_hdr_transfer) {
+                line.push_str(" • HDR desktop transfer confirmed by DXGI");
+            }
             self.append_sdr_white(line);
         }
         true
@@ -359,6 +387,18 @@ impl Target {
             line.push_str(" • advanced color disabled by policy");
         }
     }
+}
+
+fn has_hdr_transfer(color_space: DXGI_COLOR_SPACE_TYPE) -> bool {
+    matches!(
+        color_space,
+        DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+            | DXGI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020
+            | DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020
+            | DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_TOPLEFT_P2020
+            | DXGI_COLOR_SPACE_YCBCR_FULL_GHLG_TOPLEFT_P2020
+            | DXGI_COLOR_SPACE_YCBCR_STUDIO_GHLG_TOPLEFT_P2020
+    )
 }
 
 fn append_target_encoding(encoding: DISPLAYCONFIG_COLOR_ENCODING, bits: u32, line: &mut String) {

@@ -5,6 +5,7 @@ use super::super::{
     keyboard::{activate, layout_controls, Control, Target},
     label, page_title, tooltip_text, Host, Snapshot,
 };
+use crate::{queue, Msg};
 use model::{shortcuts, Action, Group, Tab};
 use std::{
     cell::{Cell, OnceCell},
@@ -28,11 +29,11 @@ use windows::{
             Variant::VARIANT,
         },
         UI::Accessibility::{
-            CreateStdAccessibleObject, IAccessible, IAccessible_Impl, LresultFromObject,
-            NAVDIR_DOWN, NAVDIR_FIRSTCHILD, NAVDIR_LASTCHILD, NAVDIR_LEFT, NAVDIR_NEXT,
-            NAVDIR_PREVIOUS, NAVDIR_RIGHT, NAVDIR_UP, ROLE_SYSTEM_BUTTONMENU, ROLE_SYSTEM_LINK,
-            ROLE_SYSTEM_PAGETAB, ROLE_SYSTEM_PUSHBUTTON, SELFLAG_TAKEFOCUS, SELFLAG_TAKESELECTION,
-            STATE_SYSTEM_HASPOPUP,
+            AccessibleChildren, CreateStdAccessibleObject, IAccessible, IAccessible_Impl,
+            LresultFromObject, NAVDIR_DOWN, NAVDIR_FIRSTCHILD, NAVDIR_LASTCHILD, NAVDIR_LEFT,
+            NAVDIR_NEXT, NAVDIR_PREVIOUS, NAVDIR_RIGHT, NAVDIR_UP, ROLE_SYSTEM_BUTTONMENU,
+            ROLE_SYSTEM_LINK, ROLE_SYSTEM_PAGETAB, ROLE_SYSTEM_PUSHBUTTON, SELFLAG_TAKEFOCUS,
+            SELFLAG_TAKESELECTION, STATE_SYSTEM_HASPOPUP,
         },
     },
 };
@@ -514,16 +515,19 @@ impl IEnumVARIANT_Impl for Client_Impl {
         };
         let start = self.child_cursor.get().min(total);
         let count = requested.min(total - start);
-        for offset in 0..count {
-            let id = start + offset + 1;
-            let id_variant = VARIANT::from(id as i32);
-            // Native HWND children return dispatch objects. Simple children use client IDs.
-            let value = if id <= native {
-                unsafe { self.native.get_accChild(&id_variant) }.map_or(id_variant, VARIANT::from)
-            } else {
-                id_variant
-            };
-            unsafe { values.add(offset as usize).write(value) };
+        let native_count = count.min(native.saturating_sub(start));
+        if native_count > 0 {
+            let mut children = vec![VARIANT::default(); native_count as usize];
+            if let Err(error) = self.native_children(start as i32, &mut children) {
+                return error.code();
+            }
+            for (offset, child) in children.into_iter().enumerate() {
+                unsafe { values.add(offset).write(child) };
+            }
+        }
+        for offset in native_count..count {
+            let id = (start + offset + 1) as i32;
+            unsafe { values.add(offset as usize).write(id.into()) };
         }
         self.child_cursor.set(start + count);
         if !fetched.is_null() {
@@ -583,7 +587,11 @@ impl IAccessible_Impl for Client_Impl {
         if self.painted(child)?.is_some() {
             return Err(S_FALSE.into());
         }
-        unsafe { self.native.get_accChild(child) }
+        let id = i32::try_from(child)?;
+        if id == 0 {
+            return unsafe { self.native.get_accChild(child) };
+        }
+        IDispatch::try_from(&self.native_child(id)?)
     }
 
     fn get_accName(&self, child: &VARIANT) -> Result<BSTR> {
@@ -752,8 +760,13 @@ impl IAccessible_Impl for Client_Impl {
             {
                 return Err(E_FAIL.into());
             }
-            if select && control.target.tab() != Some(view.window.active) {
-                activate(&view, control);
+            if let Some(tab) = control
+                .target
+                .tab()
+                .filter(|&tab| select && tab != view.window.active)
+            {
+                // MSAA asks for selection separately from keyboard focus.
+                queue(Msg::AccessibilitySelect(view.window.id, tab));
             }
             return Ok(());
         }
@@ -826,8 +839,8 @@ impl IAccessible_Impl for Client_Impl {
         }
         let navigation = direction as u32;
         let next = match navigation {
-            NAVDIR_FIRSTCHILD if id == 0 && native == 0 && count > 0 => Some(1),
-            NAVDIR_LASTCHILD if id == 0 && count > native => Some(count),
+            NAVDIR_FIRSTCHILD if id == 0 && count > 0 => Some(1),
+            NAVDIR_LASTCHILD if id == 0 && count > 0 => Some(count),
             NAVDIR_NEXT if id > 0 && id >= native && id < count => Some(id + 1),
             NAVDIR_PREVIOUS if id > native && id > 1 => Some(id - 1),
             NAVDIR_UP | NAVDIR_DOWN | NAVDIR_LEFT | NAVDIR_RIGHT if id > native => controls(&view)
@@ -838,7 +851,7 @@ impl IAccessible_Impl for Client_Impl {
         };
         if let Some(next) = next {
             if next <= native {
-                return Ok(self.native_child(next)?.into());
+                return self.native_child(next);
             }
             return Ok(next.into());
         }
@@ -857,7 +870,20 @@ impl IAccessible_Impl for Client_Impl {
 }
 
 impl Client {
-    fn native_child(&self, id: i32) -> Result<IDispatch> {
-        unsafe { self.native.get_accChild(&id.into()) }
+    fn native_children(&self, start: i32, children: &mut [VARIANT]) -> Result<()> {
+        // The default client exposes child HWNDs through enumeration, even when
+        // its get_accChild rejects an integer ID for those windows.
+        let mut fetched = 0;
+        unsafe { AccessibleChildren(&self.native, start, children, &mut fetched)? };
+        if fetched != children.len() as i32 {
+            return Err(E_FAIL.into());
+        }
+        Ok(())
+    }
+
+    fn native_child(&self, id: i32) -> Result<VARIANT> {
+        let mut child = VARIANT::default();
+        self.native_children(id - 1, std::slice::from_mut(&mut child))?;
+        Ok(child)
     }
 }

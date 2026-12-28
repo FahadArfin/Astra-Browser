@@ -510,6 +510,28 @@ mod tests {
     }
 
     #[test]
+    fn archive_drops_stale_callback_titles_after_safe_navigation() {
+        for title in [
+            "Sign-in https://example.test/callback?code=marker",
+            "Continue (https://example.test/#access_token=marker)",
+            "Response password=marker",
+        ] {
+            let mut tab = Tab {
+                title: title.into(),
+                url: "https://example.test/complete".into(),
+                scroll: 12,
+                ..Tab::default()
+            };
+            assert!(record_needs_review(&tab.url, &tab.title));
+            redact_archived_tab(&mut tab);
+            assert!(tab.title.is_empty());
+            assert_eq!(tab.url, "https://example.test/complete");
+            assert_eq!(tab.scroll, 12);
+        }
+        assert!(!sensitive_title("Guide https://example.test/search?page=2"));
+    }
+
+    #[test]
     fn undo_drops_callback_metadata_and_echoed_titles_without_rewriting_safe_fields() {
         let mut tab = Tab {
             url: "https://example.test/?state=marker&v=%2f&flag&v=+#access_token=marker".into(),

@@ -1,5 +1,7 @@
 //! Per-output overlay capabilities. WebView2 and Windows select the actual presentation path.
 mod planes;
+#[cfg(test)]
+mod tests;
 
 use planes::Family::{Rgb, Yuv};
 use std::{
@@ -46,7 +48,47 @@ struct OutputKey {
 #[derive(Clone, Copy, Default)]
 struct Support {
     modes: Option<u32>,
-    colors: [Option<bool>; 3],
+    colors: [Option<bool>; 4],
+}
+
+const MODE_MASK: u32 =
+    (DXGI_OVERLAY_SUPPORT_FLAG_DIRECT.0 | DXGI_OVERLAY_SUPPORT_FLAG_SCALING.0) as u32;
+
+// Only the named combination of format, presentation mode and color space
+// is a candidate. Generic overlay support does not establish any of these.
+fn check_format(
+    output: &IDXGIOutput3,
+    colors: Option<&IDXGIOutput4>,
+    device: &ID3D11Device,
+    format: DXGI_FORMAT,
+    spaces: &[(&str, DXGI_COLOR_SPACE_TYPE)],
+) -> Support {
+    let modes = unsafe { output.CheckOverlaySupport(format, device) }.ok();
+    let mut result = Support {
+        modes,
+        ..Default::default()
+    };
+    if let Some(colors) = colors.filter(|_| modes.is_some_and(|flags| flags & MODE_MASK != 0)) {
+        let present = DXGI_OVERLAY_COLOR_SPACE_SUPPORT_FLAG_PRESENT.0 as u32;
+        for (answer, &(_, space)) in result.colors.iter_mut().zip(spaces) {
+            *answer = unsafe { colors.CheckOverlayColorSpaceSupport(format, space, device) }
+                .ok()
+                .map(|flags| flags & present != 0);
+        }
+    }
+    result
+}
+
+impl Support {
+    fn complete(self, spaces: usize) -> bool {
+        self.modes.is_some_and(|flags| {
+            flags & MODE_MASK == 0
+                || self
+                    .colors
+                    .get(..spaces)
+                    .is_some_and(|answers| answers.iter().all(Option::is_some))
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -241,9 +283,20 @@ impl<'a> Probe<'a> {
         let nv12 = [
             limited,
             ("SDR BT.709 full", DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709),
+            (
+                "SDR BT.601 limited",
+                DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601,
+            ),
         ];
         let p010 = [
-            ("PQ BT.2020", DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020),
+            (
+                "PQ BT.2020 left",
+                DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020,
+            ),
+            (
+                "PQ BT.2020 top-left",
+                DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_TOPLEFT_P2020,
+            ),
             (
                 "HLG BT.2020",
                 DXGI_COLOR_SPACE_YCBCR_STUDIO_GHLG_TOPLEFT_P2020,
@@ -286,26 +339,8 @@ impl<'a> Probe<'a> {
                 if !family.reported(planes) {
                     return Support::default();
                 }
-                let modes = unsafe { output.CheckOverlaySupport(format, device) }.ok();
-                complete &= modes.is_some();
-                let mut result = Support {
-                    modes,
-                    ..Default::default()
-                };
-                let mask = (DXGI_OVERLAY_SUPPORT_FLAG_DIRECT.0
-                    | DXGI_OVERLAY_SUPPORT_FLAG_SCALING.0) as u32;
-                if let Some(colors) =
-                    color_output.filter(|_| modes.is_some_and(|flags| flags & mask != 0))
-                {
-                    let present = DXGI_OVERLAY_COLOR_SPACE_SUPPORT_FLAG_PRESENT.0 as u32;
-                    for (answer, &(_, space)) in result.colors.iter_mut().zip(spaces) {
-                        *answer =
-                            unsafe { colors.CheckOverlayColorSpaceSupport(format, space, device) }
-                                .ok()
-                                .map(|flags| flags & present != 0);
-                        complete &= answer.is_some();
-                    }
-                }
+                let result = check_format(output, color_output, device, format, spaces);
+                complete &= result.complete(spaces.len());
                 result
             });
             if let Some(key) = key.filter(|_| complete) {

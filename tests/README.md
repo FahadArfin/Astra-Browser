@@ -48,6 +48,31 @@ foreach ($case in 'reload_stop','scroll_restore','session_layout','feed_render',
 
 Use `--sweep` on `modern_memory.py` to recheck activity after one 15-second maintenance interval. The shorter default checks immediately after cleanup.
 
+## Native WebRust2 MSE playback in Astra 0.1.15
+
+Install the [matching MSE release](https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.0) beside the exact Astra executable. Use only public content in this experimental, unsandboxed host. Run the two network checks separately and use fresh output directories. A private desktop isolates window input. It leaves the real graphics and media paths active.
+
+~~~powershell
+$app = (Resolve-Path .\dist\astra.exe).Path
+$hostExe = (Resolve-Path .\dist\WebRust2\mse\webrust2-mse.exe).Path
+python -B tests/webrust2_routes.py --engine mse --exe $app --usage-title
+python -B tests/isolated_checks.py --exe $app --out out/switch-check --seconds 24 unload_live servo_switch_live
+python -B tests/native_streaming.py --exe $hostExe --lightweight --d3d11-interop --require-d3d11-decode --url 'https://www.youtube.com/watch?v=8aGhZQkoFbQ' --out out/mse-youtube
+python -B tests/native_streaming.py --exe $hostExe --lightweight --d3d11-interop --require-d3d11-decode --url 'https://www.twitch.tv/crittervision' --out out/mse-twitch
+~~~
+
+The direct route checks the host digest, a silent loopback document's MediaSource capabilities, process and module provenance, F8 counter display and clean exit. The menu check establishes that the original WebView2 group exits while Astra and Servo stay open on loopback content. The separate network checks require video and D3D11 progress. An ad, access prompt or missing sample can prevent a valid result. Use --memory only for a separate diagnostic run because observation changes the workload. For a compositor check with generated color fixtures, see [the native tests](https://github.com/FahadArfin/WebRust2/tree/mse-v0.1.0/mse/tests).
+
+## Isolated Windows integration checks
+
+Use tests/isolated_checks.py --help for the current cases. Each runs on a separate non-input desktop with a job lifetime bound. Use an unused output directory. For example, one native-controller check is
+
+~~~powershell
+python -B tests/isolated_checks.py --exe $app --out out/pip-check --seconds 20 pip_live
+~~~
+
+The local migration case generates its own source exports. The recovery case interrupts only its own disposable Astra job. The engine case observes an actual idle period and needs a deadline of at least 35 seconds. The publisher extension checker is separate. Inspect its source pins, license and permissions before explicitly enabling any installation. The tests do not verify account logins or an extension's external service.
+
 ## Experimental Servo checks
 
 Install [WebRust2 0.1.0](https://github.com/FahadArfin/WebRust2/releases/tag/v0.1.0) next to the exact astra.exe you are testing. Follow the setup in README.md. Use an unused output directory and one public HTTPS URL accepted by the public media harness or a numeric loopback page.

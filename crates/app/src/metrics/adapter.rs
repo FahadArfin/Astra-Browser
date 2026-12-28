@@ -157,7 +157,7 @@ fn display(
         let mut line = display_color(desc, index);
         attached = desc.AttachedToDesktop.as_bool();
         if attached {
-            displays.append(adapter, &desc.DeviceName, &mut line);
+            displays.append(adapter, &desc.DeviceName, Some(desc.ColorSpace), &mut line);
         }
         line
     } else if let Ok(desc) = unsafe { output.GetDesc() } {
@@ -165,7 +165,7 @@ fn display(
         attached = desc.AttachedToDesktop.as_bool();
         if attached {
             line.push_str(" • DXGI desktop signal unavailable");
-            displays.append(adapter, &desc.DeviceName, &mut line);
+            displays.append(adapter, &desc.DeviceName, None, &mut line);
         } else {
             line.push_str(" • detached from desktop");
         }

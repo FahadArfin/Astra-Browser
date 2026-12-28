@@ -18,6 +18,8 @@ use windows_sys::Win32::{Foundation::RECT, Graphics::Gdi::*};
 const MAX_INPUT: usize = 256 * 1024;
 const WIDTH: usize = 320;
 const HEIGHT: usize = 192;
+// The engine's reduced 200 x 120 BGR image has a DWORD-aligned row stride.
+const REDUCED_BITMAP_BYTES: usize = 200 * 3 * 120;
 const LIMIT: usize = 20;
 const REUSE_WINDOW: Duration = Duration::from_secs(2);
 const UNSEEN_REUSE: Duration = Duration::from_secs(5);
@@ -190,7 +192,11 @@ impl State {
     }
 
     fn enqueue(&mut self, mut job: Job) -> bool {
-        if self.pending.is_some()
+        // A standard readback dispatched before pressure rose can still
+        // arrive after set_budget revoked the worker. Reject it before the
+        // worker starts, reserves pixels or evicts an existing card.
+        if (self.budget < DEFAULT_BUDGET && job.output_bytes > REDUCED_BITMAP_BYTES)
+            || self.pending.is_some()
             || self.running.as_ref().is_some_and(|running| {
                 running.id == job.id && !running.cancelled.load(Ordering::Relaxed)
             })
@@ -259,10 +265,12 @@ impl State {
                 // A sudden drop in budget can leave several full-size
                 // speculative bitmaps resident until the next idle sweep.
                 // Discard those before evicting cards the user has opened.
-                if max_bytes < DEFAULT_BUDGET && previous >= DEFAULT_BUDGET {
-                    // Match the engine's reduced 200 x 120 capture envelope.
+                if max_bytes < DEFAULT_BUDGET {
+                    // At elevated pressure also release large cards that
+                    // were viewed before entering the reduced capture mode.
                     self.recent.retain(|entry| {
-                        !entry.unseen() || (entry.image.width <= 200 && entry.image.height <= 120)
+                        (max_bytes > DEFAULT_BUDGET / 4 && !entry.unseen())
+                            || (entry.image.width <= 200 && entry.image.height <= 120)
                     });
                 }
                 self.trim_unseen();
@@ -854,6 +862,42 @@ mod tests {
         state.finish(None);
         assert_eq!(state.bytes(), 0);
         assert!(!state.can_capture());
+    }
+
+    #[test]
+    fn pressure_releases_large_viewed_cards_and_rejects_late_readbacks() {
+        let mut state = State::new();
+        let full = stride(WIDTH) * HEIGHT;
+        let capture = || Job {
+            id: 1,
+            png: vec![0; 16],
+            output_bytes: full,
+        };
+        assert!(state.enqueue(capture()));
+        state.start().unwrap();
+        state.finish(Some(Image {
+            width: WIDTH,
+            height: HEIGHT,
+            pixels: vec![0; full].into_boxed_slice(),
+        }));
+        let entry = state.recent.front_mut().unwrap();
+        entry.last_used = entry.cached_at + Duration::from_secs(1);
+        state.set_budget(DEFAULT_BUDGET / 2);
+        assert_eq!(state.bytes(), full);
+        assert!(!state.enqueue(capture()));
+        assert_eq!(state.bytes(), full);
+
+        state.set_budget(DEFAULT_BUDGET / 4);
+        assert_eq!(state.bytes(), 0);
+        assert!(!state.should_capture(1));
+        state.last_request = Some(Instant::now());
+        assert!(state.should_capture(1));
+        assert!(state.enqueue(Job {
+            id: 1,
+            png: vec![0; 16],
+            output_bytes: REDUCED_BITMAP_BYTES,
+        }));
+        assert_eq!(state.bytes(), 16 + REDUCED_BITMAP_BYTES);
     }
 
     #[test]

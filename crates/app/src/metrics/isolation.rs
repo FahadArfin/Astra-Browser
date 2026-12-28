@@ -39,15 +39,20 @@ pub(super) fn observation(process: &Process) -> Option<String> {
     if token.is_none() && query.is_none() && job.is_none() {
         return None;
     }
-    let mut detail = token.unwrap_or_else(|| "Renderer token unavailable".to_owned());
+    let (mut detail, token_check) =
+        token.unwrap_or_else(|| ("Renderer token unavailable".to_owned(), None));
     let flags = |policy| mitigation_flags(query.as_ref()?, policy);
-    let win32k = restriction(flags(ProcessSystemCallDisablePolicy), 1, 2);
-    let children = match flags(ProcessChildProcessPolicy) {
+    let calls = flags(ProcessSystemCallDisablePolicy);
+    let child_policy = flags(ProcessChildProcessPolicy);
+    let control_flow = flags(ProcessControlFlowGuardPolicy);
+    let extension_points = flags(ProcessExtensionPointDisablePolicy);
+    let win32k = restriction(calls, 1, 2);
+    let children = match child_policy {
         Some(bits) if bits & 0b101 == 0b101 => "on (secure processes exempt)",
         value => restriction(value, 1, 2),
     };
-    let cfg = enabled(flags(ProcessControlFlowGuardPolicy));
-    let extensions = enabled(flags(ProcessExtensionPointDisablePolicy));
+    let cfg = enabled(control_flow);
+    let extensions = enabled(extension_points);
     // PROCESS_MITIGATION_IMAGE_LOAD_POLICY places the audit bits three
     // positions above their corresponding blocking bits.
     let images = flags(ProcessImageLoadPolicy);
@@ -60,6 +65,15 @@ pub(super) fn observation(process: &Process) -> Option<String> {
     if unsafe { GetExitCodeProcess(process.0, &mut exit) } == 0 || exit != STILL_ACTIVE as u32 {
         return None;
     }
+    let summary = match all_observed([
+        token_check,
+        job,
+        mitigation_check(calls, child_policy, control_flow, extension_points, images),
+    ]) {
+        Some(true) => "observed token, job and mitigation checks met",
+        Some(false) => "review required for one or more observed settings",
+        None => "incomplete because required observations were unavailable",
+    };
     let job = match job {
         Some(true) => "yes (limits unknown)",
         Some(false) => "no (review renderer isolation)",
@@ -72,10 +86,49 @@ pub(super) fn observation(process: &Process) -> Option<String> {
          Control Flow Guard {cfg} · Legacy extension point blocking {extensions}\r\n\
          Executable image blocking · Remote {remote} · Low integrity {low}\r\n\
          Prefer System32 for DLL loading {system32}\r\n\
+         Renderer isolation check · {summary}\r\n\
          These observations alone cannot confirm sandbox enforcement."
     )
     .ok()?;
     Some(detail)
+}
+
+// A confirmed exception remains visible even when another check failed
+// to return data. Unknowns never produce a positive result.
+fn all_observed<const N: usize>(checks: [Option<bool>; N]) -> Option<bool> {
+    if checks.contains(&Some(false)) {
+        Some(false)
+    } else if N == 0 || checks.contains(&None) {
+        None
+    } else {
+        Some(true)
+    }
+}
+
+fn mitigation_check(
+    calls: Option<u32>,
+    children: Option<u32>,
+    control_flow: Option<u32>,
+    extensions: Option<u32>,
+    images: Option<u32>,
+) -> Option<bool> {
+    // Audit bits do not block operations. Flag secure-child exemptions
+    // for review even when ordinary child creation is blocked.
+    all_observed([
+        calls.map(|bits| bits & 1 != 0),
+        children.map(|bits| bits & 0b101 == 1),
+        control_flow.map(|bits| bits & 1 != 0),
+        extensions.map(|bits| bits & 1 != 0),
+        images.map(|bits| bits & 0b111 == 0b111),
+    ])
+}
+
+fn token_boundary(container: Option<u32>, restricted: Option<u32>) -> Option<bool> {
+    match (container, restricted) {
+        (Some(1..), _) | (_, Some(1..)) => Some(true),
+        (Some(0), Some(0)) => Some(false),
+        _ => None,
+    }
 }
 
 // A null job asks about membership in any job. The launcher may have assigned
@@ -132,7 +185,7 @@ fn restriction(flags: Option<u32>, block: u32, audit: u32) -> &'static str {
     }
 }
 
-fn renderer_token(process: &Process) -> Option<String> {
+fn renderer_token(process: &Process) -> Option<(String, Option<bool>)> {
     let mut raw = null_mut();
     if unsafe { OpenProcessToken(process.0, TOKEN_QUERY, &mut raw) } == 0 || raw.is_null() {
         return None;
@@ -192,7 +245,14 @@ fn renderer_token(process: &Process) -> Option<String> {
             separator = " · ";
         }
     }
-    Some(detail)
+    let check = all_observed([
+        rid.map(|level| level < SECURITY_MANDATORY_MEDIUM_RID),
+        token_boundary(container, restricted),
+        elevated.map(|flag| flag == 0),
+        ui_access.map(|flag| flag == 0),
+        no_write_up.map(|flag| flag != 0),
+    ]);
+    Some((detail, check))
 }
 
 fn yes_no(value: Option<u32>) -> &'static str {
@@ -263,5 +323,34 @@ fn integrity_level(rid: i32) -> &'static str {
         SECURITY_MANDATORY_SYSTEM_RID..SECURITY_MANDATORY_PROTECTED_PROCESS_RID => "system",
         SECURITY_MANDATORY_PROTECTED_PROCESS_RID => "protected process",
         _ => "other",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incomplete_inspection_never_passes_or_hides_observed_gaps() {
+        assert_eq!(all_observed([Some(true), None]), None);
+        assert_eq!(all_observed([None, Some(false)]), Some(false));
+        assert_eq!(all_observed([Some(true); 3]), Some(true));
+        assert_eq!(token_boundary(Some(0), None), None);
+        assert_eq!(token_boundary(Some(0), Some(0)), Some(false));
+        assert_eq!(token_boundary(None, Some(1)), Some(true));
+        assert_eq!(token_boundary(Some(1), None), Some(true));
+    }
+
+    #[test]
+    fn audit_only_and_child_exceptions_require_review() {
+        let check = |calls, children, images| {
+            mitigation_check(calls, Some(children), Some(1), Some(1), Some(images))
+        };
+        assert_eq!(check(Some(1), 1, 7), Some(true));
+        assert_eq!(check(Some(2), 1, 7), Some(false));
+        assert_eq!(check(Some(1), 2, 7), Some(false));
+        assert_eq!(check(Some(1), 5, 7), Some(false));
+        assert_eq!(check(Some(1), 1, 0b11100), Some(false));
+        assert_eq!(check(None, 1, 7), None);
     }
 }

@@ -547,14 +547,15 @@ pub(super) fn collect(
                 received,
                 sent,
             } = rates;
-            let coverage = tcp.total().map_or_else(
-                || format!("{connections} continuing connections"),
-                |total| format!("{connections} of {total} established connections"),
-            );
             let _ = write!(
                 row.detail,
-                "\r\nSmoothed TCP transfer · {received:.0} B/s received, {sent:.0} B/s sent across {coverage}"
+                "\r\nSmoothed TCP payload · {received:.0} B/s received, {sent:.0} B/s acknowledged outbound across {connections}"
             );
+            if let Some(total) = row.tcp_connections {
+                let _ = write!(row.detail, " of {total} established connections");
+            } else {
+                row.detail.push_str(" continuing connections");
+            }
         } else {
             row.detail.push_str("\r\nTCP transfer rate unavailable");
         }
@@ -755,8 +756,10 @@ fn stats(read: impl FnOnce(*mut u8, *mut u8, u32) -> u32) -> Result<Counters, Co
         _ => return Err(CounterError::ReadFailed),
     }
     Ok(Counters {
-        received: data.DataBytesIn,
-        sent: data.DataBytesOut,
+        // Sequence-space throughput excludes duplicate bytes caused by
+        // retransmission. The outbound count follows cumulative TCP ACKs.
+        received: data.ThruBytesReceived,
+        sent: data.ThruBytesAcked,
         at: Instant::now(),
     })
 }
@@ -845,6 +848,32 @@ unsafe fn records<R>(table: &Table, offset: usize) -> Option<&[R]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tcp_rates_use_payload_counters_instead_of_segment_bytes() {
+        let sample = |segment_bytes, payload_received, payload_acked| {
+            stats(|enabled, data, _| {
+                // The sampler supplies writable, aligned storage for both outputs.
+                unsafe {
+                    enabled.write(1);
+                    data.cast::<TCP_ESTATS_DATA_ROD_v0>()
+                        .write(TCP_ESTATS_DATA_ROD_v0 {
+                            DataBytesIn: segment_bytes,
+                            DataBytesOut: segment_bytes,
+                            ThruBytesReceived: payload_received,
+                            ThruBytesAcked: payload_acked,
+                            ..TCP_ESTATS_DATA_ROD_v0::default()
+                        });
+                }
+                0
+            })
+            .unwrap()
+        };
+        let old = sample(6_000, 600, 80);
+        let mut now = sample(12_000, 800, 100);
+        now.at = old.at + Duration::from_secs(2);
+        assert_eq!(now.rates(&old), Some((100.0, 10.0)));
+    }
 
     #[test]
     fn rates_match_the_tuple_and_creation_time_across_connection_churn() {

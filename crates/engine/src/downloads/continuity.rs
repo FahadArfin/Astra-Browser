@@ -103,6 +103,9 @@ impl Control {
             Command::ResumeInterrupted(COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_NO_SPACE) => {
                 "Resume · Destination drive out of space"
             }
+            Command::ResumeInterrupted(
+                COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_ACCESS_DENIED,
+            ) => "Resume · Destination access denied",
             Command::ResumeInterrupted(COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_NO_RANGE) => {
                 "Resume · Transfer may restart"
             }
@@ -117,6 +120,9 @@ impl Control {
             Command::ReviewInterrupted(COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_NO_SPACE) => {
                 "Interrupted · Destination drive out of space"
             }
+            Command::ReviewInterrupted(
+                COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_ACCESS_DENIED,
+            ) => "Interrupted · Destination access denied",
             Command::ReviewInterrupted(_) => "Interrupted · Resume unavailable",
         };
         self.describe(action)
@@ -153,19 +159,23 @@ impl Control {
         }
     }
 
-    pub fn resume_confirmation(&self) -> Option<&'static str> {
-        match self.command {
+    pub fn resume_confirmation(&self) -> Option<String> {
+        let message = match self.command {
             Command::ResumeInterrupted(COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_NO_SPACE) => {
-                Some("Free space on the destination drive first. WebView2 may transfer some or all of the file again. Resume this download?")
+                "Free space on the destination drive first. WebView2 may transfer some or all of the file again. Resume this download?"
+            }
+            Command::ResumeInterrupted(COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_ACCESS_DENIED) => {
+                "Restore write access to the destination folder first. WebView2 may transfer some or all of the file again. Resume this download?"
             }
             Command::ResumeInterrupted(COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_NO_RANGE) => {
-                Some("The server did not accept resuming from the previous position. WebView2 may start the transfer over. Resume this download?")
+                "The server did not accept resuming from the previous position. WebView2 may start the transfer over. Resume this download?"
             }
-            Command::ResumePaused | Command::ResumeInterrupted(_) => Some(
-                "WebView2 may transfer some or all of the file again. Resume this download?",
-            ),
-            _ => None,
-        }
+            Command::ResumePaused | Command::ResumeInterrupted(_) => {
+                "WebView2 may transfer some or all of the file again. Resume this download?"
+            }
+            _ => return None,
+        };
+        Some(format!("{message}\r\n\r\n{}", self.display_path()))
     }
 
     pub fn apply(&self, core: &ICoreWebView2) -> std::result::Result<(), &'static str> {
@@ -175,13 +185,13 @@ impl Control {
             return Err(STALE);
         }
         if let Command::ReviewInterrupted(reason) = self.command {
-            return Err(
-                if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_NO_SPACE {
-                    "Free space on the destination drive, then refresh Downloads to check whether WebView2 can resume."
-                } else {
-                    "WebView2 cannot resume this download right now. Refresh Downloads to check again."
-                },
-            );
+            return Err(match reason {
+                COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_NO_SPACE =>
+                    "Free space on the destination drive, then refresh Downloads to check whether WebView2 can resume.",
+                COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_ACCESS_DENIED =>
+                    "Restore write access to the destination folder, then refresh Downloads to check whether WebView2 can resume.",
+                _ => "WebView2 cannot resume this download right now. Refresh Downloads to check again.",
+            });
         }
         let result = if self.command == Command::Pause {
             unsafe { transfer.download.Pause() }
@@ -243,8 +253,8 @@ pub fn controls(core: &ICoreWebView2, limit: usize) -> Vec<Control> {
     let Some(owner) = transfer_owner(core) else {
         return Vec::new();
     };
-    owner.refresh_states();
-    let snapshot = owner.operations.borrow().clone();
+    let mut snapshot = owner.operations.borrow().clone();
+    snapshot.retain(|(entry, _)| owner.check(entry));
     snapshot
         .iter()
         .filter_map(|(entry, _)| {
@@ -367,5 +377,34 @@ fn ensure_destination_available(path: &Path) -> std::result::Result<(), &'static
         }
         Ok(_) => Err("A file already occupies this download destination. Review the download in the WebView2 panel."),
         Err(_) => Err("Astra could not check this download destination. Review the download in the WebView2 panel."),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn access_denied_resume_confirmation_identifies_the_destination() {
+        let control = Control {
+            transfer: Weak::new(),
+            command: Command::ResumeInterrupted(
+                COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_ACCESS_DENIED,
+            ),
+            path: PathBuf::from(r"C:\Downloads\report.pdf"),
+            progress: None,
+        };
+        let prompt = control.resume_confirmation().unwrap();
+        assert!(prompt.contains("Restore write access"));
+        assert!(prompt.contains("transfer some or all of the file again"));
+        assert!(prompt.ends_with(r"C:\Downloads\report.pdf"));
+
+        let review = Control {
+            command: Command::ReviewInterrupted(
+                COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_ACCESS_DENIED,
+            ),
+            ..control
+        };
+        assert!(review.resume_confirmation().is_none());
     }
 }

@@ -1,4 +1,5 @@
 //! Route shell commands on the owning UI thread, after COM callbacks have returned.
+mod astra_updates;
 mod downloads;
 mod media_controls;
 pub(crate) use media_controls::MediaControlsReady;
@@ -8,7 +9,7 @@ use engine::{privacy, tools};
 use model::Action::*;
 use model::PageTheme;
 
-fn about_astra(hwnd: HWND, environment: Option<&Environment>) {
+fn about_astra(hwnd: HWND, environment: Option<&Environment>, private: bool) {
     use std::{mem::size_of, ptr::null_mut};
     use windows_sys::w;
     use windows_sys::Win32::UI::{
@@ -26,6 +27,7 @@ fn about_astra(hwnd: HWND, environment: Option<&Environment>) {
     const OPEN_WEBVIEW2_UPDATES: i32 = 100;
     const OPEN_ASTRA_RELEASES: i32 = 101;
     const OPEN_WEBRUST2_RELEASES: i32 = 102;
+    const CHECK_ASTRA_RELEASE: i32 = 103;
 
     let report = engine::runtime_updates::report(environment);
     let guidance = if report.restart {
@@ -56,10 +58,8 @@ fn about_astra(hwnd: HWND, environment: Option<&Environment>) {
     let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<_>>();
     let title = wide(TITLE);
     let heading_wide = wide(heading);
-    let content = wide(&format!(
-        "{details}\n\nUpdate pages open in your default browser."
-    ));
-    let buttons = [
+    let mut content = format!("{details}\n\nUpdate pages open in your default browser.");
+    let mut buttons = vec![
         TASKDIALOG_BUTTON {
             nButtonID: OPEN_WEBVIEW2_UPDATES,
             pszButtonText: w!("Open Microsoft WebView2 updates"),
@@ -73,6 +73,15 @@ fn about_astra(hwnd: HWND, environment: Option<&Environment>) {
             pszButtonText: w!("Open releases for optional WebRust2"),
         },
     ];
+    if !private {
+        content
+            .push_str("\n\nCheck for Astra updates contacts GitHub for public release metadata.");
+        buttons.push(TASKDIALOG_BUTTON {
+            nButtonID: CHECK_ASTRA_RELEASE,
+            pszButtonText: w!("Check for Astra updates"),
+        });
+    }
+    let content = wide(&content);
     let config = TASKDIALOGCONFIG {
         cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
         hwndParent: hwnd,
@@ -105,6 +114,10 @@ fn about_astra(hwnd: HWND, environment: Option<&Environment>) {
         OPEN_WEBVIEW2_UPDATES => WEBVIEW2_UPDATES,
         OPEN_ASTRA_RELEASES => ASTRA_RELEASES,
         OPEN_WEBRUST2_RELEASES => WEBRUST2_RELEASES,
+        CHECK_ASTRA_RELEASE if !private => {
+            astra_updates::check(hwnd, ASTRA_RELEASES);
+            return;
+        }
         _ => return,
     };
     if !platform::open_external(hwnd, destination) {
@@ -206,6 +219,24 @@ impl App {
         target: Option<u64>,
         point: Option<(i32, i32)>,
     ) -> Result<(), String> {
+        self.action_with_view_focus(wid, a, target, point, true)
+    }
+
+    pub(super) fn select_accessible_tab(&mut self, wid: u64, tab: u64) -> Result<(), String> {
+        if self.state.session.window_for_tab(tab) != Some(wid) {
+            return Ok(());
+        }
+        self.action_with_view_focus(wid, Action::Select(tab), None, None, false)
+    }
+
+    fn action_with_view_focus(
+        &mut self,
+        wid: u64,
+        a: Action,
+        target: Option<u64>,
+        point: Option<(i32, i32)>,
+        focus_view: bool,
+    ) -> Result<(), String> {
         self.modifiers = [false; 3];
         let Some(f) = self.frames.get(&wid) else {
             return Ok(());
@@ -245,6 +276,8 @@ impl App {
                     | Profiles
                     | Translate
                     | SignIn
+                    | WebRust2Mse
+                    | WebRust2Gecko
             )
         {
             dialog::info(
@@ -332,7 +365,7 @@ impl App {
                 self.maybe_auto_float(wid, previously_active);
             }
             self.sync()?;
-            if matches!(a, NextTab | PrevTab | SelectIndex(_) | Select(_)) {
+            if focus_view && matches!(a, NextTab | PrevTab | SelectIndex(_) | Select(_)) {
                 self.focus_view(wid);
             }
             return Ok(());
@@ -552,16 +585,38 @@ impl App {
                     }
                 }
             }
-            About => about_astra(hwnd, self.env.as_ref()),
+            About => about_astra(hwnd, self.env.as_ref(), private),
             Help => dialog::info(
                 hwnd,
                 "Astra keyboard shortcuts",
                 &model::shortcuts::help_for(&self.state.settings),
             ),
+            WebRust2Mse | WebRust2Gecko => {
+                if id == w.active && self.closing.is_none() {
+                    let engine = if a == WebRust2Mse {
+                        webrust2_routes::Engine::Mse
+                    } else {
+                        webrust2_routes::Engine::Gecko
+                    };
+                    let Some(request) = webrust2_routes::offer(hwnd, engine, &url)? else {
+                        return Ok(());
+                    };
+                    if self.state.session.tab(id).is_none_or(|t| t.url != url)
+                        || self
+                            .state
+                            .session
+                            .window(wid)
+                            .is_none_or(|w| w.active != id)
+                        || self.closing.is_some()
+                    {
+                        return Err("The page changed. Open WebRust2 again.".into());
+                    }
+                    return request.open_window();
+                }
+            }
             WebRust2 => {
                 if !private {
-                    if let Some(player) = webrust2::offer(hwnd, &url)? {
-                        let address = player.address();
+                    if let Some(choice) = webrust2::offer(hwnd, &url)? {
                         if self.state.session.tab(id).is_none_or(|t| t.url != url)
                             || self
                                 .state
@@ -572,6 +627,10 @@ impl App {
                         {
                             return Err("The page changed. Open WebRust2 again.".into());
                         }
+                        let address = match choice {
+                            webrust2::Choice::Tab(player) => player.address(),
+                            webrust2::Choice::Window(request) => return request.open_window(),
+                        };
                         if url == address {
                             self.focus_view(wid);
                             return Ok(());
@@ -707,6 +766,7 @@ impl App {
                     }
                 }
             }
+            UnloadTab => return self.request_unload(wid, id),
             Sleep => self.probe(id, true),
             Wake => {
                 self.state.session.select(id);

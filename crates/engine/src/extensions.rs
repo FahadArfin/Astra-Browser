@@ -1,5 +1,9 @@
 //! Operations on unpacked extensions in the current WebView2 profile.
 
+mod host;
+pub use host::{open_panel, Panel};
+mod pages;
+pub use pages::{PageKind, Pages};
 mod password_manager;
 mod review_guard;
 
@@ -108,15 +112,28 @@ pub fn runtime_version(core: &ICoreWebView2) -> Option<String> {
 
 /// Summarize the permissions and site access declared by the local manifest.
 pub fn review(dir: &Path) -> Result<String, String> {
-    review_guard::open(dir, None).map(|review| review.summary)
+    review_guard::open(dir, None, None).map(|review| review.summary)
+}
+
+/// Review an unpacked package against a snapshot of Astra's active shortcuts.
+pub fn review_with_shortcuts(
+    dir: &Path,
+    shortcut_settings: &model::Settings,
+) -> Result<String, String> {
+    review_guard::open(dir, None, Some(shortcut_settings)).map(|review| review.summary)
 }
 
 /// Compare an unpacked package's declared identity to a WebView2 inventory item.
-pub fn review_against_id(dir: &Path, installed_id: &str) -> Result<String, String> {
-    review_guard::open(dir, Some(installed_id)).map(|review| review.summary)
+pub fn review_against_id(
+    dir: &Path,
+    installed_id: &str,
+    shortcut_settings: &model::Settings,
+) -> Result<String, String> {
+    review_guard::open(dir, Some(installed_id), Some(shortcut_settings))
+        .map(|review| review.summary)
 }
 
-fn summary(manifest: &Manifest, name: &str) -> String {
+fn summary(manifest: &Manifest, name: &str, shortcut_settings: Option<&model::Settings>) -> String {
     let mut summary = format!(
         "{}\nVersion {} (Manifest V{})\n\nInstall only from a trusted source. Extensions may read or change pages they can access.",
         name.escape_debug(),
@@ -135,7 +152,7 @@ fn summary(manifest: &Manifest, name: &str) -> String {
         &manifest.optional_permissions,
         &manifest.optional_host_permissions,
     );
-    password_manager::append_review(manifest, name, &mut summary);
+    password_manager::append_review(manifest, name, shortcut_settings, &mut summary);
     if manifest
         .content_scripts
         .iter()
@@ -274,7 +291,7 @@ pub fn add_reviewed(
     approved: &str,
     callback: impl FnOnce(Result<(), String>) + 'static,
 ) {
-    add_reviewed_with_id(core, dir, approved, move |result| {
+    add_reviewed_with_id(core, dir, approved, None, move |result| {
         callback(result.map(|_| ()));
     });
 }
@@ -282,17 +299,32 @@ pub fn add_reviewed(
 /// Install a reviewed folder and return the exact new extension ID when readable.
 /// WebView2 enables the extension immediately. Compare both the displayed
 /// declarations and the folder-bound manifest digest before handing it over.
+/// Use the same shortcut snapshot that produced the approved review.
 pub fn add_reviewed_with_id(
     core: &ICoreWebView2,
     dir: &Path,
     approved: &str,
+    shortcut_settings: Option<&model::Settings>,
     callback: impl FnOnce(Result<Option<String>, String>) + 'static,
+) {
+    add_reviewed_with_pages(core, dir, approved, shortcut_settings, move |result| {
+        callback(result.map(|installed| installed.map(|(id, _)| id)))
+    });
+}
+
+/// Pair the runtime-issued ID with exactly the declarations the user reviewed.
+pub fn add_reviewed_with_pages(
+    core: &ICoreWebView2,
+    dir: &Path,
+    approved: &str,
+    shortcut_settings: Option<&model::Settings>,
+    callback: impl FnOnce(Result<Option<(String, Pages)>, String>) + 'static,
 ) {
     let profile = match extension_profile(core) {
         Ok(profile) => profile,
         Err(error) => return callback(Err(error)),
     };
-    let reviewed = match review_guard::open(dir, None) {
+    let reviewed = match review_guard::open(dir, None, shortcut_settings) {
         Ok(current) if current.summary != approved => {
             return callback(Err(
                 "The extension has changed. Review its permissions again.".into(),
@@ -310,9 +342,10 @@ pub fn add_reviewed_with_id(
 
     // WebView2 opens the manifest asynchronously. Keep the checked path and
     // read-only manifest pinned through completion, including synchronous errors.
-    let finish = completion(move |result| {
+    let finish = completion(move |result: Result<Option<String>, String>| {
+        let pages = reviewed.pages.clone();
         drop(reviewed);
-        callback(result);
+        callback(result.map(|id| id.map(|id| (id, pages))));
     });
     let completed = finish.clone();
     let handler =
@@ -623,7 +656,7 @@ mod tests {
             .unwrap()
             .extend(fields.as_object().unwrap().clone());
         let manifest: Manifest = serde_json::from_value(data).unwrap();
-        summary(&manifest, &manifest.name)
+        summary(&manifest, &manifest.name, None)
     }
 
     #[test]

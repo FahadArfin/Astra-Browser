@@ -12,6 +12,8 @@ pub(super) const API: &str = "https://7tv.io/v3/emote-sets/global";
 const CHANNEL_API: &str = "https://7tv.io/v3/users/twitch/";
 const SET_API: &str = "https://7tv.io/v3/emote-sets/";
 const SET_PAGE: &str = "https://7tv.app/emote-sets/";
+const PROFILE_API: &str = "https://api.7tv.app/v3/users/";
+const PROFILE_PAGE: &str = "https://7tv.app/users/";
 const MAX_RECORDS: usize = 10_000;
 // A JSON escape can use six bytes per decoded byte, plus the enclosing quotes.
 const MAX_ALIAS_TOKEN_BYTES: usize = MAX_CODE_BYTES * 6 + 2;
@@ -25,9 +27,19 @@ pub(super) fn channel_endpoint(input: &str) -> Option<String> {
 }
 
 pub(super) fn set_endpoint(input: &str) -> Option<String> {
+    let id = public_id(input, SET_PAGE, SET_API)?;
+    Some(format!("{SET_API}{id}"))
+}
+
+pub(super) fn profile_endpoint(input: &str) -> Option<String> {
+    let id = public_id(input, PROFILE_PAGE, PROFILE_API)?;
+    Some(format!("{PROFILE_API}{id}"))
+}
+
+fn public_id<'a>(input: &'a str, page: &str, api: &str) -> Option<&'a str> {
     let id = input
-        .strip_prefix(SET_PAGE)
-        .or_else(|| input.strip_prefix(SET_API))
+        .strip_prefix(page)
+        .or_else(|| input.strip_prefix(api))
         .map_or(input, |path| {
             let path = path.split_once(['?', '#']).map_or(path, |(path, _)| path);
             path.strip_suffix('/').unwrap_or(path)
@@ -42,7 +54,7 @@ pub(super) fn set_endpoint(input: &str) -> Option<String> {
         }),
         _ => false,
     };
-    valid.then(|| format!("{SET_API}{id}"))
+    valid.then_some(id)
 }
 
 pub(super) fn channel_codes(response: &[u8]) -> serde_json::Result<Vec<String>> {
@@ -55,6 +67,11 @@ pub(super) fn codes(response: &[u8]) -> serde_json::Result<Vec<String>> {
     Ok(set.into_codes())
 }
 
+pub(super) fn profile_codes(response: &[u8]) -> serde_json::Result<Vec<String>> {
+    let profile: Profile = parse_catalog(response)?;
+    Ok(profile.connections.map_or_else(Vec::new, |codes| codes.0))
+}
+
 fn parse_catalog<T: DeserializeOwned>(response: &[u8]) -> serde_json::Result<T> {
     let json =
         std::str::from_utf8(response).map_err(<serde_json::Error as serde::de::Error>::custom)?;
@@ -64,6 +81,55 @@ fn parse_catalog<T: DeserializeOwned>(response: &[u8]) -> serde_json::Result<T> 
 #[derive(Deserialize)]
 struct Channel {
     emote_set: Option<EmoteSet>,
+}
+
+#[derive(Deserialize)]
+struct Profile {
+    connections: Option<TwitchProfileCodes>,
+}
+
+#[derive(Deserialize)]
+struct ProfileConnection<'a> {
+    #[serde(borrow)]
+    platform: Option<&'a str>,
+    #[serde(borrow)]
+    emote_set: Option<&'a RawValue>,
+}
+
+struct TwitchProfileCodes(Vec<String>);
+
+impl<'de> Deserialize<'de> for TwitchProfileCodes {
+    fn deserialize<D: Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
+        decoder.deserialize_seq(TwitchProfileConnections)
+    }
+}
+
+struct TwitchProfileConnections;
+
+impl<'de> Visitor<'de> for TwitchProfileConnections {
+    type Value = TwitchProfileCodes;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a list of 7TV profile connections")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut connections: A) -> Result<Self::Value, A::Error> {
+        while let Some(connection) = connections.next_element::<Option<ProfileConnection<'de>>>()? {
+            let Some(ProfileConnection {
+                platform: Some("TWITCH"),
+                emote_set: Some(set),
+            }) = connection
+            else {
+                continue;
+            };
+            let set: EmoteSet =
+                serde_json::from_str(set.get()).map_err(<A::Error as serde::de::Error>::custom)?;
+            // The profile can repeat its active set on every platform connection.
+            while connections.next_element::<IgnoredAny>()?.is_some() {}
+            return Ok(TwitchProfileCodes(set.into_codes()));
+        }
+        Ok(TwitchProfileCodes(Vec::new()))
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -206,6 +272,41 @@ fn active_code(name: &RawValue) -> Option<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn profile_endpoint_uses_only_the_validated_user_id() {
+        let id = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        let expected = "https://api.7tv.app/v3/users/01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        assert_eq!(profile_endpoint(id).as_deref(), Some(expected));
+        assert_eq!(
+            profile_endpoint("https://7tv.app/users/01ARZ3NDEKTSV4RRFFQ69G5FAV/?tab=sets#active")
+                .as_deref(),
+            Some(expected)
+        );
+        assert!(
+            profile_endpoint("https://7tv.app.example/users/01ARZ3NDEKTSV4RRFFQ69G5FAV").is_none()
+        );
+        assert!(
+            profile_endpoint("https://7tv.app/emote-sets/01ARZ3NDEKTSV4RRFFQ69G5FAV").is_none()
+        );
+    }
+
+    #[test]
+    fn profile_returns_only_the_first_attached_twitch_set() {
+        let profile = br#"{
+            "connections": [
+                {"platform": "KICK", "emote_set": {"emotes": [{"name": "KickAlias"}]}},
+                {"platform": "TWITCH", "emote_set": null},
+                {"emote_set": {"emotes": [{"name": "TwitchAlias"}]}, "platform": "TWITCH"},
+                {"platform": "TWITCH", "emote_set": {"emotes": [{"name": "OtherAlias"}]}}
+            ],
+            "emote_sets": [{"emotes": [{"name": "UnlinkedAlias"}]}]
+        }"#;
+        assert_eq!(profile_codes(profile).unwrap(), ["TwitchAlias"]);
+        assert!(profile_codes(br#"{"connections":[{"platform":"KICK"}]}"#)
+            .unwrap()
+            .is_empty());
+    }
 
     #[test]
     fn builds_public_set_endpoint_from_ids_only() {

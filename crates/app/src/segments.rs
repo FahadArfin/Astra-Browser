@@ -47,6 +47,9 @@ const LOOKUP_DONE: u32 = WM_APP + 1;
 const SEEK_DONE: u32 = WM_APP + 2;
 const STATUS: i32 = 101;
 const SEGMENTS: i32 = 102;
+const SKIP_CURRENT: i32 = 103;
+const NO_CURRENT_SEGMENT: LPARAM = 4;
+const CURRENT_JUMP_ROW: LPARAM = 5;
 // DWLP_USER follows the dialog result and procedure pointers.
 const DIALOG_STATE: i32 = 2 * size_of::<isize>() as i32;
 static LOOKUP_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -75,6 +78,11 @@ struct Segment {
 }
 
 impl Segment {
+    fn timing(&self) -> (f64, f64, Option<f64>) {
+        let [start, end] = self.segment;
+        (start, end, self.video_duration)
+    }
+
     fn is_displayable(&self) -> bool {
         let [start, end] = self.segment;
         self.category.label().is_some()
@@ -307,35 +315,46 @@ fn timestamp(seconds: f64) -> String {
     )
 }
 
+#[derive(Clone, Copy)]
+enum JumpTarget {
+    Selected(Segment),
+    Current,
+}
+
 fn seek(
     hwnd: HWND,
     token: usize,
     core: &ICoreWebView2,
     document: &DocumentStamp,
     video: &Video,
-    segment: &Segment,
+    target: JumpTarget,
 ) {
-    let current_panel = PANEL.get() == hwnd
-        && unsafe {
-            panel_state(hwnd)
-                .as_ref()
-                .is_some_and(|state| state.token == token)
-        };
-    if !current_panel {
+    if PANEL.get() != hwnd {
         return;
     }
+    let Some(state) = (unsafe { panel_state(hwnd).as_ref() }).filter(|state| state.token == token)
+    else {
+        return;
+    };
+    let timings: Vec<_> = match target {
+        JumpTarget::Selected(segment) => vec![segment.timing()],
+        JumpTarget::Current => state.segments.iter().map(Segment::timing).collect(),
+    };
     if !document.is_current() || current_video(core).as_ref() != Some(video) {
         unsafe { PostMessageW(hwnd, SEEK_DONE, token, 2) };
         return;
     }
     // The dynamic inputs are a validated video ID, a supported route and timestamps.
     // Recheck the page and player in the same script that performs the seek.
-    let args = serde_json::json!([
-        video.id,
+    let Ok(args) = serde_json::to_string(&(
+        &video.id,
         video.page,
-        segment.segment[1],
-        segment.video_duration
-    ]);
+        matches!(target, JumpTarget::Current),
+        timings,
+    )) else {
+        unsafe { PostMessageW(hwnd, SEEK_DONE, token, 0) };
+        return;
+    };
     let script = HSTRING::from(format!("({SEEK_SCRIPT})(...{args})"));
     let callback = ExecuteScriptCompletedHandler::create(Box::new(move |status, body| {
         let outcome = status.ok().and_then(|_| body.parse::<LPARAM>().ok());
@@ -352,7 +371,7 @@ fn seek(
     }
 }
 
-const SEEK_SCRIPT: &str = r#"(id, page, end, submittedDuration) => {
+const SEEK_SCRIPT: &str = r#"(id, page, current, timings) => {
     const allowed = ['https://youtube.com', 'https://www.youtube.com'];
     const lightweight = page === 'lightweight';
     // The native frame dispatcher verifies the exact embed URL and its Astra
@@ -379,16 +398,33 @@ const SEEK_SCRIPT: &str = r#"(id, page, end, submittedDuration) => {
     const containerId = container?.getAttribute('video-id');
     if ((playerId && playerId !== id) || (containerId && containerId !== id)) return 2;
     if (!playerId) return 0;
-    if (end > video.duration || (submittedDuration !== null && submittedDuration > 0 &&
-        Math.abs(submittedDuration - video.duration) > 2.5)) return 3;
     const ranges = video.seekable;
-    for (let i = 0; i < ranges.length; ++i) {
-        if (ranges.start(i) <= end && end <= ranges.end(i)) {
-            video.currentTime = end;
-            return 1;
+    const now = video.currentTime;
+    let active = false;
+    let matchingDuration = false;
+    let destination = -1;
+    let row = -1;
+    for (let i = 0; i < timings.length; ++i) {
+        const [start, end, submittedDuration] = timings[i];
+        if (current && !(start <= now && now < end)) continue;
+        active = true;
+        if (end > video.duration || (submittedDuration !== null && submittedDuration > 0 &&
+            Math.abs(submittedDuration - video.duration) > 2.5)) continue;
+        matchingDuration = true;
+        if (end <= destination) continue;
+        for (let range = 0; range < ranges.length; ++range) {
+            if (ranges.start(range) <= end && end <= ranges.end(range)) {
+                destination = end;
+                row = i;
+                break;
+            }
         }
     }
-    return 0;
+    if (!active) return 4;
+    if (!matchingDuration) return 3;
+    if (row < 0) return 0;
+    video.currentTime = destination;
+    return current ? row + 5 : 1;
 }"#;
 
 type Reply = Result<Vec<Segment>, &'static str>;
@@ -509,8 +545,8 @@ fn panel_template() -> Vec<u32> {
         0,
     ];
     // Standard DLGTEMPLATE followed by no menu, the standard dialog class,
-    // window title and font. All four child records begin on DWORD boundaries.
-    words.extend([4, 0, 0, 350, 175, 0, 0]);
+    // window title and font. Child records begin on DWORD boundaries.
+    words.extend([5, 0, 0, 350, 175, 0, 0]);
     words.extend(TITLE.encode_utf16().chain([0, 9]));
     words.extend("Segoe UI".encode_utf16().chain([0]));
     let mut item = |class: u16, id: i32, style: u32, bounds: [u16; 4], text: &str| {
@@ -536,6 +572,13 @@ fn panel_template() -> Vec<u32> {
         WS_TABSTOP | WS_BORDER | WS_VSCROLL | WS_DISABLED | LBS_NOTIFY as u32,
         [12, 36, 326, 104],
         "",
+    );
+    item(
+        0x80,
+        SKIP_CURRENT,
+        WS_TABSTOP | WS_DISABLED,
+        [12, 150, 104, 16],
+        "Skip current segment",
     );
     item(
         0x80,
@@ -582,25 +625,37 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
         SEEK_DONE if wp == (*state).token && (*state).seeking => {
             finish_seek(hwnd, &mut *state, lp);
         }
-        WM_COMMAND if i32::from(wp as u16) == IDOK && !(*state).seeking => {
-            let selected = SendDlgItemMessageW(hwnd, SEGMENTS, LB_GETCURSEL, 0, 0);
-            if let Ok(index) = usize::try_from(selected) {
-                let state = &mut *state;
-                if let Some(segment) = state.segments.get(index).copied() {
-                    let (token, core, document, video) = (
-                        state.token,
-                        state.core.clone(),
-                        state.document.clone(),
-                        state.video.clone(),
-                    );
-                    state.seeking = true;
-                    EnableWindow(GetDlgItem(hwnd, IDOK), 0);
-                    set_status(hwnd, "Jumping to the segment end…");
-                    queue(Msg::Exec(Box::new(move || {
-                        seek(hwnd, token, &core, &document, &video, &segment);
-                    })));
-                }
-            }
+        WM_COMMAND if matches!(i32::from(wp as u16), IDOK | SKIP_CURRENT) && !(*state).seeking => {
+            let state = &mut *state;
+            let target = if i32::from(wp as u16) == SKIP_CURRENT {
+                (!state.segments.is_empty()).then_some(JumpTarget::Current)
+            } else {
+                let selected = SendDlgItemMessageW(hwnd, SEGMENTS, LB_GETCURSEL, 0, 0);
+                usize::try_from(selected)
+                    .ok()
+                    .and_then(|index| state.segments.get(index).copied())
+                    .map(JumpTarget::Selected)
+            };
+            let Some(target) = target else {
+                return 1;
+            };
+            let (token, core, document, video) = (
+                state.token,
+                state.core.clone(),
+                state.document.clone(),
+                state.video.clone(),
+            );
+            state.seeking = true;
+            EnableWindow(GetDlgItem(hwnd, IDOK), 0);
+            EnableWindow(GetDlgItem(hwnd, SKIP_CURRENT), 0);
+            let status = match target {
+                JumpTarget::Selected(_) => "Jumping to the segment end…",
+                JumpTarget::Current => "Checking the current playback position…",
+            };
+            set_status(hwnd, status);
+            queue(Msg::Exec(Box::new(move || {
+                seek(hwnd, token, &core, &document, &video, target);
+            })));
         }
         WM_COMMAND
             if i32::from(wp as u16) == SEGMENTS && (wp >> 16) as u16 == LBN_SELCHANGE as u16 =>
@@ -631,6 +686,11 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
     1
 }
 
+fn reported_row(outcome: LPARAM, segment_count: usize) -> Option<usize> {
+    let index = usize::try_from(outcome.checked_sub(CURRENT_JUMP_ROW)?).ok()?;
+    (index < segment_count).then_some(index)
+}
+
 unsafe fn finish_seek(hwnd: HWND, state: &mut Panel, outcome: LPARAM) {
     state.seeking = false;
     let status = match outcome {
@@ -642,10 +702,21 @@ unsafe fn finish_seek(hwnd: HWND, state: &mut Panel, outcome: LPARAM) {
             PAGE_CHANGED
         }
         3 => "The segment timing does not match this version of the video.",
-        _ => PLAYER_UNAVAILABLE,
+        NO_CURRENT_SEGMENT => "Playback is outside the listed SponsorBlock segments.",
+        _ => match reported_row(outcome, state.segments.len()) {
+            Some(row) => {
+                SendDlgItemMessageW(hwnd, SEGMENTS, LB_SETCURSEL, row, 0);
+                "Skipped the highlighted segment."
+            }
+            None => PLAYER_UNAVAILABLE,
+        },
     };
     let selected = SendDlgItemMessageW(hwnd, SEGMENTS, LB_GETCURSEL, 0, 0);
     EnableWindow(GetDlgItem(hwnd, IDOK), i32::from(selected >= 0));
+    EnableWindow(
+        GetDlgItem(hwnd, SKIP_CURRENT),
+        i32::from(!state.segments.is_empty()),
+    );
     set_status(hwnd, status);
 }
 
@@ -677,7 +748,7 @@ unsafe fn finish_lookup(hwnd: HWND, state: &mut Panel) {
         }
         Ok(segments) => {
             state.segments = segments;
-            "Select a segment, then choose Jump to end."
+            "Jump to a selected segment’s end or skip the segment at the current position."
         }
         Err(reason) => reason,
     };
@@ -698,6 +769,10 @@ unsafe fn finish_lookup(hwnd: HWND, state: &mut Panel) {
     set_status(hwnd, status);
     EnableWindow(
         GetDlgItem(hwnd, SEGMENTS),
+        i32::from(!state.segments.is_empty()),
+    );
+    EnableWindow(
+        GetDlgItem(hwnd, SKIP_CURRENT),
         i32::from(!state.segments.is_empty()),
     );
 }
@@ -943,4 +1018,25 @@ fn parse_segments(id: &str, body: impl Read) -> Reply {
     decoder.end().map_err(|_| BROKEN_RESPONSE)?;
     segments.shrink_to_fit();
     Ok(segments)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn current_skip_only_highlights_rows_in_the_approved_results() {
+        assert_eq!(reported_row(NO_CURRENT_SEGMENT, MAX_SEGMENTS), None);
+        assert_eq!(reported_row(CURRENT_JUMP_ROW, 0), None);
+        assert_eq!(reported_row(CURRENT_JUMP_ROW, 1), Some(0));
+        assert_eq!(
+            reported_row(CURRENT_JUMP_ROW + MAX_SEGMENTS as LPARAM - 1, MAX_SEGMENTS),
+            Some(MAX_SEGMENTS - 1)
+        );
+        assert_eq!(
+            reported_row(CURRENT_JUMP_ROW + MAX_SEGMENTS as LPARAM, MAX_SEGMENTS),
+            None
+        );
+        assert_eq!(reported_row(LPARAM::MIN, MAX_SEGMENTS), None);
+    }
 }

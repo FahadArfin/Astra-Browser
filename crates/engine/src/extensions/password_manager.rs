@@ -73,6 +73,13 @@ struct OptionsUi {
 }
 
 impl OptionsPage {
+    pub(super) fn declared_path(&self) -> Option<&str> {
+        match &self.options_ui {
+            Some(ui) => ui.page.as_deref(),
+            None => self.options_page.as_deref(),
+        }
+    }
+
     fn append_review(&self, out: &mut String, show_when_absent: bool) {
         let modern = self.options_ui.as_ref();
         let current = modern.and_then(|ui| ui.page.as_deref());
@@ -223,25 +230,7 @@ fn page_file_status(folder: &Path, declared: &str) -> &'static str {
     }
 }
 
-fn package_path_part(part: &str) -> bool {
-    if part.is_empty()
-        || part.ends_with('.')
-        || !part
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-    {
-        return false;
-    }
-    let stem = part.split('.').next().unwrap_or_default();
-    let reserved = ["CON", "PRN", "AUX", "NUL"]
-        .iter()
-        .any(|name| stem.eq_ignore_ascii_case(name));
-    let numbered_device = stem.len() == 4 && stem.as_bytes()[3].is_ascii_digit() && {
-        let prefix = &stem[..3];
-        prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT")
-    };
-    !reserved && !numbered_device
-}
+use super::pages::package_path_part;
 
 fn declared_extension_id(key: &str) -> Option<String> {
     // The unpacked manifest's key uses base64-encoded public key bytes.
@@ -276,7 +265,12 @@ impl Command {
     }
 }
 
-pub(super) fn append_review(manifest: &Manifest, name: &str, out: &mut String) {
+pub(super) fn append_review(
+    manifest: &Manifest,
+    name: &str,
+    shortcut_settings: Option<&model::Settings>,
+    out: &mut String,
+) {
     let password_manager = password_manager_name(name)
         || manifest.commands.keys().any(|id| {
             let id = id.to_ascii_lowercase().replace(['-', '_'], "");
@@ -290,10 +284,15 @@ pub(super) fn append_review(manifest: &Manifest, name: &str, out: &mut String) {
     if manifest.commands.is_empty() {
         return;
     }
-    out.push_str("\n\nExtension commands · Windows suggestions\nWebView2 command handling is unverified. Compare with your bindings under Settings → Shortcuts.");
+    out.push_str(
+        "\n\nExtension commands · Windows suggestions\nWebView2 command handling is unverified.",
+    );
+    if shortcut_settings.is_some() {
+        out.push_str(" Conflicts reflect Astra bindings when this manager opened.");
+    } else {
+        out.push_str(" Compare with your bindings under Settings → Shortcuts.");
+    }
     let defaults = model::Settings::default();
-    // The model checks a proposed binding against all actions except the
-    // one being rebound. Extensions itself has no default accelerator.
     for (id, command) in &manifest.commands {
         let _ = write!(out, "\n• \"{}\"", id.escape_debug());
         if command.global {
@@ -301,14 +300,46 @@ pub(super) fn append_review(manifest: &Manifest, name: &str, out: &mut String) {
         }
         if let Some(key) = command.windows_key() {
             let _ = write!(out, " · \"{}\"", key.escape_debug());
-            if let Some(action) = model::shortcuts::conflict("Extensions", key, &defaults) {
-                let _ = write!(out, " · Astra default for {action}");
-                if action == "Paste and go" {
-                    out.push_str(" (may navigate using clipboard contents)");
-                }
-            }
+            append_shortcut_conflict(key, &defaults, shortcut_settings, out);
         } else {
             out.push_str(" · no Windows shortcut suggested");
+        }
+    }
+}
+
+fn append_shortcut_conflict(
+    key: &str,
+    defaults: &model::Settings,
+    shortcut_settings: Option<&model::Settings>,
+    out: &mut String,
+) {
+    use model::{
+        shortcuts::{extension_conflict, validate},
+        Action,
+    };
+
+    if let Some((action, label)) = extension_conflict(key, shortcut_settings.unwrap_or(defaults)) {
+        let binding = if shortcut_settings.is_some() {
+            "active shortcut"
+        } else {
+            "default"
+        };
+        let _ = write!(out, " · Astra {binding} for {label}");
+        if action == Action::PasteGo {
+            out.push_str(" (may navigate using clipboard contents)");
+        }
+    } else if shortcut_settings.is_some() {
+        match extension_conflict(key, defaults) {
+            Some((Action::PasteGo, _)) => {
+                out.push_str(" · released to WebView2 input where supported");
+            }
+            Some((action, label)) if action != Action::Escape => {
+                let _ = write!(out, " · Astra still reserves the former {label} shortcut");
+            }
+            _ if validate("Extensions", key) => {
+                out.push_str(" · no Astra shortcut conflict found");
+            }
+            _ => out.push_str(" · Astra could not compare this chord"),
         }
     }
 }
@@ -414,7 +445,7 @@ mod tests {
         }))
         .unwrap();
         let mut review = String::new();
-        append_review(&manifest, "Bitwarden fixture", &mut review);
+        append_review(&manifest, "Bitwarden fixture", None, &mut review);
         assert!(review.contains("Desktop messaging · optional"));
         assert!(review.contains("Required host patterns · 1 · includes a broad"));
         assert!(review.contains("JavaScript rule 2 · includes matching subframes"));
@@ -423,5 +454,30 @@ mod tests {
         assert!(!review.contains("Ctrl+T"));
         assert!(review.contains("lock\\nvault"));
         assert!(review.contains("requests a global shortcut · no Windows shortcut suggested"));
+    }
+
+    #[test]
+    fn installed_review_distinguishes_active_released_and_reserved_shortcuts() {
+        let manifest: Manifest = serde_json::from_value(json!({
+            "name": "Bitwarden fixture", "version": "1", "manifest_version": 3,
+            "commands": {
+                "autofill": {"suggested_key": "Ctrl+Shift+L"},
+                "lock-vault": {"suggested_key": "F5"},
+                "generate-password": {"suggested_key": "Ctrl+Shift+K"}
+            }
+        }))
+        .unwrap();
+        let mut settings = model::Settings::default();
+        settings
+            .shortcuts
+            .insert("PasteGo".into(), "Ctrl+Shift+K".into());
+        settings
+            .shortcuts
+            .insert("Reload".into(), "Disabled".into());
+        let mut review = String::new();
+        append_review(&manifest, "Bitwarden fixture", Some(&settings), &mut review);
+        assert!(review.contains("\"Ctrl+Shift+L\" · released to WebView2 input where supported"));
+        assert!(review.contains("\"F5\" · Astra still reserves the former Reload shortcut"));
+        assert!(review.contains("\"Ctrl+Shift+K\" · Astra active shortcut for Paste and go"));
     }
 }

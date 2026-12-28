@@ -114,7 +114,10 @@ pub fn preview_player_route(source: &str) -> bool {
         // at arbitrary top-level paths. Use text cards throughout these sites.
         "twitch.tv" | "www.twitch.tv" | "m.twitch.tv" | "player.twitch.tv" | "clips.twitch.tv"
         | "kick.com" | "www.kick.com" | "player.kick.com" | "youtu.be" | "www.youtu.be"
-        | "music.youtube.com" | "tv.youtube.com" => true,
+        | "music.youtube.com" | "tv.youtube.com" | "player.vimeo.com" => true,
+        "dailymotion.com" | "www.dailymotion.com" | "rumble.com" | "www.rumble.com" => {
+            suffix.starts_with("/embed/")
+        }
         "youtube.com"
         | "www.youtube.com"
         | "m.youtube.com"
@@ -210,14 +213,28 @@ pub fn tab_thumbnail(
                     video.currentSrc.startsWith('blob:') ||
                     (video.readyState >= 2 && video.videoWidth)) return false;
             }
-            // Cross-origin players aren't visible in the top-level video list.
-            // Inspect only the frame URL, without reading its document.
-            const frames = document.getElementsByTagName('iframe');
-            if (frames.length > 32) return false;
-            if (!frames.length) return true;
-            const player = /^https?:\/\/(?:[\w-]+\.)*(?:youtube(?:-nocookie)?\.com\.?(?::\d+)?\/(?:embed|v|watch_popup)|(?:(?:player|clips)\.twitch\.tv|player\.kick\.com)\.?(?::\d+)?)(?:[/?#]|$)/i;
-            for (const frame of frames) {
-                if (player.test(frame.src)) return false;
+            // A same-origin shell (including srcdoc) can itself contain a
+            // provider frame. Bound the entire walk, never access another
+            // origin's document, and avoid geometry or style queries.
+            if (!document.getElementsByTagName('iframe').length) return true;
+            const player = /^https?:\/\/(?:[\w-]+\.)*(?:youtube(?:-nocookie)?\.com\.?(?::\d+)?\/(?:embed|v|watch_popup)|(?:dailymotion|rumble)\.com\.?(?::\d+)?\/embed|(?:(?:player|clips)\.twitch\.tv|player\.(?:kick|vimeo)\.com)\.?(?::\d+)?)(?:[/?#]|$)/i;
+            const documents = [document];
+            let remaining = 32;
+            for (let i = 0; i < documents.length; ++i) {
+                const frames = documents[i].getElementsByTagName('iframe');
+                if (frames.length > remaining) return false;
+                remaining -= frames.length;
+                for (const frame of frames) {
+                    if (player.test(frame.src)) return false;
+                    const child = frame.contentDocument;
+                    if (!child) {
+                        // Custom player hosts often delegate media permissions.
+                        if (/(?:^|;)\s*(?:encrypted-media|picture-in-picture)(?:\s|;|$)/i.test(frame.allow)) return false;
+                        continue;
+                    }
+                    if (child.getElementsByTagName('video').length || documents.length >= 8) return false;
+                    documents.push(child);
+                }
             }
             return true;
         })()"#),
@@ -398,6 +415,27 @@ fn read_thumbnail(data: &str, reduced: bool) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skips_embedded_players_without_matching_unrelated_hosts_or_queries() {
+        for source in [
+            "https://player.twitch.tv/?channel=example",
+            "https://www.youtube-nocookie.com/embed/abc123",
+            "https://player.vimeo.com:443/video/123",
+            "https://www.dailymotion.com/embed/video/abc",
+            "https://rumble.com/embed/abc/",
+        ] {
+            assert!(preview_player_route(source), "{source}");
+        }
+        for source in [
+            "https://player.vimeo.com.example.org/video/123",
+            "https://player.twitch.tv@example.org/",
+            "https://www.dailymotion.com/embedded/article",
+            "https://example.org/?src=https://rumble.com/embed/abc/",
+        ] {
+            assert!(!preview_player_route(source), "{source}");
+        }
+    }
 
     #[test]
     fn clip_uses_scrolled_viewport_and_accounts_for_zoom_and_display_density() {

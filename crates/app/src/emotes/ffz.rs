@@ -31,10 +31,6 @@ pub(super) fn channel_endpoint(input: &str) -> Option<String> {
     // to the fixed FrankerFaceZ API and never includes link parameters.
     let url = Url::parse(input).ok()?;
     if url.scheme() != "https"
-        || !matches!(
-            url.host_str(),
-            Some("twitch.tv" | "www.twitch.tv" | "m.twitch.tv")
-        )
         || url.port().is_some()
         || !url.username().is_empty()
         || url.password().is_some()
@@ -43,10 +39,16 @@ pub(super) fn channel_endpoint(input: &str) -> Option<String> {
     }
     let path = url.path().strip_prefix('/')?;
     let path = path.strip_suffix('/').unwrap_or(path);
-    let login = match path.split_once('/') {
-        None => path,
-        Some(("popout" | "embed", tail)) => tail.strip_suffix("/chat")?,
-        Some((login, "chat")) => login,
+    let login = match url.host_str()? {
+        "twitch.tv" | "www.twitch.tv" | "m.twitch.tv" => match path.split_once('/') {
+            None => path,
+            Some(("popout" | "embed", tail)) => tail.strip_suffix("/chat")?,
+            Some((login, "chat")) => login,
+            _ => return None,
+        },
+        "dashboard.twitch.tv" => path
+            .strip_prefix("popout/u/")?
+            .strip_suffix("/stream-manager/chat")?,
         _ => return None,
     };
     valid_login(login).then(|| login_endpoint(login))
@@ -109,6 +111,12 @@ struct Emote<'a> {
 #[serde(transparent)]
 struct JsonText<'a>(#[serde(borrow)] Cow<'a, str>);
 
+#[derive(Clone, Copy)]
+enum Scope {
+    Global,
+    Channel,
+}
+
 pub(super) fn channel_codes(bytes: &[u8]) -> serde_json::Result<Vec<String>> {
     // Login and Twitch ID lookups return the same room and sets envelope.
     let catalog: Catalog<'_> = serde_json::from_slice(bytes)?;
@@ -116,7 +124,7 @@ pub(super) fn channel_codes(bytes: &[u8]) -> serde_json::Result<Vec<String>> {
         .room
         .and_then(object::<Room<'_>>)
         .and_then(|room| set_id(room.set));
-    collect_codes(catalog.sets, room_set.as_slice())
+    collect_codes(catalog.sets, room_set.as_slice(), Scope::Channel)
 }
 
 pub(super) fn codes(bytes: &[u8]) -> serde_json::Result<Vec<String>> {
@@ -139,7 +147,7 @@ pub(super) fn codes(bytes: &[u8]) -> serde_json::Result<Vec<String>> {
             count += 1;
         }
     })?;
-    collect_codes(catalog.sets, &ids[..count])
+    collect_codes(catalog.sets, &ids[..count], Scope::Global)
 }
 
 fn object<'a, T: Deserialize<'a>>(raw: &'a RawValue) -> Option<T> {
@@ -159,7 +167,11 @@ fn set_id(id: &RawValue) -> Option<u64> {
     json.parse().ok()
 }
 
-fn collect_codes(sets: Option<&RawValue>, ids: &[u64]) -> serde_json::Result<Vec<String>> {
+fn collect_codes(
+    sets: Option<&RawValue>,
+    ids: &[u64],
+    scope: Scope,
+) -> serde_json::Result<Vec<String>> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -179,7 +191,7 @@ fn collect_codes(sets: Option<&RawValue>, ids: &[u64]) -> serde_json::Result<Vec
             continue;
         };
         remaining -= scan_array(list, remaining, |record| {
-            if let Some(code) = public_code(record) {
+            if let Some(code) = emote_code(record, scope) {
                 codes.push(code);
             }
         })?;
@@ -253,9 +265,14 @@ impl<'de, F: FnMut(&'de RawValue)> Visitor<'de> for ArrayScanner<F> {
     }
 }
 
-fn public_code(raw: &RawValue) -> Option<String> {
+fn emote_code(raw: &RawValue, scope: Scope) -> Option<String> {
     let emote: Emote<'_> = object(raw)?;
-    if !emote.public || emote.hidden || emote.modifier_flags.unwrap_or(0) & HIDDEN_MODIFIER != 0 {
+    // The room's primary set is usable by its viewers. `public` controls
+    // whether others can independently add the emote to their collections.
+    if (matches!(scope, Scope::Global) && !emote.public)
+        || emote.hidden
+        || emote.modifier_flags.unwrap_or(0) & HIDDEN_MODIFIER != 0
+    {
         return None;
     }
     let encoded = emote.name.get();
@@ -290,13 +307,16 @@ mod tests {
                 ]},
                 "9": {"id": 9, "emoticons": [
                     {"name": "RoomCode", "public": true, "hidden": false},
-                    {"name": "Private", "public": false, "hidden": false}
+                    {"name": "RoomOnly", "public": false, "hidden": false},
+                    {"name": "Hidden", "public": false, "hidden": true},
+                    {"name": "HiddenEffect", "public": false, "hidden": false, "modifier_flags": 1},
+                    {"name": "UnknownAccess", "hidden": false}
                 ]}
             }
         });
-        assert_eq!(channel_codes(&response), ["RoomCode"]);
+        assert_eq!(channel_codes(&response), ["RoomCode", "RoomOnly"]);
         response["room"]["set"] = json!("9");
-        assert_eq!(channel_codes(&response), ["RoomCode"]);
+        assert_eq!(channel_codes(&response), ["RoomCode", "RoomOnly"]);
         response["room"]["set"] = Value::Null;
         assert!(channel_codes(&response).is_empty());
     }
@@ -314,6 +334,33 @@ mod tests {
         assert!(channel_endpoint("foo/bar").is_none());
         assert!(channel_id_endpoint("+420").is_none());
         assert!(channel_id_endpoint("0").is_none());
+    }
+
+    #[test]
+    fn accepts_twitch_chat_links_and_forwards_only_the_login() {
+        for input in [
+            "@Example_Stream",
+            "https://m.twitch.tv/Example_Stream/chat",
+            "https://www.twitch.tv/popout/Example_Stream/chat?popout=",
+            "https://www.twitch.tv/embed/Example_Stream/chat?parent=example.com",
+            "https://dashboard.twitch.tv/popout/u/Example_Stream/stream-manager/chat/?x=1#chat",
+        ] {
+            assert_eq!(
+                channel_endpoint(input).as_deref(),
+                Some("https://api.frankerfacez.com/v1/room/example_stream"),
+                "{input}"
+            );
+        }
+
+        for input in [
+            "https://dashboard.twitch.tv/u/example_stream/stream-manager",
+            "https://dashboard.twitch.tv/popout/u/example_stream/stream-manager/chat/archive",
+            "https://dashboard.twitch.tv:123/popout/u/example_stream/stream-manager/chat",
+            "https://dashboard.twitch.tv@other.example/popout/u/example_stream/stream-manager/chat",
+            "https://www.twitch.tv/popout/another/example_stream/chat",
+        ] {
+            assert!(channel_endpoint(input).is_none(), "{input}");
+        }
     }
 
     #[test]

@@ -50,6 +50,30 @@ struct Pane {
     resized: bool,
 }
 
+// Only submit a positive, changed rectangle for the controller currently
+// published in this slot. Moving a split pane need not resize its surface.
+fn pane_change(
+    tracked: u64,
+    visible: Option<u64>,
+    rect: Option<RECT>,
+    previous: [i32; 4],
+) -> Option<([i32; 4], u64)> {
+    let r = rect?;
+    let bounds = [r.left, r.top, r.right, r.bottom];
+    if visible != Some(tracked) || r.left >= r.right || r.top >= r.bottom || bounds == previous {
+        return None;
+    }
+    let [left, top, right, bottom] = previous;
+    let width = r.right.abs_diff(r.left);
+    let height = r.bottom.abs_diff(r.top);
+    let pixels = if width == right.abs_diff(left) && height == bottom.abs_diff(top) {
+        0
+    } else {
+        u64::from(width) * u64::from(height)
+    };
+    Some((bounds, pixels))
+}
+
 #[derive(Default)]
 pub(super) struct Resize {
     moved: Cell<bool>,
@@ -132,12 +156,18 @@ impl Resize {
         }
     }
 
-    pub(super) fn begin(&self) {
-        self.active.set(true);
+    fn reset_pacing(&self) {
+        self.pending.set(false);
         self.next.set(None);
         self.geometry.set(None);
         self.submitted.set(None);
+        self.clock.set(None);
         self.clock_attempted.set(false);
+    }
+
+    pub(super) fn begin(&self) {
+        self.reset_pacing();
+        self.active.set(true);
     }
 
     // A missing export or failed query disables the counter for this drag.
@@ -158,10 +188,14 @@ impl Resize {
         }
     }
 
-    pub(super) unsafe fn shutdown(&self, hwnd: HWND) {
+    unsafe fn stop(&self, hwnd: HWND) {
         self.active.set(false);
         self.disarm(hwnd);
-        self.clock.set(None);
+        self.reset_pacing();
+    }
+
+    pub(super) unsafe fn shutdown(&self, hwnd: HWND) {
+        self.stop(hwnd);
         self.layout.take();
         for pane in &self.panes {
             pane.set(None);
@@ -169,10 +203,11 @@ impl Resize {
     }
 
     pub(super) unsafe fn end(&self, hwnd: HWND, wid: u64) {
-        self.active.set(false);
-        self.disarm(hwnd);
-        self.clock.set(None);
-        if self.geometry.take().is_some() {
+        let previewed = self.geometry.get().is_some();
+        self.stop(hwnd);
+        // Preserve submitted bounds until collect_panes reconciles them,
+        // including a restore that returns to the exact pre-drag size.
+        if previewed {
             self.request(wid, false);
         }
     }
@@ -315,26 +350,35 @@ impl Resize {
             (Some(view.window.active), Some(layout.content)),
             (view.window.split, layout.second),
         ]) {
+            if !self.active.get() {
+                break;
+            }
             let Some(mut pane) = slot.take() else {
                 continue;
             };
-            if let Some(r) = rect.filter(|_| id == Some(pane.id)) {
-                let bounds = [r.left, r.top, r.right, r.bottom];
-                if pane.bounds != bounds && crate::browser::set_bounds(&pane.controller, bounds) {
-                    // A split divider can translate one pane without resizing
-                    // it. Charge only changed dimensions across both panes.
-                    let [left, top, right, bottom] = pane.bounds;
-                    let width = r.right.abs_diff(r.left);
-                    let height = r.bottom.abs_diff(r.top);
-                    if width != right.abs_diff(left) || height != bottom.abs_diff(top) {
-                        let area = u64::from(width) * u64::from(height);
-                        resized_pixels = resized_pixels.saturating_add(area);
-                    }
+            if let Some((bounds, pixels)) = pane_change(pane.id, id, rect, pane.bounds) {
+                if crate::browser::set_bounds(&pane.controller, bounds) {
+                    resized_pixels = resized_pixels.saturating_add(pixels);
                     pane.bounds = bounds;
                     pane.resized = true;
                 }
             }
+            // A nested shutdown or sync took the preview. Do not republish
+            // its controller into the next layout or resize another pane.
+            if self
+                .layout
+                .borrow()
+                .as_ref()
+                .is_none_or(|(current, _)| !Rc::ptr_eq(current, &layout))
+            {
+                self.busy.set(false);
+                return;
+            }
             slot.set(Some(pane));
+        }
+        if !self.active.get() {
+            self.busy.set(false);
+            return;
         }
         if client.top < client.bottom {
             InvalidateRect(hwnd, &client, 0);
@@ -360,5 +404,55 @@ impl Resize {
         if self.pending.take() && self.active.get() {
             self.schedule(hwnd, next - finished);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_visible_nonempty_panes_submit_changed_bounds() {
+        let old = [0, 30, 640, 390];
+        let mut r = RECT {
+            left: 646,
+            top: 30,
+            right: 1286,
+            bottom: 390,
+        };
+        assert_eq!(pane_change(7, None, Some(r), old), None);
+        assert_eq!(pane_change(7, Some(8), Some(r), old), None);
+        assert_eq!(pane_change(7, Some(7), None, old), None);
+        let moved = [646, 30, 1286, 390];
+        assert_eq!(pane_change(7, Some(7), Some(r), old), Some((moved, 0)));
+        assert_eq!(pane_change(7, Some(7), Some(r), moved), None);
+        r.bottom = r.top;
+        assert_eq!(pane_change(7, Some(7), Some(r), moved), None);
+        r.bottom = 430;
+        assert_eq!(
+            pane_change(7, Some(7), Some(r), moved),
+            Some(([646, 30, 1286, 430], 640 * 400))
+        );
+    }
+
+    #[test]
+    fn interrupted_drag_drops_pacing_but_keeps_layout_for_reconciliation() {
+        let resize = Resize::default();
+        resize.begin();
+        resize.pending.set(true);
+        resize.clock_attempted.set(true);
+        resize.geometry.set(Some((1024, 768, 96)));
+        resize.layout.replace(Some((Rc::default(), 96)));
+        resize.submitted.set(Some((1, Instant::now())));
+        resize.next.set(Some(Instant::now() + SLOWEST));
+        // No native timer is armed in this test.
+        unsafe { resize.stop(null_mut()) };
+        assert!(!resize.active.get());
+        assert!(!resize.pending.get());
+        assert!(!resize.clock_attempted.get());
+        assert!(resize.geometry.get().is_none());
+        assert!(resize.submitted.get().is_none());
+        assert!(resize.next.get().is_none());
+        assert!(resize.layout.borrow().is_some());
     }
 }

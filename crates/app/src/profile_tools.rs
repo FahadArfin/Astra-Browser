@@ -26,6 +26,7 @@ impl App {
                 &self.state.inventory,
                 post(),
                 open_in_profile_tab(window),
+                &self.state.settings,
             );
             return Ok(());
         }
@@ -123,6 +124,7 @@ impl App {
                 &self.state.inventory,
                 dispatch,
                 open_in_profile_tab(wid),
+                &self.state.settings,
             );
         }
     }

@@ -11,7 +11,6 @@ use serde_json::value::RawValue;
 use std::{
     borrow::Cow,
     cell::{Cell, RefCell},
-    collections::BTreeMap,
     fmt::Write,
     rc::Rc,
     sync::Mutex,
@@ -102,6 +101,48 @@ const DECODERS: &[&str] = &[
     "VDAVideoDecoder",
 ];
 
+// Keep only an allowlist index, including for names in selection messages.
+// Never retain the stream configuration that can follow the decoder name.
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct Decoder(u8);
+
+impl Decoder {
+    fn parse(name: &str) -> Self {
+        const _: () = assert!(DECODERS.len() < u8::MAX as usize);
+        Self(
+            DECODERS
+                .iter()
+                .position(|&s| s == name)
+                .map_or(u8::MAX, |i| i as u8),
+        )
+    }
+
+    fn label(self) -> &'static str {
+        DECODERS
+            .get(usize::from(self.0))
+            .copied()
+            .unwrap_or("Unavailable")
+    }
+
+    fn concrete(self) -> bool {
+        matches!(
+            self.label(),
+            "D3D11VideoDecoder"
+                | "D3D12VideoDecoder"
+                | "FFmpegVideoDecoder"
+                | "Dav1dVideoDecoder"
+                | "VpxVideoDecoder"
+        )
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Platform {
+    Yes,
+    No,
+    Unavailable,
+}
+
 enum DecodePath {
     D3d11,
     D3d12,
@@ -144,7 +185,7 @@ struct PlayerTotals {
     copy: usize,
     both: usize,
     missing: usize,
-    reports: BTreeMap<TextureReport, usize>,
+    reports: Vec<(TextureReport, usize)>,
 }
 
 impl PlayerTotals {
@@ -175,7 +216,12 @@ impl PlayerTotals {
                     format: player.format_label(),
                     mode,
                 };
-                *self.reports.entry(report).or_default() += 1;
+                // At most MAX_PLAYERS small groups. Keep deterministic order
+                // without allocating a full tree node for each playback state.
+                match self.reports.binary_search_by(|(key, _)| key.cmp(&report)) {
+                    Ok(i) => self.reports[i].1 += 1,
+                    Err(i) => self.reports.insert(i, (report, 1)),
+                }
             }
             DecodePath::Software => self.software += 1,
             DecodePath::Unknown => self.unknown += 1,
@@ -236,11 +282,13 @@ struct Player {
     changed: bool,
     tracks_seen: bool,
     no_video: bool,
-    decoder: Option<&'static str>,
-    platform: Option<&'static str>,
+    decoder: Option<Decoder>,
+    selection: Option<Decoder>,
+    platform: Option<Platform>,
     tracks: Tracks,
     markers: Labels,
     unidentified_format: bool,
+    texture_ambiguous: bool,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -408,22 +456,19 @@ impl Snapshot {
                     message: Cow<'a, str>,
                 }
                 let item: Message<'_> = serde_json::from_str(record).map_err(|_| ())?;
-                let message = item.message.trim();
-                if !player.markers.record(MARKERS, message)
-                    && message.starts_with("D3DVideoDecoder: Selected ")
-                {
-                    player.unidentified_format = true;
-                }
+                player.message(item.message.trim());
             }
             // Properties and messages arrive in different batches. A video
             // marker on either side of empty tracks is unsafe to carry over.
             player.changed |= player.no_video
                 && (player.decoder.is_some()
+                    || player.selection.is_some()
                     || player.platform.is_some()
                     || !player.markers.is_empty()
                     || player.unidentified_format);
             if player.changed || player.playback == Playback::Destroyed {
                 player.decoder = None;
+                player.selection = None;
                 player.platform = None;
                 player.tracks = Tracks::default();
                 player.markers = Labels::default();
@@ -494,6 +539,57 @@ impl Snapshot {
 }
 
 impl Player {
+    fn retire_texture(&mut self) {
+        // Properties, messages and events are replayed in separate batches.
+        // Clearing only previously received markers would let delayed old
+        // messages repopulate the new decoder's evidence.
+        self.texture_ambiguous = true;
+        self.markers = Labels::default();
+        self.unidentified_format = false;
+    }
+
+    fn message(&mut self, message: &str) {
+        // The property replay can contain only the final decoder, while
+        // messages still include selections from before a fallback. Such
+        // messages can veto attribution, never establish a hardware path.
+        if let Some((name, _)) = message
+            .strip_prefix("Selected ")
+            .and_then(|s| s.split_once(" for video decoding"))
+            .filter(|(_, suffix)| suffix.is_empty() || suffix.starts_with(", config:"))
+        {
+            let decoder = Decoder::parse(name);
+            // A wrapper such as Mojo can coexist with a concrete decoder.
+            if decoder.concrete() {
+                self.changed |= self
+                    .selection
+                    .replace(decoder)
+                    .is_some_and(|old| old != decoder)
+                    || self
+                        .decoder
+                        .is_some_and(|old| old.concrete() && old != decoder);
+            }
+            return;
+        }
+        if self.texture_ambiguous || !message.starts_with("D3DVideoDecoder") {
+            return;
+        }
+        let known = self.markers.record(MARKERS, message);
+        if message.starts_with("D3DVideoDecoder: Selected ") {
+            let formats = self
+                .markers
+                .iter(MARKERS)
+                .filter(|&m| !matches!(m, DIRECT_TEXTURE_BINDING | TEXTURE_COPY))
+                .count();
+            // Unknown labels are never stored, so a second selection cannot
+            // be proven to repeat the first unless both labels are known.
+            if self.unidentified_format || formats > 1 || (!known && formats != 0) {
+                self.retire_texture();
+            } else {
+                self.unidentified_format = !known;
+            }
+        }
+    }
+
     fn event(&mut self, value: &RawValue) {
         // Ignore nested metadata (including source URLs) without building a
         // second JSON tree for every event in a long replay.
@@ -513,6 +609,11 @@ impl Player {
             self.playback = Playback::Unknown;
             return;
         };
+        // A replay can start at suspension or end. Earlier decoder messages
+        // may still arrive even when the original play event was omitted.
+        if matches!(parsed.event, Some("kSuspended" | "kEnded")) {
+            self.retire_texture();
+        }
         self.playback = match parsed.event {
             Some("kPlay") => Playback::Play,
             Some("kPause") => Playback::Paused,
@@ -523,7 +624,7 @@ impl Player {
             Some("kLoad") => {
                 // History and properties can arrive in separate batches. A
                 // second load makes old decoder messages unsafe to attribute.
-                self.changed |= self.loaded;
+                self.changed |= self.loaded || self.playback != Playback::Unknown;
                 self.loaded = true;
                 Playback::Unknown
             }
@@ -532,7 +633,7 @@ impl Player {
     }
 
     fn property(&mut self, name: &str, value: Option<&RawValue>) {
-        let (slot, label) = match name {
+        match name {
             "kVideoTracks" => {
                 let Some(tracks) = value
                     .and_then(unpack)
@@ -549,36 +650,39 @@ impl Player {
                 self.no_video = tracks.codecs.is_empty() && !tracks.unidentified;
                 self.tracks_seen |= !self.no_video;
                 self.tracks = tracks;
-                return;
             }
             "kVideoDecoderName" => {
                 let value = value.and_then(unpack);
-                let name = DECODERS
-                    .iter()
-                    .copied()
-                    .find(|&s| Some(s) == value.as_deref());
-                (&mut self.decoder, name.unwrap_or("Unavailable"))
+                let decoder = Decoder::parse(value.as_deref().unwrap_or_default());
+                self.changed |= self
+                    .decoder
+                    .replace(decoder)
+                    .is_some_and(|old| old != decoder)
+                    || (decoder.concrete() && self.selection.is_some_and(|old| old != decoder));
             }
             "kIsPlatformVideoDecoder" => {
                 let platform = match value.and_then(unpack).as_deref() {
-                    Some("true") => "Yes",
-                    Some("false") => "No",
-                    _ => "Unavailable",
+                    Some("true") => Platform::Yes,
+                    Some("false") => Platform::No,
+                    _ => Platform::Unavailable,
                 };
-                (&mut self.platform, platform)
+                self.changed |= self
+                    .platform
+                    .replace(platform)
+                    .is_some_and(|old| old != platform);
             }
-            _ => return,
-        };
-        self.changed |= slot.replace(label).is_some_and(|old| old != label);
+            _ => {}
+        }
     }
 
     fn decode_path(&self) -> DecodePath {
-        match (self.decoder, self.platform) {
-            (Some("D3D11VideoDecoder"), Some("Yes")) => DecodePath::D3d11,
-            (Some("D3D12VideoDecoder"), Some("Yes")) => DecodePath::D3d12,
-            (Some("Dav1dVideoDecoder" | "FFmpegVideoDecoder" | "VpxVideoDecoder"), Some("No")) => {
-                DecodePath::Software
-            }
+        match (self.decoder.map(Decoder::label), self.platform) {
+            (Some("D3D11VideoDecoder"), Some(Platform::Yes)) => DecodePath::D3d11,
+            (Some("D3D12VideoDecoder"), Some(Platform::Yes)) => DecodePath::D3d12,
+            (
+                Some("Dav1dVideoDecoder" | "FFmpegVideoDecoder" | "VpxVideoDecoder"),
+                Some(Platform::No),
+            ) => DecodePath::Software,
             _ => DecodePath::Unknown,
         }
     }
@@ -646,9 +750,16 @@ impl Player {
         };
         let mut text = format!(
             "Decode path    {decode}\nVideo decoder    {}\nPlatform decoder    {}\nDecoder texture path    {texture_path}",
-            self.decoder.unwrap_or("Unavailable"),
-            self.platform.unwrap_or("Unavailable"),
+            self.decoder.map_or("Unavailable", Decoder::label),
+            match self.platform {
+                Some(Platform::Yes) => "Yes",
+                Some(Platform::No) => "No",
+                _ => "Unavailable",
+            },
         );
+        if d3d && self.texture_ambiguous {
+            text.push_str("\nTexture report    Playback or output format changed. Current binding is unknown.");
+        }
         for (name, labels, dictionary) in [
             ("Video track codecs", Some(self.tracks.codecs), CODECS),
             ("Decoder output", d3d.then_some(self.markers), MARKERS),
@@ -1379,7 +1490,8 @@ mod tests {
                 "messages":[
                     {"message":"D3DVideoDecoder is binding textures"},
                     {"message":" D3DVideoDecoder: Selected NV12 "},
-                    {"message":"D3DVideoDecoder: Selected P010LE https://private.invalid"},
+                    {"message":"D3DVideoDecoder: Selected NV12"},
+                    {"message":"unrelated P010LE https://private.invalid"},
                     {"message":"private-message"}
                 ]
             })
@@ -1492,6 +1604,142 @@ mod tests {
             properties(&mut changed, "a", "D3D11VideoDecoder", json!(true));
             assert!(changed.describe().contains("changed"));
             assert!(!changed.describe().contains("D3D11"));
+        }
+    }
+
+    #[test]
+    fn replayed_decoder_selection_vetoes_a_stale_binding_in_either_batch_order() {
+        let messages = r#"{"playerId":"a","messages":[
+            {"message":"D3DVideoDecoder is binding textures"},
+            {"message":"Selected Dav1dVideoDecoder for video decoding, config: private"}
+        ]}"#;
+        for first in [true, false] {
+            let mut state = Snapshot::default();
+            if first {
+                state.accept(messages, "messages");
+            }
+            properties(&mut state, "a", "D3D11VideoDecoder", json!(true));
+            if !first {
+                state.accept(messages, "messages");
+            }
+            let text = state.describe();
+            assert!(text.contains("changed"));
+            assert!(!text.contains("D3D11"));
+            assert!(!text.contains("private"));
+            assert!(!text.contains("GPU texture reuse"));
+        }
+    }
+
+    #[test]
+    fn selection_only_vetoes_and_never_promotes_a_wrapper_to_hardware() {
+        let mut state = Snapshot::default();
+        state.accept(
+            r#"{"playerId":"a","messages":[
+            {"message":"Selected MojoVideoDecoder for video decoding"},
+            {"message":"Selected D3D11VideoDecoder for video decoding"},
+            {"message":"D3DVideoDecoder is binding textures"}
+        ]}"#,
+            "messages",
+        );
+        assert!(!state.describe().contains("texture reuse"));
+        properties(&mut state, "a", "D3D11VideoDecoder", json!(true));
+        assert!(state.describe().contains("GPU texture reuse observed"));
+        state.accept(
+            r#"{"playerId":"a","messages":[
+            {"message":"Selected D3D12VideoDecoder for video decoding"}
+        ]}"#,
+            "messages",
+        );
+        assert!(state.describe().contains("changed"));
+    }
+
+    #[test]
+    fn unknown_format_transitions_retire_old_and_delayed_binding_in_both_orders() {
+        let unknown = "P010LE https://private.invalid";
+        for (first, second) in [("NV12", unknown), (unknown, "NV12"), (unknown, "other")] {
+            let mut state = Snapshot::default();
+            properties(&mut state, "a", "D3D11VideoDecoder", json!(true));
+            for message in [
+                format!("D3DVideoDecoder: Selected {first}"),
+                "D3DVideoDecoder is binding textures".into(),
+                format!("D3DVideoDecoder: Selected {second}"),
+                "D3DVideoDecoder is binding textures".into(),
+            ] {
+                state.accept(
+                    &json!({"playerId":"a","messages":[{"message":message}]}).to_string(),
+                    "messages",
+                );
+            }
+            let text = state.describe();
+            assert!(text.contains("D3D11 hardware decoding"));
+            assert!(text.contains("Decoder texture path    Unknown"));
+            assert!(!text.contains("texture reuse"));
+            assert!(!text.contains("direct texture binding"));
+            assert!(!text.contains("private"));
+            lifecycle(&mut state, "a", "kPlay");
+            lifecycle(&mut state, "other", "kPlay");
+            assert!(state
+                .describe()
+                .contains("0 direct binding only, 0 copy only, 0 both, 1 unknown"));
+        }
+    }
+
+    #[test]
+    fn first_event_can_retire_texture_evidence_without_a_prior_play_or_pause() {
+        let binding =
+            r#"{"playerId":"a","messages":[{"message":"D3DVideoDecoder is binding textures"}]}"#;
+        for boundary in ["kSuspended", "kEnded"] {
+            for delayed in [false, true] {
+                let mut state = Snapshot::default();
+                properties(&mut state, "a", "D3D11VideoDecoder", json!(true));
+                if !delayed {
+                    state.accept(binding, "messages");
+                }
+                lifecycle(&mut state, "a", boundary);
+                if boundary == "kSuspended" {
+                    lifecycle(&mut state, "a", "kResumed");
+                }
+                lifecycle(&mut state, "a", "kPlay");
+                if delayed {
+                    state.accept(binding, "messages");
+                }
+                let text = state.describe();
+                assert!(text.contains("D3D11 hardware decoding"));
+                assert!(text.contains("Decoder texture path    Unknown"));
+                assert!(!text.contains("texture reuse"));
+                assert!(!text.contains("direct texture binding"));
+                lifecycle(&mut state, "other", "kPlay");
+                assert!(state
+                    .describe()
+                    .contains("0 direct binding only, 0 copy only, 0 both, 1 unknown"));
+            }
+        }
+    }
+
+    #[test]
+    fn late_texture_batches_cannot_cross_playback_or_format_boundaries() {
+        for boundary in ["kEnded", "kSuspended", "kLoad", "format"] {
+            let mut state = Snapshot::default();
+            properties(&mut state, "a", "D3D11VideoDecoder", json!(true));
+            lifecycle(&mut state, "a", "kPlay");
+            if boundary == "format" {
+                state.accept(
+                    r#"{"playerId":"a","messages":[
+                    {"message":"D3DVideoDecoder: Selected NV12"},
+                    {"message":"D3DVideoDecoder: Selected P010LE"}
+                ]}"#,
+                    "messages",
+                );
+            } else {
+                lifecycle(&mut state, "a", boundary);
+                lifecycle(&mut state, "a", "kPlay");
+            }
+            state.accept(r#"{"playerId":"a","messages":[{"message":"D3DVideoDecoder is binding textures"}]}"#, "messages");
+            assert!(!state.describe().contains("texture reuse"));
+            lifecycle(&mut state, "other", "kPlay");
+            let text = state.describe();
+            assert!(!text.contains("1 direct binding only"));
+            assert!(!text.contains("direct texture binding"));
         }
     }
 

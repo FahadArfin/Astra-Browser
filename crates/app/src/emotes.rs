@@ -58,7 +58,7 @@ struct Catalog {
 }
 
 const BTTV_CHANNEL: Target = Target::Channel {
-    prompt: "Enter the channel's numeric Twitch ID.",
+    prompt: "Enter the numeric Twitch ID or paste the BetterTTV cached channel link.",
     build_url: bttv::channel_endpoint,
 };
 
@@ -87,6 +87,14 @@ static CATALOGS: &[Catalog] = &[
         decode: seventv::channel_codes,
     },
     Catalog {
+        label: "7TV · Twitch set from a 7TV profile",
+        target: Target::Channel {
+            prompt: "Enter the channel's 7TV profile ID or its HTTPS 7TV profile link.",
+            build_url: seventv::profile_endpoint,
+        },
+        decode: seventv::profile_codes,
+    },
+    Catalog {
         label: "7TV · Public emote set",
         target: Target::PublicSet {
             prompt: "Enter a public 7TV emote-set ID or paste its HTTPS link.",
@@ -108,6 +116,11 @@ static CATALOGS: &[Catalog] = &[
         label: "BetterTTV · Shared channel emotes by Twitch ID",
         target: BTTV_CHANNEL,
         decode: bttv::shared_channel_codes,
+    },
+    Catalog {
+        label: "BetterTTV · Still-image emotes by Twitch ID",
+        target: BTTV_CHANNEL,
+        decode: bttv::still_channel_codes,
     },
     Catalog {
         label: "BetterTTV · YouTube channel",

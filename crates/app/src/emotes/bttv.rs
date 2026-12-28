@@ -15,10 +15,11 @@ const MAX_RECORDS: usize = 10_000;
 const MAX_ENCODED_CODE_BYTES: usize = super::MAX_CODE_BYTES * 6 + 2;
 
 pub(super) fn channel_endpoint(input: &str) -> Option<String> {
-    if !input.bytes().all(|byte| byte.is_ascii_digit()) {
+    let id = input.strip_prefix(CHANNEL_API).unwrap_or(input);
+    if !id.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
-    let channel_id = input.parse::<std::num::NonZeroU64>().ok()?;
+    let channel_id = id.parse::<std::num::NonZeroU64>().ok()?;
     Some(format!("{CHANNEL_API}{channel_id}"))
 }
 
@@ -53,20 +54,24 @@ fn valid_youtube_id(id: &str) -> bool {
 
 pub(super) fn codes(response: &[u8]) -> serde_json::Result<Vec<String>> {
     let mut codes = Vec::new();
-    read_list(response, &mut codes, MAX_RECORDS)?;
+    read_list(response, &mut codes, MAX_RECORDS, Motion::Any)?;
     Ok(codes)
 }
 
 pub(super) fn channel_codes(response: &[u8]) -> serde_json::Result<Vec<String>> {
-    read_channel(response, Scope::Both)
+    read_channel(response, Scope::Both, Motion::Any)
 }
 
 pub(super) fn owned_channel_codes(response: &[u8]) -> serde_json::Result<Vec<String>> {
-    read_channel(response, Scope::Owned)
+    read_channel(response, Scope::Owned, Motion::Any)
 }
 
 pub(super) fn shared_channel_codes(response: &[u8]) -> serde_json::Result<Vec<String>> {
-    read_channel(response, Scope::Shared)
+    read_channel(response, Scope::Shared, Motion::Any)
+}
+
+pub(super) fn still_channel_codes(response: &[u8]) -> serde_json::Result<Vec<String>> {
+    read_channel(response, Scope::Both, Motion::Still)
 }
 
 enum Scope {
@@ -75,9 +80,15 @@ enum Scope {
     Shared,
 }
 
-fn read_channel(response: &[u8], scope: Scope) -> serde_json::Result<Vec<String>> {
+#[derive(Clone, Copy)]
+enum Motion {
+    Any,
+    Still,
+}
+
+fn read_channel(response: &[u8], scope: Scope, motion: Motion) -> serde_json::Result<Vec<String>> {
     let mut json = serde_json::Deserializer::from_slice(response);
-    let codes = json.deserialize_map(ChannelList(scope))?;
+    let codes = json.deserialize_map(ChannelList { scope, motion })?;
     json.end()?;
     Ok(codes)
 }
@@ -91,7 +102,10 @@ enum ChannelField {
     Other,
 }
 
-struct ChannelList(Scope);
+struct ChannelList {
+    scope: Scope,
+    motion: Motion,
+}
 
 impl<'de> Visitor<'de> for ChannelList {
     type Value = Vec<String>;
@@ -113,18 +127,18 @@ impl<'de> Visitor<'de> for ChannelList {
                     if std::mem::replace(&mut seen_owned, true) {
                         return Err(A::Error::duplicate_field("channelEmotes"));
                     }
-                    matches!(self.0, Scope::Owned | Scope::Both)
+                    matches!(self.scope, Scope::Owned | Scope::Both)
                 }
                 ChannelField::SharedEmotes => {
                     if std::mem::replace(&mut seen_shared, true) {
                         return Err(A::Error::duplicate_field("sharedEmotes"));
                     }
-                    if matches!(self.0, Scope::Both) && !seen_owned {
+                    if matches!(self.scope, Scope::Both) && !seen_owned {
                         // The combined scope budgets records in owned-first order.
                         deferred_shared = map.next_value()?;
                         continue;
                     }
-                    matches!(self.0, Scope::Shared | Scope::Both)
+                    matches!(self.scope, Scope::Shared | Scope::Both)
                 }
                 ChannelField::Other => false,
             };
@@ -132,6 +146,7 @@ impl<'de> Visitor<'de> for ChannelList {
                 remaining = map.next_value_seed(CodeList {
                     codes: &mut codes,
                     remaining,
+                    motion: self.motion,
                 })?;
             } else {
                 map.next_value::<IgnoredAny>()?;
@@ -141,7 +156,8 @@ impl<'de> Visitor<'de> for ChannelList {
         if let Some(list) =
             deferred_shared.filter(|list| remaining > 0 && list.get().starts_with('['))
         {
-            read_list(list.get().as_bytes(), &mut codes, remaining).map_err(A::Error::custom)?;
+            read_list(list.get().as_bytes(), &mut codes, remaining, self.motion)
+                .map_err(A::Error::custom)?;
         }
         Ok(codes)
     }
@@ -151,9 +167,14 @@ fn read_list(
     response: &[u8],
     codes: &mut Vec<String>,
     remaining: usize,
+    motion: Motion,
 ) -> serde_json::Result<usize> {
     let mut json = serde_json::Deserializer::from_slice(response);
-    let remaining = json.deserialize_seq(CodeList { codes, remaining })?;
+    let remaining = json.deserialize_seq(CodeList {
+        codes,
+        remaining,
+        motion,
+    })?;
     json.end()?;
     Ok(remaining)
 }
@@ -161,6 +182,7 @@ fn read_list(
 struct CodeList<'a> {
     codes: &'a mut Vec<String>,
     remaining: usize,
+    motion: Motion,
 }
 
 impl<'de> DeserializeSeed<'de> for CodeList<'_> {
@@ -180,7 +202,7 @@ impl<'de> Visitor<'de> for CodeList<'_> {
 
     fn visit_seq<A: SeqAccess<'de>>(mut self, mut seq: A) -> Result<usize, A::Error> {
         while self.remaining > 0 {
-            let Some(Emote(code)) = seq.next_element()? else {
+            let Some(code) = seq.next_element_seed(EmoteVisitor(self.motion))? else {
                 return Ok(self.remaining);
             };
             self.remaining -= 1;
@@ -222,71 +244,82 @@ impl<'de> Visitor<'de> for CodeList<'_> {
     }
 }
 
-struct Emote(Option<String>);
-
-impl<'de> Deserialize<'de> for Emote {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_any(EmoteVisitor)
-    }
-}
-
 #[derive(Deserialize)]
 #[serde(field_identifier, rename_all = "lowercase")]
 enum EmoteField {
     Code,
+    Animated,
     #[serde(other)]
     Other,
 }
 
-struct EmoteVisitor;
+struct EmoteVisitor(Motion);
+
+impl<'de> DeserializeSeed<'de> for EmoteVisitor {
+    type Value = Option<String>;
+
+    fn deserialize<D: Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Option<String>, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
 
 impl<'de> Visitor<'de> for EmoteVisitor {
-    type Value = Emote;
+    type Value = Option<String>;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("a BetterTTV emote record")
     }
 
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Emote, A::Error> {
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Option<String>, A::Error> {
         let mut code: Option<&RawValue> = None;
+        let mut still = false;
         while let Some(field) = map.next_key()? {
             match field {
                 EmoteField::Code => code = map.next_value()?,
-                EmoteField::Other => {
+                EmoteField::Animated if matches!(self.0, Motion::Still) => {
+                    still = map.next_value::<&RawValue>()?.get() == "false";
+                }
+                EmoteField::Animated | EmoteField::Other => {
                     map.next_value::<IgnoredAny>()?;
                 }
             }
         }
-        Ok(Emote(code.and_then(read_code)))
+        if matches!(self.0, Motion::Still) && !still {
+            return Ok(None);
+        }
+        Ok(code.and_then(read_code))
     }
 
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Emote, A::Error> {
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Option<String>, A::Error> {
         while seq.next_element::<IgnoredAny>()?.is_some() {}
-        Ok(Emote(None))
+        Ok(None)
     }
 
-    fn visit_bool<E>(self, _: bool) -> Result<Emote, E> {
-        Ok(Emote(None))
+    fn visit_bool<E>(self, _: bool) -> Result<Option<String>, E> {
+        Ok(None)
     }
 
-    fn visit_i64<E>(self, _: i64) -> Result<Emote, E> {
-        Ok(Emote(None))
+    fn visit_i64<E>(self, _: i64) -> Result<Option<String>, E> {
+        Ok(None)
     }
 
-    fn visit_u64<E>(self, _: u64) -> Result<Emote, E> {
-        Ok(Emote(None))
+    fn visit_u64<E>(self, _: u64) -> Result<Option<String>, E> {
+        Ok(None)
     }
 
-    fn visit_f64<E>(self, _: f64) -> Result<Emote, E> {
-        Ok(Emote(None))
+    fn visit_f64<E>(self, _: f64) -> Result<Option<String>, E> {
+        Ok(None)
     }
 
-    fn visit_str<E>(self, _: &str) -> Result<Emote, E> {
-        Ok(Emote(None))
+    fn visit_str<E>(self, _: &str) -> Result<Option<String>, E> {
+        Ok(None)
     }
 
-    fn visit_unit<E>(self) -> Result<Emote, E> {
-        Ok(Emote(None))
+    fn visit_unit<E>(self) -> Result<Option<String>, E> {
+        Ok(None)
     }
 }
 
@@ -307,6 +340,50 @@ fn read_code(raw: &RawValue) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn twitch_lookup_accepts_ids_and_exact_cached_links() {
+        let expected = "https://api.betterttv.net/3/cached/users/twitch/42";
+        for input in ["00042", expected] {
+            assert_eq!(channel_endpoint(input).as_deref(), Some(expected));
+        }
+        for input in [
+            "0",
+            "https://api.betterttv.net/3/cached/users/twitch/42?login=ignored",
+            "https://api.betterttv.net.example/3/cached/users/twitch/42",
+            "https://api.betterttv.net/3/cached/users/youtube/42",
+        ] {
+            assert!(channel_endpoint(input).is_none());
+        }
+    }
+
+    #[test]
+    fn still_channel_lookup_uses_explicit_animation_metadata() {
+        let response = br#"{
+            "sharedEmotes":[{"code":"StillShared","animated":false}],
+            "channelEmotes":[
+                {"code":"Animated","animated":true},
+                {"code":"Unknown"},
+                {"code":"Invalid","animated":"false"},
+                {"animated":false,"code":"StillOwned"}
+            ]
+        }"#;
+
+        assert_eq!(
+            still_channel_codes(response).unwrap(),
+            ["StillOwned", "StillShared"]
+        );
+        assert_eq!(
+            channel_codes(response).unwrap(),
+            [
+                "Animated",
+                "Unknown",
+                "Invalid",
+                "StillOwned",
+                "StillShared"
+            ]
+        );
+    }
 
     #[test]
     fn selects_channel_scope_in_either_field_order() {

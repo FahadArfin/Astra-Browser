@@ -221,6 +221,11 @@ impl PlaybackObservation {
         if self.watch.as_ref().is_some_and(PlaybackWatch::failed) {
             self.watch = None;
         }
+        // Reuse an existing watcher after an audio gap. Require a second
+        // reading without native audio before starting a new one.
+        if had_native_audio && self.watch.is_none() {
+            return Some(Playback::Checking);
+        }
         if self.watch.is_none() && self.attempts < 3 {
             self.attempts += 1;
             self.watch = tab.watch_playback();
@@ -1470,7 +1475,8 @@ fn renderer_scope(pid: u32, tabs: &[TabRow]) -> String {
     let Some(first) = matching.next() else {
         return "\r\n\r\nThe latest renderer sample could not associate this process with a listed tab.".into();
     };
-    let mut scope = String::from("\r\n\r\nTabs mapped to this renderer in the latest sample:");
+    let mut scope =
+        String::from("\r\n\r\nTabs mapped to this renderer and their latest playback readings");
     for tab in std::iter::once(first).chain(matching.by_ref()).take(5) {
         let mut chars = tab
             .title
@@ -1478,13 +1484,19 @@ fn renderer_scope(pid: u32, tabs: &[TabRow]) -> String {
             .map(|ch| if ch.is_control() { ' ' } else { ch });
         let title: String = chars.by_ref().take(64).collect();
         let suffix = if chars.next().is_some() { "…" } else { "" };
-        scope.push_str(&format!("\r\n  {title}{suffix} (window {})", tab.window));
+        let playback = tab.playback.map_or("Playback unavailable", Playback::label);
+        scope.push_str(&format!(
+            "\r\n  {title}{suffix} (window {}) · {playback}",
+            tab.window
+        ));
     }
     let remaining = matching.count();
     if remaining > 0 {
         scope.push_str(&format!("\r\n  +{remaining} more"));
     }
-    scope.push_str("\r\nThe working set includes the entire renderer process.");
+    scope.push_str(
+        "\r\nPlayback readings cover the whole tab and may include media in other processes. RAM measurements cover the whole renderer. WebView2 does not expose playback-only RAM.",
+    );
     scope.push_str(&format!(
         "\r\n\r\nEmbedded frames hosted here compared with their parents by HTTP(S) address\r\nCross-site pairs on different renderers {separate} · Same renderer {together}\r\nOther differing origins on different renderers {other_separate} · Same renderer {other_together}\r\nUnclassified frame pairs {unknown} · WebView2 manages site isolation.\r\nThis sample cannot verify enforcement."
     ));
@@ -1759,6 +1771,42 @@ mod tests {
     }
 
     #[test]
+    fn playback_observation_defers_a_new_watch_during_brief_audio_gaps() {
+        let tab = TabRow {
+            id: 1,
+            title: String::new(),
+            state: String::new(),
+            hidden_seconds: None,
+            audio_source: None,
+            playback: None,
+            window: 1,
+            url: String::new(),
+            frame: None,
+            usage: Usage::default(),
+            can_suspend: false,
+            can_wake: false,
+            can_inspect: true,
+            keep_awake: false,
+        };
+        let mut observation = PlaybackObservation::default();
+        assert!(observation.refresh(&tab, true).is_none());
+        assert!(matches!(
+            observation.refresh(&tab, false),
+            Some(Playback::Checking)
+        ));
+        assert!(observation.refresh(&tab, true).is_none());
+        assert_eq!(observation.attempts, 0);
+
+        assert!(matches!(
+            observation.refresh(&tab, false),
+            Some(Playback::Checking)
+        ));
+        assert_eq!(observation.attempts, 0);
+        let _ = observation.refresh(&tab, false);
+        assert_eq!(observation.attempts, 1);
+    }
+
+    #[test]
     fn tab_metrics_sort_by_value_with_unavailable_samples_last() {
         let tab = |id, hidden_seconds, playback, usage| TabRow {
             id,
@@ -1809,6 +1857,9 @@ mod tests {
                 },
             ),
         ];
+        let scope = renderer_scope(2, &tabs);
+        assert!(scope.contains("Audio playing"));
+        assert!(scope.contains("RAM measurements cover the whole renderer"));
         let order = |sort| {
             let mut rows = tabs.each_ref();
             rows.sort_by(|left, right| compare_tab(left, right, sort));

@@ -54,6 +54,17 @@ pub const KNOWN_TRACKER_HOSTS: &[&str] = &[
     "tr.snapchat.com",
 ];
 
+// Use the preset itself to exclude impossible suffix lengths at compile time.
+const TRACKER_RULE_LENGTHS: [bool; MAX_DOMAIN_WITH_ROOT_DOT] = {
+    let mut lengths = [false; MAX_DOMAIN_WITH_ROOT_DOT];
+    let mut index = 0;
+    while index < KNOWN_TRACKER_HOSTS.len() {
+        lengths[KNOWN_TRACKER_HOSTS[index].len()] = true;
+        index += 1;
+    }
+    lengths
+};
+
 pub(super) fn enabled(settings: &PreferenceSnapshot) -> bool {
     settings.block_known_trackers || !settings.host_rules.rules.is_empty()
 }
@@ -234,13 +245,10 @@ fn blocked(uri: &[u16], rules: &[String], tracker_exceptions: Option<&[String]>)
 }
 
 fn preset_tracker(host: &str, exceptions: &[String]) -> bool {
-    let Some((_, top_level)) = host.rsplit_once('.') else {
-        return false;
-    };
-    host_suffixes(host)
-        .take_while(|suffix| suffix.len() > top_level.len())
-        .any(|suffix| KNOWN_TRACKER_HOSTS.binary_search(&suffix).is_ok())
-        && !exceptions.iter().any(|rule| matches_host(host, true, rule))
+    host_suffixes(host).any(|suffix| {
+        TRACKER_RULE_LENGTHS.get(suffix.len()) == Some(&true)
+            && KNOWN_TRACKER_HOSTS.binary_search(&suffix).is_ok()
+    }) && !exceptions.iter().any(|rule| matches_host(host, true, rule))
 }
 
 fn host_suffixes(host: &str) -> impl Iterator<Item = &str> {
@@ -855,5 +863,18 @@ mod tests {
             .encode_utf16()
             .collect();
         assert!(!blocked(&unrelated, &[], Some(&[])));
+    }
+
+    #[test]
+    fn tracker_preset_covers_every_sorted_rule_at_dns_boundaries() {
+        assert!(KNOWN_TRACKER_HOSTS.windows(2).all(|pair| pair[0] < pair[1]));
+        for &rule in KNOWN_TRACKER_HOSTS {
+            assert!(preset_tracker(rule, &[]), "{rule}");
+            let nested = format!("events.{}.{rule}", "a".repeat(63));
+            assert!(preset_tracker(&nested, &[]), "{nested}");
+            assert!(!preset_tracker(&nested, &[rule.to_owned()]), "{nested}");
+            assert!(!preset_tracker(&format!("fake-{rule}"), &[]), "{rule}");
+            assert!(!preset_tracker(&format!("{rule}.example"), &[]), "{rule}");
+        }
     }
 }

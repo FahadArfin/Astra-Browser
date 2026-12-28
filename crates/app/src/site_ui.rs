@@ -1,6 +1,7 @@
 //! Native site controls for the current WebView2 page.
 
 mod cookies;
+mod credentials;
 mod passkeys;
 
 use std::rc::Rc;
@@ -280,6 +281,8 @@ impl Site {
             actions.push(CERTIFICATE_ERROR_TITLE.into());
             index
         });
+        let credentials_index = actions.len();
+        actions.push(credentials::TITLE.into());
         match pick(self.hwnd, "Site information", &actions) {
             Some(0) => self.connection(false),
             Some(1) => self.permissions(),
@@ -288,6 +291,7 @@ impl Site {
             Some(index) if index == reputation_index => self.reputation(),
             Some(index) if index == cookies_index => cookies::show(self),
             Some(index) if index == passkeys_index => passkeys::show(self),
+            Some(index) if index == credentials_index => credentials::show(&self),
             Some(index) if index == address_index => self.site_address(),
             Some(index) if Some(index) == certificate_error_index => {
                 let report = engine::security::last_certificate_error(&self.core);

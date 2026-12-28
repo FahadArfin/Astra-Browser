@@ -1,5 +1,9 @@
 //! Opt-in, out-of-process Servo. Never implicitly route a tab to it.
-use crate::{dialog, navigation, HWND};
+use crate::{
+    dialog, navigation,
+    webrust2_routes::{Engine, Request},
+    HWND,
+};
 use std::{
     env,
     fs::OpenOptions,
@@ -113,21 +117,42 @@ pub(super) fn direct() -> Result<(), String> {
         .ok_or_else(|| FAILURE.into())
 }
 
-pub(super) fn offer(hwnd: HWND, active: &str) -> Result<Option<engine::player::Player>, String> {
+pub(super) enum Choice {
+    Tab(engine::player::Player),
+    Window(Request),
+}
+
+pub(super) fn offer(hwnd: HWND, active: &str) -> Result<Option<Choice>, String> {
     let initial = address(active).unwrap_or_default();
-    let Some(input)=dialog::ask(hwnd,TITLE,
-        "Enter a public URL. Direct YouTube and Twitch links offer a WebView2 player. Other sites open in a separate Servo window without the WebView2 sandbox. Avoid private links and sign-ins.", &initial) else{return Ok(None)};
+    let Some(input) = dialog::ask(
+        hwnd, TITLE,
+        "Enter a public URL. YouTube and Twitch links offer a choice of players. Other sites open in stock Servo. Servo has no security sandbox. Avoid private links and sign-ins.",
+        &initial,
+    ) else { return Ok(None) };
     let url = address(&input).ok_or(BAD_URL)?;
-    if let Some(player) = model::player::from_site(&url)
-        .and_then(|target| engine::player::Player::parse(&target.website()))
-    {
-        let choices = vec![
-            "Play here with WebRust2 Player · WebView2 hardware video".to_owned(),
-            "Try the full page in Servo · streaming may be unavailable".to_owned(),
+    if let Some(target) = model::player::from_site(&url) {
+        let site = target.website();
+        let choices = [
+            "Play here with WebView2".to_owned(),
+            "Open in Servo MSE · optional, unsandboxed player".to_owned(),
+            "Open in Firefox Gecko · optional, separate profile".to_owned(),
+            "Try the full page in stock Servo".to_owned(),
         ];
         match dialog::pick(hwnd, "WebRust2 · Choose playback engine", &choices) {
-            Some(0) => return Ok(Some(player)),
-            Some(1) => {}
+            Some(0) => {
+                return engine::player::Player::parse(&site)
+                    .map(|player| Some(Choice::Tab(player)))
+                    .ok_or_else(|| BAD_URL.into())
+            }
+            Some(index @ (1 | 2)) => {
+                let engine = if index == 1 {
+                    Engine::Mse
+                } else {
+                    Engine::Gecko
+                };
+                return Request::new(engine, &site).map(|request| Some(Choice::Window(request)));
+            }
+            Some(3) => {}
             _ => return Ok(None),
         }
     }

@@ -36,7 +36,10 @@ mod suggestions;
 mod tab_commands;
 mod task_ui;
 mod translation;
+mod transport;
+mod unload;
 mod webrust2;
+mod webrust2_routes;
 mod wizard;
 use engine::{media, Environment, Event, View};
 use frame::Frame;
@@ -170,8 +173,12 @@ enum Msg {
     Resize(u64),
     Close(u64),
     Act(u64, Action),
+    AccessibilitySelect(u64, u64),
     MediaKey(u64, media::Command),
     MediaKeyReady(media_keys::Request),
+    ExtensionPages(String, Option<engine::extensions::Pages>),
+    TransportSnapshot(usize, Option<engine::transport::Snapshot>),
+    TransportButton(u64, usize, media::Command),
     MediaControlsReady(actions::MediaControlsReady),
     At(u64, Action, i32, i32),
     Drag(u64, u64, u64, usize),
@@ -180,6 +187,7 @@ enum Msg {
     Go(u64, String),
     DroppedLink(u64, String),
     AutoFloat(auto_float::Check, bool),
+    UnloadChecked(Box<unload::Check>, bool, Option<i32>),
     NoticeDismiss(u64),
     NoticeDone(u64, bool),
     Probe(u64, u64, Option<media::Snapshot>, bool),
@@ -262,6 +270,7 @@ struct Live {
     muted: bool,
 }
 struct App {
+    transport: Option<transport::Session>,
     live: HashMap<u64, Live>,
     creating: browser::Creations,
     eager: VecDeque<u64>,
@@ -379,6 +388,7 @@ impl App {
             pressure: Default::default(),
             trend: Default::default(),
             auto_float: Default::default(),
+            transport: None,
             media_key_target: None,
             banner: None,
             last_notice: None,
@@ -543,6 +553,7 @@ impl App {
                     self.hide_capture();
                 }
             } else if m.message == WM_TIMER && m.hwnd.is_null() && m.wParam == timer {
+                self.poll_transport();
                 self.expire_auto_float()?;
                 self.poll_dislike_lookup();
                 self.poll_gpu_report();
@@ -611,6 +622,14 @@ impl App {
     }
 }
 fn main() {
+    // These standalone hosts need no Astra profile, UI thread or WebView2 runtime.
+    if let Some(result) = webrust2_routes::direct() {
+        if let Err(error) = result {
+            eprintln!("Astra: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     unsafe {
         // OLE supplies the STA for WebView2 and the native drop targets.
         if OleInitialize(null_mut()) < 0 {

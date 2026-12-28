@@ -1,0 +1,275 @@
+"""Normalize the Gecko and Servo probes without retaining arbitrary page data."""
+
+import json
+import math
+import time
+
+from webrust2_standalone import PROBE_LIMIT, verify_playback
+
+
+D3D11_DECODER_COUNTERS = ("d3d11Avc", "d3d11Vp9", "d3d11Av1")
+D3D11_CONVERT_COUNTER = "d3d11Convert"
+NATIVE_BUFFER_COUNTERS = (
+    *D3D11_DECODER_COUNTERS, "otherVideo", D3D11_CONVERT_COUNTER, "d3d11Interop",
+    "surfaceReadbacks", "interopFallbacks", "createdTextures", "reusedTextures",
+    "failedTransfers", "failedRegistrations", "failedUnlocks",
+)
+SUSTAINED_BUFFER_OUTPUT = "sustained_buffer_output"
+
+
+def number(value):
+    if type(value) in (int, float) and 0 <= value <= 2**53 - 1 and math.isfinite(value):
+        return value
+    return None
+
+
+def count(value):
+    return number(value) if type(value) is int else None
+
+
+def flag(value):
+    return value if type(value) is bool else None
+
+
+def normalize(row, gecko, observed):
+    native_buffers = None
+    if gecko:
+        video = row
+        playing = (
+            row.get("playing") is True and row.get("expected_document") is True
+            and row.get("has_video") is True and row.get("blocked") is not True
+        )
+    else:
+        if row.get("event") != "sample":
+            return None
+        video = row.get("video") or {}
+        counters = row.get("nativeBuffers")
+        counters = counters if isinstance(counters, dict) else {}
+        native_buffers = {key: count(counters.get(key)) for key in NATIVE_BUFFER_COUNTERS}
+        playing = (
+            row.get("expectedDocument") is True and row.get("blocked") is False
+            and row.get("primary") is True and video.get("paused") is False and video.get("ended") is False
+            and video.get("muted") is True and video.get("errorCode") is None
+            and count(video.get("readyState")) in (2, 3, 4)
+        )
+    return {
+        "observed_seconds": observed,
+        "elapsed_ms": count(row.get("elapsed_ms" if gecko else "elapsedMs")),
+        "playing": playing,
+        "mse_available": flag(row.get("mse_available" if gecko else "mse")),
+        "has_video": flag(row.get("has_video")) if gecko else bool(video),
+        "expected_document": flag(row.get("expected_document" if gecko else "expectedDocument")),
+        "blocked": flag(row.get("blocked")),
+        "blob_source": flag(row.get("blob_source")) if gecko else flag(video.get("blobSource")),
+        "media_source_object": flag(row.get("media_source_object")) if gecko else None,
+        "primary": None if gecko else flag(row.get("primary")),
+        "issues": None if gecko else count(row.get("issues")),
+        "mse_mp4": None if gecko else flag(row.get("mseMp4")),
+        "mse_webm": None if gecko else flag(row.get("mseWebm")),
+        "ready_state": count(video.get("ready_state" if gecko else "readyState")),
+        "paused": flag(video.get("paused")),
+        "network_state": count(video.get("networkState")),
+        "error_code": count(video.get("errorCode")),
+        "native_buffers": native_buffers,
+        "transfer_error": row.get("transferError") if not gecko else None,
+        "buffered_count": count(video.get("bufferedCount")),
+        "buffered_start": number(video.get("bufferedStart")),
+        "buffered_end": number(video.get("bufferedEnd")),
+        "duration": number(video.get("duration")),
+        "unbounded": flag(video.get("unbounded")),
+        "ended": flag(video.get("ended")),
+        "muted": flag(video.get("muted")),
+        "seeking": flag(video.get("seeking")),
+        "width": count(video.get("width")),
+        "height": count(video.get("height")),
+        "currentTime": number(video.get("media_time_seconds" if gecko else "currentTime")),
+        "totalVideoFrames": count(video.get("total_frames" if gecko else "totalVideoFrames")),
+        "droppedVideoFrames": count(video.get("dropped_frames" if gecko else "droppedVideoFrames")),
+    }
+
+
+def buffer_evidence(windows, counters):
+    """Find one counter that advances in each interval of a playback window."""
+    status = "no_qualified_playback_window" if not windows else "counters_unavailable"
+    for window in windows:
+        increases = {}
+        for key in counters:
+            values = [row["native_buffers"][key] for row in window]
+            if None in values:
+                continue
+            status = "sustained_buffer_output_unconfirmed"
+            deltas = [after - before for before, after in zip(values, values[1:])]
+            if all(delta > 0 for delta in deltas):
+                increases[key] = deltas
+        if increases:
+            return {
+                "status": SUSTAINED_BUFFER_OUTPUT,
+                "sample_elapsed_ms": [row["elapsed_ms"] for row in window],
+                "sample_observed_seconds": [row["observed_seconds"] for row in window],
+                "buffers_per_interval": increases,
+            }
+    return {"status": status}
+
+
+def gpu_evidence(windows):
+    for window in windows:
+        if any(row["native_buffers"][key] != 0 for row in window
+               for key in ("surfaceReadbacks", "interopFallbacks", "failedTransfers",
+                           "failedRegistrations", "failedUnlocks")):
+            continue
+        evidence = buffer_evidence([window], (*D3D11_DECODER_COUNTERS, D3D11_CONVERT_COUNTER, "d3d11Interop", "reusedTextures"))
+        counters = evidence.get("buffers_per_interval", {})
+        if (D3D11_CONVERT_COUNTER in counters and "d3d11Interop" in counters and "reusedTextures" in counters
+                and any(key in counters for key in D3D11_DECODER_COUNTERS)):
+            return evidence
+    return {"status": "gpu_presentation_unconfirmed"}
+
+
+MEMORY_CATEGORIES = (
+    "canvasBackingBuffer", "domOutOfTree", "domTreeNodes", "httpCache",
+    "imageCache", "jsGcHeapAdmin", "jsGcHeapDecommitted", "jsGcHeapUnused",
+    "jsGcHeapUsed", "jsMallocHeap", "jsNonHeap", "layoutFontContext",
+    "layoutStylist", "layoutTrees", "paintScrollTree", "systemFonts",
+    "webRenderDisplayList", "webRenderFonts", "webRenderImages",
+)
+
+
+def normalize_memory(row):
+    if (row.get("source") != "servo" or row.get("unit") != "bytes"
+            or row.get("status") not in ("ok", "partial", "timeout", "unavailable")):
+        raise ValueError("Invalid heap report")
+    totals = row.get("bytes", {})
+    if not isinstance(totals, dict):
+        raise ValueError("Invalid heap report categories")
+    heap = row.get("processHeap")
+    return {
+        "process_heap_bytes": {
+            key: count(heap.get(key)) for key in ("allocated", "committed", "reserved")
+        } if isinstance(heap, dict) else None,
+        "status": row["status"],
+        "elapsed_ms": count(row.get("elapsedMs")),
+        "collection_ms": count(row.get("collectionMs")),
+        "js_runtimes_reported": count(row.get("jsRuntimesReported")),
+        "bytes": {key: count(totals[key]) for key in MEMORY_CATEGORIES if key in totals},
+    }
+
+
+class Probe:
+    """Timestamp complete new lines to match playback with job measurements."""
+
+    def __init__(self, path, gecko):
+        self.path = path
+        self.gecko = gecko
+        self.prefix = b""
+        self.rows = []
+        self.configuration = {}
+        self.started = False
+        self.ended = False
+        self.errors = []
+        self.memory = None
+
+    def read(self, started, final=False):
+        try:
+            with self.path.open("rb") as stream:
+                data = stream.read(PROBE_LIMIT + 1)
+        except FileNotFoundError:
+            return
+        except PermissionError:
+            if final:
+                raise
+            return
+        if len(data) > PROBE_LIMIT or not data.startswith(self.prefix):
+            raise ValueError("Playback probe exceeded the size bound or rewrote its records")
+        complete = data[:data.rfind(b"\n") + 1]
+        if final and data != complete:
+            raise ValueError("Incomplete final playback probe record")
+        observed = time.perf_counter() - started
+        for line in complete[len(self.prefix):].splitlines():
+            item = json.loads(line)
+            if not self.gecko:
+                event = item.get("event")
+                if self.ended or (not self.started and event != "start"):
+                    raise ValueError("Out-of-order Servo probe event")
+                if event == "start":
+                    if self.started or item.get("muted") is not True:
+                        raise ValueError("Unexpected Servo startup report")
+                    self.configuration = {key: flag(item.get(key)) for key in ("compactJs", "angleBuild")}
+                    self.started = True
+                elif event == "memory":
+                    if self.memory is not None:
+                        raise ValueError("Duplicate Servo memory snapshot")
+                    self.memory = normalize_memory(item)
+                elif event == "end":
+                    self.ended = True
+                elif event == "error":
+                    code = item.get("code")
+                    self.errors.append(code if code in (
+                        "evaluation_failed", "evaluation_timeout", "document_timeout", "invalid_sample",
+                    ) else "unknown")
+                elif event != "sample":
+                    raise ValueError("Unexpected Servo probe event")
+            row = normalize(item, self.gecko, observed)
+            if row is not None:
+                self.rows.append(row)
+        self.prefix = complete
+
+    def result(self):
+        scope = "expected_document" if self.gecko else "visible_primary_player"
+        playback = None
+        time_only = None
+        native_windows = []
+        for index in range(3, len(self.rows)):
+            window = self.rows[index - 3:index + 1]
+            if any(
+                not row["playing"] or any(row[key] is None for key in (
+                    "elapsed_ms", "width", "height", "currentTime",
+                ))
+                or min(row["width"], row["height"]) <= 0
+                for row in window
+            ):
+                continue
+            if any(
+                not 650 <= after["elapsed_ms"] - before["elapsed_ms"] <= 2000
+                or not 0.5 <= after["observed_seconds"] - before["observed_seconds"] <= 2.2
+                or not 0 < after["currentTime"] - before["currentTime"] <= 4
+                for before, after in zip(window, window[1:])
+            ):
+                continue
+            if any(
+                row["totalVideoFrames"] is None or row["droppedVideoFrames"] is None
+                for row in window
+            ):
+                time_only = {
+                    "status": "inconclusive", "scope": scope, "samples": window,
+                    "reason": "Video time advanced but frame and drop counters were unavailable",
+                    "position_delta_seconds": round(window[-1]["currentTime"] - window[0]["currentTime"], 3),
+                }
+                continue
+            if any(row["droppedVideoFrames"] > row["totalVideoFrames"] for row in window):
+                continue
+            result = verify_playback(window)
+            if result["status"] == "video_progress_observed":
+                if self.gecko:
+                    return {**result, "scope": scope}
+                # Use the last sustained window, including costs after live
+                # quality switches. An early burst followed by a stall is not
+                # sufficient. Align GPU evidence with the same exact window.
+                if (self.rows[-1]["observed_seconds"] - window[-1]["observed_seconds"] <= 2.3
+                        and all(row["seeking"] is False for row in window)):
+                    playback = {**result, "scope": scope}
+                    native_windows = [window]
+        playback = playback or time_only or {
+            "status": "inconclusive", "scope": scope, "samples": self.rows,
+            "reason": "No four consecutive observations proved sustained time and presented frames",
+        }
+        if not self.gecko:
+            # These GStreamer pad counters are process-wide. Other video in the
+            # Servo process can contribute, and presented frame counts are separate.
+            playback["diagnostic_samples"] = self.rows
+            playback["native_d3d11"] = {
+                "scope": "servo_process",
+                "decode": buffer_evidence(native_windows, D3D11_DECODER_COUNTERS),
+                "conversion": buffer_evidence(native_windows, (D3D11_CONVERT_COUNTER,)),
+                "gpu_path": gpu_evidence(native_windows),
+            }
+        return playback

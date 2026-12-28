@@ -31,8 +31,15 @@ struct Protections<'a> {
     disabled: HashSet<Cow<'a, str>>,
 }
 
-fn simple_host(rule: &str) -> Option<Cow<'_, str>> {
-    domain_host(rule.strip_prefix("||")?.strip_suffix('^')?)
+fn exception_pattern_host(pattern: &str) -> Option<Cow<'_, str>> {
+    let anchored = pattern.strip_prefix("||")?;
+    // A literal slash ends the domain even when the remainder matches a path.
+    // Keep only the domain so the import can omit any overlapping broader block.
+    let domain = match anchored.split_once('/') {
+        Some((domain, _)) => domain,
+        None => anchored.strip_suffix('^')?,
+    };
+    domain_host(domain)
 }
 
 fn block_host(rule: &str) -> Option<Cow<'_, str>> {
@@ -127,7 +134,7 @@ fn cosmetic_exception(rule: &str) -> bool {
 
 fn exception_host(rule: &str) -> Option<Cow<'_, str>> {
     let Some((pattern, options)) = rule.split_once('$') else {
-        return simple_host(rule);
+        return exception_pattern_host(rule);
     };
     // These qualifiers narrow an exception. Protect the entire host namespace
     // because the native block list has no source, destination or type scopes.
@@ -159,7 +166,7 @@ fn exception_host(rule: &str) -> Option<Cow<'_, str>> {
         )
     });
     if scoped {
-        simple_host(pattern)
+        exception_pattern_host(pattern)
     } else {
         None
     }
@@ -409,6 +416,16 @@ mod tests {
     }
 
     #[test]
+    fn protects_only_the_namespace_of_a_domain_anchored_path_exception() {
+        let list = "||example.test^\n||allowed.example.test^\n\
+            ||child.allowed.example.test^\n||sibling.example.test^\n\
+            @@||allowed.example.test/assets/*$script";
+        let result = preview(list, &[], 10).unwrap();
+        assert_eq!(result.hosts, ["sibling.example.test"]);
+        assert_eq!(result.protected, 3);
+    }
+
+    #[test]
     fn imports_sinkhole_aliases_but_skips_standard_local_names_and_routed_entries() {
         let list = "127.0.0.1 localhost localhost.localdomain\n\
             0.0.0.0 Ads.example ads2.example # ignored.example\n\
@@ -427,7 +444,8 @@ mod tests {
     fn fails_closed_when_exception_or_directive_requires_a_full_engine() {
         for line in [
             "@@||example.com^$document",
-            "@@||example.com/path",
+            "@@||example.com*/path",
+            "@@||example.com",
             "@@/example/",
             "!#include other.txt",
             "!#if env_chromium",

@@ -23,6 +23,20 @@ pub struct Tab {
     #[serde(skip)]
     pub failed: bool,
 }
+
+impl Tab {
+    /// An explicit unload can stop playback. Automatic reclamation keeps
+    /// its stricter activity, capture, chat and memory pressure checks.
+    pub fn can_unload(&self) -> bool {
+        !self.pinned
+            && !self.keep_awake
+            && !self.failed
+            && !self.loading
+            && !self.discarded
+            && !self.sleeping
+            && navigation::allowed(&self.url)
+    }
+}
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Group {
@@ -104,6 +118,10 @@ pub struct Settings {
     pub block_popups: bool,
     pub popup_exceptions: BTreeSet<String>,
     pub extensions: bool,
+    /// Regular-profile package paths from approved installs, keyed by the
+    /// extension ID WebView2 returned. Never store local filesystem paths.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub extension_pages: BTreeMap<String, [Option<String>; 2]>,
     pub first_run: bool,
     pub restore: bool,
 }
@@ -170,6 +188,7 @@ impl Default for Settings {
             block_popups: true,
             popup_exceptions: BTreeSet::new(),
             extensions: false,
+            extension_pages: BTreeMap::new(),
             first_run: true,
             restore: true,
         }
@@ -293,6 +312,9 @@ pub enum Action {
     MoveRight,
     Help,
     About,
+    WebRust2Mse,
+    WebRust2Gecko,
+    UnloadTab,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

@@ -10,6 +10,12 @@ pub(super) enum Operation {
     Home(u64),
     Rollback,
 }
+pub(crate) enum DownloadDecision {
+    Stay,
+    CheckAgain,
+    Close,
+}
+
 pub(super) struct Closing {
     wid: u64,
     op: Operation,
@@ -172,10 +178,19 @@ impl App {
                 engine::downloads::refresh(&live.view.core);
             }
         }
-        if affected.iter().any(|&id| engine::downloads::active(id))
-            && !self.review_closing_downloads(wid, hwnd, &affected)?
-        {
-            return Ok(());
+        if affected.iter().any(|&id| engine::downloads::active(id)) {
+            match self.review_closing_downloads(wid, hwnd, &affected)? {
+                DownloadDecision::Stay => return Ok(()),
+                DownloadDecision::CheckAgain => {
+                    // The modal transfer UI can outlive an entire page load.
+                    // Never reuse a pre-wait edit veto or extend it to new tabs.
+                    if self.affected(wid, p.op) != p.targets {
+                        return Ok(());
+                    }
+                    return self.request_close(wid, p.op);
+                }
+                DownloadDecision::Close => {}
+            }
         }
         match p.op {
             Operation::Exit => {

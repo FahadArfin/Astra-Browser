@@ -193,12 +193,14 @@ const SLEEP_PROBE: PCWSTR = w!(r#"
 
     // Detect mounted chat during the bounded scan even if the site's SPA
     // changed routes while leaving its chat panel connected.
-    let youtubeChat = false, youtubeWatch = false, twitchChat = false;
+    let youtubeChat = false, youtubeWatch = false, youtubeLive = false, twitchChat = false;
     const page = window.location;
     if (page?.protocol === 'https:' && !page.port) {
         const host = page.hostname.replace(/\.$/, '');
-        youtubeChat = ['www.youtube.com', 'm.youtube.com', 'youtube.com'].includes(host);
-        youtubeWatch = youtubeChat && (page.pathname === '/watch' || page.pathname === '/watch/');
+        const youtubePlayer = ['www.youtube.com', 'm.youtube.com', 'youtube.com'].includes(host);
+        youtubeChat = youtubePlayer || host === 'studio.youtube.com';
+        youtubeWatch = youtubePlayer && (page.pathname === '/watch' || page.pathname === '/watch/');
+        youtubeLive = youtubePlayer && /^\/live\/[A-Za-z0-9_-]+\/?$/.test(page.pathname);
         twitchChat = ['www.twitch.tv', 'm.twitch.tv', 'twitch.tv', 'dashboard.twitch.tv'].includes(host);
     }
 
@@ -276,7 +278,7 @@ const SLEEP_PROBE: PCWSTR = w!(r#"
     const roots = [document];
     let remaining = 65536, elements = 0;
     let canSleep = !frames && !exitHandler && window.__rustBrowserSleepClear === true;
-    let mountedChat = false, liveStream = false;
+    let mountedChat = false, liveStream = youtubeLive;
     let replay = null;
     while (roots.length) {
         const root = roots.pop();
@@ -296,6 +298,8 @@ const SLEEP_PROBE: PCWSTR = w!(r#"
             }
             if (typeof name !== 'string' || el.matches(blockers)) return null;
             if (youtubeChat) {
+                // A live composer can outlast the player and its live flags.
+                if (name === 'yt-live-chat-message-input-renderer') return null;
                 if (name === 'ytd-live-chat-frame' || name === 'ytm-live-chat-frame') {
                     if (el.hasAttribute('is-live')) return null;
                     mountedChat = true;
@@ -368,7 +372,7 @@ const SLEEP_PROBE: PCWSTR = w!(r#"
 // Keep control and statistics on the same source. PiP and fullscreen reflect
 // explicit user intent. On ordinary pages a visible player can remain primary
 // when paused, even if a muted teaser elsewhere in the page is still running.
-const PRIMARY_PLAYER: &str = r#"
+pub(crate) const PRIMARY_PLAYER: &str = r#"
     const isPlaying = m => !m.paused && !m.ended;
     const isPreview = m => m.loop && (m.muted || m.volume === 0);
     const primaryArea = 160 * 90;
@@ -587,10 +591,17 @@ const PLAYBACK_WINDOW: &str = r#"
     // TimeRanges are ordered and disjoint. Later ranges cannot fill a gap at
     // the playhead, and players such as WebRTC may expose no ranges at all.
     function contiguousAhead(ranges, time) {
-        for (let i = 0; i < ranges.length; i++) {
-            if (time < ranges.start(i)) break;
-            const end = ranges.end(i);
-            if (time <= end) return end - time;
+        let first = 0;
+        let last = ranges.length - 1;
+        while (first <= last) {
+            const i = first + Math.floor((last - first) / 2);
+            if (time < ranges.start(i)) {
+                last = i - 1;
+            } else {
+                const end = ranges.end(i);
+                if (time <= end) return end - time;
+                first = i + 1;
+            }
         }
         return null;
     }
@@ -620,7 +631,21 @@ const PLAYBACK_WINDOW: &str = r#"
     function sampleBuffer(state, sample) {
         if (sample !== null) state.minAhead = Math.min(state.minAhead ?? sample, sample);
     }
-    function report(state, at, frames) {
+    function seekableWindow(media) {
+        if (!Number.isFinite(media.duration)) return null;
+        const ranges = media.seekable;
+        if (ranges.length !== 1) return null;
+        const start = ranges.start(0);
+        const end = ranges.end(0);
+        return start >= 0 && end > start && Number.isFinite(end) ? [start, end] : null;
+    }
+    function seekableAdvance(start, end) {
+        if (!start || !end) return null;
+        const left = seconds(end[0] - start[0]);
+        const right = seconds(end[1] - start[1]);
+        return left > 0 && right > 0 ? [left, right] : null;
+    }
+    function report(state, at, frames, currentWindow) {
         const pending = at - (state.waitingSince ?? at);
         let frame_delta = null;
         if (frames && state.startFrames) {
@@ -636,7 +661,8 @@ const PLAYBACK_WINDOW: &str = r#"
             waits: state.waits, wait_ms: Math.floor(state.waited + pending),
             longest_ms: Math.floor(Math.max(state.longest, pending)),
             min_ahead_tenths: state.minAhead,
-            frame_delta
+            frame_delta,
+            seekable_advance: seekableAdvance(state.startWindow, currentWindow)
         };
     }
     function stopObservation(state) {
@@ -711,24 +737,27 @@ const PLAYBACK_WINDOW: &str = r#"
                     sampleResolution(prior, target);
                     sampleBuffer(prior, bufferSample);
                 }
-                return report(prior, now, frames);
+                return report(prior, now, frames, prior.startWindow && seekableWindow(target));
             }
         }
         if (!activeVideo || target.seeking || !target.videoWidth || !target.videoHeight) return null;
         const controller = new AbortController();
         const options = { passive: true, signal: controller.signal };
         const source = target.srcObject;
+        const url = target.currentSrc;
         const state = {
             ref: new WeakRef(target), start: now, controller, timer: 0,
             handleEvent: handleObservationEvent,
-            src: target.currentSrc, srcObject: source ? new WeakRef(source) : null,
+            src: url, srcObject: source ? new WeakRef(source) : null,
             startResolution: [target.videoWidth, target.videoHeight],
             width: target.videoWidth, height: target.videoHeight,
             running: target.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA && target.played.length > 0,
             changes: 0, increases: 0, reductions: 0,
             waits: 0, waitingSince: null, waited: 0, longest: 0,
             minAhead: bufferSample,
-            startFrames: frames
+            startFrames: frames,
+            // Snapshot a candidate dynamic timeline only at observation endpoints.
+            startWindow: (source || url.startsWith('blob:')) ? seekableWindow(target) : null
         };
         try {
             Object.defineProperty(document, key, { value: state, configurable: true });
@@ -826,6 +855,7 @@ struct Adaptation {
     longest_ms: u32,
     min_ahead_tenths: Option<u32>,
     frame_delta: Option<[u32; 2]>,
+    seekable_advance: Option<[u32; 2]>,
 }
 
 #[derive(Deserialize)]
@@ -962,6 +992,9 @@ fn snapshot(json: &str, audio: Option<bool>, tab_muted: Option<bool>) -> Option<
             || sample
                 .frame_delta
                 .is_some_and(|[dropped, total]| total == 0 || dropped > total)
+            || sample
+                .seekable_advance
+                .is_some_and(|advance| advance.contains(&0))
         {
             return None;
         }
@@ -998,6 +1031,11 @@ fn snapshot(json: &str, audio: Option<bool>, tab_muted: Option<bool>) -> Option<
                 parts.push(format!(
                     "Lowest sampled buffer ahead {:.1} s",
                     f64::from(min_ahead) / 10.0,
+                ));
+            }
+            if let Some([start, end]) = sample.seekable_advance {
+                parts.push(format!(
+                    "Seekable window advanced (start +{start} s, end +{end} s)"
                 ));
             }
         }
@@ -1617,7 +1655,22 @@ mod tests {
             check([chatFrame, liveFrame, video], null);
             check([liveWatch, chatFrame, video], null);
             check([chatFrame, livePlayer, video], null);
+            win.location = new URL('https://www.youtube.com/live/abcdefghijk');
+            check([video], hint);
+            check([chatFrame, video], null);
+            const composer = new Element('yt-live-chat-message-input-renderer');
+            const composerShadow = new Element('div', { shadowRoot: { nodes: [composer] } });
+            win.location = new URL('https://www.youtube.com/feed/subscriptions');
+            check([chatFrame, video], hint);
+            check([composerShadow, video], null);
+            win.location = new URL('https://studio.youtube.com/video/abcdefghijk/livestreaming');
+            check([composer, video], null);
+            win.location = new URL('https://www.youtube.com.example.org/live/abcdefghijk');
+            check([chatFrame, composer, video], hint);
             const chat = new Element('div', { selectors: ['.chat-room'] });
+            const chatMessages = new Element('div', {
+                selectors: ['[data-test-selector="chat-scrollable-area__message-container"]']
+            });
             const chatShadow = new Element('div', { shadowRoot: { nodes: [chat] } });
             for (const route of ['https://www.twitch.tv/example',
                                  'https://www.twitch.tv/moderator/example',
@@ -1632,6 +1685,7 @@ mod tests {
             win.location = new URL('https://www.twitch.tv/search?term=a%20b');
             search.value = 'a b';
             check([filter, search], hint);
+            check([filter, search, chatMessages], null);
             search.value = '';
             doc.activeElement = search;
             check([search], null);
@@ -1713,6 +1767,49 @@ mod tests {
         assert!(!result.safe_to_sleep);
         assert!(result.summary.contains("1:01 / 1:01:11"));
         assert!(result.summary.contains("7 s buffered ahead"));
+    }
+
+    #[test]
+    fn adaptive_timeline_detects_both_edges_and_respects_buffer_gaps() {
+        let fixture = r#"
+            const assert = require('node:assert/strict');
+            $WINDOW
+            const ranges = (...pairs) => ({
+                length: pairs.length, start: i => pairs[i][0], end: i => pairs[i][1]
+            });
+            const sample = (...pairs) => seekableWindow({ duration: 180, seekable: ranges(...pairs) });
+            const initial = sample([10, 70]);
+            assert.deepEqual(seekableAdvance(initial, sample([16, 76])), [6, 6]);
+            assert.equal(seekableAdvance(initial, sample([10, 76])), null);
+            assert.equal(seekableAdvance(initial, sample([16, 70])), null);
+            assert.equal(sample([10, 20], [30, 70]), null);
+            const buffer = ranges([10, 20], [30, 40], [50, 60]);
+            assert.equal(contiguousAhead(buffer, 29), null);
+            assert.equal(contiguousAhead(buffer, 32), 8);
+            assert.equal(contiguousAhead(buffer, 53), 7);
+            assert.equal(contiguousAhead(buffer, 60), 0);
+        "#;
+        let status = std::process::Command::new("node")
+            .arg("-e")
+            .arg(fixture.replace("$WINDOW", PLAYBACK_WINDOW))
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    #[test]
+    fn reports_a_measured_seekable_window_advance() {
+        let reading = IDLE.replace(
+            "\"frames\":null",
+            r#""frames":null,"adaptation":{"elapsed_ms":7000,"changes":0,"increases":0,
+            "reductions":0,"start_resolution":[1920,1080],"end_resolution":[1920,1080],
+            "waits":0,"wait_ms":0,"longest_ms":0,"seekable_advance":[6,7]}"#,
+        );
+        let result = snapshot(&reading, Some(false), Some(false)).unwrap();
+        assert!(result
+            .summary
+            .contains("Seekable window advanced (start +6 s, end +7 s)"));
+        assert!(snapshot(&reading.replace("[6,7]", "[0,7]"), None, None).is_none());
     }
 
     #[test]

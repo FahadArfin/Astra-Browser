@@ -27,6 +27,7 @@ use windows_sys::{
 
 const TITLE: &str = "Return YouTube Dislike";
 const PROJECT: &str = "https://www.returnyoutubedislike.com/";
+const SMALL_BODY: usize = 512;
 const MAX_BODY: usize = 8 * 1024;
 const REQUEST_BUDGET: Duration = Duration::from_secs(15);
 const RATE_LIMIT_BACKOFF: Duration = Duration::from_secs(60);
@@ -122,6 +123,14 @@ impl From<&'static str> for Failure {
 struct Counts {
     dislikes: u64,
     likes: Option<u64>,
+}
+
+impl Counts {
+    fn dislike_share_tenths(self) -> Option<u128> {
+        let dislikes = u128::from(self.dislikes);
+        let total = dislikes + u128::from(self.likes?);
+        (dislikes * 1_000 + total / 2).checked_div(total)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -367,6 +376,13 @@ fn show_result(owner: HWND, video: &str, reply: Reply, from_cache: bool) -> bool
             grouped_count(likes)
         ));
     }
+    if let Some(share) = counts.dislike_share_tenths() {
+        detail.push_str(&format!(
+            "\nEstimated dislike share · {}.{}% of votes",
+            share / 10,
+            share % 10
+        ));
+    }
     let heading_wide = wide(&heading);
     let detail_wide = wide(&detail);
     let project = TASKDIALOG_BUTTON {
@@ -581,11 +597,31 @@ struct Estimate<'a> {
 }
 
 fn read_estimate(request: &Handle, video: &str, started: Instant) -> Reply {
-    let mut body = [0u8; MAX_BODY + 1];
-    let mut length = 0;
-    loop {
+    let mut small = [0; SMALL_BODY + 1];
+    let length = read_body(request, &mut small, 0, started)?;
+    if length <= SMALL_BODY {
+        return parse_estimate(&small[..length], video);
+    }
+
+    // The extra byte distinguishes a body at the limit from a truncated one.
+    let mut body = vec![0; MAX_BODY + 1];
+    body[..length].copy_from_slice(&small);
+    let length = read_body(request, &mut body, length, started)?;
+    if length > MAX_BODY {
+        return Err(BAD_RESPONSE.into());
+    }
+    parse_estimate(&body[..length], video)
+}
+
+fn read_body(
+    request: &Handle,
+    body: &mut [u8],
+    mut length: usize,
+    started: Instant,
+) -> Result<usize, &'static str> {
+    while length < body.len() {
         if started.elapsed() >= REQUEST_BUDGET {
-            return Err(TIMED_OUT.into());
+            return Err(TIMED_OUT);
         }
         let mut read = 0;
         if unsafe {
@@ -597,21 +633,21 @@ fn read_estimate(request: &Handle, video: &str, started: Instant) -> Reply {
             )
         } == 0
         {
-            return Err(network_error().into());
+            return Err(network_error());
+        }
+        if started.elapsed() >= REQUEST_BUDGET {
+            return Err(TIMED_OUT);
         }
         if read == 0 {
-            if started.elapsed() >= REQUEST_BUDGET {
-                return Err(TIMED_OUT.into());
-            }
             break;
         }
         length += read as usize;
-        if length > MAX_BODY {
-            return Err(BAD_RESPONSE.into());
-        }
     }
-    let estimate: Estimate<'_> =
-        serde_json::from_slice(&body[..length]).map_err(|_| BAD_RESPONSE)?;
+    Ok(length)
+}
+
+fn parse_estimate(body: &[u8], video: &str) -> Reply {
+    let estimate: Estimate<'_> = serde_json::from_slice(body).map_err(|_| BAD_RESPONSE)?;
     if estimate.id != video {
         return Err(BAD_RESPONSE.into());
     }
@@ -622,4 +658,42 @@ fn read_estimate(request: &Handle, video: &str, started: Instant) -> Reply {
         dislikes: estimate.dislikes.ok_or(BAD_RESPONSE)?,
         likes: estimate.likes,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_estimate, video_id, Counts, EstimateOutcome};
+
+    #[test]
+    fn estimates_show_a_rounded_dislike_share_for_known_votes() {
+        let share = |likes, dislikes| Counts { dislikes, likes }.dislike_share_tenths();
+        assert_eq!(share(Some(2), 1), Some(333));
+        assert_eq!(share(Some(0), 1), Some(1_000));
+        assert_eq!(share(Some(u64::MAX), u64::MAX), Some(500));
+        assert_eq!(share(Some(0), 0), None);
+        assert_eq!(share(None, 8), None);
+    }
+
+    #[test]
+    fn lightweight_youtube_and_watch_urls_share_an_estimate_key() {
+        let id = "8aGhZQkoFbQ";
+        let local = format!("{}youtube/{id}", model::player::ROOT);
+        let watch = format!("https://www.youtube.com/watch?v={id}");
+        assert!(video_id(&local).is_some());
+        assert!(video_id(&local) == video_id(&watch));
+        assert!(video_id(&format!("{local}?v={id}")).is_none());
+        assert!(video_id(&format!("{}twitch/monstercat", model::player::ROOT)).is_none());
+    }
+
+    #[test]
+    fn estimates_reject_mismatched_ids_and_handle_deleted_records() {
+        let body = br#"{"id":"8aGhZQkoFbQ","deleted":true}"#;
+        assert!(matches!(
+            parse_estimate(body, "8aGhZQkoFbQ"),
+            Ok(EstimateOutcome::NoEstimate)
+        ));
+        assert!(parse_estimate(body, "dQw4w9WgXcQ").is_err());
+        let incomplete = br#"{"id":"8aGhZQkoFbQ","deleted":false}"#;
+        assert!(parse_estimate(incomplete, "8aGhZQkoFbQ").is_err());
+    }
 }

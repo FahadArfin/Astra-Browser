@@ -19,6 +19,7 @@ pub mod security;
 mod sharing;
 mod sleep_guard;
 pub mod tools;
+pub mod transport;
 pub mod video_info;
 
 use model::{shortcuts, Action, PageTheme, Settings};
@@ -692,14 +693,27 @@ impl View {
                     let ctrl = GetKeyState(VK_CONTROL.0.into()) < 0;
                     let shift = GetKeyState(VK_SHIFT.0.into()) < 0;
                     let alt = GetKeyState(VK_MENU.0.into()) < 0;
-                    let (handled, action) = {
+                    let (handling, action) = {
                         let Ok(keys) = keys.try_borrow() else {
                             return Ok(());
                         };
                         key_binding(vk, ctrl, shift, alt, &keys)
                     };
-                    if handled {
-                        args.SetHandled(true)?;
+                    match handling {
+                        KeyHandling::Pass => {}
+                        KeyHandling::Consume => args.SetHandled(true)?,
+                        KeyHandling::PassWithoutBrowserAccelerator => {
+                            // Disable only the browser feature. The original key event can
+                            // continue to WebView2 input without invoking a browser command.
+                            let released = args
+                                .cast::<ICoreWebView2AcceleratorKeyPressedEventArgs2>()
+                                .is_ok_and(|args| {
+                                    args.SetIsBrowserAcceleratorKeyEnabled(false).is_ok()
+                                });
+                            if !released {
+                                args.SetHandled(true)?;
+                            }
+                        }
                     }
                     if let Some(action) = action {
                         let mut key = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
@@ -729,13 +743,20 @@ impl View {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyHandling {
+    Pass,
+    Consume,
+    PassWithoutBrowserAccelerator,
+}
+
 fn key_binding(
     vk: u32,
     ctrl: bool,
     shift: bool,
     alt: bool,
     keys: &Settings,
-) -> (bool, Option<Action>) {
+) -> (KeyHandling, Option<Action>) {
     static DEFAULTS: LazyLock<Settings> = LazyLock::new(Settings::default);
     let action = shortcuts::lookup(vk, ctrl, shift, alt, keys);
     // Let unmodified Escape reach HTML fullscreen, IMEs and page menus.
@@ -743,14 +764,24 @@ fn key_binding(
         && !(ctrl || shift || alt)
         && matches!(action, Some(Action::Escape) | None)
     {
-        return (false, action);
+        return (KeyHandling::Pass, action);
+    }
+    if action.is_some() {
+        return (KeyHandling::Consume, action);
+    }
+    if keys.shortcuts.is_empty() {
+        return (KeyHandling::Pass, None);
     }
     // A disabled or rebound shortcut must not invoke WebView2's own
     // implementation of the original browser command, e.g. F5 or Ctrl+F.
-    let handled = action.is_some()
-        || (!keys.shortcuts.is_empty()
-            && shortcuts::lookup(vk, ctrl, shift, alt, &DEFAULTS).is_some());
-    (handled, action)
+    let handling = match shortcuts::lookup(vk, ctrl, shift, alt, &DEFAULTS) {
+        // A user who frees Ctrl+Shift+L can try the original key in a
+        // password manager without invoking WebView2's browser feature.
+        Some(Action::PasteGo) => KeyHandling::PassWithoutBrowserAccelerator,
+        Some(_) => KeyHandling::Consume,
+        None => KeyHandling::Pass,
+    };
+    (handling, None)
 }
 
 /// Redirects reuse their navigation ID. A new navigation can start before
@@ -928,8 +959,8 @@ mod tests {
         let reload = |view: &ControllerPreferences| {
             key_binding(0x74, false, false, false, &view.applied.borrow())
         };
-        assert_eq!(reload(&first), (true, Some(Action::Reload)));
-        assert_eq!(reload(&second), (true, None));
+        assert_eq!(reload(&first), (KeyHandling::Consume, Some(Action::Reload)));
+        assert_eq!(reload(&second), (KeyHandling::Consume, None));
         first.update(&settings, |_| Ok(())).unwrap();
         assert!(Rc::ptr_eq(
             &first.applied.borrow(),
@@ -979,18 +1010,44 @@ mod tests {
     fn disabled_browser_commands_do_not_fall_through_to_webview() {
         let mut keys = Settings::default();
         let reload = |keys: &Settings| key_binding(0x74, false, false, false, keys); // F5
-        assert_eq!(reload(&keys), (true, Some(Action::Reload)));
+        assert_eq!(reload(&keys), (KeyHandling::Consume, Some(Action::Reload)));
         keys.shortcuts.insert("Reload".into(), "Disabled".into());
-        assert_eq!(reload(&keys), (true, None));
+        assert_eq!(reload(&keys), (KeyHandling::Consume, None));
         assert_eq!(
             key_binding(0x1b, false, false, false, &keys),
-            (false, Some(Action::Escape))
+            (KeyHandling::Pass, Some(Action::Escape))
         );
         assert_eq!(
             key_binding(0x1b, false, true, false, &keys),
-            (true, Some(Action::TaskManager))
+            (KeyHandling::Consume, Some(Action::TaskManager))
         );
-        assert_eq!(key_binding(0x43, true, false, false, &keys), (false, None));
+        assert_eq!(
+            key_binding(0x43, true, false, false, &keys),
+            (KeyHandling::Pass, None)
+        );
         // Ctrl+C
+    }
+
+    #[test]
+    fn former_paste_and_go_chord_can_pass_after_an_explicit_remap() {
+        let mut keys = Settings::default();
+        let paste = |keys: &Settings| key_binding(u32::from(b'L'), true, true, false, keys);
+        assert_eq!(paste(&keys), (KeyHandling::Consume, Some(Action::PasteGo)));
+
+        keys.shortcuts.insert("PasteGo".into(), "Ctrl+Alt+P".into());
+        // Ctrl+Alt is reserved for AltGr and is not an accepted remap.
+        assert_eq!(paste(&keys), (KeyHandling::Consume, Some(Action::PasteGo)));
+
+        for binding in ["Ctrl+Shift+K", "Disabled"] {
+            keys.shortcuts.insert("PasteGo".into(), binding.into());
+            assert_eq!(
+                paste(&keys),
+                (KeyHandling::PassWithoutBrowserAccelerator, None)
+            );
+        }
+
+        keys.shortcuts
+            .insert("Reload".into(), "Ctrl+Shift+L".into());
+        assert_eq!(paste(&keys), (KeyHandling::Consume, Some(Action::Reload)));
     }
 }

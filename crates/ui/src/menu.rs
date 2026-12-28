@@ -254,7 +254,7 @@ pub fn main_menu(
                 tools.item("&Media controls", Media);
                 tools.when("Play or p&ause video", PlayPause, web_page);
                 tools.when("Playback &statistics", PlaybackStats, web_page);
-                tools.when("Float this tab above other windows", Float, web_page);
+                tools.when("&Float this tab above other windows", Float, web_page);
                 tools.when("&Picture-in-picture", Pip, web_page);
                 tools.when("&Extensions", Extensions, !private);
                 tools.item("Free memory now", FreeMemory);
@@ -269,7 +269,24 @@ pub fn main_menu(
                     LightweightPlayer,
                     player || model::player::from_site(address).is_some(),
                 );
+                if player || model::player::from_site(address).is_some() {
+                    tools.when(
+                        "Unload this video tab…",
+                        UnloadTab,
+                        w.split.is_none() && active.is_some_and(Tab::can_unload),
+                    );
+                }
                 tools.when("Open in WebRust2 (experimental)…", WebRust2, !private);
+                tools.when(
+                    "WebRust2 · Ser&vo MSE (separate window)…",
+                    WebRust2Mse,
+                    !private,
+                );
+                tools.when(
+                    "WebRust2 · Firefo&x Gecko (separate window)…",
+                    WebRust2Gecko,
+                    !private,
+                );
                 tools.toggle("Lean streaming", LeanStreaming, s.lean_streaming);
                 tools.toggle(
                     "Compact JavaScript (experimental)",
@@ -339,6 +356,7 @@ pub fn tab_menu(
                     memory.item("&Wake tab", Wake);
                 } else {
                     memory.when("&Sleep tab", Sleep, web_page && !tab.keep_awake);
+                    memory.when("&Unload tab…", UnloadTab, !split && tab.can_unload());
                 }
             });
             menu.separator();

@@ -6,7 +6,9 @@
 
 Astra accepts one reviewed address for an explicit experimental launch. The command allows HTTPS and numeric HTTP loopback addresses. It rejects detected credential URLs and maps the app-only lightweight player origin to an ordinary provider page. URL filtering is heuristic. The URL is visible to local processes. The Tools action is disabled in private windows.
 
-Astra checks the SHA-256 digest of the pinned 0.1.0 Windows host beside astra.exe. Its setup helper verifies the upstream Servo archive. These checks do not authenticate every installed DLL or prevent later changes. Keep this directory in a trusted location. The host creates a fresh Servo configuration and a Windows job for child cleanup. This provides no WebView2 sandbox, WebView2 permissions, profile sharing or security update guarantees. Servo governs subsequent navigation and page requests. Use only public test content. Clean up the optional runtime separately when uninstalling Astra.
+Astra checks the SHA-256 digest of each supported optional host. The MSE launcher also checks the pinned private runtime inventory and holds the files open during playback. Install these packages only from the matching release into a trusted directory. A digest does not establish the publisher's identity. The stock Servo helper checks its original download. The Gecko launcher relies on an installed Firefox.
+
+The MSE and stock Servo hosts have no browser content sandbox. They run outside Astra's WebView2 profile and its protections. Provider scripts, images and media execute in the Servo process. Start only public test pages. Avoid accounts, credentials and confidential URLs. With a focused Twitch stream, the MSE host serves a short-lived local wrapper on a loopback port. YouTube receives the application referrer for an official embed. The provider still sees your IP address and chooses its media and ads. Session cleanup can leave data behind if the host exits unexpectedly. Remove the optional runtime separately when uninstalling Astra.
 
 ## Compact JavaScript experiment
 
@@ -77,6 +79,10 @@ These boundaries follow [Microsoft's WebView2 security guidance](https://learn.m
 
 Clearing just the history list can leave copies in a saved session. Downloaded files, local exports and operating-system backups require separate handling. The Windows uninstaller preserves the browsing profile.
 
+## Optional Windows playback controls
+
+Sharing playback with Windows is a per-document choice in regular profiles. It sends the current title, artist and play state to Windows. Media-session clients may display these fields. Navigation or disconnection ends sharing. Windows commands are pinned to that session and are not routed to another tab.
+
 ## Sign-in, migration and extensions
 
 WebView2 manages sessions created by signing in within Astra. Astra disables [new password autosave and general autofill](https://learn.microsoft.com/en-us/microsoft-edge/webview2/reference/win32/icorewebview2settings4). It has no credential vault, custom cryptography or automatic login migration. The Site information check uses the page’s secure-context status and WebAuthn platform availability in an isolated script context. It does not enumerate credentials. Opening Windows passkey settings requires a separate confirmation. WebView2 and Windows handle actual credential ceremonies. Successful registration, sign-in and third-party password managers require separate verification.
@@ -86,6 +92,8 @@ WebView2 manages sessions created by signing in within Astra. Astra disables [ne
 The [Chrome and Edge migration companion](extensions/companion/README.md) reads regular windows with the tabs and tab groups permissions. Bookmarks, history and extension inventory require optional access. It creates a local JSON export. It does not request cookies, password databases, encryption keys or debugging access. Both the exporter and importer filter recognized authentication parameters, but an arbitrary URL or title may still carry sensitive information. Keep the file local, review the preview and remove the file once migration is verified. Remove the companion when finished to revoke its access. Restoring imported pages causes normal web requests.
 
 Extension support starts off and requires a restart to enable. Only install a trusted publisher's unpacked folder that other users cannot modify. The manager compares declared permissions and site access with a fresh review before requesting installation. This comparison cannot verify executable code or publisher identity. [WebView2 runs the extension immediately and references the original folder](https://learn.microsoft.com/en-us/microsoft-edge/webview2/reference/win32/icorewebview2profile7). Updates require manual review and reinstallation. An imported inventory never authorizes installation.
+
+Astra remembers the installed ID and reviewed relative options and popup paths. The manager checks the profile and enabled inventory before displaying these pages. Their controllers are separate from ordinary tabs and block external navigation, additional windows and downloads. These restrictions do not constrain independently running background scripts. Reinstall after reviewing changes. The optional update check in About contacts GitHub's public releases API only on request. Opening the release in a browser and installing an update are separate choices.
 
 ## Security updates
 

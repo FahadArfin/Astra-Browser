@@ -285,9 +285,7 @@ impl ChromeState<'_> {
 // batch. The DC target copies only the bound strip back to the paint DC.
 // Never bind the full client or allocate a swap chain over the WebView.
 mod accelerated {
-    use super::{
-        inset, overlaps, pixels, px, rect, ChromeState, Layout, Palette, RectVisible, HDC, RECT,
-    };
+    use super::{inset, overlaps, px, rect, ChromeState, Layout, Palette, RectVisible, HDC, RECT};
     use std::{cell::RefCell, ptr::null_mut, time::Instant};
     use windows::Win32::{
         Foundation::RECT as Bounds,
@@ -369,6 +367,64 @@ mod accelerated {
         }
     }
 
+    const MAX_TILE_PIXELS: u32 = 512 * 512;
+
+    // Keep the surface bounded on wide, high-DPI monitors. Group equal
+    // sizes together so BindDC can reuse its backing store. Even when the
+    // width is indivisible, the size changes at most once per pass.
+    fn toolbar_tiles(area: RECT, max_side: u32) -> Option<impl Iterator<Item = RECT>> {
+        let width = area.right.checked_sub(area.left)?;
+        let height = area.bottom.checked_sub(area.top)?;
+        if width <= 0 || height <= 0 || height as u32 > max_side {
+            return None;
+        }
+        let limit = max_side.min(MAX_TILE_PIXELS / height as u32);
+        if limit == 0 {
+            return None;
+        }
+        let count = (width as u32).div_ceil(limit);
+        if count > 32 {
+            return None;
+        }
+        let count = count as i32;
+        let step = width / count;
+        let extra = width % count;
+        Some((0..count).map(move |i| {
+            let left = area.left + i * step + i.min(extra);
+            let right = left + step + i32::from(i < extra);
+            rect(left, area.top, right, area.bottom)
+        }))
+    }
+
+    #[test]
+    fn toolbar_tiles_partition_high_dpi_and_partial_updates() {
+        for (area, side, count) in [
+            (rect(20, 40, 1220, 86), 4096, 1),
+            (rect(0, 60, 3840, 129), 4096, 2),
+            (rect(27, 90, 7708, 228), 8192, 5),
+            (rect(11, 33, 4110, 66), 2048, 3),
+        ] {
+            let mut tiles = toolbar_tiles(area, side).unwrap();
+            let mut x = area.left;
+            for _ in 0..count {
+                let tile = tiles.next().unwrap();
+                assert_eq!(
+                    (tile.left, tile.top, tile.bottom),
+                    (x, area.top, area.bottom)
+                );
+                assert!(tile.right > x && (tile.right - x) as u32 <= side);
+                assert!(super::pixels(tile) <= i64::from(MAX_TILE_PIXELS));
+                x = tile.right;
+            }
+            assert_eq!(x, area.right);
+            assert!(tiles.next().is_none());
+        }
+        assert!(toolbar_tiles(rect(0, 0, 400, 40), 0).is_none());
+        assert!(toolbar_tiles(rect(0, 0, 400, 0), 4096).is_none());
+        assert!(toolbar_tiles(rect(0, 0, 400, 40), 32).is_none());
+        assert!(toolbar_tiles(rect(0, 0, 4096, 40), 64).is_none());
+    }
+
     impl Surface {
         unsafe fn new() -> Option<Self> {
             let factory: ID2D1Factory =
@@ -415,28 +471,15 @@ mod accelerated {
             dirty.right.min(bar.right),
             dirty.bottom.min(bar.bottom),
         );
-        // Leave simple button hovers and oversized surfaces on the GDI path.
+        // Leave simple button hovers on the GDI path.
         if area.left >= area.right
             || area.top >= area.bottom
             || l.omnibox.right - l.omnibox.left <= 2 * px(2, dpi)
             || !overlaps(area, l.omnibox)
-            || pixels(area) > 512 * 512
             || RectVisible(dc, &area) == 0
         {
             return false;
         }
-        let bounds = Bounds {
-            left: area.left,
-            top: area.top,
-            right: area.right,
-            bottom: area.bottom,
-        };
-        let local = |r: RECT| D2D_RECT_F {
-            left: (r.left - area.left) as f32,
-            top: (r.top - area.top) as f32,
-            right: (r.right - area.left) as f32,
-            bottom: (r.bottom - area.top) as f32,
-        };
         let (focus, width) = state.outline(p, dpi);
         CACHE.with(|cache| {
             let Ok(mut slot) = cache.try_borrow_mut() else {
@@ -456,35 +499,62 @@ mod accelerated {
                 return false;
             };
             let (target, brush) = (&surface.target, &surface.brush);
-            if target.BindDC(PaintDc(dc), &bounds).is_err() {
-                *slot = Cache::Failed(Instant::now());
+            let Some(tiles) = toolbar_tiles(area, target.GetMaximumBitmapSize()) else {
                 return false;
-            }
-            target.BeginDraw();
-            target.Clear(Some(&color(p.surface)));
-            brush.SetColor(&color(p.edge));
-            target.FillRectangle(
-                &local(rect(bar.left, bar.bottom - 1, bar.right, bar.bottom)),
-                brush,
-            );
-            for (r, radius, ink) in [
-                (l.omnibox, 18, focus),
-                (inset(l.omnibox, width, width), 17, p.field),
-            ] {
-                let radius = px(radius, dpi) as f32;
-                brush.SetColor(&color(ink));
-                target.FillRoundedRectangle(
-                    &D2D1_ROUNDED_RECT {
-                        rect: local(r),
-                        radiusX: radius,
-                        radiusY: radius,
-                    },
+            };
+            for tile in tiles {
+                if RectVisible(dc, &tile) == 0 {
+                    continue;
+                }
+                let bounds = Bounds {
+                    left: tile.left,
+                    top: tile.top,
+                    right: tile.right,
+                    bottom: tile.bottom,
+                };
+                // Translate the complete shapes, never round the corners
+                // of individual tiles. The target clips at each seam.
+                let local = |r: RECT| D2D_RECT_F {
+                    left: (r.left - tile.left) as f32,
+                    top: (r.top - tile.top) as f32,
+                    right: (r.right - tile.left) as f32,
+                    bottom: (r.bottom - tile.top) as f32,
+                };
+                if target.BindDC(PaintDc(dc), &bounds).is_err() {
+                    *slot = Cache::Failed(Instant::now());
+                    return false;
+                }
+                target.BeginDraw();
+                target.Clear(Some(&color(p.surface)));
+                brush.SetColor(&color(p.edge));
+                target.FillRectangle(
+                    &local(rect(bar.left, bar.bottom - 1, bar.right, bar.bottom)),
                     brush,
                 );
-            }
-            if target.EndDraw(None, None).is_err() {
-                *slot = Cache::Failed(Instant::now());
-                return false;
+                for (r, radius, ink) in [
+                    (l.omnibox, 18, focus),
+                    (inset(l.omnibox, width, width), 17, p.field),
+                ] {
+                    if !overlaps(r, tile) {
+                        continue;
+                    }
+                    let radius = px(radius, dpi) as f32;
+                    brush.SetColor(&color(ink));
+                    target.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: local(r),
+                            radiusX: radius,
+                            radiusY: radius,
+                        },
+                        brush,
+                    );
+                }
+                // On failure repaint the entire dirty region through GDI,
+                // including any strips already presented by Direct2D.
+                if target.EndDraw(None, None).is_err() {
+                    *slot = Cache::Failed(Instant::now());
+                    return false;
+                }
             }
             surface.last_draw = Instant::now();
             true

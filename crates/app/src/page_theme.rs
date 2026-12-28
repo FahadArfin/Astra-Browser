@@ -24,6 +24,18 @@ pub(super) const OPTIONS: &[(&str, PageTheme)] = &[
 
 const TITLE: &str = "Page and site appearance";
 
+fn same_site(origin: &str, url: &str) -> bool {
+    !origin.is_empty() && model::navigation::origin(url) == origin
+}
+
+fn view_origin(core: &ICoreWebView2) -> Option<String> {
+    let mut source = PWSTR::null();
+    let read = unsafe { core.Source(&mut source) };
+    let source = take_pwstr(source);
+    let origin = model::navigation::origin(&source);
+    (read.is_ok() && !origin.is_empty()).then_some(origin)
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Scheme {
     #[default]
@@ -58,6 +70,7 @@ pub(super) struct Override(Rc<State>);
 struct State {
     listener: RefCell<Option<NavigationListener>>,
     site: RefCell<Option<Rc<str>>>,
+    pending_site: RefCell<Option<Rc<str>>>,
     applied: Cell<Scheme>,
     pending: Cell<bool>,
     reset: Cell<bool>,
@@ -87,6 +100,7 @@ impl Override {
         Self(Rc::new(State {
             listener: RefCell::new(None),
             site: RefCell::new(None),
+            pending_site: RefCell::new(None),
             applied: Cell::new(Scheme::Profile),
             pending: Cell::new(false),
             reset: Cell::new(false),
@@ -111,14 +125,17 @@ impl State {
             }
             let mut canceled = BOOL::default();
             if unsafe { args.Cancel(&mut canceled) }.is_ok() && !canceled.as_bool() {
-                if !state.pending.get()
-                    && state.site.borrow().as_deref().is_some_and(|site| {
-                        let mut uri = PWSTR::null();
-                        let read = unsafe { args.Uri(&mut uri) };
-                        let uri = take_pwstr(uri);
-                        read.is_ok() && model::navigation::origin(&uri) == site
-                    })
-                {
+                let scope = if state.pending.get() {
+                    state.pending_site.borrow()
+                } else {
+                    state.site.borrow()
+                };
+                if scope.as_deref().is_some_and(|site| {
+                    let mut uri = PWSTR::null();
+                    let read = unsafe { args.Uri(&mut uri) };
+                    let uri = take_pwstr(uri);
+                    read.is_ok() && same_site(site, &uri)
+                }) {
                     return Ok(());
                 }
                 state.reset.set(true);
@@ -173,6 +190,7 @@ impl State {
             _ => choice,
         };
         let (method, parameters) = scheme.command(current);
+        *self.pending_site.borrow_mut() = selection.as_ref().and_then(|item| item.site.clone());
         self.pending.set(true);
         let weak = Rc::downgrade(self);
         let requested = selection.clone();
@@ -204,6 +222,7 @@ impl State {
         selection: Option<Selection>,
     ) {
         self.pending.set(false);
+        drop(self.pending_site.take());
         if success {
             self.applied.set(scheme);
             if scheme == choice {
@@ -213,13 +232,22 @@ impl State {
                 if !self.reset.get()
                     && selection
                         .as_ref()
-                        .is_some_and(|selection| selection.document.is_current())
+                        .is_some_and(|selection| self.selection_is_current(selection))
                 {
                     self.apply(selection);
                     return;
                 }
             }
         } else {
+            // The pending site scope may have let a navigation preserve the
+            // previous renderer setting. A failed switch cannot extend a page override.
+            if self.site.borrow().is_none()
+                && selection.as_ref().is_some_and(|selection| {
+                    selection.site.is_some() && !selection.document.is_current()
+                })
+            {
+                self.reset.set(true);
+            }
             let weak = Rc::downgrade(self);
             queue(Msg::Exec(Box::new(move || {
                 if let Some(state) = weak.upgrade() {
@@ -247,6 +275,20 @@ impl State {
         } else if self.reset.get() {
             self.queue_reset();
         }
+    }
+
+    fn selection_is_current(&self, selection: &Selection) -> bool {
+        selection.document.is_current()
+            || selection.site.as_deref().is_some_and(|selected_site| {
+                // A navigation invalidates the document stamp. The site's
+                // explicit scope remains valid if the view still has that origin.
+                self.listener
+                    .borrow()
+                    .as_ref()
+                    .and_then(|listener| view_origin(&listener.core))
+                    .as_deref()
+                    == Some(selected_site)
+            })
     }
 }
 
@@ -312,13 +354,10 @@ impl App {
             return;
         }
         let site = if keep_on_site {
-            let mut source = PWSTR::null();
-            let read = unsafe { live.view.core.Source(&mut source) };
-            let origin = model::navigation::origin(&take_pwstr(source));
-            if read.is_err() || origin.is_empty() {
+            let Some(origin) = view_origin(&live.view.core) else {
                 dialog::info(hwnd, TITLE, "Astra could not identify the current website.");
                 return;
-            }
+            };
             Some(Rc::from(origin))
         } else {
             None
@@ -361,5 +400,33 @@ impl App {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::same_site;
+
+    #[test]
+    fn site_appearance_allows_the_same_origin_with_a_different_path() {
+        assert!(same_site(
+            "https://example.org",
+            "https://EXAMPLE.ORG:443/watch?video=1"
+        ));
+    }
+
+    #[test]
+    fn site_appearance_rejects_different_ports_hosts_schemes_and_credentials() {
+        for destination in [
+            "https://example.org:8443/watch",
+            "https://www.example.org/watch",
+            "https://example.org.other.org/watch",
+            "http://example.org/watch",
+            "https://user@example.org/watch",
+            "about:blank",
+        ] {
+            assert!(!same_site("https://example.org", destination));
+        }
+        assert!(!same_site("", "about:blank"));
     }
 }

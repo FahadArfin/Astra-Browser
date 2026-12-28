@@ -261,9 +261,12 @@ impl Transfers<Observer> {
         self.check(observer);
     }
 
-    fn check(&self, observer: &Rc<Observer>) {
+    fn check(&self, observer: &Rc<Observer>) -> bool {
         match observer.read_state().unwrap_or(Observation::Busy) {
-            Observation::Finished => self.finish(observer),
+            Observation::Finished => {
+                self.finish(observer);
+                false
+            }
             state => {
                 let mut operations = self.operations.borrow_mut();
                 if let Some((_, busy)) = operations
@@ -271,7 +274,9 @@ impl Transfers<Observer> {
                     .find(|(entry, _)| Rc::ptr_eq(entry, observer))
                 {
                     *busy = state == Observation::Busy;
+                    return true;
                 }
+                false
             }
         }
     }
@@ -338,6 +343,7 @@ fn recoverable_interruption(reason: COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON) -> b
             | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_FAILED
             | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_NO_RANGE
             | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_CONTENT_LENGTH_MISMATCH
+            | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_ACCESS_DENIED
             | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_NO_SPACE
             | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_TOO_SHORT
             | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_TRANSIENT_ERROR
@@ -434,6 +440,16 @@ mod tests {
         assert!(!interruption_finished(reason, || Some(true)));
         assert!(!interruption_finished(reason, || None));
         assert!(interruption_finished(reason, || Some(false)));
+    }
+
+    #[test]
+    fn destination_access_denied_is_eligible_for_native_recovery() {
+        assert!(recoverable_interruption(
+            COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_ACCESS_DENIED,
+        ));
+        assert!(!recoverable_interruption(
+            COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_BLOCKED_BY_POLICY,
+        ));
     }
 
     #[test]

@@ -2054,7 +2054,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_SIZE => {
             drop(interim);
             resize();
-            if wp != SIZE_MINIMIZED as usize {
+            if wp == SIZE_MINIMIZED as usize {
+                // A minimize can interrupt a modal drag before WM_EXITSIZEMOVE.
+                // Restore through normal app sync with the current visible panes.
+                state.resize.end(hwnd, wid);
+            } else {
                 state.resize.update(hwnd, state.edit, &view);
             }
         }
@@ -2197,6 +2201,15 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             };
             queue(Msg::Act(wid, action));
             return 1;
+        }
+        crate::transport::BUTTON => {
+            let cmd = match lp {
+                1 => engine::media::Command::Play,
+                2 => engine::media::Command::Pause,
+                _ => return 0,
+            };
+            queue(Msg::TransportButton(wid, wp, cmd));
+            return 0;
         }
         WM_APPCOMMAND => {
             use engine::media::Command;

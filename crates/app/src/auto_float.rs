@@ -2,6 +2,7 @@
 //! result. The app validates that the same document and switch are still current.
 
 use super::{media, navigation, queue, App, Frame, Live, Msg};
+use engine::DocumentStamp;
 use std::cell::Cell;
 use std::ptr::null_mut;
 use std::sync::LazyLock;
@@ -30,6 +31,10 @@ pub(super) struct Check {
 impl Check {
     fn is_fresh(self, now: Instant) -> bool {
         now.duration_since(self.issued) < CHECK_TIMEOUT
+    }
+
+    fn matches_surface(self, id: u64, epoch: u64) -> bool {
+        self.video == id && self.epoch == epoch
     }
 }
 
@@ -89,25 +94,39 @@ struct Flight {
     _deadline: PlaybackDeadline,
 }
 
+struct Candidate {
+    check: Check,
+    // A switch can wait behind an obsolete observation. Pin the shell that
+    // was actually leaving before WebView navigation messages reach the app.
+    document: DocumentStamp,
+}
+
 #[derive(Default)]
 pub(super) struct AutoFloat {
     // One candidate may keep its outgoing surface visible offscreen. An
     // obsolete script holds the slot until completion, timeout or teardown.
-    pending: Option<Check>,
+    pending: Option<Candidate>,
     in_flight: Option<Flight>,
-    floating: Option<Floating>,
+    floating: Vec<Floating>,
 }
 
 impl AutoFloat {
     pub(super) fn inspecting(&self, id: u64, epoch: u64) -> bool {
-        self.pending
-            .is_some_and(|p| p.video == id && p.epoch == epoch && p.is_fresh(Instant::now()))
+        self.pending.as_ref().is_some_and(|candidate| {
+            candidate.check.matches_surface(id, epoch)
+                && candidate.check.is_fresh(Instant::now())
+                && candidate.document.is_current()
+        })
     }
 }
 
 impl App {
     pub(super) fn expire_auto_float(&mut self) -> Result<(), String> {
-        let candidate = self.auto_float.pending;
+        let candidate = self
+            .auto_float
+            .pending
+            .as_ref()
+            .map(|pending| pending.check);
         if candidate.is_none() && self.auto_float.in_flight.is_none() {
             return Ok(());
         }
@@ -130,19 +149,16 @@ impl App {
             return;
         }
         // A window can outlive the player if the tab is closed or moved out.
-        if self.auto_float.floating.as_ref().is_some_and(|floating| {
-            self.state
-                .session
-                .window(floating.window)
-                .is_none_or(|window| !window.tabs.iter().any(|tab| tab.id == floating.video))
-        }) {
-            self.auto_float.floating = None;
-        }
+        self.prune_floating();
         let issued = Instant::now();
         // Keep inspecting the original outgoing player across fast A → B → C
         // switches. Returning to A or changing its document invalidates it.
-        if self.auto_float.pending.is_some_and(|check| {
-            check.window == wid && self.current_auto_float_check(check, issued).is_some()
+        if self.auto_float.pending.as_ref().is_some_and(|candidate| {
+            candidate.check.window == wid
+                && candidate.document.is_current()
+                && self
+                    .current_auto_float_check(candidate.check, issued)
+                    .is_some()
         }) {
             self.start_auto_float_check();
             return;
@@ -151,14 +167,20 @@ impl App {
         let Some((live, _)) = self.auto_float_source(wid, previously_active) else {
             return;
         };
+        let Some(document) = live.view.document_stamp() else {
+            return;
+        };
         let epoch = live.epoch;
         self.serial += 1;
-        self.auto_float.pending = Some(Check {
-            window: wid,
-            video: previously_active,
-            epoch,
-            token: self.serial,
-            issued,
+        self.auto_float.pending = Some(Candidate {
+            check: Check {
+                window: wid,
+                video: previously_active,
+                epoch,
+                token: self.serial,
+                issued,
+            },
+            document,
         });
         self.start_auto_float_check();
     }
@@ -182,14 +204,16 @@ impl App {
         }) {
             self.auto_float.in_flight = None;
         }
-        let Some(check) = self.auto_float.pending else {
+        let Some(candidate) = self.auto_float.pending.as_ref() else {
             return;
         };
-        if self
-            .auto_float
-            .in_flight
-            .as_ref()
-            .is_some_and(|flight| flight.check == check && !flight.document.is_current())
+        let check = candidate.check;
+        if !candidate.document.is_current()
+            || self
+                .auto_float
+                .in_flight
+                .as_ref()
+                .is_some_and(|flight| flight.check == check && !flight.document.is_current())
         {
             self.auto_float.pending = None;
             return;
@@ -229,11 +253,17 @@ impl App {
             return Ok(());
         }
         let document = self.auto_float.in_flight.take().unwrap().document;
-        if self.auto_float.pending != Some(check) {
+        if self
+            .auto_float
+            .pending
+            .as_ref()
+            .is_none_or(|candidate| candidate.check != check)
+        {
             return self.expire_auto_float();
         }
-        self.auto_float.pending = None;
+        let candidate = self.auto_float.pending.take().unwrap();
         if playing
+            && candidate.document.is_current()
             && document.is_current()
             && self
                 .current_auto_float_check(check, Instant::now())
@@ -291,7 +321,7 @@ impl App {
     fn auto_float_source(&self, wid: u64, id: u64) -> Option<(&Live, &str)> {
         if !self.state.settings.auto_float_video
             || self.closing.is_some()
-            || self.auto_float.floating.is_some()
+            || !self.auto_float.floating.is_empty()
         {
             return None;
         }
@@ -328,7 +358,18 @@ impl App {
         Some((live, &tab.url))
     }
 
+    fn prune_floating(&mut self) {
+        let session = &self.state.session;
+        self.auto_float.floating.retain(|floating| {
+            session.window(floating.source).is_some()
+                && session
+                    .window(floating.window)
+                    .is_some_and(|window| window.tabs.iter().any(|tab| tab.id == floating.video))
+        });
+    }
+
     pub(super) fn float_tab(&mut self, wid: u64, id: u64, automatic: bool) -> Result<(), String> {
+        self.prune_floating();
         let Some(source) = self.frames.get(&wid) else {
             return Ok(());
         };
@@ -370,9 +411,12 @@ impl App {
             automatic,
         )
         .and_then(|frame| {
-            if automatic {
-                let live = self.live.get_mut(&id).ok_or("The player is unavailable.")?;
+            // Preserve the document, playback clock and buffered media on
+            // explicit detach too. A sleeping tab can still open manually.
+            if let Some(live) = self.live.get_mut(&id) {
                 reparent_player(live, frame.hwnd)?;
+            } else if automatic {
+                return Err("The player is unavailable.".to_string());
             }
             Ok(frame)
         });
@@ -396,26 +440,25 @@ impl App {
         };
         self.frames.insert(destination, frame);
         self.dirty = true;
-        if automatic {
-            self.auto_float.floating = Some(Floating {
-                window: destination,
-                source: wid,
-                video: id,
-                index,
-                original_group,
-                floating_group,
-            });
-        }
+        self.auto_float.floating.retain(|entry| entry.video != id);
+        self.auto_float.floating.push(Floating {
+            window: destination,
+            source: wid,
+            video: id,
+            index,
+            original_group,
+            floating_group,
+        });
         self.sync()
     }
 
-    /// Closing a standalone automatic float sends its tab back to the browser.
+    /// Closing a standalone detached float sends its tab back to the browser.
     pub(super) fn return_auto_float(&mut self, wid: u64) -> Result<bool, String> {
         let Some(id) = self
             .auto_float
             .floating
-            .as_ref()
-            .filter(|float| float.window == wid)
+            .iter()
+            .find(|float| float.window == wid)
             .map(|float| float.video)
         else {
             return Ok(false);
@@ -424,11 +467,11 @@ impl App {
     }
 
     pub(super) fn return_auto_float_tab(&mut self, wid: u64, id: u64) -> Result<bool, String> {
-        let Some(floating) = self
+        let Some(slot) = self
             .auto_float
             .floating
-            .as_ref()
-            .filter(|float| float.window == wid && float.video == id)
+            .iter()
+            .position(|float| float.window == wid && float.video == id)
         else {
             return Ok(false);
         };
@@ -438,7 +481,7 @@ impl App {
         }) else {
             return Ok(false);
         };
-        let source = floating.source;
+        let source = self.auto_float.floating[slot].source;
         let Some(floating_hwnd) = self.frames.get(&wid).map(|frame| frame.hwnd) else {
             return Ok(false);
         };
@@ -456,7 +499,7 @@ impl App {
             reparent_player(live, parent)?;
         }
 
-        let floating = self.auto_float.floating.take().unwrap();
+        let floating = self.auto_float.floating.swap_remove(slot);
         let mut detached = session.windows.remove(index);
         let mut tab = detached.tabs.pop().unwrap();
         let window = session.window_mut(source).unwrap();
@@ -531,14 +574,10 @@ mod tests {
             token: 1,
             issued,
         };
-        let state = AutoFloat {
-            pending: Some(check),
-            ..AutoFloat::default()
-        };
+        assert!(check.matches_surface(3, 4));
         assert!(check.is_fresh(issued + Duration::from_millis(999)));
         assert!(!check.is_fresh(issued + CHECK_TIMEOUT));
-        assert!(state.inspecting(3, 4));
-        assert!(!state.inspecting(2, 4));
-        assert!(!state.inspecting(3, 5));
+        assert!(!check.matches_surface(2, 4));
+        assert!(!check.matches_surface(3, 5));
     }
 }

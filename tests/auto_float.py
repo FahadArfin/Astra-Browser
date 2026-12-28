@@ -1,4 +1,4 @@
-"""Check automatic video detachment with a local muted stream and a disposable profile."""
+"""Check automatic video detachment or its background guard with a local muted stream."""
 
 import argparse
 from collections import Counter
@@ -8,6 +8,7 @@ from ctypes import wintypes
 import hashlib
 import http.server
 import json
+import os
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -15,7 +16,9 @@ import threading
 import time
 
 import smoke
+from isolated_checks import check_desktop
 from lifecycle import require
+from wheel_live import IsolatedWheel
 
 
 VIDEO = b"""<!doctype html><title>Floating video</title>
@@ -85,9 +88,17 @@ class Fixture(http.server.BaseHTTPRequestHandler):
 
 
 class AutoFloat(smoke.Smoke):
+    def __init__(self, args, profile, server, isolated):
+        super().__init__(args, profile, server)
+        self.isolated = isolated
+        if isolated:
+            self.native = isolated.native()
+
     def launch(self):
         self.start(restore=False)
         (self.main,) = self.wait("one Astra frame", lambda: self.window_count(1))
+        if self.isolated:
+            self.isolated.window_thread(self.browser, self.main)
         self.blank_tab(self.main)
 
     def close(self):
@@ -154,6 +165,12 @@ class AutoFloat(smoke.Smoke):
             f"Astra to be foreground {phase}{detail}", lambda: get() == self.main
         )
 
+    def require_background(self):
+        self.browser.require_owned(self.main)
+        self.isolated.window_thread(self.browser, self.main)
+        get = smoke.bind(self.isolated.user, "GetForegroundWindow", wintypes.HWND)
+        require(get() != self.main, "The isolated Astra frame became foreground")
+
     def exercise(self, enabled, result):
         self.configure(enabled)
         self.launch()
@@ -174,6 +191,7 @@ class AutoFloat(smoke.Smoke):
                 return 0
             require(len({s[-4] for s in samples}) == 1, "Video document changed")
             newest = max(samples, key=lambda s: int(s[-3]))
+            result["video_document"] = newest[-4]
             result["ready_state"] = int(newest[-2])
             result["quality_total_frames"] = int(newest[-1])
             return int(newest[-3])
@@ -194,7 +212,10 @@ class AutoFloat(smoke.Smoke):
             "return to first tab",
             lambda: browser.state(main) == ("Setup \u2014 Astra", base + "prepare"),
         )
-        self.foreground("before starting video playback")
+        if self.isolated:
+            self.require_background()
+        else:
+            self.foreground("before starting video playback")
         browser.navigate(main, playing[1])
         self.wait(
             "muted playback", lambda: browser.state(main) == playing and latest() >= 3
@@ -203,11 +224,15 @@ class AutoFloat(smoke.Smoke):
             browser.frames() == [main] and not self.topmost(main),
             "Unexpected initial window",
         )
-        self.foreground("before switching away from the playing tab")
+        if self.isolated:
+            self.require_background()
+        else:
+            self.foreground("before switching away from the playing tab")
         result["frame_before_switch"] = latest()
         browser.key(main, 9, smoke.VK_CONTROL)  # Ctrl+Tab
         self.wait("Ctrl+Tab destination", lambda: browser.state(main) == destination)
-        if enabled:
+        expect_float = enabled and not self.isolated
+        if expect_float:
             frames = self.wait("two Astra frames", lambda: self.window_count(2))
             (floating,) = (f for f in frames if f != main)
             self.wait(
@@ -223,26 +248,44 @@ class AutoFloat(smoke.Smoke):
                 self.args.out / "floating.png"
             )
         else:
+            reason = "the background guard" if self.isolated else "the disabled setting"
             until = time.monotonic() + 2.05
             while time.monotonic() < until:
                 require(
-                    browser.frames() == [main], "Disabled setting still opened a window"
+                    browser.frames() == [main] and not self.topmost(main),
+                    f"Astra floated the video despite {reason}",
                 )
                 time.sleep(0.05)
         require(
             browser.state(main) == destination and not self.topmost(main),
             "Destination window changed",
         )
+        if self.isolated:
+            self.require_background()
+            baseline = latest()
+            decoded = result["quality_total_frames"]
+            browser.key(main, ord("1"), smoke.VK_CONTROL)
+            self.wait(
+                "the original video document to resume rendering",
+                lambda: browser.state(main) == playing
+                and latest() >= baseline + 3
+                and result["quality_total_frames"] >= decoded + 3,
+            )
+            result["frame_after_return"] = latest()
+            self.require_background()
         result["windows"] = len(browser.frames())
         require(
-            result["windows"] == (2 if enabled else 1), "Unexpected final window count"
+            result["windows"] == (2 if expect_float else 1), "Unexpected final window count"
         )
         with self.server.lock:
             result["video_requests"] = self.server.ready[f"/{case}/video"]
         require(result["video_requests"] == 1, "Video page was requested again")
         self.close()
+        description = (
+            "background guard and resumed playback" if self.isolated else "foreground auto-float"
+        )
         self.passed(
-            f"auto_float_video={enabled}, {result['windows']} window(s), one video request"
+            f"{description}, auto_float_video={enabled}, {result['windows']} window(s), one video request"
         )
 
 
@@ -261,6 +304,11 @@ def main():
         "status": "failed",
     }
     try:
+        isolated = None
+        if "ASTRA_DIAGNOSTIC_DESKTOP" in os.environ:
+            check_desktop()
+            isolated = IsolatedWheel()
+        report["evidence_scope"] = "background_guard" if isolated else "foreground_auto_float"
         with (
             tempfile.TemporaryDirectory(
                 prefix="astra-float-", ignore_cleanup_errors=True
@@ -273,7 +321,7 @@ def main():
                 target=server.serve_forever, args=(0.05,), daemon=True
             )
             worker.start()
-            test = AutoFloat(args, Path(temp) / "profile", server)
+            test = AutoFloat(args, Path(temp) / "profile", server, isolated)
             try:
                 test.launch()
                 test.close()
