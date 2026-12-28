@@ -4,6 +4,7 @@
 mod actions;
 mod auto_float;
 mod browser;
+mod cli_info;
 mod closing;
 mod dislikes;
 mod emotes;
@@ -46,7 +47,7 @@ use engine::{media, Environment, Event, View};
 use frame::Frame;
 use model::{navigation, Action, State};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     ptr::null_mut,
@@ -130,7 +131,12 @@ impl Args {
                     ));
                 }
                 _ if navigation::allowed(&s) => a.urls.push(s.to_string()),
-                _ => return Err("Expected an HTTP(S) address or launch option.".into()),
+                _ => {
+                    return Err(
+                        "Expected an HTTP(S) address or launch option. Run astra.exe --help for supported options."
+                            .into(),
+                    );
+                }
             }
         }
         if a.memory_saver {
@@ -202,6 +208,7 @@ enum Msg {
     UnloadChecked(Box<unload::Check>, bool, Option<i32>),
     NoticeDismiss(u64),
     NoticeDone(u64, bool),
+    ProbeReady(u64, u64),
     Probe(u64, u64, Option<media::Snapshot>, bool),
     Slept(u64, u64, bool),
     Exec(Box<dyn FnOnce()>),
@@ -213,8 +220,15 @@ enum Msg {
     Checked(u64, u64, bool, Option<i32>),
     Thumbnail(u64, u64, u64, Option<Vec<u8>>),
 }
-thread_local! {static QUEUE:RefCell<VecDeque<Msg>>=const {RefCell::new(VecDeque::new())};}
+const MESSAGE_BATCH: usize = 128;
+thread_local! {
+    static QUEUE: RefCell<VecDeque<Msg>> = const { RefCell::new(VecDeque::new()) };
+    static QUEUE_CLOSED: Cell<bool> = const { Cell::new(false) };
+}
 fn queue(msg: Msg) {
+    if QUEUE_CLOSED.get() {
+        return;
+    }
     let wake = QUEUE.with(|q| enqueue(&mut q.borrow_mut(), msg));
     if wake {
         unsafe {
@@ -235,6 +249,7 @@ fn enqueue(messages: &mut VecDeque<Msg>, msg: Msg) -> bool {
                 | Event::Icon(..)
                 | Event::Status(..)
                 | Event::NavigationBlocked(..)
+                | Event::DownloadStarted(..)
                 | Event::DownloadWarning(..)
         ) {
             let kind = std::mem::discriminant(event);
@@ -276,7 +291,7 @@ struct Capture {
     id: u64,
     timer: usize,
     started: Instant,
-    lease: Rc<()>,
+    lease: Rc<ICoreWebView2>,
 }
 
 impl Drop for Capture {
@@ -294,6 +309,7 @@ struct Live {
     parent: HWND,
     hidden: Option<Instant>,
     suspended_at: Option<Instant>,
+    suspended_manually: bool,
     page_appearance: Option<page_theme::Override>,
     navigation_count: u8,
     inspecting: bool,
@@ -340,6 +356,7 @@ struct App {
     gpu_report: Option<resources::GpuReport>,
     dirty: bool,
     modifiers: [bool; 3],
+    video_handoff: Option<unload::Handoff>,
     last_sweep: Instant,
     pressure: model::lifecycle::Pressure,
     trend: metrics::trend::Trend,
@@ -349,9 +366,8 @@ struct App {
     last_notice: Option<Instant>,
 }
 impl App {
-    fn new(a: Args) -> Result<Self, String> {
+    fn new(a: Args, profile: profiles::Profile) -> Result<Self, String> {
         let restart_options = runtime_restart::Options::for_startup(&a);
-        let profile = profiles::open(a.root, &a.profile, a.private)?;
         let (store, mut state, unclean) = if a.private {
             (None, State::default(), false)
         } else {
@@ -379,9 +395,20 @@ impl App {
         }
         let lazy = a.lazy || state.settings.lean_streaming;
         let mut eager = VecDeque::new();
-        if !a.urls.is_empty() || state.session.windows.is_empty() {
+        let wid = if !a.urls.is_empty() || state.session.windows.is_empty() {
             let mut urls = a.urls.into_iter();
-            let wid = state.session.new_window(urls.next().unwrap_or_default());
+            let first_url = urls.next().unwrap_or_default();
+            let existing = if a.player {
+                streaming::existing_lightweight_tab(&state.session, &first_url)
+            } else {
+                None
+            };
+            let wid = if let Some((wid, id)) = existing {
+                state.session.select(id);
+                wid
+            } else {
+                state.session.new_window(first_url)
+            };
             if !lazy {
                 if let Some(tab) = state
                     .session
@@ -398,8 +425,10 @@ impl App {
                     eager.push_back(id);
                 }
             }
-        }
-        let wid = state.session.windows[0].id;
+            wid
+        } else {
+            state.session.windows[0].id
+        };
         let extensions = state.settings.extensions && !a.private;
         let mut app = Self {
             live: HashMap::new(),
@@ -431,6 +460,7 @@ impl App {
             gpu_report: None,
             dirty: true,
             modifiers: [false; 3],
+            video_handoff: None,
             last_sweep: Instant::now(),
             pressure: Default::default(),
             trend: Default::default(),
@@ -441,9 +471,44 @@ impl App {
             last_notice: None,
         };
         // Honor Windows pressure even before the first periodic sweep.
-        let (_, load) = metrics::memory(None);
+        let load = metrics::system_pressure_percent();
         app.pressure = model::lifecycle::Pressure::from_usage(&app.state.settings, 0, load);
+        // Publish paused background tabs in the first native frame snapshot.
+        // App::sync will still reconcile visible panes and explicit loads.
+        for window in &mut app.state.session.windows {
+            for tab in &mut window.tabs {
+                if !tab.url.is_empty() && tab.id != window.active && Some(tab.id) != window.split {
+                    tab.sleeping = true;
+                    tab.discarded = true;
+                }
+            }
+        }
         app.cache_policy();
+        // Show secondary frames without activating them, then show the saved
+        // primary window or the window opened for a command-line URL.
+        for window in app
+            .state
+            .session
+            .windows
+            .iter()
+            .filter(|window| window.id != wid)
+            .chain(app.state.session.window(wid))
+        {
+            let show = if window.id == wid {
+                SW_SHOW
+            } else {
+                SW_SHOWNOACTIVATE
+            };
+            let frame = Frame::new(
+                window,
+                &app.state.settings,
+                app.profile.private,
+                app.size,
+                show,
+                app.no_address_menu_clipboard,
+            )?;
+            app.frames.insert(window.id, frame);
+        }
         app.sync()?;
         if first {
             queue(Msg::Welcome(wid))
@@ -498,16 +563,21 @@ impl App {
             self.modifiers[i] = down;
             return false;
         }
-        if !down {
-            return false;
-        }
         let [ctrl, shift, alt] = std::array::from_fn(|i| {
             self.modifiers[i] || unsafe { GetKeyState(keys[i] as i32) } < 0
         });
-        if msg.hwnd == f.edit && frame::keyboard::address_owns_key(msg, ctrl, alt) {
+        if (msg.hwnd == f.edit && frame::keyboard::address_owns_key(msg, ctrl, alt)) || !down {
             return false;
         }
-        if !ctrl
+        let action = model::shortcuts::lookup(vk, ctrl, shift, alt, &self.state.settings);
+        // Keep local dismissal for unmodified Escape. Other assigned chords
+        // must reach the browser command before the address and chrome handle them.
+        let local_navigation = action.is_none()
+            || (action == Some(Action::Escape)
+                && vk == u32::from(VK_ESCAPE)
+                && !(ctrl || shift || alt));
+        if local_navigation
+            && !ctrl
             && !alt
             && vk != u32::from(VK_F6)
             && (msg.hwnd == f.hwnd || (vk == u32::from(VK_TAB) && !self.popup.is_visible()))
@@ -521,7 +591,7 @@ impl App {
                 }
             }
         }
-        if msg.hwnd == f.edit {
+        if local_navigation && msg.hwnd == f.edit {
             if ctrl && !alt && !shift && vk == 0x41 {
                 f.focus_address();
                 return true;
@@ -549,7 +619,7 @@ impl App {
                 _ => {}
             }
         }
-        if let Some(action) = model::shortcuts::lookup(vk, ctrl, shift, alt, &self.state.settings) {
+        if let Some(action) = action {
             if (msg.lParam & (1 << 30)) == 0
                 || matches!(
                     action,
@@ -612,6 +682,7 @@ impl App {
                 for frame in self.frames.values() {
                     frame.refresh_preview();
                 }
+                self.pump_video_handoff();
                 self.pump_reclaim();
                 if let Err(e) = self.check_timeout() {
                     dialog::info(null_mut(), "Close pages", &e);
@@ -641,7 +712,7 @@ impl App {
                     DispatchMessageW(&m);
                 }
             }
-            for _ in 0..128 {
+            for _ in 0..MESSAGE_BATCH {
                 if !self.running {
                     break;
                 }
@@ -652,7 +723,16 @@ impl App {
                     dialog::info(null_mut(), "Astra", &e)
                 }
             }
-            if QUEUE.with(|q| !q.borrow().is_empty()) {
+            let has_more = QUEUE.with(|queue| {
+                let mut messages = queue.borrow_mut();
+                // A modal window can allow the queue to grow well beyond a
+                // normal dispatch batch. Release the burst buffer once idle.
+                if messages.is_empty() && messages.capacity() > 4 * MESSAGE_BATCH {
+                    *messages = VecDeque::new();
+                }
+                !messages.is_empty()
+            });
+            if has_more {
                 unsafe {
                     PostThreadMessageW(GetCurrentThreadId(), WM_APP + 31, 0, 0);
                 }
@@ -667,12 +747,16 @@ impl App {
         }
         self.popup.hide();
         self.banner.take();
+        self.capture_pending = None;
         self.live.clear();
         self.frames.clear();
         Ok(())
     }
 }
 fn main() {
+    if let Some(status) = cli_info::command() {
+        std::process::exit(status);
+    }
     if let Some(status) = actions::update_check_command() {
         std::process::exit(status);
     }
@@ -693,6 +777,7 @@ fn main() {
         if OleInitialize(null_mut()) < 0 {
             return;
         }
+        let mut private_profile = None;
         let result = (|| {
             windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(windows::core::w!(
                 "io.github.fahadarfin.astrabrowser"
@@ -706,14 +791,21 @@ fn main() {
                 return webrust2::direct().map(|()| None);
             }
             frame::register()?;
-            let mut app = App::new(Args::parse()?)?;
+            let args = Args::parse()?;
+            let profile = profiles::open(args.root.clone(), &args.profile, args.private)?;
+            if profile.private {
+                private_profile = Some(profile.clone());
+            }
+            let mut app = App::new(args, profile)?;
             app.run()?;
             Ok(app.restart.take())
         })();
-        QUEUE.with(|q| {
-            let _ = std::mem::take(&mut *q.borrow_mut());
-        });
+        // Queued WebView2 completions can still own a controller or environment.
+        // Release them outside the RefCell borrow and discard callbacks during COM teardown.
+        QUEUE_CLOSED.set(true);
+        drop(QUEUE.with(|q| std::mem::take(&mut *q.borrow_mut())));
         OleUninitialize();
+        drop(private_profile);
         let result = result.and_then(|restart| restart.map_or(Ok(()), |restart| restart.launch()));
         if let Err(error) = result {
             dialog::info(null_mut(), "Astra Browser", &error);

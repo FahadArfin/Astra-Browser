@@ -199,7 +199,8 @@ def texture_evidence(message, markers, selections=None, native_formats=None):
                         native_formats.append(native)
 
 
-def measure(job, port, wire, events, counters, result, *, report_track_color=False):
+def measure(job, port, wire, events, counters, result, *, report_track_color=False,
+            sample_observer=None):
     wire.send('{"id":1,"method":"Media.enable"}')
     deadline = time.monotonic() + 15
     enabled = False
@@ -223,6 +224,8 @@ def measure(job, port, wire, events, counters, result, *, report_track_color=Fal
                 begin = event
                 cpu_start = job.cpu_seconds()
                 first_sample = next_sample = time.monotonic()
+            if sample_observer is not None and event["event"] == "seeked":
+                result["fixture_user_agent"] = event.get("user_agent")
             if event["event"] == "foreground":
                 end = event
                 cpu_end = job.cpu_seconds()
@@ -244,6 +247,8 @@ def measure(job, port, wire, events, counters, result, *, report_track_color=Fal
                         "id": COLOR_PROBE_IDS[len(result["samples"]) // 2], "method": "Runtime.evaluate",
                         "params": {"expression": PLAYBACK_COLOR_PROBE, "returnByValue": True},
                     }))
+            if sample_observer is not None:
+                sample_observer(job, counters, selected)
             result["samples"].append({"seconds_after_begin": seconds, **selected})
             next_sample = time.monotonic() + 1
         try:
@@ -290,6 +295,9 @@ def measure(job, port, wire, events, counters, result, *, report_track_color=Fal
     result["size"] = [end["width"], end["height"]]
     result["visible"] = begin["visibility"] == end["visibility"] == "visible"
     result["frame_intervals"] = len(end["intervals_ms"])
+    if sample_observer is not None:
+        gaps = sorted(end["intervals_ms"])
+        result["presentation_interval_p95_ms"] = gaps[int((len(gaps) - 1) * .95)] if gaps else None
 
 
 def video_engine_activity(samples, counter):
@@ -337,7 +345,8 @@ def evidence(result):
     result["passed"] = all(checks.values())
 
 
-def diagnose(job, port, url, events, result, *, report_track_color=False):
+def diagnose(job, port, url, events, result, *, report_track_color=False,
+             sample_observer=None):
     from websockets.sync.client import connect
 
     if not wait_for(lambda: job.api.loopback_listener_owned(port, job.pids()), 10):
@@ -355,12 +364,12 @@ def diagnose(job, port, url, events, result, *, report_track_color=False):
             require_owned(job, port)
             with WindowsMetrics() as counters:
                 measure(job, port, wire, events, counters, result,
-                        report_track_color=report_track_color)
+                        report_track_color=report_track_color, sample_observer=sample_observer)
     evidence(result)
 
 
 def trial(api, browser, clip, result, *, report_track_color=False, document=None,
-          prepare_window=None, sample_display=None):
+          prepare_window=None, sample_display=None, sample_observer=None):
     with tempfile.TemporaryDirectory(prefix="astra-decoder-") as profile:
         with playback.fixture(clip, "autoplay", document=document) as (url, events):
             port = debug_port()
@@ -375,7 +384,7 @@ def trial(api, browser, clip, result, *, report_track_color=False, document=None
                     if prepare_window is not None:
                         prepare_window(job)
                     diagnose(job, port, url, events, result,
-                             report_track_color=report_track_color)
+                             report_track_color=report_track_color, sample_observer=sample_observer)
                     if sample_display is not None:
                         # The fixture continues playing after the measured interval.
                         result["desktop_sample"] = sample_display(job)

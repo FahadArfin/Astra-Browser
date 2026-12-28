@@ -54,6 +54,8 @@ SELECT_TITLE = "Import from Edge or Chrome · 2 of 3"
 REVIEW_TITLE = "Import from Edge or Chrome · 3 of 3"
 FILE_TITLE = "Select the companion JSON export"
 REPORT_TITLE = "Import report"
+SIGN_IN_NOTICE = "Your Edge or Chrome sign-ins stay in their original profile."
+OPEN_NOTICE = "Opening imported pages sends the usual requests to those sites."
 WORKSPACE_PREFIX = "astra-wizard-"
 
 
@@ -316,6 +318,11 @@ class WizardBrowser(Browser):
         self.wait(f"category {identifier} to toggle",
                   lambda: self.send(child, BM_GETCHECK, 0, buffer) == int(not initially_checked))
 
+    def require_task_text(self, dialog, expected):
+        if not any(expected in self.edit_text(child) for child in self.owned_windows(dialog)
+                   if self.class_of(child).lower() in ("static", "syslink")):
+            raise SmokeFailure("The wizard omitted the migration disclosure")
+
     def verify_report(self, expected_lines, private_values):
         self.click_task(self.dialog(REPORT_TITLE), TRANSFER_DETAILS)
         details = self.dialog("Astra transfer report")
@@ -328,7 +335,7 @@ class WizardBrowser(Browser):
         self.post(self.control(details, IDOK), BM_CLICK)
         self.click_task(self.dialog(REPORT_TITLE), IDOK)
 
-    def commit_selection(self, data, *, opt_in):
+    def commit_selection(self, data, *, opt_in, server):
         select = self.dialog(SELECT_TITLE)
         self.click_checkbox(select, HISTORY)
         if not opt_in:
@@ -345,7 +352,12 @@ class WizardBrowser(Browser):
             if opt_in:
                 self.click_checkbox(select, identifier, initially_checked=False)
         self.post(self.control(select, IDOK), BM_CLICK)
-        self.click_task(self.dialog(REVIEW_TITLE), COMMIT)
+        review = self.dialog(REVIEW_TITLE)
+        if opt_in:
+            self.require_task_text(review, SIGN_IN_NOTICE)
+            self.require_task_text(review, OPEN_NOTICE)
+            assert_equal(server.counts(), {}, "Imported pages requested before consent")
+        self.click_task(review, COMMIT)
         self.verify_report(
             [
                 f"Tabs · {TABS if opt_in else 0} transferred · 0 duplicates · 0 unsupported · "
@@ -454,18 +466,36 @@ def verify_import(rows, checkpoint, data):
         raise SmokeFailure("The import did not create a rollback checkpoint")
 
 
+def source_snapshot(path):
+    stat = path.stat()
+    return (stat.st_dev, stat.st_ino, stat.st_mtime_ns, hashlib.sha256(path.read_bytes()).digest())
+
+
+def verify_process_logs(paths, private_values):
+    markers = [value.encode(encoding) for value in private_values
+               for encoding in ("utf-8", "utf-16-le")]
+    for path in paths:
+        output = path.read_bytes()
+        if any(marker in output for marker in markers):
+            raise SmokeFailure("Astra process output contained private import data")
+
+
 def run(exe, out, timeout, observe):
     with disposable_workspace() as workspace, run_server() as server:
         write_to = workspace / "companion-export.json"
         malformed = workspace / "invalid.json"
         data = fixture(server)
         write_to.write_text(json.dumps(data), encoding="utf-8")
-        malformed.write_text('{"version":1,', encoding="utf-8")
+        rejected_label = "Synthetic rejected export privacy marker"
+        malformed.write_text(f'{{"profileName":{json.dumps(rejected_label)},"version":',
+                             encoding="utf-8")
+        sources = {path: source_snapshot(path) for path in (write_to, malformed)}
         profile = workspace / "data"
         database = profile / "profiles" / "Default" / "session.sqlite3"
         browser = WizardBrowser(exe, profile, out, server.server_port, timeout)
         try:
             welcome = browser.dialog("Astra setup")
+            browser.require_task_text(welcome, SIGN_IN_NOTICE)
             before, no_checkpoint = browser.wait("the baseline profile to save", lambda: read_session(database))
             assert_equal(no_checkpoint, None, "Initial import checkpoint")
             original = migration_preferences(before)
@@ -496,7 +526,7 @@ def run(exe, out, timeout, observe):
             assert_equal(layout(unchanged), layout(before), "Profile after the rejected export")
             assert_equal(migration_preferences(unchanged), original, "Preferences after rejected export")
             browser.choose_export(write_to)
-            browser.commit_selection(data, opt_in=True)
+            browser.commit_selection(data, opt_in=True, server=server)
             active_path = f"/imported/{ACTIVE}"
             browser.wait("the selected imported tab to reach the loopback page",
                          lambda: server.counts().get(active_path))
@@ -548,7 +578,7 @@ def run(exe, out, timeout, observe):
             browser.wait("the original browser frame after rollback", lambda: len(browser.frames()) == 1)
             browser.open_import_from_menu()
             browser.choose_export(write_to)
-            browser.commit_selection(data, opt_in=False)
+            browser.commit_selection(data, opt_in=False, server=server)
             declined, _ = browser.wait("the second import checkpoint", lambda: _imported_session(database))
             assert_equal([item["title"] for key, item in declined.items() if key[0] == 10],
                          ["First bookmark"], "Bookmark after declining preference changes")
@@ -566,7 +596,20 @@ def run(exe, out, timeout, observe):
                 name: {stage: preferences[name] for stage, preferences in preferences_by_stage.items()}
                 for name in original
             }
+            browser.menu_command("x")
+            assert_equal(browser.process.wait(timeout=timeout), 0, "Clean final exit")
+            for path, expected in sources.items():
+                assert_equal(source_snapshot(path), expected, "Original synthetic export file")
+            tabs = data["windows"][0]["tabs"]
+            verify_process_logs(
+                (out / "process.log", restart_out / "process.log"),
+                [rejected_label, data["profileName"], data["homePage"], "First bookmark",
+                 "Skipped history", "Fixture extension",
+                 *(tab[field] for tab in tabs for field in ("title", "url"))],
+            )
             return {"tabs": TABS, "requests_by_path": requests, "observation_seconds": observe,
+                    "sign_in_disclosure_verified": True, "pre_commit_import_requests": 0,
+                    "source_export_files_unchanged": True, "process_output_privacy_checked": True,
                     "restart_requests": {active_path: restarted[active_path] - requests[active_path]},
                     **preference_results,
                     "first_run_back_verified": True, "restart_layout_verified": True,

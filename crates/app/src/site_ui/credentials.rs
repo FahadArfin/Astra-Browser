@@ -15,6 +15,7 @@ pub(super) const TITLE: &str = "Password storage and Windows Credential Manager"
 const PROFILE_TITLE: &str = "Passwords and autofill";
 const STATUS_TITLE: &str = "Built-in password and autofill status";
 const REMOVE_TITLE: &str = "Remove saved WebView2 passwords";
+pub(crate) const SAVING_TITLE: &str = "WebView2 password saving";
 const EXISTING_PASSWORDS: &str =
     "WebView2 can still autofill previously saved passwords when password autosave is off.";
 
@@ -23,6 +24,7 @@ pub(crate) enum PasswordManagerAction {
     OpenExtension,
     Extensions,
     ClearSavedPasswords,
+    SetPasswordSaving(bool),
 }
 
 fn profile_status(state: Option<BrowserAutofill>) -> &'static str {
@@ -39,7 +41,7 @@ fn profile_status(state: Option<BrowserAutofill>) -> &'static str {
         Some(BrowserAutofill {
             password_autosave: true,
             ..
-        }) => "Warning. WebView2 password autosave is on. General autofill is off.",
+        }) => "WebView2 password autosave is on. General autofill is off.",
         Some(_) => "Warning. General autofill is on. WebView2 password autosave is off.",
     }
 }
@@ -54,11 +56,11 @@ fn prompt(state: Option<BrowserAutofill>) -> String {
     )
 }
 
-/// A profile name is present only for a regular Astra profile.
+/// Only regular profiles expose password saving and removal.
 pub(crate) fn show_profile(
     hwnd: HWND,
     core: Option<&ICoreWebView2>,
-    profile_name: Option<&str>,
+    profile: Option<(&str, bool)>,
 ) -> Option<PasswordManagerAction> {
     let mut actions = vec![
         "View built-in password and autofill status".into(),
@@ -66,8 +68,10 @@ pub(crate) fn show_profile(
         "Open Extensions to review a password manager…".into(),
         "Open Windows Credential Manager…".into(),
     ];
-    if profile_name.is_some() {
+    if let Some((_, saving)) = profile {
         actions.push(format!("{REMOVE_TITLE}…"));
+        let change = if saving { "Turn off" } else { "Turn on" };
+        actions.push(format!("{change} WebView2 password saving…"));
     }
     loop {
         match pick(hwnd, PROFILE_TITLE, &actions) {
@@ -81,14 +85,36 @@ pub(crate) fn show_profile(
                 }
             }
             Some(4) => {
-                let confirmed = profile_name
-                    .is_some_and(|name| confirm(hwnd, REMOVE_TITLE, &remove_prompt(name)));
+                let confirmed = profile
+                    .is_some_and(|(name, _)| confirm(hwnd, REMOVE_TITLE, &remove_prompt(name)));
                 if confirmed {
                     return Some(PasswordManagerAction::ClearSavedPasswords);
                 }
             }
+            Some(5) => {
+                if let Some((name, saving)) = profile {
+                    if confirm(hwnd, SAVING_TITLE, &saving_prompt(name, !saving)) {
+                        return Some(PasswordManagerAction::SetPasswordSaving(!saving));
+                    }
+                }
+            }
             _ => return None,
         }
+    }
+}
+
+fn saving_prompt(profile_name: &str, enabled: bool) -> String {
+    if enabled {
+        format!(
+            "Turn on WebView2 password saving for the Astra profile {profile_name}? This applies \
+             to every website in this profile. WebView2 can offer to save passwords after sign-in \
+             and autofill saved passwords on matching sites."
+        )
+    } else {
+        format!(
+            "Turn off WebView2 password saving for the Astra profile {profile_name}? WebView2 \
+             stops offering to save new passwords. {EXISTING_PASSWORDS}"
+        )
     }
 }
 
@@ -173,14 +199,31 @@ mod tests {
     }
 
     #[test]
-    fn unexpected_runtime_preferences_get_a_warning() {
-        for (password_autosave, general_autofill) in [(true, false), (false, true), (true, true)] {
-            let message = prompt(Some(BrowserAutofill {
+    fn password_saving_is_independent_of_general_autofill() {
+        let state = |password_autosave, general_autofill| {
+            Some(BrowserAutofill {
                 password_autosave,
                 general_autofill,
-            }));
-            assert!(message.contains("Warning"));
+            })
+        };
+        assert!(profile_status(state(true, false))
+            .contains("password autosave is on. General autofill is off."));
+        for saving in [true, false] {
+            assert!(profile_status(state(saving, true)).starts_with("Warning"));
         }
+    }
+
+    #[test]
+    fn saving_confirmation_explains_profile_scope_and_existing_passwords() {
+        let enable = saving_prompt("Work Profile", true);
+        assert!(enable
+            .starts_with("Turn on WebView2 password saving for the Astra profile Work Profile?"));
+        assert!(enable.contains("every website in this profile"));
+        assert!(enable.contains("offer to save passwords after sign-in"));
+        let disable = saving_prompt("Work Profile", false);
+        assert!(disable
+            .starts_with("Turn off WebView2 password saving for the Astra profile Work Profile?"));
+        assert!(disable.contains(EXISTING_PASSWORDS));
     }
 
     #[test]

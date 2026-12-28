@@ -158,7 +158,7 @@ pub(super) fn append_folder_identity(key: Option<&str>, installed_id: &str, out:
         "differs from the installed ID"
     };
     let _ = write!(out, "\nDeclared key ID  {id} · {result}");
-    out.push_str("\nThe comparison verifies the ID only. A manifest public key can be copied.");
+    out.push_str("\nVerify the installed files and publisher independently. A manifest public key can be copied.");
 }
 
 pub(super) fn append_folder_pages(manifest: &Manifest, folder: &Path, out: &mut String) {
@@ -186,7 +186,7 @@ pub(super) fn append_folder_pages(manifest: &Manifest, folder: &Path, out: &mut 
     if pages.iter().all(|(_, page)| page.is_none()) {
         return;
     }
-    out.push_str("\n\nPassword manager page files in the selected folder");
+    out.push_str("\n\nDeclared page files in the selected folder");
     for (label, path) in pages {
         if let Some(path) = path {
             let _ = write!(out, "\n{label} · {}", page_file_status(folder, path));

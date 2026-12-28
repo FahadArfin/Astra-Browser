@@ -1,7 +1,7 @@
-"""Verify disposable WebView2 password saving and Astra removal on the hosted Windows VM."""
+"""Verify Astra's password-saving consent, WebView2 Save, and removal on a hosted VM."""
 
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import ctypes
 from ctypes import wintypes as w
 import hashlib
@@ -15,16 +15,17 @@ import sys
 import threading
 from types import SimpleNamespace
 import time
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 from credential_storage_live import CredentialRun
+from features import IDOK, WM_COMMAND
 from hosted_credential_prompt import save_prompt
 from hosted_display import Preferences, hosted
 from keyboard_nav import GuiThreadInfo
 from msaa_live import require
-from origin_live import PASSWORD_OFF
+from origin_live import DC_HASDEFID, DM_GETDEFID, IDCANCEL, PASSWORD_OFF, PASSWORD_TOOLS
 from permissions_live import HostedPermissionInput
-from smoke import Native, SmokeFailure, WM_CLOSE, bind
+from smoke import SmokeFailure, bind
 from wheel_live import GA_ROOT, Input as PointerInput, MouseInput, WheelInput
 from wizard import disposable_workspace
 
@@ -32,7 +33,11 @@ from wizard import disposable_workspace
 USERNAME = "astra-fixture@example.invalid"
 PASSWORD = "Astra-Public-Test-Only-42"
 TITLE = "Astra synthetic credential form"
-SEED_WINDOW = "Astra credential seed fixture"
+SAVING_TITLE = "WebView2 password saving"
+PASSWORD_ON = "WebView2 password autosave is on. General autofill is off."
+SAVING_ENABLED = "WebView2 password saving is on for this Astra profile."
+SAVING_DISABLED = ("WebView2 password saving is off for this Astra profile. "
+                   "Previously saved passwords can still autofill until you remove them.")
 EVENTS = {"ready", "username-focused", "password-focused", "trusted-submit", "complete-shown",
           "untrusted", "insecure", "matched", "empty", "unexpected"}
 # The synthetic controls are positioned at these fractions of the renderer viewport.
@@ -142,7 +147,8 @@ class Request(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.headers.get("Host") != self.server.authority:
             return self.reply(403)
-        if self.path == "/login":
+        target = urlsplit(self.path)
+        if target.path == "/login" and re.fullmatch(r"visit=[1-9][0-9]*", target.query):
             self.reply(200, PAGE)
         elif self.path == "/complete":
             self.reply(200, COMPLETE)
@@ -276,22 +282,6 @@ def enter_field(fixture, keyboard, owner, hwnd, field, text):
     raise SmokeFailure(f"The fixture did not confirm trusted focus on the {field} field")
 
 
-def owned_seed_window(native, child):
-    matches = []
-
-    @native.enumerator
-    def visit(hwnd, _):
-        if native.pid(hwnd) == child.pid and native.visible(hwnd):
-            title = ctypes.create_unicode_buffer(128)
-            native.window_title(hwnd, title, len(title))
-            if title.value == SEED_WINDOW:
-                matches.append(hwnd)
-        return True
-
-    require(native.enum_windows(visit, 0) and len(matches) <= 1, "Invalid fixture window inventory")
-    return matches[0] if matches else None
-
-
 @contextmanager
 def broker_lifetime(pid):
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -306,76 +296,70 @@ def broker_lifetime(pid):
         close(handle)
 
 
-def seed(helper, data, out, fixture, keyboard, checks):
-    native = Native()
-    environment = dict(os.environ, ASTRA_CREDENTIAL_FIXTURE_ROOT=str(data))
-    log = out / "seed-host.log"
-    with log.open("wb") as stream:
-        child = subprocess.Popen([str(helper), "--data-dir", str(data), str(fixture.server_port)],
-                                 env=environment, stdin=subprocess.DEVNULL, stdout=stream,
-                                 stderr=subprocess.STDOUT)
-        try:
-            deadline = time.monotonic() + 24
-            ready = None
-            while time.monotonic() < deadline:
-                status = child.poll()
-                contents = log.read_text(encoding="utf-8")
-                stages = re.findall(r"(?m)^seed-stage ([a-z-]+)\s*$", contents)
-                stage = stages[-1] if stages else "host startup"
-                require(status is None, f"The credential seeding host exited with code {status} during {stage}.")
-                hwnd = owned_seed_window(native, child)
-                ready = re.search(r"(?m)^ready ([1-9][0-9]*)\s*$", contents)
-                if hwnd and ready and fixture.snapshot()["ready"] == 1:
-                    break
-                time.sleep(0.1)
-            else:
-                events = fixture.snapshot()
-                raise SmokeFailure(f"The seed form did not become ready at {stage}. Window visible: {bool(hwnd)}. "
-                                   f"Broker announced: {bool(ready)}. Ready events: {events['ready']}. "
-                                   f"Insecure events: {events['insecure']}.")
-            def require_seed_window(candidate):
-                require(candidate == owned_seed_window(native, child), "The fixture host window changed")
-
-            owner = SimpleNamespace(native=native, owns=lambda handle: native.pid(handle) == child.pid,
-                                    require_owned=require_seed_window)
-            enter_field(fixture, keyboard, owner, hwnd, "username", USERNAME)
-            enter_field(fixture, keyboard, owner, hwnd, "password", PASSWORD)
-            keyboard.click(owner, hwnd, "submit")
-            deadline = time.monotonic() + 6
-            while time.monotonic() < deadline:
-                events = fixture.snapshot()
-                require(not (events["rejected"] or events["untrusted"]), "The fixture rejected the sign-in event")
-                if events["trusted-submit"] == events["submitted"] == events["complete-shown"] == 1:
-                    break
-                time.sleep(0.1)
-            else:
-                raise SmokeFailure("The trusted synthetic sign-in or its success document was not observed")
-            checks["trusted_submit"] = "Native input submitted the exact synthetic login and displayed the success page."
-            broker_pid = int(ready[1])
-            with broker_lifetime(broker_pid) as broker_closed:
-                require(save_prompt(hwnd, child.pid, broker_pid) == "save invoked",
-                        "WebView2 did not accept the save action")
-                # Keep the controller alive after Invoke and close its owned host normally.
-                time.sleep(0.8)
-                require(native.pid(hwnd) == child.pid and native.post_message(hwnd, WM_CLOSE, 0, 0),
-                        "Could not close the credential seeding host")
-                require(child.wait(timeout=8) == 0, "The credential seeding host failed to exit cleanly")
-                require(broker_closed(), "The seeding WebView2 broker stayed alive before restart")
-        finally:
-            if child.poll() is None:
-                child.kill()
-                child.wait(timeout=5)
-
-
 class HostedRun(CredentialRun):
     profile_name = "Default"
+    form_visits = 0
 
-    def autofill(self, keyboard, expected):
+    def set_password_saving(self, *, enabled, accept=True):
+        verb = "Turn on" if enabled else "Turn off"
+        before = self.browser.state(self.frame), self.tab_count()
+        self.select_row(self.open_password_tools(), f"{verb} WebView2 password saving…")
+        prompt = self.dialog(SAVING_TITLE)
+        text = self.detail(prompt)
+        scope = "every website in this profile" if enabled else "previously saved passwords"
+        require(text.startswith(f"{verb} WebView2 password saving for the Astra profile {self.profile_name}?")
+                and scope in text, "The consent confirmation omitted the profile or effect")
+        require(self.scalar(prompt, DM_GETDEFID) == ((DC_HASDEFID << 16) | IDCANCEL),
+                "The password saving confirmation does not default to No")
+        self.browser.post(prompt, WM_COMMAND, IDOK if accept else IDCANCEL)
+        self.wait("the password saving confirmation to close", lambda: prompt not in self.windows())
+        if accept:
+            result = self.dialog(SAVING_TITLE)
+            require(self.detail(result) == (SAVING_ENABLED if enabled else SAVING_DISABLED),
+                    "Astra did not confirm the WebView2 password-saving change")
+            self.close_dialog(result)
+        else:
+            self.close_dialog(self.dialog(PASSWORD_TOOLS))
+        require(self.browser.frames() == [self.frame]
+                and (self.browser.state(self.frame), self.tab_count()) == before,
+                "Changing password saving altered the current browsing context")
+
+    def open_form(self):
         before = self.fixture.snapshot()
-        self.browser.navigate(self.frame, self.fixture.login)
+        self.form_visits += 1
+        url = f"{self.fixture.login}?visit={self.form_visits}"
+        self.browser.navigate(self.frame, url)
         self.wait("the secure loopback credential form", lambda: (
             self.fixture.snapshot()["ready"] == before["ready"] + 1
-            and self.browser.state(self.frame) == (f"{TITLE} — Astra", self.fixture.login)))
+            and self.browser.state(self.frame) == (f"{TITLE} — Astra", url)))
+        return before
+
+    def hold_broker(self, handles):
+        expected = self.profile / "profiles" / "Default" / "WebView2"
+        pid = self.wait("the owned WebView2 broker for the disposable profile", lambda: self.webview_child(expected))
+        return pid, handles.enter_context(broker_lifetime(pid))
+
+    def save_synthetic_login(self, keyboard, broker_pid, checks):
+        enter_field(self.fixture, keyboard, self.browser, self.frame, "username", USERNAME)
+        enter_field(self.fixture, keyboard, self.browser, self.frame, "password", PASSWORD)
+        keyboard.click(self.browser, self.frame, "submit")
+
+        def completed():
+            events = self.fixture.snapshot()
+            require(not (events["rejected"] or events["untrusted"]), "The fixture rejected the sign-in event")
+            return (events["trusted-submit"] == events["submitted"] == events["complete-shown"] == 1
+                    and self.browser.state(self.frame) == (
+                        "Synthetic sign-in complete — Astra", f"http://{self.fixture.authority}/complete"))
+
+        self.wait("the exact trusted login and its successful navigation", completed)
+        checks["trusted_submit"] = "Native input submitted the exact synthetic login and displayed the success page."
+        require(save_prompt(self.frame, self.browser.process.pid, broker_pid) == "save invoked",
+                "WebView2 did not accept the save action")
+        # Keep the controller alive briefly after Invoke so WebView2 can commit the save.
+        time.sleep(0.8)
+
+    def autofill(self, keyboard, expected):
+        before = self.open_form()
         keyboard.click(self.browser, self.frame, "probe")
 
         def outcome():
@@ -406,16 +390,14 @@ def main():
     if root != Path.cwd().resolve() or root != Path(env["GITHUB_WORKSPACE"]).resolve(strict=True):
         raise SystemExit("Run credential verification from the trusted Actions checkout")
     exe = root / "candidate/astra.exe"
-    helper = root / "target/release/examples/credential_fixture.exe"
-    if any(path.resolve(strict=True) != path or not path.is_file() for path in (exe, helper)):
-        raise SystemExit("The exact candidate and the same-checkout fixture host are required")
-    if (digest(exe) != env["ASTRA_BUILD_SHA256"]
-            or digest(helper) != env.get("ASTRA_CREDENTIAL_FIXTURE_SHA256")):
-        raise SystemExit("The candidate or fixture host changed after verification")
+    if exe.resolve(strict=True) != exe or not exe.is_file():
+        raise SystemExit("The exact Astra candidate is required")
+    candidate_hash = digest(exe)
+    if candidate_hash != env["ASTRA_BUILD_SHA256"]:
+        raise SystemExit("The Astra candidate changed after verification")
     out = root / "out/desktop/credentials"
     out.mkdir(parents=True, exist_ok=False)
-    evidence = {"status": "failed", "sha256": digest(exe), "helper_sha256": digest(helper),
-                "commit": env["GITHUB_SHA"], "checks": {}}
+    evidence = {"status": "failed", "sha256": candidate_hash, "commit": env["GITHUB_SHA"], "checks": {}}
     checks = evidence["checks"]
     try:
         evidence["stage"] = "hosted input desktop"
@@ -424,25 +406,42 @@ def main():
         with disposable_workspace() as scratch, loopback() as fixture:
             data = scratch / "credential-profile"
             run = HostedRun(SimpleNamespace(exe=exe, out=out, timeout=10), fixture, data)
-            evidence["stage"] = "fresh Astra profile"
-            with run.start(label="initialize"):
-                pass
-            evidence["stage"] = "WebView2 synthetic save"
-            seed(helper, data, out, fixture, keyboard, checks)
-            checks["seed"] = "WebView2 Save invoked after one trusted loopback submission, then the seeding broker exited."
-            evidence["stage"] = "autofill after restart"
-            with run.start(label="before-removal"):
-                run.read_password_tools(PASSWORD_OFF)
-                run.autofill(keyboard, "matched")
-                checks["before_removal"] = "Both synthetic fields matched by autofill after a fresh Astra process start."
-                evidence["stage"] = "Astra password-only removal"
-                run.remove_passwords(accept=True)
-                checks["remove"] = "Astra reported WebView2 completion for the password-only clear."
+            with ExitStack() as broker_handles:
+                evidence["stage"] = "fresh Astra profile password-saving consent"
+                with run.start(label="save"):
+                    run.read_password_tools(PASSWORD_OFF)
+                    run.set_password_saving(enabled=True, accept=False)
+                    run.read_password_tools(PASSWORD_OFF)
+                    run.set_password_saving(enabled=True)
+                    run.read_password_tools(PASSWORD_ON)
+                    checks["consent"] = "The Start-page Tools flow defaulted to No, preserved Off when declined, and confirmed On when accepted."
+                    evidence["stage"] = "Astra synthetic sign-in and WebView2 Save prompt"
+                    run.open_form()
+                    broker, broker_closed = run.hold_broker(broker_handles)
+                    run.save_synthetic_login(keyboard, broker, checks)
+                    checks["save"] = "Invoked the native WebView2 Save prompt owned by the disposable Astra session."
+                require(broker_closed(), "The WebView2 broker stayed alive before the autofill restart")
+            with ExitStack() as broker_handles:
+                evidence["stage"] = "persisted saving consent and autofill after restart"
+                with run.start(label="before-removal"):
+                    run.read_password_tools(PASSWORD_ON)
+                    run.autofill(keyboard, "matched")
+                    _, broker_closed = run.hold_broker(broker_handles)
+                    checks["before_removal"] = "Astra kept saving On and autofilled both synthetic fields after a full restart."
+                    evidence["stage"] = "turn saving off from the live tab"
+                    run.set_password_saving(enabled=False)
+                    run.read_password_tools(PASSWORD_OFF)
+                    run.autofill(keyboard, "matched")
+                    checks["opt_out"] = "Astra confirmed saving Off while the existing synthetic login still autofilled."
+                    evidence["stage"] = "Astra password-only removal"
+                    run.remove_passwords(accept=True)
+                    checks["remove"] = "Astra reported WebView2 completion for the password-only clear."
+                require(broker_closed(), "The WebView2 broker stayed alive before the removal restart")
             evidence["stage"] = "autofill after removal and restart"
             with run.start(label="after-removal"):
                 run.read_password_tools(PASSWORD_OFF)
                 run.autofill(keyboard, "empty")
-                checks["after_removal"] = "Both fields remained empty after restart and the same trusted autofill probe."
+                checks["after_removal"] = "Astra kept saving Off, and both fields remained empty on the same trusted probe after restart."
             require(fixture.snapshot()["submitted"] == 1, "The probe unexpectedly submitted a login")
         evidence.update(status="passed", stage="complete")
     except (OSError, RuntimeError, SmokeFailure, ValueError, subprocess.SubprocessError) as error:

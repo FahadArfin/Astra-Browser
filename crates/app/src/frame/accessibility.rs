@@ -54,7 +54,11 @@ impl AddressEdit {
         for property in [PROPID_ACC_HELP, HelpText_Property_GUID] {
             address.set(
                 property,
-                w!("Enter a web address or search terms, then press Enter."),
+                w!(
+                    "Type a web address or search terms. By default, Enter submits the text \
+                    or opens the chosen suggestion, Up Arrow and Down Arrow choose a suggestion, \
+                    and Escape closes the suggestion list."
+                ),
             );
         }
         address.update_shortcut(settings, false);

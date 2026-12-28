@@ -23,7 +23,8 @@ use windows_sys::Win32::{
     System::{
         Performance::*,
         ProcessStatus::{
-            K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX, PROCESS_MEMORY_COUNTERS_EX2,
+            K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
+            PROCESS_MEMORY_COUNTERS_EX, PROCESS_MEMORY_COUNTERS_EX2,
         },
         SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
         Threading::{
@@ -167,6 +168,17 @@ impl Process {
         (!handle.is_null()).then(|| Self(handle))
     }
 
+    fn committed_bytes(&self) -> Option<u64> {
+        let bytes = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+        let mut counters = PROCESS_MEMORY_COUNTERS_EX {
+            cb: bytes,
+            ..Default::default()
+        };
+        let data = std::ptr::addr_of_mut!(counters).cast();
+        (unsafe { K32GetProcessMemoryInfo(self.0, data, bytes) } != 0)
+            .then_some(counters.PrivateUsage as u64)
+    }
+
     fn counters(&self) -> Option<PROCESS_MEMORY_COUNTERS_EX2> {
         // Older Windows builds support only the EX prefix. Preserve a sentinel
         // for private working set instead of treating the full working set as private.
@@ -211,15 +223,31 @@ impl Process {
     }
 }
 
-/// Total readable private commit in MiB and system physical memory load in %.
-/// The pressure monitor never starts GPU sampling or resets CPU baselines.
+/// Total readable private commit in MiB and the strongest system memory signal in %.
 pub fn memory(env: Option<&ICoreWebView2Environment>) -> (u64, u32) {
     let total = processes(env)
         .into_iter()
-        .filter_map(|(pid, listing)| listing.open(pid)?.counters())
-        .map(|c| c.PrivateUsage as u64)
-        .sum::<u64>();
-    (total / (1024 * 1024), system_memory_load())
+        .filter_map(|(pid, listing)| listing.open(pid)?.committed_bytes())
+        .fold(0u64, u64::saturating_add);
+    (total / (1024 * 1024), system_pressure_percent())
+}
+
+/// System commit can approach its limit while physical RAM is still available.
+pub(super) fn system_pressure_percent() -> u32 {
+    let physical = system_memory_load();
+    let bytes = size_of::<PERFORMANCE_INFORMATION>() as u32;
+    let mut info = PERFORMANCE_INFORMATION {
+        cb: bytes,
+        ..Default::default()
+    };
+    if unsafe { K32GetPerformanceInfo(&mut info, bytes) } == 0 || info.CommitLimit == 0 {
+        return physical;
+    }
+    // Both counters use pages. Compare the ratio directly and clamp before
+    // conversion in case the limit moves during sampling.
+    let commit = info.CommitTotal.min(info.CommitLimit) as u128;
+    let commit_percent = (commit * 100 / info.CommitLimit as u128) as u32;
+    physical.max(commit_percent)
 }
 
 fn system_memory_load() -> u32 {
@@ -260,6 +288,7 @@ impl Sample {
 /// network identities and lets the worker exit without blocking the UI.
 pub struct ProcessSampler {
     previous: HashMap<u32, Sample>,
+    current: HashMap<u32, Sample>,
     gpu: Option<GpuWorker>,
     network_table: network::Table,
 }
@@ -268,6 +297,7 @@ impl ProcessSampler {
     pub fn new() -> Self {
         Self {
             previous: HashMap::new(),
+            current: HashMap::new(),
             gpu: GpuWorker::start(),
             network_table: network::Table::default(),
         }
@@ -276,9 +306,15 @@ impl ProcessSampler {
     pub fn rows(&mut self, env: Option<&ICoreWebView2Environment>) -> Vec<Row> {
         let processes = processes(env);
         let mut result = Vec::with_capacity(processes.len());
-        let mut current = HashMap::with_capacity(processes.len());
+        let current = &mut self.current;
+        current.reserve(processes.len());
         let cores = unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) };
         for (pid, listing) in processes {
+            let process = listing.open(pid);
+            // An owned launch description only applies to the original process.
+            if listing.launched_at.is_some() && process.is_none() {
+                continue;
+            }
             let (role, detail) = listing.description;
             let mut row = Row {
                 pid,
@@ -286,7 +322,7 @@ impl ProcessSampler {
                 detail: detail.into(),
                 ..Row::default()
             };
-            if let Some(process) = listing.open(pid) {
+            if let Some(process) = process {
                 if let Some(c) = process.counters() {
                     row.memory_available = true;
                     row.working_set_bytes = c.WorkingSetSize as u64;
@@ -307,17 +343,20 @@ impl ProcessSampler {
             }
             result.push(row);
         }
-        roles::update(&current, &mut result);
+        roles::update(current, &mut result);
         if let Some(worker) = self.gpu.as_mut() {
-            worker.refresh(&current, &mut result);
+            worker.refresh(current, &mut result);
         }
         network::collect(
-            &mut current,
+            current,
             &self.previous,
             &mut result,
             &mut self.network_table,
         );
-        self.previous = current;
+        // Keep both buffers for the next refresh. Retain samples only for the
+        // immediately preceding refresh so exited PIDs cannot supply baselines.
+        std::mem::swap(&mut self.previous, &mut self.current);
+        self.current.clear();
         result
     }
 }

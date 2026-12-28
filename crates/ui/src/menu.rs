@@ -268,14 +268,22 @@ pub fn main_menu(
                 let player = model::player::local(address).is_some();
                 tools.when(
                     if player {
-                        "Return to full website\tCtrl+Shift+K"
+                        "Return to full website"
                     } else {
-                        "Lightweight player…\tCtrl+Shift+K"
+                        "Lightweight player…"
                     },
                     LightweightPlayer,
                     player || model::player::from_site(address).is_some(),
                 );
                 if player || model::player::from_site(address).is_some() {
+                    tools.when(
+                        "Move video to WebRust2 and unload tab…",
+                        MoveVideoToServo,
+                        !private
+                            && (player || model::player::focused_website(address).is_some())
+                            && w.split.is_none()
+                            && active.is_some_and(Tab::can_unload),
+                    );
                     tools.when(
                         "Unload this video tab…",
                         UnloadTab,
@@ -286,6 +294,11 @@ pub fn main_menu(
                 tools.when(
                     "WebRust2 · Ser&vo MSE (separate window)…",
                     WebRust2Mse,
+                    !private,
+                );
+                tools.when(
+                    "WebRust2 · Servo MSE in AppContainer (experimental)…",
+                    WebRust2MseSandboxed,
                     !private,
                 );
                 tools.when(
@@ -328,6 +341,7 @@ pub fn tab_menu(
     x: i32,
     y: i32,
     tab: &Tab,
+    tab_group: Option<&model::Group>,
     split: bool,
     preview: bool,
 ) -> Option<Action> {
@@ -355,6 +369,14 @@ pub fn tab_menu(
             menu.submenu("Tab &group", |group| {
                 group.item("&Add to a tab group…", Group);
                 group.when("&Remove from tab group", Ungroup, tab.group.is_some());
+                if let Some(tab_group) = tab_group {
+                    let label = if tab_group.collapsed {
+                        "&Expand group"
+                    } else {
+                        "&Collapse group"
+                    };
+                    group.item(label, ToggleGroup(tab_group.id));
+                }
             });
             menu.submenu("Tab memor&y", |memory| {
                 memory.toggle("&Keep tab awake", KeepAwake, tab.keep_awake);

@@ -344,6 +344,7 @@ pub fn edits(core: &ICoreWebView2, cb: impl FnOnce(bool, Option<i32>) + 'static)
 pub(super) fn install(
     core: &ICoreWebView2,
     id: u64,
+    private: bool,
     profile: Rc<crate::ProfilePreferences>,
     send: SendEvent,
 ) -> Result<()> {
@@ -377,7 +378,12 @@ pub(super) fn install(
         }
         options.SetIsBuiltInErrorPageEnabled(true)?;
         // Both preferences apply to the whole WebView2 profile.
-        options.SetIsPasswordAutosaveEnabled(false)?;
+        let password_saving = !private && profile.password_saving.get();
+        if password_saving {
+            crate::privacy::set_password_saving(&core.cast()?, true)?;
+        } else {
+            options.SetIsPasswordAutosaveEnabled(false)?;
+        }
         options.SetIsGeneralAutofillEnabled(false)?;
         // Fail closed before navigation, including in private controllers,
         // if a runtime or managed profile ignores either preference.
@@ -385,7 +391,7 @@ pub(super) fn install(
         let mut autofill = BOOL::from(true);
         options.IsPasswordAutosaveEnabled(&mut autosave)?;
         options.IsGeneralAutofillEnabled(&mut autofill)?;
-        if autosave.as_bool() || autofill.as_bool() {
+        if autosave.as_bool() != password_saving || autofill.as_bool() {
             return Err(windows::Win32::Foundation::E_ACCESSDENIED.into());
         }
         let mut token = 0;
@@ -425,6 +431,8 @@ pub(super) fn install(
             })),
             &mut token,
         )?;
+        // Bound notice dispatch even when the app queue drains between requests.
+        let last_unsafe_block = Cell::new(None::<std::time::Instant>);
         core.add_NavigationStarting(
             &NavigationStartingEventHandler::create(Box::new(move |sender, args| {
                 args.ok_or_else(|| windows::core::Error::from(E_POINTER))
@@ -434,10 +442,16 @@ pub(super) fn install(
                         let url = take_pwstr(uri);
                         if read.is_err() || !allowed(&url) {
                             args.SetCancel(true)?;
-                            navigation(Event::NavigationBlocked(
-                                id,
-                                NavigationBlock::UnsafeDestination,
-                            ));
+                            if last_unsafe_block
+                                .get()
+                                .is_none_or(|at| at.elapsed().as_secs() >= 1)
+                            {
+                                last_unsafe_block.set(Some(std::time::Instant::now()));
+                                navigation(Event::NavigationBlocked(
+                                    id,
+                                    NavigationBlock::UnsafeDestination,
+                                ));
+                            }
                         } else {
                             CERTIFICATE_ERRORS
                                 .with(|errors| errors.borrow_mut().remove(&certificate_key));
@@ -458,7 +472,15 @@ pub(super) fn install(
         core.add_LaunchingExternalUriScheme(
             &LaunchingExternalUriSchemeEventHandler::create(Box::new(move |sender, args| {
                 args.ok_or_else(|| windows::core::Error::from(E_POINTER))
-                    .and_then(|args| args.SetCancel(true))
+                    .and_then(|args| {
+                        args.SetCancel(true)?;
+                        let mut canceled = BOOL::default();
+                        args.Cancel(&mut canceled)?;
+                        if !canceled.as_bool() {
+                            return Err(windows::Win32::Foundation::E_ACCESSDENIED.into());
+                        }
+                        Ok(())
+                    })
                     .inspect_err(|_| {
                         if let Some(view) = sender {
                             let _ = view.Stop();
@@ -482,9 +504,24 @@ pub(super) fn install(
         let last_block = Cell::new(None::<std::time::Instant>);
         core.add_NewWindowRequested(
             &NewWindowRequestedEventHandler::create(Box::new(move |sender, args| {
-                let args = args.ok_or(E_POINTER)?;
-                // Suppress the unmanaged window even if reading the request fails.
-                args.SetHandled(true)?;
+                // Suppress the unmanaged window before reading or routing the request.
+                let args = args
+                    .ok_or_else(|| windows::core::Error::from(E_POINTER))
+                    .and_then(|args| {
+                        args.SetHandled(true)?;
+                        let mut handled = BOOL::default();
+                        args.Handled(&mut handled)?;
+                        if !handled.as_bool() {
+                            return Err(windows::Win32::Foundation::E_ACCESSDENIED.into());
+                        }
+                        Ok(args)
+                    })
+                    .inspect_err(|_| {
+                        if let Some(view) = sender.as_ref() {
+                            let _ = view.Stop();
+                        }
+                        send(Event::Failed(id));
+                    })?;
                 let mut gesture = BOOL::default();
                 args.IsUserInitiated(&mut gesture)?;
                 let mut uri = PWSTR::null();

@@ -36,6 +36,7 @@ use windows_sys::Win32::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Role {
+    BrowserBroker,
     Renderer,
     Gpu,
     Utility,
@@ -44,6 +45,7 @@ pub(super) enum Role {
 impl Role {
     pub(super) fn from_label(label: &str) -> Option<Self> {
         match label {
+            "Browser" => Some(Self::BrowserBroker),
             "Renderer" | "Extension renderer" => Some(Self::Renderer),
             "GPU" => Some(Self::Gpu),
             "Utility" | "Network service" => Some(Self::Utility),
@@ -53,6 +55,7 @@ impl Role {
 
     fn runtime_label(self) -> &'static str {
         match self {
+            Self::BrowserBroker => "Browser",
             Self::Renderer => "Renderer",
             Self::Gpu => "GPU",
             Self::Utility => "Utility",
@@ -61,6 +64,7 @@ impl Role {
 
     pub(super) fn unavailable(self) -> &'static str {
         match self {
+            Self::BrowserBroker => "Browser isolation observations unavailable.",
             Self::Renderer => "Renderer token information unavailable.",
             Self::Gpu => "GPU isolation observations unavailable.",
             Self::Utility => "Utility isolation observations unavailable.",
@@ -157,6 +161,11 @@ fn observation(process: &Process, role: Role) -> Option<String> {
             None => "incomplete because required observations were unavailable",
         };
         ("Renderer isolation check", check)
+    } else if role == Role::BrowserBroker {
+        (
+            "Browser broker observations",
+            "WebView2 uses this process to manage renderer and service processes",
+        )
     } else {
         // GPU and utility policies depend on the runtime and service subtype.
         (
@@ -476,6 +485,7 @@ mod tests {
     #[test]
     fn only_supported_webview_roles_request_isolation_inspection() {
         for (label, runtime_role) in [
+            ("Browser", "Browser"),
             ("Renderer", "Renderer"),
             ("Extension renderer", "Renderer"),
             ("GPU", "GPU"),
@@ -489,7 +499,7 @@ mod tests {
         }
         for role in [
             "Browser UI",
-            "Browser",
+            "Plugin broker",
             "Sandbox helper",
             "WebView2",
             "Plugin",
@@ -500,7 +510,12 @@ mod tests {
 
     #[test]
     fn unsupported_runtime_or_wrong_runtime_kind_cannot_expose_isolation_details() {
-        for role in [Role::Renderer, Role::Gpu, Role::Utility] {
+        for role in [
+            Role::BrowserBroker,
+            Role::Renderer,
+            Role::Gpu,
+            Role::Utility,
+        ] {
             let row = super::super::Row {
                 pid: std::process::id(),
                 started_at: Some(1),

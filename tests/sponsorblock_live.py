@@ -4,6 +4,8 @@ Use a video you have confirmed is public and has a sponsor segment at least
 10 seconds long. The command needs explicit permission to contact YouTube and
 to send the video ID's four-character hash prefix to SponsorBlock. The consent
 dialog is exercised in a disposable, signed-out profile on an isolated desktop.
+Any active preroll must finish before the seek. The check observes playback at
+the start, end and restored position after the actual native panel actions.
 """
 
 import argparse
@@ -19,10 +21,11 @@ import sys
 import time
 from types import SimpleNamespace
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
 from decoder import require_owned
 from isolated_desktop import run_on_desktop
-from media_controls import LB_GETCOUNT, LB_GETTEXT, LB_SETCURSEL, MediaBrowser
+from media_controls import LB_GETCOUNT, LB_GETTEXT, LB_SETCURSEL, PICKER_RESULTS, MediaBrowser
 from migrate_live import MigrationBrowser
 from mute_actions import MuteRun
 from performance_settings import WM_COMMAND
@@ -41,7 +44,17 @@ BM_GETCHECK = 0x00F0
 LBN_SELCHANGE = 1
 GW_OWNER = 4
 MINIMUM_SPAN = 10
-TOLERANCE = 2
+TOLERANCE = 0.5
+PLAYBACK_TIMEOUT = 25
+RUN_TIMEOUT = 44
+MAX_PRECONSENT_REBINDS = 2
+PAGE_CHANGED = "The YouTube video changed. Open SponsorBlock segments again."
+SEEK_FAILURES = {
+    PAGE_CHANGED: "page_changed",
+    "The requested position does not match this version of the video.": "timing_mismatch",
+    "Wait for the main video to load and finish any ads. This control requires a seekable recording.":
+        "player_unavailable",
+}
 VIDEO_ID = re.compile(r"[a-zA-Z0-9_-]{11}")
 SPONSOR_ROW = re.compile(r"Sponsor  ·  (\d+:[0-5]\d\.\d{2}) to (\d+:[0-5]\d\.\d{2})")
 LOOKUP_READY = "Choose a segment to jump to its start or end, or skip the current segment."
@@ -53,52 +66,142 @@ LOOKUP_FAILURES = (
     "SponsorBlock returned an invalid or oversized response.",
     "SponsorBlock could not complete the lookup. Try again later.",
 )
+WATCH_ROOT = "https://www.youtube.com/watch?v="
+WATCH_HOSTS = frozenset(("www.youtube.com", "youtube.com"))
 ASTRA_PLAYER_ROOT = "https://io.github.fahadarfin.astrabrowser/youtube/"
 YOUTUBE_EMBED_ROOT = "https://www.youtube.com/embed/"
-PLAYER_PREFLIGHT = r"""((id, pause = false) => {
+PLAYER_PREFLIGHT = r"""((id, url, generation = null, pause = false) => {
     if (location.origin === 'https://accounts.google.com') return 'sign_in_required';
     if (location.origin === 'https://consent.youtube.com' ||
         location.origin === 'https://consent.google.com') return 'site_consent_required';
-    if (location.origin !== 'https://www.youtube.com') return 'other_document';
-    const watch = location.pathname === '/watch' &&
-        new URLSearchParams(location.search).getAll('v').join(',') === id;
-    if (!watch && location.pathname !== '/embed/' + id) return 'other_document';
+    const embed = url.startsWith('https://www.youtube.com/embed/');
+    if (embed) {
+        if (self === top || parent !== top || name !== 'astra-player' ||
+            location.ancestorOrigins[0] !== 'https://io.github.fahadarfin.astrabrowser') {
+            return 'embed_frame_mismatch';
+        }
+        if (location.href !== url) return 'embed_address_mismatch';
+    } else {
+        const current = new URL(location.href);
+        if (self !== top || !['https://www.youtube.com', 'https://youtube.com'].includes(current.origin) ||
+            current.username || current.password || current.pathname !== '/watch') {
+            return 'watch_route_mismatch';
+        }
+        const ids = current.searchParams.getAll('v');
+        if (ids.length !== 1) return 'watch_video_id_ambiguous';
+        if (ids[0] !== id) return 'watch_video_id_mismatch';
+    }
+    if (generation !== null && performance.timeOrigin !== generation) return 'document_replaced';
+    const documentState = {
+        documentCommitted: document.readyState !== 'loading',
+        documentComplete: document.readyState === 'complete',
+        documentGeneration: performance.timeOrigin,
+        watchAddressVariant: !embed && location.href !== url,
+    };
+    const observed = (state, playback = null) => ({state, playback, ...documentState});
     const visible = element => element.getClientRects().length > 0;
     const error = [...document.querySelectorAll(
         '#error-screen, yt-playability-error-supported-renderers, .ytp-error-content-wrap'
     )].filter(visible).map(element => element.innerText.slice(0, 400)).join(' ');
     if (/sign in|verify you.re|confirm you.re not a bot/i.test(error)) return 'sign_in_required';
-    if (/video unavailable|video is private|not available|not available in your country/i.test(error)) {
+    if (/video unavailable|video is private|not available|watch on youtube|playback on other websites/i.test(error)) {
         return 'video_unavailable';
     }
     const player = document.querySelector('#movie_player');
     const metadata = player?.getVideoData?.();
     const video = player?.querySelector('video.html5-main-video');
-    if (player?.matches('.ad-showing, .ad-interrupting')) return 'ad_active';
-    if (video?.error) return 'video_error';
-    if (document.title.trim().length > 'YouTube'.length &&
-        metadata?.video_id === id && metadata?.title && video?.readyState >= 1 &&
-        video.videoWidth > 0 && video.seekable.length > 0 && Number.isFinite(video.duration)) {
+    if (player?.matches('.ad-showing, .ad-interrupting')) return observed('ad_active');
+    if (video?.error) return observed('video_error');
+    const container = player?.closest('ytd-watch-flexy');
+    const containerId = container?.getAttribute('video-id');
+    if (video?.mediaKeys || player?.matches('.ytp-live') || container?.hasAttribute('is-live')) {
+        return 'unsupported_media';
+    }
+    if ((!containerId || containerId === id) && metadata?.video_id === id &&
+        metadata?.title && video?.readyState >= 1 &&
+        video.videoWidth > 0 && video.seekable.length > 0 &&
+        Number.isFinite(video.duration) && video.duration > 0) {
         if (pause) video.pause();
-        const button = player.querySelector('button.ytp-play-button');
-        const bounds = button?.getBoundingClientRect();
         let point;
-        if (bounds && bounds.width > 0 && bounds.height > 0) {
+        for (const button of player.querySelectorAll('button.ytp-large-play-button, button.ytp-play-button')) {
+            const bounds = button.getBoundingClientRect();
+            if (bounds.width <= 0 || bounds.height <= 0) continue;
             const x = bounds.x + bounds.width / 2;
             const y = bounds.y + bounds.height / 2;
-            if (button.contains(document.elementFromPoint(x, y))) point = {x, y};
+            if (button.contains(document.elementFromPoint(x, y))) {
+                point = {x, y};
+                break;
+            }
         }
-        return {position: video.currentTime, duration: video.duration, paused: video.paused,
-            seeking: video.seeking, point, documentComplete: document.readyState === 'complete',
-            documentGeneration: performance.timeOrigin};
+        return observed('video_ready', {
+            position: video.currentTime, duration: video.duration, paused: video.paused,
+            seeking: video.seeking, point, documentComplete: documentState.documentComplete,
+            documentGeneration: documentState.documentGeneration,
+            seekable: Array.from({length: Math.min(video.seekable.length, 64)}, (_, i) =>
+                [video.seekable.start(i), video.seekable.end(i)]),
+        });
     }
-    return player ? 'player_not_ready' : 'document_not_ready';
+    if ((metadata?.video_id && metadata.video_id !== id) || (containerId && containerId !== id)) {
+        return observed('player_video_id_mismatch');
+    }
+    return observed(player ? 'player_not_ready' : 'document_not_ready');
 })"""
-PREFLIGHT_STATES = frozenset((
-    "sign_in_required", "site_consent_required", "video_unavailable", "other_document",
-    "video_ready", "player_not_ready", "document_not_ready", "ad_active", "video_error",
+BLOCKING_STATES = frozenset((
+    "sign_in_required", "site_consent_required", "video_unavailable", "unsupported_media",
 ))
-BLOCKING_STATES = frozenset(("sign_in_required", "site_consent_required", "video_unavailable"))
+ROUTE_FAILURES = frozenset((
+    "watch_route_mismatch", "watch_video_id_ambiguous", "watch_video_id_mismatch",
+    "embed_frame_mismatch", "embed_address_mismatch", "document_replaced",
+))
+PREFLIGHT_STATES = frozenset((
+    "video_ready", "player_not_ready", "document_not_ready", "ad_active", "video_error",
+    "player_video_id_mismatch",
+))
+
+
+def watch_matches(address, video_id):
+    if len(address) > 8192 or re.search(r"[\x00-\x20\x7f\\]", address):
+        return False
+    try:
+        route = urlsplit(address)
+        return (
+            route.scheme == "https" and route.hostname in WATCH_HOSTS
+            and route.port in (None, 443) and route.username is None and route.password is None
+            and route.path == "/watch"
+            and parse_qs(route.query, keep_blank_values=True).get("v") == [video_id]
+        )
+    except ValueError:
+        return False
+
+
+def observe_public_document(
+    probe, report, video_id, url, generation=None, *, pause=False, inspect_replacement=False,
+):
+    # Inspect a candidate replacement without directing any player action.
+    args = json.dumps((video_id, url, None if inspect_replacement else generation,
+                       pause and not inspect_replacement))
+    result = probe.evaluate(f"({PLAYER_PREFLIGHT})(...{args})")
+    if isinstance(result, str):
+        if result in BLOCKING_STATES:
+            report["player_preflight"] = result
+            raise SmokeFailure("The public player reported a playback restriction")
+        if result in ROUTE_FAILURES:
+            report["document_probe"] = result
+            if generation is not None:
+                raise SmokeFailure("The requested public document changed")
+        return None
+    if not isinstance(result, dict) or result.get("state") not in PREFLIGHT_STATES:
+        report["document_probe"] = "diagnostic_context_unavailable"
+        return None
+    replacement = generation is not None and result["documentGeneration"] != generation
+    report["document_probe"] = "replacement_candidate" if replacement else "matching_document"
+    report["player_preflight"] = result["state"]
+    report["public_document_complete"] = result["documentComplete"]
+    if result["watchAddressVariant"]:
+        report["observed_matching_watch_variant"] = True
+    if result["state"] == "ad_active":
+        report["observed_active_preroll"] = True
+    return result
 
 
 def seconds(clock):
@@ -115,7 +218,7 @@ class SponsorBrowser(MediaBrowser, MigrationBrowser):
         super().__init__(job)
         self.native = isolated.native()
         self.timeout = 12
-        self.deadline = time.monotonic() + 52
+        self.deadline = time.monotonic() + RUN_TIMEOUT
         self.owner = bind(ctypes.WinDLL("user32", use_last_error=True),
                           "GetWindow", wintypes.HWND, wintypes.HWND, wintypes.UINT)
 
@@ -173,11 +276,25 @@ class SponsorBrowser(MediaBrowser, MigrationBrowser):
         self.tab_picker(frame, report)
         self.choose("Control media on a tab", "", single=True)
         report["consent_step"] = "select_streaming_tools"
+        media_dialog = self.dialog("Media controls")
+        results = self.control(media_dialog, PICKER_RESULTS)
+        report["native_media_picker_rows"].append(self.scalar(results, LB_GETCOUNT))
         self.choose("Media controls", "Streaming tools…")
         report["consent_step"] = "select_sponsorblock"
         self.choose("Streaming tools", "SponsorBlock segments…")
         report["consent_step"] = "read_permission"
-        prompt = self.dialog(PROMPT)
+
+        def ready():
+            prompt = self.task(PROMPT)
+            if prompt:
+                return prompt
+            notice = self.task(TITLE)
+            if notice and self.owner(notice, GW_OWNER) == frame:
+                detail = self.edit_text(self.control(notice, 100))
+                report["consent_notice"] = "page_changed" if detail == PAGE_CHANGED else "other_segments_notice"
+                raise SmokeFailure("Astra showed a notice instead of the lookup prompt")
+
+        prompt = self.wait(PROMPT, ready)
         details = " ".join(self.edit_text(self.control(prompt, 100)).split())
         if self.owner(prompt, GW_OWNER) != frame or not all(phrase in details for phrase in (
             "four-character hash prefix", "https://sponsor.ajay.app", "network IP address",
@@ -194,7 +311,7 @@ class SponsorBrowser(MediaBrowser, MigrationBrowser):
         self.post(prompt, WM_COMMAND, button_id, button)
         self.wait("the lookup prompt to close", lambda: not self.owns(prompt))
 
-    def sponsor_row(self, panel, listing, count, duration, before):
+    def sponsor_row(self, panel, listing, count, current):
         for index in range(count):
             buffer = ctypes.create_unicode_buffer(256)
             if self.send(listing, LB_GETTEXT, index, buffer) == ctypes.c_size_t(-1).value:
@@ -203,7 +320,9 @@ class SponsorBrowser(MediaBrowser, MigrationBrowser):
             if not match:
                 continue
             start, end = (seconds(value) for value in match.groups())
-            if end - start < MINIMUM_SPAN or end >= duration - TOLERANCE or abs(before - end) < TOLERANCE:
+            if (end - start < MINIMUM_SPAN or end >= current["duration"] - TOLERANCE
+                    or not all(any(lower <= point <= upper for lower, upper in current["seekable"])
+                               for point in (start, end))):
                 continue
             if self.scalar(listing, LB_SETCURSEL, index) != index:
                 raise SmokeFailure("The native segment row could not be selected")
@@ -211,14 +330,22 @@ class SponsorBrowser(MediaBrowser, MigrationBrowser):
             return start, end
         raise SmokeFailure("No matching Sponsor row leaves enough room to observe the skip")
 
-    def jump(self, panel, button_id, label, *expected):
+    def jump(self, panel, report, button_id, label, *expected):
         button = self.control(panel, button_id)
         self.wait(f"{label} to be enabled", lambda: self.is_enabled(button))
         if self.edit_text(button) != label:
             raise SmokeFailure("The native SponsorBlock action had an unexpected label")
         self.post(panel, WM_COMMAND, button_id, button)
         status = self.control(panel, STATUS)
-        self.wait(f"the panel to report the {label} outcome", lambda: self.edit_text(status) in expected)
+
+        def completed():
+            text = self.edit_text(status)
+            if text in SEEK_FAILURES:
+                report["native_seek_status"] = SEEK_FAILURES[text]
+                raise SmokeFailure("The native seek reported a playback or document mismatch")
+            return text in expected
+
+        self.wait(f"the panel to report the {label} outcome", completed)
 
 
 def runtime_version(job):
@@ -293,7 +420,28 @@ class EmbedProbe:
         raise SmokeFailure("The owned lightweight frame did not answer")
 
 
-def exercise(browser, fixture, url, video_id, probe, attach, report):
+def click_public_play(probe, point):
+    if isinstance(probe, EmbedProbe):
+        # CDP mouse coordinates are relative to the top-level viewport.
+        args = json.dumps((probe.shell_url, probe.embed_url, point))
+        point = probe.probe.evaluate(f"""((shell, embed, point) => {{
+            const frame = document.querySelector('iframe[name=astra-player]');
+            if (location.href !== shell || frame?.src !== embed) return null;
+            const bounds = frame.getBoundingClientRect();
+            const x = bounds.x + frame.clientLeft + point.x;
+            const y = bounds.y + frame.clientTop + point.y;
+            return document.elementFromPoint(x, y) === frame ? {{x, y}} : null;
+        }})(...{args})""")
+        probe = probe.probe
+    if not point:
+        raise SmokeFailure("The public Play control was not visible in the owned window")
+    for event in ("mousePressed", "mouseReleased"):
+        probe.rpc("Input.dispatchMouseEvent", {
+            "type": event, "button": "left", "clickCount": 1, **point,
+        })
+
+
+def exercise(browser, fixture, url, video_id, probe, attach, report, lookup_on_commit):
     report["stage"] = "muted_tab"
     frame = browser.wait("the owned Astra frame", lambda: next(iter(browser.frames()), None))
     fixture_url = fixture.url("one")
@@ -325,25 +473,38 @@ def exercise(browser, fixture, url, video_id, probe, attach, report):
     report["same_document_native_picker"] = True
 
     report["stage"] = "public_navigation"
-    watch_url = f"https://www.youtube.com/watch?v={video_id}"
+    watch_url = WATCH_ROOT + video_id
     browser.navigate(frame, watch_url)
     report["webview2_version"] = runtime_version(browser.job)
     if url.startswith(ASTRA_PLAYER_ROOT):
         report["stage"] = "switch_to_lightweight"
         report["lightweight_switch_step"] = "watch_document"
-        watch = json.dumps(watch_url)
-
         def watch_complete():
-            state = probe.evaluate(f"({PLAYER_PREFLIGHT})({json.dumps(video_id)})")
-            if isinstance(state, str) and state in BLOCKING_STATES:
-                report["player_preflight"] = state
-                raise SmokeFailure("The public player reported a playback restriction")
-            return probe.evaluate(f"location.href === {watch} && document.readyState === 'complete'") is True
+            current = observe_public_document(probe, report, video_id, watch_url)
+            address = (browser.state(frame) or ("", ""))[1]
+            return current and current["documentComplete"] and watch_matches(address, video_id)
 
-        browser.wait("the public watch document to load", watch_complete)
+        browser.wait("the public watch document to load", watch_complete, seconds=25)
         report["lightweight_switch_step"] = "native_confirmation"
-        browser.key(frame, ord("K"), VK_CONTROL, VK_SHIFT)
-        prompt = browser.dialog("Lightweight player")
+
+        def switch_reply():
+            return browser.task("Lightweight player") or browser.task("Astra")
+
+        for attempt in range(2):
+            browser.key(frame, ord("K"), VK_CONTROL, VK_SHIFT)
+            prompt = browser.wait("the lightweight switch response", switch_reply, seconds=6)
+            if browser.caption(prompt) == "Lightweight player":
+                break
+            notice = browser.edit_text(browser.control(prompt, 100))
+            if notice != "Wait for navigation to finish before switching players.":
+                report["lightweight_switch_notice"] = "unexpected_astra_notice"
+                raise SmokeFailure("Astra showed a notice instead of the lightweight switch")
+            report["lightweight_switch_notice"] = "navigation_pending"
+            if attempt:
+                raise SmokeFailure("Astra still reports a pending public navigation")
+            browser.post(prompt, WM_COMMAND, IDOK)
+            browser.wait("the navigation notice to close", lambda: not browser.owns(prompt))
+
         detail = browser.edit_text(browser.control(prompt, 100))
         if (browser.owner(prompt, GW_OWNER) != frame
                 or not detail.startswith("Close the full page and play this video in the provider’s embedded player?")):
@@ -355,45 +516,130 @@ def exercise(browser, fixture, url, video_id, probe, attach, report):
         ))
         probe = EmbedProbe(attach(url), url, video_id, report)
 
-    report["stage"] = "public_player"
-    def sample(*, pause=False):
-        action = "true" if pause else "false"
-        status = probe.evaluate(f"({PLAYER_PREFLIGHT})({json.dumps(video_id)}, {action})")
-        if isinstance(status, dict):
-            report["player_preflight"] = "video_ready"
-            report["public_document_complete"] = status["documentComplete"]
-            return status
-        if isinstance(status, str) and status in PREFLIGHT_STATES:
-            report["player_preflight"] = status
-            if status == "ad_active":
-                report["observed_active_preroll"] = True
-            if status in BLOCKING_STATES:
-                raise SmokeFailure("The public player reported a playback restriction")
+    lightweight = isinstance(probe, EmbedProbe)
+    document_url = probe.embed_url if lightweight else watch_url
+    generation = None
 
-    # The native lookup binds to the committed public route. The player can
-    # still be initializing or showing a preroll when the consent dialog opens.
-    document_url = (f"{YOUTUBE_EMBED_ROOT}{video_id}?playsinline=1&autoplay=1"
-                    if url.startswith(ASTRA_PLAYER_ROOT) else url)
-    expected_document = json.dumps(document_url)
+    def native_document_matches():
+        address = (browser.state(frame) or ("", ""))[1]
+        matches = address == url if lightweight else watch_matches(address, video_id)
+        report["native_public_route"] = "matching_video" if matches else "route_mismatch"
+        if matches and not lightweight and address != watch_url:
+            report["observed_matching_native_watch_variant"] = True
+        return matches
+
+    def current_document(*, pause=False, inspect_replacement=False):
+        matches = native_document_matches()
+        current = observe_public_document(
+            probe, report, video_id, document_url, generation, pause=pause and matches,
+            inspect_replacement=inspect_replacement,
+        )
+        if not matches and generation is not None:
+            raise SmokeFailure("The native address changed during the public check")
+        return current if matches else None
+
+    def sample(*, pause=False):
+        current = current_document(pause=pause)
+        return current["playback"] if current else None
 
     def public_document_loaded():
-        sample()
-        return ((browser.state(frame) or ("", ""))[1] == url
-                and probe.evaluate(
-                    f"location.href === {expected_document} && document.readyState !== 'loading'"
-                ) is True)
+        current = current_document()
+        if (current and current["documentCommitted"]
+                and current["state"] != "player_video_id_mismatch"):
+            return current
 
     report["stage"] = "public_document_committed"
-    browser.wait("the native address and committed public document", public_document_loaded, seconds=16)
+    committed = browser.wait(
+        "the native address and committed public document", public_document_loaded, seconds=25,
+    )
+    generation = committed["documentGeneration"]
     report["exact_public_document"] = True
+
+    def wait_for_playback(*, allow_rebind=False):
+        report["stage"] = "public_video_playback"
+        seen_generations = {generation}
+        stable = None
+        play_requested = False
+        if allow_rebind:
+            report["preconsent_document_rebinds"] = 0
+
+        def complete():
+            nonlocal generation, stable, play_requested
+            document = current_document(inspect_replacement=allow_rebind)
+            if not document:
+                stable = None
+                return None
+            current = document["playback"]
+            candidate = document["documentGeneration"]
+            if candidate != generation:
+                if not allow_rebind:
+                    raise SmokeFailure("The public document changed before playback")
+                stable = None
+                if candidate in seen_generations:
+                    report["preconsent_rebind_state"] = "previous_document"
+                    raise SmokeFailure("The public watch route returned to an earlier document")
+                if len(seen_generations) > MAX_PRECONSENT_REBINDS:
+                    report["preconsent_rebind_state"] = "limit_reached"
+                    raise SmokeFailure("The public watch route exceeded the document rebind limit")
+                if not current or not document["documentComplete"]:
+                    report["preconsent_rebind_state"] = "waiting_for_verified_recording"
+                    return None
+                # The candidate has the original route and actual player video ID.
+                # Confirm Astra's native address independently before binding it.
+                if not native_document_matches():
+                    report["preconsent_rebind_state"] = "native_route_mismatch"
+                    raise SmokeFailure("The native address changed while rechecking the recording")
+                generation = candidate
+                seen_generations.add(generation)
+                report["preconsent_document_rebinds"] = len(seen_generations) - 1
+                report["preconsent_rebind_state"] = "verified_recording"
+                play_requested = False
+                return None
+            if not current:
+                stable = None
+                return None
+            if current["paused"] and not play_requested and current.get("point"):
+                click_public_play(probe, current["point"])
+                play_requested = True
+                report["clicked_public_play_button"] = True
+            if not current["documentComplete"] or current["paused"] or current["seeking"]:
+                stable = None
+                return None
+            if (not stable or stable["duration"] != current["duration"]
+                    or current["position"] < stable["position"]):
+                stable = current
+                return None
+            elapsed = current["position"] - stable["position"]
+            if elapsed >= 1:
+                report["video_advanced_seconds"] = round(elapsed, 3)
+                return current
+
+        # Active ads are observation-only. Continue polling for the same
+        # recording to become seekable and play in the completed document.
+        return browser.wait("the loaded public recording to play after any ads", complete,
+                            seconds=PLAYBACK_TIMEOUT)
+
+    playing = None if lookup_on_commit else wait_for_playback(allow_rebind=not lightweight)
+    lookup_document = public_document_loaded()
+    if not lookup_document or lookup_document["documentGeneration"] != generation:
+        raise SmokeFailure("The public document changed before consent")
+    report["document_complete_at_lookup"] = lookup_document["documentComplete"]
     report["player_preflight_at_lookup"] = report.get("player_preflight")
     report["stage"] = "consent"
-    browser.give_consent(browser.lookup_prompt(frame, report), False)
-    if next(browser.tasks(TITLE), None):
-        raise SmokeFailure("Declining lookup unexpectedly opened the segment panel")
-    report["declined_first_prompt"] = True
-    browser.give_consent(browser.lookup_prompt(frame, report), True)
-    report["accepted_second_prompt"] = True
+    report["native_media_picker_rows"] = []
+    for allow in (False, True):
+        prompt = browser.lookup_prompt(frame, report)
+        consent_document = public_document_loaded()
+        if not consent_document or consent_document["documentGeneration"] != generation:
+            raise SmokeFailure("The public document changed while the consent prompt was open")
+        browser.give_consent(prompt, allow)
+        if not allow:
+            if browser.task(TITLE):
+                raise SmokeFailure("Declining lookup unexpectedly opened the segment panel")
+            report["declined_first_prompt"] = True
+        else:
+            report["document_complete_at_approval"] = consent_document["documentComplete"]
+            report["accepted_second_prompt"] = True
 
     report["stage"] = "live_lookup"
     panel = browser.dialog(TITLE)
@@ -403,7 +649,7 @@ def exercise(browser, fixture, url, video_id, probe, attach, report):
     browser.wait("the lookup to complete", lambda: browser.edit_text(status_field)
                  != "Looking up SponsorBlock segments…")
     status = browser.edit_text(status_field)
-    if status in LOOKUP_FAILURES:
+    if status in (*LOOKUP_FAILURES, PAGE_CHANGED):
         raise SmokeFailure(status)
     listing = browser.control(panel, SEGMENTS)
     rows = browser.scalar(listing, LB_GETCOUNT)
@@ -413,84 +659,56 @@ def exercise(browser, fixture, url, video_id, probe, attach, report):
     if browser.scalar(browser.control(panel, AUTO_SKIP), BM_GETCHECK) != 0:
         raise SmokeFailure("The fresh panel enabled automatic skipping without consent")
 
-    initial = browser.wait("the requested public title and seekable video", sample)
-    if (browser.state(frame) or ("", ""))[1] != url:
-        raise SmokeFailure("The native address did not match the requested public video")
-    report["stage"] = "public_video_playback"
-
-    def toggle_playback(current):
-        if not current.get("point"):
-            browser.key(frame, 0x20, VK_CONTROL, VK_SHIFT)
-            return
-        for event in ("mousePressed", "mouseReleased"):
-            probe.rpc("Input.dispatchMouseEvent", {
-                "type": event, "button": "left", "clickCount": 1, **current["point"],
-            })
-
-    if initial["paused"]:
-        toggle_playback(initial)
-
-    stable = None
-    def complete():
-        nonlocal stable
-        current = sample()
-        if not current or not current["documentComplete"] or current["paused"]:
-            stable = None
-            return None
-        if not stable or stable["documentGeneration"] != current["documentGeneration"]:
-            stable = current
-            return None
-        elapsed = current["position"] - stable["position"]
-        if elapsed >= 1:
-            report["video_advanced_seconds"] = round(elapsed, 3)
-            return current
-
-    report["stage"] = "public_load_complete"
-    browser.wait("the loaded public recording to play continuously", complete, seconds=30)
+    if playing is None:
+        playing = wait_for_playback()
 
     report["stage"] = "pause_for_skip"
-    browser.wait("the requested video accepted pause after any preroll", lambda: sample(pause=True), seconds=24)
 
-    def paused():
-        current = sample()
-        if current and current["paused"] and not current["seeking"] and 0 <= current["position"] < current["duration"]:
-            return current["position"], current["duration"]
+    def paused(*, request=False):
+        current = sample(pause=request)
+        if not current:
+            return None
+        if (current["documentGeneration"] != generation
+                or current["duration"] != playing["duration"]):
+            raise SmokeFailure("The requested recording changed during the seek check")
+        if current["paused"] and not current["seeking"] and 0 <= current["position"] < current["duration"]:
+            return current
 
-    before, duration = browser.wait("the exact recording to pause", paused)
-    report["duration_seconds"] = duration
-    start, end = browser.sponsor_row(panel, listing, rows, duration, before)
-    report.update(sponsor_segment_seconds=[start, end], initial_position_seconds=before)
+    initial = browser.wait("the exact recording to pause", lambda: paused(request=True))
+    report["duration_seconds"] = initial["duration"]
+    start, end = browser.sponsor_row(panel, listing, rows, initial)
+    report.update(sponsor_segment_seconds=[start, end], initial_position_seconds=initial["position"])
 
     def position(name, target):
         def reached():
             current = paused()
-            if current and current[1] == duration and abs(current[0] - target) <= TOLERANCE:
+            if current and abs(current["position"] - target) <= TOLERANCE:
                 return current
 
-        value, _ = browser.wait("the native action's final playback position", reached)
-        if browser.state(frame)[1] != url:
+        current = browser.wait("the native action's final playback position", reached)
+        if not native_document_matches():
             raise SmokeFailure("The native address changed during the seek")
-        report[name] = round(value, 3)
+        report[name] = round(current["position"], 3)
 
     report["stage"] = "jump_start"
-    browser.jump(panel, JUMP_START, "Jump to segment start",
+    browser.jump(panel, report, JUMP_START, "Jump to segment start",
                  "Jumped to the segment start.", "Playback is already at the segment start.")
     position("start_position_seconds", start)
 
     report["stage"] = "skip_to_end"
-    browser.jump(panel, IDOK, "Jump to end", "Jumped to the segment end.")
+    browser.jump(panel, report, IDOK, "Jump to end", "Jumped to the segment end.")
     position("end_position_seconds", end)
-    if report["end_position_seconds"] - report["start_position_seconds"] < MINIMUM_SPAN - TOLERANCE:
+    if report["end_position_seconds"] - report["start_position_seconds"] < MINIMUM_SPAN - 2 * TOLERANCE:
         raise SmokeFailure("The paused recording did not make a measurable forward jump")
 
     report["stage"] = "undo"
-    browser.jump(panel, UNDO, "Undo last jump", "Returned to the position before the last jump.")
-    position("restored_position_seconds", start)
+    browser.jump(panel, report, UNDO, "Undo last jump", "Returned to the position before the last jump.")
+    position("restored_position_seconds", report["start_position_seconds"])
     browser.post(panel, WM_CLOSE)
     browser.wait("the native panel to close", lambda: not browser.owns(panel))
 
 
-def run(desktop, executable, url, video_id, report):
+def run(desktop, executable, url, video_id, report, lookup_on_commit):
     candidate = runner.Browser("Astra", executable, runner.browser_version(executable))
     report["astra_version"] = candidate.version
     runner.verify_profile_policy(candidate)
@@ -510,7 +728,8 @@ def run(desktop, executable, url, video_id, report):
                         def attach(address):
                             return streams.enter_context(owned_page(job, port, address))
 
-                        exercise(browser, fixture, url, video_id, attach(fixture_url), attach, report)
+                        exercise(browser, fixture, url, video_id, attach(fixture_url), attach,
+                                 report, lookup_on_commit)
                 finally:
                     browser.process.close(browser.process.handle)
     finally:
@@ -526,9 +745,13 @@ def main():
     parser.add_argument("--video-id", required=True, help="public YouTube video ID")
     parser.add_argument("--lightweight", action="store_true",
                         help="use Astra’s official lightweight YouTube embed")
+    parser.add_argument("--lookup-on-commit", action="store_true",
+                        help="open the panel before waiting for the requested recording to play")
     parser.add_argument("--allow-public-lookup", action="store_true", required=True,
                         help="allow YouTube playback and SponsorBlock's prefix request")
     args = parser.parse_args()
+    if args.lookup_on_commit and args.lightweight:
+        parser.error("--lookup-on-commit exercises the early lookup on a public watch route")
     executable = args.exe.resolve()
     if (sys.platform != "win32" or executable.name.lower() != "astra.exe"
             or not executable.is_file() or not VIDEO_ID.fullmatch(args.video_id)):
@@ -536,14 +759,16 @@ def main():
     args.out.mkdir(parents=True, exist_ok=False)
     with executable.open("rb") as binary:
         digest = hashlib.file_digest(binary, "sha256").hexdigest()
-    url = (ASTRA_PLAYER_ROOT if args.lightweight else "https://www.youtube.com/watch?v=") + args.video_id
+    url = (ASTRA_PLAYER_ROOT if args.lightweight else WATCH_ROOT) + args.video_id
     report = {
         "sha256": digest, "started_utc": runner.timestamp(),
         "public_video_id": args.video_id, "stage": "isolation", "status": "inconclusive",
         "route": "lightweight" if args.lightweight else "watch",
+        "lookup_timing": "on_commit" if args.lookup_on_commit else "during_playback",
     }
     try:
-        run_on_desktop(lambda desktop: run(desktop, executable, url, args.video_id, report))
+        run_on_desktop(lambda desktop: run(desktop, executable, url, args.video_id,
+                                           report, args.lookup_on_commit))
     except (OSError, RuntimeError) as error:
         # Native waits can include window titles. Keep only fixed diagnostic fields.
         report["error_type"] = type(error).__name__
@@ -555,7 +780,7 @@ def main():
             report["error_line"] = trace.tb_lineno
         if match := re.fullmatch(r"([A-Za-z0-9_()]+) failed \((\d+)\): .+", str(error)):
             report.update(win32_operation=match[1], win32_error=int(match[2]))
-        if str(error) in LOOKUP_FAILURES:
+        if str(error) in (*LOOKUP_FAILURES, PAGE_CHANGED):
             report["lookup_status"] = str(error)
     else:
         report.update(stage="complete", status="passed")

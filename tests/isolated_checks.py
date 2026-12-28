@@ -37,6 +37,8 @@ CHECKS = {
     "printing_live": [],
     "origin_live": [],
     "credential_storage_live": [],
+    "password_saving_live": [],
+    "shortcuts_live": [],
     "recover_live": [],
     "reddit_link_live": ["--reddit"],
     "servo_switch_live": ["--check-accounting"],
@@ -92,6 +94,10 @@ CHECKS = {
     "native_tools": [],
     "network_activity_live": [],
     "tab_network_activity_live": [],
+    "task_manager_sort": ["--task-manager-only"],
+    "lazy_memory": ["--tabs", "300"],
+    "task_actions": [],
+    "quick_sleep": [],
     "origin_security_live": [],
     "origin_security_public": ["--public-https"],
     "passkeys_live": ["--passkeys-only"],
@@ -148,6 +154,7 @@ def child(options, case):
         "roundtrip_edge": "roundtrip",
         "smartscreen_demo_live": "smartscreen_live",
         "spellcheck_live": "address_ops_live",
+        "task_manager_sort": "features",
         "web_motion_reduced": "web_motion_live",
     }.get(case, case)
     script = HERE / f"{name}.py"

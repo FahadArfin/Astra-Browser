@@ -49,13 +49,13 @@ const SEARCH_ENGINE: u16 = 119;
 const HOME_PAGE: u16 = 120;
 const DEFAULT_ZOOM: u16 = 121;
 const CHOOSE_WINDOWS: u16 = 122;
+const OPEN_SIGN_IN: i32 = 123;
 const BUTTON: u16 = 0x0080;
 const EDIT: u16 = 0x0081;
 const STATIC: u16 = 0x0082;
 const DWLP_USER: i32 = (2 * size_of::<isize>()) as i32;
 
-const SIGN_IN: &str =
-    "Imported tabs open the original pages. Sign in to each site in Astra when prompted.";
+const SIGN_IN: &str = "Imported tabs restore page addresses. Your Edge or Chrome sign-ins stay in their original profile. In Astra, use Sign in to open sites to start a new session.";
 const PRIVACY: &str =
     "Astra reads the export on this PC. Keep the file private because it contains browsing data.";
 const SMARTSCREEN: &str = "Astra uses Microsoft Defender SmartScreen. SmartScreen sends information to Microsoft to check the reputation of sites and downloads.";
@@ -113,12 +113,13 @@ pub fn run(
     state: &State,
     profile: &crate::profiles::Profile,
     from_setup: bool,
+    can_rollback: bool,
 ) -> Option<Decision> {
     if !from_setup {
-        return run_sources(hwnd, state, profile, false);
+        return run_sources(hwnd, state, profile, false, can_rollback);
     }
     while welcome(hwnd) {
-        if let Some(decision) = run_sources(hwnd, state, profile, true) {
+        if let Some(decision) = run_sources(hwnd, state, profile, true, false) {
             return Some(decision);
         }
     }
@@ -130,29 +131,30 @@ fn run_sources(
     state: &State,
     profile: &crate::profiles::Profile,
     from_setup: bool,
+    can_rollback: bool,
 ) -> Option<Decision> {
-    let source_buttons = [
+    let mut source_buttons = vec![
         (
             CHOOSE_FILE,
             "Choose companion exports\nSelect one JSON file or hold Ctrl to select several.",
         ),
         (
             COLLECT_EXPORTS,
-            "Add exports from different folders\nChoose JSON files from multiple locations for one import.",
+            "Add or edit companion exports\nManage selected JSON files from one or more folders.",
         ),
         (
             CHOOSE_FAVORITES_FILE,
             "Choose an Edge Favorites file\nSelect the HTML file exported from Edge Favorites.",
         ),
-        if from_setup {
-            (BACK, "Back to setup")
-        } else {
-            (
-                ROLLBACK,
-                "Undo the last import\nRestore the last import checkpoint in this Astra profile.",
-            )
-        },
     ];
+    if from_setup {
+        source_buttons.push((BACK, "Back to setup"));
+    } else if can_rollback {
+        source_buttons.push((
+            ROLLBACK,
+            "Undo the last import\nRestore the last import checkpoint in this Astra profile.",
+        ));
+    }
     let source_page = TaskPage {
         title: "Import from Edge or Chrome · 1 of 3",
         instruction: "Choose your sources",
@@ -165,6 +167,7 @@ fn run_sources(
         details_label: "How to export from Edge or Chrome",
         ..TaskPage::default()
     };
+    let mut companion_paths = Vec::new();
     'source: loop {
         let choice = match source_page.show(hwnd) {
             Some(ROLLBACK) => {
@@ -212,7 +215,9 @@ fn run_sources(
                 },
             )
         } else {
-            let Some(paths) = choose_companion_sources(hwnd, choice == COLLECT_EXPORTS) else {
+            let Some(paths) =
+                choose_companion_sources(hwnd, choice == COLLECT_EXPORTS, &mut companion_paths)
+            else {
                 continue;
             };
             with_progress(
@@ -237,7 +242,9 @@ fn run_sources(
             None => continue,
         };
 
-        if selected.profile_labels.len() > 1 && !review_sources(hwnd, &selected) {
+        if (selected.profile_labels.len() > 1 || !selected.duplicate_files.is_empty())
+            && !review_sources(hwnd, &selected)
+        {
             continue;
         }
         let source_summary = selected.profile_labels.join(", ");
@@ -309,7 +316,13 @@ fn run_sources(
                 .clone_from(&selected.conflicting_preferences);
             let destination = (!draft.new_profile).then_some(&state.settings);
             let (has_changes, summary) = import_review(&plan.report, destination);
-            let content = report_content(&context, &summary);
+            let mut content = report_content(&context, &summary);
+            if plan.report.imported.tabs != 0 {
+                content.push_str("\n\n");
+                content.push_str(SIGN_IN);
+                content
+                    .push_str("\nOpening imported pages sends the usual requests to those sites.");
+            }
             let details = skipped_details(&TransferCounts::from(&plan.report), &context);
             let buttons = [(COMMIT, "Import"), (BACK, "Back")];
             let empty_buttons = [(BACK, "Back")];
@@ -326,7 +339,6 @@ fn run_sources(
                 } else {
                     &empty_buttons
                 },
-                footer: SIGN_IN,
                 details: &details,
                 details_label: "Skipped items",
                 ..TaskPage::default()
@@ -356,10 +368,13 @@ fn run_sources(
     }
 }
 
-pub fn report(hwnd: HWND, report: &AppliedImport) {
+pub fn report(hwnd: HWND, report: &AppliedImport, offer_sign_in: bool) -> bool {
     let (content, details) = applied_report_text(report);
     let has_tabs = report.details.counts.imported.tabs != 0;
-    let buttons = [(IDOK, "Done"), (TRANSFER_DETAILS, "Transfer details…")];
+    let mut buttons = vec![(IDOK, "Done"), (TRANSFER_DETAILS, "Transfer details…")];
+    if has_tabs && offer_sign_in {
+        buttons.push((OPEN_SIGN_IN, "Sign in to open sites…"));
+    }
     let page = TaskPage {
         title: "Import report",
         instruction: "Import complete",
@@ -372,16 +387,21 @@ pub fn report(hwnd: HWND, report: &AppliedImport) {
     loop {
         match page.show(hwnd) {
             Some(TRANSFER_DETAILS) => dialog::report(hwnd, "Astra transfer report", &details),
-            Some(_) => return,
+            Some(OPEN_SIGN_IN) => return true,
+            Some(_) => return false,
             None => {
                 dialog::report(hwnd, "Astra transfer report", &details);
-                return;
+                return false;
             }
         }
     }
 }
 
-fn choose_companion_sources(owner: HWND, collect: bool) -> Option<Vec<PathBuf>> {
+fn choose_companion_sources(
+    owner: HWND,
+    collect: bool,
+    paths: &mut Vec<PathBuf>,
+) -> Option<Vec<PathBuf>> {
     let pick = || match multi_import::pick_files(owner) {
         Ok(paths) => paths,
         Err(error) => {
@@ -393,9 +413,13 @@ fn choose_companion_sources(owner: HWND, collect: bool) -> Option<Vec<PathBuf>> 
             None
         }
     };
-    let mut paths = pick()?;
     if !collect {
-        return Some(paths);
+        let chosen = pick()?;
+        paths.clone_from(&chosen);
+        return Some(chosen);
+    }
+    if paths.is_empty() {
+        *paths = pick()?;
     }
     loop {
         let labels = paths
@@ -420,7 +444,7 @@ fn choose_companion_sources(owner: HWND, collect: bool) -> Option<Vec<PathBuf>> 
             ..TaskPage::default()
         };
         match page.show(owner) {
-            Some(IDOK) => return Some(paths),
+            Some(IDOK) => return Some(paths.clone()),
             Some(ADD_EXPORTS) => {
                 let Some(added) = pick() else {
                     continue;
@@ -445,7 +469,7 @@ fn choose_companion_sources(owner: HWND, collect: bool) -> Option<Vec<PathBuf>> 
                 {
                     paths.remove(index);
                     if paths.is_empty() {
-                        paths = pick()?;
+                        *paths = pick()?;
                     }
                 }
             }
@@ -455,7 +479,12 @@ fn choose_companion_sources(owner: HWND, collect: bool) -> Option<Vec<PathBuf>> 
 }
 
 fn review_sources(owner: HWND, selected: &SelectedExports) -> bool {
-    let content = selected.profile_labels.join("\n");
+    let mut content = selected.profile_labels.join("\n");
+    for &(duplicate, original) in &selected.duplicate_files {
+        content.push_str(&format!(
+            "\nFile {duplicate} matches file {original} and will be skipped."
+        ));
+    }
     let footer = if selected.conflicting_preferences.is_empty() {
         String::new()
     } else {

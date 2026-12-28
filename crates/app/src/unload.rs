@@ -1,8 +1,13 @@
 //! Explicitly release a controller after moving playback or other work elsewhere.
 //! The existing tab keeps its URL, title and position. Selecting it reloads the page.
-use crate::{dialog, queue, App, Msg};
+use crate::{
+    dialog, queue,
+    webrust2_routes::{Engine, PlayerWindow, Request},
+    App, Msg,
+};
 use engine::{downloads, DocumentStamp};
 use model::Session;
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 const TITLE: &str = "Unload tab";
@@ -14,6 +19,7 @@ pub(super) struct Check {
     issued: Instant,
     epoch: u64,
     stamp: DocumentStamp,
+    player: Option<PlayerWindow>,
 }
 
 fn eligible(session: &Session, window: u64, id: u64, active: u64) -> bool {
@@ -81,6 +87,7 @@ impl App {
             issued: Instant::now(),
             epoch: live.epoch,
             stamp,
+            player: None,
         });
         engine::security::edits(&live.view.core, move |risk, scroll| {
             queue(Msg::UnloadChecked(check, risk, scroll));
@@ -101,6 +108,7 @@ impl App {
             issued,
             epoch,
             stamp,
+            player,
         } = check;
         let Some(live) = self.live.get(&id) else {
             return Ok(());
@@ -123,6 +131,12 @@ impl App {
             }
             return Ok(());
         }
+        if player
+            .as_ref()
+            .is_some_and(|host| !host.foreground() || live.view.capture_blocks_reclaim())
+        {
+            return Ok(());
+        }
         if !stamp.is_current() || !park(&mut self.state.session, window, id, active, scroll) {
             return Ok(());
         }
@@ -132,12 +146,140 @@ impl App {
         ui::previews::clear(id);
         self.dirty = true;
         self.sync()?;
-        if active == id {
+        if active == id && player.is_none() {
             if let Some(frame) = self.frames.get(&window) {
                 frame.focus_address();
             }
         }
         Ok(())
+    }
+}
+
+const HANDOFF_WAIT: Duration = Duration::from_secs(20);
+
+pub(super) struct Handoff {
+    check: Box<Check>,
+    launch: Receiver<PlayerWindow>,
+    source: String,
+}
+
+impl App {
+    /// Keep consent, the document stamp and all COM objects on the UI thread.
+    /// The worker only sends an owned handle to the verified Servo child.
+    pub(super) fn move_video(&mut self, window: u64, id: u64) -> Result<(), String> {
+        let Some(tab) = self.state.session.tab(id) else {
+            return Ok(());
+        };
+        if self.profile.private
+            || self.closing.is_some()
+            || !eligible(&self.state.session, window, id, id)
+        {
+            return Err(
+                "Use an unpinned video tab in a regular window without split view or Keep awake."
+                    .into(),
+            );
+        }
+        if self.video_handoff.is_some() {
+            return Err("Another video handoff is still waiting for its player window.".into());
+        }
+        let source = tab.url.clone();
+        let target = model::player::local(&source)
+            .map(|video| video.website())
+            .or_else(|| model::player::focused_website(&source))
+            .ok_or("Use a direct public YouTube or Twitch link without a playlist or timestamp.")?;
+        let request = Request::new(Engine::Mse, &target)?;
+        let Some(live) = self.live.get(&id) else {
+            return Ok(());
+        };
+        let Some(stamp) = live.view.document_stamp_for_source(&source) else {
+            return Err("Wait for the video page to finish loading.".into());
+        };
+        downloads::refresh(&live.view.core);
+        if downloads::active(id) || live.view.capture_blocks_reclaim() {
+            return Err(
+                "Finish downloads, calls and screen sharing before moving this video.".into(),
+            );
+        }
+        let prompt = format!(
+            "Open this public video in the experimental Servo player?\n\n{target}\n\n\
+             This separate player runs outside the WebView2 sandbox. Avoid private links and sign-ins.\n\n\
+             When its window comes to the front within 20 seconds, Astra will unload this page to release memory. \
+             Playback may start over or require a click. Save any edits first. Chat and back history will close. Select the saved tab to reload it."
+        );
+        if !dialog::confirm(self.frames[&window].hwnd, "Move video to WebRust2", &prompt)
+            || !stamp.is_current()
+        {
+            return Ok(());
+        }
+        let (sender, launch) = std::sync::mpsc::sync_channel(1);
+        request.open_tracked(Some(sender))?;
+        self.video_handoff = Some(Handoff {
+            check: Box::new(Check {
+                window,
+                id,
+                active: id,
+                issued: Instant::now(),
+                epoch: live.epoch,
+                stamp,
+                player: None,
+            }),
+            launch,
+            source,
+        });
+        Ok(())
+    }
+
+    /// Use the shell's existing maintenance tick. A missing player, changed
+    /// document, stale command or a focus change leaves the page loaded.
+    pub(super) fn pump_video_handoff(&mut self) {
+        let Some(mut handoff) = self.video_handoff.take() else {
+            return;
+        };
+        let check = &mut handoff.check;
+        let Some(live) = self.live.get(&check.id) else {
+            return;
+        };
+        if self.closing.is_some()
+            || check.issued.elapsed() > HANDOFF_WAIT
+            || check.epoch != live.epoch
+            || !check.stamp.is_current()
+            || !eligible(&self.state.session, check.window, check.id, check.active)
+            || self
+                .state
+                .session
+                .tab(check.id)
+                .is_none_or(|tab| tab.url != handoff.source)
+        {
+            return;
+        }
+        if check.player.is_none() {
+            match handoff.launch.try_recv() {
+                Ok(player) => check.player = Some(player),
+                Err(TryRecvError::Disconnected) => return,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if check.player.as_ref().is_some_and(|host| !host.running()) {
+            return;
+        }
+        if !check.player.as_ref().is_some_and(PlayerWindow::foreground) {
+            self.video_handoff = Some(handoff);
+            return;
+        }
+        if live.view.capture_blocks_reclaim()
+            || live
+                .view
+                .document_stamp_for_source(&handoff.source)
+                .is_none()
+            || !check.stamp.is_current()
+        {
+            return;
+        }
+        let mut check = handoff.check;
+        check.issued = Instant::now();
+        engine::security::edits(&live.view.core, move |risk, scroll| {
+            queue(Msg::UnloadChecked(check, risk, scroll));
+        });
     }
 }
 

@@ -6,7 +6,10 @@ use std::{
     rc::Rc,
     sync::atomic::{AtomicBool, Ordering},
 };
-use webview2_com::{Microsoft::Web::WebView2::Win32::*, ScreenCaptureStartingEventHandler};
+use webview2_com::{
+    Microsoft::Web::WebView2::Win32::*, PermissionRequestedEventHandler,
+    ScreenCaptureStartingEventHandler,
+};
 use windows::{
     core::{Interface, Result},
     Win32::Foundation::E_POINTER,
@@ -79,10 +82,37 @@ fn check_request(
     }
 }
 
+/// Observe device capture requests without intervening in permission decisions.
+pub(super) fn install_device_observer(
+    core: &ICoreWebView2,
+    navigation: Rc<super::Navigation>,
+    notify: impl Fn() + 'static,
+) -> Result<()> {
+    let handler = PermissionRequestedEventHandler::create(Box::new(move |_, args| {
+        let mut kind = COREWEBVIEW2_PERMISSION_KIND::default();
+        let capture = args.is_none_or(|args| {
+            // SAFETY: WebView2 invokes this handler on the controller's STA.
+            unsafe { args.PermissionKind(&mut kind) }.is_err()
+                || kind == COREWEBVIEW2_PERMISSION_KIND_CAMERA
+                || kind == COREWEBVIEW2_PERMISSION_KIND_MICROPHONE
+        });
+        // A transient grant or an open prompt may be absent from the stored
+        // permission snapshot. Keep the veto until replacement content.
+        if capture && !navigation.device_capture_requested.replace(true) {
+            notify();
+        }
+        Ok(())
+    }));
+    let mut token = 0;
+    // SAFETY: Register on the same UI apartment as the controller.
+    unsafe { core.add_PermissionRequested(&handler, &mut token) }
+}
+
 pub(super) fn install(
     core: &ICoreWebView2,
     settings: Rc<RefCell<Settings>>,
     navigation: Rc<super::Navigation>,
+    notify: impl Fn() + 'static,
 ) -> Result<()> {
     let mut token = 0;
     unsafe {
@@ -103,10 +133,10 @@ pub(super) fn install(
                     || !eligible()
                 {
                     args.SetCancel(true)?;
-                } else {
+                } else if !navigation.display_share_requested.replace(true) {
                     // The event precedes the chooser. The engine does not tell
                     // this handler whether a track is still being shared.
-                    navigation.display_share_requested.set(true);
+                    notify();
                 }
                 // Preserve WebView2's chooser and any earlier denial otherwise.
                 Ok(())

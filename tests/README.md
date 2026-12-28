@@ -52,6 +52,8 @@ Use `--sweep` on `modern_memory.py` to recheck activity after one 15-second main
 
 Dispatch the Windows desktop workflow on main with the current successful Windows build run number. It verifies the uploaded artifact and its commit before launching any application. The default jobs check foreground controls, the clipboard and an isolated Edge migration. Each job uses a disposable GitHub-hosted Windows guest.
 
+The default Edge job verifies three regular tabs and two selected preferences in one exported window. It reports `native_edge_tab_status=not_requested`. Set `verify_edge_native=true` to add a separate guest that requires an additional stock Edge New Tab and verifies its restoration as an Astra Start tab.
+
 Enable `verify_display` for high contrast, motion and display scaling. Enable `verify_desktop_extras` for cross-process drag and drop, Japanese input, NVDA, a temporary URL handler and a synthetic login on a loopback page. Each extra runs in a separate guest. The synthetic login uses a separate test host to seed the disposable WebView2 store, then the downloaded Astra executable to verify autofill and removal. These checks must stay on the disposable runners. A missing system feature or a fixture that never reaches the intended interaction leaves that outcome unverified.
 
 ## Native WebRust2 MSE playback in Astra 0.1.19

@@ -17,6 +17,7 @@ type Pending = Arc<Mutex<Option<Snapshot>>>;
 enum Command {
     Save(Pending),
     Checkpoint(Box<Snapshot>, Option<Box<Snapshot>>, Reply<()>),
+    HasImportCheckpoint(Reply<bool>),
     Rollback(Reply<State>),
     Flush(Reply<()>),
     ClearBackups(Reply<()>),
@@ -126,6 +127,10 @@ impl Store {
         let before = self.capture(before)?;
         let after = Snapshot::capture(after, Some(&before));
         self.request(|reply| Command::Checkpoint(Box::new(before), Some(Box::new(after)), reply))
+    }
+
+    pub fn has_import_checkpoint(&self) -> Result<bool, String> {
+        self.request(Command::HasImportCheckpoint)
     }
 
     /// Restores and consumes the most recent import checkpoint.
@@ -249,6 +254,9 @@ fn run(mut database: Database, receiver: mpsc::Receiver<Command>, errors: &Mutex
                         *errors.lock().unwrap_or_else(|error| error.into_inner()) = Some(error);
                     }
                 }
+            }
+            Command::HasImportCheckpoint(reply) => {
+                let _ = reply.send(database.has_import_checkpoint());
             }
             Command::Rollback(reply) => {
                 let outcome = database.rollback();

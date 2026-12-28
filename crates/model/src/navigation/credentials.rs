@@ -145,8 +145,22 @@ pub fn redact_url(value: &mut String) -> bool {
     }
     if changed {
         *value = parsed.into();
+    } else if raw_path(value).is_some_and(|path| {
+        path != parsed.path() && (credential_route(path) || secret_path(path, MAX_REDIRECTS))
+    }) {
+        // URL parsing can discard path segments. The archived value still
+        // has its original spelling until redaction rewrites or clears it.
+        value.clear();
+        return true;
     }
     changed
+}
+
+fn raw_path(value: &str) -> Option<&str> {
+    let (_, rest) = value.split_once("://")?;
+    let authority_and_path = rest.split(['?', '#']).next()?;
+    let slash = authority_and_path.find('/')?;
+    Some(&authority_and_path[slash..])
 }
 
 fn has_userinfo(url: &Url) -> bool {

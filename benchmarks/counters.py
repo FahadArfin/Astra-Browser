@@ -399,6 +399,27 @@ class WindowsMetrics:
         finally:
             self._kernel.CloseHandle(process)
 
+    def active_gpu_engines(self, pids: Iterable[int]) -> list[dict]:
+        """Read positive, process-attributed engine instances from the previous sample."""
+        owned = set(pids)
+        if not self._gpu._has_baseline:
+            return []
+        readings = []
+        for name, percent in self._gpu._array(_GPU_ENGINE) or []:
+            match = _GPU_ENGINE_PATTERN.fullmatch(name)
+            if not match or percent is None or not 0 < percent <= 100:
+                continue
+            pid = int(match["pid"])
+            if pid not in owned:
+                continue
+            _, high, low, _, node = match["adapter"].split("_")
+            kind = re.sub(r"[\s_-]+", "", match["kind"].casefold())
+            readings.append({
+                "pid": pid, "adapter_luid": (int(high, 16) << 32) | int(low, 16),
+                "physical_node": int(node), "kind": kind, "percent": percent,
+            })
+        return readings
+
     def sample(
         self, pids: Iterable[int], *, graphics_pids: Iterable[int] | None = None,
         job_handle: int | None = None,

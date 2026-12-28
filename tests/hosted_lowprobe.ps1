@@ -91,24 +91,36 @@ $failed = $false
 $standard = 'STANDARD medium integrity, default elevation type, Administrators SID absent.'
 $pass = 'PASS scripted Astra caption, restricted host and runtime process job, zero remaining job processes.'
 $runtimeVersion = $null
-$stage = 'runner preflight'
+$stage = 'runner provisioning identity'
 try {
     $runnerPrincipal = [Security.Principal.WindowsPrincipal]::new($runner)
     if ($runner.User.IsWellKnown([Security.Principal.WellKnownSidType]::LocalSystemSid) -or
-        -not $runnerPrincipal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) -or
-        [Diagnostics.Process]::GetCurrentProcess().SessionId -eq 0 -or
-        $env:SystemRoot -ine 'C:\Windows' -or ([IO.DriveInfo]::new('C')).DriveFormat -cne 'NTFS') {
-        throw 'Required desktop and account provisioning capabilities are unavailable.'
+        -not $runnerPrincipal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw 'The hosted provisioner requires an administrator logon.'
     }
 
+    $stage = 'runner desktop session'
+    if ([Diagnostics.Process]::GetCurrentProcess().SessionId -eq 0) {
+        throw 'The hosted runner requires a desktop session.'
+    }
+
+    $stage = 'runner system NTFS volume'
+    if ($env:SystemRoot -ine 'C:\Windows' -or ([IO.DriveInfo]::new('C')).DriveFormat -cne 'NTFS') {
+        throw 'The fixture requires the system Windows directory on the expected NTFS volume.'
+    }
+
+    $stage = 'runner scratch directory ancestry'
     $scratchBase = 'C:\Users\Public\Documents'
-    $current = Get-Item -LiteralPath $scratchBase
+    $current = Get-Item -LiteralPath $scratchBase -Force
     while ($null -ne $current) {
-        if (-not $current.PSIsContainer -or $current.Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) {
+        # DirectoryInfo.Parent returns a CLR object without provider-added properties.
+        if ($current -isnot [IO.DirectoryInfo] -or $current.Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) {
             throw 'The fixture needs a normal directory tree on the system NTFS volume.'
         }
         $current = $current.Parent
     }
+
+    $stage = 'runner Windows build metadata'
     $os = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
     if ($os.CurrentBuildNumber -cne '20348' -or $os.UBR -notmatch '^\d{1,8}$') {
         throw 'Expected Windows Server 2022 build metadata.'

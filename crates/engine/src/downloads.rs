@@ -141,6 +141,7 @@ pub(crate) fn install(
         // Native calls below can dispatch callbacks. Protect this admission
         // before querying the event or refreshing the bounded observer pool.
         let admission = PendingDownload::begin(id);
+        send(crate::Event::DownloadStarted(id));
         // Most tabs never start a download. Allocate their observer registry
         // and register the navigation fallback only when tracking is needed.
         let get_registration =

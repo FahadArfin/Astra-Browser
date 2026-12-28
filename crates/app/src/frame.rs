@@ -630,7 +630,6 @@ enum Address {
     #[default]
     Following,
     Typing,
-    Navigating,
 }
 
 impl Address {
@@ -641,12 +640,7 @@ impl Address {
         if self == Self::Typing {
             return !focused;
         }
-        if before.map(|t| &t.url) != after.map(|t| &t.url) {
-            return true;
-        }
-        // A submitted address can precede the engine's top-level Source event.
-        // Reconcile on completion too, e.g. on cancellation or same-URL reload.
-        self == Self::Navigating && after.is_none_or(|t| t.failed || !t.loading)
+        before.map(|t| &t.url) != after.map(|t| &t.url)
     }
 }
 
@@ -663,6 +657,7 @@ struct Host {
     preview: preview::Preview,
     keyboard: keyboard::Navigation,
     press: Cell<Option<Press>>,
+    middle_press: Cell<Option<Action>>,
     wheel: wheel::Wheel,
     resize: resize::Resize,
     refresh_theme: Cell<bool>,
@@ -767,9 +762,10 @@ impl Frame {
         s: &Settings,
         private: bool,
         size: Option<(i32, i32)>,
+        show: SHOW_WINDOW_CMD,
         no_address_menu_clipboard: bool,
     ) -> Result<Self, String> {
-        Self::create(w, s, private, size, 0, SW_SHOW, no_address_menu_clipboard)
+        Self::create(w, s, private, size, 0, show, no_address_menu_clipboard)
     }
 
     pub(super) fn new_floating(
@@ -919,6 +915,7 @@ impl Frame {
                 preview: preview::Preview::default(),
                 keyboard: keyboard::Navigation::default(),
                 press: Cell::default(),
+                middle_press: Cell::default(),
                 wheel: wheel::Wheel::default(),
                 resize: resize::Resize::default(),
                 refresh_theme: Cell::new(true),
@@ -972,7 +969,8 @@ impl Frame {
         let old = self.host.view.borrow().clone();
         let prev = old.as_deref();
         unsafe {
-            if prev.is_some_and(|v| v.settings.shortcuts != s.shortcuts) {
+            let shortcuts_changed = prev.is_some_and(|v| v.settings.shortcuts != s.shortcuts);
+            if shortcuts_changed {
                 self.address_accessibility.update_shortcut(s, true);
             }
             let mut client = RECT::default();
@@ -989,7 +987,6 @@ impl Frame {
             };
             if address.should_refresh(focused, before, after) {
                 self.set_text(after.map_or("", |tab| tab.url.as_str()));
-                self.host.address.set(Address::Following);
                 if focused {
                     SendMessageW(self.edit, EM_SETSEL, 0, -1);
                 }
@@ -1041,7 +1038,8 @@ impl Frame {
             self.host.scale_edit(dpi);
             if self.fullscreen
                 && (reactivated
-                    || prev.is_none_or(|v| !v.geometry.3)
+                    || shortcuts_changed
+                    || prev.is_none_or(|v| v.geometry != geometry)
                     || before.map(|tab| tab.id) != after.map(|tab| tab.id)
                     || (before.map(|tab| &tab.url) != after.map(|tab| &tab.url)
                         && fullscreen_origin(before) != fullscreen_origin(after)))
@@ -1188,6 +1186,57 @@ impl Frame {
         }
     }
 
+    pub(super) fn menu_anchor(&self) -> Option<(i32, i32)> {
+        let anchor = |layout: &ui::Layout| {
+            layout
+                .hits
+                .iter()
+                .find(|(_, action)| *action == Action::Menu)
+                .map(|(bounds, _)| (bounds.right, bounds.bottom))
+        };
+        if let Some((layout, _)) = self.host.resize.layout.borrow().as_ref() {
+            return anchor(layout);
+        }
+        let view = self.host.view.borrow();
+        anchor(&view.as_ref()?.layout)
+    }
+
+    pub(super) fn track_chrome_menu(
+        &self,
+        show: impl FnOnce() -> Option<Action>,
+    ) -> Option<Action> {
+        let focus_before = unsafe { GetFocus() };
+        let target_before = unsafe { self.host.keyboard.focused_target(self.hwnd) };
+        let selected = show();
+        if selected.is_some() {
+            return selected;
+        }
+        unsafe {
+            // A dismissed native menu may temporarily release keyboard focus.
+            // Leave focus alone if the user activated another window or control.
+            if GetActiveWindow() != self.hwnd || GetForegroundWindow() != self.hwnd {
+                return None;
+            }
+            let current = GetFocus();
+            if current.is_null() && focus_before == self.edit && IsWindowVisible(self.edit) != 0 {
+                SetFocus(self.edit);
+            } else if (current.is_null() || current == self.hwnd)
+                && self.host.keyboard.focused_target(self.hwnd).is_none()
+            {
+                let view = self.host.view.borrow().clone();
+                if let (Some(target), Some(view)) = (target_before, view) {
+                    if let Some(control) =
+                        keyboard::layout_controls(&view.layout, view.settings.vertical)
+                            .find(|control| control.target == target)
+                    {
+                        self.host.keyboard.focus_control(self.hwnd, &view, control);
+                    }
+                }
+            }
+        }
+        None
+    }
+
     pub fn refresh_preview(&self) {
         unsafe {
             self.host.preview.refresh(self.hwnd, &self.host);
@@ -1229,7 +1278,7 @@ impl Frame {
         let was_writing = self.host.writing.replace(true);
         unsafe { SetWindowTextW(self.edit, wide(text).as_ptr()) };
         self.host.writing.set(was_writing);
-        self.host.address.set(Address::Navigating);
+        self.host.address.set(Address::Following);
     }
 
     pub fn bounds(&self) -> Option<[i32; 4]> {
@@ -1504,11 +1553,13 @@ fn fullscreen_origin(tab: Option<&Tab>) -> String {
     }
 }
 
-fn exit_hint(s: &Settings) -> String {
-    model::shortcuts::display(Action::Escape, s)
-        .or_else(|| model::shortcuts::display(Action::Fullscreen, s))
-        .map(|key| format!("Press {key} to exit full screen"))
-        .unwrap_or_else(|| "Click here to exit full screen".into())
+fn exit_hint(s: &Settings) -> (String, bool) {
+    let shortcut = model::shortcuts::display(Action::Escape, s)
+        .or_else(|| model::shortcuts::display(Action::Fullscreen, s));
+    match shortcut {
+        Some(key) => (format!("Press {key} to exit full screen"), true),
+        None => ("Click here to exit full screen".into(), false),
+    }
 }
 
 impl Frame {
@@ -1532,10 +1583,8 @@ impl Frame {
         let mut text = Vec::new();
         // Keep the whole serialized ASCII origin visible, including the
         // registrable domain and port even for an unusually long host.
-        for line in [
-            fullscreen_origin(view.window.active_tab()),
-            exit_hint(&view.settings),
-        ] {
+        let (hint, keyboard_exit) = exit_hint(&view.settings);
+        for line in [fullscreen_origin(view.window.active_tab()), hint] {
             let encoded: Vec<u16> = line.encode_utf16().collect();
             let mut rest = &encoded[..];
             while !rest.is_empty() {
@@ -1589,13 +1638,13 @@ impl Frame {
             return;
         }
         self.host.notice.set(popup);
-        if SetTimer(popup, 1, 4000, None) == 0 {
-            self.host.dismiss_notice();
-        } else {
-            motion::apply_popup_preference(popup);
-            ShowWindow(popup, SW_SHOWNOACTIVATE);
-            UpdateWindow(popup);
+        // Keep the native exit target available if there is no shortcut.
+        if keyboard_exit {
+            SetTimer(popup, 1, 4000, None);
         }
+        motion::apply_popup_preference(popup);
+        ShowWindow(popup, SW_SHOWNOACTIVATE);
+        UpdateWindow(popup);
     }
 }
 
@@ -1872,6 +1921,12 @@ fn tab_at(layout: &ui::Layout, p: POINT) -> Option<u64> {
         }
         _ => None,
     })
+}
+
+fn middle_action(layout: &ui::Layout, p: POINT) -> Option<Action> {
+    tab_at(layout, p)
+        .map(Action::Close)
+        .or_else(|| (layout.hit(p.x, p.y) == Some(Action::NewTab)).then_some(Action::Reopen))
 }
 
 fn insertion_anchor(view: &Snapshot, p: POINT, pinned: Option<bool>) -> Option<(u64, RECT, bool)> {
@@ -2172,6 +2227,16 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         };
     }
     let p = point(lp);
+    let starts_other_press = matches!(
+        msg,
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK
+    );
+    if (starts_other_press || (msg == WM_ACTIVATE && wp as u16 == WA_INACTIVE as u16))
+        && state.middle_press.take().is_some()
+        && GetCapture() == hwnd
+    {
+        ReleaseCapture();
+    }
     if matches!(
         msg,
         WM_KILLFOCUS
@@ -2179,6 +2244,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             | WM_LBUTTONDBLCLK
             | WM_RBUTTONDOWN
             | WM_MBUTTONDOWN
+            | WM_MBUTTONDBLCLK
             | WM_NCLBUTTONDOWN
     ) && state.keyboard.clear(hwnd, &view)
         && msg != WM_KILLFOCUS
@@ -2192,6 +2258,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             | WM_LBUTTONDOWN
             | WM_RBUTTONDOWN
             | WM_MBUTTONDOWN
+            | WM_MBUTTONDBLCLK
             | WM_XBUTTONDOWN
             | WM_KEYDOWN
             | WM_SYSKEYDOWN
@@ -2215,21 +2282,23 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         && state.caption_pressed.get() == 0
     {
         // Require a fresh pointer move before a relocated maximize button can show Snap.
-        caption::highlight(hwnd, &state, &view, 0);
+        caption::highlight(hwnd, &state, layout, 0);
     }
     match msg {
         drop_links::CONFIRM => drop_links::confirm(hwnd, &state, wid),
-        WM_NCHITTEST => return caption::hit(hwnd, &view, p) as LRESULT,
+        WM_NCHITTEST => {
+            return caption::hit(hwnd, layout, dpi, view.geometry.3, p) as LRESULT;
+        }
         WM_NCMOUSEMOVE => {
             hover(hwnd, &state, &view, None);
-            caption::highlight(hwnd, &state, &view, wp as u32);
+            caption::highlight(hwnd, &state, layout, wp as u32);
             // Keep Windows' normal processing of HTMAXBUTTON movement.
             return DefWindowProcW(hwnd, msg, wp, lp);
         }
         WM_NCMOUSEHOVER if wp as u32 == HTMAXBUTTON => {
             if state.caption_pressed.get() == 0
                 && state.caption_hover.get() == HTMAXBUTTON
-                && caption::hit(hwnd, &view, p) == HTMAXBUTTON
+                && caption::hit(hwnd, layout, dpi, view.geometry.3, p) == HTMAXBUTTON
             {
                 return caption::nonclient_pointer(hwnd, msg, wp, lp);
             }
@@ -2237,14 +2306,15 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             return 0;
         }
         WM_NCMOUSELEAVE => {
-            caption::highlight(hwnd, &state, &view, 0);
+            caption::highlight(hwnd, &state, layout, 0);
             return caption::nonclient_pointer(hwnd, msg, wp, lp);
         }
         WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if caption::button(wp as u32) && !view.geometry.3 => {
-            caption::press(hwnd, &state, &view, wp as u32);
+            caption::press(hwnd, &state, layout, wp as u32);
         }
         WM_NCLBUTTONUP if state.caption_pressed.get() != 0 => {
-            caption::release(hwnd, &state, &view, caption::hit(hwnd, &view, p));
+            let hit = caption::hit(hwnd, layout, dpi, view.geometry.3, p);
+            caption::release(hwnd, &state, layout, hit);
         }
         WM_TIMER if wp == preview::HOVER_TIMER => state.preview.show(hwnd, &state, &view),
         WM_TIMER if wp == transitions::TIMER => state.transitions.tick(hwnd, layout),
@@ -2368,6 +2438,13 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 state.resize.size(hwnd, state.edit, &view);
             }
         }
+        WM_POWERBROADCAST if wp as u32 == PBT_APMRESUMEAUTOMATIC => {
+            // The compositor can resume on a different output configuration
+            // while the native window keeps the same size and position.
+            state.resize.display_changed();
+            state.resize.request(wid, true);
+            return 1;
+        }
         WM_DISPLAYCHANGE => {
             state.resize.display_changed();
             state.transitions.invalidate_preferences(hwnd, layout);
@@ -2403,10 +2480,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             return DefWindowProcW(hwnd, msg, wp, lp);
         }
         WM_MOUSEMOVE if state.caption_pressed.get() != 0 => {
-            caption::highlight(hwnd, &state, &view, caption::hit_client(hwnd, &view, p));
+            let hit = caption::hit_client(hwnd, layout, dpi, view.geometry.3, p);
+            caption::highlight(hwnd, &state, layout, hit);
         }
         WM_MOUSEMOVE => {
-            caption::highlight(hwnd, &state, &view, 0);
+            caption::highlight(hwnd, &state, layout, 0);
             match state.press.get() {
                 Some(
                     mut press @ Press {
@@ -2467,7 +2545,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
         }
         WM_LBUTTONUP if state.caption_pressed.get() != 0 => {
-            caption::release(hwnd, &state, &view, caption::hit_client(hwnd, &view, p));
+            let hit = caption::hit_client(hwnd, layout, dpi, view.geometry.3, p);
+            caption::release(hwnd, &state, layout, hit);
         }
         WM_LBUTTONUP => {
             let Some(press) = state.press.take() else {
@@ -2494,9 +2573,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         WM_CAPTURECHANGED | WM_CANCELMODE => {
             state.press.set(None);
+            state.middle_press.set(None);
             clear_tab_drop_marker(hwnd);
             state.caption_pressed.set(0);
-            caption::highlight(hwnd, &state, &view, 0);
+            caption::highlight(hwnd, &state, layout, 0);
             return DefWindowProcW(hwnd, msg, wp, lp);
         }
         WM_CONTEXTMENU if wp as HWND == hwnd => {
@@ -2515,11 +2595,26 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 queue(Msg::At(wid, menu, at.x, at.y));
             }
         }
+        WM_MBUTTONDOWN | WM_MBUTTONDBLCLK => {
+            if GetCapture().is_null() {
+                if let Some(action) = middle_action(layout, p) {
+                    // Only a press that begins on an eligible chrome target owns its release.
+                    SetCapture(hwnd);
+                    if GetCapture() == hwnd {
+                        state.middle_press.set(Some(action));
+                    }
+                }
+            }
+        }
         WM_MBUTTONUP => {
-            if let Some(id) = tab_at(layout, p) {
-                queue(Msg::Act(wid, Action::Close(id)));
-            } else if layout.hit(p.x, p.y) == Some(Action::NewTab) {
-                queue(Msg::Act(wid, Action::Reopen));
+            if let Some(action) = state.middle_press.take() {
+                if GetCapture() == hwnd {
+                    let matches_press = middle_action(layout, p) == Some(action);
+                    ReleaseCapture();
+                    if matches_press {
+                        queue(Msg::Act(wid, action));
+                    }
+                }
             }
         }
         WM_XBUTTONDOWN => return 1,
@@ -2623,11 +2718,9 @@ mod tests {
         assert!(Address::Following.should_refresh(true, Some(&tab), Some(&redirected)));
         assert!(!Address::Typing.should_refresh(true, Some(&tab), Some(&redirected)));
         assert!(Address::Typing.should_refresh(false, Some(&tab), Some(&tab)));
-        assert!(!Address::Navigating.should_refresh(false, Some(&tab), Some(&tab)));
-        assert!(Address::Navigating.should_refresh(false, Some(&tab), Some(&redirected)));
         let mut cancelled = tab.clone();
         cancelled.loading = false;
-        assert!(Address::Navigating.should_refresh(false, Some(&tab), Some(&cancelled)));
+        assert!(!Address::Following.should_refresh(false, Some(&tab), Some(&cancelled)));
         redirected.id += 1;
         assert!(Address::Typing.should_refresh(true, Some(&tab), Some(&redirected)));
     }
@@ -2658,15 +2751,24 @@ mod tests {
         tab.url = "data:text/plain,example".into();
         assert_eq!(fullscreen_origin(Some(&tab)), "Origin unavailable");
         let mut settings = Settings::default();
-        assert_eq!(exit_hint(&settings), "Press Escape to exit full screen");
+        assert_eq!(
+            exit_hint(&settings),
+            ("Press Escape to exit full screen".to_owned(), true)
+        );
         settings
             .shortcuts
             .insert("Escape".into(), "Disabled".into());
-        assert_eq!(exit_hint(&settings), "Press F11 to exit full screen");
+        assert_eq!(
+            exit_hint(&settings),
+            ("Press F11 to exit full screen".to_owned(), true)
+        );
         settings
             .shortcuts
             .insert("Fullscreen".into(), "Disabled".into());
-        assert_eq!(exit_hint(&settings), "Click here to exit full screen");
+        assert_eq!(
+            exit_hint(&settings),
+            ("Click here to exit full screen".to_owned(), false)
+        );
     }
 
     #[test]

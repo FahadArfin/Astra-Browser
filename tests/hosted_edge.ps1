@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Exe,
-    [Parameter(Mandatory)][string]$Out
+    [Parameter(Mandatory)][string]$Out,
+    [switch]$VerifyNativeNewTab
 )
 
 Set-StrictMode -Version Latest
@@ -30,6 +31,7 @@ $stage = 'output directory validation'
 $cleanupFailed = $false
 $savedEnvironment = @{}
 $firewallError = $null
+$nativeStatus = if ($VerifyNativeNewTab) { 'not_run' } else { 'not_requested' }
 
 function ConvertTo-CanonicalFirewallSubnet([string]$Value) {
     $address, $mask = $Value -split '/', 2
@@ -213,10 +215,11 @@ try {
 
     $stage = 'running the isolated stock Edge export and Astra import'
     $fixtureTemp = (New-Item -ItemType Directory -Path (Join-Path $scratch 'temp')).FullName
-    foreach ($name in 'ASTRA_EDGE_HOSTED_EXECUTABLE', 'TEMP', 'TMP', 'DEBUG') {
+    foreach ($name in 'ASTRA_EDGE_HOSTED_EXECUTABLE', 'ASTRA_EDGE_NATIVE_NEW_TAB', 'TEMP', 'TMP', 'DEBUG') {
         $savedEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
     }
     $env:ASTRA_EDGE_HOSTED_EXECUTABLE = $edge
+    $env:ASTRA_EDGE_NATIVE_NEW_TAB = if ($VerifyNativeNewTab) { '1' } else { '0' }
     $env:TEMP = $fixtureTemp
     $env:TMP = $fixtureTemp
     $env:DEBUG = ''
@@ -227,7 +230,22 @@ try {
     $logPath = Join-Path $raw 'roundtrip_edge.log'
     [string]$log = if (Test-Path -LiteralPath $logPath) { Get-Content -Raw -LiteralPath $logPath } else { '' }
     if ($exitCode -ne 0) {
-        # Publish only known fixture phases. The raw browser log remains in scratch.
+        # Publish only known fixture phases and native probe outcomes.
+        if ($VerifyNativeNewTab) {
+            $nativeCodes = @(
+                'observed', 'closed', 'different_layout', 'not_committed',
+                'different_internal_address', 'different_address', 'query_tabs_failed',
+                'no_active_fixture_tab', 'create_tab_failed', 'invalid_probe_tab_id',
+                'read_probe_failed', 'restore_selection_failed', 'read_retained_tab_failed',
+                'evaluation_timeout', 'target_closed', 'evaluation_failed'
+            )
+            $nativeMarkers = [regex]::Matches($log, '(?m)^ASTRA_EDGE_NATIVE_STATUS ([a-z_]+)\r?$')
+            if ($nativeMarkers.Count -gt 0) {
+                $key = $nativeMarkers[$nativeMarkers.Count - 1].Groups[1].Value
+                if ($key -cin $nativeCodes) { $nativeStatus = $key }
+            }
+        }
+        # The raw browser log remains in scratch.
         $fixtureStages = @{
             fixture_workspace = 'preparing the disposable workspace'
             launch_preflight = 'verifying the installed Edge launch'
@@ -237,9 +255,10 @@ try {
             extension_worker = 'verifying the loaded companion service worker'
             primary_window = 'preparing the primary fixture window'
             native_tab = 'probing the stock Edge New Tab page'
+            native_tab_fixture_identity = 'checking the fixture tabs after the stock New Tab probe'
             configure_workspace = 'pinning, grouping and muting the source tabs'
             secondary_window = 'preparing the excluded fixture window'
-            native_tab_retention = 'verifying the retained stock Edge New Tab page'
+            source_tab_identity = 'verifying the selected source tabs'
             export_window = 'opening the companion export window'
             export_selection = 'selecting export windows and preferences'
             export_download = 'downloading the companion export'
@@ -271,14 +290,13 @@ try {
         -Algorithm SHA256).Hash.ToLowerInvariant()
     $requests = @($result.astra_requests_by_path.PSObject.Properties.Name)
     $nativeTabTransferred = $result.native_edge_tab_transferred
-    $expectedTabs = if ($nativeTabTransferred) { 4 } else { 3 }
-    $nativeTabEvidence = if ($nativeTabTransferred) {
-        $result.native_edge_tab_status -ceq 'observed' -and
+    $expectedTabs = if ($VerifyNativeNewTab) { 4 } else { 3 }
+    $nativeTabEvidence = if ($VerifyNativeNewTab) {
+        $nativeTabTransferred -eq $true -and $result.native_edge_tab_status -ceq 'observed' -and
             $result.native_edge_source_address -cin @('edge://newtab', 'edge://newtab/')
     } else {
-        $null -eq $result.native_edge_source_address -and $result.native_edge_tab_status -cin @(
-            'not_committed', 'different_internal_address', 'different_address', 'different_layout',
-            'creation_rejected', 'closed')
+        $nativeTabTransferred -eq $false -and $null -eq $result.native_edge_source_address -and
+            $result.native_edge_tab_status -ceq 'not_requested'
     }
     if ($case.exit -ne 0 -or $summary.sha256 -cne $candidateHash -or $result.sha256 -cne $candidateHash -or
         $result.export_sha256 -cne $exportHash -or $result.source_browser -cne 'edge' -or
@@ -370,7 +388,14 @@ if ($cleanupFailed) {
     $verification = $null
 }
 if ($null -ne $output) {
-    $report = if ($null -ne $verification) { $verification } else { @{ status = 'failed'; stage = $stage } }
+    $report = if ($null -ne $verification) { $verification } else {
+        @{
+            status = 'failed'
+            stage = $stage
+            native_edge_tab_transferred = $false
+            native_edge_tab_status = $nativeStatus
+        }
+    }
     if ($null -ne $firewallError) { $report['firewall_error'] = $firewallError }
     $report | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $output 'hosted-edge-result.json') -Encoding utf8
 }

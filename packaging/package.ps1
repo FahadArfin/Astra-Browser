@@ -10,7 +10,10 @@ param(
 
     [string]$MakensisPath,
 
-    [Security.Cryptography.X509Certificates.X509Certificate2]$ManifestSigner
+    [Security.Cryptography.X509Certificates.X509Certificate2]$ManifestSigner,
+
+    # Required with MakensisPath. Include notices for the compiler's redistributable installer components.
+    [string]$MakensisNoticesPath
 )
 
 $ErrorActionPreference = 'Stop'
@@ -27,6 +30,19 @@ if ($Version -and $Version -ne $manifestVersion) {
     throw "Package version $Version does not match application version $manifestVersion."
 }
 $Version = $manifestVersion
+
+if ([bool]$MakensisPath -ne [bool]$MakensisNoticesPath) {
+    throw 'Specify MakensisPath and MakensisNoticesPath together, or omit both to use the pinned compiler.'
+}
+if ($MakensisPath) {
+    $noticesPath = (Resolve-Path -LiteralPath $MakensisNoticesPath).Path
+    $noticeEncoding = [Text.UTF8Encoding]::new($false, $true)
+    $noticeBytes = Read-ReleaseMetadata $noticesPath (4MB)
+    $compilerNotices = $noticeEncoding.GetString($noticeBytes).TrimStart([char]0xFEFF)
+    if ([string]::IsNullOrWhiteSpace($compilerNotices)) {
+        throw 'MakensisNoticesPath must contain the UTF-8 notices for the custom compiler distribution.'
+    }
+}
 
 function Assert-X64Executable([string]$Path) {
     $reader = [IO.BinaryReader]::new([IO.File]::OpenRead($Path))
@@ -50,6 +66,27 @@ function Assert-X64Executable([string]$Path) {
     }
     finally {
         $reader.Dispose()
+    }
+}
+
+function Assert-AstraExecutable([string]$Path, [string]$ExpectedVersion) {
+    Assert-X64Executable $Path
+
+    $metadata = [Diagnostics.FileVersionInfo]::GetVersionInfo($Path)
+    if ($metadata.ProductName -cne 'Astra Browser' -or $metadata.OriginalFilename -cne 'astra.exe') {
+        throw "Expected Astra Browser version metadata in $Path. Rebuild astra.exe from this checkout."
+    }
+
+    $expected = [version]"$ExpectedVersion.0"
+    $fileVersion = [version]::new(
+        $metadata.FileMajorPart, $metadata.FileMinorPart, $metadata.FileBuildPart, $metadata.FilePrivatePart
+    )
+    $productVersion = [version]::new(
+        $metadata.ProductMajorPart, $metadata.ProductMinorPart, $metadata.ProductBuildPart, $metadata.ProductPrivatePart
+    )
+    if ($fileVersion -ne $expected -or $productVersion -ne $expected -or
+        $metadata.FileVersion -cne $ExpectedVersion -or $metadata.ProductVersion -cne $ExpectedVersion) {
+        throw "Expected Astra Browser $ExpectedVersion in $Path. Found file version '$($metadata.FileVersion)' ($fileVersion) and product version '$($metadata.ProductVersion)' ($productVersion)."
     }
 }
 
@@ -149,7 +186,6 @@ if ($Version.Split('.') | Where-Object { [int]$_ -gt 65535 }) {
 }
 
 $sourceExe = (Resolve-Path -LiteralPath $ExePath).Path
-Assert-X64Executable $sourceExe
 $repoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $destination = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDir)
 $publishedSignature = Join-Path $destination 'SHA256SUMS.p7s'
@@ -202,6 +238,7 @@ try {
             'Delete "$INSTDIR\{0}"' -f $name.Replace('/', '\')
         }
     }
+    Assert-AstraExecutable $packageFiles['astra.exe'] $Version
     Set-Content -LiteralPath (Join-Path $stage 'payload-uninstall.nsh') -Value $uninstallCommands -Encoding Ascii
     Copy-PackageFile (Join-Path $PSScriptRoot 'installer.nsi') (Join-Path $stage 'installer.nsi')
 
@@ -210,6 +247,21 @@ try {
     }
     else {
         Get-PackagingCompiler $stage $cacheRoot
+    }
+    if ($MakensisPath) {
+        $compilerHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $compiler).Hash.ToLowerInvariant()
+        # The compiler digest identifies makensis.exe. The supplied notices cover
+        # redistributable components such as installer stubs and plugins.
+        $overrideNotice = @"
+
+Custom NSIS compiler used for this Setup
+---------------------------------------
+
+Compiler executable SHA-256: $compilerHash
+
+$compilerNotices
+"@
+        [IO.File]::AppendAllText($packageFiles['THIRD_PARTY_NOTICES.txt'], $overrideNotice, $noticeEncoding)
     }
     Push-Location -LiteralPath $stage
     try {
@@ -221,11 +273,15 @@ try {
     finally {
         Pop-Location
     }
+    if ($MakensisPath -and (Get-FileHash -Algorithm SHA256 -LiteralPath $compiler).Hash -ne $compilerHash) {
+        throw 'The custom NSIS compiler changed while building Setup.'
+    }
 
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zipName = "Astra-Browser-$Version-win-x64-portable.zip"
     $packageFiles['Launch Astra Portable.cmd'] = Join-Path $PSScriptRoot 'Launch Astra Portable.cmd'
+    $packageFiles['copy-portable-profile.ps1'] = Join-Path $PSScriptRoot 'copy-portable-profile.ps1'
     Write-PortableZip (Join-Path $artifacts $zipName) $packageFiles
     Copy-PackageFile $packageFiles['astra.exe'] (Join-Path $artifacts 'astra.exe')
 

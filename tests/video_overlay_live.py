@@ -6,6 +6,8 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -275,10 +277,30 @@ def assess(report):
     return "inconclusive"
 
 
+def verify_bt709_limited(ffprobe, clip, width, height):
+    expected = {
+        "codec_name": "h264", "width": width, "height": height, "pix_fmt": "yuv420p",
+        "color_primaries": "bt709", "color_transfer": "bt709", "color_space": "bt709",
+        "color_range": "tv", "chroma_location": "left",
+    }
+    reply = subprocess.run(
+        [ffprobe, "-v", "error", "-select_streams", "v",
+         "-show_entries", f"stream={','.join(expected)}", "-of", "json", clip],
+        capture_output=True, check=True, timeout=10,
+    )
+    streams = json.loads(reply.stdout).get("streams")
+    if streams != [expected]:
+        raise DiagnosticError("The clip did not match its H.264 BT.709 limited-range fixture settings")
+    return streams[0]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", required=True, type=Path)
     parser.add_argument("--ffmpeg", default=playback.ffmpeg_path(), type=Path)
+    parser.add_argument("--bt709-limited", action="store_true",
+                        help="Use a verified H.264 BT.709 limited-range fixture")
+    parser.add_argument("--ffprobe", type=Path, help="Verify --bt709-limited clip metadata")
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--visible-display", action="store_true",
                         help="Run the fixture in the foreground on a dedicated test display/session")
@@ -293,6 +315,14 @@ def main():
         parser.error("Use an existing Windows Astra.exe")
     if not args.ffmpeg or not args.ffmpeg.is_file():
         parser.error("Supply --ffmpeg pointing to FFmpeg with libx264")
+    if args.bt709_limited:
+        if args.ffprobe is None:
+            sibling = args.ffmpeg.with_name("ffprobe.exe")
+            args.ffprobe = sibling if sibling.is_file() else shutil.which("ffprobe")
+        if not args.ffprobe or not Path(args.ffprobe).is_file():
+            parser.error("Supply --ffprobe for the BT.709 limited-range fixture")
+    elif args.ffprobe:
+        parser.error("--ffprobe requires --bt709-limited")
     if args.size and not args.native_fullscreen:
         parser.error("--size requires --native-fullscreen")
     size = [1920, 1080]
@@ -310,7 +340,11 @@ def main():
     try:
         with tempfile.TemporaryDirectory(prefix="astra-overlay-media-") as folder:
             width, height = size
-            clip, report["fixture"] = playback.generate(args.ffmpeg, height, Path(folder), "autoplay", width=width)
+            clip, report["fixture"] = playback.generate(
+                args.ffmpeg, height, Path(folder), "autoplay", width=width, bt709_limited=args.bt709_limited,
+            )
+            if args.bt709_limited:
+                report["fixture"]["stream"] = verify_bt709_limited(args.ffprobe, clip, width, height)
             if args.visible_display:
                 run(exe, clip, None, report, trace_startup=args.trace_startup)
             else:

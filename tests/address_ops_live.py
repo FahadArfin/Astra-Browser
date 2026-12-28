@@ -485,9 +485,13 @@ class AddressRun(FeatureRun):
         self.scalar(self.edit, message)
 
     def copy_text(self, text, message=WM_COPY):
+        # Navigation moves focus into WebView2. Set a focused draft so the
+        # previous page's asynchronous updates cannot replace the fixture text.
+        self.focus_edit()
         before = self.clipboard_sequence()
         self.edit_text(text)
         self.select_address(0, len(text.encode("utf-16-le")) // 2)
+        assert_equal(self.address_text(), text, "Fixture text selected for clipboard copy")
         self.clipboard_message(message)
         self.wait("a new value on the private clipboard",
                   lambda: self.clipboard_sequence() not in (0, before))

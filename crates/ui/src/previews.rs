@@ -134,15 +134,22 @@ impl State {
             + self.running.as_ref().map_or(0, |job| job.bytes)
     }
 
+    fn evict_one(&mut self) -> usize {
+        // Preserve capture order for throttling while evicting unseen images
+        // first, followed by images that were used least recently.
+        let (index, _) = self
+            .recent
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, entry)| (!entry.unseen(), entry.last_used))
+            .expect("eviction requires a cached image");
+        self.recent.remove(index).unwrap().image.bytes()
+    }
+
     fn trim(&mut self, max_cached_bytes: usize) {
         let mut cached = self.cached_bytes();
         while cached > max_cached_bytes {
-            let oldest = self.recent.iter().position(Cached::unseen).unwrap_or(0);
-            let entry = self
-                .recent
-                .remove(oldest)
-                .expect("cached bytes require an image");
-            cached -= entry.image.bytes();
+            cached -= self.evict_one();
         }
     }
 
@@ -293,7 +300,7 @@ impl State {
         {
             self.recent.retain(|entry| entry.id != job.id);
             if self.recent.len() == LIMIT {
-                self.recent.pop_front();
+                self.evict_one();
             }
             let now = Instant::now();
             self.recent.push_back(Cached {

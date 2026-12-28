@@ -173,6 +173,16 @@ impl Database {
         Ok(())
     }
 
+    pub(crate) fn has_import_checkpoint(&self) -> Result<bool, String> {
+        self.conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM import_checkpoint WHERE id = 1)",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(sql_message)
+    }
+
     pub(crate) fn rollback(&mut self) -> Result<State, String> {
         let tx = self.conn.transaction().map_err(sql_message)?;
         let state = tx

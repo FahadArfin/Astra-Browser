@@ -1,20 +1,37 @@
 //! Keyboard navigation for controls that share the frame's client HWND.
 use super::*;
 use windows_sys::Win32::UI::Input::Ime::{
-    CS_INSERTCHAR, GCS_COMPATTR, GCS_COMPCLAUSE, GCS_COMPREADATTR, GCS_COMPREADCLAUSE,
-    GCS_COMPREADSTR, GCS_COMPSTR, GCS_CURSORPOS, GCS_DELTASTART, IMN_CHANGECANDIDATE,
-    IMN_CLOSECANDIDATE, IMN_OPENCANDIDATE,
+    ImmGetVirtualKey, CS_INSERTCHAR, GCS_COMPATTR, GCS_COMPCLAUSE, GCS_COMPREADATTR,
+    GCS_COMPREADCLAUSE, GCS_COMPREADSTR, GCS_COMPSTR, GCS_CURSORPOS, GCS_DELTASTART,
+    IMN_CHANGECANDIDATE, IMN_CLOSECANDIDATE, IMN_OPENCANDIDATE,
 };
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct InputMethod {
     composing: bool,
     candidates: u32,
+    owned_keys: [u64; 4],
 }
 
 impl InputMethod {
     pub(super) fn active(self) -> bool {
         self.composing || self.candidates != 0
+    }
+
+    fn owns_key(&mut self, key: u8, down: bool, repeated: bool, ime_handled: bool) -> bool {
+        let active = self.active();
+        let keys = &mut self.owned_keys[usize::from(key / 64)];
+        let bit = 1u64 << (key % 64);
+
+        // A candidate can close on the first keydown. Keep repeats of that
+        // same press in EDIT, and let each fresh press be classified anew.
+        let owned = down && (ime_handled || active || repeated && *keys & bit != 0);
+        if owned {
+            *keys |= bit;
+        } else {
+            *keys &= !bit;
+        }
+        owned
     }
 
     fn apply(&mut self, event: ImeEvent) {
@@ -105,20 +122,56 @@ pub(super) unsafe fn unicode_char(hwnd: HWND, value: WPARAM, lp: LPARAM) -> LRES
     if value == UNICODE_NOCHAR as usize {
         return 1;
     }
-    if let Some(character) = u32::try_from(value).ok().and_then(char::from_u32) {
-        for unit in character.encode_utf16(&mut [0; 2]) {
-            SendMessageW(hwnd, WM_CHAR, usize::from(*unit), lp);
-        }
+    let Some(character) = u32::try_from(value).ok().and_then(char::from_u32) else {
+        return 0;
+    };
+    let mut units = [0; 3];
+    if let [unit] = character.encode_utf16(&mut units) {
+        SendMessageW(hwnd, WM_CHAR, usize::from(*unit), lp);
+        return 0;
+    }
+
+    if GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & ES_READONLY as u32 != 0 {
+        return 0;
+    }
+    let (mut start, mut end) = (0u32, 0u32);
+    SendMessageW(
+        hwnd,
+        EM_GETSEL,
+        (&mut start as *mut u32) as WPARAM,
+        (&mut end as *mut u32) as LPARAM,
+    );
+    let length = GetWindowTextLengthW(hwnd).max(0) as usize;
+    let limit = SendMessageW(hwnd, EM_GETLIMITTEXT, 0, 0).max(0) as usize;
+    let selected = end.saturating_sub(start) as usize;
+    let remaining = limit.saturating_sub(length.saturating_sub(selected));
+    if remaining >= 2 {
+        // Keep the surrogate pair together in one undoable native edit.
+        SendMessageW(hwnd, EM_REPLACESEL, 1, units.as_ptr() as LPARAM);
     }
     0
 }
 
 pub(crate) fn address_owns_key(msg: &MSG, ctrl: bool, alt: bool) -> bool {
-    native_input_key(msg.wParam as u16, ctrl, alt)
-        || unsafe {
-            host(GetParent(msg.hwnd)).is_some_and(|host| host.input_method.get().active())
-                || is_dead_key(msg)
-        }
+    let down = matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN);
+    let repeated = msg.lParam & (1 << 30) != 0;
+    let ime_handled = down && msg.wParam == usize::from(VK_PROCESSKEY);
+    // The first press may arrive as VK_PROCESSKEY. Keep its original VK so
+    // repeats arriving after composition ends still match the same press.
+    let key = if ime_handled {
+        unsafe { ImmGetVirtualKey(msg.hwnd) as usize }
+    } else {
+        msg.wParam
+    };
+    let owned = u8::try_from(key).ok().is_some_and(|key| unsafe {
+        host(GetParent(msg.hwnd)).is_some_and(|host| {
+            let mut input_method = host.input_method.get();
+            let owned = input_method.owns_key(key, down, repeated, ime_handled);
+            host.input_method.set(input_method);
+            owned
+        })
+    });
+    down && (owned || native_input_key(msg.wParam as u16, ctrl, alt) || unsafe { is_dead_key(msg) })
 }
 
 fn native_input_key(key: u16, ctrl: bool, alt: bool) -> bool {
@@ -137,7 +190,8 @@ fn native_input_key(key: u16, ctrl: bool, alt: bool) -> bool {
             | VK_MODECHANGE
             | VK_JUNJA
             | VK_FINAL
-    ) || alt && (ctrl || matches!(key, VK_NUMPAD0..=VK_NUMPAD9 | VK_ADD))
+    ) || (ctrl && alt)
+        || model::shortcuts::is_alt_numpad_input(u32::from(key), alt)
 }
 
 unsafe fn is_dead_key(msg: &MSG) -> bool {
@@ -439,7 +493,7 @@ impl Navigation {
             }
         }
         if let Some((r, _)) = layout.hits.iter().find(|(_, a)| *a == Action::Menu) {
-            queue(Msg::At(wid, Action::Menu, r.left, r.bottom));
+            queue(Msg::At(wid, Action::Menu, r.right, r.bottom));
         } else {
             queue(Msg::Act(wid, Action::Menu));
         }
@@ -491,9 +545,6 @@ pub(super) fn activate(view: &Snapshot, control: Control, retain_focus: bool) {
         // Keep the tab strip focused after keyboard or assistive activation.
         // F6 then moves into the selected tab's document when requested.
         queue(Msg::AccessibilitySelect(id, tab));
-    } else if action == Action::Menu {
-        let bounds = control.bounds;
-        queue(Msg::At(id, action, bounds.left, bounds.bottom));
     } else {
         queue(Msg::Act(id, action));
     }

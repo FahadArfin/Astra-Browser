@@ -142,6 +142,7 @@ COUNTERS = {
     "video_codec_percent": "percent",
     "process_count": "processes",
 }
+COMPLETE_MEMORY_METRICS = {"private_ws_bytes", "private_commit_bytes"}
 SAMPLE_METRICS = {
     **COUNTERS,
     "dropped_video_frames": "frames",
@@ -942,7 +943,7 @@ class Protocol:
         info = self.rpc("Target.getTargets")["targetInfos"]
         return {tab["targetId"]: tab["url"] for tab in info if tab["type"] == "page"}
 
-    def evaluate(self, tab, expression):
+    def evaluate(self, tab, expression, *, user_gesture=True):
         if self.firefox:
             result = self.rpc("script.evaluate", {
                 "expression": expression, "target": {"context": tab}, "awaitPromise": True,
@@ -951,7 +952,7 @@ class Protocol:
         if tab not in self.sessions:
             self.sessions[tab] = self.rpc("Target.attachToTarget", {"targetId": tab, "flatten": True})["sessionId"]
         result = self.rpc("Runtime.evaluate", {
-            "expression": expression, "returnByValue": True, "awaitPromise": True, "userGesture": True,
+            "expression": expression, "returnByValue": True, "awaitPromise": True, "userGesture": user_gesture,
         }, self.sessions[tab])
         if not result.get("exceptionDetails") and result.get("result", {}).get("type") == "string":
             return json.loads(result["result"]["value"])
@@ -996,11 +997,17 @@ def debug_port():
         return listener.getsockname()[1]
 
 
-VIDEO_SCRIPT = """JSON.stringify((() => {
-  const video = [...document.querySelectorAll('video')].sort((a, b) =>
-    b.videoWidth * b.videoHeight - a.videoWidth * a.videoHeight)[0];
+VIDEO_STATE_EXPRESSION = """((expectedUrl) => {
+  if (expectedUrl && location.href !== expectedUrl) return null;
+  const videos = [...document.querySelectorAll('video')];
+  const candidates = expectedUrl ? videos.filter(video => {
+    const bounds = video.getBoundingClientRect();
+    return !video.ended && bounds.width > 0 && bounds.height > 0 &&
+           getComputedStyle(video).visibility === 'visible';
+  }) : videos;
+  const video = candidates.sort((a, b) => b.videoWidth * b.videoHeight - a.videoWidth * a.videoHeight)[0];
   if (!video) return null;
-  if (video.paused && !video.ended) video.play().catch(() => {});
+  if (!expectedUrl && video.paused && !video.ended) video.play().catch(() => {});
   const key = '__astraBenchmarkTelemetry';
   if (!video[key]) {
     const history = video[key] = [];
@@ -1012,6 +1019,11 @@ VIDEO_SCRIPT = """JSON.stringify((() => {
       };
       video.requestVideoFrameCallback(frame);
     }
+  }
+  if (expectedUrl && video[key].source !== video.currentSrc) {
+    video[key].source = video.currentSrc;
+    video[key].playerId = video.currentSrc ? crypto.randomUUID() : null;
+    video[key].length = 0;
   }
   const time = video.currentTime;
   let bufferAhead = null;
@@ -1034,8 +1046,11 @@ VIDEO_SCRIPT = """JSON.stringify((() => {
   const quality = video.getVideoPlaybackQuality?.();
   return {width: video.videoWidth, height: video.videoHeight, live: video.duration === Infinity,
           paused: video.paused, time, frames: quality?.totalVideoFrames,
-          dropped: quality?.droppedVideoFrames, history: video[key].splice(0), bufferAhead, waitingForData};
-})())"""
+          dropped: quality?.droppedVideoFrames, history: video[key].splice(0), bufferAhead, waitingForData,
+          ...(expectedUrl ? {playerId: video[key].playerId, seeking: video.seeking,
+                             pageVisible: document.visibilityState === 'visible'} : {})};
+})"""
+VIDEO_SCRIPT = f"JSON.stringify({VIDEO_STATE_EXPRESSION}(null))"
 
 
 def matching_targets(protocol, urls):
@@ -1043,8 +1058,33 @@ def matching_targets(protocol, urls):
     return {url: by_url[url] for url in urls if url in by_url}
 
 
-def video_state(protocol, targets):
+def video_state(protocol, targets, *, observe_only=False):
+    if observe_only:
+        return {
+            url: protocol.evaluate(tab, f"JSON.stringify({VIDEO_STATE_EXPRESSION}({json.dumps(url)}))",
+                                   user_gesture=False)
+            for url, tab in targets.items()
+        }
     return {url: protocol.evaluate(tab, VIDEO_SCRIPT) for url, tab in targets.items()}
+
+
+def kick_playback_interval(before, after, resolution):
+    """Return advancing live media seconds and non-dropped frames from one player."""
+    for state in (before, after):
+        if (not state or state.get("paused") is not False or state.get("seeking") is not False
+                or not state.get("pageVisible") or not state.get("live") or not state.get("playerId")
+                or (state.get("width"), state.get("height")) != resolution):
+            return None
+        if any(state.get(field) is None for field in ("time", "frames", "dropped")):
+            return None
+    if before["playerId"] != after["playerId"]:
+        return None
+    seconds = after["time"] - before["time"]
+    frames = after["frames"] - before["frames"]
+    dropped = after["dropped"] - before["dropped"]
+    if seconds > 0 and 0 <= dropped < frames:
+        return seconds, frames - dropped
+    return None
 
 
 def simultaneous_streams_advanced(previous, current, urls):
@@ -1179,6 +1219,8 @@ def fixture_urls(args, fixtures, scenario, key):
         url = getattr(args, f"{service}_url")
         if not url:
             raise Unsupported(f"Supply an authorized --{service}-url for this workload")
+        if scenario.name == "kick-live" and not re.fullmatch(r"https://(?:www\.)?kick\.com/[A-Za-z0-9_-]+/?", url):
+            raise Unsupported("Supply a direct public HTTPS Kick channel URL without a query or fragment")
         media.append(url)
     if scenario.name == "live-plus-social" and media[0] in urls:
         raise Unsupported("The Twitch URL must be distinct from the five social URLs")
@@ -1669,6 +1711,15 @@ def measure_job(args, scenario, browser, profile, fixtures, key, urls, video_url
             latest_video = {}
             simultaneous_streams = scenario.name == "simultaneous-streams"
             simultaneous_progress_intervals = 0
+            kick_live = scenario.name == "kick-live"
+            kick_evidence = {
+                "verified_intervals": 0,
+                "media_seconds_advanced": 0.0,
+                "non_dropped_frames": 0,
+                "complete_process_memory_samples": 0,
+            }
+            if kick_live:
+                details["kick_playback"] = kick_evidence
             media_quality_ok = True
             stream_resolution = (scenario.youtube_resolution or args.stream_resolution) if video_urls else None
             if arm_remote:
@@ -1689,7 +1740,7 @@ def measure_job(args, scenario, browser, profile, fixtures, key, urls, video_url
                         notes.append(f"Automation matched {len(media_targets)}/{len(video_urls)} exact video URLs")
                     elif media_targets:
                         def starting_video():
-                            state = video_state(protocol, media_targets)
+                            state = video_state(protocol, media_targets, observe_only=kick_live)
                             return state if all(item and not item["paused"] and item["width"] and item["height"]
                                                 for item in state.values()) else None
 
@@ -1713,7 +1764,11 @@ def measure_job(args, scenario, browser, profile, fixtures, key, urls, video_url
                 record_fixture_page_loads(events, details, restored_loaded)
             if media_targets and initial_video:
                 try:
-                    video_state(protocol, media_targets)  # Discard startup and settle callbacks.
+                    settled_video = video_state(protocol, media_targets, observe_only=kick_live)
+                    if kick_live:
+                        latest_video = settled_video
+                        if settled_video.get(video_urls[0]):
+                            initial_video = settled_video
                 except Exception as error:
                     notes.append(f"Media telemetry stopped ({type(error).__name__})")
                     media_targets = {}
@@ -1792,7 +1847,20 @@ def measure_job(args, scenario, browser, profile, fixtures, key, urls, video_url
                 if media_targets and initial_video:
                     try:
                         previous_video = latest_video
-                        latest_video = video_state(protocol, media_targets)
+                        latest_video = video_state(protocol, media_targets, observe_only=kick_live)
+                        if kick_live:
+                            channel = video_urls[0]
+                            progress = kick_playback_interval(
+                                previous_video.get(channel), latest_video.get(channel), stream_resolution
+                            )
+                            if progress is not None:
+                                media_seconds, frames = progress
+                                kick_evidence["verified_intervals"] += 1
+                                kick_evidence["media_seconds_advanced"] += media_seconds
+                                kick_evidence["non_dropped_frames"] += frames
+                                if all(counters[metric] is not None
+                                       for metric in ("private_ws_bytes", "private_commit_bytes")):
+                                    kick_evidence["complete_process_memory_samples"] += 1
                         if simultaneous_streams and simultaneous_streams_advanced(
                             previous_video, latest_video, video_urls
                         ):
@@ -1921,6 +1989,16 @@ def measure_job(args, scenario, browser, profile, fixtures, key, urls, video_url
                                 f"Fewer than two presented frame-rate samples or a median below "
                                 f"{YOUTUBE_MIN_PRESENTED_FPS} frames per second"
                             )
+            if kick_live:
+                kick_evidence["media_seconds_advanced"] = round(kick_evidence["media_seconds_advanced"], 3)
+                player = latest_video.get(video_urls[0]) or {}
+                kick_evidence["last_player"] = {
+                    field: player.get(field) for field in ("width", "height", "live", "paused", "pageVisible")
+                }
+                if kick_evidence["verified_intervals"] < 2:
+                    notes.append("Fewer than two sample intervals verified visible Kick livestream clock and frame progress")
+                if kick_evidence["complete_process_memory_samples"] < 2:
+                    notes.append("Fewer than two advancing Kick intervals had complete Job Object memory samples")
             if simultaneous_streams:
                 details["simultaneous_progress_intervals"] = simultaneous_progress_intervals
                 if not simultaneous_progress_intervals:
@@ -1942,7 +2020,7 @@ def measure_job(args, scenario, browser, profile, fixtures, key, urls, video_url
                         observation(events, "memory_recovered_bytes", statistics.median(before[-3:]) - statistics.median(after[-3:]))
                     else:
                         notes.append("Fewer than three whole-tree memory samples were available before or after closing heavy tabs")
-            if scenario.name in {"idle-30m", "endurance"} and len(memory_timeline) >= 8:
+            if scenario.name in {"idle-30m", "endurance"} and sampled >= 8 and len(memory_timeline) == sampled:
                 quartile = len(memory_timeline) // 4
                 first = memory_timeline[:quartile]
                 last = memory_timeline[-quartile:]
@@ -2011,6 +2089,7 @@ def condition(args, scenario, host):
     recipe = {
         "contract": 3 if scenario.action in {"warm", "restore", "recover", "churn"} else CONTRACT_VERSION,
         "cpu_accounting": "job-query-midpoint",
+        "private_memory_coverage": "every-sample",
         "scenario": scenario.name, "fixture_tabs": scenario.tabs,
         "seconds": user_duration(args, scenario), "settle_seconds": args.settle,
         "interval_seconds": args.interval, "timeout_seconds": args.timeout,
@@ -2047,13 +2126,15 @@ def condition(args, scenario, host):
         recipe["fullscreen_confirmation"] = "exact-monitor-and-original-window-bounds"
     if args.unoccluded:
         recipe["window_placement"] = "primary-work-area-center-topmost-without-activation"
+    if scenario.name == "kick-live":
+        recipe["kick_guest_check"] = "visible-same-player-clock-frames-and-job-memory-v1"
     if scenario.name == "simultaneous-streams":
         recipe["media_progress"] = "shared-sample-interval"
     key = sha256(json.dumps(recipe, sort_keys=True).encode()).hexdigest()[:16]
     return key, recipe
 
 
-def record_run(writer, base, values, status, notes):
+def record_run(writer, base, values, status, notes, *, sample_count=None):
     all_metrics = {**SAMPLE_METRICS, **EVENT_METRICS}
     for metric, unit in all_metrics.items():
         readings = values.get(metric, [])
@@ -2061,6 +2142,10 @@ def record_run(writer, base, values, status, notes):
         metric_notes = notes
         if not readings and status == "ok":
             metric_notes = ["Metric unavailable for this workload or hardware"]
+        elif (status == "ok" and metric in COMPLETE_MEMORY_METRICS
+              and sample_count is not None and len(readings) != sample_count):
+            metric_status = "incomplete"
+            metric_notes = [f"Only {len(readings)}/{sample_count} samples covered the entire job for this metric"]
         writer.writerow({
             **base, "status": metric_status, "metric": metric, "unit": unit,
             "median": statistics.median(readings) if readings else None,
@@ -2244,7 +2329,7 @@ def run_matrix(args, browsers, api):
                         if effective:
                             base["condition_id"] = effective
                             manifest["conditions"][effective] = {**recipe, **details["observed_condition"]}
-                        record_run(aggregate, base, output, status, notes)
+                        record_run(aggregate, base, output, status, notes, sample_count=details.get("samples"))
                         raw_file.flush()
                         run_file.flush()
                         status_counts[status] += 1

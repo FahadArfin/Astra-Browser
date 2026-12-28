@@ -87,6 +87,7 @@ const SHORTCUTS: &[Shortcut] = &[
     shortcut!(SearchTabs, "Search tabs", "Ctrl+Shift+A"),
     shortcut!(NewWindow, "New window", "Ctrl+N"),
     shortcut!(PrivateWindow, "New private window", "Ctrl+Shift+N"),
+    shortcut!(CloseWindow, "Close window", "Ctrl+Shift+W"),
     shortcut!(
         FocusAddress,
         "Focus address bar",
@@ -384,6 +385,21 @@ pub fn choices() -> impl Iterator<Item = (&'static str, &'static str)> {
         .map(|shortcut| (shortcut.id, shortcut.label))
 }
 
+/// Check whether Windows uses this key for Alt+numpad entry in a native edit control.
+pub fn is_alt_numpad_input(vk: u32, alt: bool) -> bool {
+    const VK_NUMPAD9: u32 = VK_NUMPAD0 + 9;
+    alt && matches!(vk, VK_NUMPAD0..=VK_NUMPAD9 | VK_ADD)
+}
+
+/// Check whether any keyboard variant of this binding overlaps native Alt+numpad entry.
+pub fn uses_alt_numpad_input(binding: &str) -> bool {
+    parse_chord(binding).is_some_and(|chord| {
+        chord
+            .key_events()
+            .any(|(vk, _)| is_alt_numpad_input(vk, chord.alt))
+    })
+}
+
 /// Check whether a configuration entry names an action and a supported chord.
 pub fn validate(action_name: &str, binding: &str) -> bool {
     action_named(action_name).is_some() && parse_remap(binding).is_some()
@@ -539,6 +555,7 @@ mod tests {
             (u32::from(b'L'), true, false, false, Action::FocusAddress),
             (u32::from(b'N'), true, false, false, Action::NewWindow),
             (u32::from(b'N'), true, true, false, Action::PrivateWindow),
+            (u32::from(b'W'), true, true, false, Action::CloseWindow),
             (u32::from(b'F'), true, false, false, Action::Find),
             (0x72, false, false, false, Action::FindNext),
             (0x72, false, true, false, Action::FindPrevious),

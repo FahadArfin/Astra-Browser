@@ -9,7 +9,7 @@ use engine::video_info::PlaybackWatch;
 use model::{Action, State};
 use std::{
     cell::{Cell, RefCell},
-    cmp::Ordering,
+    cmp::{Ordering, Reverse},
     collections::HashMap,
     mem::size_of,
     ptr::null_mut,
@@ -27,7 +27,10 @@ use windows_sys::{
             CreateFontIndirectW, DeleteObject, GetMonitorInfoW, GetStockObject, InvalidateRect,
             MonitorFromWindow, DEFAULT_GUI_FONT, HFONT, MONITORINFO, MONITOR_DEFAULTTONEAREST,
         },
-        System::LibraryLoader::GetModuleHandleW,
+        System::{
+            LibraryLoader::GetModuleHandleW,
+            Threading::{GetCurrentProcess, GetProcessMitigationPolicy, ProcessChildProcessPolicy},
+        },
         UI::{
             Controls::*,
             HiDpi::{
@@ -81,7 +84,7 @@ const TAB_COLUMNS: [(&str, i32); 9] = [
     ("Tab", 192),
     ("Activity", 128),
     ("Playback", 140),
-    ("Hidden for", 86),
+    ("Last activity", 100),
     ("Sleeping", 100),
     ("Window", 66),
     ("Renderer PID(s)", 115),
@@ -89,7 +92,7 @@ const TAB_COLUMNS: [(&str, i32); 9] = [
     ("Address", 235),
 ];
 const TAB_PLAYBACK_COLUMN: usize = 2;
-const TAB_HIDDEN_COLUMN: usize = 3;
+const TAB_LAST_ACTIVITY_COLUMN: usize = 3;
 const TAB_RENDERER_PID_COLUMN: usize = 6;
 const TAB_RENDERER_RAM_COLUMN: usize = 7;
 type ProcessCells = [String; PROCESS_COLUMNS.len()];
@@ -125,15 +128,18 @@ impl TabActivity {
 
 pub struct TabStatus<'a> {
     pub activity: TabActivity,
-    pub hidden_since: Option<Instant>,
-    pub view: Option<&'a ICoreWebView2>,
+    pub hidden: bool,
+    pub view: Option<&'a engine::View>,
 }
 
 struct TabRow {
     id: u64,
     title: String,
     state: String,
-    hidden_seconds: Option<u64>,
+    hidden: bool,
+    activity_clock: Option<engine::ActivityClock>,
+    last_activity_at: Option<Instant>,
+    displayed_activity_seconds: Option<u64>,
     audio_source: Option<ICoreWebView2_8>,
     playback: Option<Playback>,
     window: u64,
@@ -154,8 +160,50 @@ impl TabRow {
         self.audio_source.as_ref()?.cast().ok()
     }
 
+    fn last_activity(&self) -> Option<LastActivity> {
+        if self.playback.is_some_and(Playback::active) {
+            Some(LastActivity::Playing)
+        } else {
+            self.last_activity_at
+                .map(|at| LastActivity::Observed(Reverse(at)))
+        }
+    }
+
     fn watch_playback(&self) -> Option<PlaybackWatch> {
         PlaybackWatch::start(&self.inspectable_view()?)
+    }
+}
+
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum LastActivity {
+    Playing,
+    Observed(Reverse<Instant>),
+}
+
+impl LastActivity {
+    fn display_seconds(self, now: Instant) -> u64 {
+        let Self::Observed(Reverse(at)) = self else {
+            return 0;
+        };
+        let seconds = now.saturating_duration_since(at).as_secs();
+        let unit = match seconds {
+            0..=59 => 1,
+            60..=3_599 => 60,
+            3_600..=86_399 => 3_600,
+            _ => 86_400,
+        };
+        seconds / unit * unit
+    }
+}
+
+fn activity_age_label(seconds: Option<u64>) -> String {
+    match seconds {
+        None => "—".into(),
+        Some(0) => "Now".into(),
+        Some(seconds @ 1..=59) => format!("{seconds} s"),
+        Some(seconds @ 60..=3_599) => format!("{} min", seconds / 60),
+        Some(seconds @ 3_600..=86_399) => format!("{} h", seconds / 3_600),
+        Some(seconds) => format!("{} d", seconds / 86_400),
     }
 }
 
@@ -386,6 +434,7 @@ pub fn show(
     trend: Option<String>,
 ) -> Option<(u64, Action)> {
     let mut tabs = Vec::new();
+    let now = Instant::now();
     for window in &state.session.windows {
         for tab in &window.tabs {
             let visible = window.active == tab.id || window.split == Some(tab.id);
@@ -399,10 +448,12 @@ pub fn show(
             let detail = details.get(&tab.id);
             let activity = detail.map_or(fallback, |status| status.activity);
             let unloaded = matches!(activity, TabActivity::Unloaded);
+            let hidden = detail.is_some_and(|status| status.hidden);
             let view = detail.and_then(|status| status.view);
-            let hidden_seconds = detail
-                .and_then(|status| status.hidden_since)
-                .map(|since| since.elapsed().as_secs());
+            let activity_clock = view.map(engine::View::activity_clock);
+            let last_activity_at = activity_clock
+                .as_ref()
+                .and_then(engine::ActivityClock::last_observed);
             let mut activity = activity.label().to_owned();
             if tab.loading {
                 activity.push_str(" · Loading");
@@ -415,12 +466,16 @@ pub fn show(
                     tab.title.clone()
                 },
                 state: activity,
-                hidden_seconds,
-                audio_source: view.and_then(|core| core.cast().ok()),
+                hidden,
+                activity_clock,
+                last_activity_at,
+                displayed_activity_seconds: last_activity_at
+                    .map(|at| LastActivity::Observed(Reverse(at)).display_seconds(now)),
+                audio_source: view.and_then(|view| view.core.cast().ok()),
                 playback: None,
                 window: window.id,
                 url: tab.url.clone(),
-                frame: view.and_then(frame_id),
+                frame: view.and_then(|view| frame_id(&view.core)),
                 usage: Usage::default(),
                 can_suspend: !visible
                     && view.is_some()
@@ -449,7 +504,7 @@ pub fn show(
             .get(&active_tab)
             .and_then(|tab| tab.view)
             .or_else(|| details.values().find_map(|tab| tab.view))
-            .cloned(),
+            .map(|view| view.core.clone()),
         extension_lookup: None,
         extension_inventory_open: false,
         extension_roles: ExtensionRoles::new(),
@@ -637,7 +692,9 @@ unsafe extern "system" fn dialog_proc(
                         column,
                         matches!(
                             column,
-                            TAB_PLAYBACK_COLUMN | TAB_HIDDEN_COLUMN | TAB_RENDERER_RAM_COLUMN
+                            TAB_PLAYBACK_COLUMN
+                                | TAB_LAST_ACTIVITY_COLUMN
+                                | TAB_RENDERER_RAM_COLUMN
                         ),
                     ));
                     manager.sort_tabs(true);
@@ -745,7 +802,7 @@ impl Manager {
         self.controls.network_note = label(dialog, "");
         self.controls.tab_label = label(
             dialog,
-            "Tabs · Activity at opening · Live playback and renderer samples",
+            "Tabs · State at opening · Last activity from shown views, navigation and playback",
         );
         self.controls.find_renderer = button(dialog, FIND_RENDERER, "Find re&nderer");
         self.controls.tab_network = button(dialog, TAB_NETWORK, "Tab n&etwork");
@@ -771,7 +828,7 @@ impl Manager {
             self.process_sort,
         );
         add_columns(self.controls.tabs, &TAB_COLUMNS, self.dpi, |index| {
-            index == TAB_RENDERER_RAM_COLUMN
+            matches!(index, TAB_LAST_ACTIVITY_COLUMN | TAB_RENDERER_RAM_COLUMN)
         });
         self.render_tabs(true);
         self.layout(dialog);
@@ -1070,9 +1127,7 @@ impl Manager {
 
     unsafe fn render_tabs(&self, insert: bool) {
         for (index, tab) in self.tabs.iter().enumerate() {
-            let hidden = tab
-                .hidden_seconds
-                .map_or_else(|| "—".to_owned(), |seconds| format!("{seconds} s"));
+            let activity_age = activity_age_label(tab.displayed_activity_seconds);
             let sleeping = if tab.keep_awake {
                 "Keep awake"
             } else {
@@ -1088,7 +1143,7 @@ impl Manager {
                     &tab.title,
                     &tab.state,
                     tab.playback.map_or("—", Playback::label),
-                    &hidden,
+                    &activity_age,
                     sleeping,
                     &window,
                     &pids,
@@ -1147,12 +1202,7 @@ impl Manager {
                     && tab.id != self.active_tab
                     && Some(tab.id) != selected_id
             })
-            .min_by_key(|tab| {
-                (
-                    tab.hidden_seconds.is_some(),
-                    self.extra_playback_tab != Some(tab.id),
-                )
-            })
+            .min_by_key(|tab| (tab.hidden, self.extra_playback_tab != Some(tab.id)))
             .map(|tab| tab.id);
         self.extra_playback_tab = extra_id;
         let mut previous = std::mem::take(&mut self.playback_watches);
@@ -1167,10 +1217,10 @@ impl Manager {
         });
         drop(previous);
 
-        let sorted_by_playback = self
-            .tab_sort
-            .is_some_and(|sort| sort.index == TAB_PLAYBACK_COLUMN);
-        let mut changed = false;
+        let sort_column = self.tab_sort.map(|sort| sort.index);
+        let now = Instant::now();
+        let mut playback_changed = false;
+        let mut activity_order_changed = false;
         for (index, tab) in self.tabs.iter_mut().enumerate() {
             let mut playing = BOOL::default();
             let mut muted = BOOL::default();
@@ -1196,10 +1246,19 @@ impl Manager {
                     Playback::sample(audio, muted, observed == Some(Playback::Playing)).or(observed)
                 }
             };
+            let previous_activity = tab.last_activity();
+            let observed_activity = tab.activity_clock.as_ref().and_then(|clock| {
+                if playback.is_some_and(Playback::active) {
+                    clock.observe_playback()
+                } else {
+                    clock.last_observed()
+                }
+            });
+            tab.last_activity_at = tab.last_activity_at.max(observed_activity);
             if tab.playback != playback {
                 tab.playback = playback;
-                changed = true;
-                if !sorted_by_playback {
+                playback_changed = true;
+                if sort_column != Some(TAB_PLAYBACK_COLUMN) {
                     set_cell(
                         list,
                         index,
@@ -1209,13 +1268,32 @@ impl Manager {
                     );
                 }
             }
-        }
-        if changed {
-            if sorted_by_playback {
-                self.sort_tabs(false);
-            } else {
-                self.update_buttons();
+            let activity = tab.last_activity();
+            activity_order_changed |= previous_activity != activity;
+            let seconds = activity.map(|activity| activity.display_seconds(now));
+            if seconds != tab.displayed_activity_seconds
+                && set_cell(
+                    list,
+                    index,
+                    TAB_LAST_ACTIVITY_COLUMN,
+                    false,
+                    &activity_age_label(seconds),
+                )
+            {
+                tab.displayed_activity_seconds = seconds;
             }
+        }
+        let activity_resort = activity_order_changed
+            && self.tab_sort.is_some_and(|sort| {
+                sort.index == TAB_LAST_ACTIVITY_COLUMN
+                    && !self
+                        .tabs
+                        .is_sorted_by(|left, right| compare_tab(left, right, sort).is_le())
+            });
+        if (playback_changed && sort_column == Some(TAB_PLAYBACK_COLUMN)) || activity_resort {
+            self.sort_tabs(false);
+        } else if playback_changed {
+            self.update_buttons();
         }
     }
 
@@ -1402,6 +1480,7 @@ impl Manager {
             format!("\r\nGPU sample age: {:.1} s", at.elapsed().as_secs_f64())
         });
         let scope = match row.role.as_str() {
+            "Browser UI" if row.pid == std::process::id() => native_host_scope(),
             "Renderer" => renderer_scope(row.pid, &self.tabs),
             "Extension renderer" => self.extension_renderer_scope(),
             "GPU" => String::from(
@@ -1435,6 +1514,37 @@ impl Controls {
         .chain(self.actions)
         .chain([self.close])
     }
+}
+
+fn native_host_scope() -> String {
+    const BLOCK_CREATION: u32 = 1;
+    const AUDIT_CREATION: u32 = 1 << 1;
+    const BLOCK_WITH_SECURE_EXCEPTION: u32 = BLOCK_CREATION | (1 << 2);
+    let mut flags = 0u32;
+    // SAFETY: The current process handle is borrowed. The Windows policy
+    // structure has a single DWORD flag field.
+    let readable = unsafe {
+        GetProcessMitigationPolicy(
+            GetCurrentProcess(),
+            ProcessChildProcessPolicy,
+            (&raw mut flags).cast(),
+            size_of::<u32>(),
+        )
+    } != 0;
+    let children = match (readable, flags) {
+        (false, _) => "unavailable",
+        (true, bits) if bits & BLOCK_WITH_SECURE_EXCEPTION == BLOCK_WITH_SECURE_EXCEPTION => {
+            "on (secure processes exempt)"
+        }
+        (true, bits) if bits & BLOCK_CREATION != 0 => "on",
+        (true, bits) if bits & AUDIT_CREATION != 0 => "audit only",
+        (true, _) => "off",
+    };
+    format!(
+        "\r\n\r\nNative host\r\nChild process restriction {children}\r\n\
+         The host runs with its Windows account permissions. Astra hardens its process, token \
+         and native module loading at startup. WebView2 manages the renderer sandbox."
+    )
 }
 
 fn network_note(reading: LinkReading) -> String {
@@ -1497,9 +1607,9 @@ fn compare_tab(left: &TabRow, right: &TabRow, sort: ColumnSort) -> Ordering {
                 a.cmp(&b)
             })
         }
-        TAB_HIDDEN_COLUMN => compare_available(
-            left.hidden_seconds,
-            right.hidden_seconds,
+        TAB_LAST_ACTIVITY_COLUMN => compare_available(
+            left.last_activity(),
+            right.last_activity(),
             sort.descending,
             |a, b| a.cmp(&b),
         ),
@@ -2049,7 +2159,10 @@ mod tests {
             id: 1,
             title: String::new(),
             state: String::new(),
-            hidden_seconds: None,
+            hidden: false,
+            activity_clock: None,
+            last_activity_at: None,
+            displayed_activity_seconds: None,
             audio_source: None,
             playback: None,
             window: 1,
@@ -2081,11 +2194,15 @@ mod tests {
 
     #[test]
     fn tab_metrics_sort_by_value_with_unavailable_samples_last() {
-        let tab = |id, hidden_seconds, playback, usage| TabRow {
+        let now = Instant::now() + std::time::Duration::from_secs(10);
+        let tab = |id, age: Option<u64>, playback, usage| TabRow {
             id,
             title: String::new(),
             state: String::new(),
-            hidden_seconds,
+            hidden: false,
+            activity_clock: None,
+            last_activity_at: age.map(|seconds| now - std::time::Duration::from_secs(seconds)),
+            displayed_activity_seconds: age,
             audio_source: None,
             playback,
             window: 1,
@@ -2139,14 +2256,43 @@ mod tests {
             rows.map(|row| row.id)
         };
 
-        let hidden = ColumnSort::clicked(None, TAB_HIDDEN_COLUMN, true);
-        assert_eq!(order(hidden), [3, 2, 1, 4]);
+        let activity = ColumnSort::clicked(None, TAB_LAST_ACTIVITY_COLUMN, true);
+        assert_eq!(order(activity), [3, 2, 1, 4]);
         assert_eq!(
-            order(ColumnSort::clicked(Some(hidden), TAB_HIDDEN_COLUMN, true)),
+            order(ColumnSort::clicked(
+                Some(activity),
+                TAB_LAST_ACTIVITY_COLUMN,
+                true
+            )),
             [2, 3, 1, 4]
         );
+        assert_eq!(
+            activity_age_label(
+                tabs[2]
+                    .last_activity()
+                    .map(|activity| activity.display_seconds(now))
+            ),
+            "10 s"
+        );
+        let later = now + std::time::Duration::from_secs(119);
+        assert_eq!(
+            activity_age_label(
+                tabs[2]
+                    .last_activity()
+                    .map(|activity| activity.display_seconds(later))
+            ),
+            "2 min"
+        );
+        assert_eq!(
+            activity_age_label(
+                tabs[1]
+                    .last_activity()
+                    .map(|activity| activity.display_seconds(later))
+            ),
+            "Now"
+        );
 
-        let playback = ColumnSort::clicked(Some(hidden), TAB_PLAYBACK_COLUMN, true);
+        let playback = ColumnSort::clicked(Some(activity), TAB_PLAYBACK_COLUMN, true);
         assert_eq!(order(playback), [2, 3, 1, 4]);
         assert_eq!(
             order(ColumnSort::clicked(

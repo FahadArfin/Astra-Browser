@@ -9,16 +9,17 @@ import os
 from pathlib import Path
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
 from types import SimpleNamespace
 from urllib.request import urlopen
 
-from address_ops_live import job_exit_code, launch_desktop_job
+from address_ops_live import StationProcess, job_exit_code, launch_desktop_job
 from keyboard_nav import GuiThreadInfo, VK_F6, VK_HOME, VK_SPACE, VK_TAB
 from smoke import (
-    Smoke, SmokeFailure, VK_CONTROL, VK_RETURN, VK_SHIFT, bind, loopback_fixture, win_error,
+    Browser, Smoke, SmokeFailure, VK_CONTROL, VK_RETURN, VK_SHIFT, bind, loopback_fixture, win_error,
 )
 from wheel_live import MouseInput
 
@@ -143,6 +144,29 @@ class Keyboard:
             raise win_error("SendInput keyboard")
 
 
+class FixtureBrowser(Browser):
+    def __init__(self, smoke):
+        self.native = smoke.native
+        server = smoke.server
+        env = {name: value for name, value in os.environ.items() if not name.upper().startswith("WEBVIEW2_")}
+        env["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = (
+            "--disable-background-networking "
+            f"--proxy-server=http://127.0.0.1:{server.server_port} --proxy-bypass-list=127.0.0.1"
+        )
+        command = [
+            str(smoke.args.exe), "--data-dir", str(smoke.profile), "--no-first-run",
+            "--size", "1280x800", "--no-restore", server.url("one"),
+        ]
+        self.process = StationProcess(command, env, None)
+
+    def cleanup(self):
+        try:
+            super().cleanup()
+        finally:
+            # The frame can exit before WebView2 releases its profile files.
+            self.process.job.close()
+
+
 def read_log(path):
     try:
         return path.read_text(encoding="utf-8", errors="replace")
@@ -197,9 +221,18 @@ def nvda(directory, runtime, user):
 
 def exercise(smoke, process, log, user, report):
     evidence = report["speech"]
-    smoke.start(restore=False)
+    # Prepare the first document through the normal launch URL. This makes
+    # WebView2 startup part of fixture setup before sending assistive input.
+    smoke.browser = FixtureBrowser(smoke)
     frame, = smoke.wait("one Astra window", lambda: smoke.window_count(1))
-    smoke.blank_tab(frame)
+    try:
+        smoke.page(frame, "one", previous_beacons=0)
+    finally:
+        with smoke.server.lock:
+            report["startup_fixture"] = {
+                "document_requests": smoke.server.documents["one"],
+                "ready_callbacks": smoke.server.ready["one"],
+            }
 
     def initialized():
         if job_exit_code(process, 0) is not None:
@@ -231,8 +264,6 @@ def exercise(smoke, process, log, user, report):
         keyboard.key(key, *modifiers)
         speech_since(mark, label, *words)
 
-    # Set up the fixture in the owned address edit without using the system clipboard.
-    smoke.navigate(frame, "one")
     announce("address_edit", ord("L"), VK_CONTROL, words=("Address and search bar", "edit"))
     smoke.wait("keyboard focus in the native address edit", lambda: keyboard.focus() == address)
     announce("site_information", VK_TAB, VK_SHIFT, words=("Site information", "button"))
@@ -309,14 +340,14 @@ def main():
             with nvda(temp, runtime_path, user) as (process, log):
                 try:
                     exercise(smoke, process, log, user, report)
-                except (OSError, RuntimeError, ValueError) as error:
+                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
                     functional_failure = error
                     raise
                 finally:
                     if smoke.browser:
                         smoke.browser.cleanup()
         report["status"] = "passed"
-    except (OSError, RuntimeError, ValueError) as error:
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         report["failure"] = str(functional_failure if functional_failure is not None else error)
         if functional_failure is not None and error is not functional_failure:
             report["cleanup_failure"] = str(error)

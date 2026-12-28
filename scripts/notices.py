@@ -259,6 +259,14 @@ def render(cargo_home, vendor_cache, fetch):
             "",
         ]
 
+    extras += [
+        f"WebRust2 Media {first_party['version']}",
+        "  First-party library included in astra.exe.",
+        f"  Source: https://github.com/FahadArfin/WebRust2/tree/{revision}/media",
+        "  The optional WebRust2 MSE, stock Servo and Gecko components are installed separately.",
+        "",
+    ]
+
     nsis_filename = f"nsis-{NSIS_VERSION}.zip"
     nsis = vendor_file(
         ROOT / ".local" / "packaging",
@@ -270,7 +278,9 @@ def render(cargo_home, vendor_cache, fetch):
     with zipfile.ZipFile(io.BytesIO(nsis)) as archive:
         block = text_block(documents, archive.read(f"nsis-{NSIS_VERSION}/COPYING"))
     extras += [
-        f"Nullsoft Scriptable Install System {NSIS_VERSION}",
+        f"Nullsoft Scriptable Install System {NSIS_VERSION} (default Setup compiler)",
+        "  These notices apply to Setup built with the checksum-pinned default distribution.",
+        "  Custom Setup builds supply compiler notices at the end of this file.",
         f"  Windows installer and compression module notices from COPYING: {block}",
         f"  Distribution SHA-256: {NSIS_ARCHIVE_HASH}",
         f"  {NSIS_DOWNLOAD}/{nsis_filename}",

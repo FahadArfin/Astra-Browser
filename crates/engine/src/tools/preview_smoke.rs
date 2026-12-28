@@ -92,15 +92,15 @@ fn capture(host: HWND, profile: &std::path::Path) -> Option<Vec<u8>> {
     unsafe { core.remove_NavigationCompleted(token) }.unwrap();
     // Switch back before pumping the asynchronous layout response. A fresh
     // request below must still succeed and never revive the cancelled one.
-    let cancelled = Rc::new(());
+    let cancelled = Rc::new(core.clone());
     let (tx, cancelled_rx) = channel();
-    super::thumbnail(&core, Rc::downgrade(&cancelled), move |bytes| {
+    super::thumbnail(Rc::downgrade(&cancelled), move |bytes| {
         let _ = tx.send(bytes);
     });
     drop(cancelled);
-    let active = Rc::new(());
+    let active = Rc::new(core.clone());
     let (tx, rx) = channel();
-    super::thumbnail(&core, Rc::downgrade(&active), move |bytes| {
+    super::thumbnail(Rc::downgrade(&active), move |bytes| {
         let _ = tx.send(bytes);
     });
     unsafe {

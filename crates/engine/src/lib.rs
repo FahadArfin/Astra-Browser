@@ -33,6 +33,7 @@ use std::{
     path::Path,
     rc::{Rc, Weak},
     sync::LazyLock,
+    time::Instant,
 };
 use webview2_com::{
     take_pwstr, AcceleratorKeyPressedEventHandler, ContainsFullScreenElementChangedEventHandler,
@@ -47,7 +48,8 @@ use windows::{
     Win32::{
         Foundation::{E_ACCESSDENIED, E_INVALIDARG, E_POINTER, HWND},
         UI::Input::KeyboardAndMouse::{
-            GetKeyState, VK_CONTROL, VK_ESCAPE, VK_MEDIA_PLAY_PAUSE, VK_MENU, VK_SHIFT,
+            GetKeyState, GetKeyboardLayout, GetKeyboardState, ToUnicodeEx, VK_CONTROL, VK_ESCAPE,
+            VK_MEDIA_PLAY_PAUSE, VK_MENU, VK_SHIFT,
         },
     },
 };
@@ -74,6 +76,7 @@ pub enum Event {
     Loading(u64, bool),
     Complete(u64, bool),
     Audio(u64, bool),
+    CaptureRequested(u64),
     Popup(u64, String),
     Notice(u64, notification::Notice),
     NotificationPermission(u64, notification::PermissionRequest),
@@ -83,6 +86,7 @@ pub enum Event {
     Fullscreen(u64, bool),
     Status(u64, String),
     NavigationBlocked(u64, security::NavigationBlock),
+    DownloadStarted(u64),
     DownloadWarning(u64, downloads::Warning),
 }
 
@@ -99,6 +103,7 @@ pub struct Environment {
 #[derive(Default)]
 struct ProfilePreferences {
     https_only: Cell<bool>,
+    password_saving: Cell<bool>,
     current: RefCell<Rc<PreferenceSnapshot>>,
     sharing: Rc<RefCell<Settings>>,
 }
@@ -199,6 +204,7 @@ pub struct View {
     icons: Option<Rc<icons::Watcher>>,
     filter: Option<Rc<filter::Filter>>,
     screen_share_control: bool,
+    capture_permission_observed: bool,
 }
 
 impl Drop for View {
@@ -296,6 +302,11 @@ fn check_folder(expected: &Path, actual: &Path) -> Result<()> {
 }
 
 impl Environment {
+    /// Use the regular profile's consent for future and pending controllers.
+    pub fn set_password_saving_preference(&self, enabled: bool) {
+        self.preferences[0].password_saving.set(enabled);
+    }
+
     /// Keep already pending controller creations current even without a live view.
     pub fn refresh_preferences(&self, private: bool, settings: &Settings) {
         self.preferences[usize::from(private)].refresh(settings);
@@ -380,6 +391,21 @@ impl View {
         result
     }
 
+    pub fn activity_clock(&self) -> ActivityClock {
+        ActivityClock(Rc::downgrade(&self.navigation))
+    }
+
+    pub fn observe_activity(&self) {
+        self.navigation.observe_activity();
+    }
+
+    /// Restore an evicted favicon through the already loaded WebView.
+    pub fn refresh_favicon(&self) {
+        if let Some(icons) = &self.icons {
+            icons.refresh_evicted();
+        }
+    }
+
     /// Track the document through native dialogs, which can pump COM callbacks
     /// before the shell processes its queued navigation events.
     pub fn document_stamp(&self) -> Option<DocumentStamp> {
@@ -414,6 +440,14 @@ impl View {
     /// The chooser may be open or an admitted request may still be sharing.
     pub fn may_be_sharing_screen(&self) -> bool {
         self.navigation.display_share_requested.get()
+    }
+
+    /// An unobservable or potentially active capture blocks lifecycle changes.
+    pub fn capture_blocks_reclaim(&self) -> bool {
+        !self.screen_share_control
+            || !self.capture_permission_observed
+            || self.may_be_sharing_screen()
+            || self.navigation.device_capture_requested.get()
     }
 
     /// Update the system color preference for every view in this WebView2 profile.
@@ -462,20 +496,26 @@ impl View {
             icons: None,
             filter: None,
             screen_share_control: false,
+            capture_permission_observed: false,
         };
         let profile = unsafe {
             view.controller.SetIsVisible(false)?;
             launch_policy::check_broker(&view.core)?;
-            let profile = view.core.cast::<ICoreWebView2_13>()?.Profile()?;
-            let mut actual = BOOL::default();
-            profile.IsInPrivateModeEnabled(&mut actual)?;
-            if actual.as_bool() != private {
-                return Err(Error::new(
-                    E_ACCESSDENIED,
-                    "Unexpected WebView2 privacy mode",
-                ));
+            if private {
+                let profile = view.core.cast::<ICoreWebView2_13>()?.Profile()?;
+                let mut actual = BOOL::default();
+                profile.IsInPrivateModeEnabled(&mut actual)?;
+                if !actual.as_bool() {
+                    return Err(Error::new(
+                        E_ACCESSDENIED,
+                        "Unexpected WebView2 privacy mode",
+                    ));
+                }
+                profile
+            } else {
+                // Verify the named regular profile before any profile-wide settings write.
+                privacy::regular_profile(&view.core)?
             }
-            profile
         };
         sleep_guard::install(&view.core);
         // Appearance is optional. A runtime failure here must not stop navigation.
@@ -484,6 +524,7 @@ impl View {
         security::install(
             &view.core,
             id,
+            private,
             view.preferences.profile.clone(),
             send.clone(),
         )?;
@@ -503,10 +544,21 @@ impl View {
         view.icons = icons::watch(&view.core, id, send.clone()).ok();
         view.navigation_events(id, send.clone())?;
         view.content_events(id, send.clone())?;
+        let capture_requested = {
+            let send = send.clone();
+            move || send(Event::CaptureRequested(id))
+        };
+        view.capture_permission_observed = sharing::install_device_observer(
+            &view.core,
+            view.navigation.clone(),
+            capture_requested.clone(),
+        )
+        .is_ok();
         view.screen_share_control = sharing::install(
             &view.core,
             view.preferences.profile.sharing.clone(),
             view.navigation.clone(),
+            capture_requested,
         )
         .is_ok();
         view.filter = Some(filter::install(
@@ -649,6 +701,7 @@ impl View {
     fn content_events(&self, id: u64, send: SendEvent) -> Result<()> {
         let title = send.clone();
         let audio = send.clone();
+        let activity = self.navigation.clone();
         let fullscreen = send.clone();
         let mut token = 0;
         unsafe {
@@ -673,6 +726,7 @@ impl View {
                                 .ok_or(E_POINTER)?
                                 .cast::<ICoreWebView2_8>()?
                                 .IsDocumentPlayingAudio(&mut playing)?;
+                            activity.observe_activity();
                             audio(Event::Audio(id, playing.as_bool()));
                             Ok(())
                         },
@@ -743,6 +797,9 @@ impl View {
                         };
                         key_binding(vk, ctrl, shift, alt, &keys)
                     };
+                    if handling == KeyHandling::Consume && !ctrl && !alt && is_dead_key(&args, vk) {
+                        return Ok(());
+                    }
                     match handling {
                         KeyHandling::Pass => {}
                         KeyHandling::Consume => args.SetHandled(true)?,
@@ -794,6 +851,27 @@ enum KeyHandling {
     PassWithoutBrowserAccelerator,
 }
 
+fn is_dead_key(args: &ICoreWebView2AcceleratorKeyPressedEventArgs, vk: u32) -> bool {
+    unsafe {
+        let mut state = [0; 256];
+        let mut key = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
+        if GetKeyboardState(&mut state).is_err() || args.PhysicalKeyStatus(&mut key).is_err() {
+            return false;
+        }
+        let mut text = [0; 8];
+        // Leave the keyboard state intact for WebView2's own translation.
+        const PRESERVE_KEYBOARD_STATE: u32 = 1 << 2;
+        ToUnicodeEx(
+            vk,
+            key.ScanCode,
+            &state,
+            &mut text,
+            PRESERVE_KEYBOARD_STATE,
+            Some(GetKeyboardLayout(0)),
+        ) < 0
+    }
+}
+
 fn key_binding(
     vk: u32,
     ctrl: bool,
@@ -838,6 +916,28 @@ struct Navigation {
     revision: Cell<u64>,
     closed: Cell<bool>,
     display_share_requested: Cell<bool>,
+    device_capture_requested: Cell<bool>,
+    last_activity: Cell<Option<Instant>>,
+}
+
+/// Observed activity remains readable while a native modal dialog pumps WebView2 callbacks.
+pub struct ActivityClock(Weak<Navigation>);
+
+impl ActivityClock {
+    fn live_navigation(&self) -> Option<Rc<Navigation>> {
+        self.0
+            .upgrade()
+            .filter(|navigation| !navigation.closed.get())
+    }
+
+    pub fn last_observed(&self) -> Option<Instant> {
+        self.live_navigation()?.last_activity.get()
+    }
+
+    /// Record a confirmed playback sample for the lifetime of this view.
+    pub fn observe_playback(&self) -> Option<Instant> {
+        Some(self.live_navigation()?.observe_activity())
+    }
 }
 
 #[derive(Clone)]
@@ -862,6 +962,12 @@ impl DocumentStamp {
 }
 
 impl Navigation {
+    fn observe_activity(&self) -> Instant {
+        let now = Instant::now();
+        self.last_activity.set(Some(now));
+        now
+    }
+
     fn stamp(self: &Rc<Self>, committed: bool) -> Option<DocumentStamp> {
         let document = DocumentStamp {
             navigation: Rc::downgrade(self),
@@ -883,6 +989,7 @@ impl Navigation {
         if changed {
             self.committed_content.set(false);
             self.advance_revision();
+            self.observe_activity();
         }
         changed.then_some(true)
     }
@@ -890,6 +997,7 @@ impl Navigation {
     fn content_loading(&self, id: u64, committed: bool) {
         if self.pending.get() == Some(id) {
             self.display_share_requested.set(false);
+            self.device_capture_requested.set(false);
             self.committed_content.set(committed);
         }
     }
@@ -899,7 +1007,9 @@ impl Navigation {
             return false;
         }
         self.pending.set(None);
-        if !success {
+        if success {
+            self.observe_activity();
+        } else {
             self.committed_content.set(false);
         }
         true

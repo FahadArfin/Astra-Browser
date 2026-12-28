@@ -609,7 +609,14 @@ Microsoft WebView2 SDK 1.0.3650.58
   https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/1.0.3650.58/microsoft.web.webview2.1.0.3650.58.nupkg
   The Microsoft Edge WebView2 Evergreen Runtime is installed separately.
 
-Nullsoft Scriptable Install System 3.13
+WebRust2 Media 0.2.0
+  First-party library included in astra.exe.
+  Source: https://github.com/FahadArfin/WebRust2/tree/0898cdbd1c7b69cdece91b4e15f18b2769344299/media
+  The optional WebRust2 MSE, stock Servo and Gecko components are installed separately.
+
+Nullsoft Scriptable Install System 3.13 (default Setup compiler)
+  These notices apply to Setup built with the checksum-pinned default distribution.
+  Custom Setup builds supply compiler notices at the end of this file.
   Windows installer and compression module notices from COPYING: Text 62
   Distribution SHA-256: ba63dffc4410ee89193e1cb5a41989991bd77c61068da17e3156d136b7b0b3d8
   https://downloads.sourceforge.net/project/nsis/NSIS%203/3.13/nsis-3.13.zip

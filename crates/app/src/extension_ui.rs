@@ -709,6 +709,28 @@ fn reviewed_pages(item: &Item) -> Option<Pages> {
     PAGE_REGISTRY.with(|registry| registry.borrow().as_ref()?.get(&item.id).cloned())
 }
 
+fn password_manager_action_unavailable(items: &[Item]) -> &'static str {
+    let mut candidates = items
+        .iter()
+        .filter(|item| extensions::is_password_manager_candidate(item));
+    let Some(first) = candidates.next() else {
+        return "This profile has no recognized password manager extensions. \
+                Open Extensions to review and install a package with an action page.";
+    };
+    if first.enabled || candidates.any(|item| item.enabled) {
+        "The enabled password manager extensions have no reviewed action page available. \
+         Open Extensions to review the package and check whether it provides an action page."
+    } else {
+        "The password manager extensions in this profile are disabled. \
+         Open Extensions to review and enable the one you trust."
+    }
+}
+
+enum RefreshTarget {
+    Installed(String),
+    Changed(String),
+}
+
 struct Manager {
     hwnd: HWND,
     core: ICoreWebView2,
@@ -753,22 +775,24 @@ impl Manager {
             })
             .collect::<Vec<_>>();
         actions.sort_by(|(a, _), (b, _)| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
-        let (title, empty_title, empty_detail) = match scope {
-            ActionScope::All => (
-                "Open extension action",
-                "No extension actions available",
-                "Open Extensions to install or enable an extension with a reviewed action page.",
-            ),
-            ActionScope::PasswordManagers => (
-                "Open password manager extension",
-                "No password manager actions available",
-                "Open Extensions to review, install or enable a password manager with an action page.",
-            ),
-        };
         if actions.is_empty() {
-            dialog::info(self.hwnd, empty_title, empty_detail);
+            let (title, detail) = match scope {
+                ActionScope::All => (
+                    "No extension actions available",
+                    "Open Extensions to install or enable an extension with a reviewed action page.",
+                ),
+                ActionScope::PasswordManagers => (
+                    "No password manager actions available",
+                    password_manager_action_unavailable(&items),
+                ),
+            };
+            dialog::info(self.hwnd, title, detail);
             return;
         }
+        let title = match scope {
+            ActionScope::All => "Open extension action",
+            ActionScope::PasswordManagers => "Open password manager extension",
+        };
 
         let choices = actions
             .iter()
@@ -808,14 +832,14 @@ impl Manager {
         self.refresh_for(None);
     }
 
-    fn refresh_for(self: Rc<Self>, installed_id: Option<String>) {
+    fn refresh_for(self: Rc<Self>, target: Option<RefreshTarget>) {
         extensions::list(
             &self.core,
-            self.defer(move |manager, items| manager.show_list(items, installed_id.as_deref())),
+            self.defer(move |manager, items| manager.show_list(items, target)),
         );
     }
 
-    fn show_list(self: Rc<Self>, result: Result<Vec<Item>, String>, installed_id: Option<&str>) {
+    fn show_list(self: Rc<Self>, result: Result<Vec<Item>, String>, target: Option<RefreshTarget>) {
         let mut items = match result {
             Ok(items) => items,
             Err(error) => {
@@ -830,8 +854,8 @@ impl Manager {
                 return;
             }
         };
-        if let Some(id) = installed_id {
-            if let Some(item) = items.iter().find(|item| item.id == id) {
+        if let Some(RefreshTarget::Installed(id)) = &target {
+            if let Some(item) = items.iter().find(|item| item.id == *id) {
                 if self.manage(item) {
                     return;
                 }
@@ -886,7 +910,16 @@ impl Manager {
             "Extensions for this profile"
         };
 
-        while let Some(choice) = dialog::pick(self.hwnd, title, &choices) {
+        let mut initial_selection = match target {
+            Some(RefreshTarget::Changed(id)) => items
+                .iter()
+                .position(|item| item.id == id)
+                .map(|index| first_item + index),
+            _ => None,
+        };
+        while let Some(choice) =
+            dialog::pick_with_selection(self.hwnd, title, &choices, initial_selection.take())
+        {
             let pending = match choice {
                 0 => self.install(),
                 1 => {
@@ -932,9 +965,9 @@ impl Manager {
         dialog::report(self.hwnd, "WebView2 extension support", &format!(
             "WebView2 {}\nThis profile reported {enabled} enabled and {disabled} disabled add-ons. Built-in components are listed separately.\n\n\
              Select a trusted publisher’s unpacked Manifest V3 folder containing manifest.json. Keep the folder available. To update, review and install the new build manually. The same ID replaces the existing installation.\n\n\
-             Store installs, CRX files and toolbar popups are unavailable here. An enabled state does not verify site behavior, native messaging or individual API support. Test on a fresh page and compare with the extension disabled.\n\n\
-             Choose an enabled extension to open its reviewed settings or action page in a separate window. Reinstall packages added before this feature to register their pages. Actions that require a browser toolbar or an active tab may be unavailable.\n\n\
-             A folder review describes the selected files. WebView2 does not report current site grants here.",
+             Chrome Web Store and Edge Add-ons installs, CRX files, automatic updates and a browser extension toolbar are unavailable here.\n\n\
+             Choose an enabled extension to open its registered settings or action page in a separate window. Review and reinstall its unpacked folder to register supported pages if they are missing. Actions that require a browser toolbar or an active tab may be unavailable.\n\n\
+             The profile reports which extensions are enabled. Folder review shows declared permissions. Current grants, site behavior, native messaging and individual API support are unavailable in this status report.",
             display(&version)
         ));
     }
@@ -970,7 +1003,7 @@ impl Manager {
         match result {
             Ok(Some((id, pages))) => {
                 remember_pages(id.clone(), Some(pages));
-                self.refresh_for(Some(id));
+                self.refresh_for(Some(RefreshTarget::Installed(id)));
             }
             Ok(None) => {
                 dialog::info(
@@ -992,13 +1025,8 @@ impl Manager {
         let id = display(&item.id);
         let pages = reviewed_pages(item);
         let popup_needs_review = pages.as_ref().is_some_and(Pages::popup_needs_review);
-        let popup_note = if popup_needs_review {
-            "\n\nReview and reinstall the same unpacked package to reopen its action page after restarting Astra."
-        } else {
-            ""
-        };
         let details = format!(
-            "{name}\n\nExtension ID\n{id}\n\n{}{popup_note}",
+            "{name}\n\nExtension ID\n{id}\n\n{}",
             state_label(item.enabled)
         );
         if item.is_runtime_component() {
@@ -1022,7 +1050,7 @@ impl Manager {
             if password_manager {
                 "Compare and review a password manager folder…"
             } else {
-                "Review a local folder independently…"
+                "Compare folder ID and review permissions…"
             }
             .into(),
             "Remove…".into(),
@@ -1040,7 +1068,7 @@ impl Manager {
         }
         let first_page = choices.len();
         let mut kinds = Vec::with_capacity(2);
-        if let Some(pages) = pages {
+        if let Some(pages) = &pages {
             for (kind, label) in [
                 (PageKind::Options, "Open extension settings…"),
                 (PageKind::Popup, "Open extension action page…"),
@@ -1055,8 +1083,19 @@ impl Manager {
 
         while let Some(choice) = dialog::pick(self.hwnd, &title, &choices) {
             match choice {
-                0 if password_manager => self.password_manager_details(&details),
-                0 => dialog::info(self.hwnd, "Extension details", &details),
+                0 => {
+                    let pages = extension_page_status(item.enabled, pages.as_ref());
+                    let report = format!(
+                        "{details}\n\nAstra extension pages\n{pages}\n\nPermissions\n\
+                         WebView2 does not expose current API or site grants here. \
+                         Compare a local folder to inspect its declared permissions."
+                    );
+                    if password_manager {
+                        self.password_manager_details(&report);
+                    } else {
+                        dialog::report(self.hwnd, "Extension details", &report);
+                    }
+                }
                 1 => {
                     if !item.enabled
                         && !dialog::confirm(
@@ -1074,14 +1113,11 @@ impl Manager {
                     }
                     item.enable(
                         !item.enabled,
-                        self.after_change("Could not change the extension state"),
+                        self.after_change(item.id.clone()),
                     );
                     return true;
                 }
-                2 if password_manager => {
-                    review_folder(self.hwnd, Some(&item.id), &self.shortcut_settings);
-                }
-                2 => review_folder(self.hwnd, None, &self.shortcut_settings),
+                2 => review_folder(self.hwnd, Some(&item.id), &self.shortcut_settings),
                 3 => {
                     if dialog::confirm(
                         self.hwnd,
@@ -1187,15 +1223,12 @@ impl Manager {
         );
     }
 
-    fn after_change(
-        self: &Rc<Self>,
-        title: &'static str,
-    ) -> impl FnOnce(Result<(), String>) + 'static {
+    fn after_change(self: &Rc<Self>, id: String) -> impl FnOnce(Result<(), String>) + 'static {
         self.defer(move |manager, result| {
             if let Err(error) = result {
-                dialog::info(manager.hwnd, title, &error);
+                dialog::info(manager.hwnd, "Could not change the extension state", &error);
             }
-            manager.refresh();
+            manager.refresh_for(Some(RefreshTarget::Changed(id)));
         })
     }
 
@@ -1332,6 +1365,26 @@ fn show_inventory(hwnd: HWND, inventory: &[String]) {
             );
         }
     }
+}
+
+fn extension_page_status(enabled: bool, pages: Option<&Pages>) -> String {
+    if !enabled {
+        return "Enable the extension to open any pages registered with Astra.".into();
+    }
+    let registered = |kind| {
+        if pages.is_some_and(|pages| pages.has(kind)) {
+            "Registered"
+        } else {
+            "No supported page registered"
+        }
+    };
+    let settings = registered(PageKind::Options);
+    let action = if pages.is_some_and(Pages::popup_needs_review) {
+        "Review and reinstall the unpacked package to reopen its action page"
+    } else {
+        registered(PageKind::Popup)
+    };
+    format!("Settings page · {settings}\nAction page · {action}")
 }
 
 fn state_label(enabled: bool) -> &'static str {

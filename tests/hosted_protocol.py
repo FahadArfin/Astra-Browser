@@ -15,6 +15,8 @@ import time
 import winreg
 
 from features import GW_OWNER
+from hosted_screen_reader import Keyboard
+from keyboard_nav import VK_F6, VK_TAB
 from msaa_live import require
 from permissions_live import (
     BANNER_TITLE_ID,
@@ -28,8 +30,7 @@ from permissions_live import (
     fixture,
     protocol_unregistered,
 )
-from smoke import SmokeFailure, bind, win_error
-from tabflows import MK_LBUTTON, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, mouse_coordinates
+from smoke import VK_CONTROL, VK_RETURN, VK_SHIFT, SmokeFailure, bind
 from wizard import disposable_workspace
 
 
@@ -38,42 +39,61 @@ WORKFLOW = f"{REPOSITORY}/.github/workflows/windows-desktop.yml@refs/heads/main"
 EXTERNAL_NOTICE = "Blocked external app launch"
 OBSERVATION_SECONDS = 2
 REGISTRY_VIEWS = (winreg.KEY_WOW64_32KEY, winreg.KEY_WOW64_64KEY)
-INPUT_BEACONS = ("pointer-trusted", "pointer-untrusted", "click-inactive", "click-untrusted", "trusted")
+INPUT_BEACONS = ("control-focus", "control-key", "control-trusted", "link-focus",
+                 "link-key", "click-inactive", "click-untrusted", "trusted")
 PROTOCOL_BEACONS = {"loaded", "ready", "stayed", *INPUT_BEACONS}
 PROTOCOL_CHILD = """<!doctype html><meta charset="utf-8"><title>External protocol fixture</title>
-<style>#probe { position:fixed; inset:0; display:grid; place-items:center; }</style>
+<button id="control" type="button">Check keyboard input</button>
 <a id="probe" href="__SCHEME__:fixture">Check inert protocol</a>
 <script>
 const mark = name => fetch(location.pathname + '/' + name, {
   method:'POST', mode:'same-origin', credentials:'omit', cache:'no-store', keepalive:true,
 }).catch(() => {});
+const control = document.querySelector('#control');
 const probe = document.querySelector('#probe');
 addEventListener('load', () => {
   if (!isSecureContext || parent === window || parent.location.origin !== location.origin) return;
   mark('loaded');
   requestAnimationFrame(() => requestAnimationFrame(() => {
-    if (document.elementFromPoint(innerWidth / 2, innerHeight / 2) === probe)
+    if (control.getBoundingClientRect().width && probe.getBoundingClientRect().width)
       mark('ready');
   }));
 });
-let primaryPress = false;
-let activated = false;
-probe.addEventListener('pointerdown', event => {
-  primaryPress = event.isTrusted && event.isPrimary && event.pointerType === 'mouse' && event.button === 0;
-  mark(primaryPress ? 'pointer-trusted' : 'pointer-untrusted');
+
+let controlActivated = false;
+let linkActivated = false;
+function trackEnter(element, name, activate) {
+  let pressed = false;
+  element.addEventListener('focus', () => mark(name + '-focus'));
+  element.addEventListener('blur', () => { pressed = false; });
+  element.addEventListener('keydown', event => {
+    pressed = event.isTrusted && event.key === 'Enter' && !event.repeat
+      && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey;
+    if (pressed) mark(name + '-key');
+  });
+  element.addEventListener('auxclick', event => event.preventDefault());
+  element.addEventListener('click', event => {
+    const keyboardClick = pressed && event.detail === 0;
+    pressed = false;
+    if (!event.isTrusted || !keyboardClick || !navigator.userActivation?.isActive || !activate()) {
+      event.preventDefault();
+      mark(event.isTrusted ? 'click-inactive' : 'click-untrusted');
+    }
+  });
+}
+trackEnter(control, 'control', () => {
+  if (controlActivated) return false;
+  controlActivated = true;
+  mark('control-trusted');
+  probe.focus();
+  return true;
 });
-probe.addEventListener('auxclick', event => event.preventDefault());
-probe.addEventListener('click', event => {
-  const primaryClick = primaryPress && event.button === 0 && event.detail === 1;
-  primaryPress = false;
-  if (!event.isTrusted || !primaryClick || activated || !navigator.userActivation?.isActive) {
-    event.preventDefault();
-    mark(event.isTrusted ? 'click-inactive' : 'click-untrusted');
-    return;
-  }
-  activated = true;
+trackEnter(probe, 'link', () => {
+  if (!controlActivated || linkActivated) return false;
+  linkActivated = true;
   mark('trusted');
   setTimeout(() => mark('stayed'), 450);
+  return true;
 });
 </script>"""
 
@@ -112,7 +132,7 @@ class RegisteredProtocolHandler(Handler):
         if path == child:
             case = "protocol"
             body = PROTOCOL_CHILD.replace("__SCHEME__", self.server.scheme).encode()
-            policy = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'"
+            policy = "default-src 'none'; script-src 'unsafe-inline'; connect-src 'self'"
         elif path == self.server.prefix + "/protocol-parent":
             case = "protocol-parent"
             # The child navigates its own frame. Permit only its loopback
@@ -228,36 +248,64 @@ class RegisteredProtocolRun(PermissionRun):
         self.command = command
         self.evidence = evidence
 
-    def click(self, case):
-        target, point = self.wait("owned WebView2 render HWND", lambda: self.input.target(self.browser, self.frame))
-        self.input.window_thread(self.browser, target)
-        require(self.input.to_client(target, ctypes.byref(point)), "Could not locate the fixture link")
-        position = mouse_coordinates((point.x, point.y))
+    def activate_link(self, case):
+        target, _ = self.wait("owned WebView2 render HWND", lambda: self.input.target(self.browser, self.frame))
         pids = {self.browser.process.pid, self.native.pid(target)} - {None}
         before = set(self.windows()) | self.related_windows(pids)
-        verify_marker_association(self.fixture.scheme, self.command)
-        self.browser.require_owned(self.frame)
-        require(self.input.foreground() == self.frame, "The disposable Astra frame lost foreground before input")
-        require(not self.marker.exists()
-                and not any(self.event(case, beacon) for beacon in (*INPUT_BEACONS, "stayed")),
-                "The marker or an activation appeared before native input")
+        keyboard = Keyboard(self, self.frame, self.input.user)
+        address = self.browser.address(self.frame)
+        require(address, "The disposable Astra frame has no native address edit")
 
-        def trusted_click():
+        def browser_focus():
+            focused = keyboard.focus()
+            return focused and focused not in (self.frame, address) and keyboard.is_child(self.frame, focused)
+
+        def check_input():
             require(not self.marker.exists(), "Astra allowed the external marker application to start")
-            require(not any(self.event(case, beacon) for beacon in
-                            ("pointer-untrusted", "click-inactive", "click-untrusted")),
-                    "The protocol fixture rejected the attempted input")
-            return self.event(case, "pointer-trusted") == self.event(case, "trusted") == 1
+            require(keyboard.foreground() == self.frame, "The disposable Astra frame lost foreground")
+            require(not any(self.event(case, beacon) for beacon in ("click-inactive", "click-untrusted")),
+                    "The protocol fixture rejected the attempted keyboard activation")
+
+        def control_focus():
+            check_input()
+            return browser_focus() and self.event(case, "control-focus") > 0
+
+        def control_activated():
+            check_input()
+            return (browser_focus() and self.event(case, "control-key") == self.event(case, "control-trusted") == 1
+                    and self.event(case, "link-focus") > 0)
+
+        def link_activated():
+            check_input()
+            return self.event(case, "link-key") == self.event(case, "trusted") == 1
 
         try:
-            # Match the hosted permission probe's renderer-targeted input.
-            # The child requires a trusted primary pointer sequence and live
-            # browser user activation before allowing the link's default action.
-            self.evidence["input_method"] = "Win32 mouse messages to owned WebView2 renderer"
-            for message, flags in ((WM_MOUSEMOVE, 0), (WM_LBUTTONDOWN, MK_LBUTTON), (WM_LBUTTONUP, 0)):
-                if not self.native.post_message(target, message, flags, position):
-                    raise win_error("PostMessageW(WebView2 protocol fixture click)")
-            self.wait("a trusted pointer click in the protocol subframe", trusted_click)
+            self.evidence["input_method"] = "Win32 SendInput keyboard"
+            keyboard.key(ord("L"), VK_CONTROL)
+            self.wait("keyboard focus in the native address edit", lambda: keyboard.focus() == address)
+            keyboard.key(VK_F6, VK_SHIFT)
+            self.wait("keyboard focus inside the owned WebView", browser_focus)
+            # WebView versions differ in whether entering the document focuses
+            # its first control. Tab only if native entry did not focus it.
+            deadline = time.monotonic() + 0.75
+            while time.monotonic() < deadline and not control_focus():
+                time.sleep(0.05)
+            if not control_focus():
+                keyboard.key(VK_TAB)
+            self.wait("keyboard focus on the subframe control", control_focus)
+            require(not any(self.event(case, beacon) for beacon in
+                            ("control-key", "control-trusted", "link-key", "trusted", "stayed")),
+                    "The subframe reported activation before the keyboard control was used")
+            keyboard.key(VK_RETURN)
+            self.wait("trusted keyboard activation of the inert subframe control", control_activated)
+            self.evidence["subframe_keyboard_control_passed"] = True
+
+            verify_marker_association(self.fixture.scheme, self.command)
+            check_input()
+            require(browser_focus() and not any(self.event(case, beacon) for beacon in ("link-key", "trusted", "stayed")),
+                    "The protocol link activated early or its WebView lost focus")
+            keyboard.key(VK_RETURN)
+            self.wait("trusted keyboard activation of the protocol link", link_activated)
         finally:
             self.evidence["fixture_input"] = {beacon: self.event(case, beacon) for beacon in INPUT_BEACONS}
         return target, pids, before
@@ -302,9 +350,7 @@ class RegisteredProtocolRun(PermissionRun):
 
         self.wait("the same-origin protocol child and its parent tab", fixture_ready)
         self.assert_same_tab()
-        require(not self.marker.exists() and not any(self.event(case, beacon) for beacon in (*INPUT_BEACONS, "stayed")),
-                "The marker or an activation appeared before the fixture click")
-        target, pids, before = self.click(case)
+        target, pids, before = self.activate_link(case)
         self.evidence["trusted_activation"] = True
 
         def owned_banner():

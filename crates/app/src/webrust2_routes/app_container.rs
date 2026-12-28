@@ -9,10 +9,12 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     ptr::null_mut,
+    thread,
+    time::Duration,
 };
 use windows::core::PWSTR;
 use windows_sys::Win32::{
-    Foundation::{LocalFree, HANDLE},
+    Foundation::{LocalFree, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, HANDLE},
     Security::{
         Authorization::{
             ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
@@ -105,7 +107,16 @@ impl Session {
     }
 
     pub(super) fn stage(&self) -> &Path {
-        &self.stage.0
+        &self.stage.path
+    }
+
+    pub(super) fn cleanup(mut self) -> io::Result<()> {
+        let stage = self.stage.remove();
+        let profile = self.profile.delete();
+        match (stage, profile) {
+            (Ok(()), result) | (result, Ok(())) => result,
+            (Err(stage), Err(profile)) => Err(io::Error::other(format!("{stage}\n{profile}"))),
+        }
     }
 
     pub(super) fn configure(&self, command: &mut Command) {
@@ -199,7 +210,7 @@ impl Session {
 }
 
 struct Profile {
-    name: Vec<u16>,
+    name: Option<Vec<u16>>,
     sid: PSID,
 }
 
@@ -221,7 +232,10 @@ impl Profile {
         };
         // A collision fails startup. There is no reuse of an existing profile.
         hresult(status, "Could not create a Servo AppContainer profile")?;
-        let profile = Self { name, sid };
+        let profile = Self {
+            name: Some(name),
+            sid,
+        };
         if profile.sid.is_null() {
             return Err(io::Error::other(
                 "Windows returned an empty Servo AppContainer SID",
@@ -250,21 +264,31 @@ impl Profile {
             io::Error::other("Windows returned an invalid Servo AppContainer data folder")
         })
     }
+
+    fn delete(&mut self) -> io::Result<()> {
+        let Some(name) = self.name.take() else {
+            return Ok(());
+        };
+        // SAFETY: the name identifies the profile this instance just created.
+        let status = unsafe { DeleteAppContainerProfile(name.as_ptr()) };
+        hresult(status, "Could not delete the Servo AppContainer profile")
+    }
 }
 
 impl Drop for Profile {
     fn drop(&mut self) {
-        // SAFETY: this instance owns the freshly created profile and SID allocation.
-        unsafe {
-            DeleteAppContainerProfile(self.name.as_ptr());
-            if !self.sid.is_null() {
-                FreeSid(self.sid);
-            }
+        let _ = self.delete();
+        // SAFETY: this instance owns the SID allocation returned by Windows.
+        if !self.sid.is_null() {
+            unsafe { FreeSid(self.sid) };
         }
     }
 }
 
-struct Stage(PathBuf);
+struct Stage {
+    path: PathBuf,
+    cleanup_pending: bool,
+}
 
 impl Stage {
     fn create(parent: &Path, name: &str, package_sid: &str) -> io::Result<Self> {
@@ -324,16 +348,40 @@ impl Stage {
         let result = if unsafe { CreateDirectoryW(name.as_ptr(), &attributes) } == 0 {
             Err(io::Error::last_os_error())
         } else {
-            Ok(Self(path))
+            Ok(Self {
+                path,
+                cleanup_pending: true,
+            })
         };
         unsafe { LocalFree(descriptor) };
         result
+    }
+
+    fn remove(&mut self) -> io::Result<()> {
+        if !std::mem::take(&mut self.cleanup_pending) {
+            return Ok(());
+        }
+        let mut result = fs::remove_dir_all(&self.path);
+        // A filesystem scanner can briefly hold a staged image open after Servo exits.
+        if matches!(
+            result.as_ref().err().and_then(io::Error::raw_os_error),
+            Some(code) if code == ERROR_SHARING_VIOLATION as i32 || code == ERROR_LOCK_VIOLATION as i32
+        ) {
+            thread::sleep(Duration::from_millis(100));
+            result = fs::remove_dir_all(&self.path);
+        }
+        match result {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(io::Error::other(
+                format!("Could not remove the Servo runtime stage. {error}"),
+            )),
+            _ => Ok(()),
+        }
     }
 }
 
 impl Drop for Stage {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        let _ = self.remove();
     }
 }
 

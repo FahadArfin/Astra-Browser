@@ -331,6 +331,15 @@ def normalize_memory(row):
         "js_runtimes_reported": count(row.get("jsRuntimesReported")),
         "bytes": {key: count(totals[key]) for key in MEMORY_CATEGORIES if key in totals},
     }
+    activity = row.get("documentActivity")
+    if isinstance(activity, dict):
+        counts = {
+            "fully_active": count(activity.get("fullyActive")),
+            "non_fully_active": count(activity.get("nonFullyActive")),
+            "inactive_only_runtimes": count(activity.get("inactiveOnlyRuntimes")),
+        }
+        if None not in counts.values():
+            result["document_activity"] = counts
     if (runtime_summary := summarize_js_runtimes(row.get("jsRuntimeBreakdown"))) is not None:
         result["js_runtime_summary"] = runtime_summary
     return result
@@ -378,9 +387,16 @@ class Probe:
                     if self.started or item.get("muted") is not True:
                         raise ValueError("Unexpected Servo startup report")
                     self.configuration = {key: flag(item.get(key)) for key in ("compactJs", "angleBuild")}
-                    for key in ("compactCache", "compactMediaCache", "startupGc", "streamUncached"):
+                    for key in (
+                        "compactCache", "compactMediaCache", "discardHistoryDocuments",
+                        "startupGc", "streamUncached",
+                    ):
                         if key in item:
                             self.configuration[key] = flag(item[key])
+                    if (mode := item.get("compactGc")) is not None:
+                        if mode not in ("malloc", "nursery", "growth"):
+                            raise ValueError("Unrecognized compact GC mode")
+                        self.configuration["compactGc"] = mode
                     self.started = True
                 elif event == "memory":
                     if self.memory is not None:

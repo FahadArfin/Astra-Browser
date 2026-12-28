@@ -205,10 +205,19 @@ profiles default to %LOCALAPPDATA%\Astra. Portable profiles are beside the
 application. Back up your custom data directory if you used --data-dir.
 
 For a portable update, extract into a fresh folder so the previous
-installation remains available. To roll back, close the newer Astra.
-Preserve its changed data separately and use the previous verified build
-with a copy of the pre-update profile. An older build might not read a
-profile touched by a newer version. Session recovery is not a full backup.
+installation remains available. If the new package includes the copy helper,
+run this command from the new folder in PowerShell 7.3 or later:
+
+    .\copy-portable-profile.ps1 -SourceProfile 'C:\Astra-old\profile'
+
+Use the actual path to your closed profile or its private backup. If the
+helper is missing or blocked, use File Explorer to copy the closed profile
+folder beside the new astra.exe as profile. Wait for the copy to complete
+before opening the portable launcher. To roll back, close the newer Astra.
+Preserve its changed data
+separately and use the previous verified build with a copy of the pre-update
+profile. An older build might not read a profile touched by a newer version.
+Session recovery is not a full backup.
 
 If the package has been moved or edited, use the trusted verify-release.ps1
 script with both signed metadata files and the independently trusted

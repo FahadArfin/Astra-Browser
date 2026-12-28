@@ -118,6 +118,18 @@ fn destination(input: &str, search: &str) -> Result<Destination, String> {
             .iter()
             .any(|op| host.eq_ignore_ascii_case(op))
     {
+        // Search operators can also look like opaque custom URLs. Check the
+        // operand before forwarding it to a provider, including Paste and Go.
+        if let Some((_, operand)) = text.split_once(':') {
+            let userinfo = operand.split_whitespace().next().is_some_and(|value| {
+                authority(value)
+                    .rsplit_once('@')
+                    .is_some_and(|(login, _)| login.contains(':'))
+            });
+            if userinfo || credentials::sensitive_title(operand) {
+                return Err("Remove credentials before searching.".into());
+            }
+        }
         return query();
     }
     if auth.contains('@') {
@@ -234,11 +246,22 @@ pub fn clean(url: &str) -> String {
     parsed.into()
 }
 
+const MAX_LABEL_CHARS: usize = 512;
+
 fn label(text: &str) -> String {
     text.chars()
         .filter(|c| !unsafe_char(*c))
-        .take(512)
+        .take(MAX_LABEL_CHARS)
         .collect()
+}
+
+fn sanitize_label(text: &mut String) {
+    // Reuse valid profile labels. Rebuild changed labels so a very large
+    // input does not keep its original buffer after being truncated.
+    let mut chars = text.chars();
+    if chars.by_ref().take(MAX_LABEL_CHARS).any(unsafe_char) || chars.next().is_some() {
+        *text = label(text);
+    }
 }
 
 fn suggestion_text(text: &str) -> Cow<'_, str> {
@@ -514,8 +537,8 @@ fn canonicalize(raw: &mut String) -> bool {
 }
 
 fn sanitize_tab(tab: &mut Tab) -> bool {
-    tab.title = label(&tab.title);
-    tab.workspace = label(&tab.workspace);
+    sanitize_label(&mut tab.title);
+    sanitize_label(&mut tab.workspace);
     // The native start page is represented by an empty address.
     tab.url.is_empty() || canonicalize(&mut tab.url)
 }
@@ -546,7 +569,7 @@ pub fn sanitize(state: &mut State) {
     // adapter. Sanitizing them here would merge distinct folders.
     for links in [&mut state.bookmarks, &mut state.history] {
         links.retain_mut(|link| {
-            link.title = label(&link.title);
+            sanitize_label(&mut link.title);
             canonicalize(&mut link.url)
         });
     }
@@ -556,11 +579,11 @@ pub fn sanitize(state: &mut State) {
         .iter_mut()
         .chain(&mut session.closed_windows)
     {
-        window.workspace = label(&window.workspace);
+        sanitize_label(&mut window.workspace);
         window.tabs.retain_mut(sanitize_tab);
         for group in &mut window.groups {
-            group.name = label(&group.name);
-            group.color = label(&group.color);
+            sanitize_label(&mut group.name);
+            sanitize_label(&mut group.color);
         }
     }
     // Removing the final unsafe tab should leave a live window usable.

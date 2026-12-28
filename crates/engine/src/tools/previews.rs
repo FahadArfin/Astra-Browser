@@ -84,8 +84,13 @@ fn private(core: &ICoreWebView2) -> Result<bool> {
     Ok(enabled.as_bool())
 }
 
-// Source() can pump a reentrant COM call that revokes the lease.
-fn still_current(core: &ICoreWebView2, source: &str, valid: &Weak<()>) -> bool {
+// Borrow the COM interface for this callback without holding the lease
+// alive across Source(), which can pump work that cancels the capture.
+fn capture_core(valid: &Weak<ICoreWebView2>) -> Option<ICoreWebView2> {
+    valid.upgrade().as_deref().cloned()
+}
+
+fn still_current(core: &ICoreWebView2, source: &str, valid: &Weak<ICoreWebView2>) -> bool {
     if valid.strong_count() == 0 {
         return false;
     }
@@ -151,30 +156,27 @@ pub fn preview_player_route(source: &str) -> bool {
     }
 }
 
-/// Request a volatile PNG of the current visual viewport. Dropping the shell's
-/// lease on switch-back or timeout cancels subsequent work. Never hold a
-/// strong reference here, even across a reentrant WebView2 call.
-pub fn thumbnail(
-    core: &ICoreWebView2,
-    valid: Weak<()>,
-    cb: impl FnOnce(Option<Vec<u8>>) + 'static,
-) {
-    tab_thumbnail(core, valid, false, cb);
+/// Request a volatile PNG of the current visual viewport.
+pub fn thumbnail(valid: Weak<ICoreWebView2>, cb: impl FnOnce(Option<Vec<u8>>) + 'static) {
+    tab_thumbnail(valid, false, cb);
 }
 
 /// Use a smaller capture when the thumbnail cache is under a reduced budget.
+/// Dropping the shell's lease cancels work and releases its capture interface.
 pub fn tab_thumbnail(
-    core: &ICoreWebView2,
-    valid: Weak<()>,
+    valid: Weak<ICoreWebView2>,
     reduced: bool,
     cb: impl FnOnce(Option<Vec<u8>>) + 'static,
 ) {
     let pending = Pending(Some(cb));
     let started = Instant::now();
-    if valid.strong_count() == 0 || private(core).unwrap_or(true) {
+    let Some(core) = capture_core(&valid) else {
+        return;
+    };
+    if private(&core).unwrap_or(true) {
         return;
     }
-    let Ok(source) = current_source(core) else {
+    let Ok(source) = current_source(&core) else {
         return;
     };
     // Bound the source retained across all three asynchronous callbacks and
@@ -189,13 +191,14 @@ pub fn tab_thumbnail(
     // A silently playing stream can have no audio indication. Never read a
     // live video frame back from the GPU just to show a short-lived card.
     // No listeners, player modifications or layout queries are needed.
-    let view = core.clone();
     let observed = ExecuteScriptCompletedHandler::create(Box::new(move |status, value| {
-        if status.is_ok()
-            && value == "true"
-            && started.elapsed() < DISPATCH_LIMIT
-            && still_current(&view, &source, &valid)
-        {
+        if status.is_err() || value != "true" || started.elapsed() >= DISPATCH_LIMIT {
+            return Ok(());
+        }
+        let Some(view) = capture_core(&valid) else {
+            return Ok(());
+        };
+        if still_current(&view, &source, &valid) {
             capture(&view, valid, source, pending, started, reduced);
         }
         Ok(())
@@ -245,13 +248,12 @@ pub fn tab_thumbnail(
 
 fn capture<F: FnOnce(Option<Vec<u8>>) + 'static>(
     core: &ICoreWebView2,
-    valid: Weak<()>,
+    valid: Weak<ICoreWebView2>,
     source: String,
     mut pending: Pending<F>,
     started: Instant,
     reduced: bool,
 ) {
-    let view = core.clone();
     let on_metrics = valid.clone();
     let metrics =
         CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |status, data| {
@@ -269,20 +271,25 @@ fn capture<F: FnOnce(Option<Vec<u8>>) + 'static>(
             let Some(params) = params else {
                 return Ok(());
             };
+            let Some(view) = capture_core(&on_metrics) else {
+                return Ok(());
+            };
             if !still_current(&view, &source, &on_metrics) || started.elapsed() >= DISPATCH_LIMIT {
                 return Ok(());
             }
             let Some(readback) = Readback::acquire() else {
                 return Ok(());
             };
-            let captured = view.clone();
             let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
                 move |status, data| {
                     drop(readback);
-                    if status.is_ok()
-                        && started.elapsed() < REPLY_LIMIT
-                        && still_current(&captured, &source, &on_metrics)
-                    {
+                    if status.is_err() || started.elapsed() >= REPLY_LIMIT {
+                        return Ok(());
+                    }
+                    let Some(view) = capture_core(&on_metrics) else {
+                        return Ok(());
+                    };
+                    if still_current(&view, &source, &on_metrics) {
                         pending.finish(read_thumbnail(&data, reduced));
                     }
                     Ok(())

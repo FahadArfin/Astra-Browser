@@ -5,7 +5,10 @@ mod policy;
 mod tests;
 
 use crate::{dialog, HWND};
-use std::ffi::{OsStr, OsString};
+use std::{
+    ffi::{OsStr, OsString},
+    sync::Mutex,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Engine {
@@ -41,9 +44,74 @@ impl Engine {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct Request {
     engine: Engine,
     url: String,
+}
+
+// Menu, shortcut and link actions share one reservation for the lifetime of
+// the selected engine and address. Direct CLI launches own independent sessions.
+static OPEN_WINDOWS: Mutex<Vec<Request>> = Mutex::new(Vec::new());
+
+struct OpenWindow(Request);
+
+impl OpenWindow {
+    fn reserve(request: Request) -> Option<Self> {
+        let mut windows = OPEN_WINDOWS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if windows.contains(&request) {
+            return None;
+        }
+        windows.push(request.clone());
+        Some(Self(request))
+    }
+}
+
+impl Drop for OpenWindow {
+    fn drop(&mut self) {
+        let mut windows = OPEN_WINDOWS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        windows.retain(|request| request != &self.0);
+    }
+}
+
+/// A duplicated handle identifies the exact verified host even if Windows
+/// reuses its numeric process ID. It has no control over the player's job.
+pub(super) struct PlayerWindow {
+    pid: u32,
+    process: std::os::windows::io::OwnedHandle,
+}
+
+impl PlayerWindow {
+    pub(super) fn running(&self) -> bool {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::{
+            Foundation::WAIT_TIMEOUT, System::Threading::WaitForSingleObject,
+        };
+        // SAFETY: this process handle is owned and the query does not block.
+        unsafe { WaitForSingleObject(self.process.as_raw_handle(), 0) == WAIT_TIMEOUT }
+    }
+
+    pub(super) fn foreground(&self) -> bool {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetForegroundWindow, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+        };
+        let mut owner = 0;
+        // SAFETY: foreground HWND is only queried, and the process handle is
+        // held for this whole operation. A zero timeout never blocks the UI.
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            !hwnd.is_null()
+                && IsWindowVisible(hwnd) != 0
+                && IsIconic(hwnd) == 0
+                && GetWindowThreadProcessId(hwnd, &mut owner) != 0
+                && owner == self.pid
+                && self.running()
+        }
+    }
 }
 
 impl Request {
@@ -52,9 +120,22 @@ impl Request {
         Ok(Self { engine, url })
     }
 
-    fn run(self) -> Result<(), String> {
-        let mut child = host::launch(self.engine, &self.url)?;
-        match child.wait() {
+    fn run(&self) -> Result<(), String> {
+        self.run_tracked(None)
+    }
+
+    fn run_tracked(
+        &self,
+        signal: Option<std::sync::mpsc::SyncSender<PlayerWindow>>,
+    ) -> Result<(), String> {
+        let child = host::launch(self.engine, &self.url)?;
+        if let Some(sender) = signal {
+            if let Some(window) = child.window() {
+                let _ = sender.try_send(window);
+            }
+        }
+        let (status, cleanup) = child.wait();
+        let execution = match status {
             Ok(status) if status.success() => Ok(()),
             Ok(status) => Err(format!(
                 "{} exited unsuccessfully ({status}). Check the installed runtime.",
@@ -64,16 +145,33 @@ impl Request {
                 "Could not wait for {}. {error}",
                 self.engine.title()
             )),
+        };
+        match (execution, cleanup) {
+            (execution, Ok(())) => execution,
+            (Ok(()), Err(cleanup)) => Err(cleanup.to_string()),
+            (Err(execution), Err(cleanup)) => Err(format!("{execution}\n\n{cleanup}")),
         }
     }
 
     pub(super) fn open_window(self) -> Result<(), String> {
+        self.open_tracked(None)
+    }
+
+    pub(super) fn open_tracked(
+        self,
+        signal: Option<std::sync::mpsc::SyncSender<PlayerWindow>>,
+    ) -> Result<(), String> {
         let title = self.engine.title();
+        let window = OpenWindow::reserve(self).ok_or_else(|| {
+            format!("{title} already has a window opening or open for this link.")
+        })?;
         // Keep hashing and waiting off the browser's UI thread.
         std::thread::Builder::new()
             .name(title.into())
             .spawn(move || {
-                if let Err(error) = self.run() {
+                let result = window.0.run_tracked(signal);
+                drop(window);
+                if let Err(error) = result {
                     dialog::info(std::ptr::null_mut(), title, &error);
                 }
             })
@@ -138,8 +236,13 @@ pub(super) fn offer_video(hwnd: HWND, website: &str) -> Result<Option<Request>, 
 
 pub(super) fn offer(hwnd: HWND, engine: Engine, active: &str) -> Result<Option<Request>, String> {
     let initial = menu_address(engine, active);
+    let boundary = if engine == Engine::MseSandboxed {
+        "This experimental window runs Servo in a disposable Windows AppContainer. It uses a separate profile and can reach the internet."
+    } else {
+        "This experimental window runs outside Astra’s profile and WebView2 sandbox."
+    };
     let prompt = format!(
-        "{}\n\nThis experimental window runs outside Astra’s profile and WebView2 sandbox. Avoid sign-ins and private links. Playback may be unavailable.",
+        "{}\n\n{boundary} Avoid sign-ins and private links. Playback may be unavailable.",
         engine.guidance()
     );
     dialog::ask(hwnd, engine.title(), &prompt, &initial)

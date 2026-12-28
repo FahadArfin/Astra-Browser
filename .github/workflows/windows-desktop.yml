@@ -18,6 +18,10 @@ on:
         description: Verify the restricted-host fixture as a disposable standard Windows user
         type: boolean
         default: false
+      verify_edge_native:
+        description: Verify the stock Edge New Tab transfer in a separate disposable session
+        type: boolean
+        default: false
 permissions:
   actions: read
   contents: read
@@ -27,7 +31,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scope: ${{ fromJSON(format('["foreground","clipboard","edge"{0}{1}{2}]', inputs.verify_display && ',"display","dpi"' || '', inputs.verify_desktop_extras && ',"drop","ime","screen-reader","protocol","credentials"' || '', inputs.verify_low_probe && ',"low-probe"' || '')) }}
+        scope: ${{ fromJSON(format('["foreground","clipboard","edge"{0}{1}{2}{3}]', inputs.verify_display && ',"display","dpi"' || '', inputs.verify_desktop_extras && ',"drop","ime","screen-reader","protocol","credentials"' || '', inputs.verify_low_probe && ',"low-probe"' || '', inputs.verify_edge_native && ',"edge-native"' || '')) }}
     runs-on: ${{ matrix.scope == 'ime' && 'windows-2025' || 'windows-2022' }}
     timeout-minutes: ${{ matrix.scope == 'ime' && 12 || 8 }}
     defaults:
@@ -132,32 +136,27 @@ jobs:
           ASTRA_DESKTOP_SCOPE: protocol
           PYTHONUTF8: '1'
         run: python -B tests/hosted_protocol.py --exe candidate/astra.exe --out out/desktop/protocol
-      - name: Verify synthetic password saving and removal across restarts
+      - name: Verify Astra password-saving consent and synthetic removal across restarts
         if: matrix.scope == 'credentials' && inputs.verify_desktop_extras
         timeout-minutes: 6
         env:
           ASTRA_DESKTOP_SCOPE: credentials
           PYTHONUTF8: '1'
-          CARGO_BUILD_JOBS: '3'
-          CARGO_INCREMENTAL: '0'
-        run: |
-          cargo build --locked --release -p engine --example credential_fixture --target-dir target
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $env:ASTRA_CREDENTIAL_FIXTURE_SHA256 = (Get-FileHash -LiteralPath 'target/release/examples/credential_fixture.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
-          python -B tests/hosted_credentials.py
-          exit $LASTEXITCODE
+        run: python -B tests/hosted_credentials.py
       - name: Prepare installed-browser verification
-        if: matrix.scope == 'edge'
+        if: matrix.scope == 'edge' || matrix.scope == 'edge-native'
         timeout-minutes: 2
         run: |
           python -m pip install --disable-pip-version-check --no-input --only-binary=:all: playwright==1.66.1
       - name: Verify an isolated Microsoft Edge export and import
-        if: matrix.scope == 'edge'
+        if: matrix.scope == 'edge' || matrix.scope == 'edge-native'
         timeout-minutes: 3
         env:
           PYTHONUTF8: '1'
+          ASTRA_EDGE_VERIFY_NATIVE: ${{ matrix.scope == 'edge-native' }}
         run: |
-          & ./tests/hosted_edge.ps1 -Exe 'candidate/astra.exe' -Out 'out/hosted-edge'
+          $verifyNative = $env:ASTRA_EDGE_VERIFY_NATIVE -ceq 'true'
+          & ./tests/hosted_edge.ps1 -Exe 'candidate/astra.exe' -Out 'out/hosted-edge' -VerifyNativeNewTab:$verifyNative
           $result = $LASTEXITCODE
           if (Test-Path -LiteralPath 'out/hosted-edge/hosted-edge-result.json') {
             Get-Content -LiteralPath 'out/hosted-edge/hosted-edge-result.json'

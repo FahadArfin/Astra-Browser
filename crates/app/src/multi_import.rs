@@ -21,6 +21,8 @@ pub const MAX_SOURCE_FILES: usize = 8;
 pub struct SelectedExports {
     pub export: SessionExport,
     pub profile_labels: Vec<String>,
+    /// Pairs of one-based file numbers: the skipped export and its first occurrence.
+    pub duplicate_files: Vec<(usize, usize)>,
     pub window_origins: HashMap<i64, String>,
     pub conflicting_preferences: Vec<&'static str>,
 }
@@ -35,6 +37,7 @@ impl SelectedExports {
                 .collect(),
             export,
             profile_labels: vec![label],
+            duplicate_files: Vec::new(),
             conflicting_preferences: Vec::new(),
         }
     }
@@ -125,13 +128,30 @@ pub fn read_files(paths: Vec<PathBuf>) -> Result<SelectedExports, SourceError> {
 }
 
 fn combine(exports: Vec<SessionExport>) -> Result<SelectedExports, ImportError> {
-    let total = exports.len();
-    let mut exports = exports.into_iter();
-    let mut first = exports.next().ok_or(ImportError::Unreadable)?;
+    let mut unique_exports = Vec::with_capacity(exports.len());
+    let mut duplicate_files = Vec::new();
+    for (index, export) in exports.into_iter().enumerate() {
+        let file_number = index + 1;
+        // Compare complete exports before remapping IDs so copied files do not
+        // repeat the layout. Preserve windows in exports with any distinct content.
+        if let Some((first_file, _)) = unique_exports
+            .iter()
+            .find(|(_, previous)| previous == &export)
+        {
+            duplicate_files.push((file_number, *first_file));
+        } else {
+            unique_exports.push((file_number, export));
+        }
+    }
+
+    let mut exports = unique_exports.into_iter().peekable();
+    let (first_file, mut first) = exports.next().ok_or(ImportError::Unreadable)?;
     let preview = first.preview();
     let first_label = source_label(&preview);
-    if total == 1 {
-        return Ok(SelectedExports::single(first, first_label));
+    if exports.peek().is_none() {
+        let mut selected = SelectedExports::single(first, first_label);
+        selected.duplicate_files = duplicate_files;
+        return Ok(selected);
     }
 
     // Compare canonical home pages, as used by the final plan. Equivalent
@@ -142,11 +162,11 @@ fn combine(exports: Vec<SessionExport>) -> Result<SelectedExports, ImportError> 
     let mut search_conflict = false;
     let mut home_conflict = false;
     let mut zoom_conflict = false;
-    let mut labels = vec![format!("1. {first_label}")];
+    let mut labels = vec![format!("{first_file}. {first_label}")];
     reassign_ids(&mut first, &labels[0], &mut next_id, &mut window_origins);
-    for (index, mut export) in exports.enumerate() {
+    for (file_number, mut export) in exports {
         let preview = export.preview();
-        let label = format!("{}. {}", index + 2, source_label(&preview));
+        let label = format!("{file_number}. {}", source_label(&preview));
         reassign_ids(&mut export, &label, &mut next_id, &mut window_origins);
         labels.push(label);
         first.windows.append(&mut export.windows);
@@ -170,6 +190,7 @@ fn combine(exports: Vec<SessionExport>) -> Result<SelectedExports, ImportError> 
     Ok(SelectedExports {
         export: first,
         profile_labels: labels,
+        duplicate_files,
         window_origins,
         conflicting_preferences: [
             (search_conflict, "default search engine"),

@@ -423,7 +423,30 @@ class FeatureRun:
                 )
         return orders
 
-    def task_manager(self, output):
+    def task_manager_activity_age(self, tabs):
+        with client_for(self, tabs) as accessible:
+            if self.scalar(tabs, LVM_GETITEMCOUNT) != 1:
+                raise SmokeFailure("Expected one loopback fixture in Task Manager")
+            if accessible.name(1) != "Astra Fixture One":
+                raise SmokeFailure("Task Manager did not show the loopback fixture")
+
+            def age():
+                details = accessible.string(12, "accDescription", 1)
+                cell = re.search(r"(?:^|, )Last activity: (Now|[0-9]+ s)(?:, |$)", details)
+                if cell is None:
+                    raise SmokeFailure(f"Missing Last activity reading in {details!r}")
+                return 0 if cell[1] == "Now" else int(cell[1].split()[0])
+
+            before = age()
+
+            def advanced():
+                current = age()
+                return current if current > before else None
+
+            after = self.wait("the visible Last activity age to advance", advanced)
+        return before, after
+
+    def task_manager(self, output, *, check_activity=False):
         self.press(VK_ESCAPE, VK_SHIFT)
         dialog = self.dialog("Browser Task Manager")
         processes = self.wait(
@@ -439,17 +462,22 @@ class FeatureRun:
         # A second sample fills CPU and asynchronous GPU and process role data.
         time.sleep(2.35)
         working_sets = self.task_manager_working_set_order(processes)
-        self.capture(dialog, output)
+        activity = self.task_manager_activity_age(tabs) if check_activity else None
+        if output is not None:
+            self.capture(dialog, output)
         self.close_dialog(dialog)
         if process_count < 1 or tab_count < 1:
             raise SmokeFailure(
                 f"Task manager has {process_count} process rows, {tab_count} tab rows"
             )
-        return (
+        evidence = (
             f"Live dialog showed {process_count} process rows and {tab_count} tab rows. "
             f"Native header clicks sorted Working set (MiB) descending "
             f"{working_sets['descending']} and ascending {working_sets['ascending']}."
         )
+        if activity is not None:
+            evidence += f" Last activity advanced from {activity[0]} s to {activity[1]} s while open."
+        return evidence
 
     def zoom(self, profile, output):
         origin = self.fixture.url("one").rsplit("/smoke/", 1)[0]
@@ -678,6 +706,13 @@ ConvertTo-Json -Compress -InputObject @($rows.ToArray())
                 evidence += ". Preview only. No print submitted"
             return evidence
 
+    def run_task_manager(self):
+        with self.session("native"):
+            self.record(
+                "Shift+Escape task manager",
+                lambda: self.task_manager(None, check_activity=True),
+            )
+
     def run(self):
         with self.session("native") as (output, profile):
             self.record("Ctrl+D bookmark", lambda: self.bookmark(profile))
@@ -743,6 +778,7 @@ def main():
     parser.add_argument("--exe", type=Path, required=True)
     parser.add_argument("--out", type=Path, default=Path("out/features"))
     parser.add_argument("--timeout", type=float, default=12)
+    parser.add_argument("--task-manager-only", action="store_true")
     args = parser.parse_args()
     if sys.platform != "win32":
         parser.error("the Astra Win32 feature suite requires Windows")
@@ -757,7 +793,10 @@ def main():
     ) as root:
         with loopback_fixture() as fixture:
             test = FeatureRun(args, fixture, Path(root).resolve())
-            test.run()
+            if args.task_manager_only:
+                test.run_task_manager()
+            else:
+                test.run()
     result = {
         "executable": str(args.exe),
         "sha256": hashlib.sha256(args.exe.read_bytes()).hexdigest(),

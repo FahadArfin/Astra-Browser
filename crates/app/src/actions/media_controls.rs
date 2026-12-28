@@ -403,35 +403,36 @@ impl App {
                 && self.state.session.window_for_tab(id) == Some(wid)
         });
         if let Some(&(_, tab, live)) = selected {
-            if result.targets.is_empty() {
-                // A source change can invalidate a probe. Bind any replacement
-                // to the current document without carrying over the old result.
-                if let Some(document) = live.view.document_stamp_for_source(&tab.url) {
-                    result.targets.push(Target::capture(tab, live, document));
-                }
-            }
-            // A committed public video can provide its ID while subresources
-            // load or a preroll plays. Only its lookup needs this early target.
-            if !self.profile.private
-                && live.shown
+            let selected_is_visible = live.shown
                 && self
                     .state
                     .session
                     .window(wid)
-                    .is_some_and(|w| w.active == id)
-                && !result.targets.iter().any(|target| target.id == id)
-            {
-                result
-                    .targets
-                    .extend(Target::for_committed_video(tab, live));
-            }
-            if result.targets.is_empty() && !result.waited_for_document {
-                // Give a crossing navigation one bounded interval to commit.
-                result.waited_for_document = true;
-                let Err(retry) = Discovery::start(result, 0) else {
-                    return Ok(());
-                };
-                result = retry;
+                    .is_some_and(|w| w.active == id);
+            let selected_missing = !result.targets.iter().any(|target| target.id == id);
+            if selected_missing && (selected_is_visible || result.targets.is_empty()) {
+                // Refresh the selected target even when other tabs survived discovery.
+                if let Some(document) = live.view.document_stamp_for_source(&tab.url) {
+                    result.targets.push(Target::capture(tab, live, document));
+                } else {
+                    // Only the public segment lookup can use a committed video
+                    // while the rest of the document loads.
+                    let committed_video = if selected_is_visible && !self.profile.private {
+                        Target::for_committed_video(tab, live)
+                    } else {
+                        None
+                    };
+                    if let Some(target) = committed_video {
+                        result.targets.push(target);
+                    } else if !result.waited_for_document {
+                        // Give the selected navigation one bounded interval to settle.
+                        result.waited_for_document = true;
+                        let Err(retry) = Discovery::start(result, 0) else {
+                            return Ok(());
+                        };
+                        result = retry;
+                    }
+                }
             }
         }
         let mut targets = result.targets;

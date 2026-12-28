@@ -7,6 +7,7 @@ desktop composition on the selected Windows output. The probe retains only
 five median RGB triplets from the synthetic fixture. Use --expect-output hdr
 to require measured HDR headroom. Add --expect-display high to require that
 the WebView2 CSS video-dynamic-range capability independently reports high.
+Use --output-name to select a specific DXGI display from the probe's --list.
 """
 
 import argparse
@@ -256,10 +257,12 @@ def verify(args, report):
     target = None
     if args.output_probe:
         targets = output_targets(args.output_probe)
+        if args.output_name:
+            targets = [output for output in targets if output["output"].casefold() == args.output_name.casefold()]
+        if args.expect_output:
+            targets = [output for output in targets if output["desktop_mode"] == args.expect_output]
         target = next((output for output in targets if output["desktop_mode"] == "hdr"),
                       targets[0] if targets else None)
-        if args.expect_output:
-            target = next((output for output in targets if output["desktop_mode"] == args.expect_output), None)
         report["output_target"] = target
         if target is None:
             report["composition_result"] = "eligible_output_unavailable"
@@ -318,6 +321,7 @@ def main():
                         help="measure actual Windows desktop composition with hdr_display_sample.exe")
     parser.add_argument("--expect-output", choices=("sdr", "hdr"),
                         help="require an output already in this desktop color mode")
+    parser.add_argument("--output-name", help="require the exact DXGI display name from the probe's --list")
     args = parser.parse_args()
     args.exe = args.exe.resolve()
     if sys.platform != "win32" or not args.exe.is_file():
@@ -333,8 +337,8 @@ def main():
         args.output_probe = args.output_probe.resolve()
         if not args.output_probe.is_file():
             parser.error("Provide the built hdr_display_sample executable")
-    elif args.expect_output:
-        parser.error("--expect-output requires --output-probe")
+    elif args.expect_output or args.output_name:
+        parser.error("--expect-output and --output-name require --output-probe")
 
     args.out.mkdir(parents=True, exist_ok=True)
     report = {
@@ -345,6 +349,8 @@ def main():
     }
     if args.output_probe:
         report.update(output_probe_sha256=playback.digest(args.output_probe), expected_output=args.expect_output)
+        if args.output_name:
+            report["expected_output_name"] = args.output_name
     try:
         verify(args, report)
     except decoder.DiagnosticError as error:

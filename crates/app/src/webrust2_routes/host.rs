@@ -30,23 +30,40 @@ use windows_sys::Win32::{
     System::Threading::CREATE_NO_WINDOW,
 };
 
-// Set a pin only after reviewing and testing the corresponding host release.
+// Update the checksum, runtime inventory and setup instructions together
+// after reviewing and testing the corresponding host release.
 const MSE_SHA256: Option<[u8; 32]> = Some([
     0x5e, 0xcf, 0xe9, 0x54, 0x7e, 0xe6, 0x86, 0x13, 0x0a, 0xa0, 0xcc, 0xc3, 0x2a, 0xe4, 0xf6, 0xa9,
     0xa2, 0xa3, 0x3f, 0x3a, 0x1f, 0xb5, 0x5c, 0x63, 0xa2, 0x80, 0xca, 0x2e, 0xdd, 0x74, 0xe2, 0xa3,
 ]);
 const MSE_RUNTIME: Option<&str> = Some(include_str!("mse-runtime.sha256"));
+const MSE_SETUP: &str = concat!(
+    "This Astra build requires WebRust2 MSE 0.1.8.\n",
+    "https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.8\n\n",
+    "If WebRust2\\mse already exists, close the Servo player and all Astra windows, ",
+    "then move that folder outside the Astra installation as a backup. ",
+    "Keep the rest of WebRust2 in place.\n\n",
+    "Verify the release ZIP and extract it. In x64 PowerShell 7.3 or later, run ",
+    "its install.ps1 with -AstraDirectory set to the folder containing astra.exe.",
+);
 const GECKO_SHA256: Option<[u8; 32]> = Some([
     0x96, 0x1c, 0x28, 0xc2, 0xde, 0x1f, 0xbb, 0x1d, 0xb8, 0x0f, 0x8b, 0xea, 0x10, 0xd8, 0xa3, 0xe2,
     0xba, 0xd6, 0x52, 0x1b, 0xce, 0xf0, 0x23, 0x2b, 0x74, 0x97, 0x22, 0x80, 0xe4, 0xc8, 0x1f, 0x4a,
 ]);
 
+const GECKO_SETUP: &str = concat!(
+    "This Astra build requires the WebRust2 Gecko 0.1.0 launcher and Firefox for Windows.\n",
+    "https://github.com/FahadArfin/WebRust2/releases/tag/gecko-v0.1.0\n\n",
+    "Verify the launcher from that release and place it at ",
+    "WebRust2\\gecko\\webrust2-gecko.exe beside astra.exe.",
+);
+
 pub(super) struct HostProcess {
     _metrics: Option<crate::metrics::players::Lease>,
     child: Player,
     // Servo can load verified libraries and plugins after CreateProcess returns.
-    _runtime_locks: Vec<File>,
-    _sandbox: Option<app_container::Session>,
+    runtime_locks: Vec<File>,
+    sandbox: Option<app_container::Session>,
 }
 
 enum Player {
@@ -55,18 +72,49 @@ enum Player {
 }
 
 impl HostProcess {
-    pub(super) fn wait(&mut self) -> io::Result<ExitStatus> {
-        match &mut self.child {
+    pub(super) fn window(&self) -> Option<super::PlayerWindow> {
+        let Player::Servo(process) = &self.child else {
+            return None;
+        };
+        let (pid, process) = process.tracking_handle().ok()?;
+        Some(super::PlayerWindow { pid, process })
+    }
+
+    pub(super) fn wait(self) -> (io::Result<ExitStatus>, io::Result<()>) {
+        let Self {
+            _metrics: metrics,
+            mut child,
+            runtime_locks,
+            sandbox,
+        } = self;
+        let status = match &mut child {
             Player::Servo(process) => process.wait(),
             Player::Gecko(child) => child.wait(),
-        }
+        };
+        drop(metrics);
+        drop(child);
+        drop(runtime_locks);
+        let cleanup = sandbox.map_or(Ok(()), app_container::Session::cleanup);
+        (status, cleanup)
     }
 }
 
 pub(super) fn launch(engine: Engine, url: &str) -> Result<HostProcess, String> {
-    let (label, subfolder, executable, pin) = match engine {
-        Engine::Mse | Engine::MseSandboxed => ("Servo MSE", "mse", "webrust2-mse.exe", MSE_SHA256),
-        Engine::Gecko => ("Gecko", "gecko", "webrust2-gecko.exe", GECKO_SHA256),
+    let (label, subfolder, executable, pin, setup) = match engine {
+        Engine::Mse | Engine::MseSandboxed => (
+            "Servo MSE",
+            "mse",
+            "webrust2-mse.exe",
+            MSE_SHA256,
+            MSE_SETUP,
+        ),
+        Engine::Gecko => (
+            "Gecko",
+            "gecko",
+            "webrust2-gecko.exe",
+            GECKO_SHA256,
+            GECKO_SETUP,
+        ),
     };
     let unverified = || format!("This Astra build has no verified WebRust2 {label} host.");
     let pin = pin.ok_or_else(unverified)?;
@@ -74,17 +122,15 @@ pub(super) fn launch(engine: Engine, url: &str) -> Result<HostProcess, String> {
         Engine::Mse | Engine::MseSandboxed => Some(MSE_RUNTIME.ok_or_else(unverified)?),
         Engine::Gecko => None,
     };
-    let setup = || {
-        format!(
-            "Install the matching WebRust2 {label} bundle with WebRust2\\{subfolder}\\{executable} next to astra.exe."
-        )
-    };
     let astra = env::current_exe()
         .and_then(|path| path.canonicalize())
-        .map_err(|_| setup())?;
-    let install = astra.parent().ok_or_else(setup)?;
+        .map_err(|err| format!("Could not locate the Astra installation. {err}"))?;
+    let install = astra
+        .parent()
+        .ok_or("Could not locate the folder containing astra.exe.")?;
     let mut runtime_locks = match inventory {
-        Some(_) => runtime::lock_installation(install).map_err(|_| setup())?,
+        Some(_) => runtime::lock_installation(install)
+            .map_err(|err| format!("Could not verify the Astra installation path. {err}"))?,
         None => Vec::new(),
     };
     let root = install.join("WebRust2");
@@ -93,15 +139,23 @@ pub(super) fn launch(engine: Engine, url: &str) -> Result<HostProcess, String> {
 
     // Keep each bundle directory and the executable open without write or
     // delete sharing until Windows has started the process.
-    let root_lock = open_locked(&root, true).map_err(|_| setup())?;
-    let folder_lock = open_locked(&folder, true).map_err(|_| setup())?;
-    let mut file = open_locked(&binary, false).map_err(|_| setup())?;
+    let open_bundle = |path: &Path, directory| {
+        open_locked(path, directory).map_err(|err| {
+            if err.kind() == io::ErrorKind::NotFound {
+                format!("The WebRust2 {label} bundle is missing or incomplete.\n\n{setup}")
+            } else {
+                format!("Could not open the WebRust2 {label} bundle. {err}\n\n{setup}")
+            }
+        })
+    };
+    let root_lock = open_bundle(&root, true)?;
+    let folder_lock = open_bundle(&folder, true)?;
+    let mut file = open_bundle(&binary, false)?;
     let digest = sha256(&mut file)
         .map_err(|err| format!("Could not verify the WebRust2 {label} host. {err}"))?;
     if digest != pin {
         return Err(format!(
-            "The installed WebRust2 {label} host does not match this Astra build. {}",
-            setup()
+            "The installed WebRust2 {label} host checksum does not match this Astra build.\n\n{setup}"
         ));
     }
 
@@ -114,9 +168,8 @@ pub(super) fn launch(engine: Engine, url: &str) -> Result<HostProcess, String> {
     let mut command = Command::new(&program);
     if let Some(inventory) = inventory {
         runtime::configure_command(&mut command, stage.unwrap_or(&folder))
-            .and_then(|()| {
-                runtime::verify(&folder, executable, inventory, &mut runtime_locks, stage)
-            })
+            .map_err(|err| format!("Could not configure the WebRust2 {label} runtime. {err}"))?;
+        runtime::verify(&folder, executable, inventory, &mut runtime_locks, stage)
             .and_then(|()| {
                 if let Some(sandbox) = &sandbox {
                     runtime::copy_verified(&mut file, &program)?;
@@ -125,10 +178,7 @@ pub(super) fn launch(engine: Engine, url: &str) -> Result<HostProcess, String> {
                 Ok(())
             })
             .map_err(|err| {
-                format!(
-                    "Could not verify the WebRust2 {label} runtime. {err} {}",
-                    setup()
-                )
+                format!("Could not verify the WebRust2 {label} runtime. {err}\n\n{setup}")
             })?;
     } else {
         command.current_dir(&folder);
@@ -177,8 +227,8 @@ pub(super) fn launch(engine: Engine, url: &str) -> Result<HostProcess, String> {
     Ok(HostProcess {
         _metrics: metrics,
         child,
-        _runtime_locks: runtime_locks,
-        _sandbox: sandbox,
+        runtime_locks,
+        sandbox,
     })
 }
 

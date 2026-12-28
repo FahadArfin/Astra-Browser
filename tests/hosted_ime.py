@@ -426,6 +426,9 @@ def main():
         report["status"] = "passed"
     except subprocess.CalledProcessError as error:
         report["failure"] = (error.stderr or f"PowerShell returned {error.returncode}").strip()[-1200:]
+    except subprocess.TimeoutExpired as error:
+        details = (error.stderr or b"").decode("utf-8", errors="replace").strip()[-1200:]
+        report["failure"] = f"{error}: {details}" if details else str(error)
     except (OSError, SmokeFailure, ValueError, subprocess.SubprocessError) as error:
         report["failure"] = str(error)
     (args.out / "results.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")

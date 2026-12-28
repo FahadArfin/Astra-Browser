@@ -12,7 +12,7 @@ use webview2_com::{
     Microsoft::Web::WebView2::Win32::{
         ICoreWebView2, ICoreWebView2DevToolsProtocolEventReceiver, ICoreWebView2_3,
     },
-    ProcessFailedEventHandler,
+    ProcessFailedEventHandler, SourceChangedEventHandler,
 };
 use windows::core::{w, Interface, BOOL, HSTRING};
 
@@ -142,7 +142,7 @@ struct Session {
     request: Cell<Option<Request>>,
     players: RefCell<ActivePlayers>,
     sample: Cell<Sample>,
-    document: Cell<u64>,
+    sample_revision: Cell<u64>,
 }
 
 fn is_awake(core: &ICoreWebView2_3) -> bool {
@@ -151,6 +151,12 @@ fn is_awake(core: &ICoreWebView2_3) -> bool {
 }
 
 impl Session {
+    fn reset_sample(&self, sample: Sample) {
+        self.sample_revision
+            .set(self.sample_revision.get().wrapping_add(1));
+        self.sample.set(sample);
+    }
+
     fn disable(&self) {
         let request = self.request.take();
         if !is_awake(&self.core) {
@@ -176,6 +182,7 @@ pub struct PlaybackWatch {
     receiver: ICoreWebView2DevToolsProtocolEventReceiver,
     events: Option<i64>,
     loading: Option<i64>,
+    source_changed: Option<i64>,
     failed: Option<i64>,
 }
 
@@ -194,13 +201,14 @@ impl PlaybackWatch {
             request: Cell::new(Some(request)),
             players: RefCell::default(),
             sample: Cell::new(Sample::Unrequested),
-            document: Cell::new(0),
+            sample_revision: Cell::new(0),
         });
         let mut watch = Self {
             session: session.clone(),
             receiver,
             events: None,
             loading: None,
+            source_changed: None,
             failed: None,
         };
 
@@ -227,8 +235,7 @@ impl PlaybackWatch {
                 Ok(None) => false,
             };
             if reconcile && !matches!(session.sample.get(), Sample::Unrequested) {
-                session.document.set(session.document.get().wrapping_add(1));
-                session.sample.set(Sample::Unrequested);
+                session.reset_sample(Sample::Unrequested);
             }
             Ok(())
         }));
@@ -245,8 +252,7 @@ impl PlaybackWatch {
         let loading = ContentLoadingEventHandler::create(Box::new(move |_, _| {
             if let Some(session) = weak.upgrade() {
                 *session.players.borrow_mut() = ActivePlayers::default();
-                session.document.set(session.document.get().wrapping_add(1));
-                session.sample.set(Sample::Unrequested);
+                session.reset_sample(Sample::Unrequested);
             }
             Ok(())
         }));
@@ -254,11 +260,28 @@ impl PlaybackWatch {
         watch.loading = Some(token);
 
         let weak = Rc::downgrade(&session);
+        let source_changed = SourceChangedEventHandler::create(Box::new(move |_, args| {
+            let (Some(session), Some(args)) = (weak.upgrade(), args) else {
+                return Ok(());
+            };
+            let mut new_document = BOOL::default();
+            unsafe { args.IsNewDocument(&mut new_document)? };
+            if !new_document.as_bool() {
+                // YouTube and Twitch can switch players through the History
+                // API. Refresh the DOM fallback while retaining native player
+                // IDs that may still be playing in this document.
+                session.reset_sample(Sample::Unrequested);
+            }
+            Ok(())
+        }));
+        unsafe { core.add_SourceChanged(&source_changed, &mut token) }.ok()?;
+        watch.source_changed = Some(token);
+
+        let weak = Rc::downgrade(&session);
         let failed = ProcessFailedEventHandler::create(Box::new(move |_, _| {
             if let Some(session) = weak.upgrade() {
                 session.players.borrow_mut().invalidate();
-                session.document.set(session.document.get().wrapping_add(1));
-                session.sample.set(Sample::Complete(None));
+                session.reset_sample(Sample::Complete(None));
             }
             Ok(())
         }));
@@ -342,12 +365,12 @@ impl PlaybackWatch {
             )
         });
         let session = &self.session;
-        let document = session.document.get();
+        let revision = session.sample_revision.get();
         let weak = Rc::downgrade(session);
         session.sample.set(Sample::Pending(Instant::now()));
         let done = ExecuteScriptCompletedHandler::create(Box::new(move |status, result| {
             if let Some(session) = weak.upgrade() {
-                if session.document.get() == document
+                if session.sample_revision.get() == revision
                     && matches!(session.sample.get(), Sample::Pending(_))
                 {
                     let observed = match (status.is_ok(), result.as_str()) {
@@ -375,6 +398,9 @@ impl Drop for PlaybackWatch {
             }
             if let Some(token) = self.loading {
                 let _ = self.session.core.remove_ContentLoading(token);
+            }
+            if let Some(token) = self.source_changed {
+                let _ = self.session.core.remove_SourceChanged(token);
             }
             if let Some(token) = self.failed {
                 let _ = self.session.core.remove_ProcessFailed(token);

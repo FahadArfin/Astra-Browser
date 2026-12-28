@@ -239,6 +239,11 @@ pub fn set(id: u64, bytes: Vec<u8>) {
     cache().set(id, &bytes);
 }
 
+/// Check for a cached favicon without changing its eviction order.
+pub fn contains(id: u64) -> bool {
+    cache().entries.iter().any(|(key, _)| *key == id)
+}
+
 /// Remove a tab's cached image on navigation or close.
 pub fn clear(id: u64) {
     cache().clear(id);

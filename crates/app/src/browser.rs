@@ -80,6 +80,14 @@ impl Creations {
     }
 }
 
+fn apply_view_mute(view: &View, muted: bool) -> bool {
+    unsafe {
+        view.core
+            .cast::<ICoreWebView2_8>()
+            .is_ok_and(|core| core.SetIsMuted(muted).is_ok())
+    }
+}
+
 pub(super) fn set_bounds(
     controller: &ICoreWebView2Controller,
     [left, top, right, bottom]: [i32; 4],
@@ -259,6 +267,7 @@ impl App {
                     &self.state.settings,
                     self.profile.private,
                     self.size,
+                    SW_SHOW,
                     self.no_address_menu_clipboard,
                 )?;
                 self.frames.insert(w.id, f);
@@ -377,12 +386,8 @@ impl App {
                     detached.push(id);
                     continue;
                 }
-                if muted != l.muted {
-                    if let Ok(core) = l.view.core.cast::<ICoreWebView2_8>() {
-                        if core.SetIsMuted(muted).is_ok() {
-                            l.muted = muted;
-                        }
-                    }
+                if muted != l.muted && apply_view_mute(&l.view, muted) {
+                    l.muted = muted;
                 }
                 if zoom != l.zoom && l.view.controller.SetZoomFactor(zoom).is_ok() {
                     l.zoom = zoom;
@@ -391,7 +396,8 @@ impl App {
                     if self.capture_pending.as_ref().is_some_and(|c| c.id == id) {
                         self.capture_pending = None;
                     }
-                    if l.hidden.take().is_some() {
+                    let was_hidden = l.hidden.take().is_some();
+                    if was_hidden {
                         self.serial += 1;
                         l.epoch = self.serial;
                         l.cancel_sleep(t);
@@ -403,10 +409,19 @@ impl App {
                     }
                     l.bounds = Some(coords);
                     if !l.shown {
+                        // A hidden controller misses host move and display
+                        // notifications. Refresh its output before showing it
+                        // even when its client bounds have not changed.
+                        let _ = l.view.controller.NotifyParentWindowPositionChanged();
                         l.shown = l.view.controller.SetIsVisible(true).is_ok();
-                        if !l.shown {
+                        if l.shown {
+                            l.view.observe_activity();
+                        } else {
                             detached.push(id);
                         }
+                    }
+                    if l.shown && was_hidden && !ui::icons::contains(id) {
+                        l.view.refresh_favicon();
                     }
                     if l.shown && parent == self.frames[&w.id].hwnd {
                         self.frames[&w.id].track_pane(
@@ -417,24 +432,29 @@ impl App {
                         );
                     }
                 } else {
-                    // Hiding a WebView can pause the video before the pending
-                    // observation runs. Move it outside the client area while
-                    // preserving its dimensions. The timer also covers a hung page.
-                    if l.shown && self.auto_float.inspecting(id, l.epoch) && move_outside(l) {
-                        continue;
-                    }
-                    if l.shown
-                        && self
+                    if l.shown {
+                        let minimized = IsIconic(parent) != 0;
+                        let capturing = self
                             .capture_pending
                             .as_ref()
-                            .is_some_and(|c| c.id == id && c.timer != 0)
-                    {
-                        continue;
-                    }
-                    if l.shown {
+                            .is_some_and(|c| c.id == id && c.timer != 0);
+                        // A minimized parent has no outgoing pane to present.
+                        // Dropping the capture revokes its lease and stops its timer.
+                        if minimized && capturing {
+                            self.capture_pending = None;
+                        }
+                        // Keep a surface briefly for an outstanding preview or
+                        // Auto Float probe only while its parent can be displayed.
+                        if !minimized
+                            && ((self.auto_float.inspecting(id, l.epoch) && move_outside(l))
+                                || capturing)
+                        {
+                            continue;
+                        }
                         // Only take a preview on a real switch from a loaded visible
                         // page. Never wake a tab or retain pixels for private windows.
-                        if !self.profile.private
+                        if !minimized
+                            && !self.profile.private
                             && self.state.settings.tab_previews
                             && ui::previews::should_capture(id)
                             && !t.url.starts_with(model::player::ROOT)
@@ -464,13 +484,12 @@ impl App {
                                 id,
                                 timer,
                                 started: Instant::now(),
-                                lease: Rc::new(()),
+                                lease: Rc::new(l.view.core.clone()),
                             };
                             let lease = Rc::downgrade(&pending.lease);
                             self.capture_pending = Some(pending);
                             let epoch = l.epoch;
                             engine::tools::tab_thumbnail(
-                                &l.view.core,
                                 lease,
                                 ui::previews::begin_capture(),
                                 move |b| queue(Msg::Thumbnail(id, epoch, capture, b)),
@@ -487,20 +506,32 @@ impl App {
                 }
             }
         }
+        let mut fullscreen_released = false;
         for id in detached {
             if self.capture_pending.as_ref().is_some_and(|c| c.id == id) {
                 self.capture_pending = None;
             }
             ui::previews::clear(id);
             self.live.remove(&id);
+            let wid = s.windows[locations[&id].0].id;
             if let Some(t) = s.tab_mut(id) {
                 t.failed = true;
                 t.loading = false;
                 t.audio = false;
                 t.title = "View unavailable. Reload to retry.".into();
-                redraw.insert(s.windows[locations[&id].0].id);
+                redraw.insert(wid);
             }
+            let frame = self.frames.get_mut(&wid).unwrap();
+            let was_fullscreen = frame.fullscreen;
+            frame.page_fullscreen_changed(id, false);
+            fullscreen_released |= was_fullscreen && !frame.fullscreen;
         }
+        if fullscreen_released {
+            // The fullscreen layout omitted the split pane. Recompute visibility
+            // against the restored frame now that the failed controller is gone.
+            return self.sync();
+        }
+        crate::segments::retire_stale_document();
         self.frames.retain(|id, _| s.window(*id).is_some());
         self.eager.retain(|id| {
             locations.contains_key(id)
@@ -639,8 +670,10 @@ impl App {
             }
             if let Some(t) = self.state.session.tab_mut(id) {
                 t.loading = true;
+                // Keep the current document's address until WebView2 reports
+                // a different top-level source.
+                self.frames[&wid].set_text(&t.url);
             }
-            self.frames[&wid].set_text(&url);
         } else {
             if let Some(t) = self.state.session.tab_mut(id) {
                 t.url = url;
@@ -746,6 +779,7 @@ impl App {
                         continue;
                     }
                     let live = self.live.get_mut(&id).unwrap();
+                    crate::segments::retire_on_source_change(&live.view.core, &url);
                     // Skip allocating and canonicalizing long feed cursors
                     // when the source proves its previously validated origin.
                     // Parse new documents and addresses outside that subset.
@@ -816,7 +850,7 @@ impl App {
             match event {
                 Created(_, view) => {
                     if let Some(request) = self.profile_tool.take() {
-                        self.finish_profile_tool(request, view);
+                        return self.finish_profile_tool(request, view);
                     }
                     return Ok(());
                 }
@@ -833,6 +867,7 @@ impl App {
             | Title(id, _)
             | Source { id, .. }
             | Audio(id, _)
+            | CaptureRequested(id)
             | Loading(id, _)
             | Complete(id, _)
             | Popup(id, _)
@@ -843,6 +878,7 @@ impl App {
             | Fullscreen(id, _)
             | Status(id, _)
             | NavigationBlocked(id, _)
+            | DownloadStarted(id)
             | DownloadWarning(id, _)
             | Failed(id) => Some(*id),
         };
@@ -880,6 +916,7 @@ impl App {
         let session = &mut self.state.session;
         match event {
             Ready(e) => {
+                e.set_password_saving_preference(self.profile.password_saving());
                 self.env = Some(e);
                 self.initializing = false;
             }
@@ -932,6 +969,9 @@ impl App {
                         queue(Msg::LinkMenu(id, token, stamp, command));
                     },
                 );
+                let origin = navigation::origin(&t.url);
+                let should_mute = t.muted || self.state.settings.muted_sites.contains(&origin);
+                let mut muted = false;
                 let result = view
                     .update_preferences(&self.state.settings)
                     .map_err(|_| "Could not activate this tab’s content filters.")
@@ -944,6 +984,9 @@ impl App {
                             engine::player::install(&view.core)
                                 .map_err(|_| "Could not prepare the local lightweight player.")?;
                         }
+                        // Apply restored mute before the page can start playing.
+                        // Synchronization retries if the controller rejects it here.
+                        muted = should_mute && apply_view_mute(&view, true);
                         view.core
                             .Navigate(&HSTRING::from(&t.url))
                             .map_err(|_| "Could not open this address.")
@@ -962,6 +1005,7 @@ impl App {
                         parent: hwnd,
                         hidden: None,
                         suspended_at: None,
+                        suspended_manually: false,
                         page_appearance: None,
                         navigation_count: 0,
                         inspecting: false,
@@ -969,13 +1013,13 @@ impl App {
                         epoch: token,
                         shown: false,
                         bounds: None,
-                        origin: navigation::origin(&t.url),
+                        origin,
                         low: false,
                         manual_low: false,
                         probe: None,
                         restore_scroll: t.scroll > 0,
                         zoom: 1.,
-                        muted: false,
+                        muted,
                     },
                 );
             }
@@ -997,6 +1041,18 @@ impl App {
                 if a || !t.sleeping {
                     l.cancel_sleep(t);
                 }
+                return self.sync_page_chrome(wi, ti);
+            }
+            CaptureRequested(id) => {
+                let Some((wi, ti)) = self.page_location(id) else {
+                    return Ok(());
+                };
+                let live = self.live.get_mut(&id).unwrap();
+                if !live.view.capture_blocks_reclaim() {
+                    return Ok(());
+                }
+                let tab = &mut self.state.session.windows[wi].tabs[ti];
+                live.cancel_sleep(tab);
                 return self.sync_page_chrome(wi, ti);
             }
             Loading(id, on) => {
@@ -1080,14 +1136,47 @@ impl App {
                 let Some(frame) = self.frames.get_mut(&wid) else {
                     return Ok(());
                 };
-                let active_in_frame = session.window(wid).is_some_and(|w| w.active == id)
-                    && self
-                        .live
-                        .get(&id)
-                        .is_some_and(|live| live.shown && live.parent == frame.hwnd);
-                if !on || active_in_frame {
-                    frame.page_fullscreen_changed(id, on);
+                if !on {
+                    frame.page_fullscreen_changed(id, false);
+                } else {
+                    let Some(window) = session.window(wid) else {
+                        return Ok(());
+                    };
+                    let secondary = !frame.fullscreen
+                        && window.split == Some(id)
+                        && window
+                            .tabs
+                            .iter()
+                            .any(|tab| tab.id == id && tab.workspace == window.workspace);
+                    let shown_in_frame = unsafe { IsIconic(frame.hwnd) } == 0
+                        && self
+                            .live
+                            .get(&id)
+                            .is_some_and(|live| live.shown && live.parent == frame.hwnd);
+                    if shown_in_frame && (window.active == id || secondary) {
+                        frame.page_fullscreen_changed(id, true);
+                        if secondary && frame.fullscreen {
+                            // The full-window viewport follows the selected pane.
+                            // Selecting the secondary keeps the other tab in the split.
+                            session.select(id);
+                        }
+                    }
                 }
+            }
+            DownloadStarted(id) => {
+                if !engine::downloads::active(id) {
+                    return Ok(());
+                }
+                let Some((wi, ti)) = self.page_location(id) else {
+                    return Ok(());
+                };
+                let tab = &mut self.state.session.windows[wi].tabs[ti];
+                let live = self.live.get_mut(&id).unwrap();
+                if tab.sleeping || live.probe.is_some() || live.low {
+                    live.cancel_sleep(tab);
+                    return self.sync_page_chrome(wi, ti);
+                }
+                return Ok(());
             }
             DownloadWarning(id, warning) => {
                 self.download_warning(id, warning);
@@ -1373,6 +1462,10 @@ impl App {
                 if !self.frames.contains_key(&wid) {
                     return Ok(());
                 }
+            }
+            Msg::ProbeReady(id, token) => {
+                self.probe_ready(id, token);
+                return Ok(());
             }
             Msg::Probe(id, token, snap, manual) => {
                 self.probed(id, token, snap, manual);

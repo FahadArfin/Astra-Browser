@@ -43,7 +43,8 @@ const NETWORK_ERROR: &str =
     "Could not reach GitHub over HTTPS. Check your connection and try again.";
 const BAD_RESPONSE: &str = "GitHub did not return recognized Astra release metadata.";
 const INCOMPLETE_RELEASE: &str =
-    "The latest Astra release has no complete Windows update package. Try again later.";
+    "GitHub lists a newer stable Astra version. A complete Windows x64 package with \
+     a SHA-256 digest is unavailable. Check again after the release files are published.";
 static CHECK_RUNNING: AtomicBool = AtomicBool::new(false);
 
 type Version = [u32; 3];
@@ -67,13 +68,15 @@ impl ComparedRelease {
         let [major, minor, patch] = self.version;
         let stable = format!("{major}.{minor}.{patch}");
         let status = match self.order {
-            Ordering::Greater => format!("Astra {stable} is available. You are running {current}."),
-            Ordering::Equal => {
-                format!("You are running GitHub's latest stable Astra release ({current}).")
+            Ordering::Greater => {
+                format!("Astra {stable} is available for Windows x64. Your build is {current}.")
             }
-            Ordering::Less => {
-                format!("Astra {current} is newer than GitHub's latest stable release ({stable}).")
-            }
+            Ordering::Equal => format!(
+                "Your build's version ({current}) matches GitHub's latest stable Astra version."
+            ),
+            Ordering::Less => format!(
+                "Your build's version ({current}) is newer than GitHub's latest stable Astra version ({stable})."
+            ),
         };
         let mut details = format!("{status}\n\nOfficial stable channel\n{}", self.page());
         if self.packages.is_empty() {
@@ -82,6 +85,14 @@ impl ComparedRelease {
             );
             return details;
         }
+        details.push_str(if self.has_signature_asset {
+            "\n\nGitHub lists a publisher signature file. Verify the signed checksums with the Astra \
+             release verifier and an independently trusted publisher fingerprint."
+        } else {
+            "\n\nThis release has no listed publisher signature for its checksums. \
+             Signed update preparation is unavailable for this release."
+        });
+        details.push_str("\nWindows Authenticode is a separate verification step.");
         details.push_str("\n\nWindows x64 SHA-256 digests from GitHub");
         for (name, hash) in &self.packages {
             details.push_str(&format!("\n{name}\n{hash}"));
@@ -90,12 +101,6 @@ impl ComparedRelease {
             "\n\nUse Get-FileHash -Algorithm SHA256 in PowerShell to compare a manually \
              downloaded file with its digest above. GitHub's digests provide file integrity only.",
         );
-        details.push_str(if self.has_signature_asset {
-            "\nA publisher signature file is listed. Verify it with the Astra release verifier \
-             and an independently trusted publisher fingerprint before relying on it."
-        } else {
-            "\nThis release has no listed publisher signature for its checksums."
-        });
         details
     }
 }
@@ -212,7 +217,7 @@ pub(super) fn check(owner: HWND) {
     let report = release.report(VERSION);
     if release.order == Ordering::Greater {
         let message = format!(
-            "Open the official GitHub release in your default browser to update manually?\n\n{report}"
+            "Open the official GitHub release in your default browser to review the downloads?\n\n{report}"
         );
         if dialog::confirm(owner, TITLE, &message)
             && !platform::open_external(owner, &release.page())

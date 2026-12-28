@@ -86,7 +86,8 @@ fn about_astra(
     let heading = concat!("Astra Browser ", env!("CARGO_PKG_VERSION"));
     let details = format!(
         "{guidance}\n{notices}\n\nRunning WebView2    {running}\nInstalled WebView2    {installed}\n\n\
-         Microsoft services the Evergreen WebView2 Runtime. This check reads local versions only. \
+         Microsoft services the Evergreen WebView2 Runtime. The runtime check compares local versions.\n\n\
+         Astra displays the running build's version. Use Windows to verify its Authenticode signature. \
          Install Astra releases manually."
     );
     let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<_>>();
@@ -108,8 +109,10 @@ fn about_astra(
         },
     ];
     if !private {
-        content
-            .push_str("\n\nCheck for Astra updates contacts GitHub for public release metadata.");
+        content.push_str(
+            "\n\nCheck for Astra updates contacts GitHub for the latest stable release. \
+             Prereleases are listed on the Astra releases page.",
+        );
         buttons.push(TASKDIALOG_BUTTON {
             nButtonID: CHECK_ASTRA_RELEASE,
             pszButtonText: w!("Check for Astra updates"),
@@ -356,6 +359,7 @@ impl App {
                     | Translate
                     | SignIn
                     | WebRust2Mse
+                    | WebRust2MseSandboxed
                     | WebRust2Gecko
             )
         {
@@ -371,31 +375,37 @@ impl App {
         }
         if a == Menu {
             let reddit_commands = reddit::commands(&url);
-            if let Some(action) = ui::menu::main_menu(
-                hwnd,
-                (x, y),
-                w,
-                &self.state.settings,
-                private,
-                &reddit_commands,
-                self.env
-                    .as_ref()
-                    .is_some_and(Environment::runtime_update_pending),
-            ) {
+            let anchor = point.or_else(|| f.menu_anchor()).unwrap_or((x, y));
+            if let Some(action) = f.track_chrome_menu(|| {
+                ui::menu::main_menu(
+                    hwnd,
+                    anchor,
+                    w,
+                    &self.state.settings,
+                    private,
+                    &reddit_commands,
+                    self.env
+                        .as_ref()
+                        .is_some_and(Environment::runtime_update_pending),
+                )
+            }) {
                 return self.action(wid, action, None, None);
             }
             return Ok(());
         }
         if let TabMenu(tab) = a {
-            if let Some(t) = self.state.session.tab(tab) {
+            if let Some(t) = w.tabs.iter().find(|t| t.id == tab) {
+                let group = t
+                    .group
+                    .and_then(|id| w.groups.iter().find(|group| group.id == id));
                 let preview = !private
                     && self.state.settings.tab_previews
                     && !t.url.is_empty()
                     && w.active != tab
                     && w.split != Some(tab);
-                if let Some(action) =
-                    ui::menu::tab_menu(hwnd, x, y, t, w.split == Some(tab), preview)
-                {
+                if let Some(action) = f.track_chrome_menu(|| {
+                    ui::menu::tab_menu(hwnd, x, y, t, group, w.split == Some(tab), preview)
+                }) {
                     if action == PreviewTab {
                         if preview {
                             f.show_preview(tab);
@@ -460,19 +470,25 @@ impl App {
                 return Ok(());
             }
             SignIn => {
-                if let Some(tab) = signin::show(hwnd, &mut self.state, wid) {
-                    self.state.session.select(tab);
-                    if let Some(dest) = self
-                        .state
-                        .session
-                        .window_for_tab(tab)
-                        .and_then(|w| self.frames.get(&w))
-                    {
-                        unsafe {
-                            SetForegroundWindow(dest.hwnd);
+                let Some(tab) = signin::show(hwnd, &mut self.state, wid) else {
+                    return Ok(());
+                };
+                // The import report may open this action before imported windows have frames.
+                self.sync()?;
+                if let Some(dest) = self
+                    .state
+                    .session
+                    .window_for_tab(tab)
+                    .and_then(|w| self.frames.get(&w))
+                {
+                    unsafe {
+                        if IsIconic(dest.hwnd) != 0 {
+                            ShowWindow(dest.hwnd, SW_RESTORE);
                         }
+                        SetForegroundWindow(dest.hwnd);
                     }
                 }
+                return Ok(());
             }
             Streaming => streaming::open(hwnd, &mut self.state.session, wid),
             Float => self.float_tab(wid, id)?,
@@ -512,6 +528,7 @@ impl App {
                 return Ok(());
             }
             PrivateWindow => self.profile.spawn(&self.profile.name, true)?,
+            Action::CloseWindow => return self.handle(Msg::Close(wid)),
             Reopen => {
                 self.state.session.reopen(wid);
             }
@@ -630,7 +647,14 @@ impl App {
             Settings => {
                 let old_theme = self.state.settings.theme.clone();
                 let old_page_theme = self.state.settings.page_theme;
+                let old_sleep_minutes = self.state.settings.sleep_minutes;
+                let old_exclusions = self.state.settings.exclusions.clone();
                 let follow = settings::edit(hwnd, &mut self.state.settings);
+                if self.state.settings.sleep_minutes != old_sleep_minutes
+                    || self.state.settings.exclusions != old_exclusions
+                {
+                    self.apply_sleep_preferences();
+                }
                 self.cache_policy();
                 let s = &self.state.settings;
                 // A controller can still be in flight when no view is live.
@@ -700,12 +724,13 @@ impl App {
                 "Astra keyboard shortcuts",
                 &model::shortcuts::help_for(&self.state.settings),
             ),
-            WebRust2Mse | WebRust2Gecko => {
+            WebRust2Mse | WebRust2MseSandboxed | WebRust2Gecko => {
                 if id == w.active && self.closing.is_none() {
-                    let engine = if a == WebRust2Mse {
-                        webrust2_routes::Engine::Mse
-                    } else {
-                        webrust2_routes::Engine::Gecko
+                    let engine = match a {
+                        WebRust2Mse => webrust2_routes::Engine::Mse,
+                        WebRust2MseSandboxed => webrust2_routes::Engine::MseSandboxed,
+                        WebRust2Gecko => webrust2_routes::Engine::Gecko,
+                        _ => unreachable!(),
                     };
                     // A direct public link in the address bar can go straight to
                     // the player. Never turn an arbitrary search into a URL.
@@ -757,6 +782,9 @@ impl App {
                             // Replacing the full site frees its controller and back/forward
                             // cache. toggle_player asks before dropping that history.
                             return self.toggle_player(hwnd, id, &url);
+                        }
+                        if self.focus_existing_lightweight_player(&address)? {
+                            return Ok(());
                         }
                         self.state.session.new_tab(wid, address, true);
                         self.dirty = true;
@@ -844,7 +872,13 @@ impl App {
                                 if t.audio
                                     || l.inspecting
                                     || t.keep_awake
-                                    || engine::downloads::active(t.id) =>
+                                    || t.pinned
+                                    || engine::downloads::active(t.id)
+                                    || model::lifecycle::excluded_for_sleep(
+                                        &t.url,
+                                        &self.state.settings.exclusions,
+                                        false,
+                                    ) =>
                             {
                                 TabActivity::ActiveBackground
                             }
@@ -865,8 +899,8 @@ impl App {
                             t.id,
                             TabStatus {
                                 activity,
-                                hidden_since: live.and_then(|l| l.hidden),
-                                view: live.map(|l| &l.view.core),
+                                hidden: live.is_some_and(|l| l.hidden.is_some()),
+                                view: live.map(|l| &l.view),
                             },
                         )
                     })
@@ -884,6 +918,7 @@ impl App {
                     }
                 }
             }
+            MoveVideoToServo => return self.move_video(wid, id),
             UnloadTab => return self.request_unload(wid, id),
             Sleep => self.probe(id, true),
             Wake => {
@@ -922,8 +957,9 @@ impl App {
                 use site_ui::PasswordManagerAction;
 
                 let core = self.live.get(&id).map(|live| &live.view.core);
-                let profile_name = (!self.profile.private).then_some(self.profile.name.as_str());
-                match site_ui::show_password_managers(hwnd, core, profile_name) {
+                let profile = (!self.profile.private)
+                    .then(|| (self.profile.name.as_str(), self.profile.password_saving()));
+                match site_ui::show_password_managers(hwnd, core, profile) {
                     Some(PasswordManagerAction::ViewStatus) => {
                         return self.request_profile_tool(wid, Tool::PasswordStatus);
                     }
@@ -941,6 +977,9 @@ impl App {
                     }
                     Some(PasswordManagerAction::ClearSavedPasswords) => {
                         return self.request_profile_tool(wid, Tool::ClearSavedPasswords);
+                    }
+                    Some(PasswordManagerAction::SetPasswordSaving(enabled)) => {
+                        return self.request_profile_tool(wid, Tool::SetPasswordSaving(enabled));
                     }
                     None => return Ok(()),
                 }
@@ -1107,7 +1146,8 @@ impl App {
         let Some(store) = &self.store else {
             return Ok(());
         };
-        let decision = wizard::run(hwnd, &self.state, &self.profile, from_setup);
+        let can_rollback = !from_setup && store.has_import_checkpoint()?;
+        let decision = wizard::run(hwnd, &self.state, &self.profile, from_setup, can_rollback);
         if from_setup {
             self.state.settings.first_run = false;
             self.dirty = true;
@@ -1132,13 +1172,15 @@ impl App {
                     store.commit_import(&self.state, &next)?;
                     self.state = next;
                 }
-                wizard::report(hwnd, &report);
+                if wizard::report(hwnd, &report, signin::has_sites(&self.state)) {
+                    return self.action(wid, SignIn, None, None);
+                }
             }
             wizard::Decision::Rollback => return self.request_close(wid, Operation::Rollback),
             wizard::Decision::New(name, request) => {
                 let report = import_adapter::apply_to_new_profile(&self.profile, &name, request)?;
                 let launch = self.profile.spawn(&name, false);
-                wizard::report(hwnd, &report);
+                wizard::report(hwnd, &report, false);
                 if let Err(error) = launch {
                     dialog::info(
                         hwnd,

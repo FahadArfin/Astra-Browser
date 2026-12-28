@@ -720,16 +720,20 @@ impl Session {
                 }
             }
         }
-        let mut added = 0;
+        by_host.retain(|_, indexes| indexes.len() > 1);
+        let added = by_host.len();
+        if added == 0 {
+            return 0;
+        }
         let mut order: HashMap<_, _> = window
             .tabs
             .iter()
             .enumerate()
             .map(|(index, tab)| (tab.id, index))
             .collect();
-        for (host, indexes) in by_host.into_iter().filter(|(_, indexes)| indexes.len() > 1) {
-            let id = self.alloc();
-            let window = &mut self.windows[window_index];
+        let ids = self.alloc_many(added);
+        let window = &mut self.windows[window_index];
+        for ((host, indexes), id) in by_host.into_iter().zip(ids) {
             let color = COLORS[window.groups.len() % COLORS.len()].into();
             window.groups.push(Group {
                 id,
@@ -743,13 +747,8 @@ impl Session {
                 tab.group = Some(id);
                 order.insert(tab.id, first);
             }
-            added += 1;
         }
-        if added > 0 {
-            self.windows[window_index]
-                .tabs
-                .sort_by_key(|tab| order[&tab.id]);
-        }
+        window.tabs.sort_by_key(|tab| order[&tab.id]);
         added
     }
 
@@ -1183,6 +1182,48 @@ mod tests {
             session.tab(second).unwrap().group
         );
         assert_eq!(session.search_tabs("GUIDE browser.test")[0].1.id, second);
+    }
+
+    #[test]
+    fn organize_large_workspace_preserves_selection_and_existing_tab_contexts() {
+        let mut session = Session::default();
+        let wid = session.new_window("https://site-0.test/pinned".into());
+        let pinned = session.window(wid).unwrap().active;
+        session.toggle_pin(pinned);
+        let manual = session.new_tab(wid, "https://site-0.test/manual".into(), false);
+        let manual_group = session.create_group(manual, "Reading".into(), "#395BD9".into());
+        let other_workspace = session.new_tab(wid, "https://site-0.test/work".into(), false);
+        session.move_to_workspace(other_workspace, "Work".into());
+
+        let mut first = Vec::new();
+        let mut second = Vec::new();
+        for index in 0..150 {
+            first.push(session.new_tab(wid, format!("https://site-{index}.test/first"), false));
+        }
+        for index in 0..150 {
+            second.push(session.new_tab(wid, format!("https://site-{index}.test/second"), false));
+        }
+        let active = second[90];
+        session.select(active);
+
+        assert_eq!(session.organize(wid), 150);
+        assert_eq!(session.organize(wid), 0);
+        let window = session.window(wid).unwrap();
+        assert_eq!(window.active, active);
+        assert!(session.tab(pinned).unwrap().pinned);
+        assert_eq!(session.tab(pinned).unwrap().group, None);
+        assert_eq!(session.tab(manual).unwrap().group, manual_group);
+        assert_eq!(session.tab(other_workspace).unwrap().group, None);
+        let mut expected = vec![pinned, manual, other_workspace];
+        let mut added = HashSet::new();
+        for (first, second) in first.into_iter().zip(second) {
+            expected.extend([first, second]);
+            let group = session.tab(first).unwrap().group.unwrap();
+            assert_ne!(Some(group), manual_group);
+            assert_eq!(session.tab(second).unwrap().group, Some(group));
+            assert!(added.insert(group));
+        }
+        assert_eq!(tab_ids(window), expected);
     }
 
     #[test]

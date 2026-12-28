@@ -14,7 +14,7 @@ use windows_sys::Win32::UI::Controls::{
 use windows_sys::Win32::UI::WindowsAndMessaging::IDCANCEL;
 
 const TITLE: &str = "Sign in to your sites";
-const GUIDANCE: &str = "Imported tabs carry page addresses. Sign-ins stay with the original browser profile. Use the website’s sign-in flow to start a session in Astra.";
+const GUIDANCE: &str = "Imported tabs carry page addresses. Sign-ins stay with the original browser profile. Use the website’s sign-in flow to start a session in Astra. Your Astra profile can keep you signed in when the site allows it.";
 
 struct Site {
     preferred_tab: u64,
@@ -67,12 +67,24 @@ pub fn show(hwnd: HWND, state: &mut State, wid: u64) -> Option<u64> {
     }
 }
 
+pub fn has_sites(state: &State) -> bool {
+    state
+        .session
+        .windows
+        .iter()
+        .flat_map(|window| &window.tabs)
+        .any(|tab| site_url(&tab.url).is_some())
+}
+
+fn site_url(input: &str) -> Option<url::Url> {
+    navigation::web_url(input).filter(|url| url.scheme() == "https")
+}
+
 fn workspace_sites(state: &State, wid: u64) -> BTreeMap<String, Site> {
     let mut sites: BTreeMap<String, Site> = BTreeMap::new();
     for window in &state.session.windows {
         for tab in &window.tabs {
-            let Some(url) = navigation::web_url(&tab.url).filter(|url| url.scheme() == "https")
-            else {
+            let Some(url) = site_url(&tab.url) else {
                 continue;
             };
             // Prefer a selected tab so returning to a site can resume work in progress.

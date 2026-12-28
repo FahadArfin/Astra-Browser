@@ -135,7 +135,9 @@ fn live_windows_overlay_capabilities() -> windows::core::Result<()> {
                 &output,
                 Some(&extended),
                 Display {
-                    signal: Some((adapter_desc.AdapterLuid, &desc)),
+                    adapter: adapter_desc.AdapterLuid,
+                    name: &desc.DeviceName,
+                    signal: Some(&desc),
                     source,
                     composition,
                     requesting: true,

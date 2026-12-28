@@ -33,7 +33,7 @@ use windows_sys::{
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             Controls::{CheckDlgButton, IsDlgButtonChecked, BST_CHECKED},
-            Input::KeyboardAndMouse::EnableWindow,
+            Input::KeyboardAndMouse::{EnableWindow, GetFocus, IsWindowEnabled, VK_RETURN},
             WindowsAndMessaging::*,
         },
     },
@@ -43,6 +43,7 @@ const TITLE: &str = "SponsorBlock segments";
 const BROKEN_RESPONSE: &str = "SponsorBlock returned an invalid or oversized response.";
 const NETWORK_ERROR: &str = "Could not complete the secure connection to SponsorBlock.";
 const PAGE_CHANGED: &str = "The YouTube video changed. Open SponsorBlock segments again.";
+const LOOKUP_IN_PROGRESS: &str = "A SponsorBlock lookup is already in progress.";
 const PLAYER_UNAVAILABLE: &str = "Wait for the main video to load and finish any ads. This control requires a seekable recording.";
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SEGMENTS: usize = 128;
@@ -272,14 +273,17 @@ pub(super) fn current_video(core: &ICoreWebView2) -> Option<Video> {
     let mut raw = PWSTR::null();
     // SAFETY: Source writes the current top-level URL to a COM-owned string.
     unsafe { core.Source(&mut raw) }.ok()?;
-    let source = take_pwstr(raw);
-    if let Some(model::player::Target::YouTube(id)) = model::player::local(&source) {
+    video_at_source(&take_pwstr(raw))
+}
+
+fn video_at_source(source: &str) -> Option<Video> {
+    if let Some(model::player::Target::YouTube(id)) = model::player::local(source) {
         return Some(Video {
             id,
             page: VideoPage::Lightweight,
         });
     }
-    youtube_video(&source)
+    youtube_video(source)
 }
 
 pub(super) fn open(hwnd: HWND, core: &ICoreWebView2, document: DocumentStamp, video: Video) {
@@ -291,17 +295,21 @@ pub(super) fn open(hwnd: HWND, core: &ICoreWebView2, document: DocumentStamp, vi
     if !existing.is_null() {
         let reuse = unsafe {
             panel_state(existing).as_ref().is_some_and(|state| {
-                state.receiver.is_some()
-                    || (!state.segments.is_empty()
-                        && state.core.as_raw() == core.as_raw()
-                        && state.document.is_current()
-                        && state.video == video)
+                GetWindow(existing, GW_OWNER) == hwnd
+                    && state.core.as_raw() == core.as_raw()
+                    && state.document.is_current()
+                    && state.video == video
+                    && (state.receiver.is_some() || !state.segments.is_empty())
             })
         };
         if reuse {
             unsafe { SetForegroundWindow(existing) };
             return;
         }
+    }
+    if LOOKUP_ACTIVE.load(Ordering::Acquire) {
+        dialog::info(hwnd, TITLE, LOOKUP_IN_PROGRESS);
+        return;
     }
     if CONFIRMING.replace(true) {
         return;
@@ -370,6 +378,8 @@ enum SeekOutcome {
     TimingMismatch,
     OutsideSegment,
     AlreadyThere,
+    #[serde(skip_deserializing)]
+    Document(String),
     Jumped {
         row: Option<usize>,
         undo: Option<ResumePoint>,
@@ -404,7 +414,7 @@ fn seek(
     if PANEL.get() != hwnd {
         return;
     }
-    if !document.is_current() || current_video(core).as_ref() != Some(video) {
+    if current_video(core).as_ref() != Some(video) || !document.is_current() {
         complete_seek(hwnd, token, SeekOutcome::PageChanged);
         return;
     }
@@ -420,6 +430,7 @@ fn seek(
         return;
     }
     let segment_count = state.segments.len();
+    let probing = state.renderer_document.is_none();
     let (timings, undo) = match target {
         JumpTarget::Selected(segment) | JumpTarget::Start(segment) => {
             (vec![Some(segment.timing())], None)
@@ -442,8 +453,9 @@ fn seek(
         ),
         JumpTarget::Undo(point) => (Vec::new(), Some(point)),
     };
-    // The dynamic inputs are a validated video ID, a supported route and timestamps.
-    // Recheck the page and player in the same script that performs the seek.
+    // First pin the renderer document with a read-only probe. Later scripts
+    // recheck that identity before touching playback, even if a replacement
+    // document loads the same route and video ID before ExecuteScript runs.
     let Ok(args) = serde_json::to_string(&(
         &video.id,
         video.page,
@@ -452,6 +464,7 @@ fn seek(
         undo,
         matches!(target, JumpTarget::Automatic),
         matches!(target, JumpTarget::Start(_)),
+        state.renderer_document.as_deref(),
     )) else {
         complete_seek(hwnd, token, SeekOutcome::Unavailable);
         return;
@@ -460,7 +473,14 @@ fn seek(
     let callback = ExecuteScriptCompletedHandler::create(Box::new(move |status, body| {
         let outcome = status
             .ok()
-            .map(|_| seek_outcome(&body, target, segment_count))
+            .map(|_| {
+                if probing {
+                    if let Ok(identity) = serde_json::from_str::<String>(&body) {
+                        return SeekOutcome::Document(identity);
+                    }
+                }
+                seek_outcome(&body, target, segment_count)
+            })
             .unwrap_or_default();
         queue(Msg::Exec(Box::new(move || {
             complete_seek(hwnd, token, outcome)
@@ -489,6 +509,7 @@ struct Panel {
     cancelled: Arc<AtomicBool>,
     receiver: Option<Receiver<Reply>>,
     segments: Vec<Segment>,
+    renderer_document: Option<String>,
     seeking: Option<JumpTarget>,
     pending_manual: Option<JumpTarget>,
     undo: Option<ResumePoint>,
@@ -521,7 +542,7 @@ fn lookup(
     video: Video,
 ) -> Result<(), &'static str> {
     if LOOKUP_ACTIVE.swap(true, Ordering::AcqRel) {
-        return Err("A SponsorBlock lookup is already in progress.");
+        return Err(LOOKUP_IN_PROGRESS);
     }
     let slot = LookupSlot;
     let (sender, receiver) = mpsc::sync_channel(1);
@@ -536,6 +557,7 @@ fn lookup(
         cancelled: Arc::clone(&cancelled),
         receiver: Some(receiver),
         segments: Vec::new(),
+        renderer_document: None,
         seeking: None,
         pending_manual: None,
         undo: None,
@@ -584,14 +606,53 @@ fn lookup(
     Ok(())
 }
 
+pub(super) fn retire_on_source_change(core: &ICoreWebView2, source: &str) {
+    retire_panel_if(|state| {
+        state.core.as_raw() == core.as_raw()
+            && (!state.document.is_current()
+                || video_at_source(source).as_ref() != Some(&state.video))
+    });
+}
+
+pub(super) fn retire_stale_document() {
+    retire_panel_if(|state| !state.document.is_current());
+}
+
+fn retire_panel_if(stale: impl FnOnce(&Panel) -> bool) {
+    let hwnd = PANEL.get();
+    if hwnd.is_null() {
+        return;
+    }
+    let should_close = unsafe { panel_state(hwnd).as_ref().is_some_and(stale) };
+    if should_close {
+        // Dropping the panel marks its pending lookup as cancelled.
+        unsafe { DestroyWindow(hwnd) };
+    }
+}
+
 pub(super) fn dialog_message(message: &MSG) -> bool {
     let hwnd = PANEL.get();
+    if hwnd.is_null() || !(WM_KEYFIRST..=WM_KEYLAST).contains(&message.message) {
+        return false;
+    }
     // Only process keyboard input originating in the modeless panel.
     unsafe {
-        (WM_KEYFIRST..=WM_KEYLAST).contains(&message.message)
-            && !hwnd.is_null()
-            && (message.hwnd == hwnd || IsChild(hwnd, message.hwnd) != 0)
-            && IsDialogMessageW(hwnd, message) != 0
+        if message.hwnd != hwnd && IsChild(hwnd, message.hwnd) == 0 {
+            return false;
+        }
+        // Enter in the segment list activates the selected row. Leaving it
+        // to the dialog manager would activate the default Close button.
+        if message.message == WM_KEYDOWN
+            && message.wParam == WPARAM::from(VK_RETURN)
+            && message.hwnd == GetDlgItem(hwnd, SEGMENTS)
+        {
+            let jump = GetDlgItem(hwnd, IDOK);
+            if message.lParam & (1 << 30) == 0 && IsWindowEnabled(jump) != 0 {
+                SendMessageW(hwnd, WM_COMMAND, IDOK as WPARAM, jump as LPARAM);
+            }
+            return true;
+        }
+        IsDialogMessageW(hwnd, message) != 0
     }
 }
 
@@ -605,7 +666,7 @@ fn panel_template() -> Vec<u32> {
     ];
     // Standard DLGTEMPLATE followed by no menu, the standard dialog class,
     // window title and font. Child records begin on DWORD boundaries.
-    words.extend([8 + Category::SUPPORTED.len() as u16, 0, 0, 350, 276, 0, 0]);
+    words.extend([9 + Category::SUPPORTED.len() as u16, 0, 0, 350, 276, 0, 0]);
     words.extend(TITLE.encode_utf16().chain([0, 9]));
     words.extend("Segoe UI".encode_utf16().chain([0]));
     let mut item = |class: u16, id: i32, style: u32, bounds: [u16; 4], text: &str| {
@@ -625,11 +686,12 @@ fn panel_template() -> Vec<u32> {
         [12, 10, 326, 24],
         "Looking up SponsorBlock segments…",
     );
+    item(0x82, -1, 0, [12, 36, 326, 10], "&Segments");
     item(
         0x83,
         SEGMENTS,
         WS_TABSTOP | WS_BORDER | WS_VSCROLL | WS_DISABLED | LBS_NOTIFY as u32,
-        [12, 36, 326, 104],
+        [12, 47, 326, 93],
         "",
     );
     item(
@@ -654,14 +716,14 @@ fn panel_template() -> Vec<u32> {
         SKIP_CURRENT,
         WS_TABSTOP | WS_DISABLED,
         [12, 230, 104, 16],
-        "Skip current segment",
+        "S&kip current segment",
     );
     item(
         0x80,
         UNDO_JUMP,
         WS_TABSTOP | WS_DISABLED,
         [122, 230, 84, 16],
-        "Undo last jump",
+        "&Undo last jump",
     );
     item(
         0x80,
@@ -838,12 +900,29 @@ impl Panel {
     }
 }
 
+unsafe fn set_control_enabled(hwnd: HWND, id: i32, enabled: bool) {
+    let control = GetDlgItem(hwnd, id);
+    if !enabled && !control.is_null() && GetFocus() == control {
+        // Move focus before disabling its current target. Use the segment list
+        // for continued keyboard navigation when it is still available.
+        let list = GetDlgItem(hwnd, SEGMENTS);
+        let next = if id != SEGMENTS && IsWindowEnabled(list) != 0 {
+            list
+        } else {
+            GetDlgItem(hwnd, IDCANCEL)
+        };
+        SendMessageW(hwnd, WM_NEXTDLGCTL, next as WPARAM, 1);
+    }
+    EnableWindow(control, i32::from(enabled));
+}
+
 unsafe fn sync_automatic_controls(hwnd: HWND, state: &Panel) {
     let in_flight = matches!(state.seeking, Some(JumpTarget::Automatic));
     let editing = !state.automatic && !in_flight;
-    EnableWindow(
-        GetDlgItem(hwnd, AUTO_SKIP),
-        i32::from(state.automatic || (editing && state.has_automatic_categories())),
+    set_control_enabled(
+        hwnd,
+        AUTO_SKIP,
+        state.automatic || (editing && state.has_automatic_categories()),
     );
     for (index, category) in Category::SUPPORTED.into_iter().enumerate() {
         let id = AUTO_CATEGORY_BASE + index as i32;
@@ -857,19 +936,19 @@ unsafe fn sync_automatic_controls(hwnd: HWND, state: &Panel) {
                 0
             },
         );
-        EnableWindow(GetDlgItem(hwnd, id), i32::from(editing && available));
+        set_control_enabled(hwnd, id, editing && available);
     }
 }
 
 unsafe fn disable_jump_buttons(hwnd: HWND) {
     for id in [IDOK, JUMP_START, SKIP_CURRENT, UNDO_JUMP] {
-        EnableWindow(GetDlgItem(hwnd, id), 0);
+        set_control_enabled(hwnd, id, false);
     }
 }
 
 unsafe fn enable_selected_jumps(hwnd: HWND, enabled: bool) {
     for id in [IDOK, JUMP_START] {
-        EnableWindow(GetDlgItem(hwnd, id), i32::from(enabled));
+        set_control_enabled(hwnd, id, enabled);
     }
 }
 
@@ -941,6 +1020,18 @@ fn complete_seek(hwnd: HWND, token: usize, outcome: SeekOutcome) {
     } else {
         SeekOutcome::PageChanged
     };
+    if let SeekOutcome::Document(identity) = outcome {
+        state.renderer_document = Some(identity);
+        if let Some(target) = state.seeking {
+            let (core, document, video) = (
+                state.core.clone(),
+                state.document.clone(),
+                state.video.clone(),
+            );
+            seek(hwnd, token, &core, &document, &video, target);
+        }
+        return;
+    }
     unsafe { finish_seek(hwnd, state, outcome) };
 }
 
@@ -985,8 +1076,8 @@ unsafe fn show_seek_result(
             state.segments = Vec::new();
             state.undo = None;
             state.automatic_categories.fill(false);
+            set_control_enabled(hwnd, SEGMENTS, false);
             stop_auto_skip(hwnd, state);
-            EnableWindow(GetDlgItem(hwnd, SEGMENTS), 0);
             PAGE_CHANGED
         }
         SeekOutcome::TimingMismatch => {
@@ -1017,15 +1108,12 @@ unsafe fn show_seek_result(
             state.undo = None;
             "Returned to the position before the last jump."
         }
-        SeekOutcome::Unavailable => PLAYER_UNAVAILABLE,
+        SeekOutcome::Unavailable | SeekOutcome::Document(_) => PLAYER_UNAVAILABLE,
     };
     let selected = SendDlgItemMessageW(hwnd, SEGMENTS, LB_GETCURSEL, 0, 0);
     enable_selected_jumps(hwnd, selected >= 0);
-    EnableWindow(
-        GetDlgItem(hwnd, SKIP_CURRENT),
-        i32::from(!state.segments.is_empty()),
-    );
-    EnableWindow(GetDlgItem(hwnd, UNDO_JUMP), i32::from(state.undo.is_some()));
+    set_control_enabled(hwnd, SKIP_CURRENT, !state.segments.is_empty());
+    set_control_enabled(hwnd, UNDO_JUMP, state.undo.is_some());
     set_status(hwnd, status);
 }
 
@@ -1076,14 +1164,9 @@ unsafe fn finish_lookup(hwnd: HWND, state: &mut Panel) {
         }
     }
     set_status(hwnd, status);
-    EnableWindow(
-        GetDlgItem(hwnd, SEGMENTS),
-        i32::from(!state.segments.is_empty()),
-    );
-    EnableWindow(
-        GetDlgItem(hwnd, SKIP_CURRENT),
-        i32::from(!state.segments.is_empty()),
-    );
+    let has_segments = !state.segments.is_empty();
+    set_control_enabled(hwnd, SEGMENTS, has_segments);
+    set_control_enabled(hwnd, SKIP_CURRENT, has_segments);
     state.automatic_categories[Category::Sponsor as usize] = state.has_category(Category::Sponsor);
     sync_automatic_controls(hwnd, state);
 }

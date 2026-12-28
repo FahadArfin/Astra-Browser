@@ -1285,11 +1285,16 @@ pub fn probe_sleep(core: &ICoreWebView2, callback: impl FnOnce(Option<Snapshot>)
 }
 
 /// The owner must keep the controller hidden and recheck its state on completion.
-pub fn suspend(core: &ICoreWebView2, callback: impl FnOnce(bool) + 'static) {
+pub fn suspend(
+    core: &ICoreWebView2,
+    still_clear: impl FnOnce() -> bool,
+    callback: impl FnOnce(bool) + 'static,
+) {
     let Ok(view) = core.cast::<ICoreWebView2_3>() else {
         return callback(false);
     };
-    if playing_audio(core) != Some(false) {
+    // The native audio read can service capture and navigation callbacks.
+    if playing_audio(core) != Some(false) || !still_clear() {
         return callback(false);
     }
     let done = once(callback);

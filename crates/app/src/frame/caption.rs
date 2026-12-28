@@ -70,12 +70,18 @@ fn resize_hit(client: RECT, at: POINT, frame: SIZE) -> Option<u32> {
     })
 }
 
-pub(super) unsafe fn hit(hwnd: HWND, view: &Snapshot, mut at: POINT) -> u32 {
+pub(super) unsafe fn hit(
+    hwnd: HWND,
+    layout: &ui::Layout,
+    layout_dpi: u32,
+    fullscreen: bool,
+    mut at: POINT,
+) -> u32 {
     let mut window = RECT::default();
     if GetWindowRect(hwnd, &mut window) == 0 || !contains(window, at) {
         return HTNOWHERE;
     }
-    if view.geometry.3 {
+    if fullscreen {
         return HTCLIENT;
     }
     let mut client = RECT::default();
@@ -91,23 +97,30 @@ pub(super) unsafe fn hit(hwnd: HWND, view: &Snapshot, mut at: POINT) -> u32 {
     if !contains(client, at) {
         return HTNOWHERE;
     }
-    // The last snapshot can still be queued for replacement while the OS
-    // runs a sizing loop or changes DPI. Suppress the old caption targets.
-    if view.geometry.0 != client.right || view.geometry.2 != dpi {
+    // The close button ends at the client width used for this layout.
+    // Reject targets until either the resize preview or full layout catches up.
+    let (close, _) = layout.controls[2];
+    if close.right != client.right || layout_dpi != dpi {
         return HTCLIENT;
     }
-    let hit = view.layout.frame_hit(at.x, at.y);
+    let hit = layout.frame_hit(at.x, at.y);
     if hit == HTMAXBUTTON && GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_MAXIMIZEBOX == 0 {
         return HTCLIENT;
     }
     hit
 }
 
-pub(super) unsafe fn hit_client(hwnd: HWND, view: &Snapshot, mut at: POINT) -> u32 {
+pub(super) unsafe fn hit_client(
+    hwnd: HWND,
+    layout: &ui::Layout,
+    dpi: u32,
+    fullscreen: bool,
+    mut at: POINT,
+) -> u32 {
     if ClientToScreen(hwnd, &mut at) == 0 {
         return HTNOWHERE;
     }
-    hit(hwnd, view, at)
+    hit(hwnd, layout, dpi, fullscreen, at)
 }
 
 pub(super) fn button(hit: u32) -> bool {
@@ -133,7 +146,7 @@ unsafe fn track_nonclient(hwnd: HWND, flags: TRACKMOUSEEVENT_FLAGS) {
     });
 }
 
-pub(super) unsafe fn highlight(hwnd: HWND, state: &Host, view: &Snapshot, hit: u32) {
+pub(super) unsafe fn highlight(hwnd: HWND, state: &Host, layout: &ui::Layout, hit: u32) {
     let next = if button(hit) { hit } else { 0 };
     let old = state.caption_hover.replace(next);
     if old == next {
@@ -149,29 +162,29 @@ pub(super) unsafe fn highlight(hwnd: HWND, state: &Host, view: &Snapshot, hit: u
             track_nonclient(hwnd, TME_LEAVE);
         }
     }
-    for (r, code) in view.layout.controls {
+    for (r, code) in layout.controls {
         if code != 0 && (code == old || code == next) {
             InvalidateRect(hwnd, &r, 0);
         }
     }
 }
 
-pub(super) unsafe fn press(hwnd: HWND, state: &Host, view: &Snapshot, code: u32) {
+pub(super) unsafe fn press(hwnd: HWND, state: &Host, layout: &ui::Layout, code: u32) {
     state.preview.cancel(hwnd);
     state.press.set(None);
-    highlight(hwnd, state, view, 0);
+    highlight(hwnd, state, layout, 0);
     state.caption_pressed.set(code);
-    highlight(hwnd, state, view, code);
+    highlight(hwnd, state, layout, code);
     SetCapture(hwnd);
 }
 
-pub(super) unsafe fn release(hwnd: HWND, state: &Host, view: &Snapshot, code: u32) {
+pub(super) unsafe fn release(hwnd: HWND, state: &Host, layout: &ui::Layout, code: u32) {
     let down = state.caption_pressed.replace(0);
-    highlight(hwnd, state, view, 0);
+    highlight(hwnd, state, layout, 0);
     if GetCapture() == hwnd {
         ReleaseCapture();
     }
-    if code != down || view.geometry.3 {
+    if code != down {
         return;
     }
     let command = match code {

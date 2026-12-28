@@ -91,6 +91,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             WM_WINDOWPOSCHANGED | WM_DISPLAYCHANGE | WM_DWMCOMPOSITIONCHANGED => {
                 queue(Msg::Resize(id));
             }
+            WM_POWERBROADCAST if w as u32 == PBT_APMRESUMEAUTOMATIC => {
+                queue(Msg::Resize(id));
+                return 1;
+            }
             WM_DPICHANGED => {
                 let rect = &*(l as *const RECT);
                 SetWindowPos(

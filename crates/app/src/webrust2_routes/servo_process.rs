@@ -55,6 +55,7 @@ const JOB_BREAKAWAY: u32 = JOB_OBJECT_LIMIT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_SILE
 pub(super) struct Process {
     handle: OwnedHandle,
     pid: u32,
+    app_container_attested: bool,
     // Keep the owner handle open while Astra waits for the player. If Astra
     // exits first, closing this handle also ends the player.
     _job: OwnedHandle,
@@ -142,12 +143,22 @@ impl Process {
         Ok(Self {
             handle: process,
             pid: result.dwProcessId,
+            // The suspended child passed Session::attest before it could run.
+            app_container_attested: sandbox.is_some(),
             _job: job,
         })
     }
 
+    pub(super) fn tracking_handle(&self) -> io::Result<(u32, OwnedHandle)> {
+        Ok((self.pid, self.handle.try_clone()?))
+    }
+
     pub(super) fn lease(&self) -> Option<crate::metrics::players::Lease> {
-        crate::metrics::players::Lease::new(self.pid, self.handle.as_raw_handle())
+        crate::metrics::players::Lease::new(
+            self.pid,
+            self.handle.as_raw_handle(),
+            self.app_container_attested,
+        )
     }
 
     pub(super) fn wait(&self) -> io::Result<ExitStatus> {

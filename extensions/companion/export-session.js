@@ -221,15 +221,18 @@ export async function listExportWindows(api, source) {
     const tabs = (window.tabs ?? []).filter((tab) => regularTab(tab) && getTabUrl(tab, source));
     if (tabs.length === 0) return [];
     const representative = tabs.find((tab) => tab.active) ?? tabs[0];
-    return [{ id: window.id, tabCount: tabs.length, title: exportPageTitle(representative.title) }];
+    return [{ id: window.id, tabCount: tabs.length, title: exportPortableTitle(representative.title) }];
   });
 }
 
 // A tab can already show a safe destination while its previous callback
 // address remains in the title. Check the full label before truncation.
-function exportPageTitle(value) {
-  if (value && sensitiveJsonKeys(value)) return '';
-  if (value && (value.includes('=') || value.includes('://') || value.includes('eyJ'))) {
+// For group and folder names, only screen complete URLs so that names
+// using assignment syntax retain their original wording.
+function exportPortableTitle(value, { checkInlineFields = true } = {}) {
+  if (checkInlineFields && value && sensitiveJsonKeys(value)) return '';
+  if (value && (value.includes('://') ||
+      (checkInlineFields && (value.includes('=') || value.includes('eyJ'))))) {
     for (const [word] of value.matchAll(/\S+/g)) {
       const punctuation = '"\'()<>,';
       let start = 0;
@@ -245,7 +248,8 @@ function exportPageTitle(value) {
           // A partial address may still contain a credential assignment.
         }
       }
-      if (compactToken(part) || (part.includes('=') && sensitiveFields(part, 3))) return '';
+      if (checkInlineFields && (compactToken(part) ||
+          (part.includes('=') && sensitiveFields(part, 3)))) return '';
     }
   }
   return exportTitle(value);
@@ -299,7 +303,7 @@ function collectWindows(windows, groups, source, focusedWindowId, selectedWindow
         if (!sessionGroups.has(groupId)) {
           sessionGroups.set(groupId, {
             id: groupId,
-            title: exportTitle(group.title),
+            title: exportPortableTitle(group.title, { checkInlineFields: false }),
             color: group.color,
             collapsed: group.collapsed,
           });
@@ -309,7 +313,7 @@ function collectWindows(windows, groups, source, focusedWindowId, selectedWindow
       tabs.push({
         id: tab.id,
         url,
-        title: url === 'about:blank' ? '' : exportPageTitle(tab.title),
+        title: url === 'about:blank' ? '' : exportPortableTitle(tab.title),
         active: tab.active,
         pinned: tab.pinned,
         muted: tab.mutedInfo?.muted ?? false,
@@ -341,7 +345,10 @@ function collectBookmarks(nodes, skipUrl) {
   for (const node of nodes) {
     if (node.url === undefined) {
       const children = collectBookmarks(node.children ?? [], skipUrl);
-      bookmarks.push({ title: exportTitle(node.title), children: children.bookmarks });
+      bookmarks.push({
+        title: exportPortableTitle(node.title, { checkInlineFields: false }),
+        children: children.bookmarks,
+      });
       count += children.count;
       folders += 1 + children.folders;
       continue;
@@ -353,7 +360,7 @@ function collectBookmarks(nodes, skipUrl) {
       continue;
     }
 
-    bookmarks.push({ title: exportPageTitle(node.title), url });
+    bookmarks.push({ title: exportPortableTitle(node.title), url });
     count += 1;
   }
 
@@ -370,7 +377,7 @@ function collectHistory(items, skipUrl) {
     }
 
     if (Number.isFinite(item.lastVisitTime)) {
-      history.push({ url, title: exportPageTitle(item.title), lastVisitTime: Math.trunc(item.lastVisitTime) });
+      history.push({ url, title: exportPortableTitle(item.title), lastVisitTime: Math.trunc(item.lastVisitTime) });
     }
   }
   return history;

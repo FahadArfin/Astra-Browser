@@ -135,6 +135,7 @@ pub(super) unsafe fn handle(
     // the old window. Use the same pane edges that the frame is painting.
     let right = layout.second.unwrap_or(layout.content).right;
     if state.press.get().is_some()
+        || state.middle_press.get().is_some()
         || state.caption_pressed.get() != 0
         || ScreenToClient(hwnd, &mut pos) == 0
         || pos.x < 0

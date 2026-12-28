@@ -159,7 +159,7 @@ pub(crate) fn playback_hdr(controller: &ICoreWebView2Controller) -> String {
     let mut line = "WebView display at probe • ".to_owned();
     let (adapter, signal) = if let Some((adapter, desc)) = window.desktop_color() {
         let signal = desktop_signal(desc.ColorSpace);
-        line.push_str(&desktop_headline(&desc, 0, signal));
+        line.push_str(&display_color(&desc, 0, signal));
         (Some(adapter), Some(signal))
     } else {
         line.push_str(&display_name(&window.device_name, 0));
@@ -366,7 +366,9 @@ fn display(
             output,
             extended.as_ref(),
             overlays::Display {
-                signal: output_desc.as_ref().map(|desc| (adapter, desc)),
+                adapter,
+                name: &name,
+                signal: output_desc.as_ref(),
                 source,
                 composition,
                 requesting: is_window,

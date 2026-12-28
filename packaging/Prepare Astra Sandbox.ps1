@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
     [string]$AstraExe = (Join-Path $PSScriptRoot 'astra.exe'),
-    [string]$StagingParent = [Environment]::GetFolderPath('LocalApplicationData')
+    [string]$StagingParent = [Environment]::GetFolderPath('LocalApplicationData'),
+    [switch]$Offline
 )
 
 $ErrorActionPreference = 'Stop'
@@ -56,25 +57,39 @@ try {
     # are independent of the host's active tab, profile and environment.
     $guestScript = @'
 $ErrorActionPreference = 'Stop'
-$folder = Join-Path $env:LOCALAPPDATA ('AstraIsolated-' + [Guid]::NewGuid().ToString('N'))
-[IO.Directory]::CreateDirectory($folder) | Out-Null
-$exe = Join-Path $folder 'astra.exe'
-[IO.File]::Copy('C:\AstraPayload\astra.exe', $exe)
-if ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash -ne '@SHA256@') {
-    throw 'The staged Astra binary changed. Close Windows Sandbox and prepare a fresh bundle.'
+try {
+    $folder = Join-Path $env:LOCALAPPDATA ('AstraIsolated-' + [Guid]::NewGuid().ToString('N'))
+    [IO.Directory]::CreateDirectory($folder) | Out-Null
+    $exe = Join-Path $folder 'astra.exe'
+    [IO.File]::Copy('C:\AstraPayload\astra.exe', $exe)
+    if ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash -ne '@SHA256@') {
+        throw 'The staged Astra binary changed. Close Windows Sandbox and prepare a fresh bundle.'
+    }
+    $profile = Join-Path $folder 'profile'
+    Start-Process -FilePath $exe -WorkingDirectory $folder -ArgumentList ('--data-dir "{0}" --private --no-first-run --no-restore' -f $profile)
 }
-$profile = Join-Path $folder 'profile'
-Start-Process -FilePath $exe -WorkingDirectory $folder -ArgumentList ('--data-dir "{0}" --private --no-first-run --no-restore' -f $profile)
+catch {
+    $failure = $_
+    try {
+        Add-Type -AssemblyName System.Windows.Forms
+        $message = "Astra could not start in Windows Sandbox.`r`n`r`n$($failure.Exception.Message)"
+        [void][System.Windows.Forms.MessageBox]::Show($message, 'Astra Browser', 'OK', 'Error')
+    }
+    finally {
+        throw $failure
+    }
+}
 '@
     $guestScript = $guestScript.Replace('@SHA256@', $sha256)
     # EncodedCommand preserves the literal guest paths and avoids nested
     # quoting through Windows Sandbox's single Command element.
     $guestCommand = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($guestScript))
     $hostFolder = [Security.SecurityElement]::Escape($payload)
+    $networking = if ($Offline) { 'Disable' } else { 'Enable' }
     $document = @"
 <Configuration>
   <vGPU>Disable</vGPU>
-  <Networking>Enable</Networking>
+  <Networking>$networking</Networking>
   <AudioInput>Disable</AudioInput>
   <VideoInput>Disable</VideoInput>
   <ProtectedClient>Enable</ProtectedClient>

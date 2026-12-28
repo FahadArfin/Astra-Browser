@@ -26,6 +26,7 @@ pub(super) struct Watcher {
     id: u64,
     send: SendEvent,
     requests: Requests,
+    has_icon: Cell<bool>,
 }
 
 impl Drop for Watcher {
@@ -45,6 +46,7 @@ pub(super) fn watch(core: &ICoreWebView2, id: u64, send: SendEvent) -> Result<Rc
         id,
         send,
         requests: Requests::default(),
+        has_icon: Cell::new(false),
     });
     let weak = Rc::downgrade(&watcher);
     let handler = FaviconChangedEventHandler::create(Box::new(move |_, _| {
@@ -97,12 +99,21 @@ impl Requests {
 impl Watcher {
     pub(super) fn clear(&self) {
         self.requests.wanted.set(None);
+        self.has_icon.set(false);
         (self.send)(Event::Icon(self.id, Vec::new()));
     }
 
     pub(super) fn refresh_if_missing(self: &Rc<Self>) {
         // Successive pages can use the same icon URL without FaviconChanged.
         if self.requests.wanted.get().is_none() {
+            self.refresh();
+        }
+    }
+
+    pub(super) fn refresh_evicted(self: &Rc<Self>) {
+        // Reuse the current document's icon only if WebView2 supplied one
+        // before. Let an outstanding request deliver the newest icon.
+        if self.has_icon.get() && self.requests.pending.get().is_none() {
             self.refresh();
         }
     }
@@ -143,6 +154,7 @@ impl Watcher {
         };
         drop(stream);
         if self.requests.finish(number) {
+            self.has_icon.set(png.is_some());
             let png = png.unwrap_or_default();
             (self.send)(Event::Icon(self.id, png));
         } else if let Some(next) = self.requests.begin() {

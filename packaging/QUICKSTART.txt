@@ -15,6 +15,18 @@ Portable ZIP
 
 Extract the ZIP to a folder where you have write access. Open Launch Astra
 Portable.cmd to put browsing data in the profile folder beside astra.exe.
+
+To upgrade, close all Astra windows and extract the new ZIP to a fresh
+folder. Use PowerShell 7.3 or later in that folder before the first launch.
+Supply the actual path to the closed profile or its private backup.
+
+  .\copy-portable-profile.ps1 -SourceProfile 'C:\Astra-old\profile'
+
+The helper publishes the copy of your regular profiles after completion.
+If the helper is missing or blocked, use File Explorer to copy the closed
+profile folder beside the new astra.exe as profile. Wait for the copy to
+complete before opening the portable launcher.
+
 Close all portable Astra windows before moving the folder. Treat the profile
 as private, since it can contain history and signed-in sessions.
 
@@ -27,32 +39,58 @@ With Windows Sandbox installed, run these commands from this folder in PowerShel
 
 Astra and WebView2 run in the Windows guest. The guest needs WebView2 Evergreen.
 The only folder shared from the host contains a read-only copy of astra.exe.
-The guest can reach the network. Close Windows Sandbox to discard the session.
+The guest can reach the network by default, including local network resources.
+For an offline guest, add -Offline to the prepare command. Offline sessions
+require WebView2 Evergreen in the guest at startup.
+Close Windows Sandbox to discard the session.
 Reuse the configuration with this Astra build or delete its parent folder once
 the guest is closed. See README.md for the required Windows feature and limitations.
 
 Optional native streaming
 
-WebRust2 MSE is an experimental player for public test videos. It runs
-outside a browser security sandbox. Do not sign in or use confidential URLs.
-Use the separate WebRust2 MSE 0.1.8 release with Astra 0.1.19. Extract Astra
-to a fresh folder on a local drive. Verify the MSE ZIP, then use the MSE
-installer in x64 PowerShell 7.3 or later. Pass -AstraDirectory with the
-folder containing this astra.exe.
+WebRust2 MSE is an experimental player for public test videos. The regular
+launch runs with your Windows user permissions. Use public links and keep
+accounts and confidential URLs out of either launch mode.
+
+Use WebRust2 MSE 0.1.8 with Astra 0.1.19. Verify the MSE ZIP before extracting
+it. In x64 PowerShell 7.3 or later, run its installer with -AstraDirectory
+set to the folder containing astra.exe on your local drive. If you upgraded
+an existing installation, close Astra and the Servo player, then move its
+older WebRust2\mse folder outside the installation for rollback. The MSE
+installer requires that target folder to be absent.
 https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.8
 
-Press Ctrl+Shift+F9 in a regular blank Astra window to paste a YouTube video
-or Twitch channel URL. You can type the link in the address bar and press
-the shortcut before pressing Enter, or right-click a supported video link.
-Review the address. In the Servo player, F8 toggles memory readings.
-If the original page is also open, check the player first, save any edits,
-then choose Tools > Unload this video tab in Astra. The tab retains its link.
-Selecting it loads a fresh page. Unloading stops media and chat in that tab.
+In a regular blank Astra window, press Ctrl+Shift+F9 or choose Tools >
+WebRust2 · Servo MSE (separate window) to paste a public YouTube video or
+Twitch channel URL. You can also type the URL in the address bar and press
+the shortcut before pressing Enter. On a supported link, right-click and
+choose Open video in WebRust2. Review the address and confirm. In the Servo
+player, F8 toggles memory readings.
 
-To skip the early JavaScript garbage collection, set
-$env:WEBRUST2_STARTUP_GC = '0' in PowerShell before launching Astra from
-that prompt. For a standalone focused MSE launch, set
-$env:WEBRUST2_COMPACT_CACHE = '0' to restore standard cache admission.
+To move a public video directly, choose Tools > Move video to WebRust2 and
+unload tab. Save your work first. Once the verified player comes to the front
+within 20 seconds, Astra checks the original page before unloading it.
+Playback may restart. The player can open even if the site declines playback.
+
+If the original video page is also open, check the player first, save any
+edits, then choose Tools > Unload this video tab in Astra and confirm.
+Unloading stops playback and chat in the original tab and clears its back
+history. It keeps the page address. Selecting the tab loads a fresh page.
+
+Try Tools > WebRust2 · Servo MSE in AppContainer (experimental) or run
+the following command from the folder containing astra.exe.
+
+  .\astra.exe --webrust2-mse-sandboxed 'https://example.org/'
+
+This route accepts public HTTPS links. Direct YouTube links use the
+lightweight player. Twitch opens its public site. Playback depends on the
+provider and your device. See README.md for details.
+
+To skip the early JavaScript garbage collection, close Astra and set
+$env:WEBRUST2_STARTUP_GC = '0' in PowerShell before relaunching Astra from
+that prompt. For a standalone MSE process, set
+$env:WEBRUST2_COMPACT_CACHE = '0' before starting webrust2-mse.exe
+with --lightweight from that prompt to restore standard cache admission.
 
 Isolated smoke test
 
@@ -62,10 +100,19 @@ Run this command from PowerShell in the extracted folder.
 
 Import an Edge or Chrome workspace
 
-Open edge://extensions in Edge or chrome://extensions in Chrome. Enable
-Developer mode and select Load unpacked. Select the extensions\companion
-folder in this package. Use the Astra Migration Companion to export your
-workspace, then open Astra's import wizard and select the export file.
+1. In the Edge or Chrome profile you want to import, open edge://extensions
+   or chrome://extensions. Enable Developer mode, choose Load unpacked and
+   select the extensions\companion folder in this package.
+2. Open Astra Migration Companion from the source browser's Extensions
+   menu, choose what to include and select Download export. You can leave
+   the source browser open throughout the import.
+3. In a regular Astra window, select Import from Chrome or Edge on a new
+   tab or Import browser data from the main menu. Choose companion exports
+   and select the downloaded JSON files. Review the preview, then import
+   into the current Astra profile or a new one.
+
+Keep the export files in a private local folder. They can contain browsing
+addresses, titles and history. Remove them after verifying the import.
 
 Restored tabs carry page addresses. Existing sign-ins stay in the original
 browser profile. In Astra, choose Sign in to open sites from the main menu,

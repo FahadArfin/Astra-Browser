@@ -5,7 +5,7 @@ use windows::{
     Win32::{
         Foundation::{HMODULE, HWND, POINT, RECT},
         Graphics::{
-            Direct3D::D3D_DRIVER_TYPE_UNKNOWN,
+            Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_UNKNOWN, D3D_DRIVER_TYPE_WARP},
             Direct3D11::*,
             Dxgi::{Common::*, *},
             Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONULL},
@@ -21,10 +21,19 @@ use windows::{
 };
 
 type ProbeResult<T> = Result<T, Box<dyn Error>>;
+type PatchSamples = [[f32; 3]; PATCH_COUNT];
+
+const PATCH_SIDE: u32 = 5;
+const PATCH_COUNT: usize = 5;
 
 fn main() {
     match run() {
-        Ok(result) => println!("{result}"),
+        Ok(result) => {
+            println!("{result}");
+            if result.get("status").and_then(Value::as_str) == Some("failed") {
+                std::process::exit(1);
+            }
+        }
         Err(error) => {
             println!(
                 "{}",
@@ -37,6 +46,10 @@ fn main() {
 
 fn run() -> ProbeResult<Value> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
+    if args.as_slice() == ["--offscreen-control"] {
+        return offscreen_control();
+    }
+
     // Physical coordinates are required for mixed-DPI desktops.
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)? };
     let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1()? };
@@ -49,7 +62,10 @@ fn run() -> ProbeResult<Value> {
     }
 
     let [root, renderer, pid] = args.as_slice() else {
-        return Err("Expected --list or parent HWND, render HWND and parent PID".into());
+        return Err(
+            "Expected --list, --offscreen-control or parent HWND, render HWND and parent PID"
+                .into(),
+        );
     };
     let root = HWND(root.parse::<usize>()? as *mut c_void);
     let renderer = HWND(renderer.parse::<usize>()? as *mut c_void);
@@ -162,25 +178,8 @@ impl Output {
         })
     }
 
-    fn sample(&self, root: HWND, bounds: RECT) -> ProbeResult<(&'static str, [[f32; 3]; 5])> {
-        let (mut device, mut context) = (None, None);
-        // SAFETY: Use the adapter attached to the target monitor. Interfaces are
-        // kept on this thread and no desktop pixels are written to a file.
-        unsafe {
-            D3D11CreateDevice(
-                &self.adapter,
-                D3D_DRIVER_TYPE_UNKNOWN,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                Some(&mut context),
-            )?;
-        }
-        let device = device.ok_or("D3D11 device unavailable")?;
-        let context = context.ok_or("D3D11 context unavailable")?;
+    fn sample(&self, root: HWND, bounds: RECT) -> ProbeResult<(&'static str, PatchSamples)> {
+        let (device, context) = d3d11_device(&self.adapter, D3D_DRIVER_TYPE_UNKNOWN)?;
         let hdr = self.desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
         let format = if hdr {
             DXGI_FORMAT_R16G16B16A16_FLOAT
@@ -225,7 +224,7 @@ impl Output {
         format: DXGI_FORMAT,
         root: HWND,
         bounds: RECT,
-    ) -> ProbeResult<[[f32; 3]; 5]> {
+    ) -> ProbeResult<PatchSamples> {
         let frame = frame.cast::<ID3D11Texture2D>()?;
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { frame.GetDesc(&mut desc) };
@@ -239,24 +238,7 @@ impl Output {
             return Err("Desktop texture dimensions differ from the target output".into());
         }
 
-        const PATCH: u32 = 5;
-        let desc = D3D11_TEXTURE2D_DESC {
-            Width: PATCH * 5,
-            Height: PATCH,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: format,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Usage: D3D11_USAGE_STAGING,
-            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-            ..Default::default()
-        };
-        let mut staging = None;
-        unsafe { device.CreateTexture2D(&desc, None, Some(&mut staging))? };
-        let staging = staging.ok_or("D3D11 staging texture unavailable")?;
+        let staging = staging_texture(device, format)?;
         // The fixture lays out three columns of video in its top 75%, followed
         // by black and white CSS references. Copy a tiny patch at each center.
         let width = bounds.right - bounds.left;
@@ -268,50 +250,191 @@ impl Output {
             if unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) } != root {
                 return Err("A fixture sample point is obscured".into());
             }
-            let left = (x - desktop.left) as u32 - PATCH / 2;
-            let top = (y - desktop.top) as u32 - PATCH / 2;
-            let source = D3D11_BOX {
-                left,
-                top,
-                front: 0,
-                right: left + PATCH,
-                bottom: top + PATCH,
-                back: 1,
-            };
-            unsafe {
-                context.CopySubresourceRegion(
-                    &staging,
-                    0,
-                    index as u32 * PATCH,
-                    0,
-                    0,
-                    &frame,
-                    0,
-                    Some(&source),
-                );
-            }
+            let left = (x - desktop.left) as u32 - PATCH_SIDE / 2;
+            let top = (y - desktop.top) as u32 - PATCH_SIDE / 2;
+            copy_patch(context, &frame, &staging, index, left, top);
         }
 
-        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        unsafe { context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))? };
-        let samples = read_medians(mapped, PATCH as usize, format);
-        unsafe { context.Unmap(&staging, 0) };
-        samples
+        read_staged_patches(context, &staging, format)
     }
+}
+
+fn d3d11_device(
+    adapter: impl windows::core::Param<IDXGIAdapter>,
+    driver: D3D_DRIVER_TYPE,
+) -> ProbeResult<(ID3D11Device, ID3D11DeviceContext)> {
+    let (mut device, mut context) = (None, None);
+    unsafe {
+        D3D11CreateDevice(
+            adapter,
+            driver,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            Some(&mut context),
+        )?;
+    }
+    Ok((
+        device.ok_or("D3D11 device unavailable")?,
+        context.ok_or("D3D11 context unavailable")?,
+    ))
+}
+
+fn staging_texture(device: &ID3D11Device, format: DXGI_FORMAT) -> ProbeResult<ID3D11Texture2D> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: PATCH_SIDE * PATCH_COUNT as u32,
+        Height: PATCH_SIDE,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_STAGING,
+        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+        ..Default::default()
+    };
+    let mut staging = None;
+    unsafe { device.CreateTexture2D(&desc, None, Some(&mut staging))? };
+    Ok(staging.ok_or("D3D11 staging texture unavailable")?)
+}
+
+fn copy_patch(
+    context: &ID3D11DeviceContext,
+    texture: &ID3D11Texture2D,
+    staging: &ID3D11Texture2D,
+    index: usize,
+    left: u32,
+    top: u32,
+) {
+    let source = D3D11_BOX {
+        left,
+        top,
+        front: 0,
+        right: left + PATCH_SIDE,
+        bottom: top + PATCH_SIDE,
+        back: 1,
+    };
+    unsafe {
+        context.CopySubresourceRegion(
+            staging,
+            0,
+            index as u32 * PATCH_SIDE,
+            0,
+            0,
+            texture,
+            0,
+            Some(&source),
+        );
+    }
+}
+
+fn read_staged_patches(
+    context: &ID3D11DeviceContext,
+    staging: &ID3D11Texture2D,
+    format: DXGI_FORMAT,
+) -> ProbeResult<PatchSamples> {
+    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+    unsafe { context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))? };
+    let samples = read_medians(mapped, format);
+    unsafe { context.Unmap(staging, 0) };
+    samples
+}
+
+fn offscreen_control() -> ProbeResult<Value> {
+    // Compare the live probe's two numeric formats through its real D3D11
+    // copy and readback. Nothing is attached to a window or output.
+    const INPUT_RGB: PatchSamples = [
+        [0.0, 0.0, 0.0],
+        [0.25, 0.5, 0.75],
+        [2.0, 5.0, 7.5],
+        [-0.25, 0.5, 1.25],
+        [1.0, 1.0, 1.0],
+    ];
+    // BGRA8 receives the same numeric clear inputs. Its UNORM values clip to
+    // [0, 1], and the sampler decodes the remaining values as sRGB.
+    const EXPECTED_SDR: PatchSamples = [
+        [0.0, 0.0, 0.0],
+        [0.050876, 0.214041, 0.522522],
+        [1.0, 1.0, 1.0],
+        [0.0, 0.214041, 1.0],
+        [1.0, 1.0, 1.0],
+    ];
+    let (device, context) = d3d11_device(None::<&IDXGIAdapter>, D3D_DRIVER_TYPE_WARP)?;
+    let fp16 =
+        render_control_patches(&device, &context, DXGI_FORMAT_R16G16B16A16_FLOAT, INPUT_RGB)?;
+    let bgra8 = render_control_patches(&device, &context, DXGI_FORMAT_B8G8R8A8_UNORM, INPUT_RGB)?;
+    let matches = |observed: PatchSamples, expected: PatchSamples, tolerance: f32| {
+        observed
+            .into_iter()
+            .flatten()
+            .zip(expected.into_iter().flatten())
+            .all(|(value, reference)| (value - reference).abs() <= tolerance)
+    };
+    // The chosen FP16 inputs are exact. BGRA8 allows 8-bit quantization.
+    let passed = matches(fp16, INPUT_RGB, 0.0) && matches(bgra8, EXPECTED_SDR, 0.01);
+    Ok(json!({
+        "status": if passed { "passed" } else { "failed" },
+        "scope": "D3D11 WARP offscreen render target and probe readback",
+        "desktop_composition": "unmeasured",
+        "physical_display_output": "unmeasured",
+        "webview2_playback": "unmeasured",
+        "inputs": INPUT_RGB,
+        "fp16_linear_rgb": fp16,
+        "bgra8_linear_rgb": bgra8,
+    }))
+}
+
+fn render_control_patches(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    format: DXGI_FORMAT,
+    inputs: PatchSamples,
+) -> ProbeResult<PatchSamples> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: PATCH_SIDE,
+        Height: PATCH_SIDE,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+        ..Default::default()
+    };
+    let mut texture = None;
+    unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture))? };
+    let texture = texture.ok_or("D3D11 offscreen render target unavailable")?;
+    let mut view = None;
+    unsafe { device.CreateRenderTargetView(&texture, None, Some(&mut view))? };
+    let view = view.ok_or("D3D11 offscreen render target view unavailable")?;
+    let staging = staging_texture(device, format)?;
+    for (index, [r, g, b]) in inputs.into_iter().enumerate() {
+        unsafe { context.ClearRenderTargetView(&view, &[r, g, b, 1.0]) };
+        copy_patch(context, &texture, &staging, index, 0, 0);
+    }
+    read_staged_patches(context, &staging, format)
 }
 
 fn read_medians(
     mapped: D3D11_MAPPED_SUBRESOURCE,
-    patch: usize,
     format: DXGI_FORMAT,
-) -> ProbeResult<[[f32; 3]; 5]> {
+) -> ProbeResult<PatchSamples> {
+    let patch = PATCH_SIDE as usize;
     let fp16 = format == DXGI_FORMAT_R16G16B16A16_FLOAT;
     let stride = if fp16 { 8 } else { 4 };
     let row_pitch = mapped.RowPitch as usize;
-    if mapped.pData.is_null() || row_pitch < patch * 5 * stride {
+    if mapped.pData.is_null() || row_pitch < patch * PATCH_COUNT * stride {
         return Err("Invalid D3D11 staging texture mapping".into());
     }
-    let mut result = [[0.0; 3]; 5];
+    let mut result = [[0.0; 3]; PATCH_COUNT];
     for (index, channels) in result.iter_mut().enumerate() {
         let mut patch_channels = [[0.0; 25]; 3];
         for y in 0..patch {

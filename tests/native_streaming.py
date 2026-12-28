@@ -13,6 +13,12 @@ Use --d3d11-convert to request the optional Servo conversion sink and
 --require-d3d11-decode to require sustained decoder buffers during playback.
 Use --angle-direct or --angle-copy to verify direct or copied ANGLE sampling. Use
 --optimize-heap with --lightweight --startup-gc for the post-collection heap experiment.
+For a GC comparison, use the same Servo executable, URL and options in both
+arms, including --lightweight --compact-js --no-startup-gc. Add one
+--compact-gc mode only to the experimental arm. Use separate output
+directories and compare verified runs with matching playback dimensions
+and decoder paths. Compare private working set, private commit, CPU and
+frame delivery. The requested mode is recorded in the run report.
 --memory takes three Windows memory maps and one Servo heap snapshot. The collection
 can perturb playback and is deliberately omitted from regular benchmarks.
 """
@@ -127,7 +133,13 @@ def run(exe, url, desktop, report, firefox_diagnostics=False, lightweight=False)
             report["lightweight"] = True
         if report.get("memory_requested") and not probe.gecko:
             argv.insert(1, "--memory")
+        if not probe.gecko and (compact_gc := report.get("compact_gc_requested")) is not None:
+            argv[-1:-1] = ["--compact-gc", compact_gc]
         child_environment = environment(profile)
+        if report.get("discard_history_documents") is not None and not probe.gecko:
+            child_environment["WEBRUST2_DISCARD_HISTORY"] = (
+                "1" if report["discard_history_documents"] else "0"
+            )
         if report.get("compact_cache") is not None and not probe.gecko:
             child_environment["WEBRUST2_COMPACT_CACHE"] = "1" if report["compact_cache"] else "0"
         if report.get("compact_media_cache") is not None and not probe.gecko:
@@ -196,6 +208,11 @@ def assess(report, require_d3d11_decode=False):
         "clean_exit": report["shutdown"]["graceful_exit"] and not report["timeout"],
         "temporary_directory_removed": report["temporary_directory_removed"],
     }
+    if report.get("discard_history_documents") is not None:
+        checks["discard_history_documents_setting"] = (
+            report.get("configuration", {}).get("discardHistoryDocuments")
+            is report["discard_history_documents"]
+        )
     if report.get("compact_cache") is not None:
         checks["compact_cache_setting"] = (
             report.get("configuration", {}).get("compactCache") is report["compact_cache"]
@@ -250,7 +267,9 @@ def assess(report, require_d3d11_decode=False):
             report.get("startup_gc") is True
             and heap_optimization_observed(report.get("heap_optimization", {}))
         )
-    requested_js = report.get("compact_js")
+    if (mode := report.get("compact_gc_requested")) is not None:
+        checks["compact_gc_mode"] = report.get("configuration", {}).get("compactGc") == mode
+    requested_js = True if report.get("compact_gc_requested") else report.get("compact_js")
     if requested_js is not None:
         checks["compact_js"] = report.get("configuration", {}).get("compactJs") is requested_js
     report["checks"] = checks
@@ -261,7 +280,8 @@ def session(exe, url, firefox_diagnostics=False, lightweight=False,
             d3d11_convert=False, require_d3d11_decode=False, memory=False, interop=False,
             compact_js=None, all_plugins=False, cpu_handoff=False, stream_uncached=None, startup_gc=None,
             compact_cache=None, angle_direct=False, optimize_heap=False, angle_copy=False,
-            compact_media_cache=None, angle_converter=None):
+            compact_media_cache=None, angle_converter=None, compact_gc=None,
+            discard_history_documents=None):
     executable = exe.name.lower()
     report = {
         "started_utc": runner.timestamp(), "executable": executable,
@@ -277,6 +297,10 @@ def session(exe, url, firefox_diagnostics=False, lightweight=False,
         "d3d11_interop_requested": interop and executable == SERVO,
         "d3d11_convert_requested": (d3d11_convert or angle_direct or angle_copy) and executable == SERVO,
     }
+    if compact_gc is not None and executable == SERVO:
+        report["compact_gc_requested"] = compact_gc
+    if discard_history_documents is not None and executable == SERVO:
+        report["discard_history_documents"] = discard_history_documents
     if angle_direct and executable == SERVO:
         report["angle_direct_requested"] = True
         report["angle_converter"] = angle_converter
@@ -331,6 +355,8 @@ def main():
     js = parser.add_mutually_exclusive_group()
     js.add_argument("--compact-js", action="store_true", default=None, help="request baseline JS and WebAssembly")
     js.add_argument("--full-jit", action="store_false", dest="compact_js", help="enable optimizing JS and WebAssembly compilers")
+    parser.add_argument("--discard-history-documents", action=argparse.BooleanOptionalAction, default=None,
+                        help="compare reloading inactive history entries in the Servo player")
     parser.add_argument("--compact-cache", action=argparse.BooleanOptionalAction, default=None,
                         help="require bounded HTTP cache admission or its full-cache control")
     parser.add_argument("--angle-converter", action=argparse.BooleanOptionalAction, default=None,
@@ -339,6 +365,8 @@ def main():
                         help="compare skipping encoded media replays in the focused Servo player")
     parser.add_argument("--startup-gc", action=argparse.BooleanOptionalAction, default=None,
                         help="compare the post-startup shrinking collection in compact Servo playback")
+    parser.add_argument("--compact-gc", choices=("malloc", "nursery", "growth"),
+                        help="request one GC experiment in the lightweight Servo player")
     parser.add_argument("--stream-uncached", action=argparse.BooleanOptionalAction, default=None,
                         help="require the requested Servo setting for forwarding uncached responses")
     parser.add_argument("--all-plugins", action="store_true", help="run with the full media plugin set")
@@ -380,9 +408,15 @@ def main():
         parser.error("--compact-js, --full-jit and --all-plugins apply to --lightweight")
     if args.startup_gc is not None and (not args.lightweight or args.compact_js is False):
         parser.error("--[no-]startup-gc requires --lightweight and compact JavaScript")
+    if args.compact_gc is not None and (not args.lightweight or args.compact_js is False):
+        parser.error("--compact-gc requires --lightweight and compact JavaScript")
     if args.optimize_heap and args.startup_gc is not True:
         parser.error("--optimize-heap requires --startup-gc")
     if all(p.name.lower() != SERVO for p in args.exe):
+        if args.compact_gc is not None:
+            parser.error("--compact-gc requires the Servo host")
+        if args.discard_history_documents is not None:
+            parser.error("--[no-]discard-history-documents requires the Servo host")
         if args.compact_cache is not None:
             parser.error("--[no-]compact-cache requires the Servo host")
         if args.compact_media_cache is not None:
@@ -409,8 +443,9 @@ def main():
             exe, args.url, args.firefox_diagnostics, args.lightweight,
             compact_js=args.compact_js, all_plugins=args.all_plugins, cpu_handoff=args.cpu_handoff,
             memory=args.memory, interop=args.d3d11_interop, stream_uncached=args.stream_uncached,
-            startup_gc=args.startup_gc, compact_cache=args.compact_cache,
+            startup_gc=args.startup_gc, compact_cache=args.compact_cache, compact_gc=args.compact_gc,
             compact_media_cache=args.compact_media_cache, angle_converter=args.angle_converter,
+            discard_history_documents=args.discard_history_documents,
             angle_direct=args.angle_direct, angle_copy=args.angle_copy, optimize_heap=args.optimize_heap,
             d3d11_convert=args.d3d11_convert or args.d3d11_interop,
             require_d3d11_decode=args.require_d3d11_decode or args.d3d11_interop,

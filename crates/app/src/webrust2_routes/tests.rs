@@ -1,8 +1,25 @@
 use super::{
     menu_address,
     policy::{approved_url, lightweight_target},
-    Engine,
+    Engine, OpenWindow, Request,
 };
+
+#[test]
+fn repeated_window_requests_reserve_only_one_slot_until_exit() {
+    let address = "https://www.youtube.com/watch?v=8aGhZQkoFbQ";
+    let first = Request::new(Engine::Mse, address).unwrap();
+    let shared = Request::new(Engine::Mse, "https://youtu.be/8aGhZQkoFbQ?si=shared").unwrap();
+    let different_engine = Request::new(Engine::Gecko, address).unwrap();
+    let different_link = Request::new(Engine::Mse, "https://www.twitch.tv/crittervision").unwrap();
+
+    let window = OpenWindow::reserve(first).unwrap();
+    assert!(OpenWindow::reserve(shared.clone()).is_none());
+    assert!(OpenWindow::reserve(different_engine).is_some());
+    assert!(OpenWindow::reserve(different_link).is_some());
+
+    drop(window);
+    assert!(OpenWindow::reserve(shared).is_some());
+}
 
 #[test]
 fn only_unambiguous_servo_media_uses_the_lightweight_switch() {

@@ -4,7 +4,9 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 mod links;
+mod tabs;
 use links::LinkPages;
+use tabs::TabPages;
 
 pub(crate) type Key = (i64, i64, i64);
 
@@ -26,72 +28,28 @@ const BOOKMARK_FOLDERS: i64 = 12;
 // snapshot is complete even if an earlier save is coalesced, fails or commits meanwhile.
 const PAGE: usize = 64;
 
-struct Page<T> {
-    items: Arc<[T]>,
-    redacted: bool,
-}
+struct Pages<T>(Vec<Arc<[T]>>);
 
-struct Pages<T>(Vec<Page<T>>);
-
-impl<T: Clone> Pages<T> {
-    fn capture(items: &[T], previous: Option<&Self>, same: fn(&T, &T) -> bool) -> Self {
+impl<T: Clone + PartialEq> Pages<T> {
+    fn capture(items: &[T], previous: Option<&Self>) -> Self {
         Self(
             items
                 .chunks(PAGE)
                 .enumerate()
                 .map(|(index, chunk)| {
-                    if let Some(page) = previous.and_then(|old| old.0.get(index)).filter(|page| {
-                        page.items.len() == chunk.len()
-                            && page.items.iter().zip(chunk).all(|(a, b)| same(a, b))
-                    }) {
-                        Page {
-                            items: Arc::clone(&page.items),
-                            redacted: page.redacted,
-                        }
-                    } else {
-                        Page {
-                            items: Arc::from(chunk),
-                            redacted: false,
-                        }
-                    }
+                    previous
+                        .and_then(|old| old.0.get(index))
+                        .filter(|page| page.as_ref() == chunk)
+                        .map_or_else(|| Arc::from(chunk), Arc::clone)
                 })
                 .collect(),
         )
     }
-
-    fn redact(&mut self, needs_review: fn(&T) -> bool, redact: fn(&mut T)) {
-        for page in &mut self.0 {
-            if page.redacted {
-                continue;
-            }
-            // A page can be shared with a disk snapshot or an import undo
-            // point. Skip a copy only when both URL and title are safe.
-            // Volatile flags are omitted from both serialized forms.
-            if Arc::strong_count(&page.items) == 1 || page.items.iter().any(needs_review) {
-                Arc::make_mut(&mut page.items).iter_mut().for_each(redact);
-            }
-            page.redacted = true;
-        }
-    }
-}
-
-// Sleeping and loading are volatile. A window of sleeping tabs should share every
-// unchanged page even though the persisted form resets those flags.
-fn same_tab(a: &Tab, b: &Tab) -> bool {
-    a.id == b.id
-        && a.url == b.url
-        && a.title == b.title
-        && a.pinned == b.pinned
-        && a.muted == b.muted
-        && a.keep_awake == b.keep_awake
-        && a.group == b.group
-        && a.workspace == b.workspace
-        && a.scroll == b.scroll
 }
 
 impl<T: Serialize> Serialize for Pages<T> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(self.0.iter().flat_map(|page| page.items.iter()))
+        serializer.collect_seq(self.0.iter().flat_map(|page| page.iter()))
     }
 }
 
@@ -111,14 +69,14 @@ struct SessionSnapshot {
     next_id: u64,
     windows: Vec<WindowSnapshot>,
     closed_windows: Vec<WindowSnapshot>,
-    closed: Pages<Tab>,
+    closed: TabPages,
 }
 
 #[derive(Serialize)]
 struct WindowSnapshot {
     #[serde(flatten)]
     header: WindowHeader,
-    tabs: Pages<Tab>,
+    tabs: TabPages,
     groups: Pages<Group>,
 }
 
@@ -148,11 +106,7 @@ impl Snapshot {
                     &session.closed_windows,
                     previous.map(|s| s.session.closed_windows.as_slice()),
                 ),
-                closed: Pages::capture(
-                    &session.closed,
-                    previous.map(|s| &s.session.closed),
-                    same_tab,
-                ),
+                closed: TabPages::capture(&session.closed, previous.map(|s| &s.session.closed)),
             },
             bookmarks: LinkPages::capture(&state.bookmarks, previous.map(|s| &s.bookmarks)),
             history: LinkPages::capture(&state.history, previous.map(|s| &s.history)),
@@ -160,7 +114,6 @@ impl Snapshot {
             bookmark_folders: Pages::capture(
                 &state.bookmark_folders,
                 previous.map(|s| &s.bookmark_folders),
-                String::eq,
             ),
         }
     }
@@ -169,18 +122,15 @@ impl Snapshot {
         privacy::redact_url(&mut self.settings.home);
         self.bookmarks.redact();
         self.history.redact();
-        self.session
-            .closed
-            .redact(privacy::tab_needs_review, privacy::redact_tab);
+        let mut scratch = Tab::default();
+        self.session.closed.redact(&mut scratch);
         for window in self
             .session
             .windows
             .iter_mut()
             .chain(&mut self.session.closed_windows)
         {
-            window
-                .tabs
-                .redact(privacy::tab_needs_review, privacy::redact_tab);
+            window.tabs.redact(&mut scratch);
         }
     }
 
@@ -219,7 +169,7 @@ impl Snapshot {
             old.map(|s| s.session.closed_windows.as_slice())
                 .unwrap_or_default(),
         )?;
-        changes.pages(
+        changes.tabs(
             CLOSED_TABS,
             0,
             &self.session.closed,
@@ -250,15 +200,13 @@ fn capture_windows(windows: &[Window], previous: Option<&[WindowSnapshot]>) -> V
                 streaming_pair: window.streaming_pair,
                 bounds: window.bounds,
             },
-            tabs: Pages::capture(
+            tabs: TabPages::capture(
                 &window.tabs,
                 previous.and_then(|old| old.get(index)).map(|w| &w.tabs),
-                same_tab,
             ),
             groups: Pages::capture(
                 &window.groups,
                 previous.and_then(|old| old.get(index)).map(|w| &w.groups),
-                Group::eq,
             ),
         })
         .collect()
@@ -302,7 +250,7 @@ impl Changes {
                 &window.header,
                 previous.map(|w| &w.header),
             )?;
-            self.pages(tabs, position, &window.tabs, previous.map(|w| &w.tabs))?;
+            self.tabs(tabs, position, &window.tabs, previous.map(|w| &w.tabs))?;
             self.pages(
                 groups,
                 position,
@@ -330,18 +278,18 @@ impl Changes {
         let old = previous.map(|pages| pages.0.as_slice()).unwrap_or_default();
         for (index, page) in items.0.iter().enumerate() {
             let before = old.get(index);
-            if before.is_some_and(|prior| Arc::ptr_eq(&prior.items, &page.items)) {
+            if before.is_some_and(|prior| Arc::ptr_eq(prior, page)) {
                 continue;
             }
             self.items(
                 kind,
                 owner,
                 index * PAGE,
-                &page.items,
-                before.map(|p| p.items.as_ref()).unwrap_or_default(),
+                page,
+                before.map(AsRef::as_ref).unwrap_or_default(),
             )?;
         }
-        if old.len() > items.0.len() && items.0.last().is_none_or(|last| last.items.len() == PAGE) {
+        if old.len() > items.0.len() && items.0.last().is_none_or(|last| last.len() == PAGE) {
             self.truncations
                 .push((kind, owner, (items.0.len() * PAGE) as i64));
         }

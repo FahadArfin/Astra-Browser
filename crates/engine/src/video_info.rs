@@ -193,6 +193,7 @@ impl PlayerTotals {
         match player.decode_path() {
             DecodePath::D3d11 | DecodePath::D3d12 => {
                 self.d3d += 1;
+                let format = player.format_label();
                 let mode = match player.texture_path() {
                     TexturePath::Binding => {
                         self.binding += 1;
@@ -208,12 +209,15 @@ impl PlayerTotals {
                     }
                     TexturePath::Unknown => {
                         self.missing += 1;
-                        return;
+                        if matches!(format, "unknown" | "multiple") {
+                            return;
+                        }
+                        "binding/copy unknown"
                     }
                 };
                 let report = TextureReport {
                     codec: player.track_label(),
-                    format: player.format_label(),
+                    format,
                     mode,
                 };
                 // At most MAX_PLAYERS small groups. Keep deterministic order

@@ -12,23 +12,54 @@ if ($machine.Manufacturer -cne 'Microsoft Corporation' -or $machine.Model -cne '
     $machine.PartOfDomain -or $os.BuildNumber -cne '26100' -or $os.ProductType -ne 3 -or
     $identity.Name -ine "$($machine.Name)\runneradmin") { throw 'The hosted Windows VM is required.' }
 
-# Server 2025 supports provisioning the language pack through Windows Update.
-# Install Basic Typing explicitly so the check can identify which prerequisite failed.
-$installedLanguages = Get-InstalledLanguage
-$languagePack = $installedLanguages | Where-Object { $_.LanguageId -eq 'ja-JP' -and $_.LanguagePacks -match 'LpCab' }
+# These CAB extents are from the Server 2025 Languages and Optional Features ISO
+# linked by https://www.microsoft.com/en-us/evalcenter/evaluate-windows-server-2025.
+# Pin each extent's size and digest to provision without a Windows Update scan.
+$iso = 'https://software-static.download.prss.microsoft.com/dbazure/888969d5-f34g-4e03-ac9d-1f9786c66749/26100.1.240331-1435.ge_release_amd64fre_SERVER_LOF_PACKAGES_OEM.iso'
+function Install-ImeCab {
+    param([string]$Name, [long]$Offset, [long]$Length, [string]$Sha256)
+
+    $path = Join-Path $env:RUNNER_TEMP $Name
+    $range = "$Offset-$($Offset + $Length - 1)"
+    try {
+        [Console]::Error.WriteLine("Downloading $Name from the Microsoft Server 2025 ISO.")
+        $status = & "$env:SystemRoot\System32\curl.exe" --silent --show-error --fail --proto '=https' `
+            --connect-timeout 15 --max-time 90 --max-filesize $Length --range $range `
+            --output $path --write-out '%{http_code}' $iso
+        if ($LASTEXITCODE -ne 0 -or $status -cne '206') {
+            throw "Microsoft did not return the expected partial response for $Name."
+        }
+        if ((Get-Item -LiteralPath $path).Length -ne $Length -or
+            (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ine $Sha256) {
+            throw "The downloaded $Name failed verification."
+        }
+        [Console]::Error.WriteLine("Installing $Name from the verified CAB.")
+        $result = Add-WindowsPackage -Online -PackagePath $path -NoRestart
+        if ($result.RestartNeeded) { throw "Installing $Name requires restarting the hosted VM." }
+    } finally {
+        Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+    }
+}
+
+$languagePackage = 'Microsoft-Windows-Server-LanguagePack-Package~31bf3856ad364e35~amd64~ja-JP~10.0.26100.1'
+$languagePack = Get-WindowsPackage -Online | Where-Object {
+    $_.PackageName -eq $languagePackage -and $_.PackageState -eq 'Installed'
+}
 if (-not $languagePack) {
-    Install-Language -Language 'ja-JP' -ExcludeFeatures -WarningAction SilentlyContinue | Out-Null
-    $installedLanguages = Get-InstalledLanguage
-    $languagePack = $installedLanguages | Where-Object { $_.LanguageId -eq 'ja-JP' -and $_.LanguagePacks -match 'LpCab' }
-    if (-not $languagePack) { throw 'Windows did not install the Japanese language pack.' }
+    Install-ImeCab 'Microsoft-Windows-Server-Language-Pack_x64_ja-jp.cab' 5042982912 57264757 `
+        '93b75570b55f7bcbe818972794a0dbc626f69fd9960a36e492d6aa5b957a66e8'
+    if ((Get-WindowsPackage -Online -PackageName $languagePackage).PackageState -ne 'Installed') {
+        throw 'Windows did not install the Japanese language pack.'
+    }
 }
 
 $capability = 'Language.Basic~~~ja-JP~0.0.1.0'
 $installed = (Get-WindowsCapability -Online -Name $capability).State -eq 'Installed'
 if (-not $installed) {
-    $result = Add-WindowsCapability -Online -Name $capability
-    if ($result.RestartNeeded -or (Get-WindowsCapability -Online -Name $capability).State -ne 'Installed') {
-        throw 'Japanese Basic Typing is unavailable without restarting this Windows image.'
+    Install-ImeCab 'Microsoft-Windows-LanguageFeatures-Basic-ja-jp-Package~31bf3856ad364e35~amd64~~.cab' `
+        726542336 60590466 '1e2f24108e78da689d1a7607110e9c5bd564ec35119ba5e5b754cb8e059a385a'
+    if ((Get-WindowsCapability -Online -Name $capability).State -ne 'Installed') {
+        throw 'Windows did not install Japanese Basic Typing.'
     }
 }
 

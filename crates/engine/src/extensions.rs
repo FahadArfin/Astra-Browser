@@ -135,7 +135,7 @@ pub fn review_against_id(
 
 fn summary(manifest: &Manifest, name: &str, shortcut_settings: Option<&model::Settings>) -> String {
     let mut summary = format!(
-        "{}\nVersion {} (Manifest V{})\n\nInstall only from a trusted source. Extensions may read or change pages they can access.",
+        "{}\nVersion {} (Manifest V{})\n\nInstall only from a trusted source. Extensions may read or change pages they can access.\n\nThis review shows permissions declared by the selected package. Current runtime grants are unavailable here.",
         name.escape_debug(),
         manifest.version.escape_debug(),
         manifest.manifest_version,
@@ -464,10 +464,30 @@ impl Manifest {
                 version.escape_debug()
             );
         }
+        let pages = Pages::from_manifest(self);
         if let Some(action) = &self.action {
-            out.push_str("\nAstra has no extension toolbar. Features that need the toolbar action may be inaccessible.");
+            out.push_str("\nAstra has no extension toolbar. Features that use toolbar clicks or badges may be unavailable.");
             if let Some(popup) = &action.default_popup {
-                let _ = write!(out, "\nToolbar popup unavailable  {}", popup.escape_debug());
+                let _ = write!(
+                    out,
+                    "\nToolbar popup unavailable in WebView2  {}",
+                    popup.escape_debug()
+                );
+                if pages.has(PageKind::Popup) {
+                    out.push_str("\nThis declaration can be registered as an Astra action page after installation. Page behavior depends on the extension and runtime.");
+                } else {
+                    out.push_str(
+                        "\nAstra cannot register this popup declaration as an action page.",
+                    );
+                }
+            }
+        }
+        if let Some(options) = self.options.declared_path() {
+            let _ = write!(out, "\nDeclared settings page  {}", options.escape_debug());
+            if pages.has(PageKind::Options) {
+                out.push_str("\nThis declaration can be registered as an Astra settings page after installation.");
+            } else {
+                out.push_str("\nAstra cannot register this settings page declaration.");
             }
         }
         if let Some(worker) = self

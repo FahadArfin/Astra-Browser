@@ -235,6 +235,7 @@ impl Live {
     /// NavigationStarting, even with a successful TrySuspend already queued.
     pub(super) fn cancel_sleep(&mut self, tab: &mut Tab) {
         self.suspended_at = None;
+        self.suspended_manually = false;
         let suspending = self.probe.take().is_some_and(|p| p.suspending);
         self.hidden = self.hidden.map(|_| Instant::now());
         if tab.sleeping || suspending {
@@ -244,7 +245,7 @@ impl Live {
             self.low = false;
             self.manual_low = false;
         } else {
-            set_low(self, false);
+            set_low(self, tab.id, false);
         }
     }
 }
@@ -281,7 +282,7 @@ fn hint_due(earliest: Option<Duration>, age: Duration, manual_low: bool) -> bool
 // The page probe completes before the UI queue processes its result. Recheck
 // the actual controller, including temporary visibility for preview capture,
 // and native media state before applying or accepting reclamation.
-fn native_reclaim_clear(live: &Live) -> bool {
+fn native_reclaim_clear(live: &Live, id: u64) -> bool {
     use windows::core::BOOL;
     let mut visible = BOOL::from(true);
     let mut fullscreen = BOOL::from(true);
@@ -292,12 +293,13 @@ fn native_reclaim_clear(live: &Live) -> bool {
             && core.ContainsFullScreenElement(&mut fullscreen).is_ok()
             && !fullscreen.as_bool()
             && media::playing_audio(core) == Some(false)
-            && !live.view.may_be_sharing_screen()
+            && !live.view.capture_blocks_reclaim()
+            && !downloads::active(id)
     }
 }
 
-fn set_low(live: &mut Live, low: bool) {
-    let low = low && native_reclaim_clear(live);
+fn set_low(live: &mut Live, id: u64, low: bool) {
+    let low = low && native_reclaim_clear(live, id);
     if !low {
         live.manual_low = false;
     }
@@ -319,6 +321,46 @@ fn report(live: &Live, manual: bool, message: &str) {
 }
 
 impl App {
+    pub(super) fn apply_sleep_preferences(&mut self) {
+        let settings = &self.state.settings;
+        let low_after = lifecycle::low_memory_after(settings, self.pressure);
+        let sleep_after = (settings.sleep_minutes != 0)
+            .then(|| Duration::from_secs(u64::from(settings.sleep_minutes) * 60));
+        self.reclaim.recent_checks.clear();
+        for tab in self
+            .state
+            .session
+            .windows
+            .iter_mut()
+            .flat_map(|w| &mut w.tabs)
+        {
+            let Some(live) = self.live.get_mut(&tab.id) else {
+                continue;
+            };
+            if !tab.sleeping && live.probe.is_none() && !live.low {
+                continue;
+            }
+            let request = live.probe.as_ref();
+            let interactive = live.suspended_manually || request.is_some_and(Pending::interactive);
+            let manual = interactive || live.manual_low || request.is_some_and(|p| p.manual);
+            let delay = if tab.sleeping || request.is_some_and(|p| p.suspending || p.release) {
+                sleep_after
+            } else {
+                low_after
+            };
+            let hidden = live.hidden;
+            let too_early = !manual
+                && delay.is_none_or(|delay| hidden.is_none_or(|start| start.elapsed() < delay));
+            if too_early
+                || lifecycle::excluded_for_sleep(&tab.url, &settings.exclusions, interactive)
+            {
+                live.cancel_sleep(tab);
+                // Re-evaluate at the new deadline for the existing hidden interval.
+                live.hidden = hidden;
+            }
+        }
+    }
+
     pub(super) fn free_memory(&mut self) {
         if self.closing.is_some() || self.reclaim.running {
             return;
@@ -482,17 +524,17 @@ impl App {
                     media::resume(&live.view.core);
                     live.low = false;
                 } else {
-                    set_low(live, false);
+                    set_low(live, id, false);
                 }
                 report(live, manual, "The page did not respond in time.");
             }
             let Some(hidden) = live.hidden else { continue };
             if live.shown
                 || live.inspecting
-                || live.view.may_be_sharing_screen()
+                || live.view.capture_blocks_reclaim()
                 || !background(&self.state.session, id)
             {
-                set_low(live, false);
+                set_low(live, id, false);
                 continue;
             }
             if tab.sleeping {
@@ -515,7 +557,7 @@ impl App {
             if !hint_due(earliest, now.duration_since(hidden), live.manual_low)
                 || !eligible(tab, settings, live.manual_low, false)
             {
-                set_low(live, false);
+                set_low(live, id, false);
                 continue;
             }
             let recent = self.reclaim.recent_checks.get(&id);
@@ -610,12 +652,12 @@ impl App {
                 live.manual_low,
             )
         {
-            set_low(live, false);
+            set_low(live, id, false);
             return;
         }
         if self.closing.is_some()
             || live.inspecting
-            || live.view.may_be_sharing_screen()
+            || live.view.capture_blocks_reclaim()
             || !unprotected(
                 tab,
                 &self.state.settings,
@@ -638,21 +680,18 @@ impl App {
             live.cancel_sleep(tab);
             live.hidden = Some(hidden);
         }
-        if !document.is_current() {
+        if !document.is_current() || live.view.capture_blocks_reclaim() {
             return;
         }
         // Multiple attempts can belong to a single document epoch. Give
         // each a unique token without invalidating unrelated page callbacks.
         self.serial += 1;
         let token = self.serial;
-        let url: Rc<str> = Rc::from(tab.url.as_str());
-        let target = Rc::downgrade(&url);
-        let started = Instant::now();
         live.probe = Some(Pending {
             token,
-            url,
-            document: document.clone(),
-            started,
+            url: Rc::from(tab.url.as_str()),
+            document,
+            started: Instant::now(),
             hidden,
             manual,
             release,
@@ -663,26 +702,40 @@ impl App {
         // Check stored capture permissions before the page observation so the
         // media and editing checks are as close to the decision as possible.
         let origin = navigation::origin(&tab.url);
-        let core = live.view.core.clone();
         privacy::permissions(&live.view.core, &origin, move |decisions| {
-            if !capture_clear(decisions) {
+            if capture_clear(decisions) {
+                queue(Msg::ProbeReady(id, token));
+            } else {
                 queue(Msg::Probe(id, token, None, manual));
-                return;
             }
-            queue(Msg::Exec(Box::new(move || {
-                // The pending request owns the only strong URL reference.
-                // Avoid executing a page script after cancellation or close.
-                if target.upgrade().is_none() {
-                    return;
-                }
-                if !document.is_current() || started.elapsed() > MAX_PROBE_AGE {
-                    queue(Msg::Probe(id, token, None, manual));
-                    return;
-                }
-                media::probe_sleep(&core, move |snapshot| {
-                    queue(Msg::Probe(id, token, snapshot, manual))
-                });
-            })));
+        });
+    }
+
+    pub(super) fn probe_ready(&self, id: u64, token: u64) {
+        // Profile reads can complete after a tab has closed. Resolve the view
+        // only on the app queue and require the same request on that view.
+        let Some(live) = self.live.get(&id) else {
+            return;
+        };
+        let Some(pending) = live
+            .probe
+            .as_ref()
+            .filter(|p| p.token == token && !p.suspending)
+        else {
+            return;
+        };
+        let manual = pending.manual;
+        if !self
+            .state
+            .session
+            .tab(id)
+            .is_some_and(|tab| pending.current(live.hidden, live.shown, tab))
+        {
+            queue(Msg::Probe(id, token, None, manual));
+            return;
+        }
+        media::probe_sleep(&live.view.core, move |snapshot| {
+            queue(Msg::Probe(id, token, snapshot, manual))
         });
     }
 
@@ -723,7 +776,7 @@ impl App {
         let Some(snapshot) = snap.filter(|s| {
             !s.playing
                 && !live.inspecting
-                && !live.view.may_be_sharing_screen()
+                && !live.view.capture_blocks_reclaim()
                 && self.closing.is_none()
                 && background
                 && pending.current(live.hidden, live.shown, tab)
@@ -734,7 +787,7 @@ impl App {
                     pending.interactive(),
                 )
         }) else {
-            set_low(live, false);
+            set_low(live, id, false);
             report(live, pending.interactive(), "Astra could not rule out active media, a transfer or unsaved work. The tab stayed awake.");
             return;
         };
@@ -749,7 +802,7 @@ impl App {
             || (!manual && live.manual_low && !auto_due)
         {
             let low = pending.bulk() || (!manual && (auto_due || live.manual_low));
-            set_low(live, low);
+            set_low(live, id, low);
             if pending.bulk() && live.low {
                 // Keep the explicit request for this hidden interval only.
                 // Activity, navigation and wake all clear it with the hint.
@@ -773,7 +826,7 @@ impl App {
             {
                 // Keep the controller eligible for a later critical sweep.
                 // Already sleeping pages require separate opt-in to release.
-                set_low(live, true);
+                set_low(live, id, true);
                 if live.low && live.navigation_count == 1 {
                     if let Some(recent) = self.reclaim.recent_checks.get_mut(&id) {
                         recent.budget_deferred = true;
@@ -783,14 +836,14 @@ impl App {
             State::Suspended | State::Discarded => {
                 // Do not mix a low-memory hint with the suspension API.
                 // A failed reset leaves the page alive until re-evaluation.
-                set_low(live, false);
+                set_low(live, id, false);
                 if live.low {
                     report(live, pending.interactive(), "The engine could not restore the normal memory target. This tab stayed awake.");
                     return;
                 }
                 // Visibility or fullscreen video can change while the probe
                 // completion is queued, before the app observes a media event.
-                if !native_reclaim_clear(live) {
+                if !native_reclaim_clear(live, id) {
                     report(
                         live,
                         pending.interactive(),
@@ -812,9 +865,20 @@ impl App {
                         && (manual || self.reclaim.can_discard(pending.release)),
                     ..pending
                 });
-                media::suspend(&live.view.core, move |ok| queue(Msg::Slept(id, token, ok)));
+                media::suspend(
+                    &live.view.core,
+                    || {
+                        !live.view.capture_blocks_reclaim()
+                            && !downloads::active(id)
+                            && live
+                                .probe
+                                .as_ref()
+                                .is_some_and(|p| p.current(live.hidden, live.shown, tab))
+                    },
+                    move |ok| queue(Msg::Slept(id, token, ok)),
+                );
             }
-            _ => set_low(live, target == State::LowMemory),
+            _ => set_low(live, id, target == State::LowMemory),
         }
     }
 
@@ -837,7 +901,7 @@ impl App {
         // Undo a late success on this controller, even if the request was cancelled.
         if ok
             && !live.inspecting
-            && !live.view.may_be_sharing_screen()
+            && !live.view.capture_blocks_reclaim()
             && background
             && self.closing.is_none()
             && pending.as_ref().is_some_and(|p| {
@@ -850,7 +914,7 @@ impl App {
                                 u64::from(self.state.settings.sleep_minutes) * 60,
                             ))
             })
-            && native_reclaim_clear(live)
+            && native_reclaim_clear(live, id)
         {
             let p = pending.as_ref().unwrap();
             let discard = p.discard
@@ -863,16 +927,25 @@ impl App {
                     // Queued probes can outlive pressure or a target change.
                     // Sample only after all other release gates pass. The
                     // shared cap also covers concurrently completed probes.
-                    let (mb, load) = metrics::memory(self.env.as_ref().map(|env| &env.raw));
-                    let measured = Pressure::from_usage(&self.state.settings, mb, load);
+                    let settings = &self.state.settings;
+                    let (mb, load) = if settings.memory_mb == 0 {
+                        (0, metrics::system_pressure_percent())
+                    } else {
+                        metrics::memory(self.env.as_ref().map(|env| &env.raw))
+                    };
+                    let measured = Pressure::from_usage(settings, mb, load);
                     self.reclaim.confirm_pressure(measured, p.release)
                 });
             // History and pressure reads can service native callbacks. A new
-            // document or capture request now vetoes the suspension result.
-            if !live.view.may_be_sharing_screen() && p.current(live.hidden, live.shown, tab) {
+            // document, capture request or download now vetoes suspension.
+            if !live.view.capture_blocks_reclaim()
+                && p.current(live.hidden, live.shown, tab)
+                && !downloads::active(id)
+            {
                 tab.sleeping = true;
                 tab.discarded = discard;
                 live.suspended_at = Some(Instant::now());
+                live.suspended_manually = p.interactive();
                 if discard {
                     self.live.remove(&id);
                     self.reclaim.recent_checks.remove(&id);
@@ -890,7 +963,7 @@ impl App {
             media::resume(&live.view.core);
             live.low = false;
         } else if pending.is_some() {
-            set_low(live, false);
+            set_low(live, id, false);
         }
         if let Some(pending) = pending {
             report(

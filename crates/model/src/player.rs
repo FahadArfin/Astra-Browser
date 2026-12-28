@@ -1,6 +1,5 @@
 //! Canonical routes for the locally served, single-iframe player.
 //! Never copy arbitrary external query strings into the document.
-use url::Url;
 
 pub const HOST: &str = "io.github.fahadarfin.astrabrowser";
 pub const ROOT: &str = "https://io.github.fahadarfin.astrabrowser/";
@@ -67,18 +66,15 @@ fn channel(value: &str) -> Option<Target> {
 }
 
 pub fn from_site(address: &str) -> Option<Target> {
-    if address.len() > 8192 {
+    if address.len() > 8192 || address.contains('\\') {
         return None;
     }
-    let url = Url::parse(address).ok()?;
-    if url.scheme() != "https"
-        || url.port().is_some()
-        || !url.username().is_empty()
-        || url.password().is_some()
-    {
+    let url = crate::navigation::web_url(address)?;
+    if url.scheme() != "https" || url.port().is_some() {
         return None;
     }
-    let path = url.path().strip_prefix('/')?.trim_end_matches('/');
+    let path = url.path().strip_prefix('/')?;
+    let path = path.strip_suffix('/').unwrap_or(path);
     match url.host_str()? {
         "www.youtube.com" | "m.youtube.com" | "youtube.com" if path == "watch" => {
             let mut ids = url.query_pairs().filter(|(key, _)| key == "v");
@@ -88,14 +84,13 @@ pub fn from_site(address: &str) -> Option<Target> {
             }
             youtube(&id)
         }
-        "youtu.be" => youtube(path),
-        "www.youtube.com" | "m.youtube.com" | "youtube.com" | "www.youtube-nocookie.com" => {
-            youtube(
-                path.strip_prefix("embed/")
-                    .or_else(|| path.strip_prefix("live/"))
-                    .or_else(|| path.strip_prefix("shorts/"))?,
-            )
-        }
+        "youtu.be" | "www.youtu.be" => youtube(path),
+        "www.youtube.com" | "m.youtube.com" | "youtube.com" => youtube(
+            path.strip_prefix("embed/")
+                .or_else(|| path.strip_prefix("live/"))
+                .or_else(|| path.strip_prefix("shorts/"))?,
+        ),
+        "www.youtube-nocookie.com" => youtube(path.strip_prefix("embed/")?),
         "www.twitch.tv" | "twitch.tv" | "m.twitch.tv" => match path.strip_prefix("videos/") {
             Some(id) => vod(id),
             None => channel(path),

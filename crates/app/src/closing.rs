@@ -339,6 +339,7 @@ impl App {
                         ui::icons::clear(*id);
                         ui::previews::clear(*id);
                     }
+                    self.capture_pending = None;
                     self.live.clear();
                     self.creating.clear();
                     self.eager.clear();

@@ -220,6 +220,7 @@ pub enum Action {
     Translate,
     NewWindow,
     PrivateWindow,
+    CloseWindow,
     Find,
     FindNext,
     FindPrevious,
@@ -321,6 +322,8 @@ pub enum Action {
     WebRust2Mse,
     WebRust2Gecko,
     UnloadTab,
+    WebRust2MseSandboxed,
+    MoveVideoToServo,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

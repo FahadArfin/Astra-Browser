@@ -80,26 +80,42 @@ pub fn clear(core: &ICoreWebView2, cb: impl FnOnce(bool) + 'static) {
     });
 }
 
+pub(super) fn regular_profile(core: &ICoreWebView2) -> Result<ICoreWebView2Profile> {
+    let profile = unsafe { core.cast::<ICoreWebView2_13>()?.Profile()? };
+    let mut private = BOOL::from(true);
+    unsafe { profile.IsInPrivateModeEnabled(&mut private)? };
+    if private.as_bool() {
+        return Err(E_ACCESSDENIED.into());
+    }
+    // Astra gives each regular profile its own verified WebView2 data folder.
+    // Within that folder only the designated regular runtime profile is eligible.
+    let name =
+        unsafe { crate::read_page_text(|out| profile.ProfileName(out), String::from_utf16_lossy)? };
+    if name != crate::REGULAR_PROFILE_NAME {
+        return Err(E_ACCESSDENIED.into());
+    }
+    Ok(profile)
+}
+
+/// Change and verify WebView2's profile-wide Save/Update Password preference.
+pub fn set_password_saving(core: &ICoreWebView2, enabled: bool) -> Result<()> {
+    let profile = regular_profile(core)?.cast::<ICoreWebView2Profile6>()?;
+    let mut actual = BOOL::from(!enabled);
+    unsafe {
+        profile.SetIsPasswordAutosaveEnabled(enabled)?;
+        profile.IsPasswordAutosaveEnabled(&mut actual)?;
+    }
+    if actual.as_bool() != enabled {
+        return Err(E_ACCESSDENIED.into());
+    }
+    Ok(())
+}
+
 /// Ask WebView2 to remove its saved passwords from the supplied regular profile.
 /// The only result is whether WebView2 reported success.
 pub fn clear_saved_passwords(core: &ICoreWebView2, cb: impl FnOnce(bool) + 'static) {
     change(cb, |done| {
-        let profile = unsafe { core.cast::<ICoreWebView2_13>()?.Profile()? };
-        let mut private = BOOL::from(true);
-        unsafe { profile.IsInPrivateModeEnabled(&mut private)? };
-        if private.as_bool() {
-            return Err(E_ACCESSDENIED.into());
-        }
-        // Astra profiles use separate, verified WebView2 data directories. In
-        // the supplied environment only the regular controller's runtime store
-        // is eligible, even if another named profile is also regular.
-        let name = unsafe {
-            crate::read_page_text(|out| profile.ProfileName(out), String::from_utf16_lossy)?
-        };
-        if name != crate::REGULAR_PROFILE_NAME {
-            return Err(E_ACCESSDENIED.into());
-        }
-        let profile = profile.cast::<ICoreWebView2Profile2>()?;
+        let profile = regular_profile(core)?.cast::<ICoreWebView2Profile2>()?;
         let handler = ClearBrowsingDataCompletedHandler::create(done);
         unsafe {
             profile.ClearBrowsingData(COREWEBVIEW2_BROWSING_DATA_KINDS_PASSWORD_AUTOSAVE, &handler)

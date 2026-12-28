@@ -4,9 +4,10 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem::size_of;
 use std::ptr::{null, null_mut};
+use std::rc::Rc;
 use ui::dialog;
 use url::{Host, Url};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::Dialogs::{
     ChooseColorW, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW,
@@ -16,6 +17,7 @@ use windows_sys::Win32::UI::Controls::{
     EM_LIMITTEXT, EM_SCROLLCARET, EM_SETSEL, ICC_TAB_CLASSES, INITCOMMONCONTROLSEX, NMHDR,
     TCIF_TEXT, TCITEMW, TCM_GETCURSEL, TCM_INSERTITEMW, TCM_SETCURSEL, TCN_SELCHANGE,
 };
+use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 pub const PRIVACY_NOTICE: &str = "Astra has no usage analytics or crash upload service.\n\n\
@@ -26,6 +28,10 @@ pub const PRIVACY_NOTICE: &str = "Astra has no usage analytics or crash upload s
     It sends information about the sites and downloads it checks to Microsoft.\n\n\
     https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/data-privacy\n\
     https://privacy.microsoft.com/privacystatement";
+
+const BASE_WIDTH: u16 = 370;
+const BASE_HEIGHT: u16 = 260;
+const RESIZE_AFTER_DPI: u32 = WM_APP + 1;
 
 const TABS: u16 = 100;
 const THEME: u16 = 110;
@@ -126,13 +132,35 @@ impl Page {
     ];
 }
 
+#[derive(Clone, Copy)]
+enum Resize {
+    Fixed,
+    Wider,
+    Larger,
+    Bottom,
+    BottomRight,
+}
+
+struct Placement {
+    page: Option<Page>,
+    id: u16,
+    bounds: [u16; 4],
+    resize: Resize,
+}
+
+impl Placement {
+    fn on_resize(&mut self, resize: Resize) {
+        self.resize = resize;
+    }
+}
+
 /// Standard in-memory Win32 dialog. Words document the resource encoding and
 /// the finished buffer is repacked to preserve DWORD alignment for User32.
 struct Template {
     words: Vec<u16>,
     count: u16,
     page: Option<Page>,
-    controls: Vec<(Page, u16)>,
+    controls: Vec<Placement>,
 }
 
 impl Template {
@@ -147,12 +175,15 @@ impl Template {
             WS_POPUP
                 | WS_CAPTION
                 | WS_SYSMENU
+                | WS_THICKFRAME
                 | DS_MODALFRAME as u32
                 | DS_CENTER as u32
                 | DS_SETFONT as u32,
         );
         template.dword(0);
-        template.words.extend([0, 0, 0, 370, 260, 0, 0]);
+        template
+            .words
+            .extend([0, 0, 0, BASE_WIDTH, BASE_HEIGHT, 0, 0]);
         template.string("Astra Browser Settings");
         template.words.push(9);
         template.string("Segoe UI");
@@ -168,17 +199,19 @@ impl Template {
         self.words.push(0);
     }
 
-    fn control(&mut self, id: u16, class: u16, title: &str, bounds: [u16; 4], style: u32) {
+    fn control(
+        &mut self,
+        id: u16,
+        class: u16,
+        title: &str,
+        bounds: [u16; 4],
+        style: u32,
+    ) -> &mut Placement {
         self.count += 1;
         if !self.words.len().is_multiple_of(2) {
             self.words.push(0);
         }
-        let visible = if let Some(page) = self.page {
-            self.controls.push((page, id));
-            0
-        } else {
-            WS_VISIBLE
-        };
+        let visible = if self.page.is_none() { WS_VISIBLE } else { 0 };
         self.dword(WS_CHILD | visible | style);
         self.dword(0);
         self.words.extend(bounds);
@@ -190,18 +223,25 @@ impl Template {
         }
         self.string(title);
         self.words.push(0);
+        self.controls.push(Placement {
+            page: self.page,
+            id,
+            bounds,
+            resize: Resize::Fixed,
+        });
+        self.controls.last_mut().unwrap()
     }
 
-    fn label(&mut self, title: &str, bounds: [u16; 4]) {
-        self.control(200 + self.count, STATIC, title, bounds, 0);
+    fn label(&mut self, title: &str, bounds: [u16; 4]) -> &mut Placement {
+        self.control(200 + self.count, STATIC, title, bounds, 0)
     }
 
-    fn button(&mut self, id: u16, title: &str, bounds: [u16; 4]) {
-        self.control(id, BUTTON, title, bounds, WS_TABSTOP);
+    fn button(&mut self, id: u16, title: &str, bounds: [u16; 4]) -> &mut Placement {
+        self.control(id, BUTTON, title, bounds, WS_TABSTOP)
     }
 
-    fn checkbox(&mut self, id: u16, title: &str, y: u16) {
-        self.control(id, BUTTON, title, [23, y, 320, 12], CHECK);
+    fn checkbox(&mut self, id: u16, title: &str, y: u16) -> &mut Placement {
+        self.control(id, BUTTON, title, [23, y, 320, 12], CHECK)
     }
 
     fn template(&mut self) -> Vec<u32> {
@@ -215,7 +255,8 @@ impl Template {
 
 fn layout() -> Template {
     let mut form = Template::new();
-    form.control(TABS, 0, "", [8, 8, 354, 222], GROUP);
+    form.control(TABS, 0, "", [8, 8, 354, 222], GROUP)
+        .on_resize(Resize::Larger);
 
     form.page = Some(Page::Appearance);
     form.label("Browser &theme", [23, 40, 107, 11]);
@@ -239,7 +280,8 @@ fn layout() -> Template {
     form.page = Some(Page::Startup);
     form.checkbox(RESTORE, "Restore previous windows and tabs on startup", 39);
     form.label("&Home page", [23, 62, 316, 10]);
-    form.control(HOME, EDIT, "", [23, 75, 324, 15], ENTRY);
+    form.control(HOME, EDIT, "", [23, 75, 324, 15], ENTRY)
+        .on_resize(Resize::Wider);
     form.label(
         "Leave the address blank to use the browser start page.",
         [23, 94, 324, 18],
@@ -269,11 +311,13 @@ fn layout() -> Template {
         "",
         [23, 116, 324, 50],
         GROUP | WS_BORDER | WS_VSCROLL | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32,
-    );
+    )
+    .on_resize(Resize::Larger);
     form.label(
         "Enter one hostname or web address per line. Subdomains are included.",
         [23, 170, 324, 21],
-    );
+    )
+    .on_resize(Resize::Bottom);
 
     form.page = Some(Page::Privacy);
     form.label("&Tracking prevention", [23, 40, 115, 11]);
@@ -318,9 +362,12 @@ fn layout() -> Template {
         "",
         [23, 51, 324, 115],
         GROUP | WS_BORDER | WS_VSCROLL | (LBS_NOTIFY | LBS_NOINTEGRALHEIGHT) as u32,
-    );
-    form.button(REBIND, "Change shortcut…", [23, 172, 88, 18]);
-    form.button(DEFAULT_BINDING, "Restore default", [119, 172, 79, 18]);
+    )
+    .on_resize(Resize::Larger);
+    form.button(REBIND, "Change shortcut…", [23, 172, 88, 18])
+        .on_resize(Resize::Bottom);
+    form.button(DEFAULT_BINDING, "Restore default", [119, 172, 79, 18])
+        .on_resize(Resize::Bottom);
 
     form.page = Some(Page::Filters);
     form.label("&Blocked hosts", [23, 38, 324, 11]);
@@ -330,15 +377,18 @@ fn layout() -> Template {
         "",
         [23, 51, 324, 88],
         GROUP | WS_BORDER | WS_VSCROLL | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32,
-    );
+    )
+    .on_resize(Resize::Larger);
     form.label(
         "Enter up to 8,192 hostnames or IP addresses, one per line. Use hosts such as example.com or [::1]. Omit schemes, ports, paths and wildcards.",
         [23, 144, 324, 24],
-    );
+    )
+    .on_resize(Resize::Bottom);
     form.label(
         "Domains include subdomains. IP addresses match exactly. Filters block page resources such as scripts and images. Navigation still works. Clear the list to turn off custom rules.",
         [23, 171, 324, 29],
-    );
+    )
+    .on_resize(Resize::Bottom);
 
     // Append the controls so the existing generated label IDs stay stable.
     form.page = Some(Page::Startup);
@@ -354,12 +404,14 @@ fn layout() -> Template {
     form.label("25% to 500%", [210, 177, 135, 11]);
 
     form.page = Some(Page::Performance);
-    form.checkbox(TAB_PREVIEWS, "Show tab previews", 193);
+    form.checkbox(TAB_PREVIEWS, "Show tab previews", 193)
+        .on_resize(Resize::Bottom);
     form.checkbox(
         RELEASE_SLEEPERS,
         "Release sleeping tabs under sustained memory pressure",
         210,
-    );
+    )
+    .on_resize(Resize::Bottom);
 
     form.page = Some(Page::Appearance);
     form.label("&Website appearance", [23, 196, 107, 11]);
@@ -374,8 +426,10 @@ fn layout() -> Template {
         IMPORT_FILTER_LIST,
         "Import &filter list…",
         [23, 203, 103, 18],
-    );
-    form.label("Simple ABP and uBlock domain rules", [134, 207, 213, 13]);
+    )
+    .on_resize(Resize::Bottom);
+    form.label("Simple ABP and uBlock domain rules", [134, 207, 213, 13])
+        .on_resize(Resize::Bottom);
 
     form.page = Some(Page::Privacy);
     form.control(
@@ -396,7 +450,8 @@ fn layout() -> Template {
         "",
         [23, 181, 324, 42],
         GROUP | WS_BORDER | WS_VSCROLL | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32,
-    );
+    )
+    .on_resize(Resize::Larger);
 
     form.page = None;
     form.control(
@@ -405,14 +460,16 @@ fn layout() -> Template {
         "Save",
         [246, 237, 53, 16],
         GROUP | BS_DEFPUSHBUTTON as u32,
-    );
-    form.button(IDCANCEL as u16, "Cancel", [307, 237, 55, 16]);
+    )
+    .on_resize(Resize::BottomRight);
+    form.button(IDCANCEL as u16, "Cancel", [307, 237, 55, 16])
+        .on_resize(Resize::BottomRight);
     form
 }
 
 struct Editor {
     settings: Settings,
-    controls: Vec<(Page, u16)>,
+    controls: Rc<[Placement]>,
     initial_extensions: bool,
     custom_colors: [u32; 16],
     follow_up: Option<Action>,
@@ -471,12 +528,14 @@ unsafe fn focus_control(hwnd: HWND, id: u16) {
     );
 }
 
-unsafe fn show_page(hwnd: HWND, controls: &[(Page, u16)], page: Page, focus: Option<u16>) {
-    for &(section, id) in controls {
-        ShowWindow(
-            GetDlgItem(hwnd, i32::from(id)),
-            if section == page { SW_SHOWNA } else { SW_HIDE },
-        );
+unsafe fn show_page(hwnd: HWND, controls: &[Placement], page: Page, focus: Option<u16>) {
+    for control in controls {
+        if let Some(section) = control.page {
+            ShowWindow(
+                GetDlgItem(hwnd, i32::from(control.id)),
+                if section == page { SW_SHOWNA } else { SW_HIDE },
+            );
+        }
     }
     if let Some(id) = focus {
         let index = Page::TABS
@@ -485,6 +544,81 @@ unsafe fn show_page(hwnd: HWND, controls: &[(Page, u16)], page: Page, focus: Opt
             .unwrap_or(0);
         send(hwnd, TABS, TCM_SETCURSEL, index, 0);
         focus_control(hwnd, id);
+    }
+}
+
+unsafe fn base_client_rect(hwnd: HWND) -> Option<RECT> {
+    let mut rect = RECT {
+        right: i32::from(BASE_WIDTH),
+        bottom: i32::from(BASE_HEIGHT),
+        ..Default::default()
+    };
+    (MapDialogRect(hwnd, &mut rect) != 0).then_some(rect)
+}
+
+unsafe fn set_minimum_size(hwnd: HWND, info: &mut MINMAXINFO) -> bool {
+    let Some(mut rect) = base_client_rect(hwnd) else {
+        return false;
+    };
+    let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+    let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+    if AdjustWindowRectExForDpi(&mut rect, style, 0, ex_style, GetDpiForWindow(hwnd)) == 0 {
+        return false;
+    }
+    info.ptMinTrackSize.x = info.ptMinTrackSize.x.max(rect.right - rect.left);
+    info.ptMinTrackSize.y = info.ptMinTrackSize.y.max(rect.bottom - rect.top);
+    true
+}
+
+unsafe fn resize_controls(hwnd: HWND, controls: &[Placement]) {
+    let Some(base) = base_client_rect(hwnd) else {
+        return;
+    };
+    let mut client = RECT::default();
+    if GetClientRect(hwnd, &mut client) == 0 {
+        return;
+    }
+    let extra_width = (client.right - base.right).max(0);
+    let extra_height = (client.bottom - base.bottom).max(0);
+    let mut batch = BeginDeferWindowPos(controls.len() as i32);
+    for control in controls {
+        if batch.is_null() {
+            return;
+        }
+        let (move_x, move_y, grow_width, grow_height) = match control.resize {
+            Resize::Fixed => continue,
+            Resize::Wider => (0, 0, extra_width, 0),
+            Resize::Larger => (0, 0, extra_width, extra_height),
+            Resize::Bottom => (0, extra_height, 0, 0),
+            Resize::BottomRight => (extra_width, extra_height, 0, 0),
+        };
+        let [x, y, width, height] = control.bounds.map(i32::from);
+        // Map position and size independently, like the dialog template does.
+        let mut rect = RECT {
+            left: x,
+            top: y,
+            right: width,
+            bottom: height,
+        };
+        if MapDialogRect(hwnd, &mut rect) == 0 {
+            continue;
+        }
+        let child = GetDlgItem(hwnd, i32::from(control.id));
+        if !child.is_null() {
+            batch = DeferWindowPos(
+                batch,
+                child,
+                null_mut(),
+                rect.left + move_x,
+                rect.top + move_y,
+                rect.right + grow_width,
+                rect.bottom + grow_height,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+        }
+    }
+    if !batch.is_null() {
+        EndDeferWindowPos(batch);
     }
 }
 
@@ -781,7 +915,12 @@ unsafe fn refresh_shortcuts(hwnd: HWND, settings: &Settings, selected: usize) {
     send(hwnd, COMMANDS, LB_RESETCONTENT, 0, 0);
     for (id, label) in shortcuts::choices() {
         let binding = shortcuts::effective(id, settings).unwrap_or_default();
-        let row = wide(&format!("{label}  ·  {binding}"));
+        let address_note = if shortcuts::uses_alt_numpad_input(&binding) {
+            "  ·  Alt+numpad reserved in address bar"
+        } else {
+            ""
+        };
+        let row = wide(&format!("{label}  ·  {binding}{address_note}"));
         send(hwnd, COMMANDS, LB_ADDSTRING, 0, row.as_ptr() as LPARAM);
     }
     send(hwnd, COMMANDS, LB_SETCURSEL, selected, 0);
@@ -1044,6 +1183,22 @@ unsafe extern "system" fn dialog_proc(
         return 0;
     };
     match msg {
+        WM_GETMINMAXINFO if lparam != 0 => {
+            return set_minimum_size(hwnd, &mut *(lparam as *mut MINMAXINFO)) as isize;
+        }
+        WM_SIZE if wparam != SIZE_MINIMIZED as WPARAM => {
+            let controls = Rc::clone(&state.borrow().controls);
+            resize_controls(hwnd, &controls);
+        }
+        WM_DPICHANGED => {
+            // Apply the anchors after the per-monitor-aware dialog manager has scaled its children.
+            PostMessageW(hwnd, RESIZE_AFTER_DPI, 0, 0);
+        }
+        RESIZE_AFTER_DPI => {
+            let controls = Rc::clone(&state.borrow().controls);
+            resize_controls(hwnd, &controls);
+            return 1;
+        }
         WM_NOTIFY => {
             let Some(notification) = (lparam as *const NMHDR).as_ref() else {
                 return 0;
@@ -1105,7 +1260,7 @@ pub fn edit(hwnd: HWND, settings: &mut Settings) -> Option<Action> {
     let words = template.template();
     let state = RefCell::new(Editor {
         settings: settings.clone(),
-        controls: template.controls,
+        controls: template.controls.into(),
         initial_extensions: settings.extensions,
         custom_colors: [0x00ff_ffff; 16],
         follow_up: None,

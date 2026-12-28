@@ -2,6 +2,27 @@
 
 Astra uses a native Rust window and WebView2 Evergreen for web content. An empty start page can avoid launching a renderer. Opening a site starts a [browser process group](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/process-model) with a browser broker, renderer processes, GPU services and utility processes. Site isolation can put frames from one page in different processes. One tab does not imply one renderer.
 
+## Astra 0.1.19 and WebRust2 MSE 0.1.8
+
+For the lowest overhead when opening a public video in Astra, start with a blank tab, press **Ctrl+Shift+F9** and enter the link. This path starts Servo directly. The separate-window command keeps a loaded browser page in memory until you unload or close it. The optional **Move video to WebRust2 and unload tab** command combines both steps after confirmation and a foreground player check. Keep it open if you need its chat or other controls. One isolated check saw all six WebView2 subprocesses exit after unloading the sole source page while the Servo player continued running.
+
+### Short playback samples on a Radeon RX 9070 XT
+
+These are medians over the measured playback window for the standalone player tree. Each row represents one short run. The Astra user interface and any other browser windows are outside these figures.
+
+| Public player | Stream | Private resident RAM | Private commit | Dedicated GPU | Shared GPU | Dropped frames |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| YouTube | 720p AV1 | 177.3 MiB | 475.2 MiB | 273.5 MiB | 6.8 MiB | 0 |
+| Twitch | 1080p H.264 | 297.2 MiB | 557.3 MiB | 247.5 MiB | 13.8 MiB | 0 |
+
+The hardware decoder placed video frames in D3D11 surfaces. ANGLE sampled the converter's GPU textures directly. The player counted 188 texture releases for YouTube and 375 for Twitch, with no observed CPU video readbacks, producer copies, ANGLE copies or fallback transfers. A matched YouTube control using a GPU copy recorded 183 producer copies and 171.4 MiB resident. These short sessions demonstrate fewer copies. They do not establish a reduction in system RAM from sharing alone.
+
+Windows still keeps the site's JavaScript, DOM, network requests, media metadata, audio state and native libraries in system memory. Private commit measures a separate allocation obligation. Adding it to the resident figure would count some memory twice. Shared GPU memory also uses system RAM and can overlap other counters. AV1 hardware decode handles the compressed video. AV1 encoding has no role in viewing that stream.
+
+Eligible media responses can bypass the extra replay copy. In these two sessions the peak input retained by the instrumented Rust MediaSource queue stayed below 0.7 MiB. That counter excludes other queues and the rest of the application. The next optimization target is live page and JavaScript memory. The optional player keeps D3D11 enabled and has no fixed VRAM target.
+
+The [matching experimental release](https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.8) was built from `7f9142a7cdddae5a81abd51fda0a2bf9d17e37dd`. These measurements used the compact media cache, startup garbage collection and direct converter sharing. Actual memory varies with the site's current player, ad state, codec and resolution.
+
 ## Astra 0.1.18 and WebRust2 MSE
 
 The [matching optional player](https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.5) opens the official public YouTube or Twitch player without a Chromium tab. Follow the [setup instructions](../README.md#play-a-public-stream-without-webview2). Type the public link, press **Ctrl+Shift+F9** before Enter and review the destination. The player has no browser sandbox. Avoid sign-ins and sensitive URLs.

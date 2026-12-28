@@ -1059,14 +1059,12 @@ impl<'a> Canvas<'a> {
             right -= d(24);
         }
         let dormancy = TabDormancy::of(tab);
-        let dormancy_ink = if highlighted { fg } else { p.ink };
-        let lifecycle_status = tab.loading || tab.discarded || tab.sleeping;
+        let cue_ink = if highlighted { fg } else { p.ink };
+        let attention = tab.failed || tab.loading || dormancy.is_some();
         let status = if tab.failed {
             "\u{e7ba}"
         } else if tab.loading {
             "\u{e895}"
-        } else if tab.pinned {
-            "\u{e718}"
         } else if tab.url.is_empty() {
             "\u{e80f}"
         } else {
@@ -1087,39 +1085,52 @@ impl<'a> Canvas<'a> {
             } else {
                 0xB93620
             }
-        } else if active || tab.loading {
+        } else if tab.loading || tab.pinned {
+            cue_ink
+        } else if active {
             p.accent
         } else {
             fg
         };
-        let show_site_icon = !tab.failed && !lifecycle_status;
         let icon = |bounds| {
-            show_site_icon
+            !attention
                 && overlaps(bounds, self.dirty)
                 && !tab.url.is_empty()
                 && unsafe { icons::draw(self.dc, tab.id, bounds, d(16), bg) }
         };
         if compact {
-            let show_pin = if let Some(state) = dormancy {
-                self.dormancy_mark(r, state, dormancy_ink, bg);
-                r.right - r.left >= d(36)
-            } else if lifecycle_status {
-                self.glyph(r, status, status_color, false);
-                false
+            let width = r.right - r.left;
+            let show_pin = tab.pinned && width >= d(28);
+            let audio_badge = audio.filter(|_| attention && width >= d(36));
+            let mut primary = r;
+            if let Some(audio) = audio_badge {
+                primary.right -= d(15);
+                self.glyph(
+                    rect(primary.right, r.top + d(4), r.right, r.bottom),
+                    audio,
+                    cue_ink,
+                    true,
+                );
+            }
+            if let Some(state) = dormancy {
+                self.dormancy_mark(primary, state, cue_ink, bg);
+            } else if attention {
+                self.glyph(primary, status, status_color, false);
             } else if let Some(audio) = audio {
-                self.glyph(r, audio, status_color, false);
-                false
-            } else if icon(r) || (show_site_icon && self.site_initial(r, tab, fg)) {
-                true
-            } else {
-                self.glyph(r, status, status_color, false);
-                false
-            };
-            if tab.pinned && show_pin {
+                self.glyph(primary, audio, cue_ink, false);
+            } else if !icon(primary) && !self.site_initial(primary, tab, fg) {
+                let symbol = if tab.pinned && !show_pin {
+                    "\u{e718}"
+                } else {
+                    status
+                };
+                self.glyph(primary, symbol, status_color, false);
+            }
+            if show_pin {
                 self.rounded(
                     rect(r.right - d(8), r.top + d(3), r.right - d(3), r.top + d(8)),
                     3,
-                    status_color,
+                    cue_ink,
                 );
             }
             return;
@@ -1128,33 +1139,23 @@ impl<'a> Canvas<'a> {
             self.glyph(
                 rect(right - d(20), r.top, right, r.bottom),
                 audio,
-                status_color,
+                cue_ink,
                 true,
             );
             right -= d(20);
         }
+        let available = right - left;
         if dormancy.is_some()
-            || right - left >= d(54)
-            || (lifecycle_status && right - left >= d(28))
+            || available >= d(54)
+            || ((attention || tab.pinned) && available >= d(28))
         {
             let bounds = rect(left, r.top, (left + d(24)).min(right), r.bottom);
             if let Some(state) = dormancy {
-                self.dormancy_mark(bounds, state, dormancy_ink, bg);
-                if tab.pinned {
-                    self.rounded(
-                        rect(
-                            bounds.right - d(4),
-                            r.top + d(3),
-                            bounds.right,
-                            r.top + d(7),
-                        ),
-                        2,
-                        dormancy_ink,
-                    );
-                }
+                self.dormancy_mark(bounds, state, cue_ink, bg);
             } else if !icon(bounds) {
                 self.glyph(bounds, status, status_color, false);
-            } else if tab.pinned {
+            }
+            if tab.pinned {
                 self.rounded(
                     rect(
                         bounds.right - d(5),
@@ -1163,7 +1164,7 @@ impl<'a> Canvas<'a> {
                         r.top + d(8),
                     ),
                     3,
-                    status_color,
+                    cue_ink,
                 );
             }
             left += d(28);
@@ -1174,7 +1175,7 @@ impl<'a> Canvas<'a> {
                     rect(label_left, r.top, right, r.bottom),
                     state.label(),
                     Face::Small,
-                    dormancy_ink,
+                    cue_ink,
                     false,
                 );
                 right = label_left - d(6);
@@ -1289,7 +1290,8 @@ impl<'a> Canvas<'a> {
             }
             Action::Close(id) => {
                 mini = true;
-                let rest = if p.high && id == w.active {
+                let highlighted = id == w.active || state.hover == Some(Action::Select(id));
+                let rest = if p.high && highlighted {
                     p.hover_text
                 } else {
                     p.sub

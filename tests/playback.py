@@ -119,15 +119,18 @@ def ffmpeg_path():
     return next(packages.glob("Gyan.FFmpeg_*/ffmpeg-*/bin/ffmpeg.exe"), None)
 
 
-def generate(ffmpeg, height, folder, mode, *, width=None):
+def generate(ffmpeg, height, folder, mode, *, width=None, bt709_limited=False):
     target = folder / f"{height}.mp4"
     width = height * 16 // 9 if width is None else width
     source = f"testsrc2=s={width}x{height}:r=60:d=16"
     audio = (["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo:d=16", "-c:a", "aac"]
              if mode.startswith("click-aac") else ["-an"])
+    color = ["-color_primaries", "bt709", "-color_trc", "bt709",
+             "-colorspace", "bt709", "-color_range", "tv",
+             "-chroma_sample_location", "left"] if bt709_limited else []
     args = ["-hide_banner", "-loglevel", "error", "-nostdin", "-f", "lavfi", "-i", source,
             *audio, "-c:v", "libx264", "-threads", "4", "-preset", "ultrafast", "-crf", "26",
-            "-g", "60", "-pix_fmt", "yuv420p", "-movflags", "+faststart"]
+            "-g", "60", "-pix_fmt", "yuv420p", *color, "-movflags", "+faststart"]
     subprocess.run([ffmpeg, *args, target], check=True, timeout=180)
     return target, {"sha256": digest(target), "bytes": target.stat().st_size, "ffmpeg_args": args}
 

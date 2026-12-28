@@ -1,4 +1,4 @@
-((id, page, current, timings, undo, automatic = false, toStart = false) => {
+((id, page, current, timings, undo, automatic = false, toStart = false, expectedDocument) => {
     const allowed = ['https://youtube.com', 'https://www.youtube.com'];
     const lightweight = page === 'lightweight';
     // The native frame dispatcher verifies the exact embed URL and its Astra
@@ -14,6 +14,14 @@
     } else if (location.pathname !== `/${lightweight ? 'embed' : page}/${id}`) {
         return { result: 'page_changed' };
     }
+    // Keep the document stamp in native panel state. A null stamp requests
+    // a read-only probe before the first seek. Existing standalone callers
+    // can omit the final argument.
+    if (expectedDocument !== undefined) {
+        const timeOrigin = window.performance.timeOrigin.toString();
+        if (expectedDocument === null) return timeOrigin;
+        if (timeOrigin !== expectedDocument) return { result: 'page_changed' };
+    }
     const shorts = page === 'shorts';
     const activeShorts = shorts ? document.querySelectorAll('ytd-reel-video-renderer[is-active]') : null;
     if (shorts && activeShorts.length !== 1) return { result: 'unavailable' };
@@ -28,7 +36,8 @@
     const playerId = player.getVideoData?.()?.video_id;
     const containerId = container?.getAttribute('video-id');
     if ((playerId && playerId !== id) || (containerId && containerId !== id)) {
-        return { result: 'page_changed' };
+        // The route can update before YouTube replaces the previous player.
+        return { result: 'unavailable' };
     }
     if (!playerId) return { result: 'unavailable' };
     if (automatic && (video.paused || video.seeking || video.ended)) {

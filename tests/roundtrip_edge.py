@@ -90,71 +90,58 @@ def verify_hosted_profile(profile):
 
 
 def open_native_tab(worker, window_id, index, timeout_ms):
-    """Try the stock new-tab page and restore the selected fixture tab."""
-    return worker.evaluate(
-        """async ({windowId, index, timeout}) => {
-            const original = await chrome.tabs.query({});
-            const selected = original.find(tab => tab.windowId === windowId && tab.active);
-            if (!selected) throw new Error('The native Edge new-tab fixture has no selected tab');
-            // Give Edge an active tab while its internal navigation commits.
-            let probe;
-            try {
-                probe = await chrome.tabs.create({windowId, index, active: true});
-            } catch (error) {
-                // A rejected create can only be omitted if the fixture still has the same tabs.
-                const remaining = await chrome.tabs.query({});
-                if (remaining.length !== original.length ||
-                    remaining.some(tab => !original.some(previous => previous.id === tab.id))) {
-                    throw error;
-                }
-                await chrome.tabs.update(selected.id, {active: true});
-                return {status: 'creation_rejected'};
-            }
-            const id = probe?.id;
-            if (!Number.isInteger(id) || original.some(tab => tab.id === id)) {
-                throw new Error('The Edge native probe did not return a new tab ID');
-            }
-            const findProbe = async () => (await chrome.tabs.query({})).find(tab => tab.id === id);
-            const classify = (tab, active) => {
-                if (!tab) return 'closed';
-                if (tab.windowId !== windowId || tab.index !== index || tab.active !== active ||
-                    tab.pinned || tab.groupId !== -1) return 'different_layout';
-                if (tab.url === 'edge://newtab' || tab.url === 'edge://newtab/') return 'observed';
-                if (!tab.url || tab.url === 'about:blank') return 'not_committed';
-                return /^(edge|chrome):/.test(tab.url) ? 'different_internal_address' : 'different_address';
-            };
-            let keepTab = false;
-            try {
-                const deadline = performance.now() + timeout;
-                let status;
-                do {
-                    status = classify(await findProbe(), true);
-                    if (status === 'observed' || status === 'closed') break;
-                    await new Promise(resolve => setTimeout(resolve, 50));
-                } while (performance.now() < deadline);
-                if (status !== 'observed') return {status};
+    """Try the stock New Tab page in the dedicated diagnostic workspace."""
+    from playwright.sync_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
 
-                await chrome.tabs.update(selected.id, {active: true});
-                const tab = await findProbe();
-                status = classify(tab, false);
-                if (status !== 'observed') return {status};
-                keepTab = true;
-                return {status, address: tab.url, tab_id: id};
-            } finally {
-                if (!keepTab) {
-                    try {
-                        if (await findProbe()) {
-                            try {
-                                await chrome.tabs.remove(id);
-                            } catch (error) {
-                                if (await findProbe()) throw error;
-                            }
-                        }
-                    } finally {
-                        await chrome.tabs.update(selected.id, {active: true});
+    try:
+        return worker.evaluate(
+            """async ({windowId, index, timeout}) => {
+                const classify = (tab, active) => {
+                    if (!tab) return 'closed';
+                    if (tab.windowId !== windowId || tab.index !== index || tab.active !== active ||
+                        tab.pinned || tab.groupId !== -1) return 'different_layout';
+                    if (tab.url === 'edge://newtab' || tab.url === 'edge://newtab/') return 'observed';
+                    if (!tab.url || tab.url === 'about:blank') return 'not_committed';
+                    return /^(edge|chrome):/.test(tab.url) ? 'different_internal_address' : 'different_address';
+                };
+                let phase = 'query_tabs_failed';
+                try {
+                    const original = await chrome.tabs.query({windowId});
+                    const selected = original.find(tab => tab.active);
+                    if (!selected) return {status: 'no_active_fixture_tab'};
+                    phase = 'create_tab_failed';
+                    const tab = await chrome.tabs.create({windowId, index, active: true});
+                    const id = tab?.id;
+                    if (!Number.isInteger(id) || original.some(previous => previous.id === id)) {
+                        return {status: 'invalid_probe_tab_id'};
                     }
+                    const findProbe = async () => (await chrome.tabs.query({})).find(tab => tab.id === id);
+                    phase = 'read_probe_failed';
+                    const deadline = performance.now() + timeout;
+                    let status;
+                    do {
+                        status = classify(await findProbe(), true);
+                        if (status === 'observed' || status === 'closed') break;
+                        await new Promise(resolve => setTimeout(resolve, 50));
+                    } while (performance.now() < deadline);
+                    if (status !== 'observed') return {status};
+
+                    phase = 'restore_selection_failed';
+                    await chrome.tabs.update(selected.id, {active: true});
+                    phase = 'read_retained_tab_failed';
+                    const retained = await findProbe();
+                    status = classify(retained, false);
+                    if (status !== 'observed') return {status};
+                    return {status, address: retained.url, tab_id: id};
+                } catch {
+                    // A diagnostic failure closes this entire disposable browser context.
+                    return {status: phase};
                 }
-            }
-        }""",
-        {"windowId": window_id, "index": index, "timeout": min(timeout_ms, 4_000)},
-    )
+            }""",
+            {"windowId": window_id, "index": index, "timeout": min(timeout_ms, 4_000)},
+        )
+    except PlaywrightTimeoutError:
+        return {"status": "evaluation_timeout"}
+    except PlaywrightError as error:
+        status = "target_closed" if type(error).__name__ == "TargetClosedError" else "evaluation_failed"
+        return {"status": status}

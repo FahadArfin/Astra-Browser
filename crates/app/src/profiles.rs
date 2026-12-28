@@ -9,6 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const ROOT_MARKER: &str = ".astra-data-v1";
 const PROFILE_MARKER: &str = ".astra-profile-v1";
+const PASSWORD_SAVING_MARKER: &str = ".astra-webview2-password-saving-v1";
 const ENGINE: &str = "WebView2";
 
 #[derive(Clone, Debug)]
@@ -358,6 +359,42 @@ pub fn open(root: Option<PathBuf>, name: &str, private: bool) -> Result<Profile,
 }
 
 impl Profile {
+    fn owns_password_saving_preference(&self) -> bool {
+        // The profile may have moved since it was opened. Refuse to follow
+        // redirected directories when reading or changing consent.
+        !self.private && self.dir.ancestors().skip(1).all(directory) && owned_profile(&self.dir)
+    }
+
+    // Keep consent outside session backups and browser imports. The marker
+    // carries no credential data, and private sessions do not consult it.
+    pub(super) fn password_saving(&self) -> bool {
+        self.owns_password_saving_preference() && marked(&self.dir, PASSWORD_SAVING_MARKER)
+    }
+
+    pub(super) fn set_password_saving(&self, enabled: bool) -> Result<(), String> {
+        if !self.owns_password_saving_preference() {
+            return Err("Password saving requires a regular Astra profile.".into());
+        }
+        let path = self.dir.join(PASSWORD_SAVING_MARKER);
+        match path.symlink_metadata() {
+            Ok(metadata) if metadata.is_file() && !redirected(&metadata) && metadata.len() == 0 => {
+                if !enabled {
+                    fs::remove_file(path).map_err(io_error)?;
+                }
+            }
+            Ok(_) => {
+                return Err("Astra could not verify the password saving preference file.".into())
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                if enabled {
+                    File::create_new(path).map_err(io_error)?;
+                }
+            }
+            Err(error) => return Err(io_error(error)),
+        }
+        Ok(())
+    }
+
     pub fn list(&self) -> Vec<String> {
         let base = self.root.join("profiles");
         if !directory(&base) {
@@ -548,6 +585,25 @@ mod tests {
         );
         assert_eq!(profile.list(), ["Default", "Import"]);
         assert_eq!(profiles.read_dir().unwrap().count(), 2);
+    }
+
+    #[test]
+    fn password_saving_consent_stays_with_its_regular_profile() {
+        let temp = Scratch::new();
+        let regular = open(Some(temp.0.clone()), "Default", false).unwrap();
+        let other = open(Some(temp.0.clone()), "Other", false).unwrap();
+        let private = open(Some(temp.0.clone()), "Default", true).unwrap();
+
+        assert!(!regular.password_saving());
+        regular.set_password_saving(true).unwrap();
+        let reopened = open(Some(temp.0.clone()), "Default", false).unwrap();
+        assert!(reopened.password_saving());
+        assert!(!other.password_saving());
+        assert!(!private.password_saving());
+        assert!(private.set_password_saving(true).is_err());
+
+        reopened.set_password_saving(false).unwrap();
+        assert!(!regular.password_saving());
     }
 
     #[test]

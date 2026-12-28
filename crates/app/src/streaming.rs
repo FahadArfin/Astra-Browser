@@ -1,18 +1,62 @@
 //! Pair an existing player with a second real page without reloading either.
 use model::{navigation, Session, Window};
 use ui::dialog;
-use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::{
+    Foundation::HWND,
+    UI::WindowsAndMessaging::{
+        GetForegroundWindow, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE,
+    },
+};
 
 const NAME: &str = "Streaming";
 
+/// Find the same canonical player in this profile's session.
+pub(super) fn existing_lightweight_tab(session: &Session, address: &str) -> Option<(u64, u64)> {
+    session
+        .windows
+        .iter()
+        .flat_map(|window| window.tabs.iter().map(move |tab| (window, tab)))
+        .filter(|(_, tab)| tab.url == address && !tab.failed)
+        .min_by_key(|(window, tab)| window.active != tab.id)
+        .map(|(window, tab)| (window.id, tab.id))
+}
+
 impl crate::App {
+    pub(super) fn focus_existing_lightweight_player(
+        &mut self,
+        address: &str,
+    ) -> Result<bool, String> {
+        let Some((wid, tab)) = existing_lightweight_tab(&self.state.session, address) else {
+            return Ok(false);
+        };
+        if let Some(frame) = self.frames.get(&wid) {
+            unsafe {
+                if IsIconic(frame.hwnd) != 0 {
+                    ShowWindow(frame.hwnd, SW_RESTORE);
+                }
+                if GetForegroundWindow() != frame.hwnd {
+                    SetForegroundWindow(frame.hwnd);
+                }
+            }
+        }
+        self.action(wid, model::Action::Select(tab), None, None)?;
+        Ok(true)
+    }
+
     /// Release the old controller before recreating this tab. Navigating the
     /// existing controller can retain a frozen full page in back/forward cache.
     pub(super) fn toggle_player(&mut self, hwnd: HWND, id: u64, url: &str) -> Result<(), String> {
+        if self.closing.is_some() {
+            return Ok(());
+        }
         let (next, prompt) = if let Some(target) = model::player::local(url) {
             (target.website(), "Close the lightweight player and reopen this video on the full website? Playback may restart.")
         } else if let Some(target) = model::player::from_site(url) {
-            (target.address(), "Close the full page and play this video in the provider’s embedded player? This clears this tab’s back history and unsaved changes. Playback may restart. Chat and recommendations stay on the full website.\n\nSome videos cannot be embedded. Press Ctrl+Shift+K again to return to the full site.")
+            let address = target.address();
+            if self.focus_existing_lightweight_player(&address)? {
+                return Ok(());
+            }
+            (address, "Close the full page and play this video in the provider’s embedded player? This clears this tab’s back history and unsaved changes. Playback may restart. Chat and recommendations stay on the full website.\n\nSome videos cannot be embedded. Press Ctrl+Shift+K again to return to the full site.")
         } else {
             dialog::info(
                 hwnd,
@@ -21,14 +65,27 @@ impl crate::App {
             );
             return Ok(());
         };
-        let stamp = self.live.get(&id).and_then(|l| l.view.document_stamp());
-        if self.live.contains_key(&id) && stamp.is_none() {
-            return Err("Wait for navigation to finish before switching players.".into());
-        }
+        // SourceChanged can reach WebView2 before its event reaches the shell.
+        // Bind the confirmation to the actual source used to select the player.
+        let stamp = match self.live.get(&id) {
+            Some(live) => Some(
+                live.view
+                    .document_stamp_for_source(url)
+                    .ok_or("Wait for navigation to finish before switching players.")?,
+            ),
+            None => None,
+        };
         if !dialog::confirm(hwnd, "Lightweight player", prompt) {
             return Ok(());
         }
-        if stamp.is_some_and(|s| !s.is_current())
+        let source_changed = match (stamp, self.live.get(&id)) {
+            (Some(stamp), Some(live)) => {
+                live.view.document_stamp_for_source(url).is_none() || !stamp.is_current()
+            }
+            (None, None) => false,
+            _ => true,
+        };
+        if source_changed
             || self.closing.is_some()
             || self.state.session.tab(id).is_none_or(|t| t.url != url)
         {

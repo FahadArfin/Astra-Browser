@@ -35,17 +35,24 @@ const DOCUMENT_START: PCWSTR = w!(r#"
     observer.observe(document, { childList: true, subtree: true, attributes: true });
     // A script insertion ends the expensive mutation watch. Keep the cheap
     // edit veto independent so removing an editor cannot hide a draft on an
-    // SPA. Remember one bit until the next document, never a node or value.
+    // SPA. A submitted form can still have work in flight. Remember one bit
+    // until the next document, never a node, value or submission payload.
     let unedited = false;
     Object.defineProperty(window, '__rustBrowserUnedited', { get: () => unedited });
     const edits = new AbortController();
     const edited = event => {
         if (!event.isTrusted) return;
+        // Upload drop zones can take files without changing a form field.
+        // Observe only the type marker and keep no file or clipboard data.
+        if (event.type === 'drop' && !event.dataTransfer?.types.includes('Files')) return;
+        if (event.type === 'paste' && !event.clipboardData?.types.includes('Files')) return;
         unedited = false;
         veto();
         edits.abort();
     };
-    for (const type of ['beforeinput', 'input', 'change', 'compositionstart']) {
+    // formdata also covers a direct HTMLFormElement.submit() call, which
+    // bypasses the submit event. Serialization alone is an activity veto.
+    for (const type of ['beforeinput', 'input', 'change', 'compositionstart', 'submit', 'formdata', 'drop', 'paste']) {
         window.addEventListener(type, edited, { capture: true, passive: true, signal: edits.signal });
     }
     unedited = true;

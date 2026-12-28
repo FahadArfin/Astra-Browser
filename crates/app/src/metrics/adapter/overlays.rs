@@ -50,7 +50,9 @@ struct OutputKey {
 }
 
 pub(super) struct Display<'a> {
-    pub(super) signal: Option<(LUID, &'a DXGI_OUTPUT_DESC1)>,
+    pub(super) adapter: LUID,
+    pub(super) name: &'a [u16; 32],
+    pub(super) signal: Option<&'a DXGI_OUTPUT_DESC1>,
     pub(super) source: Option<DesktopSource>,
     pub(super) composition: Option<u32>,
     pub(super) requesting: bool,
@@ -261,6 +263,8 @@ impl<'a> Probe<'a> {
         line: &mut String,
     ) {
         let Display {
+            adapter,
+            name,
             signal,
             source,
             composition,
@@ -268,10 +272,10 @@ impl<'a> Probe<'a> {
         } = display;
         let supported = unsafe { output.SupportsOverlays() }.as_bool();
         // The DXGI boolean is specific to the primary adapter. Query the
-        // desktop source limits independently, even when DXGI returns false.
-        let planes =
-            signal.and_then(|(adapter, desc)| planes::limits(adapter, &desc.DeviceName, source));
-        let key = signal.and_then(|(adapter, desc)| {
+        // desktop source limits independently using the confirmed GDI name.
+        // The basic DXGI output descriptor also provides that name.
+        let planes = planes::limits(adapter, name, source);
+        let key = signal.and_then(|desc| {
             (!desc.Monitor.0.is_null()).then_some(OutputKey {
                 adapter,
                 monitor: desc.Monitor.0 as usize,
@@ -292,9 +296,7 @@ impl<'a> Probe<'a> {
             "\r\n    DXGI primary-adapter overlay check • {support}"
         );
         if let Some(limits) = planes {
-            if signal
-                .is_some_and(|(adapter, _)| source.is_some_and(|source| source.adapter != adapter))
-            {
+            if source.is_some_and(|source| source.adapter != adapter) {
                 line.push_str("\r\n    Desktop source plane limits queried on a different adapter than the DXGI output");
             }
             limits.append(line);

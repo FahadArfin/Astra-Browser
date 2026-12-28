@@ -17,7 +17,7 @@ import time
 from isolated_checks import check_desktop
 from keyboard_nav import GuiThreadInfo
 from msaa_live import (
-    Long, Pointer, ROLE_PAGE_TAB, S_FALSE, S_OK, STATE_SELECTED, Variant,
+    Long, Pointer, ROLE_PAGE_TAB, S_FALSE, S_OK, STATE_PRESSED, STATE_SELECTED, Variant,
     byref, check, child_id, client_for, method, require,
 )
 from smoke import PW_RENDERFULLCONTENT, SmokeFailure, VK_CONTROL, WM_CLOSE, bind, win_error
@@ -635,20 +635,27 @@ class TabsLive(TabFlows):
         return spacing
 
     def settings(self):
+        sidebar = "Keep tab sidebar collapsed"
+
+        def sidebar_pressed(pressed):
+            control = self.layout().get(sidebar)
+            return control is not None and bool(control[1] & STATE_PRESSED) == pressed
+
         spacing = {"horizontal": self.chrome_spacing(vertical=False, compact=False)}
-        self.invoke("Use vertical tabs")
-        self.wait("an expanded vertical sidebar", lambda: any(name.startswith("Collapse sidebar") for name in self.layout()))
+        self.invoke("Vertical tabs")
+        self.wait("an expanded vertical sidebar", lambda: sidebar_pressed(False))
         expanded = self.tab_rect(1)
         spacing["vertical"] = self.chrome_spacing(vertical=True, compact=False)
-        self.invoke("Collapse sidebar")
-        self.wait("a collapsed vertical sidebar", lambda: any(name.startswith("Expand sidebar") for name in self.layout()))
+        self.invoke(sidebar)
+        self.wait("a collapsed vertical sidebar", lambda: sidebar_pressed(True))
         try:
             collapsed = self.tab_rect(1)
             require(collapsed[2] < expanded[2] // 2, f"The sidebar did not shrink: {expanded} → {collapsed}")
             spacing["vertical_collapsed"] = self.chrome_spacing(vertical=True, compact=False)
         finally:
-            self.invoke("Expand sidebar")
-            self.wait("the sidebar to recover the original width", lambda: self.tab_rect(1) == expanded)
+            self.invoke(sidebar)
+            self.wait("the sidebar to recover the original width",
+                      lambda: sidebar_pressed(False) and self.tab_rect(1) == expanded)
         self.passed("Collapsible vertical sidebar", {"expanded_px": expanded[2], "collapsed_px": collapsed[2]})
 
         self.menu("v", "c")  # &View → &Compact mode
@@ -662,8 +669,9 @@ class TabsLive(TabFlows):
         self.menu("v", "c")
         self.wait("the ordinary tab bounds to return", lambda: self.tab_rect(1) == expanded)
         self.passed("Compact tab layout", {"normal_px": expanded[2:], "compact_px": compact[2:]})
-        self.invoke("Use horizontal tabs")
-        self.wait("horizontal tabs to be visible", lambda: self.tab_rect(1)[2] > self.tab_rect(1)[3] and not any("sidebar" in name for name in self.layout()))
+        self.invoke("Vertical tabs")
+        self.wait("horizontal tabs to be visible",
+                  lambda: sidebar not in self.layout() and self.tab_rect(1)[2] > self.tab_rect(1)[3])
         self.passed("Consistent chrome spacing", spacing)
 
     def other_frame(self):

@@ -8,7 +8,14 @@ pub(super) enum Tool {
     ClearData,
     PasswordStatus,
     ClearSavedPasswords,
+    SetPasswordSaving(bool),
     Extensions(EntryPoint),
+}
+
+impl Tool {
+    fn clears_data(self) -> bool {
+        matches!(self, Self::ClearData | Self::ClearSavedPasswords)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -25,7 +32,11 @@ fn open_in_profile_tab(window: u64) -> Rc<dyn Fn(&'static str)> {
 impl App {
     pub(super) fn request_profile_tool(&mut self, window: u64, tool: Tool) -> Result<(), String> {
         let hwnd = self.frames[&window].hwnd;
-        if matches!(tool, Tool::PasswordStatus | Tool::ClearSavedPasswords) && self.profile.private
+        if self.profile.private
+            && matches!(
+                tool,
+                Tool::PasswordStatus | Tool::ClearSavedPasswords | Tool::SetPasswordSaving(_)
+            )
         {
             return Err("Password tools are available in regular Astra profiles.".into());
         }
@@ -68,16 +79,16 @@ impl App {
             tool,
             generation: None,
         };
-        // Keep password removal alive independently of browser tabs. Closing
-        // the initiating WebView before completion can suppress its callback.
-        if let Some(live) = self
+        // Closing a WebView during clearing can suppress its callback. Keep
+        // the clearing controller independent of tabs and browser windows.
+        if let Some(core) = self
             .live
             .values()
             .next()
-            .filter(|_| !matches!(tool, Tool::ClearSavedPasswords))
+            .filter(|_| !tool.clears_data())
+            .map(|live| live.view.core.clone())
         {
-            self.run_profile_tool(request, &live.view.core, None);
-            return Ok(());
+            return self.run_profile_tool(request, &core, None);
         }
         self.engine_failed = false;
         self.profile_tool = Some(request);
@@ -92,7 +103,12 @@ impl App {
         else {
             return Ok(());
         };
-        let Some(frame) = self.frames.get(&request.window) else {
+        let parent = if request.tool.clears_data() {
+            // WebView2 accepts HWND_MESSAGE for an invisible controller.
+            HWND_MESSAGE
+        } else if let Some(frame) = self.frames.get(&request.window) {
+            frame.hwnd
+        } else {
             self.profile_tool = None;
             return Ok(());
         };
@@ -104,7 +120,7 @@ impl App {
         // This controller is never navigated or inserted into the session.
         if env
             .create(
-                frame.hwnd as isize,
+                parent as isize,
                 0,
                 self.profile.private,
                 &self.state.settings,
@@ -118,19 +134,85 @@ impl App {
         Ok(())
     }
 
-    pub(super) fn finish_profile_tool(&self, request: Request, view: View) {
+    pub(super) fn finish_profile_tool(
+        &mut self,
+        request: Request,
+        view: View,
+    ) -> Result<(), String> {
         let core = view.core.clone();
-        self.run_profile_tool(request, &core, Some(view));
+        self.run_profile_tool(request, &core, Some(view))
     }
 
-    fn run_profile_tool(&self, request: Request, core: &ICoreWebView2, temporary: Option<View>) {
-        let wid = request.window;
-        let Some(frame) = self.frames.get(&wid) else {
-            return;
+    fn change_password_saving(
+        &mut self,
+        hwnd: HWND,
+        core: &ICoreWebView2,
+        enabled: bool,
+    ) -> Result<(), String> {
+        let Some(environment) = &self.env else {
+            return Ok(());
         };
-        match request.tool {
-            Tool::PasswordStatus => site_ui::show_password_status(frame.hwnd, core),
-            Tool::ClearData => {
+        let title = site_ui::PASSWORD_SAVING_TITLE;
+        if let Err(error) = self.profile.set_password_saving(enabled) {
+            dialog::info(hwnd, title, &error);
+            return Ok(());
+        }
+        // Use the new policy for any controller that finishes creating while
+        // the runtime is updating the preference shared by all current views.
+        environment.set_password_saving_preference(enabled);
+        let applied = engine::privacy::set_password_saving(core, enabled).is_ok();
+        if !enabled && !applied {
+            // A controller created before the revocation may still have
+            // password saving on. Discard queued controllers as well as live
+            // ones so every replacement must verify the disabled setting.
+            self.stop_capture();
+            self.creating.clear();
+            self.eager.clear();
+            for (id, _) in self.live.drain() {
+                ui::icons::clear(id);
+                ui::previews::clear(id);
+                if let Some(tab) = self.state.session.tab_mut(id) {
+                    tab.failed = true;
+                    tab.loading = false;
+                    tab.audio = false;
+                    tab.title =
+                        "Password saving could not be turned off. Press F5 to retry.".into();
+                }
+            }
+            self.dirty = true;
+            let synced = self.sync();
+            dialog::info(
+                hwnd,
+                title,
+                "Astra removed the opt-in. WebView2 could not confirm it turned off password saving, so Astra stopped the affected tabs. Reload a tab to retry with password saving off.",
+            );
+            return synced;
+        }
+        let message = if !applied {
+            "Astra saved your preference, but WebView2 could not confirm the change. Close all windows for this profile and reopen Astra to retry."
+        } else if enabled {
+            "WebView2 password saving is on for this Astra profile."
+        } else {
+            "WebView2 password saving is off for this Astra profile. Previously saved passwords can still autofill until you remove them."
+        };
+        dialog::info(hwnd, title, message);
+        Ok(())
+    }
+
+    fn run_profile_tool(
+        &mut self,
+        request: Request,
+        core: &ICoreWebView2,
+        temporary: Option<View>,
+    ) -> Result<(), String> {
+        let wid = request.window;
+        let hwnd = self.frames.get(&wid).map(|frame| frame.hwnd);
+        match (request.tool, hwnd) {
+            (Tool::PasswordStatus, Some(hwnd)) => site_ui::show_password_status(hwnd, core),
+            (Tool::SetPasswordSaving(enabled), Some(hwnd)) => {
+                return self.change_password_saving(hwnd, core, enabled);
+            }
+            (Tool::ClearData, _) => {
                 engine::privacy::clear(core, move |ok| {
                     // Close the temporary controller after the COM callback returns.
                     if let Some(view) = temporary {
@@ -139,7 +221,7 @@ impl App {
                     queue(Msg::Cleared(wid, ok));
                 });
             }
-            Tool::ClearSavedPasswords => {
+            (Tool::ClearSavedPasswords, _) => {
                 engine::privacy::clear_saved_passwords(core, move |ok| {
                     if let Some(view) = temporary {
                         queue(Msg::Exec(Box::new(move || drop(view))));
@@ -147,7 +229,7 @@ impl App {
                     queue(Msg::SavedPasswordsCleared(wid, ok));
                 });
             }
-            Tool::Extensions(entry) => {
+            (Tool::Extensions(entry), Some(hwnd)) => {
                 let frankerfacez_chat = self.state.session.window(wid).and_then(|window| {
                     let tab = self.state.session.tab(window.active)?;
                     let live = self.live.get(&tab.id)?;
@@ -167,7 +249,7 @@ impl App {
                     queue(Msg::Exec(task));
                 });
                 extension_ui::show(
-                    frame.hwnd,
+                    hwnd,
                     entry,
                     extension_ui::Context {
                         core,
@@ -179,6 +261,8 @@ impl App {
                     &self.state.settings,
                 );
             }
+            _ => {}
         }
+        Ok(())
     }
 }

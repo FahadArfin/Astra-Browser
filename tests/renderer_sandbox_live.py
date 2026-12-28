@@ -1,4 +1,4 @@
-"""Verify renderer and helper isolation observations in Astra Task Manager.
+"""Verify WebView2 process isolation observations in Astra Task Manager.
 
     python -B tests/renderer_sandbox_live.py --exe target/release/astra.exe
 """
@@ -109,7 +109,11 @@ class RendererSandbox(ProcessInspection):
             for kind, labels in [("GPU", ("GPU",)), ("Utility", ("Utility", "Network service"))]:
                 role, helper_pid, details = self.process_details(manager, labels)
                 helpers.append({"role": role, "pid": helper_pid, "details": details})
-                check_helper_observations(kind, details)
+                check_process_observations(
+                    kind,
+                    details,
+                    "Process isolation observations · WebView2 selects policies by process role",
+                )
                 self.passed(f"Task Manager read isolation settings for a WebView2 {role} process")
             lifecycle.require(
                 len({pid, *(helper["pid"] for helper in helpers)}) == 3,
@@ -118,14 +122,13 @@ class RendererSandbox(ProcessInspection):
 
             _, broker_pid, broker_details = self.process_details(manager, ("Browser",))
             report["webview_broker_pid"] = broker_pid
-            lifecycle.require(
-                "Windows job membership " not in broker_details
-                and " isolation observations" not in broker_details
-                and "Binary signature policy" not in broker_details
-                and "Dynamic-code blocking" not in broker_details,
-                "The runtime browser broker received a sandbox inspection",
+            check_process_observations(
+                "Browser",
+                broker_details,
+                "Browser broker observations · WebView2 uses this process to manage "
+                "renderer and service processes",
             )
-            self.passed("The WebView2 browser broker remained outside the isolation inspector")
+            self.passed("Task Manager read isolation settings for the WebView2 browser broker")
         finally:
             self.close_manager(manager)
 
@@ -161,7 +164,7 @@ def check_restrictions(details):
     )
 
 
-def check_helper_observations(kind, details):
+def check_process_observations(kind, details, heading):
     lines = details.splitlines()
     observation_labels = (
         f"{kind} token · ",
@@ -174,7 +177,7 @@ def check_helper_observations(kind, details):
     )
     lifecycle.require(
         f"{kind} isolation observations unavailable." not in lines
-        and "Process isolation observations · WebView2 selects policies by process role" in lines,
+        and heading in lines,
         f"No {kind} isolation readback was available",
     )
     lifecycle.require(

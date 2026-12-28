@@ -7,8 +7,9 @@ import multiprocessing
 import re
 import time
 
-from msaa_live import Long, Pointer, S_FALSE, S_OK, UInt, byref, check, guid, method, reference, require
+from msaa_live import Long, Pointer, S_FALSE, S_OK, UInt, Variant, byref, check, guid, method, reference, require
 from smoke import Native, SmokeFailure, bind
+from wheel_live import GA_ROOT, Input, MouseInput, WheelInput
 
 
 # Native UI Automation client interfaces and vtable slots from UIAutomationClient.h.
@@ -17,12 +18,16 @@ IID_UI_AUTOMATION2 = "34723aff-0c9d-49d0-9896-7ab52df8cd8a"
 IID_INVOKE_PATTERN = "fb377fbe-8ea6-46d5-9c73-6499642d3059"
 UIA_INVOKE_PATTERN = 10000
 UIA_CONTROL_TYPE, UIA_NAME, UIA_ENABLED, UIA_OFFSCREEN = 30003, 30005, 30010, 30022
-UIA_BUTTON = 50000
+UIA_INVOKE_AVAILABLE = 30031
+UIA_BUTTON, UIA_LINK, UIA_TEXT, UIA_SPLIT_BUTTON = 50000, 50005, 50020, 50031
+VT_BOOL = 11
 TREE_ELEMENT_AND_DESCENDANTS = 0x7
 GA_ROOTOWNER = 3
 GET_CACHED_CHILDREN = 19
 GET_CACHED_CONTROL_TYPE, GET_CACHED_NAME, GET_CACHED_ENABLED, GET_CACHED_OFFSCREEN = 53, 55, 60, 70
-SAVE = {"save", "save password"}
+SAVE = {"save", "save password", "save this password", "save and fill", "save to this device",
+        "save on this device", "save password to this device"}
+PROMPT_ACTIONS = SAVE | {"never", "never for this site", "don't save", "not now", "cancel", "close"}
 HEADING = re.compile(r"(?i)^(save (?:this |your )?password\??|would you like to save (?:this|your) "
                      r"password\??|microsoft edge will save and fill your password\b.*)$")
 QUERY_SECONDS = 18
@@ -68,6 +73,30 @@ class PromptWindows:
                     self.native.pid(foreground) in self.pids
                     and self.root_owner(foreground, GA_ROOTOWNER) == self.host)))
 
+    def click(self, hwnd, point):
+        pointer = WheelInput()
+        bounds = w.RECT()
+        require(self.native.window_rect(hwnd, byref(bounds))
+                and bounds.left <= point.x < bounds.right and bounds.top <= point.y < bounds.bottom,
+                "The Save action's point is outside the owned prompt window")
+        original = pointer.cursor()
+        position = point.x, point.y
+        try:
+            require(pointer.move(*position), "Could not move to the Save action")
+            hit = pointer.hit(point)
+            root = pointer.root(hit, GA_ROOT) if hit else None
+            require(self.can_invoke(hwnd) and hit and self.native.pid(hit) in self.pids
+                    and root in (self.host, pointer.root(hwnd, GA_ROOT))
+                    and pointer.cursor() == position, "The Save action is covered by another window")
+            clicks = (Input * 2)(Input(mouse=MouseInput(flags=0x0002)), Input(mouse=MouseInput(flags=0x0004)))
+            sent = pointer.send(len(clicks), clicks, ctypes.sizeof(Input))
+            if sent == 1:
+                pointer.send(1, byref(clicks[1]), ctypes.sizeof(Input))
+            require(sent == len(clicks), "Windows did not deliver the Save click")
+        finally:
+            if pointer.cursor() == position:
+                pointer.move(*original)
+
 
 @contextmanager
 def automation_client():
@@ -100,6 +129,7 @@ class PromptAutomation:
         self.automation = automation
         strings = ctypes.WinDLL("oleaut32")
         self.free = bind(strings, "SysFreeString", None, Pointer)
+        self.clear = bind(strings, "VariantClear", Long, ctypes.POINTER(Variant))
 
     def name(self, element):
         string = cached_property(element, GET_CACHED_NAME, Pointer)
@@ -111,33 +141,58 @@ class PromptAutomation:
     def choices(self, root, references):
         pending = [root]
         actions = []
+        clickable = []
+        caption_targets = []
+        labels = set()
         heading_seen = False
         visited = 0
+        node_budget = 256
         while pending:
             visited += 1
-            require(visited <= 128, "The cached fixture prompt scope exceeded its node budget")
+            require(visited <= node_budget, "The cached fixture prompt scope exceeded its node budget")
             element = pending.pop()
             if not cached_property(element, GET_CACHED_OFFSCREEN, w.BOOL):
                 name = self.name(element)
                 heading_seen |= bool(HEADING.fullmatch(name))
-                if (name.casefold() in SAVE and cached_property(element, GET_CACHED_CONTROL_TYPE, Long) == UIA_BUTTON
-                        and cached_property(element, GET_CACHED_ENABLED, w.BOOL)):
-                    actions.append(element)
+                caption = re.sub(r"&(?=\w)", "", name).casefold().rstrip(".… ")
+                if caption in PROMPT_ACTIONS:
+                    # Report only predefined prompt captions and numeric roles.
+                    role = cached_property(element, GET_CACHED_CONTROL_TYPE, Long)
+                    enabled = bool(cached_property(element, GET_CACHED_ENABLED, w.BOOL))
+                    invoke = self.invoke_available(element)
+                    labels.add(f"{caption}/{role}/enabled={enabled}/invoke={invoke}")
+                    if enabled and caption in SAVE:
+                        if invoke:
+                            actions.append(element)
+                        elif role in (UIA_BUTTON, UIA_LINK, UIA_SPLIT_BUTTON):
+                            clickable.append(element)
+                        elif role == UIA_TEXT and caption == "save":
+                            caption_targets.append(element)
             children = Pointer()
             check(method(element, GET_CACHED_CHILDREN, ctypes.POINTER(Pointer))(element, byref(children)),
                   "Read cached prompt children")
             if children.value:
                 with reference(children, "Cached prompt children"):
                     count = cached_property(children, 3, ctypes.c_int)
-                    require(0 <= count <= 128 - visited - len(pending), "The cached prompt contains too many children")
+                    require(0 <= count <= node_budget - visited - len(pending), "The cached prompt contains too many children")
                     for index in range(count):
                         child = Pointer()
                         check(method(children, 4, ctypes.c_int, ctypes.POINTER(Pointer))(
                             children, index, byref(child)), "Read a cached prompt child")
                         pending.append(references.enter_context(reference(child, "Cached prompt child")))
-        return heading_seen, actions
+        return heading_seen, actions or clickable or caption_targets, labels
 
-    def invoke(self, hwnd, verify):
+    def invoke_available(self, element):
+        # VARIANT layout is shared with the MSAA client. No Value properties are read.
+        value = Variant()
+        try:
+            check(method(element, 12, Long, ctypes.POINTER(Variant))(
+                element, UIA_INVOKE_AVAILABLE, byref(value)), "Read cached Invoke availability")
+            return value.kind == VT_BOOL and bool(value.integer & 0xffff)
+        finally:
+            self.clear(byref(value))
+
+    def invoke(self, hwnd, windows):
         with ExitStack() as references:
             root = Pointer()
             check(method(self.automation, 6, w.HWND, ctypes.POINTER(Pointer))(
@@ -147,25 +202,43 @@ class PromptAutomation:
             check(method(self.automation, 20, ctypes.POINTER(Pointer))(
                 self.automation, byref(request)), "Create a prompt metadata cache")
             references.enter_context(reference(request, "Prompt metadata cache"))
-            for prop in (UIA_NAME, UIA_CONTROL_TYPE, UIA_ENABLED, UIA_OFFSCREEN):
+            for prop in (UIA_NAME, UIA_CONTROL_TYPE, UIA_ENABLED, UIA_OFFSCREEN, UIA_INVOKE_AVAILABLE):
                 check(method(request, 3, Long)(request, prop), "Add a prompt metadata property to the cache")
             check(method(request, 7, Long)(request, TREE_ELEMENT_AND_DESCENDANTS), "Set the owned prompt scope")
+            condition = Pointer()
+            check(method(self.automation, 17, ctypes.POINTER(Pointer))(
+                self.automation, byref(condition)), "Get the raw UIA view for the owned window")
+            references.enter_context(reference(condition, "Raw UIA view"))
+            check(method(request, 9, Pointer)(request, condition), "Include the raw prompt controls")
             cached = Pointer()
             check(method(root, 9, Pointer, ctypes.POINTER(Pointer))(
                 root, request, byref(cached)), "Cache the owned window's prompt metadata")
             references.enter_context(reference(cached, "Cached owned window scope"))
-            heading_seen, actions = self.choices(cached, references)
+            heading_seen, actions, labels = self.choices(cached, references)
             if not heading_seen or len(actions) != 1:
-                return False, heading_seen, bool(actions)
+                return False, heading_seen, bool(actions), labels
 
-            require(verify(hwnd), "The credential fixture lost the owned prompt before Save")
+            require(windows.can_invoke(hwnd), "The credential fixture lost the owned prompt before Save")
             action = actions[0]
-            pattern = Pointer()
-            check(method(action, 14, Long, Pointer, ctypes.POINTER(Pointer))(
-                action, UIA_INVOKE_PATTERN, guid(IID_INVOKE_PATTERN), byref(pattern)), "Get the prompt's Save action")
-            with reference(pattern, "Prompt Save action"):
-                check(method(pattern, 3)(pattern), "Invoke the owned WebView2 Save action")
-            return True, True, True
+            if self.invoke_available(action):
+                pattern = Pointer()
+                check(method(action, 14, Long, Pointer, ctypes.POINTER(Pointer))(
+                    action, UIA_INVOKE_PATTERN, guid(IID_INVOKE_PATTERN), byref(pattern)), "Get the prompt's Save action")
+                with reference(pattern, "Prompt Save action"):
+                    check(method(pattern, 3)(pattern), "Invoke the owned WebView2 Save action")
+            else:
+                point, available = w.POINT(), w.BOOL()
+                check(method(action, 84, ctypes.POINTER(w.POINT), ctypes.POINTER(w.BOOL))(
+                    action, byref(point), byref(available)), "Get the verified Save action's click point")
+                if not available.value:
+                    bounds = w.RECT()
+                    check(method(action, 43, ctypes.POINTER(w.RECT))(action, byref(bounds)),
+                          "Get the visible Save action's bounds")
+                    require(bounds.left < bounds.right and bounds.top < bounds.bottom,
+                            "The visible Save action has no click target")
+                    point = w.POINT((bounds.left + bounds.right) // 2, (bounds.top + bounds.bottom) // 2)
+                windows.click(hwnd, point)
+            return True, True, True, labels
 
 
 def inspect_prompt(results, hwnd, host_pid, broker_pid):
@@ -176,18 +249,26 @@ def inspect_prompt(results, hwnd, host_pid, broker_pid):
             deadline = time.monotonic() + QUERY_SECONDS
             inspected, failed = set(), set()
             heading_seen = action_seen = False
+            labels = set()
             error = "none"
+
+            def diagnostic():
+                actions = ", ".join(sorted(labels)) or "none"
+                return (f"cached scopes {len(inspected)}, provider errors {len(failed)}, prompt heading {heading_seen}, "
+                        f"Save action {action_seen}; known labels: {actions}; {error}")
+
             while time.monotonic() < deadline:
                 for root in windows.roots():
                     if time.monotonic() >= deadline:
                         break
-                    results.send(("searching", f"cached scopes {len(inspected)}, provider errors {len(failed)}, "
-                                               f"prompt heading {heading_seen}, Save action {action_seen}; {error}"))
+                    results.send(("searching", diagnostic()))
                     try:
-                        invoked, heading, action = inspector.invoke(root, windows.can_invoke)
+                        invoked, heading, action, found_labels = inspector.invoke(root, windows)
                         inspected.add(root)
                         heading_seen |= heading
                         action_seen |= action
+                        if heading:
+                            labels.update(found_labels)
                     except SmokeFailure as failure:
                         failed.add(root)
                         error = str(failure)
@@ -196,8 +277,7 @@ def inspect_prompt(results, hwnd, host_pid, broker_pid):
                         results.send(("invoked", ""))
                         return
                 time.sleep(0.12)
-            results.send(("failed", f"cached scopes {len(inspected)}, provider errors {len(failed)}, "
-                         f"prompt heading {heading_seen}, Save action {action_seen}; {error}"))
+            results.send(("failed", diagnostic()))
     except (OSError, SmokeFailure) as error:
         results.send(("failed", str(error)))
     finally:

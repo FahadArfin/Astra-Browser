@@ -120,6 +120,16 @@ fn detail_dialog(hwnd: HWND, title: &str, text: &str, confirm: bool, max_height:
 }
 
 pub fn pick(hwnd: HWND, title: &str, labels: &[String]) -> Option<usize> {
+    pick_with_selection(hwnd, title, labels, None)
+}
+
+/// Open the picker with the given choice selected and keyboard focus in the results.
+pub fn pick_with_selection(
+    hwnd: HWND,
+    title: &str,
+    labels: &[String],
+    initial_selection: Option<usize>,
+) -> Option<usize> {
     let mut template = Template::new(title, 355, 229);
     template.add(STATIC, LABEL, 0, 0, [12, 10, 331, 10], "&Search");
     template.add(
@@ -149,7 +159,13 @@ pub fn pick(hwnd: HWND, title: &str, labels: &[String]) -> Option<usize> {
             search_key: label.to_lowercase(),
         })
         .collect();
-    let result = template.show(hwnd, &Dialog::Pick(choices));
+    let result = template.show(
+        hwnd,
+        &Dialog::Pick {
+            choices,
+            initial_selection: initial_selection.filter(|&index| index < labels.len()),
+        },
+    );
     (result > 0).then(|| (result - 1) as usize)
 }
 
@@ -437,7 +453,10 @@ enum Dialog<'a> {
         text: &'a str,
         text_height: u16,
     },
-    Pick(Vec<Choice>),
+    Pick {
+        choices: Vec<Choice>,
+        initial_selection: Option<usize>,
+    },
 }
 
 struct Choice {
@@ -471,11 +490,18 @@ unsafe extern "system" fn dialog_proc(dialog: HWND, message: u32, wp: WPARAM, lp
                     SendMessageW(edit, EM_SETSEL, 0, 0);
                     return 0;
                 }
-                Dialog::Pick(choices) => {
+                Dialog::Pick {
+                    choices,
+                    initial_selection,
+                } => {
                     let edit = GetDlgItem(dialog, i32::from(SEARCH));
                     let list = GetDlgItem(dialog, i32::from(RESULTS));
                     SetWindowSubclass(edit, Some(edit_proc), 0, list as usize);
-                    filter_choices(dialog, choices);
+                    filter_choices(dialog, choices, *initial_selection);
+                    if initial_selection.is_some() && selected_source(list) == *initial_selection {
+                        SetFocus(list);
+                        return 0;
+                    }
                 }
             }
             1
@@ -489,7 +515,7 @@ unsafe extern "system" fn dialog_proc(dialog: HWND, message: u32, wp: WPARAM, lp
             let state = GetWindowLongPtrW(dialog, DWLP_USER) as *const Dialog<'_>;
             match state.as_ref() {
                 Some(Dialog::Detail { text_height, .. }) => fit_detail_height(dialog, *text_height),
-                Some(Dialog::Pick(choices)) => {
+                Some(Dialog::Pick { choices, .. }) => {
                     refresh_choice_extent(GetDlgItem(dialog, i32::from(RESULTS)), choices);
                 }
                 _ => {}
@@ -504,7 +530,9 @@ unsafe extern "system" fn dialog_proc(dialog: HWND, message: u32, wp: WPARAM, lp
             let id = (wp & 0xffff) as u16;
             let notification = ((wp >> 16) & 0xffff) as u32;
             match (id, notification, state) {
-                (SEARCH, EN_CHANGE, Dialog::Pick(choices)) => filter_choices(dialog, choices),
+                (SEARCH, EN_CHANGE, Dialog::Pick { choices, .. }) => {
+                    filter_choices(dialog, choices, None);
+                }
                 (id, _, _) if i32::from(id) == IDCANCEL => {
                     EndDialog(dialog, 0);
                 }
@@ -516,8 +544,8 @@ unsafe extern "system" fn dialog_proc(dialog: HWND, message: u32, wp: WPARAM, lp
                 (id, _, Dialog::Detail { .. }) if i32::from(id) == IDOK => {
                     EndDialog(dialog, 1);
                 }
-                (id, _, Dialog::Pick(_)) if i32::from(id) == IDOK => accept_choice(dialog),
-                (RESULTS, LBN_DBLCLK, Dialog::Pick(_)) => accept_choice(dialog),
+                (id, _, Dialog::Pick { .. }) if i32::from(id) == IDOK => accept_choice(dialog),
+                (RESULTS, LBN_DBLCLK, Dialog::Pick { .. }) => accept_choice(dialog),
                 _ => return 0,
             }
             1
@@ -683,12 +711,12 @@ unsafe fn accept_choice(dialog: HWND) {
     }
 }
 
-unsafe fn filter_choices(dialog: HWND, choices: &[Choice]) {
+unsafe fn filter_choices(dialog: HWND, choices: &[Choice], initial_selection: Option<usize>) {
     let search = GetDlgItem(dialog, i32::from(SEARCH));
     let list = GetDlgItem(dialog, i32::from(RESULTS));
     let query = control_text(search).to_lowercase();
     let terms: Vec<_> = query.split_whitespace().collect();
-    let previous = selected_source(list);
+    let previous = initial_selection.or_else(|| selected_source(list));
     let mut selected = 0;
     let mut count = 0;
 

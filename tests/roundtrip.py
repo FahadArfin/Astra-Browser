@@ -16,6 +16,8 @@ For Edge, use a disposable, unjoined Windows guest with a local test account,
 no connected accounts, and guest networking disabled. Set
 ASTRA_EDGE_OFFLINE_GUEST=1 only in the guest process running this test.
 On a fresh GitHub-hosted Windows runner, use tests/hosted_edge.ps1.
+The regular Edge fixture checks three web tabs. The separate native New Tab
+fixture requires ASTRA_EDGE_NATIVE_NEW_TAB=1 and checks a fourth, internal tab.
 """
 
 import argparse
@@ -273,11 +275,14 @@ def export_from_running_source(profile, destination, fixture_urls, home_url, por
                 fixture = source_fixture_tabs(worker, fixture_urls)
                 window_id = fixture["window_id"]
                 native_tab = None
-                if browser == "edge":
+                if browser == "edge" and os.environ.get("ASTRA_EDGE_NATIVE_NEW_TAB") == "1":
                     report_stage(browser, "native_tab")
-                    # Opening an active native tab can affect existing groups. Finish the
-                    # pinned, muted and collapsed source workspace after the probe.
+                    # Finish the pinned, muted and collapsed workspace after the native probe.
                     native_tab = source.open_native_tab(worker, window_id, len(fixture_urls), timeout_ms)
+                    print(f"ASTRA_EDGE_NATIVE_STATUS {native_tab['status']}", flush=True)
+                    if native_tab["status"] != "observed":
+                        raise SmokeFailure("The stock Edge New Tab page was unavailable for transfer")
+                    report_stage(browser, "native_tab_fixture_identity")
                     if source_fixture_tabs(worker, fixture_urls) != fixture:
                         raise SmokeFailure("The native Edge probe changed the identity of a fixture tab")
                 report_stage(browser, "configure_workspace")
@@ -295,10 +300,10 @@ def export_from_running_source(profile, destination, fixture_urls, home_url, por
                     if (selected["type"] != "normal" or unselected["type"] != "normal"
                             or [tab["url"] for tab in unselected["tabs"]] != [secondary_url]):
                         raise SmokeFailure("The two fixture windows did not have their expected identities")
-                if native_tab is not None:
-                    report_stage(browser, "native_tab_retention")
+                if browser == "edge":
+                    report_stage(browser, "source_tab_identity")
                     expected = list(zip(fixture["tab_ids"], fixture_urls, strict=True))
-                    if native_tab["status"] == "observed":
+                    if native_tab is not None:
                         expected.append((native_tab["tab_id"], native_tab["address"]))
                     assert_equal([(tab["id"], tab["url"]) for tab in original_workspace[0]["tabs"]],
                                  expected, "Selected Edge source tab identities before export")
@@ -364,9 +369,9 @@ def export_from_running_source(profile, destination, fixture_urls, home_url, por
                     "offered_source_windows": offered_window_count,
                     "source_workspace_unchanged_after_export": True,
                     **({
-                        "native_edge_tab_status": native_tab["status"],
-                        "native_edge_source_address": native_tab.get("address"),
-                    } if native_tab else {}),
+                        "native_edge_tab_status": native_tab["status"] if native_tab else "not_requested",
+                        "native_edge_source_address": native_tab["address"] if native_tab else None,
+                    } if browser == "edge" else {}),
                 }
                 yield metadata, page, verify_source_workspace
     except PlaywrightError as error:
