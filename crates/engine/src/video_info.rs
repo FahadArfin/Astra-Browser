@@ -7,10 +7,11 @@ mod playback_watch;
 pub use playback_watch::PlaybackWatch;
 
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::value::RawValue;
 use std::{
+    borrow::Cow,
     cell::{Cell, RefCell},
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     fmt::Write,
     rc::Rc,
     sync::Mutex,
@@ -26,7 +27,7 @@ use windows::{
 };
 
 const MAX_EVENT: usize = 128 * 1024;
-// Bound expansion of individual property trees, including nested track JSON.
+// Bound the scratch space for unescaping an individual record.
 const MAX_RECORD: usize = 32 * 1024;
 const MAX_SNAPSHOT: usize = 512 * 1024;
 const MAX_INSPECTIONS: usize = 4;
@@ -34,6 +35,56 @@ const MAX_PLAYERS: usize = 16;
 const MAX_SOURCE_UNITS: usize = 32 * 1024;
 const DIRECT_TEXTURE_BINDING: &str = "direct texture binding";
 const TEXTURE_COPY: &str = "texture copy";
+type Dictionary = &'static [(&'static str, &'static str)];
+const CODECS: Dictionary = &[
+    ("av1", "AV1"),
+    ("dolbyvision", "Dolby Vision"),
+    ("h264", "H.264"),
+    ("hevc", "HEVC"),
+    ("mpeg2video", "MPEG-2"),
+    ("mpeg4", "MPEG-4"),
+    ("theora", "Theora"),
+    ("vp8", "VP8"),
+    ("vp9", "VP9"),
+];
+const MARKERS: Dictionary = &[
+    ("D3DVideoDecoder: Selected ARGB", "ARGB"),
+    ("D3DVideoDecoder: Selected NV12", "NV12"),
+    ("D3DVideoDecoder: Selected P010LE", "P010LE"),
+    ("D3DVideoDecoder: Selected XB30", "XB30"),
+    (
+        "D3DVideoDecoder is binding textures",
+        DIRECT_TEXTURE_BINDING,
+    ),
+    ("D3DVideoDecoder is copying textures", TEXTURE_COPY),
+];
+const _: () = assert!(CODECS.len() <= 16 && MARKERS.len() <= 16);
+
+// Two inline masks per player. Duplicate reports never allocate new nodes.
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+struct Labels(u16);
+
+impl Labels {
+    fn record(&mut self, dictionary: Dictionary, value: &str) -> bool {
+        let Some(index) = dictionary.iter().position(|&(key, _)| key == value) else {
+            return false;
+        };
+        self.0 |= 1 << index;
+        true
+    }
+
+    fn iter(self, dictionary: Dictionary) -> impl Iterator<Item = &'static str> {
+        dictionary
+            .iter()
+            .enumerate()
+            .filter_map(move |(i, &(_, label))| (self.0 & (1 << i) != 0).then_some(label))
+    }
+
+    fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
 const SCOPE: &str = "\n\nWebView2 reports decoder selection. Texture reports cover decoder output only. Later copies, overlays, GPU utilization and end-to-end zero-copy are unmeasured.";
 const DECODERS: &[&str] = &[
     "D3D11VideoDecoder",
@@ -115,14 +166,9 @@ impl PlayerTotals {
                         return;
                     }
                 };
-                let formats = player
-                    .markers
-                    .iter()
-                    .copied()
-                    .filter(|&marker| !matches!(marker, DIRECT_TEXTURE_BINDING | TEXTURE_COPY));
                 let report = TextureReport {
-                    codec: reported_label(player.codecs.iter().copied()),
-                    format: reported_label(formats),
+                    codec: player.track_label(),
+                    format: player.format_label(),
                     mode,
                 };
                 *self.reports.entry(report).or_default() += 1;
@@ -186,31 +232,48 @@ struct Player {
     no_video: bool,
     decoder: Option<&'static str>,
     platform: Option<&'static str>,
-    codecs: BTreeSet<&'static str>,
-    markers: BTreeSet<&'static str>,
+    tracks: Tracks,
+    markers: Labels,
+    unidentified_format: bool,
 }
 
-fn codecs(tracks: &Value) -> BTreeSet<&'static str> {
-    // Read only the explicit codec field, never infer from URLs or profile names.
-    let mut labels = BTreeSet::new();
-    if let Some(entries) = tracks.as_array() {
-        for track in entries {
-            let label = match track["codec"].as_str() {
-                Some("h264") => "H.264",
-                Some("hevc") => "HEVC",
-                Some("vp8") => "VP8",
-                Some("vp9") => "VP9",
-                Some("av1") => "AV1",
-                Some("dolbyvision") => "Dolby Vision",
-                Some("mpeg2video") => "MPEG-2",
-                Some("mpeg4") => "MPEG-4",
-                Some("theora") => "Theora",
-                _ => continue,
-            };
-            labels.insert(label);
+#[derive(Default, Eq, PartialEq)]
+struct Tracks {
+    codecs: Labels,
+    unidentified: bool,
+}
+
+impl Tracks {
+    fn parse(json: &str) -> std::result::Result<Self, ()> {
+        #[derive(Deserialize)]
+        struct Track<'a> {
+            #[serde(borrow, default)]
+            codec: Cow<'a, str>,
         }
+        let mut tracks = Self::default();
+        batch::visit_array(json, |entry| {
+            if !entry.starts_with('{') {
+                return Err(());
+            }
+            let track: Track<'_> = serde_json::from_str(entry).map_err(|_| ())?;
+            tracks.unidentified |= !tracks.codecs.record(CODECS, &track.codec);
+            Ok(())
+        })?;
+        Ok(tracks)
     }
-    labels
+}
+
+// Protocol values may be embedded JSON or JSON inside a quoted string.
+// Leave unrelated properties in the original payload without expanding them.
+fn unpack(value: &RawValue) -> Option<Cow<'_, str>> {
+    let raw = value.get();
+    if raw.starts_with('"') {
+        #[derive(Deserialize)]
+        struct Text<'a>(#[serde(borrow)] Cow<'a, str>);
+        serde_json::from_str::<Text<'_>>(raw).ok().map(|s| s.0)
+    } else {
+        Some(Cow::Borrowed(raw))
+    }
 }
 
 impl Snapshot {
@@ -245,38 +308,58 @@ impl Snapshot {
             if record.len() > MAX_RECORD {
                 return Err(());
             }
-            let item: Value = serde_json::from_str(record).map_err(|_| ())?;
+            if !record.starts_with('{') {
+                return Err(());
+            }
             if field == "events" {
-                player.event(&item["value"]);
+                #[derive(Deserialize)]
+                struct Event<'a> {
+                    #[serde(borrow)]
+                    value: &'a RawValue,
+                }
+                let item: Event<'_> = serde_json::from_str(record).map_err(|_| ())?;
+                player.event(item.value);
             } else if player.changed {
                 // Keep following lifecycle events, but never repopulate
                 // evidence for an ambiguous configuration in this replay.
                 return Ok(());
             } else if field == "properties" {
-                player.property(&item);
-            } else if let Some(message) = item["message"].as_str() {
-                let marker = match message.trim() {
-                    "D3DVideoDecoder is binding textures" => DIRECT_TEXTURE_BINDING,
-                    "D3DVideoDecoder is copying textures" => TEXTURE_COPY,
-                    "D3DVideoDecoder: Selected NV12" => "NV12",
-                    "D3DVideoDecoder: Selected P010LE" => "P010LE",
-                    "D3DVideoDecoder: Selected ARGB" => "ARGB",
-                    "D3DVideoDecoder: Selected XB30" => "XB30",
-                    _ => return Ok(()),
-                };
-                player.markers.insert(marker);
+                #[derive(Deserialize)]
+                struct Property<'a> {
+                    #[serde(borrow)]
+                    name: Cow<'a, str>,
+                    #[serde(borrow)]
+                    value: Option<&'a RawValue>,
+                }
+                let item: Property<'_> = serde_json::from_str(record).map_err(|_| ())?;
+                player.property(&item.name, item.value);
+            } else {
+                #[derive(Deserialize)]
+                struct Message<'a> {
+                    #[serde(borrow)]
+                    message: Cow<'a, str>,
+                }
+                let item: Message<'_> = serde_json::from_str(record).map_err(|_| ())?;
+                let message = item.message.trim();
+                if !player.markers.record(MARKERS, message)
+                    && message.starts_with("D3DVideoDecoder: Selected ")
+                {
+                    player.unidentified_format = true;
+                }
             }
             // Properties and messages arrive in different batches. A video
             // marker on either side of empty tracks is unsafe to carry over.
             player.changed |= player.no_video
                 && (player.decoder.is_some()
                     || player.platform.is_some()
-                    || !player.markers.is_empty());
+                    || !player.markers.is_empty()
+                    || player.unidentified_format);
             if player.changed || player.playback == Playback::Destroyed {
                 player.decoder = None;
                 player.platform = None;
-                player.codecs.clear();
-                player.markers.clear();
+                player.tracks = Tracks::default();
+                player.markers = Labels::default();
+                player.unidentified_format = false;
                 player.no_video = false;
             }
             Ok(())
@@ -305,7 +388,7 @@ impl Snapshot {
         if multiple
             && (player.playback != Playback::Play
                 || candidates.next().is_some()
-                || (player.decoder.is_none() && player.codecs.is_empty()))
+                || (player.decoder.is_none() && player.tracks.codecs.is_empty()))
         {
             // Keep these totals separate from the per-video fields. The
             // page's selected DOM video has no matching Media player ID.
@@ -342,7 +425,7 @@ impl Snapshot {
 }
 
 impl Player {
-    fn event(&mut self, value: &Value) {
+    fn event(&mut self, value: &RawValue) {
         // Ignore nested metadata (including source URLs) without building a
         // second JSON tree for every event in a long replay.
         #[derive(Deserialize)]
@@ -350,22 +433,18 @@ impl Player {
             #[serde(borrow)]
             event: Option<&'a str>,
         }
-        let event = if let Some(json) = value.as_str() {
-            let Ok(parsed) = serde_json::from_str::<Lifecycle<'_>>(json) else {
-                // An unreadable event could hide a load or destruction.
-                self.changed = true;
-                self.playback = Playback::Unknown;
-                return;
-            };
-            parsed.event
-        } else if value.is_object() {
-            value["event"].as_str()
-        } else {
+        let json = unpack(value);
+        let Some(parsed) = json
+            .as_deref()
+            .filter(|s| s.trim_start().starts_with('{'))
+            .and_then(|s| serde_json::from_str::<Lifecycle<'_>>(s).ok())
+        else {
+            // An unreadable event could hide a load or destruction.
             self.changed = true;
             self.playback = Playback::Unknown;
             return;
         };
-        self.playback = match event {
+        self.playback = match parsed.event {
             Some("kPlay") => Playback::Play,
             Some("kPause") => Playback::Paused,
             Some("kSuspended") => Playback::Suspended,
@@ -383,34 +462,36 @@ impl Player {
         };
     }
 
-    fn property(&mut self, item: &Value) {
-        let value = &item["value"];
-        let (slot, label) = match item["name"].as_str() {
-            Some("kVideoTracks") => {
-                let parsed = value
-                    .as_str()
-                    .and_then(|s| serde_json::from_str::<Value>(s).ok());
-                let tracks = parsed.as_ref().unwrap_or(value);
-                let labels = codecs(tracks);
+    fn property(&mut self, name: &str, value: Option<&RawValue>) {
+        let (slot, label) = match name {
+            "kVideoTracks" => {
+                let Some(tracks) = value
+                    .and_then(unpack)
+                    .and_then(|json| Tracks::parse(&json).ok())
+                else {
+                    self.changed = true;
+                    return;
+                };
                 // A resolution change within a codec does not identify a
                 // new decoder. A codec switch can invalidate every old tag.
-                self.changed |= self.tracks_seen && self.codecs != labels;
-                self.no_video = tracks.as_array().is_some_and(Vec::is_empty);
+                self.changed |= self.tracks_seen && self.tracks != tracks;
+                self.no_video = tracks.codecs.is_empty() && !tracks.unidentified;
                 self.tracks_seen |= !self.no_video;
-                self.codecs = labels;
+                self.tracks = tracks;
                 return;
             }
-            Some("kVideoDecoderName") => {
+            "kVideoDecoderName" => {
+                let value = value.and_then(unpack);
                 let name = DECODERS
                     .iter()
                     .copied()
-                    .find(|&s| Some(s) == value.as_str());
+                    .find(|&s| Some(s) == value.as_deref());
                 (&mut self.decoder, name.unwrap_or("Unavailable"))
             }
-            Some("kIsPlatformVideoDecoder") => {
-                let platform = match (value.as_bool(), value.as_str()) {
-                    (Some(true), _) | (_, Some("true")) => "Yes",
-                    (Some(false), _) | (_, Some("false")) => "No",
+            "kIsPlatformVideoDecoder" => {
+                let platform = match value.and_then(unpack).as_deref() {
+                    Some("true") => "Yes",
+                    Some("false") => "No",
                     _ => "Unavailable",
                 };
                 (&mut self.platform, platform)
@@ -431,6 +512,26 @@ impl Player {
         }
     }
 
+    fn track_label(&self) -> &'static str {
+        // One known codec alongside an unidentified track is ambiguous.
+        if self.tracks.unidentified {
+            "unknown"
+        } else {
+            reported_label(self.tracks.codecs.iter(CODECS))
+        }
+    }
+
+    fn format_label(&self) -> &'static str {
+        if self.unidentified_format {
+            return "unknown";
+        }
+        reported_label(
+            self.markers
+                .iter(MARKERS)
+                .filter(|&marker| !matches!(marker, DIRECT_TEXTURE_BINDING | TEXTURE_COPY)),
+        )
+    }
+
     fn texture_path(&self) -> TexturePath {
         // A pixel format alone cannot establish whether a copy occurred.
         // A replay can contain both modes without identifying the latest.
@@ -438,8 +539,10 @@ impl Player {
             return TexturePath::Unknown;
         }
         match (
-            self.markers.contains(DIRECT_TEXTURE_BINDING),
-            self.markers.contains(TEXTURE_COPY),
+            self.markers
+                .iter(MARKERS)
+                .any(|m| m == DIRECT_TEXTURE_BINDING),
+            self.markers.iter(MARKERS).any(|m| m == TEXTURE_COPY),
         ) {
             (true, false) => TexturePath::Binding,
             (false, true) => TexturePath::Copy,
@@ -461,7 +564,8 @@ impl Player {
             DecodePath::Unknown => "Unknown",
         };
         let d3d = matches!(path, DecodePath::D3d11 | DecodePath::D3d12);
-        let texture_path = match self.texture_path() {
+        let texture = self.texture_path();
+        let texture_path = match texture {
             TexturePath::Binding => "GPU texture reuse observed",
             TexturePath::Copy => "GPU texture copy observed",
             TexturePath::Both => {
@@ -474,17 +578,32 @@ impl Player {
             self.decoder.unwrap_or("Unavailable"),
             self.platform.unwrap_or("Unavailable"),
         );
-        for (name, labels) in [
-            ("Video track codecs", Some(&self.codecs)),
-            ("Decoder output", d3d.then_some(&self.markers)),
+        for (name, labels, dictionary) in [
+            ("Video track codecs", Some(self.tracks.codecs), CODECS),
+            ("Decoder output", d3d.then_some(self.markers), MARKERS),
         ] {
             if let Some(labels) = labels.filter(|labels| !labels.is_empty()) {
                 let _ = write!(text, "\n{name}    ");
-                for (index, label) in labels.iter().enumerate() {
+                for (index, label) in labels.iter(dictionary).enumerate() {
                     if index != 0 {
                         text.push_str(", ");
                     }
                     text.push_str(label);
+                }
+            }
+        }
+        if matches!(texture, TexturePath::Binding | TexturePath::Copy) {
+            match (self.track_label(), self.format_label()) {
+                ("unknown" | "multiple", _) | (_, "unknown" | "multiple") => {
+                    text.push_str(
+                        "\nTexture report    Cannot isolate a single codec and output format.",
+                    );
+                }
+                (codec, format) => {
+                    let _ = write!(
+                        text,
+                        "\nSame player reported    {codec} track / {format} output"
+                    );
                 }
             }
         }
@@ -658,7 +777,7 @@ pub fn inspect(core: &ICoreWebView2, cb: impl FnOnce(String) + 'static) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{json, Value};
 
     #[test]
     fn concurrent_replays_have_fixed_slots_and_release_them_on_drop() {
@@ -1040,16 +1159,18 @@ mod tests {
 
     #[test]
     fn codecs_require_explicit_recognized_video_track_fields() {
-        assert_eq!(
-            codecs(&json!([{"codec":"hevc"}, {"codec":"av1"}, {"codec":"unknown"}])),
-            BTreeSet::from(["AV1", "HEVC"])
-        );
+        let tracks =
+            Tracks::parse(r#"[{"codec":"hevc"}, {"codec":"av1"}, {"codec":"unknown"}]"#).unwrap();
+        assert!(tracks.codecs.iter(CODECS).eq(["AV1", "HEVC"]));
+        assert!(tracks.unidentified);
         for value in [
             json!("av1"),
             json!({"codec":"vp9"}),
             json!([{"profile":"h264"}]),
         ] {
-            assert!(codecs(&value).is_empty());
+            if let Ok(tracks) = Tracks::parse(&value.to_string()) {
+                assert!(tracks.codecs.is_empty());
+            }
         }
     }
 }

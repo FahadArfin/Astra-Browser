@@ -133,6 +133,11 @@ const SHORTCUTS: &[Shortcut] = &[
         "Ctrl+Shift+Space",
         "MediaPlayPause"
     ),
+    shortcut!(
+        LightweightPlayer,
+        "Toggle lightweight player",
+        "Ctrl+Shift+K"
+    ),
     shortcut!(PlaybackStats, "Playback statistics", "Ctrl+Shift+U"),
     shortcut!(Fullscreen, "Toggle full screen", "F11"),
     shortcut!(DevTools, "Developer tools", "F12", "Ctrl+Shift+I"),

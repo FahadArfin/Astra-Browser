@@ -61,6 +61,8 @@ enum Command {
     ReviewInterrupted(COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON),
 }
 
+const STALE: &str = "This download has changed. Refresh Downloads to see the available actions.";
+
 /// One user-selectable action on a runtime-owned download. Holding a choice
 /// while a native dialog is open does not keep the operation or its view alive.
 pub struct Control {
@@ -87,15 +89,33 @@ impl Control {
             }
             Command::ReviewInterrupted(_) => "Interrupted · Resume unavailable",
         };
-        let path: String = self
-            .path
+        self.describe(action)
+    }
+
+    pub fn cancel_label(&self) -> String {
+        self.describe("Cancel")
+    }
+
+    pub fn cancel_confirmation(&self) -> String {
+        format!(
+            "Cancel this download and let WebView2 clean up its unfinished data?\r\n\r\n{}",
+            self.display_path(),
+        )
+    }
+
+    fn display_path(&self) -> String {
+        self.path
             .to_string_lossy()
             .chars()
             .filter(|c| {
                 !c.is_control()
                     && !matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
             })
-            .collect();
+            .collect()
+    }
+
+    fn describe(&self, action: &str) -> String {
+        let path = self.display_path();
         if let Some(progress) = self.progress {
             format!("{action}  ·  {}  ·  {path}", progress.label())
         } else {
@@ -116,22 +136,9 @@ impl Control {
     }
 
     pub fn apply(&self, core: &ICoreWebView2) -> std::result::Result<(), &'static str> {
-        const STALE: &str =
-            "This download has changed. Open Downloads to see the available actions.";
-        let transfer = self.transfer.upgrade().ok_or(STALE)?;
         let owner = transfer_owner(core).ok_or(STALE)?;
-        let is_current = owner
-            .operations
-            .borrow()
-            .iter()
-            .any(|(entry, _)| Rc::ptr_eq(entry, &transfer));
-        if !is_current || result_path(&transfer.download).as_ref() != Some(&self.path) {
-            return Err(STALE);
-        }
+        let transfer = self.current(&owner)?;
         if let Command::ReviewInterrupted(reason) = self.command {
-            if command(&transfer.download).ok().flatten() != Some(self.command) {
-                return Err(STALE);
-            }
             return Err(
                 if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_NO_SPACE {
                     "Free space on the destination drive, then refresh Downloads to check whether WebView2 can resume."
@@ -140,24 +147,50 @@ impl Control {
                 },
             );
         }
-        if self.command != Command::Pause {
+        let result = if self.command == Command::Pause {
+            unsafe { transfer.download.Pause() }
+        } else {
             if !crate::reputation_checks_required(core).unwrap_or(false) {
                 return Err("WebView2 could not confirm the reputation check setting.");
             }
             ensure_destination_available(&self.path)?;
-        }
-        if command(&transfer.download).ok().flatten() != Some(self.command)
-            || result_path(&transfer.download).as_ref() != Some(&self.path)
-        {
-            return Err(STALE);
-        }
-        let result = if self.command == Command::Pause {
-            unsafe { transfer.download.Pause() }
-        } else {
+            if !self.matches(&transfer) {
+                return Err(STALE);
+            }
             unsafe { transfer.download.Resume() }
         };
         owner.check(&transfer);
         result.map_err(|_| "WebView2 could not carry out the selected download action.")
+    }
+
+    pub fn cancel(&self, core: &ICoreWebView2) -> std::result::Result<(), &'static str> {
+        let owner = transfer_owner(core).ok_or(STALE)?;
+        let transfer = self.current(&owner)?;
+        // The runtime owns partial files and their cleanup.
+        let result = unsafe { transfer.download.Cancel() };
+        owner.check(&transfer);
+        result.map_err(|_| "WebView2 could not cancel this download.")
+    }
+
+    fn current(
+        &self,
+        owner: &Transfers<Observer>,
+    ) -> std::result::Result<Rc<Observer>, &'static str> {
+        let transfer = self.transfer.upgrade().ok_or(STALE)?;
+        let is_current = owner
+            .operations
+            .borrow()
+            .iter()
+            .any(|(entry, _)| Rc::ptr_eq(entry, &transfer));
+        if !is_current || !self.matches(&transfer) {
+            return Err(STALE);
+        }
+        Ok(transfer)
+    }
+
+    fn matches(&self, transfer: &Observer) -> bool {
+        result_path(&transfer.download).as_ref() == Some(&self.path)
+            && command(&transfer.download).ok().flatten() == Some(self.command)
     }
 }
 

@@ -1,8 +1,8 @@
 use super::{batch, Request, MAX_EVENT, MAX_PLAYERS};
-use serde::Deserialize;
+use serde::{de, Deserialize, Deserializer};
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeSet,
+    fmt,
     rc::Rc,
     time::Instant,
 };
@@ -14,59 +14,95 @@ use webview2_com::{
     },
     ProcessFailedEventHandler,
 };
-use windows::core::{w, Interface, BOOL};
+use windows::core::{w, Interface, BOOL, HSTRING};
 
 #[derive(Default)]
 struct ActivePlayers {
-    ids: BTreeSet<Box<str>>,
+    ids: Vec<Box<str>>,
     incomplete: bool,
     seen: bool,
 }
 
 impl ActivePlayers {
     fn invalidate(&mut self) {
-        self.ids.clear();
+        self.ids = Vec::new();
         self.incomplete = true;
     }
 
-    fn accept(&mut self, json: &str) -> Result<(), ()> {
-        if self.incomplete {
-            return Ok(());
-        }
+    fn accept(&mut self, json: &str) -> Result<Option<bool>, ()> {
         #[derive(Deserialize)]
         struct PlayerEvent {
-            value: String,
-        }
-        #[derive(Deserialize)]
-        struct Event<'a> {
-            #[serde(borrow)]
-            event: Option<&'a str>,
+            #[serde(rename = "value", deserialize_with = "deserialize_transition")]
+            playing: Option<bool>,
         }
 
         let (id, events) = batch::parse(json, "events", 256)?;
-        let player_id: &str = &id;
+        let mut transition = None;
         batch::visit(events, |record| {
             let item: PlayerEvent = serde_json::from_str(record).map_err(|_| ())?;
-            let event: Event<'_> = serde_json::from_str(&item.value).map_err(|_| ())?;
-            match event.event {
-                Some("kPlay") => {
-                    self.seen = true;
-                    if !self.ids.contains(player_id) {
-                        if self.ids.len() == MAX_PLAYERS {
-                            return Err(());
-                        }
-                        self.ids.insert(player_id.into());
-                    }
-                }
-                Some("kPause" | "kEnded" | "kSuspended" | "kWebMediaPlayerDestroyed" | "kLoad") => {
-                    self.seen = true;
-                    self.ids.remove(player_id);
-                }
-                _ => {}
+            if item.playing.is_some() {
+                transition = item.playing;
             }
             Ok(())
-        })
+        })?;
+
+        // Each batch describes one player. Apply its final transition once,
+        // including when the initial replay contains both starts and stops.
+        let Some(playing) = transition else {
+            return Ok(None);
+        };
+        let index = self
+            .ids
+            .iter()
+            .position(|known| known.as_ref() == id.as_ref());
+        match (playing, index) {
+            (true, None) => {
+                if self.ids.len() == MAX_PLAYERS {
+                    return Err(());
+                }
+                self.ids.push(id.into_owned().into_boxed_str());
+            }
+            (false, Some(index)) => {
+                self.ids.swap_remove(index);
+            }
+            _ => {}
+        }
+        self.seen = true;
+        Ok(transition)
     }
+}
+
+fn deserialize_transition<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<bool>, D::Error> {
+    struct Transition;
+
+    impl de::Visitor<'_> for Transition {
+        type Value = Option<bool>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a JSON-encoded Media event")
+        }
+
+        fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+            #[derive(Deserialize)]
+            struct Event<'a> {
+                #[serde(borrow)]
+                event: Option<&'a str>,
+            }
+
+            let event: Event<'_> = serde_json::from_str(value).map_err(E::custom)?;
+            Ok(match event.event {
+                Some("kPlay") => Some(true),
+                Some("kPause" | "kEnded" | "kSuspended" | "kWebMediaPlayerDestroyed" | "kLoad") => {
+                    Some(false)
+                }
+                _ => None,
+            })
+        }
+    }
+
+    deserializer.deserialize_str(Transition)
 }
 
 #[derive(Clone, Copy)]
@@ -161,20 +197,22 @@ impl PlaybackWatch {
             }
             let json = batch::read(args, MAX_EVENT);
             let mut players = session.players.borrow_mut();
-            let tracked_before = players.ids.len();
-            let seen_before = players.seen;
-            players.seen = false;
-            if json.is_none_or(|payload| players.accept(&payload).is_err()) {
-                players.invalidate();
-            }
-            if players.seen
-                && matches!(session.phase.get(), Phase::Enabled)
-                && (tracked_before != players.ids.len() || players.ids.is_empty())
-            {
+            let transition = json
+                .as_deref()
+                .ok_or(())
+                .and_then(|payload| players.accept(payload));
+            let reconcile = match transition {
+                Err(()) => {
+                    players.invalidate();
+                    true
+                }
+                Ok(Some(playing)) => playing || players.ids.is_empty(),
+                Ok(None) => false,
+            };
+            if reconcile && !matches!(session.sample.get(), Sample::Unrequested) {
                 session.document.set(session.document.get().wrapping_add(1));
                 session.sample.set(Sample::Unrequested);
             }
-            players.seen |= seen_before;
             Ok(())
         }));
         let mut token = 0;
@@ -236,6 +274,11 @@ impl PlaybackWatch {
         if self.failed() || !is_awake(&self.session.core) {
             return None;
         }
+        // A native active player already answers the playback question. Seed
+        // the fallback only when the protocol cannot establish playback.
+        if !self.session.players.borrow().ids.is_empty() {
+            return Some(true);
+        }
         if matches!(self.session.sample.get(), Sample::Unrequested) {
             self.read_document();
         }
@@ -264,7 +307,9 @@ impl PlaybackWatch {
     fn read_document(&self) {
         // Seed the document and reconcile native lifecycle transitions. No timer
         // requests a new scan while the same observation remains current.
-        let script = w!("(()=>{let remaining=64,incomplete=false;for(const tag of ['video','audio']){const media=document.getElementsByTagName(tag);let i=0;for(;i<media.length&&remaining>0;i++,remaining--){const el=media[i];if(!el.paused&&!el.ended)return true;}incomplete||=i<media.length;}return incomplete?null:false;})()");
+        static SCRIPT: std::sync::LazyLock<HSTRING> = std::sync::LazyLock::new(|| {
+            HSTRING::from("(()=>{let remaining=64,incomplete=false;for(const tag of ['video','audio']){const media=document.getElementsByTagName(tag);let i=0;for(;i<media.length&&remaining>0;i++,remaining--){const el=media[i];if(!el.paused&&!el.ended)return true;}incomplete||=i<media.length;}return incomplete?null:false;})()")
+        });
         let session = &self.session;
         let document = session.document.get();
         let weak = Rc::downgrade(session);
@@ -284,7 +329,7 @@ impl PlaybackWatch {
             }
             Ok(())
         }));
-        if unsafe { session.core.ExecuteScript(script, &done) }.is_err() {
+        if crate::player_frame::execute(&session.core, &SCRIPT, &done).is_err() {
             session.sample.set(Sample::Complete(None));
         }
     }

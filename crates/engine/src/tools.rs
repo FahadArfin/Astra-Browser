@@ -30,7 +30,7 @@ use windows::Win32::System::Variant::VariantTimeToSystemTime;
 use windows::Win32::UI::Shell::SHCreateMemStream;
 
 mod previews;
-pub use previews::thumbnail;
+pub use previews::{preview_player_route, thumbnail};
 #[cfg(test)]
 mod preview_smoke;
 

@@ -42,13 +42,15 @@ pub struct Placement {
 #[derive(Default)]
 pub struct Sampler {
     pending: Option<Request>,
-    by_frame: HashMap<u32, Usage>,
+    by_frame: Summary,
 }
+
+type Summary = HashMap<u32, Usage>;
 
 struct Request {
     at: Instant,
     counters: Counters,
-    result: Rc<Cell<Option<Frames>>>,
+    result: Rc<Cell<Option<Summary>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -82,12 +84,11 @@ impl Sampler {
             // The dialog polls every two seconds. Drop delayed callbacks
             // instead of joining old frame data to a later navigation.
             if request.at.elapsed() <= Duration::from_secs(4) {
-                let Some(frames) = request.result.take() else {
+                let Some(summary) = request.result.take() else {
                     self.pending = Some(request);
                     return;
                 };
-                self.by_frame =
-                    attribute(&frames, &request.counters, &counters).unwrap_or_default();
+                self.by_frame = account(summary, &request.counters, &counters);
             }
         }
         if counters.is_empty() {
@@ -98,8 +99,15 @@ impl Sampler {
         let handler =
             GetProcessExtendedInfosCompletedHandler::create(Box::new(move |status, infos| {
                 if let Some(result) = weak.upgrade() {
-                    let frames = status.ok().and(infos).and_then(collect);
-                    result.set(Some(frames.unwrap_or_default()));
+                    // Discard the full frame graph before returning to the
+                    // message loop. Only root counts and unique PIDs need to
+                    // survive until the next process sample.
+                    let summary = status
+                        .ok()
+                        .and(infos)
+                        .and_then(collect)
+                        .and_then(|frames| summarize(&frames));
+                    result.set(Some(summary.unwrap_or_default()));
                 }
                 Ok(())
             }));
@@ -168,23 +176,31 @@ impl Site {
         // media query should neither exhaust the budget nor enter the parser.
         // Source returns a NUL-terminated buffer owned above. Read sequentially
         // and stop at the first NUL, including while examining the prefix.
-        let starts_with = |prefix: &[u8]| {
+        let starts_with = |offset: usize, prefix: &[u8]| {
             prefix.iter().enumerate().all(|(index, expected)| {
-                let unit = unsafe { *raw.0.add(index) };
+                let unit = unsafe { *raw.0.add(offset + index) };
                 unit != 0 && u8::try_from(unit).is_ok_and(|ch| ch.eq_ignore_ascii_case(expected))
             })
         };
-        let start = if starts_with(b"https://") {
+        // A blob URL can carry a serialized HTTP(S) creator origin. Only
+        // inspect that authority. Opaque blob:null and nested schemes remain
+        // unknown. Advance past the prefix only after reading all five units.
+        let offset = if starts_with(0, b"blob:") { 5 } else { 0 };
+        let start = if starts_with(offset, b"https://") {
             8
-        } else if starts_with(b"http://") {
+        } else if starts_with(offset, b"http://") {
             7
         } else {
             return None;
         };
-        for index in start..=8192 {
+        for index in offset + start..=8192 {
             let unit = unsafe { *raw.0.add(index) };
+            if offset != 0 && (unit <= 32 || (*b"@\\?#").map(u16::from).contains(&unit)) {
+                return None;
+            }
             if unit == 0 || (*b"/?#").map(u16::from).contains(&unit) {
-                let authority = unsafe { std::slice::from_raw_parts(raw.0, index) };
+                let authority =
+                    unsafe { std::slice::from_raw_parts(raw.0.add(offset), index - offset) };
                 return Self::parse(&String::from_utf16(authority).ok()?);
             }
         }
@@ -293,7 +309,7 @@ fn collect(infos: ICoreWebView2ProcessExtendedInfoCollection) -> Option<Frames> 
     Some(frames)
 }
 
-fn attribute(frames: &Frames, before: &Counters, after: &Counters) -> Option<HashMap<u32, Usage>> {
+fn summarize(frames: &Frames) -> Option<Summary> {
     // Resolve cross-process children by ID. Count every root, including
     // WebViews absent from the dialog, when determining whether a PID is shared.
     let mut owners = BTreeMap::<u32, BTreeSet<u32>>::new();
@@ -306,10 +322,7 @@ fn attribute(frames: &Frames, before: &Counters, after: &Counters) -> Option<Has
             root = parent;
         }
         owners.entry(frame.pid).or_default().insert(root);
-        let usage = result.entry(root).or_insert_with(|| Usage {
-            working_set_bytes: Some(0),
-            ..Usage::default()
-        });
+        let usage = result.entry(root).or_default();
         if let Some(parent) = frame.parent {
             match frame.cross_site {
                 Some(true) if frames.get(&parent)?.pid != frame.pid => {
@@ -322,33 +335,43 @@ fn attribute(frames: &Frames, before: &Counters, after: &Counters) -> Option<Has
         }
     }
 
-    let mut invalid = BTreeSet::new();
     for (pid, roots) in owners {
         let shared = roots.len() > 1;
-        // The prior sample establishes identity only. Use the same working
-        // set as the process table, even when it changed during the request.
-        let stable = after.get(&pid).filter(|current| {
-            before
-                .get(&pid)
-                .is_some_and(|prior| prior.start == current.start)
-        });
         for root in roots {
-            let Some(sample) = stable else {
-                // A missing or recycled child PID invalidates the entire tab.
-                invalid.insert(root);
-                continue;
-            };
             let usage = result.get_mut(&root)?;
             usage.pids.push(pid);
             usage.shared |= shared;
-            usage.working_set_bytes = match (usage.shared, usage.working_set_bytes, sample.bytes) {
-                (false, Some(total), Some(bytes)) => total.checked_add(bytes),
-                _ => None,
-            };
         }
     }
-    result.retain(|id, _| !invalid.contains(id));
     Some(result)
+}
+
+fn account(mut summary: Summary, before: &Counters, after: &Counters) -> Summary {
+    summary.retain(|_, usage| {
+        let mut total = (!usage.shared).then_some(0u64);
+        for pid in &usage.pids {
+            // Verify every PID even when shared or unreadable. A recycled
+            // child invalidates both the RAM and the placement observations.
+            let Some(sample) = after.get(pid) else {
+                return false;
+            };
+            if before
+                .get(pid)
+                .is_none_or(|prior| prior.start != sample.start)
+            {
+                return false;
+            }
+            total = total.and_then(|sum| sum.checked_add(sample.bytes?));
+        }
+        usage.working_set_bytes = total;
+        true
+    });
+    summary
+}
+
+#[cfg(test)]
+fn attribute(frames: &Frames, before: &Counters, after: &Counters) -> Option<Summary> {
+    Some(account(summarize(frames)?, before, after))
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 //! Credential policy shared by URL recall, profile snapshots and migration.
 //! Active navigations must keep their original URL, including sign-in redirects.
-use std::sync::OnceLock;
+use std::{borrow::Cow, sync::OnceLock};
 use url::{form_urlencoded, Url};
 
 /// Keep credential-bearing destinations out of history, imports and suggestions.
@@ -13,6 +13,7 @@ const MAX_REDIRECTS: usize = 3;
 
 fn has_secrets(url: &Url, depth: usize) -> bool {
     has_userinfo(url)
+        || credential_route(url.path())
         || secret_path(url.path(), depth)
         || url.query().is_some_and(|query| secret_query(query, depth))
         || url
@@ -21,7 +22,7 @@ fn has_secrets(url: &Url, depth: usize) -> bool {
 }
 
 pub fn needs_review(value: &str) -> bool {
-    value.contains(['@', '?', '#', ';'])
+    value.contains(['@', '?', '#', ';', '%', '\\']) || value.contains("/.") || route_segments(value)
 }
 
 /// Scrub a detached copy for undo or persistence. Never mutate a live navigation.
@@ -41,6 +42,13 @@ pub fn redact_url(value: &mut String) -> bool {
         value.clear();
         return true;
     };
+
+    // Route credentials may span multiple segments. Replaying even a truncated
+    // route could submit an action, so discard the whole archived destination.
+    if credential_route(parsed.path()) {
+        value.clear();
+        return true;
+    }
 
     let mut changed = has_userinfo(&parsed);
     if changed && (parsed.set_password(None).is_err() || parsed.set_username("").is_err()) {
@@ -104,6 +112,62 @@ fn has_userinfo(url: &Url) -> bool {
     !url.username().is_empty() || url.password().is_some()
 }
 
+// Recognize password recovery and single-use sign-in paths, including hash
+// routers. A bare sign-in form without a following payload is safe to recall.
+fn credential_route(path: &str) -> bool {
+    // Decode escaped separators for inspection only. Never write a decoded
+    // path back into the URL or navigate to it.
+    route_segments(path)
+        || (path.contains('%')
+            && form_urlencoded::parse(path.as_bytes())
+                .any(|(key, value)| encoded_route(&key) || encoded_route(&value)))
+}
+
+fn encoded_route(path: &str) -> bool {
+    route_segments(path)
+        || path.split(';').skip(1).any(|field| {
+            let name = field.split(['=', '/', '&']).next().unwrap_or_default();
+            secret_name(&normalized(name))
+        })
+}
+
+fn route_segments(path: &str) -> bool {
+    let mut previous = "";
+    let mut payload_follows = false;
+    for segment in path.split('/').filter(|part| !part.is_empty()) {
+        if payload_follows {
+            return true;
+        }
+        // ASP.NET cookieless sessions and forms authentication.
+        if (segment.starts_with("(S(") || segment.starts_with("(F(")) && segment.ends_with("))") {
+            return true;
+        }
+        payload_follows = match segment.as_bytes().first() {
+            Some(b'r' | b'R') => {
+                segment.eq_ignore_ascii_case("reset-password")
+                    || segment.eq_ignore_ascii_case("reset_password")
+                    || segment.eq_ignore_ascii_case("resetpassword")
+                    || (segment.eq_ignore_ascii_case("reset")
+                        && previous.eq_ignore_ascii_case("password"))
+            }
+            Some(b'p' | b'P') => {
+                segment.eq_ignore_ascii_case("password-reset")
+                    || segment.eq_ignore_ascii_case("password_reset")
+                    || (segment.eq_ignore_ascii_case("password")
+                        && previous.eq_ignore_ascii_case("reset"))
+            }
+            Some(b'm' | b'M') => {
+                segment.eq_ignore_ascii_case("magic-link")
+                    || segment.eq_ignore_ascii_case("magic_link")
+                    || segment.eq_ignore_ascii_case("magiclink")
+            }
+            _ => false,
+        };
+        previous = segment;
+    }
+    false
+}
+
 fn secret_path(path: &str, depth: usize) -> bool {
     // Servlet containers can carry a session ID in a path parameter even
     // on addresses with no query string or hash.
@@ -123,7 +187,8 @@ fn fragment_metadata(fragment: &str) -> bool {
 }
 
 fn secret_fragment(fragment: &str, depth: usize) -> bool {
-    secret_query(fragment, depth)
+    credential_route(fragment.split('?').next().unwrap_or_default())
+        || secret_query(fragment, depth)
         || fragment
             .split_once('?')
             .is_some_and(|(_, query)| secret_query(query, depth))
@@ -135,7 +200,14 @@ fn secret_query(query: &str, depth: usize) -> bool {
 
 fn secret_field(field: &str, depth: usize) -> bool {
     form_fields(field).any(|(name, value)| {
+        // Frameworks commonly serialize controls as user[password] or
+        // credentials.access_token. Inspect each component as well as the
+        // full normalized name (for example, access.token).
         secret_name(&normalized(&name))
+            || (name.contains(['[', '.'])
+                && name
+                    .split(['[', ']', '.'])
+                    .any(|part| secret_name(&normalized(part))))
             || secret_nested_url(&name, depth)
             || secret_nested_url(&value, depth)
     })
@@ -144,15 +216,13 @@ fn secret_field(field: &str, depth: usize) -> bool {
 fn redirect_metadata(field: &str) -> bool {
     form_fields(field).any(|(name, _)| {
         matches!(
-            normalized(&name).as_str(),
+            normalized(&name).as_ref(),
             "state" | "nonce" | "sessionstate"
         )
     })
 }
 
-fn form_fields(
-    field: &str,
-) -> impl Iterator<Item = (std::borrow::Cow<'_, str>, std::borrow::Cow<'_, str>)> {
+fn form_fields(field: &str) -> impl Iterator<Item = (Cow<'_, str>, Cow<'_, str>)> {
     // Some servers accept semicolons as separators in form data.
     field
         .split(';')
@@ -174,7 +244,8 @@ fn secret_encoded_fields(value: &str, depth: usize) -> bool {
 
 fn secret_nested_url(value: &str, depth: usize) -> bool {
     if !value.contains(['@', '?', '#', ';']) {
-        return value.contains(['%', '=']) && secret_encoded_fields(value, depth);
+        return (value.contains('/') && credential_route(value))
+            || (value.contains(['%', '=']) && secret_encoded_fields(value, depth));
     }
     // Resolve bare relative callbacks as well as absolute and scheme-relative
     // links. The fixed base is only used by the parser.
@@ -184,11 +255,19 @@ fn secret_nested_url(value: &str, depth: usize) -> bool {
         .is_ok_and(|url| depth == 0 || has_secrets(&url, depth - 1))
 }
 
-fn normalized(name: &str) -> String {
-    name.chars()
-        .flat_map(char::to_lowercase)
-        .filter(char::is_ascii_alphanumeric)
-        .collect()
+fn normalized(name: &str) -> Cow<'_, str> {
+    if name
+        .bytes()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+    {
+        return Cow::Borrowed(name);
+    }
+    Cow::Owned(
+        name.chars()
+            .flat_map(char::to_lowercase)
+            .filter(char::is_ascii_alphanumeric)
+            .collect(),
+    )
 }
 
 fn secret_name(key: &str) -> bool {

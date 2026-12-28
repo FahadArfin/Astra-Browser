@@ -29,6 +29,7 @@ const TITLE: &str = "Return YouTube Dislike";
 const PROJECT: &str = "https://www.returnyoutubedislike.com/";
 const MAX_BODY: usize = 8 * 1024;
 const REQUEST_BUDGET: Duration = Duration::from_secs(15);
+const ESTIMATE_LIFETIME: Duration = Duration::from_secs(120);
 const START_FAILED: &str = "Astra could not start the dislike lookup.";
 const BAD_RESPONSE: &str = "Return YouTube Dislike sent an invalid response.";
 const TIMED_OUT: &str = "The dislike lookup timed out. Try again later.";
@@ -107,6 +108,7 @@ impl From<&'static str> for Failure {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Counts {
     dislikes: u64,
     likes: Option<u64>,
@@ -114,22 +116,37 @@ struct Counts {
 
 type Reply = Result<Counts, Failure>;
 
+enum PendingResult {
+    Request(Receiver<Reply>),
+    Cached(Counts),
+}
+
 struct Pending {
     owner: HWND,
     window: u64,
     video: VideoId,
-    result: Receiver<Reply>,
+    result: PendingResult,
+}
+
+#[derive(Clone, Copy)]
+struct RecentEstimate {
+    owner: HWND,
+    window: u64,
+    video: VideoId,
+    counts: Counts,
+    recorded: Instant,
 }
 
 struct Lookup {
     confirming: bool,
     pending: Option<Pending>,
     retry_at: Option<Instant>,
+    recent: Option<RecentEstimate>,
 }
 
 thread_local! {
     static LOOKUP: RefCell<Lookup> = const {
-        RefCell::new(Lookup { confirming: false, pending: None, retry_at: None })
+        RefCell::new(Lookup { confirming: false, pending: None, retry_at: None, recent: None })
     };
 }
 
@@ -142,35 +159,57 @@ pub(super) fn open(owner: HWND, window: u64, url: &str) {
         );
         return;
     };
-    let unavailable = LOOKUP.with(|lookup| {
+    let should_confirm = LOOKUP.with(|lookup| {
         let mut lookup = lookup.borrow_mut();
         if let Some(pending) = &lookup.pending {
-            if pending.owner == owner && pending.video == video {
-                return Some(format!(
+            if pending.window == window && pending.owner == owner && pending.video == video {
+                return Err(format!(
                     "Looking up estimated dislikes for {}. The result will appear in this window.",
                     video.as_str()
                 ));
             }
-            return Some(
+            return Err(
                 "Another dislike lookup is in progress. Try again when it finishes.".into(),
             );
         }
         if lookup.confirming {
-            return Some("A dislike lookup is waiting for confirmation.".into());
+            return Err("A dislike lookup is waiting for confirmation.".into());
+        }
+        if lookup
+            .recent
+            .is_some_and(|estimate| estimate.recorded.elapsed() >= ESTIMATE_LIFETIME)
+        {
+            lookup.recent = None;
+        }
+        // Reuse the last successful lookup only within its requesting window.
+        if let Some(estimate) = lookup.recent.filter(|estimate| {
+            estimate.window == window && estimate.owner == owner && estimate.video == video
+        }) {
+            lookup.pending = Some(Pending {
+                owner,
+                window,
+                video,
+                result: PendingResult::Cached(estimate.counts),
+            });
+            return Ok(false);
         }
         if let Some(remaining) = lookup
             .retry_at
             .and_then(|deadline| deadline.checked_duration_since(Instant::now()))
         {
-            return Some(retry_message(remaining));
+            return Err(retry_message(remaining));
         }
         lookup.retry_at = None;
         lookup.confirming = true;
-        None
+        Ok(true)
     });
-    if let Some(message) = unavailable {
-        dialog::info(owner, TITLE, &message);
-        return;
+    match should_confirm {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(message) => {
+            dialog::info(owner, TITLE, &message);
+            return;
+        }
     }
 
     let id = video.as_str();
@@ -201,7 +240,7 @@ pub(super) fn open(owner: HWND, window: u64, url: &str) {
             owner,
             window,
             video,
-            result,
+            result: PendingResult::Request(result),
         });
     });
 }
@@ -210,42 +249,64 @@ impl App {
     pub(super) fn poll_dislike_lookup(&mut self) {
         let completed = LOOKUP.with(|lookup| {
             let mut lookup = lookup.borrow_mut();
-            let reply = match lookup.pending.as_ref()?.result.try_recv() {
-                Ok(reply) => reply,
-                Err(TryRecvError::Empty) => return None,
-                Err(TryRecvError::Disconnected) => {
-                    Err("The dislike lookup stopped unexpectedly.".into())
+            let (reply, from_cache) = match &lookup.pending.as_ref()?.result {
+                PendingResult::Cached(counts) => (Ok(*counts), true),
+                PendingResult::Request(result) => {
+                    let reply = match result.try_recv() {
+                        Ok(reply) => reply,
+                        Err(TryRecvError::Empty) => return None,
+                        Err(TryRecvError::Disconnected) => {
+                            Err("The dislike lookup stopped unexpectedly.".into())
+                        }
+                    };
+                    (reply, false)
                 }
             };
             if let Err(Failure::RateLimited(delay)) = &reply {
                 lookup.retry_at = Instant::now().checked_add(*delay);
             }
-            Some((lookup.pending.take()?, reply))
+            Some((lookup.pending.take()?, reply, from_cache))
         });
-        if let Some((request, reply)) = completed {
-            if self.closing.is_none()
-                && self
-                    .frames
-                    .get(&request.window)
-                    .is_some_and(|frame| frame.hwnd == request.owner)
-                && show_result(request.owner, request.video.as_str(), reply)
-            {
-                // Keep the project page in the requesting Astra profile, including private windows.
-                self.popup.hide();
-                if self
-                    .state
-                    .session
-                    .new_tab(request.window, PROJECT.into(), true)
-                    == 0
-                {
-                    dialog::info(request.owner, TITLE, "Could not open a new tab.");
-                    return;
-                }
-                self.dirty = true;
-                if let Err(error) = self.sync() {
-                    dialog::info(request.owner, TITLE, &error);
-                }
-            }
+        let Some((request, reply, from_cache)) = completed else {
+            return;
+        };
+        if self.closing.is_some()
+            || self
+                .frames
+                .get(&request.window)
+                .is_none_or(|frame| frame.hwnd != request.owner)
+        {
+            return;
+        }
+        if let (false, Ok(counts)) = (from_cache, &reply) {
+            LOOKUP.with(|lookup| {
+                lookup.borrow_mut().recent = Some(RecentEstimate {
+                    owner: request.owner,
+                    window: request.window,
+                    video: request.video,
+                    counts: *counts,
+                    recorded: Instant::now(),
+                });
+            });
+        }
+        if !show_result(request.owner, request.video.as_str(), reply, from_cache) {
+            return;
+        }
+
+        // Keep the project page in the requesting Astra profile, including private windows.
+        self.popup.hide();
+        if self
+            .state
+            .session
+            .new_tab(request.window, PROJECT.into(), true)
+            == 0
+        {
+            dialog::info(request.owner, TITLE, "Could not open a new tab.");
+            return;
+        }
+        self.dirty = true;
+        if let Err(error) = self.sync() {
+            dialog::info(request.owner, TITLE, &error);
         }
     }
 }
@@ -255,7 +316,7 @@ fn wide(value: &str) -> Vec<u16> {
 }
 
 // Only an explicit visit action opens the project page.
-fn show_result(owner: HWND, video: &str, reply: Reply) -> bool {
+fn show_result(owner: HWND, video: &str, reply: Reply, from_cache: bool) -> bool {
     let counts = match reply {
         Ok(counts) => counts,
         Err(Failure::Unavailable(message)) => {
@@ -269,6 +330,9 @@ fn show_result(owner: HWND, video: &str, reply: Reply) -> bool {
     };
     let heading = format!("{} estimated dislikes", grouped_count(counts.dislikes));
     let mut detail = format!("YouTube video {video}\nEstimate provided by Return YouTube Dislike.");
+    if from_cache {
+        detail.push_str("\nFrom a recent lookup in this window.");
+    }
     if let Some(likes) = counts.likes {
         detail.push_str(&format!(
             "\nLikes reported by the service · {}",
@@ -433,7 +497,7 @@ fn fetch(video: VideoId) -> Reply {
     }
     match status_code(&request)? {
         200 => read_estimate(&request, video, started),
-        404 | 410 => Err(NO_ESTIMATE.into()),
+        204 | 404 | 410 => Err(NO_ESTIMATE.into()),
         429 => Err(Failure::RateLimited(retry_delay(&request))),
         500..=599 => {
             Err("Return YouTube Dislike is temporarily unavailable. Try again later.".into())
@@ -481,7 +545,7 @@ fn retry_delay(request: &Handle) -> Duration {
 #[derive(Deserialize)]
 struct Estimate<'a> {
     id: &'a str,
-    dislikes: u64,
+    dislikes: Option<u64>,
     likes: Option<u64>,
     deleted: bool,
 }
@@ -525,7 +589,7 @@ fn read_estimate(request: &Handle, video: &str, started: Instant) -> Reply {
         return Err(NO_ESTIMATE.into());
     }
     Ok(Counts {
-        dislikes: estimate.dislikes,
+        dislikes: estimate.dislikes.ok_or(BAD_RESPONSE)?,
         likes: estimate.likes,
     })
 }

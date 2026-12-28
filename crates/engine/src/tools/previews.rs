@@ -58,30 +58,40 @@ fn still_current(core: &ICoreWebView2, source: &str, valid: &Weak<()>) -> bool {
     current_source(core).ok().as_deref() == Some(source) && valid.strong_count() != 0
 }
 
-// Player routes may be between videos, still attaching a MediaSource, or
-// drawing into a canvas. Avoid even waking the renderer for a DOM check.
-fn player_route(source: &str) -> bool {
-    let Ok(url) = url::Url::parse(source) else {
+/// Fast preview policy for an already serialized browser URL. The shell can
+/// skip moving the controller offscreen, allocating a lease and arming its
+/// timer. Recheck WebView2's own source before probing the renderer as well.
+/// This is a capture heuristic, never an origin or navigation check.
+pub fn preview_player_route(source: &str) -> bool {
+    let Some(rest) = source
+        .strip_prefix("https://")
+        .or_else(|| source.strip_prefix("http://"))
+    else {
         return false;
     };
-    let Some(host) = url.domain() else {
-        return false;
-    };
+    // WebView2 already canonicalizes the scheme and domain. Borrow just
+    // the authority and first path segment, even for long playlist URLs.
+    let (authority, suffix) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+    let server = authority.rsplit_once('@').map_or(authority, |(_, s)| s);
+    let host = server.split_once(':').map_or(server, |(h, _)| h);
     let host = host.trim_end_matches('.');
     match host {
         // Twitch also autoplays on the front page and serves channels at
         // arbitrary top-level paths. Use text cards throughout the main site.
         "twitch.tv" | "www.twitch.tv" | "m.twitch.tv" | "player.twitch.tv" | "clips.twitch.tv"
-        | "youtu.be" => true,
+        | "youtu.be" | "www.youtu.be" => true,
         "youtube.com"
         | "www.youtube.com"
         | "m.youtube.com"
         | "music.youtube.com"
         | "youtube-nocookie.com"
-        | "www.youtube-nocookie.com" => matches!(
-            url.path().split('/').nth(1),
-            Some("watch" | "live" | "shorts" | "embed" | "clip" | "v")
-        ),
+        | "www.youtube-nocookie.com" => {
+            let path = suffix.strip_prefix('/').unwrap_or_default();
+            matches!(
+                path.split(['/', '?', '#']).next(),
+                Some("watch" | "watch_popup" | "live" | "shorts" | "embed" | "clip" | "v")
+            )
+        }
         _ => false,
     }
 }
@@ -106,7 +116,7 @@ pub fn thumbnail(
     // recheck the lease after the synchronous WebView2 calls above.
     if valid.strong_count() == 0
         || source.len() > 16 * 1024
-        || player_route(&source)
+        || preview_player_route(&source)
         || started.elapsed() >= DISPATCH_LIMIT
     {
         return;
@@ -134,14 +144,16 @@ pub fn thumbnail(
                 // A muted player may pause as its controller moves offscreen.
                 // A decoded frame is still costly to copy back in this state.
                 if (!video.paused || video.seeking || video.srcObject || video.mediaKeys ||
-                    (video.readyState >= 2 && video.videoWidth && !video.ended)) return false;
+                    (video.readyState >= 2 && video.videoWidth)) return false;
             }
             // Cross-origin players aren't visible in the top-level video list.
             // Inspect only the frame URL, without reading its document.
             const frames = document.getElementsByTagName('iframe');
             if (frames.length > 32) return false;
+            if (!frames.length) return true;
+            const player = /^https?:\/\/(?:[\w-]+\.)*(?:youtube(?:-nocookie)?\.com\.?(?::\d+)?\/(?:embed|v|watch_popup)|(?:player|clips)\.twitch\.tv\.?(?::\d+)?)(?:[/?#]|$)/i;
             for (const frame of frames) {
-                if (/^https?:\/\/(?:[\w-]+\.)*(?:youtube(?:-nocookie)?\.com\/embed\/|(?:player|clips)\.twitch\.tv\/)/i.test(frame.src)) return false;
+                if (player.test(frame.src)) return false;
             }
             return true;
         })()"#),

@@ -1,8 +1,34 @@
 //! Local declarations only. Never dispatch a vault command or inspect form data.
 
-use super::{broad_site, Item, Manifest};
+use super::{broad_site, extension_profile, Item, Manifest};
 use serde::Deserialize;
 use std::fmt::Write;
+use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2;
+use windows::core::BOOL;
+
+/// Built-in WebView2 preferences for the same profile as the listed extension.
+pub struct BrowserAutofill {
+    pub password_autosave: bool,
+    pub general_autofill: bool,
+}
+
+pub fn browser_autofill(core: &ICoreWebView2) -> Option<BrowserAutofill> {
+    let profile = extension_profile(core).ok()?;
+    let mut password_autosave = BOOL::default();
+    let mut general_autofill = BOOL::default();
+    unsafe {
+        profile
+            .IsPasswordAutosaveEnabled(&mut password_autosave)
+            .ok()?;
+        profile
+            .IsGeneralAutofillEnabled(&mut general_autofill)
+            .ok()?;
+    }
+    Some(BrowserAutofill {
+        password_autosave: password_autosave.as_bool(),
+        general_autofill: general_autofill.as_bool(),
+    })
+}
 
 #[derive(Deserialize)]
 pub(super) struct Command {

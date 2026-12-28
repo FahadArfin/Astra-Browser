@@ -2,6 +2,10 @@
 
 Astra can browse the web and recover local workspaces. Keep your primary browser and an independent copy of any session export. This build is unsigned, has no automatic application updater, and has not passed a production security or accessibility review. See the [security model](SECURITY.md).
 
+## Lightweight player
+
+An embedded video may require a click, display ads, choose a different rendition or be unavailable. Login state, playlist continuity, chat, time offsets and the full page history may be lost when switching. Use Ctrl+Shift+K to reopen the regular page. The standard diagnostics can show frame progression without the embedded decoder name. Developer tests can inspect the frame separately in disposable profiles. Native automatic floating and picture-in-picture may be unavailable for cross-origin content.
+
 ## Before using real accounts
 
 - Windows and the installed Evergreen runtime provide the web platform, renderer sandbox and certificate handling. Astra's host and browser broker run with the launching user's rights. Enterprise policy and the actual sandbox configuration have not been exhaustively validated. WebView2 sends required diagnostics and reputation checks to Microsoft. Astra adds no analytics service.

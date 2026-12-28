@@ -26,12 +26,23 @@ struct Preview {
 #[derive(Default)]
 struct Protections<'a> {
     // Reversed ASCII hostnames put parents and descendants next to each other.
-    exceptions: BTreeSet<String>,
+    exceptions: BTreeSet<Box<str>>,
     disabled: HashSet<Cow<'a, str>>,
 }
 
 fn simple_host(rule: &str) -> Option<Cow<'_, str>> {
-    let host = rule.strip_prefix("||")?.strip_suffix('^')?;
+    domain_host(rule.strip_prefix("||")?.strip_suffix('^')?)
+}
+
+fn block_host(rule: &str) -> Option<Cow<'_, str>> {
+    let host = match rule.strip_prefix("||") {
+        Some(host) => host.strip_suffix('^')?,
+        None => rule,
+    };
+    domain_host(host)
+}
+
+fn domain_host(host: &str) -> Option<Cow<'_, str>> {
     if host.len() > MAX_HOST_BYTES
         || !host.contains('.')
         || host.ends_with('.')
@@ -75,18 +86,22 @@ fn disabled_host(rule: &str) -> Option<Cow<'_, str>> {
     {
         return None;
     }
-    simple_host(pattern)
+    block_host(pattern)
 }
 
 fn exception_host(rule: &str) -> Option<Cow<'_, str>> {
     let Some((pattern, options)) = rule.split_once('$') else {
         return simple_host(rule);
     };
-    // These options restrict a resource exception to its own host. Skip all
-    // overlapping blocks because Astra cannot preserve the narrower scope.
-    let resource_only = options.split(',').all(|option| {
+    // These qualifiers narrow an exception. Protect the entire host namespace
+    // because the native block list has no source, destination or type scopes.
+    let scoped = options.split(',').map(str::trim).all(|option| {
+        if let Some((name, domains)) = option.split_once('=') {
+            return matches!(name, "domain" | "from" | "to" | "denyallow")
+                && !domains.trim().is_empty();
+        }
         matches!(
-            option,
+            option.strip_prefix('~').unwrap_or(option),
             "script"
                 | "image"
                 | "stylesheet"
@@ -97,15 +112,28 @@ fn exception_host(rule: &str) -> Option<Cow<'_, str>> {
                 | "websocket"
                 | "ping"
                 | "other"
+                | "subdocument"
+                | "frame"
+                | "css"
+                | "xhr"
+                | "first-party"
                 | "third-party"
-                | "~third-party"
+                | "1p"
+                | "3p"
         )
     });
-    if resource_only {
+    if scoped {
         simple_host(pattern)
     } else {
         None
     }
+}
+
+fn reverse_host<'a>(host: &str, buffer: &'a mut [u8]) -> &'a str {
+    for (slot, byte) in buffer.iter_mut().zip(host.bytes().rev()) {
+        *slot = byte;
+    }
+    std::str::from_utf8(&buffer[..host.len()]).expect("ASCII filter host")
 }
 
 fn list_lines(input: &str) -> impl Iterator<Item = (usize, &str)> {
@@ -117,6 +145,9 @@ fn list_lines(input: &str) -> impl Iterator<Item = (usize, &str)> {
         .filter(|&(_, line)| {
             !line.is_empty()
                 && (!line.starts_with('!') || line.starts_with("!#"))
+                && !line
+                    .strip_prefix('#')
+                    .is_some_and(|comment| comment.is_empty() || comment.starts_with([' ', '\t']))
                 && !(line.starts_with("[Adblock") && line.ends_with(']'))
         })
 }
@@ -124,6 +155,7 @@ fn list_lines(input: &str) -> impl Iterator<Item = (usize, &str)> {
 impl<'a> Protections<'a> {
     fn from_list(input: &'a str) -> Result<Self, String> {
         let mut result = Self::default();
+        let mut buffer = [0; MAX_HOST_BYTES];
         for (index, line) in list_lines(input) {
             let number = index + 1;
             if line.starts_with("!#") {
@@ -137,7 +169,10 @@ impl<'a> Protections<'a> {
                         "The allow exception on line {number} cannot be represented safely as a host rule. Astra accepts simple exceptions such as @@||example.com^."
                     )
                 })?;
-                result.exceptions.insert(host.chars().rev().collect());
+                let key = reverse_host(&host, &mut buffer);
+                if !result.exceptions.contains(key) {
+                    result.exceptions.insert(Box::from(key));
+                }
             } else if let Some(host) = disabled_host(line) {
                 result.disabled.insert(host);
             }
@@ -158,10 +193,7 @@ impl<'a> Protections<'a> {
             return false;
         }
         let mut buffer = [0; MAX_HOST_BYTES + 1];
-        for (slot, byte) in buffer.iter_mut().zip(host.bytes().rev()) {
-            *slot = byte;
-        }
-        let key = std::str::from_utf8(&buffer[..host.len()]).expect("ASCII filter host");
+        let key = reverse_host(host, &mut buffer);
         if self.exceptions.contains(key)
             || key
                 .match_indices('.')
@@ -182,10 +214,11 @@ fn preview(input: &str, existing: &[String], limit: usize) -> Result<Preview, St
     let protections = Protections::from_list(input)?;
     let mut preview = Preview::default();
     let capacity = limit.saturating_sub(existing.len());
-    let existing: HashSet<&str> = existing.iter().map(String::as_str).collect();
+    let mut existing: Vec<&str> = existing.iter().map(String::as_str).collect();
+    existing.sort_unstable();
     let mut accepted = HashMap::new();
     for (_, line) in list_lines(input) {
-        let Some(host) = simple_host(line) else {
+        let Some(host) = block_host(line) else {
             if !line.starts_with("@@") && disabled_host(line).is_none() {
                 preview.unsupported += 1;
             }
@@ -193,7 +226,7 @@ fn preview(input: &str, existing: &[String], limit: usize) -> Result<Preview, St
         };
         if protections.protects(&host) {
             preview.protected += 1;
-        } else if existing.contains(host.as_ref()) || accepted.contains_key(&host) {
+        } else if existing.binary_search(&host.as_ref()).is_ok() || accepted.contains_key(&host) {
             preview.duplicates += 1;
         } else if accepted.len() == capacity {
             preview.over_limit += 1;
@@ -239,12 +272,12 @@ pub(crate) fn choose(hwnd: HWND, mut existing: Vec<String>, limit: usize) -> Opt
         );
         return None;
     }
-    let path = dialog::open(hwnd, "Open ABP or uBlock filter list")?;
+    let path = dialog::open(hwnd, "Open a domain, ABP or uBlock filter list")?;
     let result = read_file(&path).and_then(|bytes| {
         let input = std::str::from_utf8(&bytes)
             .ok()
             .filter(|text| !text.contains('\0'))
-            .ok_or("Choose a UTF-8 text file with ABP or uBlock filter rules.")?;
+            .ok_or("Choose a UTF-8 text file with plain domains or ABP or uBlock rules.")?;
         preview(input, &existing, limit)
     });
     let preview = match result {
@@ -262,7 +295,7 @@ pub(crate) fn choose(hwnd: HWND, mut existing: Vec<String>, limit: usize) -> Opt
         dialog::info(
             hwnd,
             title,
-            &format!("No new domain blocks were found. Astra imports rules in the form ||example.com^.\n\n{details}"),
+            &format!("No new domain blocks were found. Astra imports plain domains such as example.com and rules such as ||example.com^.\n\n{details}"),
         );
         return None;
     }
@@ -270,6 +303,7 @@ pub(crate) fn choose(hwnd: HWND, mut existing: Vec<String>, limit: usize) -> Opt
         "Add these {} domains to Blocked hosts? Astra blocks page resources from these domains and their subdomains. Choose Save in Settings to apply them.\n\n{details}\n\n",
         preview.hosts.len(),
     );
+    review.reserve_exact(preview.hosts.iter().map(|host| host.len() + 1).sum());
     for host in &preview.hosts {
         review.push_str(host);
         review.push('\n');

@@ -29,10 +29,49 @@ export function selectedPermissions(selection) {
   return ['bookmarks', 'history', 'management'].filter((permission) => selection[permission]);
 }
 
+function sensitiveName(name) {
+  return SENSITIVE_PARAMETERS.has(name.toLowerCase().replace(/[^a-z0-9]/g, ''));
+}
+
+function routeSegments(path) {
+  let previous = '';
+  let payloadFollows = false;
+  for (const segment of path.split('/')) {
+    if (!segment) continue;
+    if (payloadFollows ||
+        ((segment.startsWith('(S(') || segment.startsWith('(F(')) && segment.endsWith('))'))) {
+      return true;
+    }
+    const current = segment.toLowerCase();
+    payloadFollows = /^(reset[-_]?password|password[-_]reset|magic[-_]?link)$/.test(current) ||
+      (current === 'reset' && previous === 'password') ||
+      (current === 'password' && previous === 'reset');
+    previous = current;
+  }
+  return false;
+}
+
+function encodedRoute(path) {
+  return routeSegments(path) || path.split(';').slice(1)
+    .some((field) => sensitiveName(field.split(/[=/&]/, 1)[0]));
+}
+
+function credentialRoute(path) {
+  if (!path) return false;
+  if (routeSegments(path)) return true;
+  if (path.includes('%')) {
+    for (const [key, value] of new URLSearchParams(path)) {
+      if (encodedRoute(key) || encodedRoute(value)) return true;
+    }
+  }
+  return false;
+}
+
 function sensitiveNested(value, depth) {
   if (!/[@?#;]/.test(value)) {
-    return (/=|%[0-9a-f]{2}/i.test(value)) &&
-      (depth === 0 || sensitiveFields(value, depth - 1));
+    return (value.includes('/') && credentialRoute(value)) ||
+      ((/=|%[0-9a-f]{2}/i.test(value)) &&
+        (depth === 0 || sensitiveFields(value, depth - 1)));
   }
   // Resolve relative callbacks without visiting them.
   try {
@@ -46,7 +85,10 @@ function sensitiveNested(value, depth) {
 function sensitiveFields(fields, depth) {
   if (!fields) return false;
   for (const [key, value] of new URLSearchParams(fields.replaceAll(';', '&'))) {
-    if (SENSITIVE_PARAMETERS.has(key.toLowerCase().replace(/[^a-z0-9]/g, ''))) return true;
+    if (sensitiveName(key) ||
+        ((key.includes('[') || key.includes('.')) && key.split(/[\[\].]/).some(sensitiveName))) {
+      return true;
+    }
     if (sensitiveNested(key, depth) || sensitiveNested(value, depth)) return true;
   }
   return false;
@@ -56,6 +98,8 @@ function sensitiveUrl(url, depth) {
   const fragment = url.hash.slice(1);
   const query = fragment.indexOf('?');
   return Boolean(url.username || url.password) ||
+    credentialRoute(url.pathname) ||
+    credentialRoute(query === -1 ? fragment : fragment.slice(0, query)) ||
     (url.pathname.includes(';') && url.pathname.split('/').some((segment) => {
       const separator = segment.indexOf(';');
       return separator !== -1 && sensitiveFields(segment.slice(separator + 1), depth);

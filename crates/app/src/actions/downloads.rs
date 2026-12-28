@@ -72,32 +72,54 @@ impl App {
             let mut labels = vec![
                 "Open WebView2 downloads panel".to_owned(),
                 "Refresh progress and available actions".to_owned(),
+                "Cancel a download".to_owned(),
             ];
             labels.extend(choices.iter().map(|(_, choice)| choice.label()));
-            match dialog::pick(hwnd, TITLE, &labels) {
+            let (index, cancel) = match dialog::pick(hwnd, TITLE, &labels) {
                 None => return Ok(()),
                 Some(0) => break,
                 Some(1) => continue,
-                Some(index) => {
-                    if let Some((id, choice)) = choices.get(index - 2) {
-                        if choice.resume_confirmation().is_some_and(|message| {
-                            !dialog::confirm(hwnd, "Resume download?", message)
-                        }) {
-                            continue;
-                        }
-                        let result = self
-                            .live
-                            .get(id)
-                            .ok_or("This download's tab has closed.")
-                            .and_then(|live| choice.apply(&live.view.core));
-                        if let Err(message) = result {
-                            dialog::info(hwnd, TITLE, message);
-                            continue;
-                        }
-                    }
-                    return Ok(());
+                Some(2) => {
+                    let labels: Vec<_> = choices
+                        .iter()
+                        .map(|(_, choice)| choice.cancel_label())
+                        .collect();
+                    let Some(index) = dialog::pick(hwnd, "Cancel a download", &labels) else {
+                        continue;
+                    };
+                    (index, true)
                 }
+                Some(index) => (index - 3, false),
+            };
+            let Some((id, choice)) = choices.get(index) else {
+                continue;
+            };
+            if cancel {
+                if !dialog::confirm(hwnd, "Cancel download?", &choice.cancel_confirmation()) {
+                    continue;
+                }
+            } else if choice
+                .resume_confirmation()
+                .is_some_and(|message| !dialog::confirm(hwnd, "Resume download?", message))
+            {
+                continue;
             }
+            let result = self
+                .live
+                .get(id)
+                .ok_or("This download's tab has closed.")
+                .and_then(|live| {
+                    if cancel {
+                        choice.cancel(&live.view.core)
+                    } else {
+                        choice.apply(&live.view.core)
+                    }
+                });
+            if let Err(message) = result {
+                dialog::info(hwnd, TITLE, message);
+                continue;
+            }
+            return Ok(());
         }
 
         let shown = window

@@ -8,6 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 use webview2_com::ExecuteScriptCompletedHandler;
+use windows::core::HSTRING;
 use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -21,7 +22,14 @@ pub(super) struct Target {
 struct Pane {
     target: Target,
     stamp: DocumentStamp,
-    playing: Option<bool>,
+    playback: Option<Playback>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Playback {
+    Playing,
+    SessionPaused,
+    Inactive,
 }
 
 pub(super) struct Request {
@@ -69,22 +77,21 @@ impl App {
         if source.is_some() && source == window.split {
             visible_tabs.swap(0, 1);
         }
+        let track = is_track_command(command);
         let panes = visible_tabs.map(|tab| {
             let tab = tab?;
+            if track && !supports_track_page(&tab.url) {
+                return None;
+            }
             let live = self.media_live(tab)?;
             live.shown.then_some(Pane {
                 target: target(wid, tab, live),
                 stamp: live.view.document_stamp()?,
-                playing: None,
+                playback: None,
             })
         });
-        let fallback = if is_track_command(command) {
-            visible_tabs
-                .into_iter()
-                .zip(&panes)
-                .find_map(|(tab, pane)| {
-                    supports_track_page(&tab?.url).then_some(pane.as_ref()?.target)
-                })
+        let fallback = if track {
+            None
         } else {
             let audible = |tab: &Tab| {
                 if !tab.audio {
@@ -116,7 +123,6 @@ impl App {
                         .filter(|target| target.receiving_window == wid)
                         .filter(|target| self.media_target(*target).is_some())
                 })
-                .or_else(|| panes.iter().flatten().next().map(|pane| pane.target))
         };
 
         self.media_key_ready(Request {
@@ -142,15 +148,20 @@ impl App {
         {
             return;
         }
-        let mut chosen = request.fallback;
+        let mut chosen = None;
+        let mut paused = None;
         // Ask only when routing could select another tab. A single visible
         // player can receive transport immediately, including while muted.
+        let first_visible = request
+            .panes
+            .iter()
+            .flatten()
+            .next()
+            .map(|pane| pane.target);
         let ambiguous = request.panes.iter().flatten().count() > 1
-            || request
-                .panes
-                .iter()
-                .flatten()
-                .any(|pane| Some(pane.target) != request.fallback);
+            || (first_visible.is_some()
+                && request.fallback.is_some()
+                && first_visible != request.fallback);
         for index in 0..request.panes.len() {
             let Some(pane) = &request.panes[index] else {
                 continue;
@@ -161,27 +172,36 @@ impl App {
             if !pane.stamp.is_current() || !live.shown {
                 return;
             }
-            if tab.audio || pane.playing == Some(true) {
+            if tab.audio || pane.playback == Some(Playback::Playing) {
                 chosen = Some(pane.target);
                 break;
             }
-            if ambiguous && pane.playing.is_none() {
+            if pane.playback == Some(Playback::SessionPaused) && paused.is_none() {
+                paused = Some(pane.target);
+            }
+            if ambiguous && pane.playback.is_none() {
                 let core = live.view.core.clone();
                 let pending = Rc::new(Cell::new(Some(request)));
                 let complete = pending.clone();
                 let handler =
                     ExecuteScriptCompletedHandler::create(Box::new(move |status, json| {
-                        finish_probe(&complete, index, status.is_ok() && json == "true");
+                        let playback = match (status.is_ok(), json.as_str()) {
+                            (true, "1") => Playback::Playing,
+                            (true, "2") => Playback::SessionPaused,
+                            _ => Playback::Inactive,
+                        };
+                        finish_probe(&complete, index, playback);
                         Ok(())
                     }));
-                if unsafe { core.ExecuteScript(&media::hardware_probe_script(), &handler) }.is_err()
+                if engine::player_frame::execute(&core, &media_session_probe_script(), &handler)
+                    .is_err()
                 {
-                    finish_probe(&pending, index, false);
+                    finish_probe(&pending, index, Playback::Inactive);
                 }
                 return;
             }
         }
-        let Some(target) = chosen else {
+        let Some(target) = chosen.or(request.fallback).or(paused).or(first_visible) else {
             return;
         };
         let Some((tab, live)) = self.media_target(target) else {
@@ -195,7 +215,7 @@ impl App {
                 .panes
                 .iter()
                 .flatten()
-                .any(|pane| pane.target == target && pane.playing == Some(true));
+                .any(|pane| pane.target == target && pane.playback == Some(Playback::Playing));
         media::hardware_command(&live.view.core, &tab.url, request.command);
         if remember {
             self.media_key_target = Some(target);
@@ -215,10 +235,21 @@ impl App {
     }
 }
 
-fn finish_probe(pending: &Cell<Option<Request>>, index: usize, playing: bool) {
+fn media_session_probe_script() -> HSTRING {
+    let playing = media::hardware_probe_script();
+    HSTRING::from(format!(
+        "(() => {{
+            if ({playing}) return 1;
+            const session = navigator.mediaSession;
+            return session?.playbackState === 'paused' && !!session.metadata ? 2 : 0;
+        }})()"
+    ))
+}
+
+fn finish_probe(pending: &Cell<Option<Request>>, index: usize, playback: Playback) {
     if let Some(mut request) = pending.take() {
         if let Some(pane) = &mut request.panes[index] {
-            pane.playing = Some(playing);
+            pane.playback = Some(playback);
         }
         queue(Msg::MediaKeyReady(request));
     }

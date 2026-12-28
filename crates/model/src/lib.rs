@@ -222,6 +222,7 @@ pub enum Action {
     Fullscreen,
     DevTools,
     TaskManager,
+    LightweightPlayer,
     LeanStreaming,
     FreeMemory,
     GpuMemory,
@@ -307,5 +308,6 @@ pub enum RedditCommand {
 mod chat;
 pub mod lifecycle;
 pub mod navigation;
+pub mod player;
 pub mod shortcuts;
 pub mod tabs;

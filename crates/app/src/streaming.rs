@@ -4,6 +4,58 @@ use ui::dialog;
 use windows_sys::Win32::Foundation::HWND;
 
 const NAME: &str = "Streaming";
+
+impl crate::App {
+    /// Release the old controller before recreating this tab. Navigating the
+    /// existing controller can retain a frozen full page in back/forward cache.
+    pub(super) fn toggle_player(&mut self, hwnd: HWND, id: u64, url: &str) -> Result<(), String> {
+        let (next, prompt) = if let Some(target) = model::player::local(url) {
+            (target.website(), "Close the lightweight player and reopen this video on the full website? Playback may restart.")
+        } else if let Some(target) = model::player::from_site(url) {
+            (target.address(), "Close the full page and play this video in the provider’s embedded player? This clears this tab’s back history and unsaved changes. Playback may restart. Chat and recommendations stay on the full website.\n\nSome videos cannot be embedded. Press Ctrl+Shift+K again to return to the full site.")
+        } else {
+            dialog::info(
+                hwnd,
+                "Lightweight player",
+                "Open a YouTube video, Twitch channel or Twitch video first.",
+            );
+            return Ok(());
+        };
+        let stamp = self.live.get(&id).and_then(|l| l.view.document_stamp());
+        if self.live.contains_key(&id) && stamp.is_none() {
+            return Err("Wait for navigation to finish before switching players.".into());
+        }
+        if !dialog::confirm(hwnd, "Lightweight player", prompt) {
+            return Ok(());
+        }
+        if stamp.is_some_and(|s| !s.is_current())
+            || self.closing.is_some()
+            || self.state.session.tab(id).is_none_or(|t| t.url != url)
+        {
+            return Err("The page changed while switching players. Try again.".into());
+        }
+        if engine::downloads::active(id) {
+            return Err("Finish or cancel downloads in this tab before switching players.".into());
+        }
+        self.stop_capture();
+        self.live.remove(&id);
+        ui::icons::clear(id);
+        ui::previews::clear(id);
+        if let Some(t) = self.state.session.tab_mut(id) {
+            t.url = next;
+            t.title.clear();
+            t.scroll = 0;
+            t.audio = false;
+            t.failed = false;
+            t.loading = true;
+            t.sleeping = false;
+            t.discarded = false;
+        }
+        self.dirty = true;
+        self.engine_failed = false;
+        self.sync()
+    }
+}
 const PLAYERS: [(&str, &str); 3] = [
     ("YouTube", "https://www.youtube.com/"),
     ("Twitch", "https://www.twitch.tv/"),

@@ -86,6 +86,15 @@ pub(super) fn visit(
     items: &RawValue,
     reduce: impl FnMut(&str) -> Result<(), ()>,
 ) -> Result<(), ()> {
+    visit_array(items.get(), reduce)
+}
+
+// Track lists can themselves be encoded as strings. Validate the end of
+// the decoded list as well, so a valid prefix cannot hide a codec change.
+pub(super) fn visit_array(
+    items: &str,
+    reduce: impl FnMut(&str) -> Result<(), ()>,
+) -> Result<(), ()> {
     struct Records<F>(F);
 
     impl<'de, F: FnMut(&str) -> Result<(), ()>> Visitor<'de> for Records<F> {
@@ -103,7 +112,7 @@ pub(super) fn visit(
         }
     }
 
-    serde_json::Deserializer::from_str(items.get())
-        .deserialize_seq(Records(reduce))
-        .map_err(|_| ())
+    let mut input = serde_json::Deserializer::from_str(items);
+    input.deserialize_seq(Records(reduce)).map_err(|_| ())?;
+    input.end().map_err(|_| ())
 }

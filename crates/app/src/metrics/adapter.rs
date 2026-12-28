@@ -46,7 +46,7 @@ pub(crate) fn report() -> String {
             format!("Logical adapter {ordinal}"),
             name(&desc.Description),
             capacity(&desc, nonlocal),
-            d3d12::capability(&adapter),
+            d3d12::capability(&adapter, desc.AdapterLuid),
             format!(
                 "Astra host only (node 0) • usage / budget • local {} • non-local {}",
                 usage(local),
@@ -57,9 +57,13 @@ pub(crate) fn report() -> String {
         for output_index in 0.. {
             match unsafe { adapter.EnumOutputs(output_index) } {
                 Ok(output) => {
-                    let mut line = display(&output, output_index, desc.AdapterLuid, &displays);
-                    overlays.append(&output, &mut line);
-                    lines.push(line);
+                    lines.push(display(
+                        &output,
+                        output_index,
+                        desc.AdapterLuid,
+                        &displays,
+                        &overlays,
+                    ));
                 }
                 Err(error) if error.code() == DXGI_ERROR_NOT_FOUND => break,
                 Err(_) => {
@@ -137,24 +141,27 @@ fn usage(info: Option<DXGI_QUERY_VIDEO_MEMORY_INFO>) -> String {
     }
 }
 
-fn display(output: &IDXGIOutput, index: u32, adapter: LUID, displays: &hdr::Displays) -> String {
-    // This is the general overlay flag. Per-format checks are separate.
-    let overlays = match output.cast::<IDXGIOutput2>() {
-        Ok(o) if unsafe { o.SupportsOverlays() }.as_bool() => "yes",
-        Ok(_) => "no",
-        Err(_) => "unknown",
-    };
+fn display(
+    output: &IDXGIOutput,
+    index: u32,
+    adapter: LUID,
+    displays: &hdr::Displays,
+    overlays: &overlays::Probe<'_>,
+) -> String {
     let extended = output.cast::<IDXGIOutput6>().ok();
+    let mut attached = false;
     let mut line = if let Some(desc) = extended.as_ref().and_then(|o| unsafe { o.GetDesc1() }.ok())
     {
         let mut line = display_color(&desc, index);
-        if desc.AttachedToDesktop.as_bool() {
+        attached = desc.AttachedToDesktop.as_bool();
+        if attached {
             displays.append(adapter, &desc.DeviceName, &mut line);
         }
         line
     } else if let Ok(desc) = unsafe { output.GetDesc() } {
         let mut line = display_name(&desc.DeviceName, index);
-        if desc.AttachedToDesktop.as_bool() {
+        attached = desc.AttachedToDesktop.as_bool();
+        if attached {
             line.push_str(" • DXGI desktop signal unavailable");
             displays.append(adapter, &desc.DeviceName, &mut line);
         } else {
@@ -164,7 +171,11 @@ fn display(output: &IDXGIOutput, index: u32, adapter: LUID, displays: &hdr::Disp
     } else {
         format!("Output {index} • display state unavailable")
     };
-    line.push_str(&format!("\r\n    Overlay support {overlays}"));
+    if attached {
+        overlays.append(output, extended.as_ref(), &mut line);
+    } else {
+        line.push_str("\r\n    Overlay support • skipped without a confirmed desktop output");
+    }
     if let Some(flags) = extended.and_then(|o| unsafe { o.CheckHardwareCompositionSupport() }.ok())
     {
         let modes = match (

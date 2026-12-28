@@ -7,7 +7,7 @@ const MODERN: &str = "www.reddit.com";
 const SHORT: &str = "redd.it";
 
 const COMMANDS: [(&str, RedditCommand); 10] = [
-    ("Open on old.reddit.com", RedditCommand::Classic),
+    ("Open in Old Reddit", RedditCommand::Classic),
     ("Open on www.reddit.com", RedditCommand::Modern),
     ("Open subreddit", RedditCommand::Community),
     ("Show newest posts", RedditCommand::NewPosts),
@@ -19,11 +19,23 @@ const COMMANDS: [(&str, RedditCommand); 10] = [
     ("Open full discussion", RedditCommand::AllComments),
 ];
 
+fn comment_sort(command: RedditCommand) -> Option<&'static str> {
+    match command {
+        RedditCommand::BestComments => Some("confidence"),
+        RedditCommand::NewComments => Some("new"),
+        RedditCommand::TopComments => Some("top"),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Page<'a> {
     Feed {
         subreddit: Option<&'a str>,
         sort: Option<&'a str>,
+    },
+    Search {
+        subreddit: Option<&'a str>,
     },
     Thread {
         subreddit: Option<&'a str>,
@@ -39,6 +51,7 @@ impl<'a> Page<'a> {
                 subreddit,
                 sort: Some(_),
             }
+            | Self::Search { subreddit }
             | Self::Thread { subreddit, .. } => subreddit,
             _ => None,
         }
@@ -69,7 +82,15 @@ impl<'a> Page<'a> {
             RedditCommand::BestComments
             | RedditCommand::NewComments
             | RedditCommand::TopComments => {
-                matches!(self, Self::Thread { .. })
+                if !matches!(self, Self::Thread { .. }) {
+                    return false;
+                }
+                let mut sorts = url.query_pairs().filter(|(key, _)| key == "sort");
+                url.host_str() == Some(SHORT)
+                    || sorts
+                        .next()
+                        .is_none_or(|(_, value)| Some(value.as_ref()) != comment_sort(command))
+                    || sorts.next().is_some()
             }
             RedditCommand::AllComments => {
                 matches!(self, Self::Thread { focused, .. } if focused
@@ -156,6 +177,9 @@ fn page(url: &Url) -> Option<Page<'_>> {
                     sort: None,
                 }),
                 Some("comments") => thread(segments, Some(subreddit)),
+                Some("search") if segments.next().is_none() => Some(Page::Search {
+                    subreddit: Some(subreddit),
+                }),
                 Some(sort) if feed_sort(sort) && segments.next().is_none() => Some(Page::Feed {
                     subreddit: Some(subreddit),
                     sort: Some(sort),
@@ -164,6 +188,7 @@ fn page(url: &Url) -> Option<Page<'_>> {
             }
         }
         "comments" => thread(segments, None),
+        "search" if segments.next().is_none() => Some(Page::Search { subreddit: None }),
         sort if feed_sort(sort) && segments.next().is_none() => Some(Page::Feed {
             subreddit: None,
             sort: Some(sort),
@@ -207,6 +232,17 @@ fn copy_view_options(source: &Url, destination: &mut Url, sort: Option<&str>, fu
     }
 }
 
+fn copy_search_options(source: &Url, destination: &mut Url) {
+    destination.set_query(None);
+    let mut options = source
+        .query_pairs()
+        .filter(|(key, _)| matches!(key.as_ref(), "q" | "restrict_sr" | "sort" | "t" | "type"))
+        .peekable();
+    if options.peek().is_some() {
+        destination.query_pairs_mut().extend_pairs(options);
+    }
+}
+
 fn set_thread_path(destination: &mut Url, subreddit: Option<&str>, id: &str) {
     let path = match subreddit {
         Some(name) => format!("/r/{name}/comments/{id}/"),
@@ -240,7 +276,11 @@ pub(super) fn destination(raw: &str, command: RedditCommand) -> Option<Url> {
     }
     match command {
         RedditCommand::Classic | RedditCommand::Modern => {
-            copy_view_options(&source, &mut destination, None, false);
+            if matches!(page, Page::Search { .. }) {
+                copy_search_options(&source, &mut destination);
+            } else {
+                copy_view_options(&source, &mut destination, None, false);
+            }
         }
         RedditCommand::Community => {
             destination.set_path(&format!("/r/{}/", page.parent_community()?));
@@ -264,14 +304,8 @@ pub(super) fn destination(raw: &str, command: RedditCommand) -> Option<Url> {
             destination.set_query((command == RedditCommand::TopPostsThisWeek).then_some("t=week"));
             destination.set_fragment(None);
         }
-        RedditCommand::BestComments => {
-            copy_view_options(&source, &mut destination, Some("confidence"), false);
-        }
-        RedditCommand::NewComments => {
-            copy_view_options(&source, &mut destination, Some("new"), false);
-        }
-        RedditCommand::TopComments => {
-            copy_view_options(&source, &mut destination, Some("top"), false);
+        RedditCommand::BestComments | RedditCommand::NewComments | RedditCommand::TopComments => {
+            copy_view_options(&source, &mut destination, comment_sort(command), false);
         }
         RedditCommand::AllComments => {
             destination.set_fragment(None);

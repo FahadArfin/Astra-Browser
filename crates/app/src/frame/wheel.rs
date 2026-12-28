@@ -91,17 +91,29 @@ fn destination(view: &Snapshot, steps: i32) -> Option<u64> {
     visible().nth(target)
 }
 
-unsafe fn handoff(hwnd: HWND, edit: HWND, screen: POINT, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
-    // Native hit testing can send device input to the frame while a web pane
-    // still has keyboard focus. Exclude sent messages and packets without a
-    // device source so a child's default propagation cannot replay a wheel.
-    if InSendMessageEx(null()) != ISMEX_NOSEND || !GetCapture().is_null() {
+unsafe fn native_packet() -> bool {
+    // DefWindowProc can propagate an unhandled wheel from a child. Only
+    // process packets backed by an input device to avoid replaying that wheel.
+    if InSendMessageEx(null()) != ISMEX_NOSEND {
         return false;
     }
     let mut source = INPUT_MESSAGE_SOURCE::default();
-    if GetCurrentInputMessageSource(&mut source) == 0
-        || !matches!(source.deviceType, IMDT_MOUSE | IMDT_TOUCHPAD)
-        || source.originId == IMO_UNAVAILABLE
+    GetCurrentInputMessageSource(&mut source) != 0
+        && matches!(source.deviceType, IMDT_MOUSE | IMDT_TOUCHPAD)
+        && source.originId != IMO_UNAVAILABLE
+}
+
+unsafe fn handoff(hwnd: HWND, edit: HWND, screen: POINT, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
+    // GetCapture only reports this thread's capture. A WebView window can
+    // belong to another thread, including during a drag or native menu.
+    let mut foreground = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    if GetGUIThreadInfo(0, &mut foreground) == 0
+        || !foreground.hwndCapture.is_null()
+        || (foreground.hwndActive != hwnd && !GetCapture().is_null())
+        || foreground.flags & (GUI_INMENUMODE | GUI_INMOVESIZE) != 0
     {
         return false;
     }
@@ -124,6 +136,10 @@ pub(super) unsafe fn handle(
     wp: WPARAM,
     lp: LPARAM,
 ) -> bool {
+    if (wp >> 16) as i16 == 0 || !native_packet() {
+        return false;
+    }
+    state.preview.cancel(hwnd);
     let screen = point(lp);
     let mut pos = screen;
     // During native sizing, the last published snapshot can still describe

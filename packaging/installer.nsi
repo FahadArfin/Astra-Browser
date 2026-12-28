@@ -84,6 +84,7 @@ Section "${Product}"
     Abort
   ${EndIf}
 
+  WriteRegStr HKCU "Software\Classes\AppUserModelId\io.github.fahadarfin.astrabrowser" "DisplayName" "${Product}"
   WriteRegStr HKCU "${UninstallKey}" "DisplayName" "${Product}"
   WriteRegStr HKCU "${UninstallKey}" "DisplayVersion" "${ASTRA_VERSION}"
   WriteRegStr HKCU "${UninstallKey}" "Publisher" "${Product}"
@@ -128,6 +129,7 @@ Section "Uninstall"
   ReadRegStr $0 HKCU "${UninstallKey}" "InstallLocation"
   ${If} $0 == $INSTDIR
     Delete "$SMPROGRAMS\Astra Browser.lnk"
+    DeleteRegKey HKCU "Software\Classes\AppUserModelId\io.github.fahadarfin.astrabrowser"
     DeleteRegKey HKCU "${UninstallKey}"
   ${EndIf}
   Delete "$INSTDIR\Uninstall Astra Browser.exe"

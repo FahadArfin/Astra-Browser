@@ -27,7 +27,7 @@ const WORKER_SOURCES: COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS =
 
 /// Analytics and conversion endpoints covered by Astra's optional local preset.
 /// Keep the rules scoped to tracking hosts rather than shared site or CDN roots.
-/// Keep the list sorted for exact lookups of each DNS suffix.
+/// Keep the list sorted and use at least two DNS labels per rule.
 pub const KNOWN_TRACKER_HOSTS: &[&str] = &[
     "analytics.tiktok.com",
     "bam.nr-data.net",
@@ -189,7 +189,12 @@ fn blocked(uri: &[u16], rules: &[String], tracker_exceptions: Option<&[String]>)
 }
 
 fn preset_tracker(host: &str, exceptions: &[String]) -> bool {
-    host_suffixes(host).any(|suffix| KNOWN_TRACKER_HOSTS.binary_search(&suffix).is_ok())
+    let Some((_, top_level)) = host.rsplit_once('.') else {
+        return false;
+    };
+    host_suffixes(host)
+        .take_while(|suffix| suffix.len() > top_level.len())
+        .any(|suffix| KNOWN_TRACKER_HOSTS.binary_search(&suffix).is_ok())
         && !exceptions.iter().any(|rule| matches_host(host, true, rule))
 }
 
@@ -558,38 +563,44 @@ pub(super) fn install(
                     return Ok(());
                 }
                 // WebView2 returned a NUL-terminated buffer owned by the guard.
+                let uri = uri.as_wide();
                 let lean = settings
                     .try_borrow()
                     .map_err(|_| E_UNEXPECTED)?
                     .lean_streaming;
                 artwork = lean
                     && context == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE
-                    && skip_artwork(sender.as_ref(), uri.as_wide());
-                let block = with_http_host(uri.as_wide(), |host, domain| -> Result<bool> {
-                    let snapshot = {
-                        let current = settings.try_borrow().map_err(|_| E_UNEXPECTED)?;
+                    && skip_artwork(sender.as_ref(), uri);
+                if !artwork {
+                    let current = settings.try_borrow().map_err(|_| E_UNEXPECTED)?;
+                    if !enabled(&current) {
+                        return Ok(());
+                    }
+                    let block = with_http_host(uri, |host, domain| {
                         if current.host_rules.blocks(host, domain) {
-                            return Ok(true);
+                            return true;
                         }
                         if !current.block_known_trackers
                             || !domain
                             || !preset_tracker(host, &current.tracker_exceptions)
                         {
-                            return Ok(false);
+                            return false;
                         }
                         if current.tracker_site_exceptions.is_empty() {
-                            return Ok(true);
+                            return true;
                         }
-                        Rc::clone(&current)
-                    };
-                    let excepted = sender.as_ref().is_some_and(|view| {
-                        document_has_tracker_exception(view, &args, &request, &snapshot, host)
-                            .unwrap_or(false)
-                    });
-                    Ok(!excepted)
-                });
-                if !artwork && !block.transpose()?.unwrap_or(false) {
-                    return Ok(());
+                        // Release the settings borrow before asking WebView2 for attribution.
+                        let snapshot = Rc::clone(&current);
+                        drop(current);
+                        !sender.as_ref().is_some_and(|view| {
+                            document_has_tracker_exception(view, &args, &request, &snapshot, host)
+                                .unwrap_or(false)
+                        })
+                    })
+                    .unwrap_or(false);
+                    if !block {
+                        return Ok(());
+                    }
                 }
             }
             let env = sender

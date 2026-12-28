@@ -21,9 +21,38 @@ AV1 hardware decoding matters when the site actually sends AV1. A hardware encod
 
 The most reliable way to save memory is to avoid creating an unused page, then release inactive pages when safe. The [WebView2 performance guide](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/performance) describes lazy creation and suspension. A [low memory target](https://learn.microsoft.com/en-us/microsoft-edge/webview2/reference/win32/icorewebview2_19?view=webview2-1.0.4370.26) is a best-effort hint. It can cause paging and slower reactivation. Astra limits its own caches and diagnostic snapshots. WebView2 retains control over the player's compressed media buffer. Astra leaves active playback quality, site isolation and sandboxing intact.
 
+## Lightweight playback and further reductions
+
+Astra 0.1.10 adds a separate player mode. Use **Ctrl+Shift+K** on an eligible page, or launch with --lightweight-player and the video URL. The new controller starts with a local document containing a single [YouTube embed](https://developers.google.com/youtube/terms/required-minimum-functionality) or [Twitch iframe](https://dev.twitch.tv/docs/embed/video-and-clips/). The app supplies its own origin. No video passes through a Rust proxy. The tab keeps its identity, mute setting, group and placement. The original controller closes before the replacement is requested. This gives up that tab's Back history, including the opportunity for Chromium to [keep a prior document alive](https://developer.chrome.com/docs/lighthouse/performance/bf-cache). The reverse action opens a canonical site link and can restart the program.
+
+Only the official player and its own dependencies run in the iframe. This omits the surrounding chat, recommendations, comments, thumbnails and live page updates. The embedded player can still load provider scripts, ads and previews. It can also choose a different codec or resolution. It uses the same profile and normal site permissions. Embedded sign-in or playback can be restricted by the provider.
+
+Astra reports buffer duration and gaps when the player exposes them. Duration cannot identify compressed bytes, decoder surfaces or system allocations. A browser can evict old segments and the provider can choose what to append to its [Media Source buffers](https://developer.chrome.com/blog/quotaexceedederror). Forcibly deleting buffered segments from another site's player risks stalls and repeat downloads. Astra leaves those decisions to the site and WebView2. To reduce demand further, try a lower quality in the provider's own player and leave unused tabs unloaded. Keeping chat open in another tab will restore some of the page cost.
+
 ## Reproducing a short comparison
 
 Run tests/site_efficiency.py against a public player URL with --play --inspect-gpu --seconds 3 and a fresh output directory. Repeat with --lean. Add --extra-tabs 7 to each command for a separate startup comparison with seven local feed tabs. Use identical executable hashes, check how many pages loaded, and verify that both players progressed at the same resolution and codec. Ads and adaptive renditions can invalidate a comparison. Short samples show individual sessions and cannot establish steady-state consumption or a long-term leak.
+
+## Astra 0.1.10 live playback
+
+Use **Tools → Lightweight player** or **Ctrl+Shift+K**. These readings compare the normal site with starting the provider player directly. Both runs used a fresh profile with Lean streaming off. The logged-out pages played for three-second sampling windows on Windows 11 with a Radeon RX 9070 XT. Measurements are medians for the whole Astra process group. MiB means 1,048,576 bytes.
+
+| Site and mode | Video dimensions | Private RAM | Private commit | Dedicated GPU memory | Frames advanced | Extra drops |
+|---|---:|---:|---:|---:|---:|---:|
+| YouTube full page | 854 × 480 | 577.1 | 855.5 | 246.6 | 88 | 0 |
+| YouTube lightweight | 854 × 480 | 221.4 | 426.2 | 179.2 | 87 | 0 |
+| Twitch full page | 1280 × 720 | 689.2 | 1080.0 | ≥240.9 | 105 | 3 |
+| Twitch lightweight | 1920 × 1080 | 367.2 | 666.5 | 200.4 | 107 | 0 |
+
+The YouTube talk used 355.7 MiB less private RAM in the player, about 62%. The CritterVision channel used 322.0 MiB less, about 47%. Twitch selected different resolutions. The full-page Twitch GPU reading is a lower bound because some process counters were unavailable. The first full-page Twitch visit never exposed a player in time, so the table uses the successful retry.
+
+Where did the difference come from? A separate on-demand GPU report immediately after sampling showed renderer private RAM of 410.4 versus 95.6 MiB on YouTube and 607.2 versus 231.8 MiB on Twitch. The Rust host itself used about 3 MiB in each report. Both RAM and GPU allocations fell. The main opportunity here is avoiding page work, including chat and recommendations.
+
+The YouTube runs used a temporary loopback inspector to start paused video before sampling. A separate switch test confirmed the keyboard action, 86 advancing frames at 720p in player mode, and a return to the matching full-site address. Closing the previous controller does not guarantee immediate eviction of shared caches.
+
+These are short observations of individual sessions. System memory use was elevated, around 84–87%. Automatic quality, ads, buffering and concurrent activity can change the numbers. The frame deltas exclude initial startup. The runs cannot establish long-term savings, the absence of leaks or a comparison against another browser.
+
+Separate embedded-frame checks on the same executable reported D3D11VideoDecoder with direct NV12 texture binding for AV1 on YouTube at 720p and H.264 on Twitch at 1080p. These checks used a loopback inspector in disposable profiles. The normal tab-level playback report can show no decoder for a cross-origin iframe. Direct binding describes the decoder output. Later compositor copies or overlay use remain unmeasured.
 
 ## Astra 0.1.9 on YouTube and Twitch
 

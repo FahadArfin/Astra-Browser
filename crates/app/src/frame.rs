@@ -837,6 +837,9 @@ impl Frame {
                     self.host.keyboard.focused_target(self.hwnd),
                 );
             }
+            if let Some(old) = prev {
+                accessibility::properties_changed(self.hwnd, old, &view);
+            }
             if let Some(old) =
                 unchanged_layout.filter(|_| !theme_changed && !reactivated && !previewed)
             {
@@ -1137,7 +1140,6 @@ unsafe extern "system" fn edit_proc(
             if let Some(view) = view {
                 let interim = state.resize.layout.borrow().clone();
                 let layout = interim.as_ref().map_or(&view.layout, |(layout, _)| layout);
-                state.preview.cancel(frame);
                 if wheel::handle(frame, &state, &view, layout, msg, wp, lp) {
                     return 0;
                 }
@@ -1864,7 +1866,6 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         .as_ref()
         .map_or((&view.layout, view.geometry.2), |(l, dpi)| (l, *dpi));
     if matches!(msg, WM_MOUSEWHEEL | WM_MOUSEHWHEEL) {
-        state.preview.cancel(hwnd);
         return if wheel::handle(hwnd, &state, &view, layout, msg, wp, lp) {
             0
         } else {
@@ -1941,7 +1942,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         WM_TIMER if wp == preview::HOVER_TIMER => state.preview.show(hwnd, &state, &view),
         WM_TIMER if wp == transitions::TIMER => state.transitions.tick(hwnd, layout),
-        WM_TIMER if wp == resize::TIMER => state.resize.tick(hwnd, state.edit, &view),
+        WM_TIMER if wp == resize::TIMER => {
+            // Let the resize loop reuse its layout unless another callback holds it.
+            drop(interim);
+            state.resize.tick(hwnd, state.edit, &view);
+        }
         WM_ENTERSIZEMOVE => {
             hover(hwnd, &state, &view, None);
             state.transitions.clear(hwnd, layout);
@@ -2047,6 +2052,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         WM_MOVE => state.resize.request(wid, true),
         WM_SIZE => {
+            drop(interim);
             resize();
             if wp != SIZE_MINIMIZED as usize {
                 state.resize.update(hwnd, state.edit, &view);

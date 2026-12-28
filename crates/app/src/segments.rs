@@ -113,7 +113,16 @@ enum SegmentAction {
 #[derive(Clone, PartialEq, Eq)]
 struct Video {
     id: String,
-    shorts: bool,
+    page: VideoPage,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum VideoPage {
+    Watch,
+    Shorts,
+    Live,
+    Embed,
 }
 
 fn youtube_video(source: &str) -> Option<Video> {
@@ -126,17 +135,22 @@ fn youtube_video(source: &str) -> Option<Video> {
     {
         return None;
     }
-    let (id, shorts) = if url.path() == "/watch" {
+    let (id, page) = if url.path() == "/watch" {
         let mut ids = url.query_pairs().filter(|(key, _)| key == "v");
         let (_, id) = ids.next()?;
         if ids.next().is_some() {
             return None;
         }
-        (id, false)
-    } else if let Some(id) = url.path().strip_prefix("/shorts/") {
-        (id.into(), true)
+        (id, VideoPage::Watch)
     } else {
-        (url.path().strip_prefix("/live/")?.into(), false)
+        let (route, id) = url.path().strip_prefix('/')?.split_once('/')?;
+        let page = match route {
+            "shorts" => VideoPage::Shorts,
+            "live" => VideoPage::Live,
+            "embed" => VideoPage::Embed,
+            _ => return None,
+        };
+        (id.into(), page)
     };
     (id.len() == 11
         && id
@@ -144,7 +158,7 @@ fn youtube_video(source: &str) -> Option<Video> {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
     .then(|| Video {
         id: id.into_owned(),
-        shorts,
+        page,
     })
 }
 
@@ -211,11 +225,11 @@ fn seek(
         dialog::info(hwnd, TITLE, PAGE_CHANGED);
         return;
     }
-    // The only dynamic inputs are a validated video ID and finite timestamps.
+    // The dynamic inputs are a validated video ID, a supported route and timestamps.
     // Recheck the page and player in the same script that performs the seek.
     let args = serde_json::json!([
         video.id,
-        video.shorts,
+        video.page,
         segment.segment[1],
         segment.video_duration
     ]);
@@ -239,12 +253,16 @@ fn seek(
     }
 }
 
-const SEEK_SCRIPT: &str = r#"(id, shorts, end, submittedDuration) => {
+const SEEK_SCRIPT: &str = r#"(id, page, end, submittedDuration) => {
     const allowed = ['https://youtube.com', 'https://www.youtube.com'];
-    const ids = new URL(location.href).searchParams.getAll('v');
-    const path = location.pathname;
-    if (!allowed.includes(location.origin) || (shorts ? path !== `/shorts/${id}` :
-        path !== `/live/${id}` && (path !== '/watch' || ids.length !== 1 || ids[0] !== id))) return 2;
+    if (window !== window.top || !allowed.includes(location.origin)) return 2;
+    if (page === 'watch') {
+        const ids = new URLSearchParams(location.search).getAll('v');
+        if (location.pathname !== '/watch' || ids.length !== 1 || ids[0] !== id) return 2;
+    } else if (location.pathname !== `/${page}/${id}`) {
+        return 2;
+    }
+    const shorts = page === 'shorts';
     const activeShorts = shorts ? document.querySelectorAll('ytd-reel-video-renderer[is-active]') : null;
     if (shorts && activeShorts.length !== 1) return 0;
     const player = shorts ? activeShorts[0].querySelector('#movie_player, #shorts-player.html5-video-player') :

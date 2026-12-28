@@ -40,6 +40,7 @@ pub(super) struct Resize {
     relayout: Cell<bool>,
     active: Cell<bool>,
     busy: Cell<bool>,
+    pending: Cell<bool>,
     armed: Cell<bool>,
     next: Cell<Option<Instant>>,
     interval: Cell<Duration>,
@@ -148,8 +149,50 @@ impl Resize {
         }
     }
 
+    // Horizontal tabs and split headers do not depend on the client height.
+    // Native new-tab pages do, as do the hit targets in a vertical tab strip.
+    // Only mutate an unshared preview, never the published frame snapshot.
+    fn stretch_web_panes(&self, view: &Snapshot, height: i32) -> Option<Rc<ui::Layout>> {
+        if view.settings.vertical || view.window.active_tab().is_none_or(|t| t.url.is_empty()) {
+            return None;
+        }
+        let mut preview = self.layout.borrow_mut();
+        let (layout, _) = preview.as_mut()?;
+        let panes = Rc::get_mut(layout)?;
+        if panes.content.top >= height || panes.content.top >= panes.content.bottom {
+            return None;
+        }
+        if let Some(second) = &mut panes.second {
+            let id = view.window.split?;
+            if !view
+                .window
+                .tabs
+                .iter()
+                .any(|t| t.id == id && !t.url.is_empty())
+            {
+                return None;
+            }
+            second.bottom = height;
+        }
+        panes.content.bottom = height;
+        Some(layout.clone())
+    }
+
+    unsafe fn schedule(&self, hwnd: HWND, delay: Duration) -> bool {
+        let ms = delay.as_nanos().div_ceil(1_000_000) as u32;
+        if !self.armed.get() && SetTimer(hwnd, TIMER, ms.max(1), None) != 0 {
+            self.armed.set(true);
+        }
+        self.armed.get()
+    }
+
     pub(super) unsafe fn update(&self, hwnd: HWND, edit: HWND, view: &Snapshot) {
-        if !self.active.get() || self.busy.get() {
+        if !self.active.get() {
+            return;
+        }
+        if self.busy.get() {
+            // SetBounds can dispatch a newer WM_SIZE before returning.
+            self.pending.set(true);
             return;
         }
         let mut client = RECT::default();
@@ -173,33 +216,52 @@ impl Resize {
         // A fixed short timer can fire twice before a slow desktop refresh.
         let now = Instant::now();
         if let Some(next) = self.next.get() {
-            if now < next {
-                let delay = (next - now).as_nanos().div_ceil(1_000_000) as u32;
-                if self.armed.get() || SetTimer(hwnd, TIMER, delay, None) != 0 {
-                    self.armed.set(true);
-                    return;
-                }
+            if now < next && self.schedule(hwnd, next - now) {
+                return;
             }
         } else {
             self.interval.set(preview_interval());
         }
         self.disarm(hwnd);
-        self.geometry.set(Some(geometry));
         self.busy.set(true);
-        self.next.set(Some(now + self.interval.get()));
-        let layout = Rc::new(ui::layout(
-            client.right,
-            client.bottom,
-            dpi,
-            &view.window,
-            &view.settings,
-            view.geometry.3,
-        ));
-        let previous = self.layout.replace(Some((layout.clone(), dpi)));
-        let old = previous.as_ref().map_or(&view.layout, |(layout, _)| layout);
-        if !same_rect(old.address, layout.address) {
-            place_edit(edit, layout.address, view.geometry.3);
-        }
+        let stretched = self
+            .geometry
+            .replace(Some(geometry))
+            .filter(|&(width, _, scale)| width == client.right && scale == dpi)
+            .and_then(|_| self.stretch_web_panes(view, client.bottom));
+        let layout = if let Some(layout) = stretched {
+            // Only a newly exposed bottom strip needs native background paint.
+            client.top = previous_geometry.1;
+            layout
+        } else {
+            let layout = Rc::new(ui::layout(
+                client.right,
+                client.bottom,
+                dpi,
+                &view.window,
+                &view.settings,
+                view.geometry.3,
+            ));
+            let previous = self.layout.replace(Some((layout.clone(), dpi)));
+            let old = previous.as_ref().map_or(&view.layout, |(layout, _)| layout);
+            if !same_rect(old.address, layout.address) {
+                place_edit(edit, layout.address, view.geometry.3);
+            }
+            // Shrinking a single web pane preserves its uniform background.
+            if !view.geometry.3
+                && !view.settings.vertical
+                && dpi == previous_geometry.2
+                && client.right <= previous_geometry.0
+                && client.bottom <= previous_geometry.1
+                && old.content.top == layout.content.top
+                && old.second.is_none()
+                && layout.second.is_none()
+                && view.window.active_tab().is_some_and(|t| !t.url.is_empty())
+            {
+                client.bottom = layout.content.top;
+            }
+            layout
+        };
         // Take each handle out of its slot before calling COM. No application
         // borrow or RefCell guard may cross a reentrant window callback.
         for (slot, (id, rect)) in self.panes.iter().zip([
@@ -218,23 +280,18 @@ impl Resize {
             }
             slot.set(Some(pane));
         }
-        // As in Snapshot::toolbar_damage, a shrinking single web pane has
-        // a uniform native background. Preserve Windows' own pending damage.
-        let chrome_only = !view.geometry.3
-            && !view.settings.vertical
-            && dpi == previous_geometry.2
-            && client.right <= previous_geometry.0
-            && client.bottom <= previous_geometry.1
-            && old.content.top == layout.content.top
-            && old.second.is_none()
-            && layout.second.is_none()
-            && view.window.active_tab().is_some_and(|t| !t.url.is_empty());
-        if chrome_only {
-            client.bottom = layout.content.top;
+        if client.top < client.bottom {
             InvalidateRect(hwnd, &client, 0);
-        } else {
-            InvalidateRect(hwnd, null(), 0);
         }
         self.busy.set(false);
+        // Leave input and paint room when a slow bounds call consumes the
+        // entire composition interval. Never run a burst of overdue previews.
+        let finished = Instant::now();
+        let interval = self.interval.get();
+        let next = (now + interval).max(finished + interval / 2);
+        self.next.set(Some(next));
+        if self.pending.take() && self.active.get() {
+            self.schedule(hwnd, next - finished);
+        }
     }
 }

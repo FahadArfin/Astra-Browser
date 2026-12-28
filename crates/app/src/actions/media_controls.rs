@@ -1,9 +1,10 @@
 use super::*;
 use engine::DocumentStamp;
 use std::cell::Cell;
+use std::collections::BinaryHeap;
 use std::time::Duration;
 use webview2_com::ExecuteScriptCompletedHandler;
-use windows::core::w;
+use windows::core::HSTRING;
 
 const TITLE: &str = "Media controls";
 const DISCOVERY_LIMIT: usize = 12;
@@ -21,13 +22,16 @@ impl Target {
     fn core<'a>(&self, app: &'a App) -> Option<&'a ICoreWebView2> {
         let live = app.live.get(&self.id)?;
         let tab = app.state.session.tab(self.id)?;
-        (live.epoch == self.epoch
+        self.is_current(tab, live).then_some(&live.view.core)
+    }
+
+    fn is_current(&self, tab: &model::Tab, live: &Live) -> bool {
+        live.epoch == self.epoch
             && self.document.is_current()
             && !tab.sleeping
             && !tab.discarded
             && !tab.failed
-            && live.suspended_at.is_none())
-        .then_some(&live.view.core)
+            && live.suspended_at.is_none()
     }
 }
 
@@ -105,8 +109,10 @@ unsafe extern "system" fn discovery_expired(_: HWND, _: u32, timer: usize, _: u3
 }
 
 fn probe_player(core: &ICoreWebView2, complete: impl FnOnce(Player) + 'static) {
-    // Sample only main-page elements. Avoid layout, codec queries and listeners.
-    let script = w!(r#"(() => {
+    // Sample the controlled document without layout, codec queries or listeners.
+    static SCRIPT: std::sync::LazyLock<HSTRING> = std::sync::LazyLock::new(|| {
+        HSTRING::from(
+            r#"(() => {
         let state = 0;
         let remaining = 40;
         for (const tag of ['video', 'audio']) {
@@ -122,7 +128,9 @@ fn probe_player(core: &ICoreWebView2, complete: impl FnOnce(Player) + 'static) {
             }
         }
         return state;
-    })()"#);
+    })()"#,
+        )
+    });
     let done = Rc::new(Cell::new(Some(complete)));
     let finish = done.clone();
     let handler = ExecuteScriptCompletedHandler::create(Box::new(move |status, result| {
@@ -138,7 +146,7 @@ fn probe_player(core: &ICoreWebView2, complete: impl FnOnce(Player) + 'static) {
         }
         Ok(())
     }));
-    if unsafe { core.ExecuteScript(script, &handler) }.is_err() {
+    if engine::player_frame::execute(core, &SCRIPT, &handler).is_err() {
         if let Some(complete) = done.take() {
             complete(Player::Unknown);
         }
@@ -198,7 +206,7 @@ impl App {
             require_foreground: false,
             targets: Vec::with_capacity(self.live.len()),
         };
-        let mut probes = Vec::new();
+        let mut probes = BinaryHeap::with_capacity(DISCOVERY_LIMIT);
         let tabs = self.state.session.windows.iter().flat_map(|window| {
             window
                 .tabs
@@ -215,9 +223,8 @@ impl App {
             let Some(document) = live.view.document_stamp() else {
                 continue;
             };
-            let audio = !tab.muted
-                && !live.muted
-                && media::playing_audio(&live.view.core).unwrap_or(tab.audio);
+            // Browser audio-change events already maintain the native audio indicator.
+            let audio = tab.audio && !tab.muted && !live.muted;
             if !audio {
                 let priority = if tab.id == id {
                     Some(0)
@@ -241,7 +248,13 @@ impl App {
                     None
                 };
                 if let Some(priority) = priority {
-                    probes.push((priority, result.targets.len()));
+                    let candidate = (priority, result.targets.len());
+                    if probes.len() < DISCOVERY_LIMIT {
+                        probes.push(candidate);
+                    } else if probes.peek().is_some_and(|worst| candidate < *worst) {
+                        probes.pop();
+                        probes.push(candidate);
+                    }
                 }
             }
             result.targets.push(Target {
@@ -255,8 +268,6 @@ impl App {
         if probes.is_empty() {
             return self.finish_media_controls(result);
         }
-        probes.sort_unstable();
-        probes.truncate(DISCOVERY_LIMIT);
         let started = Instant::now();
         let timer = unsafe { SetTimer(null_mut(), 0, 100, Some(discovery_expired)) };
         if timer == 0 {
@@ -270,7 +281,7 @@ impl App {
             result: RefCell::new(Some(result)),
         });
         DISCOVERY.with(|active| active.replace(Some(check.clone())));
-        for (_, index) in probes {
+        for (_, index) in probes.into_sorted_vec() {
             let core = check
                 .result
                 .borrow()
@@ -309,8 +320,24 @@ impl App {
         {
             return Ok(());
         }
-        targets.retain(|target| target.core(self).is_some());
-        targets.sort_by_key(|target| {
+        let windows = &self.state.session.windows;
+        let loaded: HashMap<_, _> = windows
+            .iter()
+            .enumerate()
+            .flat_map(|(window, w)| w.tabs.iter().map(move |tab| (tab.id, (window + 1, tab))))
+            .filter_map(|(id, (window, tab))| {
+                let live = self.live.get(&id)?;
+                Some((id, (window, tab, live)))
+            })
+            .collect();
+        targets.retain_mut(|target| {
+            let Some(&(_, tab, live)) = loaded.get(&target.id) else {
+                return false;
+            };
+            target.audio = tab.audio && !tab.muted && !live.muted;
+            target.is_current(tab, live)
+        });
+        targets.sort_unstable_by_key(|target| {
             (
                 !target.audio,
                 std::cmp::Reverse(target.player),
@@ -322,47 +349,34 @@ impl App {
             dialog::info(hwnd, TITLE, "No loaded pages are ready for media controls.");
             return Ok(());
         }
-        let windows = &self.state.session.windows;
-        let loaded: HashMap<_, _> = windows
-            .iter()
-            .enumerate()
-            .flat_map(|(window, w)| w.tabs.iter().map(move |tab| (tab.id, (window + 1, tab))))
-            .filter(|(id, _)| self.live.contains_key(id))
-            .collect();
-        let mut labels: Vec<_> = targets
-            .iter()
-            .map(|target| {
-                let (window, tab) = loaded[&target.id];
-                let title = if tab.title.is_empty() {
-                    &tab.url
-                } else {
-                    &tab.title
-                };
-                let muted = tab.muted || self.live[&target.id].muted;
-                let prefix = match (target.audio, target.player, muted) {
-                    (_, Player::Playing | Player::Muted | Player::Quiet, true)
-                    | (_, Player::Muted, false) => "Playing muted  ·  ",
-                    (true, _, _) => "Audio playing  ·  ",
-                    (_, Player::Playing, false) => "Playing media  ·  ",
-                    (_, Player::Quiet, false) => "Playing at zero volume  ·  ",
-                    (_, Player::Ready, _) => "Player ready  ·  ",
-                    (_, Player::Unknown, true) => "Muted tab  ·  ",
-                    (_, Player::Unknown, false) => "",
-                };
-                if windows.len() > 1 {
-                    format!("{prefix}{title}  ·  Window {window}")
-                } else {
-                    format!("{prefix}{title}")
-                }
-            })
-            .collect();
+        let label = |target: &Target| {
+            let (window, tab, live) = loaded[&target.id];
+            let title = if tab.title.is_empty() {
+                &tab.url
+            } else {
+                &tab.title
+            };
+            let muted = tab.muted || live.muted;
+            let prefix = match (target.audio, target.player, muted) {
+                (_, Player::Playing | Player::Muted | Player::Quiet, true)
+                | (_, Player::Muted, false) => "Playing muted  ·  ",
+                (true, _, _) => "Audio playing  ·  ",
+                (_, Player::Playing, false) => "Playing media  ·  ",
+                (_, Player::Quiet, false) => "Playing at zero volume  ·  ",
+                (_, Player::Ready, _) => "Player ready  ·  ",
+                (_, Player::Unknown, true) => "Muted tab  ·  ",
+                (_, Player::Unknown, false) => "",
+            };
+            if windows.len() > 1 {
+                format!("{prefix}{title}  ·  Window {window}")
+            } else {
+                format!("{prefix}{title}")
+            }
+        };
         let mut global = Vec::with_capacity(3);
         if targets.len() > 1 {
             global.push(("Pause playback in all loaded tabs", GlobalControl::Pause));
-            if targets
-                .iter()
-                .any(|target| target.audio && !loaded[&target.id].1.muted)
-            {
+            if targets.iter().any(|target| target.audio) {
                 global.push(("Mute loaded tabs with audio", GlobalControl::MuteAudible));
             }
             if targets.iter().any(|target| loaded[&target.id].1.muted) {
@@ -372,17 +386,36 @@ impl App {
                 ));
             }
         }
+        let primary = if targets.len() == 1 {
+            1
+        } else {
+            targets.partition_point(|target| {
+                target.audio || target.player != Player::Unknown || target.id == id
+            })
+        };
+        let (primary, other) = targets.split_at(primary);
+        let mut labels: Vec<_> = primary.iter().map(label).collect();
         labels.extend(global.iter().map(|(label, _)| (*label).to_owned()));
+        if !other.is_empty() {
+            labels.push("Find another loaded tab…".to_owned());
+        }
         let Some(index) = dialog::pick(hwnd, "Control media on a tab", &labels) else {
             return Ok(());
         };
-        if let Some(target) = targets.get(index) {
+        if let Some(target) = primary.get(index) {
             return self.control_media_tab(wid, hwnd, &targets, target);
         }
-        match global
-            .get(index - targets.len())
-            .map(|(_, control)| control)
-        {
+        let action = index - primary.len();
+        if action == global.len() && !other.is_empty() {
+            let labels: Vec<_> = other.iter().map(label).collect();
+            if let Some(target) =
+                dialog::pick(hwnd, "Find a loaded tab", &labels).and_then(|index| other.get(index))
+            {
+                return self.control_media_tab(wid, hwnd, &targets, target);
+            }
+            return Ok(());
+        }
+        match global.get(action).map(|(_, control)| control) {
             Some(GlobalControl::Pause) => self.pause_tabs(hwnd, &targets, None),
             Some(GlobalControl::MuteAudible) => {
                 return self.mute_media_tabs(&targets, true, |target, core| {

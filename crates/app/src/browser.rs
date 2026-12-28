@@ -329,8 +329,9 @@ impl App {
                         // page. Never wake a tab or retain pixels for private windows.
                         if !self.profile.private
                             && self.state.settings.tab_previews
-                            && ui::previews::can_capture()
-                            && !ui::previews::recent(id)
+                            && ui::previews::should_capture(id)
+                            && !t.url.starts_with(model::player::ROOT)
+                            && !engine::tools::preview_player_route(&t.url)
                             && self.capture_pending.as_ref().is_none_or(|p| p.timer == 0)
                             && l.hidden.is_none()
                             && !t.loading
@@ -545,16 +546,19 @@ impl App {
     // Feed items can update history, the title and playback while the user
     // scrolls. Keep native chrome current without reconciling the visibility,
     // zoom and lifecycle of every controller on each such notification.
-    fn sync_page_chrome(&mut self, id: u64) -> Result<(), String> {
-        let Some((window, tab)) = self
-            .state
+    fn page_location(&self, id: u64) -> Option<(usize, usize)> {
+        self.state
             .session
             .windows
             .iter()
-            .find_map(|w| w.tabs.iter().find(|t| t.id == id).map(|t| (w, t)))
-        else {
-            return Ok(());
-        };
+            .enumerate()
+            .find_map(|(wi, w)| w.tabs.iter().position(|t| t.id == id).map(|ti| (wi, ti)))
+    }
+
+    fn sync_page_chrome(&mut self, wi: usize, ti: usize) -> Result<(), String> {
+        let window = &self.state.session.windows[wi];
+        let tab = &window.tabs[ti];
+        let id = tab.id;
         let Some(frame) = self.frames.get_mut(&window.id) else {
             return self.sync();
         };
@@ -571,14 +575,7 @@ impl App {
     }
 
     fn page_metadata(&mut self, token: u64, id: u64, first: Event) -> Result<(), String> {
-        let Some((wi, ti)) = self
-            .state
-            .session
-            .windows
-            .iter()
-            .enumerate()
-            .find_map(|(wi, w)| w.tabs.iter().position(|t| t.id == id).map(|ti| (wi, ti)))
-        else {
+        let Some((wi, ti)) = self.page_location(id) else {
             return Ok(());
         };
         // Consume only adjacent updates from this controller. Never hold the
@@ -627,18 +624,26 @@ impl App {
                         invalidated = true;
                     }
                     let t = &mut self.state.session.windows[wi].tabs[ti];
-                    if !new_document && t.url == url {
+                    let url_changed = t.url != url;
+                    if !new_document && !url_changed {
                         continue;
                     }
-                    let Some(parsed) = navigation::web_url(&url) else {
-                        continue;
-                    };
-                    // Validated HTTP(S) without userinfo. Borrow the canonical
-                    // origin instead of allocating it for every history edit.
-                    let origin = &parsed[..url::Position::BeforePath];
                     let live = self.live.get_mut(&id).unwrap();
-                    let same_origin = live.origin == origin;
-                    if t.url != url {
+                    // Drop the parser's URL buffer before calling WebView or
+                    // rebuilding snapshots. Keep only a changed origin.
+                    let same_origin = {
+                        let Some(parsed) = navigation::web_url(&url) else {
+                            continue;
+                        };
+                        let origin = &parsed[..url::Position::BeforePath];
+                        let same = live.origin == origin;
+                        if !same {
+                            ui::icons::clear(id);
+                            origin.clone_into(&mut live.origin);
+                        }
+                        same
+                    };
+                    if url_changed {
                         if !t.loading {
                             live.navigation_count = live.navigation_count.max(2);
                         }
@@ -647,10 +652,6 @@ impl App {
                         live.epoch = self.serial;
                         t.scroll = 0;
                         t.url = url;
-                    }
-                    if !same_origin {
-                        ui::icons::clear(id);
-                        origin.clone_into(&mut live.origin);
                     }
                     if new_document || !same_origin || t.loading {
                         self.dirty = true;
@@ -663,7 +664,7 @@ impl App {
         }
         if changed {
             self.dirty = true;
-            return self.sync_page_chrome(id);
+            return self.sync_page_chrome(wi, ti);
         }
         Ok(())
     }
@@ -718,6 +719,24 @@ impl App {
                 ui::previews::clear(id);
             }
         }
+        // NavigationCompleted normally queues this pair synchronously. Complete
+        // already clears loading, so publish one snapshot and reconcile the
+        // controllers once. Canceled loads can send a standalone loading edge.
+        let event = if let Loading(id, false) = event {
+            QUEUE.with(|queue| {
+                let mut queue = queue.borrow_mut();
+                match queue.front() {
+                    Some(Msg::Engine(k, Complete(tab, ok))) if *k == token && *tab == id => {
+                        let complete = Complete(id, *ok);
+                        queue.pop_front();
+                        complete
+                    }
+                    _ => event,
+                }
+            })
+        } else {
+            event
+        };
         let session = &mut self.state.session;
         match event {
             Ready(e) => {
@@ -774,6 +793,10 @@ impl App {
                             .map_err(|_| "Unable to attach this page to its window.")
                     })
                     .and_then(|_| unsafe {
+                        if model::player::local(&t.url).is_some() {
+                            engine::player::install(&view.core)
+                                .map_err(|_| "Could not prepare the local lightweight player.")?;
+                        }
                         view.core
                             .Navigate(&HSTRING::from(&t.url))
                             .map_err(|_| "Could not open this address.")
@@ -818,13 +841,16 @@ impl App {
                 return Ok(());
             }
             Audio(id, a) => {
-                let t = session.tab_mut(id).unwrap();
+                let Some((wi, ti)) = self.page_location(id) else {
+                    return Ok(());
+                };
+                let t = &mut self.state.session.windows[wi].tabs[ti];
                 t.audio = a;
                 let l = self.live.get_mut(&id).unwrap();
                 if a || !t.sleeping {
                     l.cancel_sleep(t);
                 }
-                return self.sync_page_chrome(id);
+                return self.sync_page_chrome(wi, ti);
             }
             Loading(id, on) => {
                 let t = session.tab_mut(id).unwrap();
@@ -908,11 +934,15 @@ impl App {
                 return Ok(());
             }
             Status(id, text) => {
-                if let Some(t) = session.tab_mut(id) {
-                    if t.title.is_empty() {
-                        t.title = text;
-                    }
+                let Some((wi, ti)) = self.page_location(id) else {
+                    return Ok(());
+                };
+                let t = &mut self.state.session.windows[wi].tabs[ti];
+                if !t.title.is_empty() || text.is_empty() {
+                    return Ok(());
                 }
+                t.title = text;
+                return self.sync_page_chrome(wi, ti);
             }
         }
         self.sync()

@@ -116,8 +116,8 @@ impl Drop for PendingDownload {
 }
 
 // Bound only host bookkeeping. WebView2 still handles every download. If an
-// operation is unavailable or the cap is exceeded, keep a single conservative
-// veto until the controller closes, without retaining more COM objects.
+// operation is unavailable or the cap displaces an observer, keep a single
+// conservative veto until the controller closes without retaining more handles.
 const MAX_OBSERVERS: usize = 64;
 
 struct Transfers<T> {
@@ -148,10 +148,8 @@ impl<T> Transfers<T> {
         let operation = Rc::new(operation);
         let mut operations = self.operations.borrow_mut();
         let evicted = if operations.len() == MAX_OBSERVERS {
-            let Some(index) = operations.iter().position(|(_, busy)| !busy) else {
-                self.untracked.set(true);
-                return None;
-            };
+            self.untracked.set(true);
+            let index = operations.iter().position(|(_, busy)| !busy)?;
             Some(operations.remove(index))
         } else {
             None
@@ -167,15 +165,9 @@ impl<T> Transfers<T> {
         // destructor can call back into WebView2 to unregister the listener.
         let mut operations = self.operations.borrow_mut();
         operations.retain(|(other, _)| !Rc::ptr_eq(operation, other));
-        self.update_veto(&operations);
-    }
-
-    fn update_veto(&self, operations: &[(Rc<T>, bool)]) {
-        if self.untracked.get() || operations.iter().any(|(_, busy)| *busy) {
-            self.veto
-                .borrow_mut()
-                .get_or_insert_with(|| PendingDownload::new(self.id));
-        } else {
+        // An interrupted operation can become resumable while its controller
+        // is alive. Keep the tab protected until its last operation is final.
+        if !self.untracked.get() && operations.is_empty() {
             self.veto.borrow_mut().take();
         }
     }
@@ -252,7 +244,6 @@ impl Transfers<Observer> {
                 {
                     *busy = state == Observation::Busy;
                 }
-                self.update_veto(&operations);
             }
         }
     }
@@ -314,6 +305,7 @@ fn recoverable_interruption(reason: COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON) -> b
             | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_TIMEOUT
             | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_SERVER_DOWN
             | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_FAILED
+            | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_FAILED
             | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_NO_SPACE
             | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_TRANSIENT_ERROR
     )

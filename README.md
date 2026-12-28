@@ -1,4 +1,4 @@
-# Astra Browser 0.1.9
+# Astra Browser 0.1.10
 
 Astra is a local Windows x64 browser built in Rust. Its frame, address field, tabs, start page, menus, preferences, import wizard and task manager use Win32. Microsoft Edge WebView2 Evergreen renders websites. A new empty window starts without a web renderer.
 
@@ -9,6 +9,17 @@ Astra is a local Windows x64 browser built in Rust. Its frame, address field, ta
 ![Astra 0.1.9 running on Windows with a single title and tab row](assets/new-tab.png)
 
 [How Astra uses RAM and VRAM, with YouTube and Twitch measurements](docs/RAM-AND-VIDEO.md)
+
+## Lightweight player
+
+Open a YouTube video or a Twitch channel or recording, then choose **Tools → Lightweight player** or press **Ctrl+Shift+K**. Confirm to close the page and start the provider's embedded player in the same tab. Astra releases the old WebView, including its back history and unsaved edits. The player may start from the beginning. The usual chat, comments and surrounding feed are absent. You can also launch directly.
+
+```powershell
+.\astra.exe --lightweight-player "https://www.youtube.com/watch?v=8aGhZQkoFbQ"
+.\astra.exe --lightweight-player "https://www.twitch.tv/crittervision"
+```
+
+Press **Ctrl+Shift+K** again to return to the full site. Use this if the provider blocks embedding, the stream requires login or you need chat. Some players require a click to play. The lightweight view uses a local HTTPS document and a normal provider iframe. The site controls ads, playback eligibility, quality and buffering. **Ctrl+Shift+U** opens playback diagnostics. Astra does not extract stream URLs.
 
 ## Using less memory on video sites
 
@@ -22,7 +33,7 @@ Use Windows 11 x64 with the [WebView2 Evergreen Runtime](https://developer.micro
 
 - Run **astra.exe** to use regular storage in `%LOCALAPPDATA%\Astra`. A first-run dialog offers import or a fresh start.
 - For portable use, extract the entire ZIP to a writable directory and open **Launch Astra Portable.cmd**. This launcher keeps the data root in the adjacent `profile` folder. Opening the EXE directly uses regular local storage. Keep portable profiles private. Website sessions protected by Windows may not transfer between computers.
-- For a per-user installation, run **Astra-Browser-0.1.9-win-x64-Setup.exe**. Remove Astra from Windows **Settings → Apps → Installed apps**. The uninstaller leaves browsing data intact. Setup does not change the default browser.
+- For a per-user installation, run **Astra-Browser-0.1.10-win-x64-Setup.exe**. Remove Astra from Windows **Settings → Apps → Installed apps**. The uninstaller leaves browsing data intact. Setup does not change the default browser.
 
 For an isolated trial from a PowerShell prompt in the extracted folder, run
 

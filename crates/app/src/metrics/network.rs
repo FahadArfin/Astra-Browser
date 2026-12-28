@@ -2,7 +2,8 @@
 //! Retains per-family endpoint counts and bounded, session-local TCP samples.
 use super::{Process, Row, Sample};
 use std::{
-    collections::{hash_map::RandomState, HashMap, HashSet},
+    cmp::Ordering,
+    collections::{hash_map::RandomState, HashMap},
     ffi::c_void,
     fmt::Write,
     hash::{BuildHasher, Hash},
@@ -119,8 +120,10 @@ struct TcpTracking {
     disabled: usize,
     denied: usize,
     failed: usize,
-    identities: HashSet<u64>,
-    counters: HashMap<u64, Observation>,
+    // Both collections are small and bounded. Sorted vectors store the values
+    // without hash table overhead and support a linear churn comparison.
+    identities: Vec<u64>,
+    counters: Vec<(u64, Observation)>,
 }
 
 impl TcpFamily {
@@ -149,7 +152,10 @@ impl TcpFamily {
         // identities in memory to compare snapshots without retaining addresses.
         let identity = CONNECTION_KEYS.with(|keys| keys.hash_one(connection));
         if track_identity {
-            tracking.identities.insert(identity);
+            let position = tracking.identities.binary_search(&identity);
+            if let Err(index) = position {
+                tracking.identities.insert(index, identity);
+            }
         }
         if !read_counters {
             return;
@@ -158,13 +164,17 @@ impl TcpFamily {
         tracking.reads += 1;
         match read() {
             Ok(counters) => {
-                tracking.counters.insert(
-                    identity,
-                    Observation {
-                        counters,
-                        smoothed: None,
-                    },
-                );
+                let observation = Observation {
+                    counters,
+                    smoothed: None,
+                };
+                match tracking
+                    .counters
+                    .binary_search_by_key(&identity, |entry| entry.0)
+                {
+                    Ok(index) => tracking.counters[index].1 = observation,
+                    Err(index) => tracking.counters.insert(index, (identity, observation)),
+                }
             }
             Err(CounterError::Disabled) => tracking.disabled += 1,
             Err(CounterError::AccessDenied) => tracking.denied += 1,
@@ -175,18 +185,32 @@ impl TcpFamily {
     fn churn(&self, previous: &Self) -> Option<(usize, usize)> {
         let now_count = self.count()? as usize;
         let old_count = previous.count()? as usize;
-        let now = self.tracking.as_ref().map(|tracking| &tracking.identities);
-        let old = previous
+        let mut now = self
             .tracking
             .as_ref()
-            .map(|tracking| &tracking.identities);
-        if now_count != now.map_or(0, HashSet::len) || old_count != old.map_or(0, HashSet::len) {
+            .map_or(&[][..], |tracking| tracking.identities.as_slice());
+        let mut old = previous
+            .tracking
+            .as_ref()
+            .map_or(&[][..], |tracking| tracking.identities.as_slice());
+        if now_count != now.len() || old_count != old.len() {
             return None;
         }
-        Some(match (now, old) {
-            (Some(now), Some(old)) => (now.difference(old).count(), old.difference(now).count()),
-            _ => (now_count, old_count),
-        })
+        let mut continuing = 0;
+        while let (Some((now_id, next_now)), Some((old_id, next_old))) =
+            (now.split_first(), old.split_first())
+        {
+            match now_id.cmp(old_id) {
+                Ordering::Less => now = next_now,
+                Ordering::Greater => old = next_old,
+                Ordering::Equal => {
+                    now = next_now;
+                    old = next_old;
+                    continuing += 1;
+                }
+            }
+        }
+        Some((now_count - continuing, old_count - continuing))
     }
 
     fn accumulate(&mut self, old: &Self, rates: &mut Rates) {
@@ -194,11 +218,10 @@ impl TcpFamily {
             return;
         };
         for (identity, observation) in &mut now.counters {
-            let rates_for_connection = old
-                .counters
-                .get(identity)
-                .and_then(|old| observation.update(old));
-            if let Some((received, sent)) = rates_for_connection {
+            let Ok(index) = old.counters.binary_search_by_key(identity, |entry| entry.0) else {
+                continue;
+            };
+            if let Some((received, sent)) = observation.update(&old.counters[index].1) {
                 rates.connections += 1;
                 rates.received += received;
                 rates.sent += sent;
@@ -337,6 +360,7 @@ pub(super) fn collect(
     current: &mut HashMap<u32, Sample>,
     old: &HashMap<u32, Sample>,
     rows: &mut [Row],
+    table: &mut Table,
 ) {
     if current.is_empty() {
         for row in rows {
@@ -344,15 +368,11 @@ pub(super) fn collect(
         }
         return;
     }
-    let (tcp_ipv4, tcp_ipv6, udp_ipv4, udp_ipv6) = {
-        let mut table = Table::new();
-        (
-            scan_tcp_ipv4(current, &mut table).unwrap_or_default(),
-            scan_tcp_ipv6(current, &mut table).unwrap_or_default(),
-            scan_udp_ipv4(current, &mut table).is_some(),
-            scan_udp_ipv6(current, &mut table).is_some(),
-        )
-    };
+    let tcp_ipv4 = scan_tcp_ipv4(current, table).unwrap_or_default();
+    let tcp_ipv6 = scan_tcp_ipv6(current, table).unwrap_or_default();
+    let udp_ipv4 = scan_udp_ipv4(current, table).is_some();
+    let udp_ipv6 = scan_udp_ipv6(current, table).is_some();
+    table.finish_refresh();
     for row in rows {
         let Some(now) = current.get_mut(&row.pid) else {
             row.detail.push_str(UNKNOWN_PROCESS);
@@ -618,18 +638,22 @@ fn stats(read: impl FnOnce(*mut u8, *mut u8, u32) -> u32) -> Result<Counters, Co
     })
 }
 
-struct Table {
+#[derive(Default)]
+pub(super) struct Table {
     // u64 supplies the alignment required by the creation timestamp.
     storage: Vec<u64>,
     bytes: usize,
 }
 
 impl Table {
-    fn new() -> Self {
-        Self {
-            // Reuse one buffer for all families during this refresh.
-            storage: vec![0; 4096 / size_of::<u64>()],
-            bytes: 0,
+    fn finish_refresh(&mut self) {
+        const MAX_RETAINED_WORDS: usize = 64 * 1024 / size_of::<u64>();
+        self.bytes = 0;
+        if self.storage.capacity() > MAX_RETAINED_WORDS {
+            self.storage = Vec::new();
+        } else {
+            // Reuse ordinary allocations without keeping endpoint addresses.
+            self.storage.fill(0);
         }
     }
 
@@ -648,6 +672,9 @@ impl Table {
     fn read(&mut self, read: impl Fn(*mut c_void, &mut u32) -> u32) -> Option<()> {
         const MAX_BYTES: u32 = 8 * 1024 * 1024;
         const WORD_BYTES: usize = size_of::<u64>();
+        if self.storage.is_empty() {
+            self.storage.resize(4096 / WORD_BYTES, 0);
+        }
         self.bytes = 0;
         for _ in 0..3 {
             let capacity = (self.storage.len() * WORD_BYTES) as u32;

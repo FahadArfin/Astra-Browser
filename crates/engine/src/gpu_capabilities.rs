@@ -146,7 +146,6 @@ const PROBE: &str = r#"(async () => {
     const fourK60 = {width: 3840, height: 2160, framerate: 60, bitrate: 18000000};
     const results = {};
     async function estimate(row, key, contentType, type, video = fourK60) {
-        if (typeof caps?.decodingInfo !== "function") return;
         try {
             const {supported, smooth, powerEfficient} = await caps.decodingInfo({
                 type,
@@ -156,27 +155,47 @@ const PROBE: &str = r#"(async () => {
         } catch {}
     }
     const checks = Object.entries(formats).map(([key, contentType]) =>
-        estimate(results, key, contentType, "file"));
+        [results, key, contentType, "file"]);
     const hevcConfigurations = [
-        ["hevc720p60", 120, {width: 1280, height: 720, framerate: 60, bitrate: 3000000}],
         ["hevc1080p60", 123, {width: 1920, height: 1080, framerate: 60, bitrate: 6000000}],
+        ["hevc720p60", 120, {width: 1280, height: 720, framerate: 60, bitrate: 3000000}],
         ["hevc", 153, fourK60]
     ];
     for (const [resolution, level, video] of hevcConfigurations) {
         const profiles = {};
+        const fileChecks = [];
         results[resolution] = profiles;
         for (const [key, profile] of Object.entries(hevcProfiles)) {
             const contentType = `video/mp4; codecs="${profile}.L${level}.B0"`;
             const row = {};
             profiles[key] = row;
-            checks.push(estimate(row, "file", contentType, "file", video));
-            checks.push(estimate(row, "mse", contentType, "media-source", video));
+            // An explicit MSE type rejection makes a decode estimate unnecessary.
+            // A missing or failed type check still leaves decodingInfo available.
+            try {
+                row.mseTypeSupported = globalThis.MediaSource?.isTypeSupported?.(contentType);
+            } catch {}
+            if (row.mseTypeSupported !== false) {
+                checks.push([row, "mse", contentType, "media-source", video]);
+            }
+            fileChecks.push([row, "file", contentType, "file", video]);
         }
+        checks.push(...fileChecks);
     }
     results.renderer = rendererProbe();
+    if (typeof caps?.decodingInfo !== "function") return results;
+    // Bound outstanding driver/runtime queries. Keep configurations that have
+    // settled if a query stalls, and stop dispatching when the budget expires.
+    const deadline = performance.now() + 3000;
+    let next = 0;
+    async function worker() {
+        while (next < checks.length && performance.now() < deadline) {
+            await estimate(...checks[next++]);
+        }
+    }
     let timer;
     const timeout = new Promise(resolve => { timer = setTimeout(resolve, 3000); });
-    await Promise.race([Promise.all(checks), timeout]);
+    const workers = Array.from({length: Math.min(4, checks.length)}, () => worker());
+    await Promise.race([Promise.all(workers), timeout]);
     clearTimeout(timer);
     return results;
 })()"#;
@@ -288,7 +307,11 @@ fn report(reply: &Value) -> String {
             text.push('\n');
             text.push_str(label);
             append_estimate(&mut text, "  File", &row["file"]);
-            append_estimate(&mut text, "  Media Source (MSE)", &row["mse"]);
+            if row["mseTypeSupported"].as_bool() == Some(false) {
+                text.push_str("\n  Media Source (MSE)    MP4 codec type unsupported");
+            } else {
+                append_estimate(&mut text, "  Media Source (MSE)", &row["mse"]);
+            }
         }
     }
     text.push_str("\n\nThese estimates cannot confirm hardware decoding. Playback and power use were not measured.");

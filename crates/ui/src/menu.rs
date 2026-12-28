@@ -258,6 +258,17 @@ pub fn main_menu(
                 tools.when("&Picture-in-picture", Pip, web_page);
                 tools.when("&Extensions", Extensions, !private);
                 tools.item("Free memory now", FreeMemory);
+                let address = active.map_or("", |t| t.url.as_str());
+                let player = model::player::local(address).is_some();
+                tools.when(
+                    if player {
+                        "Return to full website\tCtrl+Shift+K"
+                    } else {
+                        "Lightweight player…\tCtrl+Shift+K"
+                    },
+                    LightweightPlayer,
+                    player || model::player::from_site(address).is_some(),
+                );
                 tools.toggle("Lean streaming", LeanStreaming, s.lean_streaming);
                 tools.item("&GPU and memory…", GpuMemory);
             });

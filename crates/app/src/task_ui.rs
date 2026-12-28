@@ -270,7 +270,7 @@ struct Manager {
     extension_core: Option<ICoreWebView2>,
     extension_lookup: Option<ExtensionLookup>,
     tabs: Vec<TabRow>,
-    playback_watches: HashMap<u64, PlaybackObservation>,
+    playback_watches: [Option<(u64, PlaybackObservation)>; 3],
     extra_playback_tab: Option<u64>,
     processes: Vec<Row>,
     process_sampler: metrics::ProcessSampler,
@@ -291,7 +291,33 @@ struct ExtensionLookup {
 
 struct ExtensionProcessSample {
     started_at: u64,
-    detail: String,
+    cpu: Option<f64>,
+    working: Option<u64>,
+    private: Option<u64>,
+    commit: Option<u64>,
+    dedicated: Option<u64>,
+    shared: Option<u64>,
+}
+
+impl ExtensionProcessSample {
+    fn detail(&self, pid: u32) -> String {
+        let cpu = self
+            .cpu
+            .map_or_else(|| "—".into(), |value| format!("{value:.1}"));
+        let [working, private, commit, dedicated, shared] = [
+            self.working,
+            self.private,
+            self.commit,
+            self.dedicated,
+            self.shared,
+        ]
+        .map(memory_label);
+        format!(
+            "PID {pid} · CPU {cpu} (% of system)\n\
+             Working set {working} MiB · Private working set {private} MiB · Private commit {commit} MiB\n\
+             Dedicated GPU {dedicated} MiB · Shared GPU {shared} MiB"
+        )
+    }
 }
 
 impl Drop for Manager {
@@ -387,7 +413,7 @@ pub fn show(
             .cloned(),
         extension_lookup: None,
         tabs,
-        playback_watches: HashMap::new(),
+        playback_watches: Default::default(),
         extra_playback_tab: None,
         processes: Vec::new(),
         process_sampler: metrics::ProcessSampler::new(),
@@ -493,7 +519,7 @@ unsafe extern "system" fn dialog_proc(
                 if let Some((inventory, samples)) = manager.take_extension_lookup() {
                     drop(manager);
                     let action = extension_ui::show_task_inventory(dialog, inventory, |pid| {
-                        samples.get(&pid).map(|sample| sample.detail.clone())
+                        samples.get(&pid).map(|sample| sample.detail(pid))
                     });
                     if let Some(action) = action {
                         if IsWindow(dialog) == 0 {
@@ -1001,9 +1027,17 @@ impl Manager {
             })
             .map(|tab| tab.id);
         self.extra_playback_tab = extra_id;
-        let observed_ids = [Some(self.active_tab), selected_id, extra_id];
-        self.playback_watches
-            .retain(|id, _| observed_ids.contains(&Some(*id)));
+        let mut previous = std::mem::take(&mut self.playback_watches);
+        self.playback_watches = [Some(self.active_tab), selected_id, extra_id].map(|id| {
+            let id = id?;
+            let observation = previous
+                .iter_mut()
+                .find(|entry| entry.as_ref().is_some_and(|(tab_id, _)| *tab_id == id))
+                .and_then(Option::take)
+                .unwrap_or_else(|| (id, PlaybackObservation::default()));
+            Some(observation)
+        });
+        drop(previous);
 
         let sorted_by_playback = self
             .tab_sort
@@ -1021,14 +1055,12 @@ impl Manager {
                     source.IsMuted(&mut muted).ok().map(|()| muted.as_bool()),
                 )
             });
-            let observed = if observed_ids.contains(&Some(tab.id)) {
-                self.playback_watches
-                    .entry(tab.id)
-                    .or_default()
-                    .refresh(tab)
-            } else {
-                None
-            };
+            let observed = self
+                .playback_watches
+                .iter_mut()
+                .flatten()
+                .find(|(id, _)| *id == tab.id)
+                .and_then(|(_, observation)| observation.refresh(tab));
             let playback = match observed {
                 Some(Playback::Checking | Playback::Unknown) if audio != Some(true) => observed,
                 Some(Playback::Inactive) if audio != Some(true) && muted != Some(true) => observed,
@@ -1124,6 +1156,7 @@ impl Manager {
         let process_births = self
             .processes
             .iter()
+            .filter(|row| matches!(row.role.as_str(), "Renderer" | "Extension renderer"))
             .filter_map(|row| Some((row.pid, row.started_at?)))
             .collect();
         let inventory = TaskLookup::start(core, self.env.as_ref());
@@ -1160,17 +1193,52 @@ impl Manager {
                 {
                     return None;
                 }
-                let [_, pid, cpu, working, private, commit, dedicated, shared, _] =
-                    process_cells(row);
-                let detail = format!(
-                    "PID {pid} · CPU {cpu} (% of system)\n\
-                     Working set {working} MiB · Private working set {private} MiB · Private commit {commit} MiB\n\
-                     Dedicated GPU {dedicated} MiB · Shared GPU {shared} MiB"
-                );
-                Some((row.pid, ExtensionProcessSample { started_at, detail }))
+                Some((
+                    row.pid,
+                    ExtensionProcessSample {
+                        started_at,
+                        cpu: row.cpu,
+                        working: row.memory_available.then_some(row.working_set_bytes),
+                        private: row.private_available.then_some(row.private_bytes),
+                        commit: row.memory_available.then_some(row.committed_bytes),
+                        dedicated: row.dedicated_gpu_bytes,
+                        shared: row.shared_gpu_bytes,
+                    },
+                ))
             })
             .collect();
         Some((inventory, samples))
+    }
+
+    fn extension_renderer_scope(&self) -> String {
+        let mut count = 0;
+        let mut private = 0u64;
+        let mut private_readable = 0;
+        let mut commit = 0u64;
+        let mut commit_readable = 0;
+        for row in self
+            .processes
+            .iter()
+            .filter(|row| row.role == "Extension renderer")
+        {
+            count += 1;
+            if row.private_available {
+                private = private.saturating_add(row.private_bytes);
+                private_readable += 1;
+            }
+            if row.memory_available {
+                commit = commit.saturating_add(row.committed_bytes);
+                commit_readable += 1;
+            }
+        }
+        let private = memory_label((private_readable != 0).then_some(private));
+        let commit = memory_label((commit_readable != 0).then_some(commit));
+        format!(
+            "\r\n\r\nClassified extension renderers in this sample ({count})\r\n\
+             Private working set {private} MiB ({private_readable}/{count} readable)\r\n\
+             Private commit {commit} MiB ({commit_readable}/{count} readable)\r\n\
+             Counters cover whole processes. Open Extensions for profile inventory and associated frames."
+        )
     }
 
     unsafe fn process_summary(&self) -> Option<String> {
@@ -1180,9 +1248,7 @@ impl Manager {
         let [role, pid, cpu, working, private, commit, dedicated, shared, tcp] = process_cells(row);
         let scope = match row.role.as_str() {
             "Renderer" => renderer_scope(row.pid, &self.tabs),
-            "Extension renderer" => String::from(
-                "\r\n\r\nThese are whole-process counters. Open Extensions for profile inventory and any frame associations WebView2 reports.",
-            ),
+            "Extension renderer" => self.extension_renderer_scope(),
             "GPU" => String::from(
                 "\r\n\r\nScope: WebView2 shares graphics and media services across tabs. GPU memory and engine activity here describe this process.",
             ),

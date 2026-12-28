@@ -1002,12 +1002,17 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    fn chrome(&self, l: &Layout, state: &ChromeState<'_>, dirty: RECT) {
+    fn chrome(&self, l: &Layout, state: &ChromeState<'_>, sparse: bool) {
         let (w, hover, hover_level) = (state.window, state.hover, state.hover_level);
         let (focused, focus_level) = (state.focused, state.focus_level);
         if l.chrome_count == 0 {
             return;
         }
+        // A direct paint retains the window's exact update region. Avoid
+        // finding tabs, parsing addresses and drawing icons in the gap
+        // between two independently invalidated controls.
+        let visible =
+            |r| overlaps(r, self.dirty) && (!sparse || unsafe { RectVisible(self.dc, &r) != 0 });
         let p = self.colors;
         let bar = l.toolbar;
         self.fill(bar, p.surface);
@@ -1021,14 +1026,16 @@ impl<'a> Canvas<'a> {
                 p.edge,
             );
         }
-        let edge = blend(p.edge, p.sub, hover_level(Action::FocusAddress));
-        let focus = blend(edge, p.accent, focus_level);
-        let outline = if focused { self.d(2) } else { 1 };
-        self.rounded(l.omnibox, 18, focus);
-        self.rounded(inset(l.omnibox, outline, outline), 17, p.field);
+        if visible(l.omnibox) {
+            let edge = blend(p.edge, p.sub, hover_level(Action::FocusAddress));
+            let focus = blend(edge, p.accent, focus_level);
+            let outline = if focused { self.d(2) } else { 1 };
+            self.rounded(l.omnibox, 18, focus);
+            self.rounded(inset(l.omnibox, outline, outline), 17, p.field);
+        }
         if let (Some(headers), Some(second)) = (l.headers, w.split) {
             for (bounds, id) in headers.into_iter().zip([w.active, second]) {
-                if overlaps(bounds, dirty) {
+                if visible(bounds) {
                     if let Some(tab) = w.tabs.iter().find(|t| t.id == id) {
                         self.pane_header(
                             bounds,
@@ -1044,7 +1051,7 @@ impl<'a> Canvas<'a> {
         // Hit precedence is the reverse of draw order.
         let hits = &l.hits[..l.chrome_count];
         for (i, &(r, a)) in hits.iter().enumerate().rev() {
-            if !overlaps(r, dirty) {
+            if !visible(r) {
                 continue;
             }
             match a {
@@ -1137,10 +1144,11 @@ fn tab_dormancy_label_reserves_title_space_at_each_scale() {
     }
 }
 
-// At 32 bpp this limits the transient compatible bitmap to 1 MiB. Large
-// exposed panes can paint straight into the window DC redirected by DWM.
-// Keep ordinary toolbar and hover paints double-buffered.
-const MAX_BUFFER_PIXELS: i64 = 512 * 512;
+// At 32 bpp allow 512 KiB for contiguous paints. When the clip has
+// holes, keep double buffering for small hover updates only (64 KiB).
+// Larger updates use the DWM-redirected window DC and its exact clip.
+const MAX_BUFFER_PIXELS: i64 = 512 * 256;
+const MAX_COMPLEX_BUFFER_PIXELS: i64 = 128 * 128;
 
 fn pixels(r: RECT) -> i64 {
     i64::from(r.right - r.left) * i64::from(r.bottom - r.top)
@@ -1228,9 +1236,10 @@ unsafe fn present_region(
     target: HDC,
     dirty: RECT,
     resources: &PaintResources,
+    buffer_limit: i64,
     draw: &impl Fn(HDC, RECT) -> bool,
 ) {
-    if pixels(dirty) <= MAX_BUFFER_PIXELS {
+    if pixels(dirty) <= buffer_limit {
         let width = dirty.right - dirty.left;
         let height = dirty.bottom - dirty.top;
         // Share the memory DC within WM_PAINT. Each bitmap is deselected
@@ -1301,6 +1310,15 @@ pub unsafe fn paint(
             EndPaint(hwnd, &ps);
             return;
         }
+        // rcPaint is only a bounding box. Check complexity once per
+        // WM_PAINT, before any temporary region clips are installed.
+        let complex = pixels(dirty) > MAX_COMPLEX_BUFFER_PIXELS
+            && GetClipBox(target, &mut RECT::default()) == COMPLEXREGION;
+        let buffer_limit = if complex {
+            MAX_COMPLEX_BUFFER_PIXELS
+        } else {
+            MAX_BUFFER_PIXELS
+        };
         let p = Palette::new(s, private);
         let hover_level = |action| {
             if p.high {
@@ -1349,7 +1367,7 @@ pub unsafe fn paint(
                         focused,
                         focus_level,
                     },
-                    dirty,
+                    complex && dc == target,
                 );
                 if l.chrome_count != 0 && l.controls.iter().any(|&(r, _)| overlaps(r, dirty)) {
                     canvas.caption_controls(l, caption_hover, caption_pressed, IsZoomed(hwnd) != 0);
@@ -1419,7 +1437,9 @@ pub unsafe fn paint(
                     }
                 }
             }
-            present_region(target, region, &resources, &|dc, r| draw(dc, r, part));
+            present_region(target, region, &resources, buffer_limit, &|dc, r| {
+                draw(dc, r, part)
+            });
         }
     }
     EndPaint(hwnd, &ps);

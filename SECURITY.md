@@ -2,6 +2,10 @@
 
 **Treat this build as a local evaluation build.** Use a disposable Astra profile and public or synthetic data while evaluating it. The protections below describe the source and the intended behavior of the installed WebView2 Runtime. They have not been independently audited. A successful build alone establishes neither isolation nor safe handling of sensitive accounts.
 
+## Lightweight player privacy
+
+When you explicitly switch players, Astra serves one local document from memory at https://io.github.fahadarfin.astrabrowser/ under its Windows app identifier. Only a validated provider and media ID or Twitch login enter the local address. The official embedded player receives the app origin and requests media directly using WebView2's usual network, cookie and permission rules. The local document has a restrictive content security policy and no scripts. Provider scripts run in the provider frame. Native media actions check the parent, frame identity and expected URL. The local URL can appear in session history, including the selected channel or video identifier.
+
 ## What leaves the computer
 
 The optional streaming commands are unavailable in private windows. Selecting a provider and confirming a lookup contacts that provider directly over HTTPS, exposing your network address. No provider lookup is needed for normal playback.

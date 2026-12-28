@@ -69,6 +69,7 @@ struct Args {
     no_restore: bool,
     lazy: bool,
     lean: bool,
+    player: bool,
     size: Option<(i32, i32)>,
     urls: Vec<String>,
 }
@@ -98,6 +99,7 @@ impl Args {
                 "--no-first-run" => a.no_first = true,
                 "--no-restore" => a.no_restore = true,
                 "--lazy" => a.lazy = true,
+                "--lightweight-player" => a.player = true,
                 "--lean-streaming" => a.lean = true,
                 "--size" => {
                     let size = args.next().ok_or("Expected width x height")?;
@@ -117,6 +119,16 @@ impl Args {
                 _ if navigation::allowed(&s) => a.urls.push(s.to_string()),
                 _ => return Err("Expected an HTTP(S) address or launch option.".into()),
             }
+        }
+        if a.player {
+            let url = a
+                .urls
+                .first_mut()
+                .ok_or("Pass a YouTube video or Twitch channel URL with --lightweight-player.")?;
+            *url = model::player::from_site(url)
+                .ok_or("This address cannot be opened in the lightweight player.")?
+                .address();
+            a.lazy = true;
         }
         Ok(a)
     }
@@ -560,6 +572,10 @@ fn main() {
             return;
         }
         let result = (|| {
+            windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(windows::core::w!(
+                "io.github.fahadarfin.astrabrowser"
+            ))
+            .map_err(|_| "Unable to set the Astra application identity.")?;
             frame::register()?;
             let mut app = App::new(Args::parse()?)?;
             app.run()

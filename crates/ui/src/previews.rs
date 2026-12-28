@@ -20,6 +20,8 @@ const WIDTH: usize = 320;
 const HEIGHT: usize = 192;
 const LIMIT: usize = 20;
 const REUSE_WINDOW: Duration = Duration::from_secs(2);
+const UNSEEN_REUSE: Duration = Duration::from_secs(5);
+const REDUCED_UNSEEN_REUSE: Duration = Duration::from_secs(15);
 // A tab-switch burst should not keep moving controllers offscreen and
 // issuing compositor readbacks even when each switch is to a different tab.
 const CAPTURE_INTERVAL: Duration = Duration::from_millis(400);
@@ -256,6 +258,25 @@ impl State {
         self.get(id)
             .is_some_and(|entry| now.duration_since(entry.cached_at) < REUSE_WINDOW)
     }
+
+    fn should_capture(&self, id: u64) -> bool {
+        if !self.can_capture() {
+            return false;
+        }
+        let Some(entry) = self.get(id) else {
+            return true;
+        };
+        // Repeatedly switching between tabs rarely warrants a fresh readback
+        // for a card nobody has opened. Navigation still clears it immediately.
+        let reuse = if entry.last_used != entry.cached_at {
+            REUSE_WINDOW
+        } else if self.budget < DEFAULT_BUDGET {
+            REDUCED_UNSEEN_REUSE
+        } else {
+            UNSEEN_REUSE
+        };
+        entry.cached_at.elapsed() >= reuse
+    }
 }
 
 static STATE: Mutex<State> = Mutex::new(State::new());
@@ -296,6 +317,11 @@ fn worker() {
 /// Whether the preview worker has capacity for a new capture.
 pub fn can_capture() -> bool {
     STATE.try_lock().is_ok_and(|state| state.can_capture())
+}
+
+/// Check capacity and per-tab reuse together before dispatching a capture.
+pub fn should_capture(id: u64) -> bool {
+    STATE.try_lock().is_ok_and(|state| state.should_capture(id))
 }
 
 /// Whether a successful capture is still cached and was stored within two seconds.

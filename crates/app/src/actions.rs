@@ -545,6 +545,11 @@ impl App {
                 "Astra keyboard shortcuts",
                 &model::shortcuts::help_for(&self.state.settings),
             ),
+            LightweightPlayer => {
+                if id == w.active {
+                    return self.toggle_player(hwnd, id, &url);
+                }
+            }
             LeanStreaming => {
                 let s = &mut self.state.settings;
                 if !s.lean_streaming && !dialog::confirm(hwnd,"Lean streaming",

@@ -1,11 +1,56 @@
-//! Screen inherited process options before starting the WebView2 broker.
+//! Harden the native host and screen inherited options before starting the WebView2 broker.
 //! Never rewrite the environment or WebView2's managed policies.
 use super::{Error, Result, E_ACCESSDENIED};
 use std::{env, path::Path};
+use windows::Win32::System::{
+    LibraryLoader::{SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS},
+    SystemServices::PROCESS_MITIGATION_IMAGE_LOAD_POLICY,
+    Threading::{
+        GetCurrentProcess, GetProcessMitigationPolicy, ProcessImageLoadPolicy,
+        SetProcessMitigationPolicy,
+    },
+};
 
 const ARGUMENTS: &str = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS";
 
+// Applies to subsequent module loads in Astra itself. The WebView2 broker
+// and renderers retain their own runtime-managed process policies.
+fn harden_host_loader() -> Result<()> {
+    // PROCESS_MITIGATION_IMAGE_LOAD_POLICY bitfields in winnt.h.
+    const NO_REMOTE_IMAGES: u32 = 1;
+    const NO_LOW_MANDATORY_LABEL_IMAGES: u32 = 1 << 1;
+    const PREFER_SYSTEM32_IMAGES: u32 = 1 << 2;
+    const REQUIRED: u32 = NO_REMOTE_IMAGES | NO_LOW_MANDATORY_LABEL_IMAGES | PREFER_SYSTEM32_IMAGES;
+
+    let mut policy = PROCESS_MITIGATION_IMAGE_LOAD_POLICY::default();
+    let size = std::mem::size_of_val(&policy);
+    // SAFETY: The pseudo-handle needs no cleanup. Both calls use the matching
+    // SDK structure and size, and Flags is read only after a successful query.
+    unsafe {
+        // Remove the working directory and PATH from default DLL searches.
+        SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)?;
+        GetProcessMitigationPolicy(
+            GetCurrentProcess(),
+            ProcessImageLoadPolicy,
+            (&raw mut policy).cast(),
+            size,
+        )?;
+        // Preserve existing protections and audit flags on every initialization.
+        if policy.Anonymous.Flags & REQUIRED != REQUIRED {
+            policy.Anonymous.Flags |= REQUIRED;
+            SetProcessMitigationPolicy(ProcessImageLoadPolicy, (&raw const policy).cast(), size)?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn check_inherited_options(dir: &Path) -> Result<()> {
+    harden_host_loader().map_err(|err| {
+        Error::new(
+            err.code(),
+            format!("Astra could not secure native module loading ({err})"),
+        )
+    })?;
     // The host requests stable Evergreen without a fixed executable path.
     // Do not let a parent process substitute a different broker before the
     // first environment exists. Leave administrator policy to the loader.

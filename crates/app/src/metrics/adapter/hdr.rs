@@ -5,10 +5,11 @@ use windows::Win32::{
     Devices::Display::{
         DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig,
         DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
-        DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
+        DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+        DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
         DISPLAYCONFIG_DEVICE_INFO_TYPE, DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO,
-        DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_PATH_TARGET_INFO,
-        DISPLAYCONFIG_SOURCE_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
+        DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SDR_WHITE_LEVEL,
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
     },
     Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, LUID},
     Graphics::Gdi::DISPLAYCONFIG_COLOR_ENCODING,
@@ -21,6 +22,7 @@ const GET_ADVANCED_COLOR_INFO_2: DISPLAYCONFIG_DEVICE_INFO_TYPE =
 const HDR_SUPPORTED: u32 = 1 << 4;
 const HDR_USER_ENABLED: u32 = 1 << 5;
 const LIMITED_BY_POLICY: u32 = 1 << 3;
+const ACTIVE_MODE_HDR: i32 = 2;
 
 #[repr(C)]
 #[derive(Default)]
@@ -34,8 +36,11 @@ struct AdvancedColorInfo2 {
 
 struct Target {
     source_adapter: LUID,
+    source_id: u32,
     source_name: [u16; 32],
-    target: DISPLAYCONFIG_PATH_TARGET_INFO,
+    adapter: LUID,
+    id: u32,
+    available: bool,
 }
 
 pub(super) struct Displays(Vec<Target>);
@@ -44,6 +49,7 @@ impl Displays {
     pub(super) fn snapshot() -> Self {
         let flags = QDC_ONLY_ACTIVE_PATHS;
         // The topology can change between sizing the arrays and filling them.
+        let (mut paths, mut modes) = (Vec::new(), Vec::new());
         for _ in 0..3 {
             let (mut path_count, mut mode_count) = (0, 0);
             if unsafe { GetDisplayConfigBufferSizes(flags, &mut path_count, &mut mode_count) }
@@ -52,8 +58,11 @@ impl Displays {
             {
                 break;
             }
-            let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
-            let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count.max(1) as usize];
+            paths.resize(path_count as usize, DISPLAYCONFIG_PATH_INFO::default());
+            modes.resize(
+                mode_count.max(1) as usize,
+                DISPLAYCONFIG_MODE_INFO::default(),
+            );
             // Both buffers are writable for the supplied element counts.
             let result = unsafe {
                 QueryDisplayConfig(
@@ -69,35 +78,65 @@ impl Displays {
                 continue;
             }
             if result == ERROR_SUCCESS {
-                return Self(
-                    paths
-                        .into_iter()
-                        .take(path_count as usize)
-                        .filter_map(target)
-                        .collect(),
-                );
+                return Self::from_paths(paths.get(..path_count as usize).unwrap_or_default());
             }
             break;
         }
         Self(Vec::new())
     }
 
+    fn from_paths(paths: &[DISPLAYCONFIG_PATH_INFO]) -> Self {
+        let mut targets: Vec<Target> = Vec::with_capacity(paths.len());
+        for path in paths {
+            let source = &path.sourceInfo;
+            // Mirrored paths share a source. Reuse its GDI name within this snapshot.
+            let name = targets
+                .iter()
+                .find(|target| {
+                    target.source_adapter == source.adapterId && target.source_id == source.id
+                })
+                .map(|target| target.source_name)
+                .or_else(|| source_name(source.adapterId, source.id));
+            let Some(source_name) = name else {
+                continue;
+            };
+            targets.push(Target {
+                source_adapter: source.adapterId,
+                source_id: source.id,
+                source_name,
+                adapter: path.targetInfo.adapterId,
+                id: path.targetInfo.id,
+                available: path.targetInfo.targetAvailable.as_bool(),
+            });
+        }
+        Self(targets)
+    }
+
     pub(super) fn append(&self, adapter: LUID, name: &[u16], line: &mut String) {
         let name = without_nul(name);
-        let mut matches = self.0.iter().filter(|target| {
-            !name.is_empty()
-                && target.source_adapter == adapter
-                && without_nul(&target.source_name) == name
-        });
+        let mut matches = self
+            .0
+            .iter()
+            .filter(|target| {
+                !name.is_empty()
+                    && target.source_adapter == adapter
+                    && without_nul(&target.source_name) == name
+            })
+            .peekable();
         let Some(target) = matches.next() else {
             line.push_str("\r\n    Windows HDR state unavailable");
             return;
         };
-        if matches.next().is_some() {
-            line.push_str("\r\n    Windows HDR state ambiguous for this mirrored output");
+        if matches.peek().is_none() {
+            line.push_str("\r\n    ");
+            target.append_color_info(line);
             return;
         }
-        append_color_info(&target.target, line);
+        for (index, target) in std::iter::once(target).chain(matches).enumerate() {
+            let _ = write!(line, "\r\n    Mirrored target {} • ", index + 1);
+            target.append_name(line);
+            target.append_color_info(line);
+        }
     }
 }
 
@@ -108,45 +147,79 @@ fn without_nul(name: &[u16]) -> &[u16] {
         .unwrap_or(name.len())]
 }
 
-fn target(path: DISPLAYCONFIG_PATH_INFO) -> Option<Target> {
-    if !path.targetInfo.targetAvailable.as_bool() {
-        return None;
-    }
+fn source_name(adapter: LUID, id: u32) -> Option<[u16; 32]> {
     let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
         header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
             r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
             size: size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
-            adapterId: path.sourceInfo.adapterId,
-            id: path.sourceInfo.id,
+            adapterId: adapter,
+            id,
         },
         ..Default::default()
     };
     // Pass the pointer to the whole packet and the size in its first field.
     let result = unsafe { DisplayConfigGetDeviceInfo(std::ptr::from_mut(&mut source).cast()) };
-    (result == 0).then_some(Target {
-        source_adapter: path.sourceInfo.adapterId,
-        source_name: source.viewGdiDeviceName,
-        target: path.targetInfo,
-    })
+    (result == 0).then_some(source.viewGdiDeviceName)
 }
 
-fn append_color_info(target: &DISPLAYCONFIG_PATH_TARGET_INFO, line: &mut String) {
-    let header = |r#type, size| DISPLAYCONFIG_DEVICE_INFO_HEADER {
-        r#type,
-        size,
-        adapterId: target.adapterId,
-        id: target.id,
-    };
-    let mut info = AdvancedColorInfo2 {
-        header: header(
-            GET_ADVANCED_COLOR_INFO_2,
-            size_of::<AdvancedColorInfo2>() as u32,
-        ),
-        ..Default::default()
-    };
-    // Info2 is optional at runtime. Fall back to the legacy Advanced Color
-    // query and preserve the distinction between HDR and generic wide color.
-    if unsafe { DisplayConfigGetDeviceInfo(std::ptr::from_mut(&mut info).cast()) } == 0 {
+impl Target {
+    fn header(
+        &self,
+        r#type: DISPLAYCONFIG_DEVICE_INFO_TYPE,
+        size: u32,
+    ) -> DISPLAYCONFIG_DEVICE_INFO_HEADER {
+        DISPLAYCONFIG_DEVICE_INFO_HEADER {
+            r#type,
+            size,
+            adapterId: self.adapter,
+            id: self.id,
+        }
+    }
+
+    fn append_name(&self, line: &mut String) {
+        if !self.available {
+            return;
+        }
+        let mut info = DISPLAYCONFIG_TARGET_DEVICE_NAME {
+            header: self.header(
+                DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+                size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32,
+            ),
+            ..Default::default()
+        };
+        // Report only the friendly name, omitting the device path and EDID identifiers.
+        if unsafe { DisplayConfigGetDeviceInfo(std::ptr::from_mut(&mut info).cast()) } == 0 {
+            let name = String::from_utf16_lossy(without_nul(&info.monitorFriendlyDeviceName));
+            let name = name.trim();
+            if !name.is_empty() && !name.chars().any(char::is_control) {
+                let _ = write!(line, "{name} • ");
+            }
+        }
+    }
+
+    fn append_color_info(&self, line: &mut String) {
+        if !self.available {
+            line.push_str("Windows HDR state unavailable (display target unavailable)");
+            return;
+        }
+        if !self.append_advanced_color(line) {
+            self.append_legacy_color(line);
+        }
+    }
+
+    fn append_advanced_color(&self, line: &mut String) -> bool {
+        let mut info = AdvancedColorInfo2 {
+            header: self.header(
+                GET_ADVANCED_COLOR_INFO_2,
+                size_of::<AdvancedColorInfo2>() as u32,
+            ),
+            ..Default::default()
+        };
+        // Info2 is optional at runtime. Fall back to the legacy Advanced Color
+        // query and preserve the distinction between HDR and generic wide color.
+        if unsafe { DisplayConfigGetDeviceInfo(std::ptr::from_mut(&mut info).cast()) } != 0 {
+            return false;
+        }
         let support = if info.flags & HDR_SUPPORTED != 0 {
             "supported"
         } else {
@@ -160,27 +233,51 @@ fn append_color_info(target: &DISPLAYCONFIG_PATH_TARGET_INFO, line: &mut String)
         let mode = match info.active_color_mode {
             0 => "SDR",
             1 => "wide color gamut",
-            2 => "HDR",
+            ACTIVE_MODE_HDR => "HDR",
             _ => "unknown",
         };
         let _ = write!(
             line,
-            "\r\n    Windows HDR • {support} • setting {setting} • active mode {mode}"
+            "Windows HDR • {support} • setting {setting} • active mode {mode}"
         );
         if info.flags & LIMITED_BY_POLICY != 0 {
             line.push_str(" • advanced color limited by policy");
         }
-        return;
+        if info.active_color_mode == ACTIVE_MODE_HDR {
+            self.append_sdr_white(line);
+        }
+        true
     }
 
-    let mut legacy = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO {
-        header: header(
-            DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
-            size_of::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>() as u32,
-        ),
-        ..Default::default()
-    };
-    if unsafe { DisplayConfigGetDeviceInfo(std::ptr::from_mut(&mut legacy).cast()) } == 0 {
+    fn append_sdr_white(&self, line: &mut String) {
+        let mut info = DISPLAYCONFIG_SDR_WHITE_LEVEL {
+            header: self.header(
+                DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL,
+                size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>() as u32,
+            ),
+            ..Default::default()
+        };
+        if unsafe { DisplayConfigGetDeviceInfo(std::ptr::from_mut(&mut info).cast()) } == 0
+            && info.SDRWhiteLevel > 0
+        {
+            // The SDK expresses reference white as thousandths of 80 nits.
+            let nits = f64::from(info.SDRWhiteLevel) * 80.0 / 1000.0;
+            let _ = write!(line, " • SDR reference white {nits:.1} nits");
+        }
+    }
+
+    fn append_legacy_color(&self, line: &mut String) {
+        let mut legacy = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO {
+            header: self.header(
+                DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
+                size_of::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>() as u32,
+            ),
+            ..Default::default()
+        };
+        if unsafe { DisplayConfigGetDeviceInfo(std::ptr::from_mut(&mut legacy).cast()) } != 0 {
+            line.push_str("Windows HDR state unavailable");
+            return;
+        }
         // The legacy flags share the same storage as this raw u32.
         let flags = unsafe { legacy.Anonymous.value };
         let advanced = match flags & 0b11 {
@@ -190,9 +287,10 @@ fn append_color_info(target: &DISPLAYCONFIG_PATH_TARGET_INFO, line: &mut String)
         };
         let _ = write!(
             line,
-            "\r\n    Windows Advanced Color • {advanced} • HDR-specific status unavailable"
+            "Windows Advanced Color • {advanced} • HDR-specific status unavailable"
         );
-    } else {
-        line.push_str("\r\n    Windows HDR state unavailable");
+        if flags & LIMITED_BY_POLICY != 0 {
+            line.push_str(" • advanced color disabled by policy");
+        }
     }
 }

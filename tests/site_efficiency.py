@@ -105,6 +105,12 @@ def page_id(address):
         path = parts.path.rstrip("/")
         if parts.scheme != "https":
             return None
+        if host == "io.github.fahadarfin.astrabrowser" and not parts.query:
+            kind, _, value = path[1:].partition("/")
+            if kind == "youtube":
+                return "video", value
+            if kind in ("twitch", "vod"):
+                return "twitch.tv", ("/videos/" if kind == "vod" else "/") + value.lower()
         if host == "twitch.tv":
             return host, path.lower()
         if host == "youtu.be":
@@ -222,7 +228,8 @@ class OwnedBrowser(smoke.Browser):
         title, address = self.state(self.frame)
         item = {
             "title": title,
-            "requested_page": page_id(address) == page_id(args.url),
+            "requested_page": page_id(address) == page_id(args.url)
+            and address.startswith("https://io.github.fahadarfin.astrabrowser/") == args.player,
             "at_seconds": round(time.perf_counter() - self.job.started, 4),
         }
         self.job.key(self.frame, ord("G" if gpu else "U"), CTRL_SHIFT)
@@ -406,11 +413,135 @@ def observe_split(job, browser, args, report, fixtures, companion_url):
             raise RuntimeError("Split view did not close before background measurement")
 
 
+def youtube_play_button(job, frame, args, port):
+    """Click Play only for the requested paused video inside our isolated job."""
+    from playwright.sync_api import sync_playwright
+
+    if not port or job.api.pid(frame) != job.process.pid:
+        raise RuntimeError("Missing owned video frame")
+    with sync_playwright() as pw:
+        browser = pw.chromium.connect_over_cdp(f"http://127.0.0.1:{port}", timeout=3000)
+        pages = [p for c in browser.contexts for p in c.pages if page_id(p.url) == page_id(args.url)]
+        if len(pages) != 1:
+            raise RuntimeError("Expected one requested player document")
+        page = pages[0]
+        root = page.frame_locator('iframe[name="astra-player"]') if args.player else page
+        video = root.locator("video.html5-main-video:visible").first
+        video.wait_for(state="visible", timeout=2500)
+        if video.evaluate("v => v.paused"):
+            video.press("k", timeout=2000)
+            page.wait_for_timeout(450)
+            if video.evaluate("v => v.paused"):
+                player = root.locator("#movie_player").first
+                point = player.evaluate("""el => {
+                    const r = el.getBoundingClientRect();
+                    const x = r.x + r.width / 2, y = r.y + r.height / 2;
+                    return el.contains(document.elementFromPoint(x,y)) ? [x,y] : null;
+                }""")
+                if not point:
+                    raise RuntimeError("YouTube player is not visible")
+                page.mouse.click(*point)
+
+
+def inspect_decoder(args):
+    """Inspect only the selected iframe after sampling. Never save raw media events."""
+    from playwright.sync_api import sync_playwright
+
+    with sync_playwright() as pw:
+        browser = pw.chromium.connect_over_cdp(f"http://127.0.0.1:{args.player_port}", timeout=3000)
+        pages = [p for c in browser.contexts for p in c.pages
+                 if p.url.startswith("https://io.github.fahadarfin.astrabrowser/")
+                 and page_id(p.url) == page_id(args.url)]
+        if len(pages) != 1:
+            raise RuntimeError("Expected one local player")
+        page = pages[0]
+        # Out-of-process targets attach asynchronously on a fresh connection.
+        element = page.wait_for_selector('iframe[name="astra-player"]', timeout=2500)
+        frame = element.content_frame() if element else None
+        for _ in range(15):
+            if frame is not None and frame.name == "astra-player" and frame.url:
+                break
+            page.wait_for_timeout(100)
+            frame = element.content_frame() if element else None
+        if frame is None or frame.parent_frame != page.main_frame or frame.name != "astra-player":
+            raise RuntimeError("No direct player frame")
+        session = page.context.new_cdp_session(frame)
+        players = {}
+
+        def properties(event):
+            data = players.setdefault(event["playerId"], {})
+            for item in event.get("properties", []):
+                if item["name"] == "kVideoDecoderName" and re.fullmatch(r"[A-Za-z0-9_]+", item["value"]):
+                    data["decoder"] = item["value"]
+                if item["name"] == "kVideoTracks":
+                    for codec in ("av1", "h264", "vp9", "hevc"):
+                        if codec in item["value"].lower():
+                            data["codec"] = codec
+
+        def messages(event):
+            data = players.setdefault(event["playerId"], {})
+            for item in event.get("messages", []):
+                text = item.get("message", "")
+                if "D3DVideoDecoder is binding textures" in text:
+                    data["direct_binding"] = True
+                if "D3DVideoDecoder is copying textures" in text:
+                    data["texture_copy"] = True
+                if "D3DVideoDecoder: Selected NV12" in text:
+                    data["nv12"] = True
+
+        try:
+            session.on("Media.playerPropertiesChanged", properties)
+            session.on("Media.playerMessagesLogged", messages)
+            session.send("Media.enable")
+            page.wait_for_timeout(600)
+            return [data for data in players.values() if data]
+        finally:
+            session.detach()
+
+
+def toggle_player(browser, url, lightweight):
+    """Accept only the owned Astra mode-switch confirmation."""
+    frame, job = browser.frame, browser.job
+    job.key(frame, ord("K"), CTRL_SHIFT)
+    pid = job.process.pid
+
+    def confirmation():
+        return next((hwnd for hwnd in browser.ui.windows(pid, websites.DIALOG_CLASS)
+                     if browser.ui.get_window(hwnd, websites.GW_OWNER) == frame
+                     and job.owned_title(hwnd) == "Lightweight player"), None)
+
+    dlg = runner.wait_for(confirmation, 3)
+    if not dlg:
+        raise RuntimeError("Player switch confirmation missing")
+    edit = browser.ui.get_dialog_item(dlg, 100)
+    button = browser.ui.get_dialog_item(dlg, 1)
+    prefix = "Close the full page" if lightweight else "Close the lightweight player"
+    if (not browser.ui.owned(edit, pid, "Edit")
+            or not browser.ui.owned(button, pid, "Button")
+            or not browser.ui.control_text(edit).startswith(prefix)
+            or not job.post_owned(button, 0x00F5)):
+        raise RuntimeError("Unexpected player switch dialog")
+
+    def done():
+        if confirmation():
+            return False
+        _, address = browser.state(frame)
+        return (page_id(url) == page_id(address) and
+                address.startswith("https://io.github.fahadarfin.astrabrowser/") == lightweight)
+
+    if not runner.wait_for(done, 5):
+        raise RuntimeError("Player switch did not reach the matching address")
+
+
 def observe(job, args, report, fixtures, companion_url):
     frame, startup, sized = runner.configure_view(job, "Astra", 10)
     browser = OwnedBrowser(job, frame)
     report.update(startup_ms=startup, size_verified=sized, bounds=job.api.bounds(frame))
     time.sleep(SETTLE)
+    if args.switch:
+        toggle_player(browser, args.url, True)
+        report["entered_player"] = True
+        time.sleep(SETTLE)
     if args.play:
         from mute_actions import MuteRun
         from tabflows import WM_CONTEXTMENU, WM_CHAR
@@ -436,15 +567,23 @@ def observe(job, args, report, fixtures, companion_url):
         ).split(" · "):
             raise RuntimeError("Mute and page ownership unconfirmed")
         if initial.get("state") == "Paused or ended":
-            if not job.post_owned(frame, 0x0319, frame, 46 << 16):
-                raise RuntimeError("Media Play command was not delivered")
+            if args.click_play and page_id(args.url)[0] == "video":
+                youtube_play_button(job, frame, args, args.player_port)
+            else:
+                job.key(frame, 0x20, CTRL_SHIFT)
             time.sleep(1)
+            report["requested_play"] = True
     report["before"] = browser.diagnostics(args, "before")
     report["active"] = measure(job, frame, args.seconds)
     report["after"] = browser.diagnostics(args, "after")
     report["playback"] = progress(report["before"], report["after"])
     if args.inspect_gpu:
         report["active_gpu"] = browser.diagnostics(args, "gpu", gpu=True)
+    if args.frame_decoder:
+        report["frame_decoder"] = inspect_decoder(args)
+    if args.switch:
+        toggle_player(browser, args.url, False)
+        report["returned_to_website"] = True
     if companion_url:
         observe_split(job, browser, args, report, fixtures, companion_url)
     if args.background:
@@ -495,7 +634,12 @@ def run(args, report):
                 companion_url = f"http://127.0.0.1:{fixtures.http.server_port}{route}"
                 urls.append(companion_url)
                 report["split_requested"] = True
-            command, env = runner.browser_command(browser, profile, urls, "fresh")
+            args.player_port = runner.debug_port() if args.click_play or args.frame_decoder else None
+            command, env = runner.browser_command(browser, profile, urls, "fresh", args.player_port)
+            report["native_play_button"] = args.click_play
+            if args.player and not args.switch:
+                command.append("--lightweight-player")
+            report["lightweight_player"] = args.player
             if args.lean:
                 command.append("--lean-streaming")
             report["lean_streaming"] = args.lean
@@ -545,11 +689,19 @@ def main():
         action="store_true",
         help="scroll a loopback feed continuously in the visible second pane, implies --split",
     )
+    parser.add_argument("--frame-decoder", action="store_true", help="Inspect a disposable embedded player via loopback after the measurement")
+    parser.add_argument("--click-play", action="store_true", help="Use the visible YouTube Play button via a disposable loopback inspection session")
+    parser.add_argument("--switch", action="store_true", help="Confirm the owned native player switch both ways")
+    parser.add_argument("--player", action="store_true", help="Launch the lightweight embedded player")
     parser.add_argument("--lean", action="store_true", help="Enable Astra Lean streaming in this disposable profile")
     parser.add_argument("--extra-tabs", type=int, default=0, choices=range(0, 16),
                         help="Add loopback feed tabs at startup and count confirmed loads")
     args = parser.parse_args()
+    args.play = args.play or args.click_play
+    args.player = args.player or args.switch or args.frame_decoder
     args.split = args.split or args.scroll_split
+    if args.player and (args.split or args.background):
+        parser.error("use the player comparison on a single visible tab")
     if args.split and args.extra_tabs:
         parser.error("--extra-tabs is a separate startup workload from split view")
     args.exe = args.exe.resolve()
@@ -576,8 +728,8 @@ def main():
         run(args, report)
         if report["profile_removed"]:
             report["status"] = "collected"
-    except (OSError, RuntimeError) as error:
-        report["error"] = str(error)
+    except Exception as error:
+        report["error"] = str(error)[:500]
     path = args.out / "report.json"
     path.write_text(
         json.dumps(report, indent=2, ensure_ascii=True) + "\n", encoding="utf-8"

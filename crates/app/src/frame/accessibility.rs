@@ -22,7 +22,7 @@ use windows_sys::Win32::{
 };
 
 mod client;
-pub(super) use client::{focus_changed, layout_changed, object};
+pub(super) use client::{focus_changed, layout_changed, object, properties_changed};
 
 const SHORTCUT_PROPERTIES: [GUID; 2] = [PROPID_ACC_KEYBOARDSHORTCUT, AcceleratorKey_Property_GUID];
 const ADDRESS_PROPERTIES: [GUID; 6] = [

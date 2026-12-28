@@ -3,10 +3,11 @@
 use super::super::{
     host,
     keyboard::{activate, layout_controls, Control, Target},
-    page_title, tooltip_text, Host, Snapshot,
+    label, page_title, tooltip_text, Host, Snapshot,
 };
-use model::{shortcuts, Action};
+use model::{shortcuts, Action, Group, Tab};
 use std::{ptr::null_mut, rc::Rc};
+use ui::TabDormancy;
 use windows::{
     core::{implement, Interface, Result, BSTR, GUID, PCWSTR},
     Win32::{
@@ -17,8 +18,10 @@ use windows::{
         },
         UI::Accessibility::{
             CreateStdAccessibleObject, IAccessible, IAccessible_Impl, LresultFromObject,
-            NAVDIR_FIRSTCHILD, NAVDIR_LASTCHILD, NAVDIR_NEXT, NAVDIR_PREVIOUS, ROLE_SYSTEM_LINK,
+            NAVDIR_DOWN, NAVDIR_FIRSTCHILD, NAVDIR_LASTCHILD, NAVDIR_LEFT, NAVDIR_NEXT,
+            NAVDIR_PREVIOUS, NAVDIR_RIGHT, NAVDIR_UP, ROLE_SYSTEM_BUTTONMENU, ROLE_SYSTEM_LINK,
             ROLE_SYSTEM_PAGETAB, ROLE_SYSTEM_PUSHBUTTON, SELFLAG_TAKEFOCUS, SELFLAG_TAKESELECTION,
+            STATE_SYSTEM_HASPOPUP,
         },
     },
 };
@@ -27,13 +30,14 @@ use windows_sys::Win32::{
     Graphics::Gdi::{ClientToScreen, ScreenToClient},
     UI::{
         Accessibility::NotifyWinEvent,
-        Controls::{STATE_SYSTEM_FOCUSABLE, STATE_SYSTEM_UNAVAILABLE},
+        Controls::{STATE_SYSTEM_FOCUSABLE, STATE_SYSTEM_PRESSED, STATE_SYSTEM_UNAVAILABLE},
         Input::KeyboardAndMouse::{GetFocus, IsWindowEnabled},
         WindowsAndMessaging::{
-            EVENT_OBJECT_FOCUS, EVENT_OBJECT_REORDER, EVENT_OBJECT_SELECTION,
-            EVENT_OBJECT_SELECTIONWITHIN, EVENT_OBJECT_STATECHANGE, OBJID_CLIENT,
-            STATE_SYSTEM_COLLAPSED, STATE_SYSTEM_EXPANDED, STATE_SYSTEM_FOCUSED,
-            STATE_SYSTEM_SELECTABLE, STATE_SYSTEM_SELECTED,
+            EVENT_OBJECT_DESCRIPTIONCHANGE, EVENT_OBJECT_FOCUS, EVENT_OBJECT_NAMECHANGE,
+            EVENT_OBJECT_REORDER, EVENT_OBJECT_SELECTION, EVENT_OBJECT_SELECTIONWITHIN,
+            EVENT_OBJECT_STATECHANGE, OBJID_CLIENT, STATE_SYSTEM_BUSY, STATE_SYSTEM_COLLAPSED,
+            STATE_SYSTEM_EXPANDED, STATE_SYSTEM_FOCUSED, STATE_SYSTEM_SELECTABLE,
+            STATE_SYSTEM_SELECTED,
         },
     },
 };
@@ -50,6 +54,40 @@ fn focused_index(view: &Snapshot, focused: Option<Target>) -> Option<usize> {
 
 fn tab_index(view: &Snapshot, tab: u64) -> Option<usize> {
     controls(view).position(|control| control.target.tab() == Some(tab))
+}
+
+fn tab(view: &Snapshot, id: u64) -> Option<&Tab> {
+    view.window.tabs.iter().find(|tab| tab.id == id)
+}
+
+fn group(view: &Snapshot, id: u64) -> Option<&Group> {
+    view.window.groups.iter().find(|group| group.id == id)
+}
+
+fn spatial_neighbor(view: &Snapshot, from: Control, direction: u32) -> Option<usize> {
+    let center = |control: Control| {
+        let r = control.bounds;
+        (
+            i64::from(r.left) + i64::from(r.right),
+            i64::from(r.top) + i64::from(r.bottom),
+        )
+    };
+    let (x, y) = center(from);
+    controls(view)
+        .enumerate()
+        .filter_map(|(index, control)| {
+            let (cx, cy) = center(control);
+            let (forward, across) = match direction {
+                NAVDIR_UP => (y - cy, cx - x),
+                NAVDIR_DOWN => (cy - y, cx - x),
+                NAVDIR_LEFT => (x - cx, cy - y),
+                NAVDIR_RIGHT => (cx - x, cy - y),
+                _ => return None,
+            };
+            (forward > 0).then_some((forward + 2 * across.abs(), index))
+        })
+        .min()
+        .map(|(_, index)| index)
 }
 
 unsafe fn standard(hwnd: RawHwnd) -> Result<IAccessible> {
@@ -153,6 +191,76 @@ pub(in crate::frame) unsafe fn focus_changed(
     NotifyWinEvent(EVENT_OBJECT_FOCUS, hwnd, OBJID_CLIENT, child);
 }
 
+pub(in crate::frame) unsafe fn properties_changed(
+    hwnd: RawHwnd,
+    previous: &Snapshot,
+    current: &Snapshot,
+) {
+    let mut native_count = None;
+    let mut notify = |index, event| {
+        let count = native_count.get_or_insert_with(|| {
+            standard(hwnd)
+                .and_then(|native| native.accChildCount())
+                .ok()
+        });
+        if let Some(count) = *count {
+            NotifyWinEvent(event, hwnd, OBJID_CLIENT, count + index as i32 + 1);
+        }
+    };
+    for (index, new) in current.window.tabs.iter().enumerate() {
+        let old = previous
+            .window
+            .tabs
+            .get(index)
+            .filter(|old| old.id == new.id)
+            .or_else(|| tab(previous, new.id));
+        let Some(old) = old else {
+            continue;
+        };
+        let name_changed =
+            (old.title != new.title || old.url != new.url) && page_title(old) != page_title(new);
+        let busy_changed = old.loading != new.loading;
+        let description_changed = TabDormancy::of(old) != TabDormancy::of(new);
+        if !name_changed && !busy_changed && !description_changed {
+            continue;
+        }
+        for (index, control) in controls(current).enumerate() {
+            if control.target.tab() == Some(new.id) {
+                if busy_changed {
+                    notify(index, EVENT_OBJECT_STATECHANGE);
+                }
+                if description_changed {
+                    notify(index, EVENT_OBJECT_DESCRIPTIONCHANGE);
+                }
+            }
+            if name_changed
+                && matches!(control.target.action, Action::Select(id) | Action::Close(id) if id == new.id)
+            {
+                notify(index, EVENT_OBJECT_NAMECHANGE);
+            }
+        }
+    }
+    let split_changed = previous.window.split.is_some() != current.window.split.is_some();
+    if previous.window.groups != current.window.groups || split_changed {
+        for (index, control) in controls(current).enumerate() {
+            match control.target.action {
+                Action::Split if split_changed => notify(index, EVENT_OBJECT_STATECHANGE),
+                Action::ToggleGroup(id) => {
+                    if let Some((old, new)) = group(previous, id).zip(group(current, id)) {
+                        if old.collapsed != new.collapsed {
+                            notify(index, EVENT_OBJECT_STATECHANGE);
+                        }
+                        if old.name != new.name {
+                            notify(index, EVENT_OBJECT_NAMECHANGE);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 #[implement(IAccessible, Agile = false)]
 struct Client {
     hwnd: RawHwnd,
@@ -197,12 +305,7 @@ impl Client {
 fn name(view: &Snapshot, target: Target) -> String {
     match target.action {
         Action::Select(id) | Action::Close(id) => {
-            let title = view
-                .window
-                .tabs
-                .iter()
-                .find(|t| t.id == id)
-                .map_or_else(|| "Tab".into(), page_title);
+            let title = tab(view, id).map_or_else(|| "Tab".into(), page_title);
             if matches!(target.action, Action::Close(_)) {
                 format!("Close {title}")
             } else if target.tab().is_none() {
@@ -215,6 +318,10 @@ fn name(view: &Snapshot, target: Target) -> String {
             .get(index)
             .map_or("Quick link", |(title, _)| title)
             .into(),
+        Action::ToggleGroup(id) => group(view, id)
+            .map(|group| format!("{} group", label(&group.name)))
+            .unwrap_or_else(|| "Tab group".into()),
+        Action::Split => "Split view".into(),
         Action::FocusAddress => "Search or enter URL".into(),
         Action::Import => "Import browser data".into(),
         action => tooltip_text(action, view).unwrap_or_else(|| format!("{action:?}")),
@@ -283,6 +390,7 @@ impl IAccessible_Impl for Client_Impl {
             let role = match control.target.action {
                 Action::Select(_) if control.target.tab().is_some() => ROLE_SYSTEM_PAGETAB,
                 Action::Quick(_) => ROLE_SYSTEM_LINK,
+                Action::Menu => ROLE_SYSTEM_BUTTONMENU,
                 _ => ROLE_SYSTEM_PUSHBUTTON,
             };
             return Ok((role as i32).into());
@@ -308,14 +416,22 @@ impl IAccessible_Impl for Client_Impl {
                 if view.window.active == id {
                     state |= STATE_SYSTEM_SELECTED;
                 }
-            } else if let Action::ToggleGroup(id) = control.target.action {
-                if let Some(group) = view.window.groups.iter().find(|group| group.id == id) {
-                    state |= if group.collapsed {
-                        STATE_SYSTEM_COLLAPSED
-                    } else {
-                        STATE_SYSTEM_EXPANDED
-                    };
+                if tab(&view, id).is_some_and(|tab| tab.loading) {
+                    state |= STATE_SYSTEM_BUSY;
                 }
+            } else {
+                state |= match control.target.action {
+                    Action::ToggleGroup(id) => group(&view, id).map_or(0, |group| {
+                        if group.collapsed {
+                            STATE_SYSTEM_COLLAPSED
+                        } else {
+                            STATE_SYSTEM_EXPANDED
+                        }
+                    }),
+                    Action::Split if view.window.split.is_some() => STATE_SYSTEM_PRESSED,
+                    Action::Menu => STATE_SYSTEM_HASPOPUP,
+                    _ => 0,
+                };
             }
             return Ok((state as i32).into());
         }
@@ -337,8 +453,14 @@ impl IAccessible_Impl for Client_Impl {
         unsafe { self.native.get_accValue(child) }
     }
     fn get_accDescription(&self, child: &VARIANT) -> Result<BSTR> {
-        if self.painted(child)?.is_some() {
-            return Err(S_FALSE.into());
+        if let Some((_, view, control)) = self.painted(child)? {
+            return control
+                .target
+                .tab()
+                .and_then(|id| tab(&view, id))
+                .and_then(TabDormancy::of)
+                .map(|status| BSTR::from(status.description()))
+                .ok_or_else(|| S_FALSE.into());
         }
         unsafe { self.native.get_accDescription(child) }
     }
@@ -363,10 +485,16 @@ impl IAccessible_Impl for Client_Impl {
         unsafe { self.native.get_accKeyboardShortcut(child) }
     }
     fn get_accDefaultAction(&self, child: &VARIANT) -> Result<BSTR> {
-        if let Some((_, _, control)) = self.painted(child)? {
+        if let Some((_, view, control)) = self.painted(child)? {
             return Ok(match control.target.action {
                 Action::Select(_) => "Switch",
-                Action::Quick(_) => "Open",
+                Action::Quick(_) | Action::Menu => "Open",
+                Action::Split if view.window.split.is_some() => "Exit split view",
+                Action::Split => "Enter split view",
+                Action::ToggleGroup(id) if group(&view, id).is_some_and(|g| g.collapsed) => {
+                    "Expand"
+                }
+                Action::ToggleGroup(_) => "Collapse",
                 _ => "Press",
             }
             .into());
@@ -472,14 +600,23 @@ impl IAccessible_Impl for Client_Impl {
     }
 
     fn accNavigate(&self, direction: i32, child: &VARIANT) -> Result<VARIANT> {
+        let (_, view) = self.live()?;
         let id = i32::try_from(child)?;
         let native = unsafe { self.native.accChildCount()? };
-        let count = self.accChildCount()?;
-        let next = match direction as u32 {
+        let count = native + controls(&view).count() as i32;
+        if !(0..=count).contains(&id) {
+            return Err(E_INVALIDARG.into());
+        }
+        let navigation = direction as u32;
+        let next = match navigation {
             NAVDIR_FIRSTCHILD if id == 0 && native == 0 && count > 0 => Some(1),
             NAVDIR_LASTCHILD if id == 0 && count > native => Some(count),
             NAVDIR_NEXT if id > 0 && id >= native && id < count => Some(id + 1),
-            NAVDIR_PREVIOUS if id > native && id > 1 && id <= count => Some(id - 1),
+            NAVDIR_PREVIOUS if id > native && id > 1 => Some(id - 1),
+            NAVDIR_UP | NAVDIR_DOWN | NAVDIR_LEFT | NAVDIR_RIGHT if id > native => controls(&view)
+                .nth((id - native - 1) as usize)
+                .and_then(|from| spatial_neighbor(&view, from, navigation))
+                .map(|index| native + index as i32 + 1),
             _ => None,
         };
         if let Some(next) = next {

@@ -8,7 +8,7 @@ use webview2_com::{
     CallDevToolsProtocolMethodCompletedHandler, ExecuteScriptCompletedHandler,
     Microsoft::Web::WebView2::Win32::*, TrySuspendCompletedHandler,
 };
-use windows::core::{w, Interface, Param, BOOL, HSTRING, PCWSTR};
+use windows::core::{w, Interface, BOOL, HSTRING, PCWSTR};
 
 #[derive(Debug, Clone)]
 pub struct Snapshot {
@@ -20,7 +20,7 @@ pub struct Snapshot {
 }
 
 // A restored feed may need to reach its current end several times to load more.
-// Back off when the position stops advancing and bound the total startup work.
+// Back off when progress stalls and spend the retry budget only while visible.
 const RESTORE_SCROLL: &str = r#"
     (url, target) => {
         const root = document.scrollingElement;
@@ -31,9 +31,19 @@ const RESTORE_SCROLL: &str = r#"
         if (document[restoreKey]) return;
         let expectedY = 0;
         let lastAvailable = -1;
-        const unchanged = () => Math.abs(window.scrollY - expectedY) <= 1;
+        const availableY = () => Math.max(0, root.scrollHeight - root.clientHeight);
+        function positionMatches() {
+            const currentY = window.scrollY;
+            if (Math.abs(currentY - expectedY) <= 1) return true;
+            const available = availableY();
+            // Layout can shrink the document and clamp our last position.
+            if (available >= expectedY || Math.abs(currentY - available) > 1) return false;
+            expectedY = currentY;
+            lastAvailable = -1;
+            return true;
+        }
         function advance() {
-            const available = Math.max(0, root.scrollHeight - root.clientHeight);
+            const available = availableY();
             const next = Math.min(target, available);
             if (available !== lastAvailable && next > expectedY) {
                 window.scrollTo({ left: window.scrollX, top: next, behavior: 'instant' });
@@ -43,9 +53,10 @@ const RESTORE_SCROLL: &str = r#"
             return Math.abs(target - expectedY) <= 1;
         }
 
-        if (advance()) return;
-        const started = performance.now();
+        if (!document.hidden && advance()) return;
+        let started = performance.now();
         let lastProgress = started;
+        let pausedAt = document.hidden ? started : null;
         let delay = 160;
         const listeners = new AbortController();
         const options = { capture: true, passive: true, signal: listeners.signal };
@@ -57,9 +68,10 @@ const RESTORE_SCROLL: &str = r#"
             delete document[restoreKey];
         }
         function retry() {
+            if (document.hidden) return;
             const now = performance.now();
             if (now - started >= 20000 || now - lastProgress >= 5000
-                || location.href !== url || document.scrollingElement !== root || !unchanged()) {
+                || location.href !== url || document.scrollingElement !== root || !positionMatches()) {
                 stop();
                 return;
             }
@@ -77,16 +89,32 @@ const RESTORE_SCROLL: &str = r#"
             }
             timer = setTimeout(retry, delay);
         }
+        function visibilityChanged() {
+            clearTimeout(timer);
+            const now = performance.now();
+            if (document.hidden) {
+                pausedAt ??= now;
+                return;
+            }
+            if (pausedAt !== null) {
+                const hiddenFor = now - pausedAt;
+                started += hiddenFor;
+                lastProgress += hiddenFor;
+                pausedAt = null;
+            }
+            retry();
+        }
 
         for (const type of ['wheel', 'pointerdown', 'touchstart', 'keydown']) {
             window.addEventListener(type, event => { if (event.isTrusted) stop(); }, options);
         }
-        window.addEventListener('scroll', () => { if (!unchanged()) stop(); }, options);
+        window.addEventListener('scroll', () => { if (!positionMatches()) stop(); }, options);
         window.addEventListener('pagehide', stop, options);
         window.addEventListener('popstate', stop, options);
         window.addEventListener('hashchange', stop, options);
         window.navigation?.addEventListener('navigate', stop, options);
-        timer = setTimeout(retry, delay);
+        document.addEventListener('visibilitychange', visibilityChanged, options);
+        if (!document.hidden) timer = setTimeout(retry, delay);
     }
 "#;
 
@@ -133,26 +161,20 @@ const SLEEP_PROBE: PCWSTR = w!(r#"
     const session = navigator.mediaSession;
     if (session?.metadata || session?.playbackState !== 'none') return null;
 
-    // Inline chat can have its own connection while the player is paused.
-    // Check the current route and mounted chat UI before scanning the tree.
-    // The general frame veto above still covers chat embedded on other sites.
+    // Classify the route once and detect mounted inline chat during the
+    // bounded scan below. A paused player can still have an active chat.
+    let youtubeChat = false, twitchChat = false;
     const page = window.location;
     if (page?.protocol === 'https:' && !page.port) {
         const host = page.hostname.replace(/\.$/, '');
         const path = page.pathname.replace(/\/$/, '');
-        if (['www.youtube.com', 'm.youtube.com', 'youtube.com'].includes(host)
-            && (path === '/watch' || /^\/live\/[A-Za-z0-9_-]+$/.test(path))) {
-            const chat = document.querySelector('ytd-live-chat-frame, ytm-live-chat-frame');
-            if (chat && (chat.hasAttribute('is-live') || chat.closest('ytd-watch-flexy[is-live]')
-                || document.querySelector('#movie_player.ytp-live'))) return null;
-        }
+        youtubeChat = ['www.youtube.com', 'm.youtube.com', 'youtube.com'].includes(host)
+            && (path === '/watch' || /^\/live\/[A-Za-z0-9_-]+$/.test(path));
         const twitchChannel = ['www.twitch.tv', 'm.twitch.tv', 'twitch.tv'].includes(host)
-            && /^\/[A-Za-z0-9_]+$/.test(path);
+            && /^\/(?:moderator\/)?[A-Za-z0-9_]+$/.test(path);
         const twitchManager = host === 'dashboard.twitch.tv'
             && /^\/u\/[A-Za-z0-9_]+\/stream-manager$/.test(path);
-        if ((twitchChannel || twitchManager) && document.querySelector(
-            '.chat-room, [data-a-target="chat-room-component-layout"], [data-a-target="chat-scroller"]'
-        )) return null;
+        twitchChat = twitchChannel || twitchManager;
     }
 
     // Only use the additional hint cases if the document-start edit watch
@@ -200,9 +222,14 @@ const SLEEP_PROBE: PCWSTR = w!(r#"
 
     // Never treat an incomplete scan as clearance. Count text and comment
     // nodes too, and share both limits across all open shadow trees.
+    let blockers = 'iframe,frame,object,embed,canvas,select,progress,[contenteditable],[shadowrootmode]';
+    if (twitchChat) {
+        blockers += ',.chat-room,[data-a-target="chat-room-component-layout"],[data-a-target="chat-scroller"]';
+    }
     const roots = [document];
     let remaining = 65536, elements = 0;
     let canSleep = !exitHandler && window.__rustBrowserSleepClear === true;
+    let mountedChat = false, liveStream = false;
     while (roots.length) {
         const root = roots.pop();
         const walker = document.createTreeWalker(root);
@@ -211,9 +238,18 @@ const SLEEP_PROBE: PCWSTR = w!(r#"
             if (!(el instanceof Element)) continue;
             if (++elements > 32768) return null;
             const name = el.localName;
-            if (typeof name !== 'string' || el.matches(
-                'iframe,frame,object,embed,canvas,select,progress,[contenteditable],[shadowrootmode]'
-            )) return null;
+            if (typeof name !== 'string' || el.matches(blockers)) return null;
+            if (youtubeChat) {
+                if (name === 'ytd-live-chat-frame' || name === 'ytm-live-chat-frame') {
+                    if (el.hasAttribute('is-live')) return null;
+                    mountedChat = true;
+                } else if ((name === 'ytd-watch-flexy'
+                    && (el.hasAttribute('is-live') || el.hasAttribute('is-live-now')))
+                    || (el.id === 'movie_player' && el.classList.contains('ytp-live'))) {
+                    liveStream = true;
+                }
+                if (mountedChat && liveStream) return null;
+            }
             const shadow = el.shadowRoot;
             if (shadow) {
                 canSleep = false;
@@ -366,6 +402,55 @@ const PROBE: &str = r#"
         && !!video.closest('#movie_player.ytp-live, ytd-watch-flexy[is-live] #movie_player')));
     const seconds = value => Number.isFinite(value) && value >= 0 && value < 4294967295
         ? Math.floor(value) : null;
+    // TimeRanges are ordered and disjoint. Later ranges cannot fill a gap at
+    // the playhead, and players such as WebRTC may expose no ranges at all.
+    function contiguousAhead(ranges, time) {
+        for (let i = 0; i < ranges.length; i++) {
+            if (time < ranges.start(i)) break;
+            const end = ranges.end(i);
+            if (time <= end) return end - time;
+        }
+        return null;
+    }
+    const aheadSample = (ranges, time, ahead) => ranges.length && Number.isFinite(time)
+        ? seconds((ahead ?? 0) * 10) : null;
+    let ahead = null;
+    let buffer_coverage = null;
+    let bufferSample = null;
+    let behind_live = null;
+    if (player) {
+        const ranges = player.buffered;
+        const t = player.currentTime;
+        const contiguous = contiguousAhead(ranges, t);
+        ahead = contiguous === null ? null : seconds(contiguous);
+        bufferSample = aheadSample(ranges, t, contiguous);
+        if (ranges.length && Number.isFinite(t)) {
+            let total = 0;
+            let behind = 0;
+            for (let i = 0; i < ranges.length; i++) {
+                const start = ranges.start(i);
+                const end = ranges.end(i);
+                total += end - start;
+                behind += Math.max(0, Math.min(t, end) - start);
+            }
+            const total_tenths = seconds(total * 10);
+            const behind_tenths = seconds(behind * 10);
+            if (total_tenths !== null && behind_tenths !== null) {
+                buffer_coverage = {
+                    total_tenths, behind_tenths, ranges: ranges.length,
+                    gap_at_playhead: contiguous === null
+                };
+            }
+        }
+        if (live) {
+            const seekable = player.seekable;
+            // Only a contiguous seekable window has a meaningful distance.
+            const last = seekable.length - 1;
+            if (last >= 0 && t >= seekable.start(last)) {
+                behind_live = seconds(seekable.end(last) - t);
+            }
+        }
+    }
     // Start only on inspection. One player per document, no polling or
     // frame callbacks. Intrinsic size changes can include manual switches
     // and cannot establish bitrate or the site's adaptation policy.
@@ -392,6 +477,9 @@ const PROBE: &str = r#"
             state.width = width;
             state.height = height;
         };
+        const sampleBuffer = (state, sample) => {
+            if (sample !== null) state.minAhead = Math.min(state.minAhead ?? sample, sample);
+        };
         const report = (state, at) => {
             const pending = at - (state.waitingSince ?? at);
             return {
@@ -400,7 +488,8 @@ const PROBE: &str = r#"
                 start_resolution: state.startResolution,
                 end_resolution: [state.width, state.height],
                 waits: state.waits, wait_ms: Math.floor(state.waited + pending),
-                longest_ms: Math.floor(Math.max(state.longest, pending))
+                longest_ms: Math.floor(Math.max(state.longest, pending)),
+                min_ahead_tenths: state.minAhead
             };
         };
         const prior = document[key];
@@ -411,7 +500,10 @@ const PROBE: &str = r#"
             if (activeVideo && prior.ref.deref() === target && sameSource(prior, target)
                 && elapsed >= 0 && elapsed < limit) {
                 // The browser may have updated the dimensions before delivering resize.
-                if (!target.seeking) sampleResolution(prior, target);
+                if (!target.seeking) {
+                    sampleResolution(prior, target);
+                    sampleBuffer(prior, bufferSample);
+                }
                 return report(prior, now);
             }
         }
@@ -435,7 +527,8 @@ const PROBE: &str = r#"
                 width: target.videoWidth, height: target.videoHeight,
                 running: target.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA && target.played.length > 0,
                 changes: 0, increases: 0, reductions: 0,
-                waits: 0, waitingSince: null, waited: 0, longest: 0
+                waits: 0, waitingSince: null, waited: 0, longest: 0,
+                minAhead: bufferSample
             };
             const update = event => {
                 if (!event.isTrusted) return;
@@ -449,6 +542,11 @@ const PROBE: &str = r#"
                     sampleResolution(state, m);
                 }
                 if (event.type === 'resize' || event.type === 'seeked' || event.type === 'ratechange') return;
+                if (!m.seeking && (event.type === 'waiting' || event.type === 'playing')) {
+                    const ranges = m.buffered;
+                    const time = m.currentTime;
+                    sampleBuffer(state, aheadSample(ranges, time, contiguousAhead(ranges, time)));
+                }
                 // Count one waiting episode per uninterrupted run of playback.
                 // Initial loads, seeks and paused time are excluded.
                 if (event.type === 'waiting' && !m.seeking) {
@@ -494,26 +592,6 @@ const PROBE: &str = r#"
     }
     let adaptation = null;
     try { adaptation = observeAdaptation(video); } catch { /* Keep basic diagnostics available. */ }
-    let ahead = null;
-    let behind_live = null;
-    if (player) {
-        const ranges = player.buffered;
-        const t = player.currentTime;
-        for (let i = 0; i < ranges.length; i++) {
-            if (t >= ranges.start(i) && t <= ranges.end(i)) {
-                ahead = seconds(ranges.end(i) - t);
-                break;
-            }
-        }
-        if (live) {
-            const seekable = player.seekable;
-            // Only a contiguous seekable window has a meaningful distance.
-            const last = seekable.length - 1;
-            if (last >= 0 && t >= seekable.start(last)) {
-                behind_live = seconds(seekable.end(last) - t);
-            }
-        }
-    }
     const test = video || document.createElement('video');
     const codecs = [
         'video/mp4; codecs="av01.0.05M.08"', 'video/webm; codecs="vp9"',
@@ -537,6 +615,7 @@ const PROBE: &str = r#"
         position: seconds(player?.currentTime),
         duration: live ? null : seconds(player?.duration),
         ahead,
+        buffer_coverage,
         adaptation,
         behind_live,
         volume,
@@ -565,6 +644,7 @@ struct Observation {
     position: Option<u32>,
     duration: Option<u32>,
     ahead: Option<u32>,
+    buffer_coverage: Option<BufferCoverage>,
     adaptation: Option<Adaptation>,
     behind_live: Option<u32>,
     volume: Option<Volume>,
@@ -612,6 +692,16 @@ struct Adaptation {
     waits: u16,
     wait_ms: u32,
     longest_ms: u32,
+    min_ahead_tenths: Option<u32>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BufferCoverage {
+    total_tenths: u32,
+    behind_tenths: u32,
+    ranges: u32,
+    gap_at_playhead: bool,
 }
 
 #[derive(Deserialize)]
@@ -704,6 +794,25 @@ fn snapshot(json: &str, audio: Option<bool>, tab_muted: Option<bool>) -> Option<
     if let Some(ahead) = o.ahead {
         parts.push(format!("{ahead} s buffered ahead"));
     }
+    if let Some(buffer) = o.buffer_coverage {
+        if !o.media || buffer.ranges == 0 || buffer.behind_tenths > buffer.total_tenths {
+            return None;
+        }
+        if buffer.gap_at_playhead {
+            parts.push("No buffered range at playhead".into());
+        }
+        let range_label = if buffer.ranges == 1 {
+            "range"
+        } else {
+            "ranges"
+        };
+        parts.push(format!(
+            "Buffered media {:.1} s total ({:.1} s before playhead, {} {range_label})",
+            f64::from(buffer.total_tenths) / 10.0,
+            f64::from(buffer.behind_tenths) / 10.0,
+            buffer.ranges,
+        ));
+    }
     if let Some(sample) = o.adaptation {
         let [start_width, start_height] = sample.start_resolution;
         let [end_width, end_height] = sample.end_resolution;
@@ -720,7 +829,7 @@ fn snapshot(json: &str, audio: Option<bool>, tab_muted: Option<bool>) -> Option<
         }
         if sample.elapsed_ms == 0 {
             parts.push(
-                "Keep playing in this tab and reopen statistics within 2 minutes for resolution changes and rebuffering".into(),
+                "Keep playing in this tab and reopen statistics within 2 minutes for buffer health, resolution changes and rebuffering".into(),
             );
         } else {
             parts.push(format!(
@@ -742,6 +851,12 @@ fn snapshot(json: &str, audio: Option<bool>, tab_muted: Option<bool>) -> Option<
                 "Rebuffers {} ({} ms total, {} ms longest)",
                 sample.waits, sample.wait_ms, sample.longest_ms,
             ));
+            if let Some(min_ahead) = sample.min_ahead_tenths {
+                parts.push(format!(
+                    "Lowest sampled buffer ahead {:.1} s",
+                    f64::from(min_ahead) / 10.0,
+                ));
+            }
         }
     }
     let codecs = [
@@ -815,7 +930,7 @@ fn tab_muted(core: &ICoreWebView2) -> Option<bool> {
 
 fn execute_probe(
     core: &ICoreWebView2,
-    script: impl Param<PCWSTR>,
+    run: impl FnOnce(&ICoreWebView2ExecuteScriptCompletedHandler) -> windows::core::Result<()>,
     read: fn(&str, &ICoreWebView2) -> Option<Snapshot>,
     callback: impl FnOnce(Option<Snapshot>) + 'static,
 ) {
@@ -826,7 +941,7 @@ fn execute_probe(
         done(status.ok().and_then(|_| read(&json, &view)));
         Ok(())
     }));
-    if unsafe { core.ExecuteScript(script, &handler) }.is_err() {
+    if run(&handler).is_err() {
         failed(None);
     }
 }
@@ -836,7 +951,7 @@ pub fn probe(core: &ICoreWebView2, callback: impl FnOnce(Option<Snapshot>) + 'st
     let script = HSTRING::from(format!("(() => {{ {PRIMARY_PLAYER} {PROBE} }})()"));
     execute_probe(
         core,
-        &script,
+        |handler| crate::player_frame::execute(core, &script, handler),
         |json, view| snapshot(json, playing_audio(view), tab_muted(view)),
         callback,
     );
@@ -874,7 +989,7 @@ fn sleep_snapshot(json: &str, audio: impl FnOnce() -> Option<bool>) -> Option<Sn
 pub fn probe_sleep(core: &ICoreWebView2, callback: impl FnOnce(Option<Snapshot>) + 'static) {
     execute_probe(
         core,
-        SLEEP_PROBE,
+        |handler| unsafe { core.ExecuteScript(SLEEP_PROBE, handler) },
         |json, view| sleep_snapshot(json, || playing_audio(view)),
         callback,
     );
@@ -1085,13 +1200,22 @@ fn command_script(cmd: Command) -> String {
 pub fn command(core: &ICoreWebView2, cmd: Command) {
     let script = command_script(cmd);
     if !script.is_empty() {
-        let _ = unsafe { core.ExecuteScript(&HSTRING::from(script), None) };
+        let _ = crate::player_frame::command(core, &HSTRING::from(script), None);
     }
 }
 
 /// An unhandled native media key applies only to the selected document.
 /// WebView2 keeps ownership of the OS session and site action handlers.
 pub fn hardware_command(core: &ICoreWebView2, expected_url: &str, cmd: Command) {
+    if model::player::local(expected_url).is_some() {
+        // The frame router checks both the original shell URL and its exact
+        // embed. Playlist navigation remains restricted to ordinary pages.
+        let script = command_script(cmd);
+        if !script.is_empty() {
+            let _ = crate::player_frame::command(core, &HSTRING::from(script), Some(expected_url));
+        }
+        return;
+    }
     let script = match cmd {
         Command::NextTrack => playlist_track_script(expected_url, "a.ytp-next-button"),
         Command::PreviousTrack => playlist_track_script(expected_url, "a.ytp-prev-button"),
@@ -1149,10 +1273,10 @@ fn playlist_track_script(expected_url: &str, selector: &str) -> String {
     )
 }
 
-/// Pause active HTML players in the top-level document. Embedded origins and
-/// Web Audio can report native activity without exposing a controllable player.
+/// Pause active HTML players in the main document or dedicated player frame.
 pub fn pause_document_players(core: &ICoreWebView2, callback: impl FnOnce(bool) + 'static) {
-    const SCRIPT: PCWSTR = w!(r#"
+    let script = HSTRING::from(
+        r#"
         (() => {
             let paused = false;
             for (const player of document.querySelectorAll('video,audio')) {
@@ -1164,14 +1288,15 @@ pub fn pause_document_players(core: &ICoreWebView2, callback: impl FnOnce(bool) 
             }
             return paused;
         })()
-    "#);
+    "#,
+    );
     let done = once(callback);
     let failed = done.clone();
     let handler = ExecuteScriptCompletedHandler::create(Box::new(move |status, json| {
         done(status.is_ok() && json == "true");
         Ok(())
     }));
-    if unsafe { core.ExecuteScript(SCRIPT, &handler) }.is_err() {
+    if crate::player_frame::execute(core, &script, &handler).is_err() {
         failed(false);
     }
 }
@@ -1221,10 +1346,14 @@ mod tests {
             class Element {
                 constructor(name, props) { this.localName = name; Object.assign(this, props); }
                 matches(selector) {
-                    return selector.split(',').includes(this.localName)
+                    const parts = selector.split(',');
+                    return parts.includes(this.localName)
+                        || !!this.selectors?.some(part => parts.includes(part))
                         || !!(this.role && selector.includes('[role~="' + this.role + '" i]'));
                 }
-                hasAttribute(attr) { return attr === 'role' && !!this.role; }
+                hasAttribute(attr) {
+                    return (attr === 'role' && !!this.role) || !!this.attributeNames?.includes(attr);
+                }
                 getAttribute(attr) { return this[attr] ?? null; }
                 hasAttributes() { return false; }
             }
@@ -1242,7 +1371,6 @@ mod tests {
             const doc = {
                 body: {}, visibilityState: 'hidden', readyState: 'complete', designMode: 'off',
                 hasFocus: () => false,
-                querySelector: () => null,
                 createTreeWalker(root) {
                     let i = 0;
                     return { nextNode: () => root.nodes[i++] };
@@ -1335,18 +1463,27 @@ mod tests {
                 check(feed, null);
             }
             win.location = new URL('https://www.youtube.com/watch?v=abcdefghijk');
-            doc.querySelector = selector => selector.includes('ytd-live-chat-frame')
-                ? { hasAttribute: key => key === 'is-live' } : null;
-            check([div], null);
-            doc.querySelector = selector => selector.includes('.chat-room') ? div : null;
+            const chatFrame = new Element('ytd-live-chat-frame');
+            const liveFrame = new Element('ytd-live-chat-frame', { attributeNames: ['is-live'] });
+            const liveWatch = new Element('ytd-watch-flexy', { attributeNames: ['is-live-now'] });
+            const livePlayer = new Element('div',
+                { id: 'movie_player', classList: { contains: name => name === 'ytp-live' } });
+            check([chatFrame, video], hint);
+            check([chatFrame, liveFrame, video], null);
+            check([liveWatch, chatFrame, video], null);
+            check([chatFrame, livePlayer, video], null);
+            const chat = new Element('div', { selectors: ['.chat-room'] });
+            const chatShadow = new Element('div', { shadowRoot: { nodes: [chat] } });
             for (const route of ['https://www.twitch.tv/example',
+                                 'https://www.twitch.tv/moderator/example',
                                  'https://dashboard.twitch.tv/u/example/stream-manager']) {
                 win.location = new URL(route);
-                check([div], null);
+                check([video], hint);
+                check([chat, video], null);
+                check([chatShadow, video], null);
             }
             win.location = new URL('https://www.twitch.tv.example.org/example');
-            check([div], { sleep_scroll: 3 });
-            doc.querySelector = () => null;
+            check([chat], { sleep_scroll: 3 });
             win.location = new URL('https://www.twitch.tv/search?term=a%20b');
             search.value = 'a b';
             check([filter, search], hint);

@@ -232,6 +232,7 @@ impl Sample {
 pub struct ProcessSampler {
     previous: HashMap<u32, Sample>,
     gpu: Option<GpuWorker>,
+    network_table: network::Table,
 }
 
 impl ProcessSampler {
@@ -239,6 +240,7 @@ impl ProcessSampler {
         Self {
             previous: HashMap::new(),
             gpu: GpuWorker::start(),
+            network_table: network::Table::default(),
         }
     }
 
@@ -279,7 +281,12 @@ impl ProcessSampler {
         if let Some(worker) = self.gpu.as_mut() {
             worker.refresh(&current, &mut result);
         }
-        network::collect(&mut current, &self.previous, &mut result);
+        network::collect(
+            &mut current,
+            &self.previous,
+            &mut result,
+            &mut self.network_table,
+        );
         self.previous = current;
         result
     }

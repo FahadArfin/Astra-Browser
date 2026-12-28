@@ -25,12 +25,28 @@ const PROBE: &str = r#"(async () => {
         sessionTypes: ["temporary"]
     };
     const baselineVideo = 'video/mp4; codecs="avc1.42E01E"';
-    const av1Video = 'video/mp4; codecs="av01.0.13M.08"';
-    const hevcVideo = 'video/mp4; codecs="hvc1.2.4.L153.B0"';
+    const fourK60 = {width: 3840, height: 2160, framerate: 60, bitrate: 18000000};
+    const av1Video = {...fourK60, contentType: 'video/mp4; codecs="av01.0.13M.08"'};
+    const hevcVideo = {...fourK60, contentType: 'video/mp4; codecs="hvc1.2.4.L153.B0"'};
+    const hdAvcVideo = {
+        contentType: 'video/mp4; codecs="avc1.64002A"',
+        width: 1920, height: 1080, framerate: 60, bitrate: 6000000
+    };
+    const stereoAac = {
+        contentType: 'audio/mp4; codecs="mp4a.40.2"',
+        channels: "2", samplerate: 48000, bitrate: 128000
+    };
     const results = {state: "checked"};
     const streaming = {};
 
-    function wasSelected(access, system, contentType, encryptionScheme) {
+    function matchesTrack(capabilities, contentType, encryptionScheme) {
+        if (contentType === undefined) return (capabilities?.length ?? 0) === 0;
+        return capabilities?.length === 1
+            && capabilities[0].contentType === contentType
+            && (encryptionScheme === undefined || capabilities[0].encryptionScheme === encryptionScheme);
+    }
+
+    function wasSelected(access, system, videoType, encryptionScheme, audioType) {
         const selected = access?.getConfiguration();
         return access?.keySystem === system
             && selected?.distinctiveIdentifier === restrictions.distinctiveIdentifier
@@ -39,10 +55,8 @@ const PROBE: &str = r#"(async () => {
             && selected.sessionTypes[0] === "temporary"
             && selected.initDataTypes?.length === 1
             && selected.initDataTypes[0] === "cenc"
-            && selected.videoCapabilities?.length === 1
-            && selected.videoCapabilities[0].contentType === contentType
-            && (encryptionScheme === undefined ||
-                selected.videoCapabilities[0].encryptionScheme === encryptionScheme);
+            && matchesTrack(selected.videoCapabilities, videoType, encryptionScheme)
+            && matchesTrack(selected.audioCapabilities, audioType, encryptionScheme);
     }
 
     function status(error) {
@@ -68,7 +82,7 @@ const PROBE: &str = r#"(async () => {
         }
     });
 
-    async function estimate(name, system, contentType, encryptionScheme) {
+    async function estimate(name, system, video, encryptionScheme, audio) {
         const capabilities = navigator.mediaCapabilities;
         if (typeof capabilities?.decodingInfo !== "function") {
             streaming[name] = {status: "absent"};
@@ -76,20 +90,25 @@ const PROBE: &str = r#"(async () => {
         }
         streaming[name] = {status: "timeout"};
         try {
-            const info = await capabilities.decodingInfo({
+            const configuration = {
                 type: "media-source",
-                video: {contentType, width: 3840, height: 2160, framerate: 60, bitrate: 18000000},
+                video,
                 keySystemConfiguration: {
                     ...restrictions,
                     keySystem: system,
                     initDataType: "cenc",
                     video: {encryptionScheme}
                 }
-            });
+            };
+            if (audio) {
+                configuration.audio = audio;
+                configuration.keySystemConfiguration.audio = {encryptionScheme};
+            }
+            const info = await capabilities.decodingInfo(configuration);
             if (info.supported === false) {
                 streaming[name] = {status: "unsupported"};
             } else if (info.supported === true &&
-                wasSelected(info.keySystemAccess, system, contentType, encryptionScheme)) {
+                wasSelected(info.keySystemAccess, system, video.contentType, encryptionScheme, audio?.contentType)) {
                 streaming[name] = {
                     status: "accepted",
                     smooth: typeof info.smooth === "boolean" ? info.smooth : null,
@@ -104,6 +123,8 @@ const PROBE: &str = r#"(async () => {
     }
 
     checks.push(
+        estimate("widevineAvcAac", systems.widevine, hdAvcVideo, "cenc", stereoAac),
+        estimate("playreadyAvcAac", systems.playready, hdAvcVideo, "cenc", stereoAac),
         estimate("widevineAv1", systems.widevine, av1Video, "cenc"),
         estimate("widevineHevc", systems.widevine, hevcVideo, "cenc"),
         estimate("playreadyHevc", systems.playready, hevcVideo, "cenc"),
@@ -135,6 +156,21 @@ fn estimate_flag(value: &Value) -> &'static str {
     }
 }
 
+fn append_estimates(text: &mut String, streaming: &Value, rows: &[(&str, &str)]) {
+    for &(key, name) in rows {
+        let row = &streaming[key];
+        let status = configuration_status(&row["status"]);
+        text.push_str(&format!("\n{name}    {status}"));
+        if row["status"].as_str() == Some("accepted") {
+            text.push_str(&format!(
+                "\n  Smooth {}    Power efficient {}",
+                estimate_flag(&row["smooth"]),
+                estimate_flag(&row["powerEfficient"]),
+            ));
+        }
+    }
+}
+
 fn report(reply: &Value) -> String {
     if reply.get("exceptionDetails").is_some() {
         return FAILED.into();
@@ -160,26 +196,32 @@ fn report(reply: &Value) -> String {
         let status = configuration_status(&result[key]);
         text.push_str(&format!("\n{name}    {status}"));
     }
-    text.push_str("\n\n4K60 MP4 video estimates · Media Source Extensions · 18 Mb/s");
-    for (key, name) in [
-        ("widevineAv1", "Widevine · AV1 · cenc"),
-        ("widevineHevc", "Widevine · HEVC Main 10 · cenc"),
-        ("playreadyHevc", "PlayReady · HEVC Main 10 · cenc"),
-        ("playreadyHevcCbcs", "PlayReady · HEVC Main 10 · cbcs"),
-    ] {
-        let row = &result["streaming"][key];
-        let status = configuration_status(&row["status"]);
-        text.push_str(&format!("\n{name}    {status}"));
-        if row["status"].as_str() == Some("accepted") {
-            text.push_str(&format!(
-                "\n  Smooth {}    Power efficient {}",
-                estimate_flag(&row["smooth"]),
-                estimate_flag(&row["powerEfficient"]),
-            ));
-        }
-    }
+    let streaming = &result["streaming"];
     text.push_str(
-        "\n\nResults apply to these video-only configurations on this page. A service may \
+        "\n\n1080p60 MP4 estimates · Media Source Extensions\n\
+         H.264 High at 6 Mb/s · Stereo AAC-LC at 128 kb/s · cenc",
+    );
+    append_estimates(
+        &mut text,
+        streaming,
+        &[
+            ("widevineAvcAac", "Widevine"),
+            ("playreadyAvcAac", "PlayReady"),
+        ],
+    );
+    text.push_str("\n\n4K60 MP4 video estimates · Media Source Extensions · 18 Mb/s");
+    append_estimates(
+        &mut text,
+        streaming,
+        &[
+            ("widevineAv1", "Widevine · AV1 · cenc"),
+            ("widevineHevc", "Widevine · HEVC Main 10 · cenc"),
+            ("playreadyHevc", "PlayReady · HEVC Main 10 · cenc"),
+            ("playreadyHevcCbcs", "PlayReady · HEVC Main 10 · cbcs"),
+        ],
+    );
+    text.push_str(
+        "\n\nResults apply to these configurations on this page. A service may \
          require other profiles, permissions or output protection. The check opens no sessions, \
          requests no licenses and cannot confirm protected playback or hardware decoding.",
     );

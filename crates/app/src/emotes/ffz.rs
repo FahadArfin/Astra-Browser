@@ -1,6 +1,8 @@
-use std::{collections::HashSet, num::NonZeroU64};
+use std::{borrow::Cow, collections::BTreeMap, num::NonZeroU64};
 
-use serde_json::Value;
+use serde::Deserialize;
+use serde_json::value::RawValue;
+use url::Url;
 
 pub(super) const API: &str = "https://api.frankerfacez.com/v1/set/global";
 const ROOM_API: &str = "https://api.frankerfacez.com/v1/room/";
@@ -11,18 +13,42 @@ const MAX_EMOTE_RECORDS: usize = 10_000;
 const MAX_CODE_BYTES: usize = 128;
 const HIDDEN_MODIFIER: u64 = 1;
 
-pub(super) fn channel_endpoint(login: &str) -> Option<String> {
-    if login.is_empty()
-        || login.len() > 25
-        || !login
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+pub(super) fn channel_endpoint(input: &str) -> Option<String> {
+    if valid_login(input) {
+        return Some(login_endpoint(input));
+    }
+
+    // Use only the login from a Twitch channel link. The request still goes
+    // to the fixed FrankerFaceZ API and never includes link parameters.
+    let url = Url::parse(input).ok()?;
+    if url.scheme() != "https"
+        || !matches!(
+            url.host_str(),
+            Some("twitch.tv" | "www.twitch.tv" | "m.twitch.tv")
+        )
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
     {
         return None;
     }
+    let path = url.path().strip_prefix('/')?;
+    let login = path.strip_suffix('/').unwrap_or(path);
+    valid_login(login).then(|| login_endpoint(login))
+}
+
+fn valid_login(login: &str) -> bool {
+    !login.is_empty()
+        && login.len() <= 25
+        && login
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+fn login_endpoint(login: &str) -> String {
     let mut endpoint = format!("{ROOM_API}{login}");
     endpoint[ROOM_API.len()..].make_ascii_lowercase();
-    Some(endpoint)
+    endpoint
 }
 
 pub(super) fn channel_id_endpoint(input: &str) -> Option<String> {
@@ -33,67 +59,128 @@ pub(super) fn channel_id_endpoint(input: &str) -> Option<String> {
     Some(format!("{ROOM_ID_API}{id}"))
 }
 
-pub(super) fn channel_codes(json: &Value) -> Vec<String> {
-    // Login and Twitch ID lookups return the same room and sets envelope.
-    let room_set = json
-        .get("room")
-        .and_then(|room| room.get("set"))
-        .and_then(set_id);
-    collect_codes(json, room_set)
+#[derive(Deserialize)]
+struct Catalog<'a> {
+    #[serde(borrow)]
+    default_sets: Option<&'a RawValue>,
+    #[serde(borrow)]
+    room: Option<&'a RawValue>,
+    #[serde(borrow)]
+    sets: Option<&'a RawValue>,
 }
 
-pub(super) fn codes(json: &Value) -> Vec<String> {
+#[derive(Deserialize)]
+struct Room<'a> {
+    #[serde(borrow)]
+    set: &'a RawValue,
+}
+
+#[derive(Deserialize)]
+struct Set<'a> {
+    #[serde(borrow)]
+    emoticons: Vec<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+struct Emote<'a> {
+    #[serde(borrow)]
+    name: Cow<'a, str>,
+    public: bool,
+    hidden: bool,
+    modifier_flags: Option<u64>,
+}
+
+pub(super) fn channel_codes(bytes: &[u8]) -> serde_json::Result<Vec<String>> {
+    // Login and Twitch ID lookups return the same room and sets envelope.
+    let catalog: Catalog<'_> = serde_json::from_slice(bytes)?;
+    let room_set = catalog
+        .room
+        .and_then(object::<Room<'_>>)
+        .and_then(|room| set_id(room.set));
+    Ok(collect_codes(catalog.sets, room_set))
+}
+
+pub(super) fn codes(bytes: &[u8]) -> serde_json::Result<Vec<String>> {
     // The response can include additional sets reserved for individual users.
-    let default_sets = json.get("default_sets").and_then(Value::as_array);
-    let mut seen_sets = HashSet::new();
+    let catalog: Catalog<'_> = serde_json::from_slice(bytes)?;
+    let Some(default_sets) = catalog
+        .default_sets
+        .and_then(|raw| serde_json::from_str::<Vec<&RawValue>>(raw.get()).ok())
+    else {
+        return Ok(Vec::new());
+    };
+    let mut seen_sets = [0; MAX_DEFAULT_SETS];
+    let mut seen_count = 0;
     let set_ids = default_sets
         .into_iter()
-        .flatten()
         .take(MAX_DEFAULT_SETS)
         .filter_map(set_id)
-        .filter(|id| seen_sets.insert(*id));
-    collect_codes(json, set_ids)
+        .filter(|id| {
+            if seen_sets[..seen_count].contains(id) {
+                return false;
+            }
+            seen_sets[seen_count] = *id;
+            seen_count += 1;
+            true
+        });
+    Ok(collect_codes(catalog.sets, set_ids))
 }
 
-fn set_id(id: &Value) -> Option<u64> {
-    id.as_u64().or_else(|| id.as_str()?.parse().ok())
+fn object<'a, T: Deserialize<'a>>(raw: &'a RawValue) -> Option<T> {
+    let json = raw.get();
+    if !json.starts_with('{') {
+        return None;
+    }
+    serde_json::from_str(json).ok()
 }
 
-fn collect_codes(json: &Value, ids: impl IntoIterator<Item = u64>) -> Vec<String> {
-    let Some(sets) = json.get("sets").and_then(Value::as_object) else {
+fn set_id(id: &RawValue) -> Option<u64> {
+    let json = id.get();
+    if json.starts_with('"') {
+        return serde_json::from_str::<String>(json).ok()?.parse().ok();
+    }
+    json.parse().ok()
+}
+
+fn collect_codes(sets: Option<&RawValue>, ids: impl IntoIterator<Item = u64>) -> Vec<String> {
+    let mut ids = ids.into_iter().peekable();
+    if ids.peek().is_none() {
+        return Vec::new();
+    }
+    // Keep only borrowed slices for the sets. Decode records from the declared
+    // sets without allocating image URLs, owner data, or other unused fields.
+    let Some(sets) = sets.and_then(object::<BTreeMap<String, &RawValue>>) else {
         return Vec::new();
     };
-    ids.into_iter()
-        .filter_map(|id| sets.get(&id.to_string()))
-        .filter_map(|set| set.get("emoticons")?.as_array())
-        .flatten()
+    ids.filter_map(|id| sets.get(&id.to_string()))
+        .filter_map(|set| object::<Set<'_>>(set))
+        .flat_map(|set| set.emoticons)
         .take(MAX_EMOTE_RECORDS)
         .filter_map(public_code)
-        .map(str::to_owned)
         .collect()
 }
 
-fn public_code(emote: &Value) -> Option<&str> {
-    if emote.get("public")?.as_bool() != Some(true) || emote.get("hidden")?.as_bool() != Some(false)
-    {
+fn public_code(raw: &RawValue) -> Option<String> {
+    let emote: Emote<'_> = object(raw)?;
+    if !emote.public || emote.hidden || emote.modifier_flags.unwrap_or(0) & HIDDEN_MODIFIER != 0 {
         return None;
     }
-    let modifier_flags = match emote.get("modifier_flags") {
-        None | Some(Value::Null) => 0,
-        Some(flags) => flags.as_u64()?,
-    };
-    if modifier_flags & HIDDEN_MODIFIER != 0 {
-        return None;
-    }
-    let code = emote.get("name")?.as_str()?;
-    (!code.is_empty() && code.len() <= MAX_CODE_BYTES).then_some(code)
+    (!emote.name.is_empty() && emote.name.len() <= MAX_CODE_BYTES).then(|| emote.name.into_owned())
 }
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use serde_json::{json, Value};
 
     use super::*;
+
+    fn codes(value: &Value) -> Vec<String> {
+        super::codes(&serde_json::to_vec(value).unwrap()).unwrap()
+    }
+
+    fn channel_codes(value: &Value) -> Vec<String> {
+        super::channel_codes(&serde_json::to_vec(value).unwrap()).unwrap()
+    }
 
     #[test]
     fn extracts_the_declared_room_set_for_both_lookup_routes() {

@@ -7,7 +7,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use serde_json::Value;
 use url::Url;
 use windows_sys::{
     core::w,
@@ -45,7 +44,17 @@ impl Drop for InternetHandle {
     }
 }
 
-pub(super) fn get_json(endpoint: &str, closed: &AtomicBool) -> Result<Value, &'static str> {
+pub(super) fn get_codes(
+    endpoint: &str,
+    closed: &AtomicBool,
+    decode: super::Decoder,
+) -> Result<Vec<String>, &'static str> {
+    let response = get_body(endpoint, closed)?;
+    limit_json_structure(&response)?;
+    decode(&response).map_err(|_| BAD_DATA)
+}
+
+fn get_body(endpoint: &str, closed: &AtomicBool) -> Result<Vec<u8>, &'static str> {
     let started = Instant::now();
     check_budget(started, closed)?;
     let url = Url::parse(endpoint).map_err(|_| BAD_DATA)?;
@@ -126,7 +135,7 @@ pub(super) fn get_json(endpoint: &str, closed: &AtomicBool) -> Result<Value, &'s
         407 => return Err("The network proxy requires authentication."),
         429 => return Err("The emote provider is rate limiting requests. Try again later."),
         300..=399 => return Err("The emote provider redirected the request."),
-        _ => return Err("The emote provider could not load its global list."),
+        _ => return Err("The emote provider could not load the list."),
     }
 
     let mut response = Vec::new();
@@ -150,21 +159,20 @@ pub(super) fn get_json(endpoint: &str, closed: &AtomicBool) -> Result<Value, &'s
             break;
         }
         if response.len() + len as usize > MAX_BYTES {
-            return Err("The provider's global emote list exceeded the size limit.");
+            return Err("The provider's emote list exceeded the size limit.");
         }
         response.extend_from_slice(&chunk[..len as usize]);
     }
     check_budget(started, closed)?;
-    limit_json_structure(&response)?;
-    serde_json::from_slice(&response).map_err(|_| BAD_DATA)
+    Ok(response)
 }
 
-// Even a short JSON response can expand into hundreds of thousands of tiny
-// maps or array slots. Bound the structure before allocating a Value tree.
-// This pass counts punctuation only. serde_json still validates the document.
+// Limit structural work before a provider decodes selected fields. The
+// provider decoder still validates JSON syntax and the expected response shape.
 fn limit_json_structure(bytes: &[u8]) -> Result<(), &'static str> {
     let mut containers = 0;
     let mut separators = 0;
+    let mut depth = 0usize;
     let mut quoted = false;
     let mut iter = bytes.iter().copied();
     while let Some(byte) = iter.next() {
@@ -173,11 +181,15 @@ fn limit_json_structure(bytes: &[u8]) -> Result<(), &'static str> {
                 iter.next();
             }
             b'"' => quoted = !quoted,
-            b'[' | b'{' if !quoted => containers += 1,
+            b'[' | b'{' if !quoted => {
+                containers += 1;
+                depth += 1;
+            }
+            b']' | b'}' if !quoted => depth = depth.saturating_sub(1),
             b',' if !quoted => separators += 1,
             _ => continue,
         }
-        if containers > 8192 || separators > 65_536 {
+        if containers > 8192 || separators > 65_536 || depth > 128 {
             return Err("The provider's emote list exceeded the complexity limit.");
         }
     }

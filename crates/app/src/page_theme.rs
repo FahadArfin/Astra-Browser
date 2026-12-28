@@ -28,14 +28,25 @@ enum Scheme {
     Profile,
     Light,
     Dark,
+    AutoDark,
 }
 
 impl Scheme {
-    fn parameters(self) -> PCWSTR {
+    fn command(self, current: Self) -> (PCWSTR, PCWSTR) {
+        let media = w!("Emulation.setEmulatedMedia");
+        let auto_dark = w!("Emulation.setAutoDarkModeOverride");
         match self {
-            Self::Profile => w!(r#"{"features":[]}"#),
-            Self::Light => w!(r#"{"features":[{"name":"prefers-color-scheme","value":"light"}]}"#),
-            Self::Dark => w!(r#"{"features":[{"name":"prefers-color-scheme","value":"dark"}]}"#),
+            Self::Profile if current == Self::AutoDark => (auto_dark, w!("{}")),
+            Self::Profile => (media, w!(r#"{"features":[]}"#)),
+            Self::Light => (
+                media,
+                w!(r#"{"features":[{"name":"prefers-color-scheme","value":"light"}]}"#),
+            ),
+            Self::Dark => (
+                media,
+                w!(r#"{"features":[{"name":"prefers-color-scheme","value":"dark"}]}"#),
+            ),
+            Self::AutoDark => (auto_dark, w!(r#"{"enabled":true}"#)),
         }
     }
 }
@@ -96,7 +107,16 @@ impl State {
         })));
     }
 
-    fn apply(self: &Rc<Self>, scheme: Scheme, document: Option<DocumentStamp>) {
+    fn apply(self: &Rc<Self>, choice: Scheme, document: Option<DocumentStamp>) {
+        let current = self.applied.get();
+        // Clear the existing override before switching between independent
+        // CDP controls. Each completed step leaves a known appearance.
+        let scheme = match (current, choice) {
+            (Scheme::AutoDark, Scheme::Light | Scheme::Dark)
+            | (Scheme::Light | Scheme::Dark, Scheme::AutoDark) => Scheme::Profile,
+            _ => choice,
+        };
+        let (method, parameters) = scheme.command(current);
         self.pending.set(true);
         let weak = Rc::downgrade(self);
         let stamp = document.clone();
@@ -109,29 +129,39 @@ impl State {
                                 .as_object()
                                 .is_some_and(|result| !result.contains_key("error"))
                         });
-                    state.finish(scheme, success, stamp);
+                    state.finish(scheme, choice, success, stamp);
                 }
                 Ok(())
             }));
         // WebView2 CDP calls can complete out of order. Start a reset only
         // after the user's in-flight selection completes.
         if unsafe {
-            self.core.CallDevToolsProtocolMethod(
-                w!("Emulation.setEmulatedMedia"),
-                scheme.parameters(),
-                &completed,
-            )
+            self.core
+                .CallDevToolsProtocolMethod(method, parameters, &completed)
         }
         .is_err()
         {
-            self.finish(scheme, false, document);
+            self.finish(scheme, choice, false, document);
         }
     }
 
-    fn finish(self: &Rc<Self>, scheme: Scheme, success: bool, document: Option<DocumentStamp>) {
+    fn finish(
+        self: &Rc<Self>,
+        scheme: Scheme,
+        choice: Scheme,
+        success: bool,
+        document: Option<DocumentStamp>,
+    ) {
         self.pending.set(false);
         if success {
             self.applied.set(scheme);
+            if scheme != choice
+                && !self.reset.get()
+                && document.as_ref().is_some_and(DocumentStamp::is_current)
+            {
+                self.apply(choice, document);
+                return;
+            }
         } else {
             let weak = Rc::downgrade(self);
             queue(Msg::Exec(Box::new(move || {
@@ -140,10 +170,12 @@ impl State {
                     if document.as_ref().is_none_or(DocumentStamp::is_current)
                         && unsafe { IsWindow(hwnd) } != 0
                     {
-                        let text = if document.is_some() {
-                            "WebView2 could not apply the selected color scheme."
+                        let text = if scheme == Scheme::AutoDark {
+                            "WebView2 could not enable automatic darkening. The profile appearance is active."
+                        } else if document.is_some() {
+                            "WebView2 could not apply the selected appearance."
                         } else {
-                            "WebView2 could not restore the profile color scheme. Choose Use profile default or close the tab to clear the override."
+                            "WebView2 could not restore the profile appearance. Choose Use profile default or close the tab to clear the override."
                         };
                         dialog::info(hwnd, TITLE, text);
                     }
@@ -181,6 +213,10 @@ impl App {
             ("Use profile default", Scheme::Profile),
             ("Prefer light on this page", Scheme::Light),
             ("Prefer dark on this page", Scheme::Dark),
+            (
+                "Automatically darken this page (experimental)",
+                Scheme::AutoDark,
+            ),
         ];
         let labels = choices.map(|(label, scheme)| {
             if scheme == current {

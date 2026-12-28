@@ -3,7 +3,7 @@
 mod password_manager;
 mod review_guard;
 
-pub use password_manager::is_password_manager_candidate;
+pub use password_manager::{browser_autofill, is_password_manager_candidate, BrowserAutofill};
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -262,13 +262,26 @@ fn append_sensitive_access(
     }
 }
 
-/// The only install entry point. WebView2 enables the extension immediately.
-/// Compare both the displayed declarations and the folder-bound manifest digest.
+/// Install a reviewed folder without retaining the runtime's extension ID.
 pub fn add_reviewed(
     core: &ICoreWebView2,
     dir: &Path,
     approved: &str,
     callback: impl FnOnce(Result<(), String>) + 'static,
+) {
+    add_reviewed_with_id(core, dir, approved, move |result| {
+        callback(result.map(|_| ()));
+    });
+}
+
+/// Install a reviewed folder and return the exact new extension ID when readable.
+/// WebView2 enables the extension immediately. Compare both the displayed
+/// declarations and the folder-bound manifest digest before handing it over.
+pub fn add_reviewed_with_id(
+    core: &ICoreWebView2,
+    dir: &Path,
+    approved: &str,
+    callback: impl FnOnce(Result<Option<String>, String>) + 'static,
 ) {
     let profile = match extension_profile(core) {
         Ok(profile) => profile,
@@ -303,7 +316,7 @@ pub fn add_reviewed(
                 .map_err(|error| format!("Install extension: {error}"))
                 .and_then(|()| {
                     extension
-                        .map(|_| ())
+                        .map(|extension| extension_id(&extension).ok().filter(|id| !id.is_empty()))
                         .ok_or_else(|| "WebView2 returned no installed extension.".into())
                 });
             completed(result);
@@ -331,11 +344,9 @@ fn read_items(extensions: &ICoreWebView2BrowserExtensionList) -> windows::core::
     (0..count)
         .map(|index| {
             let extension = unsafe { extensions.GetValueAtIndex(index)? };
-            let mut id = PWSTR::null();
+            let id = extension_id(&extension)?;
             let mut name = PWSTR::null();
             let mut enabled = BOOL::default();
-            unsafe { extension.Id(&mut id)? };
-            let id = take_pwstr(id);
             unsafe { extension.Name(&mut name)? };
             let name = take_pwstr(name);
             unsafe { extension.IsEnabled(&mut enabled)? };
@@ -347,6 +358,13 @@ fn read_items(extensions: &ICoreWebView2BrowserExtensionList) -> windows::core::
             })
         })
         .collect()
+}
+
+fn extension_id(extension: &ICoreWebView2BrowserExtension) -> windows::core::Result<String> {
+    let mut id = PWSTR::null();
+    let result = unsafe { extension.Id(&mut id) };
+    let id = take_pwstr(id);
+    result.map(|()| id)
 }
 
 // A COM call can reject synchronously or complete through its handler.

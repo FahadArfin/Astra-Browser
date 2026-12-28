@@ -11,6 +11,8 @@ pub mod image_zoom;
 mod launch_policy;
 pub mod media;
 pub mod notification;
+pub mod player;
+pub mod player_frame;
 pub mod privacy;
 pub mod runtime_updates;
 pub mod security;

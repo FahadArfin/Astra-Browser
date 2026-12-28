@@ -2,12 +2,16 @@
 //! result. The app validates that the same document and switch are still current.
 
 use super::{media, navigation, queue, App, Frame, Live, Msg};
+use engine::DocumentStamp;
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 use webview2_com::ExecuteScriptCompletedHandler;
+use windows::core::HSTRING;
 use windows::Win32::Foundation::HWND as Parent;
 use windows_sys::Win32::{Foundation::HWND, UI::WindowsAndMessaging::*};
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(1);
+static PLAYBACK_SCRIPT: LazyLock<HSTRING> = LazyLock::new(media::auto_float_script);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Check {
@@ -33,16 +37,17 @@ struct Floating {
     floating_group: Option<u64>,
 }
 
-#[derive(Clone, Copy)]
 struct Flight {
     check: Check,
     started: Instant,
+    generation: u64,
+    document: DocumentStamp,
 }
 
 #[derive(Default)]
 pub(super) struct AutoFloat {
     // One candidate may keep its outgoing surface visible offscreen. An
-    // obsolete script still occupies the observation slot until it settles.
+    // obsolete script holds the slot until completion, timeout or teardown.
     pending: Option<Check>,
     in_flight: Option<Flight>,
     floating: Option<Floating>,
@@ -58,6 +63,9 @@ impl AutoFloat {
 impl App {
     pub(super) fn expire_auto_float(&mut self) -> Result<(), String> {
         let had_candidate = self.auto_float.pending.is_some();
+        if !had_candidate && self.auto_float.in_flight.is_none() {
+            return Ok(());
+        }
         self.start_auto_float_check();
         if had_candidate && self.auto_float.pending.is_none() {
             self.sync()?;
@@ -67,13 +75,23 @@ impl App {
 
     /// Begin the check after selecting the next tab and before hiding the video.
     pub(super) fn maybe_auto_float(&mut self, wid: u64, previously_active: u64) {
-        if self
-            .state
-            .session
-            .window(wid)
-            .is_none_or(|window| window.active == previously_active)
+        if !self.state.settings.auto_float_video
+            || self
+                .state
+                .session
+                .window(wid)
+                .is_none_or(|window| window.active == previously_active)
         {
             return;
+        }
+        // A window can outlive the player if the tab is closed or moved out.
+        if self.auto_float.floating.as_ref().is_some_and(|floating| {
+            self.state
+                .session
+                .window(floating.window)
+                .is_none_or(|window| !window.tabs.iter().any(|tab| tab.id == floating.video))
+        }) {
+            self.auto_float.floating = None;
         }
         let issued = Instant::now();
         // Keep inspecting the original outgoing player across fast A → B → C
@@ -110,13 +128,27 @@ impl App {
 
     fn start_auto_float_check(&mut self) {
         let now = Instant::now();
-        self.auto_float.in_flight = self
-            .auto_float
-            .in_flight
-            .filter(|flight| now.duration_since(flight.started) < CHECK_TIMEOUT);
+        if self.auto_float.in_flight.as_ref().is_some_and(|flight| {
+            now.duration_since(flight.started) >= CHECK_TIMEOUT
+                || self
+                    .live
+                    .get(&flight.check.video)
+                    .is_none_or(|live| live.generation != flight.generation)
+        }) {
+            self.auto_float.in_flight = None;
+        }
         let Some(check) = self.auto_float.pending else {
             return;
         };
+        if self
+            .auto_float
+            .in_flight
+            .as_ref()
+            .is_some_and(|flight| flight.check == check && !flight.document.is_current())
+        {
+            self.auto_float.pending = None;
+            return;
+        }
         let Some(live) = self.current_auto_float_check(check, now) else {
             self.auto_float.pending = None;
             return;
@@ -124,15 +156,21 @@ impl App {
         if self.auto_float.in_flight.is_some() {
             return;
         }
-        let core = live.view.core.clone();
+        let Some(document) = live.view.document_stamp() else {
+            self.auto_float.pending = None;
+            return;
+        };
+        let generation = live.generation;
         let handler = ExecuteScriptCompletedHandler::create(Box::new(move |status, result| {
             queue(Msg::AutoFloat(check, status.is_ok() && result == "true"));
             Ok(())
         }));
-        if unsafe { core.ExecuteScript(&media::auto_float_script(), &handler) }.is_ok() {
+        if engine::player_frame::execute(&live.view.core, &PLAYBACK_SCRIPT, &handler).is_ok() {
             self.auto_float.in_flight = Some(Flight {
                 check,
                 started: now,
+                generation,
+                document,
             });
         } else {
             self.auto_float.pending = None;
@@ -143,16 +181,18 @@ impl App {
         if self
             .auto_float
             .in_flight
+            .as_ref()
             .is_none_or(|flight| flight.check != check)
         {
             return Ok(());
         }
-        self.auto_float.in_flight = None;
+        let flight = self.auto_float.in_flight.take().unwrap();
         if self.auto_float.pending != Some(check) {
             return self.expire_auto_float();
         }
         self.auto_float.pending = None;
         if playing
+            && flight.document.is_current()
             && self
                 .current_auto_float_check(check, Instant::now())
                 .is_some()
@@ -166,20 +206,30 @@ impl App {
     fn auto_float_source(&self, wid: u64, id: u64) -> Option<&Live> {
         if !self.state.settings.auto_float_video
             || self.closing.is_some()
-            || self
-                .auto_float
-                .floating
-                .as_ref()
-                .is_some_and(|floating| self.state.session.window(floating.window).is_some())
+            || self.auto_float.floating.is_some()
         {
             return None;
         }
         let window = self.state.session.window(wid)?;
         let frame = self.frames.get(&wid)?;
         if window.active == id
+            || window.tabs.len() < 2
             || window.active_tab().is_none()
             || window.split.is_some()
             || frame.fullscreen
+        {
+            return None;
+        }
+        let live = self.live.get(&id)?;
+        if !live.shown || live.parent != frame.hwnd || live.suspended_at.is_some() {
+            return None;
+        }
+        let tab = window.tabs.iter().find(|tab| tab.id == id)?;
+        if tab.loading
+            || tab.failed
+            || tab.sleeping
+            || tab.discarded
+            || !navigation::allowed(&tab.url)
         {
             return None;
         }
@@ -190,12 +240,7 @@ impl App {
         } {
             return None;
         }
-        let tab = window.tabs.iter().find(|tab| tab.id == id)?;
-        if tab.loading || tab.failed || tab.sleeping || !navigation::allowed(&tab.url) {
-            return None;
-        }
-        let live = self.live.get(&id)?;
-        (live.shown && live.parent == frame.hwnd).then_some(live)
+        Some(live)
     }
 
     pub(super) fn float_tab(&mut self, wid: u64, id: u64, automatic: bool) -> Result<(), String> {

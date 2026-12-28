@@ -1,0 +1,181 @@
+//! Canonical routes for the locally served, single-iframe player.
+//! Never copy arbitrary external query strings into the document.
+use url::Url;
+
+pub const HOST: &str = "io.github.fahadarfin.astrabrowser";
+pub const ROOT: &str = "https://io.github.fahadarfin.astrabrowser/";
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Target {
+    YouTube(String),
+    Twitch(String),
+    Vod(String),
+}
+
+fn youtube(id: &str) -> Option<Target> {
+    (id.len() == 11
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
+    .then(|| Target::YouTube(id.to_owned()))
+}
+
+fn vod(id: &str) -> Option<Target> {
+    ((1..=20).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| Target::Vod(id.to_owned()))
+}
+
+fn channel(value: &str) -> Option<Target> {
+    if !(1..=25).contains(&value.len())
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return None;
+    }
+    let name = value.to_ascii_lowercase();
+    if matches!(
+        name.as_str(),
+        "directory"
+            | "downloads"
+            | "settings"
+            | "subscriptions"
+            | "wallet"
+            | "search"
+            | "videos"
+            | "inventory"
+            | "following"
+            | "login"
+            | "signup"
+            | "turbo"
+            | "drops"
+            | "friends"
+            | "messages"
+            | "payments"
+            | "jobs"
+            | "store"
+            | "broadcast"
+            | "dashboard"
+            | "team"
+            | "moderator"
+            | "p"
+            | "browse"
+    ) {
+        return None;
+    }
+    Some(Target::Twitch(name))
+}
+
+pub fn from_site(address: &str) -> Option<Target> {
+    if address.len() > 8192 {
+        return None;
+    }
+    let url = Url::parse(address).ok()?;
+    if url.scheme() != "https"
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
+    let path = url.path().strip_prefix('/')?.trim_end_matches('/');
+    match url.host_str()? {
+        "www.youtube.com" | "m.youtube.com" | "youtube.com" if path == "watch" => {
+            let mut ids = url.query_pairs().filter(|(key, _)| key == "v");
+            let (_, id) = ids.next()?;
+            if ids.next().is_some() {
+                return None;
+            }
+            youtube(&id)
+        }
+        "youtu.be" => youtube(path),
+        "www.youtube.com" | "m.youtube.com" | "youtube.com" | "www.youtube-nocookie.com" => {
+            youtube(
+                path.strip_prefix("embed/")
+                    .or_else(|| path.strip_prefix("live/"))
+                    .or_else(|| path.strip_prefix("shorts/"))?,
+            )
+        }
+        "www.twitch.tv" | "twitch.tv" | "m.twitch.tv" => match path.strip_prefix("videos/") {
+            Some(id) => vod(id),
+            None => channel(path),
+        },
+        _ => None,
+    }
+}
+
+pub fn local(url: &str) -> Option<Target> {
+    let (kind, id) = url.strip_prefix(ROOT)?.split_once('/')?;
+    match kind {
+        "youtube" => youtube(id),
+        "twitch" if !id.bytes().any(|b| b.is_ascii_uppercase()) => channel(id),
+        "vod" => vod(id),
+        _ => None,
+    }
+}
+
+impl Target {
+    pub fn address(&self) -> String {
+        match self {
+            Self::YouTube(id) => format!("{ROOT}youtube/{id}"),
+            Self::Twitch(id) => format!("{ROOT}twitch/{id}"),
+            Self::Vod(id) => format!("{ROOT}vod/{id}"),
+        }
+    }
+    pub fn website(&self) -> String {
+        match self {
+            Self::YouTube(id) => format!("https://www.youtube.com/watch?v={id}"),
+            Self::Twitch(id) => format!("https://www.twitch.tv/{id}"),
+            Self::Vod(id) => format!("https://www.twitch.tv/videos/{id}"),
+        }
+    }
+    pub fn embed(&self) -> String {
+        match self {
+            Self::YouTube(id) => {
+                format!("https://www.youtube.com/embed/{id}?playsinline=1&autoplay=1")
+            }
+            Self::Twitch(id) => {
+                format!("https://player.twitch.tv/?autoplay=true&channel={id}&parent={HOST}")
+            }
+            Self::Vod(id) => {
+                format!("https://player.twitch.tv/?autoplay=true&parent={HOST}&video=v{id}")
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn isolated_routes_roundtrip_without_external_parameters() {
+        for input in [
+            "https://youtu.be/8aGhZQkoFbQ?si=private",
+            "https://www.twitch.tv/CritterVision?token=private",
+            "https://www.twitch.tv/videos/1234",
+        ] {
+            let t = from_site(input).unwrap();
+            assert_eq!(local(&t.address()).as_ref(), Some(&t));
+            assert_eq!(from_site(&t.website()).as_ref(), Some(&t));
+            assert!(!t.embed().contains("private"));
+        }
+        for bad in [
+            "https://www.youtube.com.evil/watch?v=8aGhZQkoFbQ",
+            "https://youtu.be/%22",
+            "https://www.twitch.tv/directory",
+            "https://www.twitch.tv:123/abc",
+            "https://me@twitch.tv/abc",
+            "https://www.youtube.com/watch?v=8aGhZQkoFbQ&v=8aGhZQkoFbQ",
+        ] {
+            assert!(from_site(bad).is_none());
+        }
+        for path in [
+            "twitch/foo?bad",
+            "vod/1%2F",
+            "youtube/1234567890\"",
+            "twitch/<script>",
+        ] {
+            assert!(local(&format!("{ROOT}{path}")).is_none());
+        }
+    }
+}

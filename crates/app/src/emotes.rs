@@ -15,7 +15,6 @@ use std::{
     },
 };
 
-use serde_json::Value;
 use ui::dialog::{self, Template};
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, WPARAM},
@@ -38,7 +37,7 @@ const MAX_CODE_BYTES: usize = 128;
 const SEARCH_LIMIT: usize = 128;
 const PAGE_SIZE: usize = 64;
 
-type Decoder = fn(&Value) -> Vec<String>;
+type Decoder = fn(&[u8]) -> serde_json::Result<Vec<String>>;
 
 enum Target {
     Global(&'static str),
@@ -99,9 +98,9 @@ static CATALOGS: &[Catalog] = &[
         decode: bttv::shared_channel_codes,
     },
     Catalog {
-        label: "FrankerFaceZ · Channel by Twitch login",
+        label: "FrankerFaceZ · Channel by Twitch login or link",
         target: Target::Channel {
-            prompt: "Enter the channel's Twitch username.",
+            prompt: "Enter a Twitch login or an HTTPS Twitch channel link.",
             build_url: ffz::channel_endpoint,
         },
         decode: ffz::channel_codes,
@@ -135,20 +134,20 @@ pub(crate) fn open(owner: HWND) {
             "The provider receives your network IP address.",
         ),
         Target::Channel { prompt, build_url } => {
-            let (identifier, endpoint) = loop {
+            let endpoint = loop {
                 let Some(input) = dialog::ask(owner, catalog.label, prompt, "") else {
                     return;
                 };
-                let identifier = input.trim();
-                if let Some(endpoint) = build_url(identifier) {
-                    break (identifier.to_owned(), endpoint);
+                if let Some(endpoint) = build_url(input.trim()) {
+                    break endpoint;
                 }
                 dialog::info(owner, "Invalid channel identifier", prompt);
             };
+            let identifier = endpoint.rsplit_once('/').map_or("", |(_, id)| id);
             (
                 format!("{} · {identifier}", catalog.label),
                 endpoint,
-                "The provider receives your network IP address and the channel identifier you entered.",
+                "The provider receives your network IP address and the requested channel identifier.",
             )
         }
     };
@@ -304,9 +303,7 @@ unsafe fn start(hwnd: HWND, state: &Dialog) -> Result<(), &'static str> {
     let worker = std::thread::Builder::new()
         .name("twitch-emotes".into())
         .spawn(move || {
-            let reply = request::get_json(&endpoint, &closed)
-                .map(|json| decode(&json))
-                .and_then(normalize);
+            let reply = request::get_codes(&endpoint, &closed, decode).and_then(normalize);
             drop(slot);
             let _ = tx.send(reply);
         });

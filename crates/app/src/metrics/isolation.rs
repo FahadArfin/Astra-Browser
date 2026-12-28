@@ -9,8 +9,10 @@ use std::{
 use windows_sys::Win32::{
     Foundation::{CompareObjectHandles, HANDLE},
     Security::{
-        GetTokenInformation, TokenIntegrityLevel, TokenIsAppContainer,
-        SECURITY_MANDATORY_LABEL_AUTHORITY, SID, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+        GetTokenInformation, TokenElevation, TokenHasRestrictions, TokenIntegrityLevel,
+        TokenIsAppContainer, TokenMandatoryPolicy, TokenUIAccess,
+        SECURITY_MANDATORY_LABEL_AUTHORITY, SID, TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL,
+        TOKEN_MANDATORY_POLICY_NO_WRITE_UP, TOKEN_QUERY,
     },
     System::{
         SystemServices::{
@@ -102,29 +104,52 @@ fn renderer_token(process: &Process) -> Option<String> {
     // OpenProcessToken returns a new handle owned by this call.
     let token = unsafe { OwnedHandle::from_raw_handle(raw) };
     let level = integrity(token.as_raw_handle()).unwrap_or("unavailable");
-    let container = match app_container(token.as_raw_handle()) {
-        Some(true) => "yes",
-        Some(false) => "no",
-        None => "unavailable",
+    let read = |class| token_dword(token.as_raw_handle(), class);
+    let container = yes_no(read(TokenIsAppContainer));
+    // TokenHasRestrictions records filtering history, not current sandbox status.
+    let filtered = yes_no(read(TokenHasRestrictions));
+    let elevated = read(TokenElevation);
+    let ui_access = read(TokenUIAccess);
+    let no_write_up =
+        read(TokenMandatoryPolicy).map(|bits| bits & TOKEN_MANDATORY_POLICY_NO_WRITE_UP);
+    let warning = match (elevated, ui_access, no_write_up) {
+        (Some(1..), _, _) => "\r\nReview renderer isolation. The renderer token is elevated.",
+        (_, Some(1..), _) => "\r\nReview renderer isolation. UIAccess is enabled.",
+        (_, _, Some(0)) => "\r\nReview renderer isolation. No-write-up protection is off.",
+        _ => "",
     };
+    let elevated = yes_no(elevated);
+    let ui_access = yes_no(ui_access);
+    let no_write_up = enabled(no_write_up);
     Some(format!(
-        "Renderer token · integrity {level} · AppContainer {container}"
+        "Renderer token · integrity {level} · AppContainer {container} · filtered {filtered}\r\n\
+         Elevated {elevated} · UIAccess {ui_access} · No-write-up {no_write_up}{warning}"
     ))
 }
 
-fn app_container(token: HANDLE) -> Option<bool> {
+fn yes_no(value: Option<u32>) -> &'static str {
+    match value {
+        Some(0) => "no",
+        Some(_) => "yes",
+        None => "unavailable",
+    }
+}
+
+// Only fixed DWORD results, including the one-field elevation and mandatory
+// policy structures. Unsupported queries must not be displayed as a negative.
+fn token_dword(token: HANDLE, class: TOKEN_INFORMATION_CLASS) -> Option<u32> {
     let mut flag = 0u32;
     let mut bytes = 0;
     let ok = unsafe {
         GetTokenInformation(
             token,
-            TokenIsAppContainer,
+            class,
             addr_of_mut!(flag).cast(),
             size_of::<u32>() as u32,
             &mut bytes,
         )
     };
-    (ok != 0 && bytes as usize == size_of::<u32>()).then_some(flag != 0)
+    (ok != 0 && bytes as usize == size_of::<u32>()).then_some(flag)
 }
 
 // A mandatory label is a TOKEN_MANDATORY_LABEL followed by an S-1-16-RID

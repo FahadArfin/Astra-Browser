@@ -416,10 +416,17 @@ impl Drop for Manager {
 
 impl Manager {
     fn refresh(self: Rc<Self>) {
-        extensions::list(&self.core, self.defer(Self::show_list));
+        self.refresh_for(None);
     }
 
-    fn show_list(self: Rc<Self>, result: Result<Vec<Item>, String>) {
+    fn refresh_for(self: Rc<Self>, installed_id: Option<String>) {
+        extensions::list(
+            &self.core,
+            self.defer(move |manager, items| manager.show_list(items, installed_id.as_deref())),
+        );
+    }
+
+    fn show_list(self: Rc<Self>, result: Result<Vec<Item>, String>, installed_id: Option<&str>) {
         let mut items = match result {
             Ok(items) => items,
             Err(error) => {
@@ -432,6 +439,22 @@ impl Manager {
                 return;
             }
         };
+        if let Some(id) = installed_id {
+            if let Some(item) = items.iter().find(|item| item.id == id) {
+                if self.manage(item) {
+                    return;
+                }
+            } else {
+                dialog::info(
+                    self.hwnd,
+                    "Extension missing from the refreshed list",
+                    &format!(
+                        "WebView2 returned extension ID {}, but the refreshed profile list did not include it.",
+                        display(id),
+                    ),
+                );
+            }
+        }
         items.sort_by(|a, b| {
             a.is_runtime_component()
                 .cmp(&b.is_runtime_component())
@@ -540,13 +563,31 @@ impl Manager {
             return false;
         }
 
-        extensions::add_reviewed(
+        extensions::add_reviewed_with_id(
             &self.core,
             &folder,
             &summary,
-            self.after_change("Could not install the extension"),
+            self.defer(Self::after_install),
         );
         true
+    }
+
+    fn after_install(self: Rc<Self>, result: Result<Option<String>, String>) {
+        match result {
+            Ok(Some(id)) => self.refresh_for(Some(id)),
+            Ok(None) => {
+                dialog::info(
+                    self.hwnd,
+                    "Extension ID unavailable",
+                    "WebView2 accepted the installation. Check the refreshed profile list for its current state.",
+                );
+                self.refresh();
+            }
+            Err(error) => {
+                dialog::info(self.hwnd, "Could not install the extension", &error);
+                self.refresh();
+            }
+        }
     }
 
     fn manage(self: &Rc<Self>, item: &Item) -> bool {
@@ -581,16 +622,7 @@ impl Manager {
 
         while let Some(choice) = dialog::pick(self.hwnd, &title, &choices) {
             match choice {
-                0 if password_manager => dialog::report(
-                    self.hwnd,
-                    "Password manager details",
-                    &format!(
-                        "{details}\n\nWebView2 reported this name, ID and state for the current profile. \
-                         Verify the publisher independently.\n\n\
-                         WebView2 provides no options launcher or toolbar action for this add-on. \
-                         Review the local package to check its declared settings page, shortcuts and permissions."
-                    ),
-                ),
+                0 if password_manager => self.password_manager_details(&details),
                 0 => dialog::info(self.hwnd, "Extension details", &details),
                 1 => {
                     if !item.enabled
@@ -627,6 +659,28 @@ impl Manager {
             }
         }
         false
+    }
+
+    fn password_manager_details(&self, details: &str) {
+        let autofill = extensions::browser_autofill(&self.core).map_or_else(
+            || "Built-in password autosave and general autofill status unavailable".into(),
+            |state| {
+                format!(
+                    "Built-in password autosave · {}\nBuilt-in general autofill · {}",
+                    state_label(state.password_autosave),
+                    state_label(state.general_autofill),
+                )
+            },
+        );
+        dialog::report(
+            self.hwnd,
+            "Password manager details",
+            &format!(
+                "{details}\n\nWebView2 profile preferences\n{autofill}\n\n\
+                 Verify the publisher independently. Review the local package for declared settings, shortcuts and permissions. \
+                 Vault access, locking and site autofill require separate verification."
+            ),
+        );
     }
 
     fn after_change(
