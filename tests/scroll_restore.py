@@ -12,14 +12,15 @@ import sqlite3
 from threading import Lock, Thread
 import time
 
+from isolated_desktop import run_on_desktop
 from ram_delta import runner
 
 
 SEED_Y = 1736
-TIMEOUT = 5
+TIMEOUT = 8
 PAGE = """<!doctype html><meta charset="utf-8">
 <title>Astra scroll restore {phase}</title><link rel="icon" href="data:,">
-<style>html {{overflow-anchor:none}} body {{margin:0;min-height:7500px}}</style>
+<style>html {{overflow-anchor:none}} body {{margin:0;min-height:7500px}} h1 {{margin:0}}</style>
 <h1>Astra scroll fixture</h1>
 <script>
 history.scrollRestoration = 'manual';
@@ -81,6 +82,22 @@ class Page(BaseHTTPRequestHandler):
                 "addEventListener('load', () => setTimeout(() => "
                 f"scrollTo(0, {SEED_Y}), 0), {{once: true}});"
             )
+        elif self.server.reflow:
+            # Only the browser may move the viewport. Simulate a lazy feed
+            # replacing placeholders after first reaching its saved offset.
+            seed_script = """
+                document.body.style.minHeight = "0px";
+                addEventListener("load", () => setTimeout(() => {
+                    document.body.style.minHeight = "7500px";
+                }, 450));
+                function collapse() {
+                    if (Math.abs(scrollY - SEED_OFFSET) > 1) return;
+                    removeEventListener("scroll", collapse);
+                    setTimeout(() => document.body.style.minHeight = "0px", 60);
+                    setTimeout(() => document.body.style.minHeight = "7500px", 210);
+                }
+                addEventListener("scroll", collapse);
+            """.replace("SEED_OFFSET", str(SEED_Y))
         body = PAGE.format(
             phase=phase,
             phase_js=json.dumps(phase),
@@ -200,6 +217,21 @@ def observe(job, fixture, phase, expected_y, evidence):
         f"a top-level scroll to {expected_y} CSS pixels",
         lambda: sample("scroll", expected_y),
     )
+    if fixture.reflow and phase == "restore":
+
+        def recovered():
+            moves = [
+                e["y"]
+                for e in fixture.snapshot()["beacons"]
+                if e["phase"] == phase and e["event"] == "scroll"
+            ]
+            if len(moves) >= 3 and moves[-3:] == [expected_y, 0, expected_y]:
+                return moves
+            return None
+
+        evidence["scroll_after_reflow"] = expect(
+            "the restored offset after a feed collapse and regrowth", recovered
+        )
     if not job.graceful_exit("Astra", max(0, deadline - time.perf_counter())):
         raise RuntimeError(f"Astra did not exit after closing the {phase} window")
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -215,7 +247,7 @@ def observe(job, fixture, phase, expected_y, evidence):
     return evidence["position"]["y"]
 
 
-def exercise(browser, profile, fixture, evidence):
+def exercise(browser, profile, fixture, evidence, desktop):
     api = runner.Windows()
 
     def launch(phase, urls, mode, expected_y):
@@ -223,7 +255,7 @@ def exercise(browser, profile, fixture, evidence):
         env["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = (
             f"--disable-background-networking --proxy-server={fixture.origin}"
         )
-        with runner.Job(api, argv, env) as job:
+        with runner.Job(api, argv, env, desktop=desktop) as job:
             return observe(
                 job, fixture, phase, expected_y, evidence.setdefault(phase, {})
             )
@@ -261,7 +293,7 @@ def exercise(browser, profile, fixture, evidence):
         raise RuntimeError("Expected one fresh fixture document on each launch")
 
 
-def run(exe, report):
+def run(exe, report, desktop=None, reflow=False):
     with exe.open("rb") as stream:
         report.update(exe=str(exe), sha256=runner.hashlib_file(stream))
     browser = runner.Browser("Astra", exe, runner.browser_version(exe))
@@ -269,10 +301,11 @@ def run(exe, report):
     profile = runner.disposable_profile()
     try:
         with Fixture() as fixture:
+            fixture.reflow = reflow
             worker = Thread(target=fixture.serve_forever, args=(0.05,), daemon=True)
             worker.start()
             try:
-                exercise(browser, profile, fixture, report["evidence"])
+                exercise(browser, profile, fixture, report["evidence"], desktop)
             finally:
                 fixture.shutdown()
                 worker.join()
@@ -287,12 +320,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", type=Path, required=True)
     parser.add_argument("--out", type=Path, default=Path("out/scroll-restore"))
+    parser.add_argument(
+        "--reflow", action="store_true", help="collapse and regrow the restored feed"
+    )
+    parser.add_argument("--isolated-desktop", action="store_true")
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     started = time.perf_counter()
     report = {"status": "failed", "evidence": {}}
     try:
-        run(args.exe.resolve(strict=True), report)
+        exe = args.exe.resolve(strict=True)
+        if args.isolated_desktop:
+            run_on_desktop(lambda desktop: run(exe, report, desktop, args.reflow))
+        else:
+            run(exe, report, reflow=args.reflow)
         report["status"] = "passed"
     except Exception as error:
         report["error"] = str(error)

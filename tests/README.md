@@ -58,6 +58,17 @@ python -B tests/webrust2.py --exe dist/astra.exe --url 'https://www.twitch.tv/cr
 
 The harness uses a separate Windows desktop. It verifies the job membership and direct parent chain, waits for an owned Servo window, samples the full job including any verified Windows console host and attempts a screenshot. To test a generated silent MP4 or WebM on a local fixture, replace --url and its value with `--clip path/to/clip.mp4`. The report records layout, media capabilities, playback position and errors. A working window or a lower RAM reading does not establish playback. Read the report and inspect the capture before interpreting the numbers.
 
+## Local playback and feed restoration
+
+Use a generated silent H.264 MP4 for the two-window check. Both commands run on an isolated Windows desktop with disposable profiles.
+
+~~~powershell
+python -B tests/global_pause.py --exe dist/astra.exe --clip test.mp4 --out out/pause.json
+python -B tests/scroll_restore.py --exe dist/astra.exe --isolated-desktop --reflow --out out/regrowth
+~~~
+
+The media check requires two actively playing, muted videos in separate windows and a pause event from each after using the global menu. The feed check saves a vertical offset, restarts with a fresh WebView2 directory, then grows, collapses and regrows the document without issuing scroll commands on the restored page.
+
 ## Optional public media sampling
 
 For an off-screen Astra run on Windows, use --isolated-desktop. A worker thread creates a temporary desktop, starts its own benchmark job there and restores its original desktop during cleanup. It never switches the interactive desktop. Use the same mode for each side of a comparison. The controlled clip test requires FFmpeg with av1_amf and ffprobe. The optional separate headless Edge smoke check uses Playwright and installed Edge.

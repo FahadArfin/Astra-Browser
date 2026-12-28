@@ -147,9 +147,19 @@ pub fn restore_scroll(core: &ICoreWebView2, url: &str, offset: i32) {
     let Ok(url) = serde_json::to_string(url) else {
         return;
     };
-    let script = HSTRING::from(format!("({RESTORE_SCROLL})({url}, {offset})"));
+    // ExecuteScript can activate the document, making a fresh load look like
+    // the user already interacted with it. Keep the early-input veto intact.
+    let args = serde_json::json!({
+        "expression": format!("({RESTORE_SCROLL})({url}, {offset})"),
+        "userGesture": false,
+        "returnByValue": true,
+        "silent": true,
+        "allowUnsafeEvalBlockedByCSP": false
+    });
+    let args = HSTRING::from(args.to_string());
+    let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(())));
     unsafe {
-        let _ = core.ExecuteScript(&script, None);
+        let _ = core.CallDevToolsProtocolMethod(w!("Runtime.evaluate"), &args, &done);
     }
 }
 

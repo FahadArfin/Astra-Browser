@@ -1,4 +1,4 @@
-# Astra 0.1.12 evaluation limits
+# Astra 0.1.13 evaluation limits
 
 Astra can browse the web and recover local workspaces. Keep your primary browser and an independent copy of any session export. This build is unsigned, has no automatic application updater, and has not passed a production security or accessibility review. See the [security model](SECURITY.md).
 
