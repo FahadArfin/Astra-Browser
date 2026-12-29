@@ -174,17 +174,6 @@ impl Layout {
         let mut end = width - d(6);
         let gap = d(4);
         let slot = button + gap;
-        self.add(rect(x, top, x + button, bottom), Action::Vertical);
-        x += slot;
-        if width >= d(500) {
-            let workspace = if !w.workspace.is_empty() && width >= d(740) {
-                d(110)
-            } else {
-                button
-            };
-            self.add(rect(x, top, x + workspace, bottom), Action::Workspace);
-            x += workspace + d(8);
-        }
         end -= button;
         self.add(rect(end, top, end + button, bottom), Action::SearchTabs);
         // Even a full strip of tabs leaves a reliable place to grab the window.
@@ -540,6 +529,43 @@ mod tests {
             l.hit((r.left + r.right) / 2, (r.top + r.bottom) / 2),
             Some(a)
         );
+    }
+
+    #[test]
+    fn horizontal_strip_starts_with_the_first_tab() {
+        for dpi in [96, 144, 192] {
+            for compact in [false, true] {
+                let mut w = window(2);
+                w.workspace = "Work".into();
+                for tab in &mut w.tabs {
+                    tab.workspace = w.workspace.clone();
+                }
+                let l = layout(
+                    1600,
+                    900,
+                    dpi,
+                    &w,
+                    &Settings {
+                        compact,
+                        ..Default::default()
+                    },
+                    false,
+                );
+                assert!(!l
+                    .hits
+                    .iter()
+                    .any(|(_, a)| matches!(a, Action::Vertical | Action::Workspace)));
+                let first = l
+                    .hits
+                    .iter()
+                    .find(|(_, a)| *a == Action::Select(1))
+                    .unwrap();
+                assert_eq!(first.0.left, px(6, dpi));
+                hit_center(&l, Action::Select(1));
+                hit_center(&l, Action::NewTab);
+                hit_center(&l, Action::SearchTabs);
+            }
+        }
     }
 
     #[test]
