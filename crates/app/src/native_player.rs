@@ -9,32 +9,156 @@ pub(crate) use source::Source;
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc::SyncSender,
+        mpsc::{self, SyncSender},
         Arc,
     },
     thread::{self, JoinHandle},
 };
 use tools::Tools;
 use ui::dialog;
+use windows_sys::Win32::System::SystemServices::SS_BLACKRECT;
+use windows_sys::Win32::{
+    Foundation::{HWND, RECT},
+    UI::WindowsAndMessaging::*,
+};
+
+struct Host(HWND);
+
+impl Host {
+    fn new(parent: HWND) -> Result<Self, String> {
+        // A stable, tab-owned parent keeps mpv below the toolbar and clips the
+        // decoder surface even during a resize or a cross-window tab move.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                windows_sys::w!("STATIC"),
+                windows_sys::w!("Opening video…"),
+                WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS | SS_BLACKRECT,
+                0,
+                0,
+                640,
+                360,
+                parent,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        };
+        if hwnd.is_null() {
+            Err("Could not create the playback area.".into())
+        } else {
+            Ok(Self(hwnd))
+        }
+    }
+}
+impl Drop for Host {
+    fn drop(&mut self) {
+        unsafe {
+            DestroyWindow(self.0);
+        }
+    }
+}
+
+pub(super) struct Control {
+    pub hwnd: usize,
+    pub muted: bool,
+    pub fullscreen: Arc<AtomicBool>,
+    pub commands: mpsc::Receiver<&'static str>,
+}
 
 pub(super) struct Session {
     owner: u64,
+    pub(super) tab: u64,
+    pub(super) pending: bool,
+    started: std::time::Instant,
+    host: Host,
+    fullscreen: Arc<AtomicBool>,
+    commands: mpsc::SyncSender<&'static str>,
+    muted: bool,
     source: Source,
     cancel: Arc<AtomicBool>,
     worker: Option<JoinHandle<Result<(), String>>>,
 }
 
-impl Drop for Session {
-    fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
+impl Session {
+    pub(super) fn handle(&self) -> HWND {
+        self.host.0
+    }
+
+    fn send(&self, command: &'static str) {
+        let _ = self.commands.try_send(command);
+    }
+
+    pub(super) fn present(&mut self, owner: u64, parent: HWND, rect: Option<RECT>, muted: bool) {
+        self.owner = owner;
+        if self.muted != muted {
+            self.muted = muted;
+            self.send(if muted { "set mute yes" } else { "set mute no" });
+        }
+        let h = self.host.0;
+        unsafe {
+            if GetParent(h) != parent {
+                SetParent(h, parent);
+            }
+            if let Some(r) = rect {
+                SetWindowPos(
+                    h,
+                    HWND_TOP,
+                    r.left,
+                    r.top,
+                    (r.right - r.left).max(1),
+                    (r.bottom - r.top).max(1),
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+            } else {
+                ShowWindow(h, SW_HIDE);
+            }
         }
     }
 }
 
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        // Never wait on a foreign child window from its parent UI thread.
+        // The worker observes cancellation and reaps mpv on its own thread.
+    }
+}
+
 impl App {
+    pub(super) fn native_key(&self, wid: u64, key: u16, repeat: bool) -> bool {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+        let Some(w) = self.state.session.window(wid) else {
+            return false;
+        };
+        let Some(player) = self
+            .native_players
+            .iter()
+            .find(|p| p.tab == w.active && !p.pending)
+        else {
+            return false;
+        };
+        match key {
+            VK_SPACE | 0x4b if !repeat => player.send("cycle pause"),
+            VK_LEFT => player.send("seek -5"),
+            VK_RIGHT => player.send("seek 5"),
+            VK_UP => player.send("add volume 5"),
+            VK_DOWN => player.send("add volume -5"),
+            0x46 if !repeat => crate::queue(crate::Msg::Act(wid, model::Action::Fullscreen)),
+            0x4d if !repeat => crate::queue(crate::Msg::Act(wid, model::Action::Mute)),
+            _ => return false,
+        }
+        true
+    }
+
     pub(super) fn native_menu(&mut self, wid: u64, id: u64, url: &str) -> Result<(), String> {
+        if self
+            .native_players
+            .iter()
+            .any(|p| p.tab == id && !p.pending)
+        {
+            return self.go(wid, url);
+        }
         let page = model::player::local(url).map(|p| p.website());
         if let Some(source) = Source::parse(page.as_deref().unwrap_or(url)) {
             return self.move_video(wid, id, Some(source));
@@ -42,7 +166,7 @@ impl App {
         let Some(input) = dialog::ask(
             self.frames[&wid].hwnd,
             "Play in native player",
-            "Paste a public YouTube video or live Twitch channel link. Opens signed out in mpv.",
+            "Public YouTube video or live Twitch channel",
             "",
         ) else {
             return Ok(());
@@ -79,6 +203,16 @@ impl App {
                     .window(owner)
                     .and_then(|w| w.active_tab())
                     .is_some_and(|t| t.muted));
+        let pending = launch.is_some();
+        let host = Host::new(self.frames[&owner].hwnd)?;
+        let (commands, receiver) = mpsc::sync_channel(16);
+        let fullscreen = Arc::new(AtomicBool::new(false));
+        let control = Control {
+            fullscreen: fullscreen.clone(),
+            hwnd: host.0 as usize,
+            muted: pending || muted,
+            commands: receiver,
+        };
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
         let selected = source.clone();
@@ -87,22 +221,80 @@ impl App {
             .spawn(move || {
                 let tools = Tools::discover(&selected)?;
                 let urls = resolver::resolve(&tools, &selected, &stop)?;
-                mpv::play(&tools, &selected, &urls, &stop, launch, muted)
+                mpv::play(&tools, &selected, &urls, &stop, launch, control)
             })
             .map_err(|_| "Could not start the native player worker.")?;
+        let active = self.state.session.window(owner).unwrap().active;
+        let tab = if !pending
+            && self
+                .state
+                .session
+                .tab(active)
+                .is_some_and(|t| !t.url.is_empty())
+        {
+            self.state.session.new_tab(owner, String::new(), true)
+        } else {
+            active
+        };
+        if !pending {
+            let t = self.state.session.tab_mut(tab).unwrap();
+            t.url = page.clone();
+            t.title = match source {
+                Source::Youtube(_) => "YouTube · Native player",
+                Source::Twitch(_) => "Twitch · Native player",
+            }
+            .into();
+            t.loading = false;
+            t.failed = false;
+            self.dirty = true;
+        }
         self.native_players.push(Session {
+            tab,
+            pending,
+            host,
+            fullscreen,
+            commands,
+            started: std::time::Instant::now(),
+            muted: pending || muted,
             owner,
             source,
             cancel,
             worker: Some(worker),
         });
+        if !pending {
+            self.sync()?;
+            self.focus_view(owner);
+        }
         Ok(())
     }
 
     pub(super) fn poll_native(&mut self) {
+        let mut changed = false;
         self.native_players.retain_mut(|p| {
+            if p.pending && p.started.elapsed().as_secs() >= 24 {
+                return false;
+            }
+            if p.fullscreen.swap(false, Ordering::Relaxed)
+                && !p.pending
+                && self
+                    .state
+                    .session
+                    .window(p.owner)
+                    .is_some_and(|w| w.active == p.tab)
+            {
+                crate::queue(crate::Msg::Act(p.owner, model::Action::Fullscreen));
+            }
             if !p.worker.as_ref().is_some_and(JoinHandle::is_finished) {
                 return true;
+            }
+            if !p.pending {
+                if let Some(t) = self.state.session.tab_mut(p.tab) {
+                    t.audio = false;
+                    t.failed = true;
+                    t.loading = false;
+                    t.title = "Native playback ended".into();
+                    changed = true;
+                }
             }
             if let Some(worker) = p.worker.take() {
                 let result = worker
@@ -122,5 +314,9 @@ impl App {
             }
             false
         });
+        if changed {
+            self.dirty = true;
+            let _ = self.sync();
+        }
     }
 }

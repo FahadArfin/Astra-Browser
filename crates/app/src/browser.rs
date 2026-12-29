@@ -254,6 +254,12 @@ impl App {
 
     pub(super) fn sync(&mut self) -> Result<(), String> {
         self.retire_settings_pages();
+        self.native_players.retain(|p| {
+            self.state
+                .session
+                .tab(p.tab)
+                .is_some_and(|t| !t.url.is_empty() && t.url != model::SETTINGS_URL)
+        });
         let _retired_presentation = self.retire_invalid_presentation();
         let presentation = self.auto_float.placement();
         let s = &mut self.state.session;
@@ -321,7 +327,7 @@ impl App {
             }
             let (r, second) = frame.sync(w, &self.state.settings);
             native_home_visible |= !minimized && w.active_tab().is_none_or(|t| t.url.is_empty());
-            frame.set_settings_panel(null_mut());
+            frame.set_content_panel(null_mut());
             for (ti, t) in w.tabs.iter_mut().enumerate() {
                 if t.url == model::SETTINGS_URL {
                     let shown = t.id == w.active && !minimized;
@@ -336,7 +342,7 @@ impl App {
                             shown,
                         )?;
                         if shown {
-                            frame.set_settings_panel(child);
+                            frame.set_content_panel(child);
                         }
                     }
                     continue;
@@ -351,6 +357,23 @@ impl App {
                 } else {
                     None
                 };
+                if let Some(player) = self
+                    .native_players
+                    .iter_mut()
+                    .find(|p| p.tab == t.id && !p.pending)
+                {
+                    let muted = t.muted
+                        || self
+                            .state
+                            .settings
+                            .muted_sites
+                            .contains(&navigation::origin(&t.url));
+                    player.present(w.id, frame.hwnd, which.filter(|_| !minimized), muted);
+                    if t.id == w.active {
+                        frame.set_content_panel(player.handle());
+                    }
+                    continue;
+                }
                 let placement = presentation.filter(|(id, _, _)| *id == t.id);
                 let shown = placement
                     .map(|(_, _, rect)| rect)
@@ -703,6 +726,7 @@ impl App {
             return Err("Only HTTP and HTTPS pages can be opened here.".into());
         }
         self.popup.hide();
+        self.native_players.retain(|p| p.tab != id);
         if self.state.session.tab(id).is_none() {
             self.state.session.new_tab(wid, url, true);
         } else if let Some(l) = self.live.get(&id) {

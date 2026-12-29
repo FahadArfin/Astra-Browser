@@ -680,7 +680,7 @@ impl Address {
 
 struct Host {
     edit: HWND,
-    settings_panel: Cell<HWND>,
+    content_panel: Cell<HWND>,
     edit_font: Cell<(u32, HFONT)>,
     private: bool,
     floating: floating::Sizing,
@@ -854,8 +854,8 @@ pub struct Frame {
 }
 
 impl Frame {
-    pub(super) fn set_settings_panel(&self, panel: HWND) {
-        self.host.settings_panel.set(panel);
+    pub(super) fn set_content_panel(&self, panel: HWND) {
+        self.host.content_panel.set(panel);
     }
 
     pub(super) fn displayed_tab(&self) -> Option<u64> {
@@ -1078,7 +1078,7 @@ impl Frame {
                 private,
                 floating: floating::Sizing::new(floating),
                 view: RefCell::default(),
-                settings_panel: Cell::default(),
+                content_panel: Cell::default(),
                 hover: Cell::default(),
                 transitions: transitions::Transitions::default(),
                 caption_hover: Cell::default(),

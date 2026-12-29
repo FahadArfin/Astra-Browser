@@ -132,6 +132,7 @@ impl crate::App {
             return Err("Finish or cancel downloads in this tab before switching players.".into());
         }
         self.stop_capture();
+        self.native_players.retain(|p| p.tab != id);
         self.live.remove(&id);
         ui::icons::clear(id);
         ui::previews::clear(id);

@@ -995,6 +995,18 @@ impl App {
                 self.state.settings.adjust_zoom(origin, a);
             }
             PageAppearance => self.choose_page_appearance(id, hwnd, &url),
+            Reload | HardReload
+                if self
+                    .native_players
+                    .iter()
+                    .any(|p| p.tab == id && !p.pending) =>
+            {
+                let source = crate::native_player::Source::parse(&url)
+                    .ok_or("Cannot refresh this stream.")?;
+                self.native_players.retain(|p| p.tab != id);
+                self.state.session.tab_mut(id).unwrap().url.clear();
+                return self.open_native(wid, source, None);
+            }
             Reload | HardReload if !self.live.contains_key(&id) => {
                 if let Some(t) = self.state.session.tab_mut(id) {
                     t.failed = false;

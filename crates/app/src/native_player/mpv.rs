@@ -48,7 +48,7 @@ pub(super) fn play(
     urls: &[String],
     cancel: &AtomicBool,
     launch: Option<SyncSender<PlayerWindow>>,
-    muted: bool,
+    control: super::Control,
 ) -> Result<(), String> {
     if cancel.load(Ordering::Relaxed) {
         return Ok(());
@@ -58,7 +58,12 @@ pub(super) fn play(
         private_pipe().map_err(|_| "Could not create the native player connection.")?;
     let mut child = Command::new(&tools.mpv)
         .args(player_args(source))
-        .arg(if muted { "--mute=yes" } else { "--mute=no" })
+        .arg(format!("--wid={}", control.hwnd as u32))
+        .arg(if control.muted {
+            "--mute=yes"
+        } else {
+            "--mute=no"
+        })
         .stdin(Stdio::from(server))
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -69,7 +74,7 @@ pub(super) fn play(
     let result = client
         .write_all(&request)
         .map_err(|_| IPC_ERROR.to_owned())
-        .and_then(|()| monitor(&mut child, &mut client, cancel, launch));
+        .and_then(|()| monitor(&mut child, &mut client, cancel, launch, &control));
     if !matches!(child.try_wait(), Ok(Some(_))) {
         // Older Windows builds of mpv do not quit solely on disconnection.
         let _ = client.write_all(b"{\"command\":[\"quit\"]}\n");
@@ -115,6 +120,9 @@ fn player_args(source: &Source) -> impl Iterator<Item = &'static str> {
         "--input-ipc-client=fd://0",
         "--idle=once",
         "--osc=yes",
+        "--script-opts=osc-layout=bottombar,osc-hidetimeout=1800",
+        "--keep-open=yes",
+        "--no-window-dragging",
         "--vo=gpu-next",
         "--gpu-api=d3d11",
         "--gpu-context=d3d11",
@@ -227,10 +235,13 @@ fn monitor(
     client: &mut File,
     cancel: &AtomicBool,
     mut launch: Option<SyncSender<PlayerWindow>>,
+    control: &super::Control,
 ) -> Result<(), String> {
     let deadline = Instant::now() + IPC_START_TIMEOUT;
     let mut reply = Vec::new();
     let mut playing = false;
+    // The initial value reflects the embedded window, not a user request.
+    let mut fullscreen = None;
     let mut buffer = [0_u8; 4096];
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -239,13 +250,25 @@ fn monitor(
         if let Some(status) = child.try_wait().map_err(|_| IPC_ERROR)? {
             return exit_result(status);
         }
+        while let Ok(command) = control.commands.try_recv() {
+            let line = json!({"command":command.split_ascii_whitespace().collect::<Vec<_>>()});
+            writeln!(client, "{line}").map_err(|_| IPC_ERROR)?;
+        }
         match read_pending(client, &mut buffer) {
-            Ok(count) if !playing => {
+            Ok(count) => {
                 reply.extend_from_slice(&buffer[..count]);
                 while let Some(end) = reply.iter().position(|&byte| byte == b'\n') {
                     let message = serde_json::from_slice::<Value>(&reply[..end]);
                     reply.drain(..=end);
                     if let Ok(message) = message {
+                        if message["event"] == "property-change" && message["name"] == "fullscreen"
+                        {
+                            if let Some(value) = message["data"].as_bool() {
+                                if fullscreen.replace(value).is_some_and(|old| old != value) {
+                                    control.fullscreen.store(true, Ordering::Relaxed);
+                                }
+                            }
+                        }
                         if message["request_id"].as_u64() == Some(LOAD_REQUEST_ID)
                             && message["error"].as_str() != Some("success")
                         {
@@ -255,22 +278,28 @@ fn monitor(
                             return Err("mpv could not play this stream.".into());
                         }
                         // Only offer to release the source tab after actual playback starts.
-                        if message["event"] == "playback-restart" {
+                        if !playing && message["event"] == "playback-restart" {
                             if let (Some(tx), Some(window)) =
                                 (launch.take(), PlayerWindow::native(child))
                             {
                                 let _ = tx.send(window);
                             }
                             playing = true;
-                            break;
+                            client
+                                .write_all(
+                                    b"{\"command\":[\"observe_property\",2,\"fullscreen\"]}\n",
+                                )
+                                .map_err(|_| IPC_ERROR)?;
                         }
                     }
                 }
-                if !playing && (Instant::now() >= deadline || reply.len() >= MAX_LOAD_BYTES) {
+                if reply.len() >= MAX_LOAD_BYTES {
+                    return Err(IPC_ERROR.into());
+                }
+                if !playing && Instant::now() >= deadline {
                     return Err("mpv did not start playback in time.".into());
                 }
             }
-            Ok(_) => {} // Keep draining IPC events so mpv can close normally.
             Err(_) => {
                 // mpv closes its side of the pipe just before process exit.
                 let deadline = Instant::now() + EXIT_TIMEOUT;

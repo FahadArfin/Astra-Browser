@@ -105,6 +105,10 @@ impl PlayerWindow {
         unsafe { WaitForSingleObject(self.process.as_raw_handle(), 0) == WAIT_TIMEOUT }
     }
 
+    pub(super) fn embedded(&self) -> bool {
+        self.playback_confirmed
+    }
+
     pub(super) fn ready_for_handoff(&self) -> bool {
         // mpv's inherited IPC reports playback-restart before we receive its
         // process handle. Servo has no such signal, so require foreground there.

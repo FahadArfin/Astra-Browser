@@ -635,6 +635,14 @@ impl App {
         if (msg.hwnd == f.edit && frame::keyboard::address_owns_key(msg, ctrl, alt)) || !down {
             return false;
         }
+        if msg.hwnd == f.hwnd
+            && !ctrl
+            && !alt
+            && !shift
+            && self.native_key(wid, vk as u16, msg.lParam & (1 << 30) != 0)
+        {
+            return true;
+        }
         let action = model::shortcuts::lookup(vk, ctrl, shift, alt, &self.state.settings);
         if let Some(tab) = native_tab {
             // Let the child handle editing, mnemonics, and arrows. Browser

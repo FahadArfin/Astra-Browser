@@ -164,7 +164,27 @@ impl App {
         {
             return Ok(());
         }
-        if !stamp.is_current() || !park(&mut self.state.session, window, id, active, scroll) {
+        if !stamp.is_current() {
+            return Ok(());
+        }
+        if player.as_ref().is_some_and(PlayerWindow::embedded) {
+            let Some(session) = self
+                .native_players
+                .iter_mut()
+                .find(|p| p.tab == id && p.pending)
+            else {
+                return Ok(());
+            };
+            session.pending = false;
+            if let Some(tab) = self.state.session.tab_mut(id) {
+                if let Some(target) = model::player::local(&tab.url) {
+                    tab.url = target.website();
+                }
+                tab.audio = false;
+                tab.loading = false;
+                tab.failed = false;
+            }
+        } else if !park(&mut self.state.session, window, id, active, scroll) {
             return Ok(());
         }
         if self
@@ -239,7 +259,7 @@ impl App {
             );
         }
         let prompt = if native.is_some() {
-            format!("Play this public link signed out in a separate mpv window?\n\n{target}\n\nAstra sends this link to an external helper. Once playback starts, Astra will try to unload this page to save memory. Save edits first. Chat and back history will close. Select the saved tab to reload it.")
+            format!("Play this public link signed out inside this tab?\n\n{target}\n\nAstra sends this link to an external helper. Once playback starts, Astra will try to unload this page to save memory. Save edits first. Chat and back history will close. Choose Play in native player again to return to the website.")
         } else {
             format!(
             "Open this public video in the experimental Servo player?\n\n{target}\n\n\
