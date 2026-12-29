@@ -343,7 +343,10 @@ def verify(browser, fixture, profile, out, evidence, use_menu, visible_renderer)
             return None
         caption = ctypes.create_unicode_buffer(512)
         browser.send(hwnd, WM_GETTEXT, len(caption), caption)
-        assert_equal(caption.value, title, "Native preview title and origin")
+        lines = caption.value.splitlines()
+        assert_equal(lines[:2], title.splitlines(), "Native preview title and origin")
+        assert_equal(len(lines), 3, "Native preview caption lines")
+        memory = lines[2]
         dpi = min(768, max(96, browser.get_dpi(hwnd)))
         bounds = browser.rect(hwnd)
         width, height = bounds.right - bounds.left, bounds.bottom - bounds.top
@@ -351,11 +354,12 @@ def verify(browser, fixture, profile, out, evidence, use_menu, visible_renderer)
             "title": title,
             "size": [width, height],
             "dpi": dpi,
+            "memory": memory,
         }
 
         expected = (
             pixels(304, dpi) + 2,
-            sum(pixels(dip, dpi) for dip in (31, 18, 9, 158, 12)) + 2,
+            sum(pixels(dip, dpi) for dip in (31, 18, 19, 9, 158, 12)) + 2,
         )
         if (width, height) != expected:
             # A text-only popup can precede the asynchronous thumbnail cache.
@@ -380,7 +384,11 @@ def verify(browser, fixture, profile, out, evidence, use_menu, visible_renderer)
         assert_equal(
             (image.width, image.height), expected, "Native preview capture size"
         )
-        return (hwnd, image) if image.contains(PAGES["two"]) else None
+        if not image.contains(PAGES["two"]) or memory == "Renderer RAM · Measuring…":
+            return None
+        if not re.fullmatch(r"Renderer RAM · (?:Shared|[0-9]+\.[0-9] MiB)", memory):
+            raise SmokeFailure(f"No renderer RAM reading for the live fixture: {memory!r}")
+        return hwnd, image
 
     screenshot = "preview-menu.png" if use_menu else "preview-hover.png"
     try:

@@ -228,12 +228,21 @@ enum Msg {
     GroupDrop(u64, u64, u64),
     MoveGroup(u64, u64, Action, bool),
     TransferGroup(u64, u64, u64, usize),
-    TearGroup(u64, u64, i32, i32, bool),
+    TearGroup(u64, u64, i32, i32, bool, frame::DragGrip),
     CancelGroup(u64, u64, frame::DragOrigin),
     Drag(u64, u64, u64, usize, Option<u64>),
-    TearOff(u64, u64, i32, i32, bool),
+    TearOff(u64, u64, i32, i32, bool, frame::DragGrip),
     PeekGroup(u64, u64, u64),
-    SnapDrag(u64, Action, u64, usize, Option<u64>, i32, i32),
+    SnapDrag(
+        u64,
+        Action,
+        u64,
+        usize,
+        Option<u64>,
+        i32,
+        i32,
+        frame::DragGrip,
+    ),
     ReturnTab(u64, u64, frame::DragOrigin, Option<bool>),
     SettingsApply(u64, u64, Box<model::Settings>, Option<Action>),
     SplitDrop {
@@ -792,7 +801,9 @@ impl App {
                 }
                 ui::previews::expire_idle();
                 for frame in self.frames.values() {
-                    frame.refresh_preview();
+                    frame.refresh_preview(self.env.as_ref().map(|env| &env.raw), |id| {
+                        self.live.get(&id).map(|live| &live.view.core)
+                    });
                 }
                 self.pump_video_handoff();
                 self.pump_reclaim();

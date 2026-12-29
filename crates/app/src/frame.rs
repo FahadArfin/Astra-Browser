@@ -4,12 +4,13 @@
 mod accessibility;
 mod caption;
 mod drag_motion;
-pub(crate) use group_motion::{DragOrigin, Payload};
+pub(crate) use group_motion::{DragGrip, DragOrigin, Payload};
 mod drop_links;
 mod floating;
 mod group_motion;
 pub(crate) mod keyboard;
 pub(crate) mod motion;
+mod pacing;
 mod preview;
 mod resize;
 mod split_hint;
@@ -26,6 +27,7 @@ use std::{
     ptr::{null, null_mut, without_provenance},
     rc::Rc,
 };
+use webview2_com::Microsoft::Web::WebView2::Win32::{ICoreWebView2, ICoreWebView2Environment};
 use windows_sys::{
     core::{w, PCWSTR},
     Win32::{
@@ -655,6 +657,7 @@ fn same_rect(a: RECT, b: RECT) -> bool {
 struct Press {
     action: Action,
     start: POINT,
+    grip: DragGrip,
     dragging: bool,
 }
 
@@ -697,6 +700,7 @@ struct Host {
     floating: floating::Sizing,
     view: RefCell<Option<Rc<Snapshot>>>,
     hover: Cell<Option<Action>>,
+    clock: pacing::Clock,
     transitions: transitions::Transitions,
     caption_hover: Cell<u32>,
     caption_pressed: Cell<u32>,
@@ -775,6 +779,23 @@ thread_local! {
 
 fn host(hwnd: HWND) -> Option<Rc<Host>> {
     HOSTS.with(|hosts| hosts.borrow().get(&hwnd).cloned())
+}
+
+// All active strip animations share a single wakeup and paint pass.
+// Standalone test controls have no frame host and use a regular HWND timer.
+unsafe fn start_animation(hwnd: HWND, source: usize) -> bool {
+    match host(hwnd) {
+        Some(state) => state.clock.start(hwnd, source),
+        None => SetTimer(hwnd, source, 16, None) != 0,
+    }
+}
+
+unsafe fn stop_animation(hwnd: HWND, source: usize) {
+    if let Some(state) = host(hwnd) {
+        state.clock.stop(hwnd, source);
+    } else {
+        KillTimer(hwnd, source);
+    }
 }
 
 /// Resolve against the *current* layout, even if a profile operation completed
@@ -947,7 +968,14 @@ impl Frame {
     /// Derive the new window's position before creating its HWND so the
     /// first compositor frame is already under the pointer, including when
     /// coming from a maximized window on a monitor with a different scale.
-    pub(super) fn tear_off_bounds(&self, x: i32, y: i32) -> Option<[i32; 4]> {
+    pub(super) fn tear_off_bounds(
+        &self,
+        (x, y): (i32, i32),
+        action: Action,
+        grip: DragGrip,
+        window: &Window,
+        settings: &Settings,
+    ) -> Option<[i32; 4]> {
         unsafe {
             let monitor = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
             let work = monitor_info(monitor)?.rcWork;
@@ -961,18 +989,11 @@ impl Frame {
             let scale = |v: i32| ((i64::from(v) * i64::from(dpi)) / i64::from(from_dpi)) as i32;
             let width = scale(width).min((work.right - work.left) * 9 / 10);
             let height = scale(height).min((work.bottom - work.top) * 9 / 10);
-            let vertical = self
-                .host
-                .view
-                .borrow()
-                .as_ref()
-                .is_some_and(|v| v.settings.vertical);
-            let grip = (
-                pixels(if vertical { 64 } else { 145 }, dpi),
-                pixels(if vertical { 70 } else { 20 }, dpi),
-            );
+            let [_, _, width, height] = fit([x, y, width, height], work, dpi, false);
+            let layout = ui::layout(width, height, dpi, window, settings, false);
+            let anchor = grip.anchor(&layout, dpi, action)?;
             Some(fit(
-                [x - grip.0, y - grip.1, width, height],
+                [x - anchor.x, y - anchor.y, width, height],
                 work,
                 dpi,
                 false,
@@ -1116,6 +1137,7 @@ impl Frame {
                 view: RefCell::default(),
                 content_panel: Cell::default(),
                 hover: Cell::default(),
+                clock: Default::default(),
                 transitions: transitions::Transitions::default(),
                 caption_hover: Cell::default(),
                 caption_pressed: Cell::default(),
@@ -1245,6 +1267,16 @@ impl Frame {
                 clear_tab_drop_marker(self.hwnd);
                 if let Some(old) = prev {
                     self.host.group_motion.change(self.hwnd, old, &view);
+                    // A cross-window snap already owns the strip animation.
+                    self.host.transitions.tabs_changed(
+                        self.hwnd,
+                        old,
+                        &view,
+                        !previewed
+                            && GetCapture().is_null()
+                            && !self.host.group_motion.flying()
+                            && self.host.drag_motion.held_tab().is_none(),
+                    );
                 }
                 self.host.keyboard.reconcile(&view);
             }
@@ -1481,9 +1513,13 @@ impl Frame {
         None
     }
 
-    pub fn refresh_preview(&self) {
+    pub fn refresh_preview<'a>(
+        &self,
+        env: Option<&ICoreWebView2Environment>,
+        core: impl FnOnce(u64) -> Option<&'a ICoreWebView2>,
+    ) {
         unsafe {
-            self.host.preview.refresh(self.hwnd, &self.host);
+            self.host.preview.refresh(self.hwnd, &self.host, env, core);
         }
     }
 
@@ -1664,7 +1700,7 @@ impl Drop for Frame {
         unsafe {
             // Retire timers, drag state and borrowed pane handles before
             // releasing COM objects, which may dispatch nested messages.
-            KillTimer(self.hwnd, transitions::TIMER);
+            self.host.clock.shutdown();
             clear_tab_drop_marker(self.hwnd);
             self.host.preview.cancel(self.hwnd);
             self.host.dismiss_notice();
@@ -2378,7 +2414,11 @@ unsafe fn tab_drop_target(
     if ClientToScreen(hwnd, &mut p) == 0 {
         return None;
     }
-    let hit = WindowFromPoint(p);
+    let hit = if src.group_motion.flying() {
+        group_motion::window_beneath_drag(hwnd, p)
+    } else {
+        WindowFromPoint(p)
+    };
     let dest = GetAncestor(hit, GA_ROOT);
     let Some(target) = host(dest) else {
         // An owned Astra popup can cover a strip but is not a tear-off target.
@@ -2527,6 +2567,7 @@ unsafe fn tab_drag_feedback(hwnd: HWND, src: &Host, view: &Snapshot, id: u64, p:
     if GetCapture() != hwnd {
         return;
     }
+    let Some(press) = src.press.get() else { return };
     if let Some(TabDropTarget::Split { on_left }) = &target {
         split_hint::show(hwnd, &view.layout, view.geometry.2, *on_left);
     } else {
@@ -2535,12 +2576,17 @@ unsafe fn tab_drag_feedback(hwnd: HWND, src: &Host, view: &Snapshot, id: u64, p:
     if matches!(target, Some(TabDropTarget::Detach)) {
         let mut screen = p;
         if ClientToScreen(hwnd, &mut screen) != 0 && src.group_motion.request() {
-            queue(Msg::TearOff(view.window.id, id, screen.x, screen.y, true));
+            queue(Msg::TearOff(
+                view.window.id,
+                id,
+                screen.x,
+                screen.y,
+                true,
+                press.grip,
+            ));
         }
     }
-    if let (Some(TabDropTarget::Window(dest, target, Some(at))), Some(press)) =
-        (&target, src.press.get())
-    {
+    if let Some(TabDropTarget::Window(dest, target, Some(at))) = &target {
         if *dest == hwnd {
             src.drag_motion.update(
                 hwnd,
@@ -2571,6 +2617,7 @@ unsafe fn tab_drag_feedback(hwnd: HWND, src: &Host, view: &Snapshot, id: u64, p:
                     slot.map(|v| v.0),
                     screen.x,
                     screen.y,
+                    press.grip,
                 ));
             }
             bounds.map(|rect| TabDropMarker {
@@ -2595,11 +2642,14 @@ unsafe fn drop_tab(
     hwnd: HWND,
     src: &Host,
     view: &Snapshot,
-    id: u64,
+    press: Press,
     p: POINT,
     intent: Option<u64>,
     label: Option<(u64, usize)>,
 ) {
+    let Action::Select(id) = press.action else {
+        return;
+    };
     let wid = view.window.id;
     match tab_drop_target(hwnd, src, view, Some(id), p) {
         Some(TabDropTarget::Split { on_left }) => queue(Msg::SplitDrop {
@@ -2611,7 +2661,7 @@ unsafe fn drop_tab(
         Some(TabDropTarget::Detach) => {
             let mut screen = p;
             if ClientToScreen(hwnd, &mut screen) != 0 {
-                queue(Msg::TearOff(wid, id, screen.x, screen.y, false));
+                queue(Msg::TearOff(wid, id, screen.x, screen.y, false, press.grip));
             }
         }
         Some(TabDropTarget::Window(dest, target, strip_pos)) => {
@@ -2656,9 +2706,17 @@ unsafe fn drop_tab(
     }
 }
 
+fn same_control(a: Action, b: Action) -> bool {
+    a == b
+        || matches!(
+            (a, b),
+            (Action::Reload, Action::Stop) | (Action::Stop, Action::Reload)
+        )
+}
+
 unsafe fn redraw_action(hwnd: HWND, layout: &ui::Layout, action: Action) {
     for &(mut rect, a) in &layout.hits {
-        if a == action
+        if same_control(a, action)
             || matches!((a, action),
             (Action::Select(id), Action::Close(other)) if id == other)
         {
@@ -2890,11 +2948,28 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             caption::release(hwnd, &state, layout, hit);
         }
         WM_TIMER if wp == preview::HOVER_TIMER => state.preview.show(hwnd, &state, &view),
-        WM_TIMER if wp == transitions::TIMER => state.transitions.tick(hwnd, layout),
-        WM_TIMER if wp == group_motion::GAP_TIMER => state.group_motion.tick_gap(hwnd, &view),
-        WM_TIMER if wp == group_motion::TIMER => state.group_motion.tick(hwnd, &view),
+        _ if msg == pacing::MESSAGE || (msg == WM_TIMER && wp == pacing::FALLBACK_TIMER) => {
+            let advance = |source| match source {
+                transitions::TIMER => state.transitions.tick(hwnd, layout),
+                group_motion::GAP_TIMER => state.group_motion.tick_gap(hwnd, &view),
+                group_motion::TIMER => state.group_motion.tick(hwnd, &view),
+                drag_motion::TIMER => state.drag_motion.tick(hwnd),
+                _ => {}
+            };
+            let scheduled = if msg == pacing::MESSAGE {
+                state.clock.tick(hwnd, wp, advance)
+            } else {
+                state.clock.fallback_tick(hwnd, advance)
+            };
+            if !scheduled {
+                state.transitions.clear(hwnd, layout);
+                state.drag_motion.clear(hwnd);
+                state.group_motion.clear_drag(hwnd, &view);
+                InvalidateRect(hwnd, null(), 0);
+            }
+            return 0;
+        }
         WM_TIMER if wp == drag_motion::PEEK_TIMER => state.drag_motion.peek_timer(hwnd, wid),
-        WM_TIMER if wp == drag_motion::TIMER => state.drag_motion.tick(hwnd),
         WM_TIMER if wp == resize::TIMER => {
             // Let the resize loop reuse its layout unless another callback holds it.
             drop(interim);
@@ -2928,9 +3003,16 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             let focused = GetFocus() == state.edit;
             let now = state.transitions.time();
             let animation = if interim.is_none() {
-                state
-                    .group_motion
-                    .frame(&view, state.drag_motion.held_tab())
+                let held = state.drag_motion.held_tab();
+                state.group_motion.frame(&view, held).or_else(|| {
+                    if held.is_some() {
+                        return None;
+                    }
+                    state
+                        .transitions
+                        .tab_frame(&view, now)
+                        .map(|l| (Rc::new(l), view.window.clone()))
+                })
             } else {
                 None
             };
@@ -2946,15 +3028,22 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 &view.site_muted_tabs,
                 hover,
                 |action| {
-                    state
-                        .transitions
-                        .hover_level(action, hover == Some(action), now)
+                    state.transitions.hover_level(
+                        action,
+                        hover.is_some_and(|a| same_control(a, action)),
+                        now,
+                    )
                 },
                 state.private,
                 state.backdrop_height.get(),
                 focused,
                 state.transitions.focus_level(focused, now),
                 state.caption_hover.get(),
+                |code| {
+                    state
+                        .transitions
+                        .caption_level(code, state.caption_hover.get() == code, now)
+                },
                 state.caption_pressed.get(),
                 state
                     .keyboard
@@ -3035,6 +3124,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             state.strip.release();
             crate::metrics::adapter::display_changed();
             state.resize.display_changed();
+            state.clock.display_changed();
             state.resize.request(wid, true);
             return 1;
         }
@@ -3042,6 +3132,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             state.strip.release();
             crate::metrics::adapter::display_changed();
             state.resize.display_changed();
+            state.clock.display_changed();
             state.transitions.invalidate_preferences(hwnd, layout);
             if let Some(bounds) = fullscreen_monitor_bounds(hwnd, None) {
                 let mut current = RECT::default();
@@ -3063,6 +3154,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 state.strip.release();
                 crate::metrics::adapter::display_changed();
                 state.resize.display_changed();
+                state.clock.display_changed();
                 state.resize.request(wid, true);
             }
             state.transitions.invalidate_preferences(hwnd, layout);
@@ -3085,7 +3177,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             match state.press.get() {
                 Some(
                     mut press @ Press {
-                        action: Action::ToggleGroup(gid),
+                        action: Action::ToggleGroup(_),
                         start,
                         ..
                     },
@@ -3095,19 +3187,12 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 {
                     // Window moves synthesize cursor updates even without a button.
                     if GetCapture() == hwnd && wp & 1 != 0 {
+                        state.transitions.cancel_tabs(hwnd, layout);
                         press.dragging = true;
                         state.press.set(Some(press));
                         state.preview.cancel(hwnd);
                         hover(hwnd, &state, &view, None);
-                        group_motion::drag(
-                            hwnd,
-                            &state,
-                            &view,
-                            Action::ToggleGroup(gid),
-                            start,
-                            p,
-                            false,
-                        );
+                        group_motion::drag(hwnd, &state, &view, press, p, false);
                     }
                 }
                 Some(
@@ -3128,6 +3213,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                         return 0;
                     }
                     if !press.dragging {
+                        state.transitions.cancel_tabs(hwnd, layout);
                         press.dragging = true;
                         state.press.set(Some(press));
                         state.preview.cancel(hwnd);
@@ -3136,7 +3222,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     if GetCapture() == hwnd && wp & 1 != 0 {
                         hover(hwnd, &state, &view, None);
                         if state.group_motion.flying() {
-                            group_motion::drag(hwnd, &state, &view, press.action, start, p, false);
+                            group_motion::drag(hwnd, &state, &view, press, p, false);
                         } else {
                             tab_drag_feedback(hwnd, &state, &view, id, p);
                         }
@@ -3174,6 +3260,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 state.press.set(Some(Press {
                     action,
                     start: p,
+                    grip: DragGrip::capture(layout, dpi, action, p),
                     dragging: false,
                 }));
                 SetCapture(hwnd);
@@ -3193,10 +3280,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 && GetCapture() == hwnd
                 && (live || matches!(press.action, Action::ToggleGroup(_)))
             {
-                group_motion::drag(hwnd, &state, &view, press.action, press.start, p, true);
+                group_motion::drag(hwnd, &state, &view, press, p, true);
             }
             let label = match press.action {
-                Action::Select(id) if press.dragging => state.drag_motion.label_slot(&view, id, p),
+                Action::Select(id) if press.dragging => state.drag_motion.drop_slot(&view, id, p),
                 _ => None,
             };
             let intent = match press.action {
@@ -3213,11 +3300,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 ReleaseCapture();
             }
             if press.dragging {
-                if let Action::Select(id) = press.action {
+                if matches!(press.action, Action::Select(_)) {
                     if live {
                         return 0;
                     }
-                    drop_tab(hwnd, &state, &view, id, p, intent, label);
+                    drop_tab(hwnd, &state, &view, press, p, intent, label);
                 }
             } else if layout.hit(p.x, p.y) == Some(press.action) {
                 queue(Msg::Act(wid, press.action));
@@ -3228,8 +3315,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             state.press.set(None);
             state.middle_press.set(None);
             clear_tab_drop_marker(hwnd);
-            state.caption_pressed.set(0);
-            caption::highlight(hwnd, &state, layout, 0);
+            caption::cancel(hwnd, &state, layout);
             return DefWindowProcW(hwnd, msg, wp, lp);
         }
         WM_CONTEXTMENU if wp as HWND == hwnd => {

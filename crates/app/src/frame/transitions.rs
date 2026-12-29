@@ -1,14 +1,16 @@
-use super::{motion, redraw_action, Action, Cell, InvalidateRect, KillTimer, SetTimer, HWND};
-use std::time::{Duration, Instant};
-use windows_sys::Win32::{
-    Graphics::Gdi::{MonitorFromWindow, HMONITOR, MONITOR_DEFAULTTONEAREST},
-    UI::WindowsAndMessaging::USER_TIMER_MINIMUM,
+#[cfg(test)]
+use super::KillTimer;
+use super::{
+    motion, redraw_action, Action, Cell, InvalidateRect, Rc, RefCell, Snapshot, TabPosition, HWND,
+    RECT,
 };
+use model::Tab;
+use std::time::{Duration, Instant};
 
 pub(super) const TIMER: usize = 0xA518;
 const FULL_DURATION: Duration = Duration::from_millis(100);
 const FULL_LEVEL: u32 = 100;
-const DEFAULT_INTERVAL_MS: u32 = 17;
+const TAB_DURATION: Duration = Duration::from_millis(170);
 
 #[derive(Clone, Copy)]
 struct Fade {
@@ -37,16 +39,100 @@ impl Fade {
     }
 }
 
+enum TabChange {
+    Open(u64),
+    Close(Rc<Tab>),
+}
+
+struct TabSlide {
+    from: Rc<ui::Layout>,
+    change: TabChange,
+    damage: RECT,
+    started: Instant,
+}
+
+impl TabSlide {
+    fn frame(&self, layout: &ui::Layout, now: Instant) -> Option<ui::Layout> {
+        let elapsed = now.saturating_duration_since(self.started);
+        if elapsed >= TAB_DURATION {
+            return None;
+        }
+        let t = elapsed.as_secs_f32() / TAB_DURATION.as_secs_f32();
+        let eased = t * t * (3. - 2. * t);
+        match &self.change {
+            TabChange::Open(id) => layout.tab_opening(&self.from, *id, eased),
+            TabChange::Close(tab) => layout.tab_closing(&self.from, tab, eased),
+        }
+    }
+}
+
+fn inserted_tab(shorter: &[TabPosition], longer: &[TabPosition]) -> Option<u64> {
+    if longer.len().checked_sub(shorter.len()) != Some(1) {
+        return None;
+    }
+    let index = shorter
+        .iter()
+        .zip(longer)
+        .position(|(a, b)| a != b)
+        .unwrap_or(shorter.len());
+    let inserted = &longer[index];
+    (inserted.in_workspace && shorter[index..] == longer[index + 1..]).then_some(inserted.id)
+}
+
+fn tab_change(prev: &Snapshot, next: &Snapshot) -> Option<TabChange> {
+    if let Some(id) = inserted_tab(&prev.tab_order, &next.tab_order) {
+        return next.layout.has_strip_tab(id).then_some(TabChange::Open(id));
+    }
+    let id = inserted_tab(&next.tab_order, &prev.tab_order)?;
+    if !prev.layout.has_strip_tab(id) {
+        return None;
+    }
+    let tab = prev.window.tabs.iter().find(|tab| tab.id == id)?;
+    // Keep a bounded record for the departing tab's chrome cues.
+    let ghost = Tab {
+        id,
+        title: tab.title.chars().take(256).collect(),
+        url: tab.url.chars().take(256).collect(),
+        pinned: tab.pinned,
+        muted: tab.muted || prev.site_muted_tabs.contains(&id),
+        group: tab.group,
+        loading: tab.loading,
+        audio: tab.audio,
+        sleeping: tab.sleeping,
+        discarded: tab.discarded,
+        failed: tab.failed,
+        ..Tab::default()
+    };
+    Some(TabChange::Close(Rc::new(ghost)))
+}
+
 #[derive(Default)]
 pub(super) struct Transitions {
     // Keep a small number of outgoing highlights when the pointer crosses
     // several controls before their fades complete.
-    hover: Cell<[Option<(Action, Fade)>; 4]>,
+    hover: Cell<[Option<(HoverTarget, Fade)>; 4]>,
     focus: Cell<Option<Fade>>,
     selected: Cell<Option<(u64, u64, Instant)>>,
+    tabs: RefCell<Option<TabSlide>>,
     enabled: Cell<Option<bool>>,
-    cadence: Cell<Option<(HMONITOR, u32)>>,
     running: Cell<bool>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HoverTarget {
+    Chrome(Action),
+    Caption(u32),
+}
+
+impl HoverTarget {
+    fn chrome(action: Action) -> Self {
+        // Reload and Stop are two states of the same toolbar button.
+        Self::Chrome(if action == Action::Stop {
+            Action::Reload
+        } else {
+            action
+        })
+    }
 }
 
 fn level(on: bool) -> u32 {
@@ -57,7 +143,7 @@ fn level(on: bool) -> u32 {
     }
 }
 
-fn hover_slot(entries: &[Option<(Action, Fade)>], action: Action, now: Instant) -> usize {
+fn hover_slot(entries: &[Option<(HoverTarget, Fade)>], action: HoverTarget, now: Instant) -> usize {
     entries
         .iter()
         .position(|entry| entry.is_some_and(|(target, _)| target == action))
@@ -84,27 +170,86 @@ impl Transitions {
         })
     }
 
-    unsafe fn interval_ms(&self, hwnd: HWND) -> u32 {
-        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-        if let Some((_, interval)) = self.cadence.get().filter(|(cached, _)| *cached == monitor) {
-            return interval;
-        }
-        let interval = if let Some(hz) = motion::display_frequency(monitor) {
-            // WM_TIMER provides a pacing hint. Its 10 ms floor still permits
-            // more animation updates on fast displays without a global timer change.
-            ((1_000 + hz / 2) / hz).clamp(USER_TIMER_MINIMUM, DEFAULT_INTERVAL_MS)
-        } else {
-            DEFAULT_INTERVAL_MS
-        };
-        self.cadence.set(Some((monitor, interval)));
-        interval
-    }
-
     pub(super) fn time(&self) -> Option<Instant> {
         self.running.get().then(Instant::now)
     }
 
+    pub(super) fn tab_frame(&self, view: &Snapshot, now: Option<Instant>) -> Option<ui::Layout> {
+        self.tabs.borrow().as_ref()?.frame(&view.layout, now?)
+    }
+
+    pub(super) unsafe fn tabs_changed(
+        &self,
+        hwnd: HWND,
+        prev: &Snapshot,
+        next: &Snapshot,
+        allow: bool,
+    ) {
+        if !allow
+            || next.geometry.3
+            || prev.geometry != next.geometry
+            || prev.window.workspace != next.window.workspace
+            || !Rc::ptr_eq(&prev.settings, &next.settings)
+            || prev.layout.content.left != next.layout.content.left
+        {
+            self.cancel_tabs(hwnd, &next.layout);
+            return;
+        }
+        if Rc::ptr_eq(&prev.tab_order, &next.tab_order)
+            && prev.window.groups == next.window.groups
+            && prev.layout.same_strip_slots(&next.layout)
+        {
+            return;
+        }
+        let Some(change) = tab_change(prev, next).filter(|_| self.enabled()) else {
+            self.cancel_tabs(hwnd, &next.layout);
+            return;
+        };
+        let now = Instant::now();
+        let from = self
+            .tabs
+            .take()
+            .and_then(|prior| prior.frame(&prev.layout, now))
+            .map_or_else(
+                || prev.layout.clone(),
+                |mut layout| {
+                    layout.forget_tab_lifecycle_paint();
+                    Rc::new(layout)
+                },
+            );
+        let closing_selected =
+            matches!(&change, TabChange::Close(tab) if tab.id == prev.window.active);
+        let damage = next.layout.tab_strip_damage(next.geometry.2);
+        self.tabs.replace(Some(TabSlide {
+            from,
+            change,
+            damage,
+            started: now,
+        }));
+        if closing_selected && !next.settings.vertical {
+            self.switched(hwnd, &next.layout, prev.window.active, next.window.active);
+        } else {
+            self.schedule(hwnd, &next.layout);
+        }
+        InvalidateRect(hwnd, &damage, 0);
+    }
+
+    pub(super) unsafe fn cancel_tabs(&self, hwnd: HWND, layout: &ui::Layout) {
+        if let Some(slide) = self.tabs.take() {
+            InvalidateRect(hwnd, &slide.damage, 0);
+            self.schedule(hwnd, layout);
+        }
+    }
+
     pub(super) fn hover_level(&self, action: Action, hot: bool, now: Option<Instant>) -> u32 {
+        self.target_level(HoverTarget::chrome(action), hot, now)
+    }
+
+    pub(super) fn caption_level(&self, code: u32, hot: bool, now: Option<Instant>) -> u32 {
+        self.target_level(HoverTarget::Caption(code), hot, now)
+    }
+
+    fn target_level(&self, action: HoverTarget, hot: bool, now: Option<Instant>) -> u32 {
         now.and_then(|now| {
             self.hover
                 .get()
@@ -141,8 +286,49 @@ impl Transitions {
         old: Option<Action>,
         next: Option<Action>,
     ) {
+        self.target_changed(
+            hwnd,
+            layout,
+            old.map(HoverTarget::chrome),
+            next.map(HoverTarget::chrome),
+        );
+    }
+
+    pub(super) unsafe fn caption_changed(
+        &self,
+        hwnd: HWND,
+        layout: &ui::Layout,
+        old: u32,
+        next: u32,
+    ) {
+        let button = |code| (code != 0).then_some(HoverTarget::Caption(code));
+        self.target_changed(hwnd, layout, button(old), button(next));
+    }
+
+    pub(super) unsafe fn clear_caption_hover(&self, hwnd: HWND, layout: &ui::Layout) {
+        let mut entries = self.hover.get();
+        for entry in &mut entries {
+            if let Some((target @ HoverTarget::Caption(_), _)) = *entry {
+                self.redraw_hover(hwnd, layout, target);
+                *entry = None;
+            }
+        }
+        self.hover.set(entries);
+        self.schedule(hwnd, layout);
+    }
+
+    unsafe fn target_changed(
+        &self,
+        hwnd: HWND,
+        layout: &ui::Layout,
+        old: Option<HoverTarget>,
+        next: Option<HoverTarget>,
+    ) {
         if !self.enabled() {
             self.clear(hwnd, layout);
+            return;
+        }
+        if old == next {
             return;
         }
         let now = Instant::now();
@@ -202,22 +388,30 @@ impl Transitions {
         }
     }
 
-    unsafe fn redraw_hover(&self, hwnd: HWND, layout: &ui::Layout, action: Action) {
-        redraw_action(hwnd, layout, action);
+    unsafe fn redraw_hover(&self, hwnd: HWND, layout: &ui::Layout, action: HoverTarget) {
+        match action {
+            HoverTarget::Chrome(action) => redraw_action(hwnd, layout, action),
+            HoverTarget::Caption(code) => {
+                if let Some((bounds, _)) = layout.controls.iter().find(|(_, hit)| *hit == code) {
+                    InvalidateRect(hwnd, bounds, 0);
+                }
+            }
+        }
     }
 
     unsafe fn schedule(&self, hwnd: HWND, layout: &ui::Layout) {
         let active = self.selected.get().is_some()
             || self.hover.get().iter().any(Option::is_some)
-            || self.focus.get().is_some();
+            || self.focus.get().is_some()
+            || self.tabs.borrow().is_some();
         if active && !self.running.get() {
-            if SetTimer(hwnd, TIMER, self.interval_ms(hwnd), None) != 0 {
+            if super::start_animation(hwnd, TIMER) {
                 self.running.set(true);
             } else {
                 self.clear(hwnd, layout);
             }
         } else if !active && self.running.replace(false) {
-            KillTimer(hwnd, TIMER);
+            super::stop_animation(hwnd, TIMER);
         }
     }
 
@@ -253,10 +447,25 @@ impl Transitions {
                 self.focus.set(None);
             }
         }
+        let tab_step = self.tabs.borrow().as_ref().map(|slide| {
+            (
+                slide.damage,
+                now.saturating_duration_since(slide.started) >= TAB_DURATION,
+            )
+        });
+        if let Some((damage, done)) = tab_step {
+            InvalidateRect(hwnd, &damage, 0);
+            if done {
+                self.tabs.take();
+            }
+        }
         self.schedule(hwnd, layout);
     }
 
     pub(super) unsafe fn clear(&self, hwnd: HWND, layout: &ui::Layout) {
+        if let Some(slide) = self.tabs.take() {
+            InvalidateRect(hwnd, &slide.damage, 0);
+        }
         if let Some((old, new, _)) = self.selected.take() {
             for id in [old, new] {
                 redraw_action(hwnd, layout, Action::Select(id));
@@ -269,13 +478,12 @@ impl Transitions {
             Self::redraw_address(hwnd, layout);
         }
         if self.running.replace(false) {
-            KillTimer(hwnd, TIMER);
+            super::stop_animation(hwnd, TIMER);
         }
     }
 
     pub(super) unsafe fn invalidate_preferences(&self, hwnd: HWND, layout: &ui::Layout) {
         self.enabled.set(None);
-        self.cadence.set(None);
         self.clear(hwnd, layout);
     }
 }
@@ -297,7 +505,7 @@ mod tests {
         let after = Duration::from_millis;
         let leaving = |action, offset, from| {
             Some((
-                action,
+                HoverTarget::chrome(action),
                 Fade {
                     started: start + after(offset),
                     from,
@@ -313,15 +521,17 @@ mod tests {
         ];
         let now = start + after(35);
 
-        assert_eq!(hover_slot(&entries, Action::Back, now), 0);
-        assert_eq!(hover_slot(&entries, Action::Downloads, now), 3);
+        let back = HoverTarget::chrome(Action::Back);
+        let downloads = HoverTarget::chrome(Action::Downloads);
+        assert_eq!(hover_slot(&entries, back, now), 0);
+        assert_eq!(hover_slot(&entries, downloads, now), 3);
 
         // A newer, already invisible highlight is safe to replace even
         // before WM_TIMER gets a chance to remove it.
         entries[2] = leaving(Action::Home, 25, 9);
-        assert_eq!(hover_slot(&entries, Action::Downloads, now), 2);
+        assert_eq!(hover_slot(&entries, downloads, now), 2);
         entries[1] = None;
-        assert_eq!(hover_slot(&entries, Action::Downloads, now), 1);
+        assert_eq!(hover_slot(&entries, downloads, now), 1);
     }
 
     #[test]
@@ -430,6 +640,8 @@ mod tests {
 
     #[test]
     fn hover_and_focus_disarm_the_native_timer_after_settling_or_clearing() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::HTMAXBUTTON;
+
         struct TimerWindow(HWND);
 
         impl Drop for TimerWindow {
@@ -466,22 +678,38 @@ mod tests {
         let layout = ui::Layout::default();
         transitions.enabled.set(Some(true));
         unsafe {
-            transitions.hover_changed(window.0, &layout, None, Some(Action::Back));
+            transitions.hover_changed(window.0, &layout, None, Some(Action::Reload));
+            transitions.caption_changed(window.0, &layout, 0, HTMAXBUTTON);
             transitions.focus_changed(window.0, &layout, true);
         }
         assert!(transitions.time().is_some());
 
-        let (_, hover) = transitions
-            .hover
-            .get()
-            .into_iter()
-            .flatten()
-            .next()
-            .unwrap();
+        let fade = |target| {
+            transitions
+                .hover
+                .get()
+                .into_iter()
+                .flatten()
+                .find_map(|(action, fade)| (action == target).then_some(fade))
+                .unwrap()
+        };
+        let reload = fade(HoverTarget::chrome(Action::Reload));
+        let caption = fade(HoverTarget::Caption(HTMAXBUTTON));
         let focus = transitions.focus.get().unwrap();
         let intermediate = Duration::from_millis(40);
+        unsafe {
+            transitions.hover_changed(window.0, &layout, Some(Action::Reload), Some(Action::Stop));
+        }
         assert_eq!(
-            transitions.hover_level(Action::Back, true, Some(hover.started + intermediate)),
+            fade(HoverTarget::chrome(Action::Stop)).started,
+            reload.started
+        );
+        assert_eq!(
+            transitions.hover_level(Action::Stop, true, Some(reload.started + intermediate)),
+            40
+        );
+        assert_eq!(
+            transitions.caption_level(HTMAXBUTTON, true, Some(caption.started + intermediate)),
             40
         );
         assert_eq!(
@@ -501,7 +729,11 @@ mod tests {
             }
         }
         assert_eq!(
-            transitions.hover_level(Action::Back, true, transitions.time()),
+            transitions.hover_level(Action::Stop, true, transitions.time()),
+            FULL_LEVEL
+        );
+        assert_eq!(
+            transitions.caption_level(HTMAXBUTTON, true, transitions.time()),
             FULL_LEVEL
         );
         assert_eq!(
@@ -511,14 +743,19 @@ mod tests {
         assert_eq!(unsafe { KillTimer(window.0, TIMER) }, 0);
 
         unsafe {
-            transitions.hover_changed(window.0, &layout, Some(Action::Back), None);
+            transitions.hover_changed(window.0, &layout, Some(Action::Stop), None);
+            transitions.caption_changed(window.0, &layout, HTMAXBUTTON, 0);
             transitions.focus_changed(window.0, &layout, false);
         }
         assert!(transitions.time().is_some());
         unsafe { transitions.clear(window.0, &layout) };
         assert!(transitions.time().is_none());
         assert_eq!(
-            transitions.hover_level(Action::Back, false, transitions.time()),
+            transitions.hover_level(Action::Stop, false, transitions.time()),
+            0
+        );
+        assert_eq!(
+            transitions.caption_level(HTMAXBUTTON, false, transitions.time()),
             0
         );
         assert_eq!(transitions.focus_level(false, transitions.time()), 0);

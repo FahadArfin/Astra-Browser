@@ -9,14 +9,14 @@ fn shift(r: &mut RECT, vertical: bool, delta: i32) {
         r.right += delta;
     }
 }
-fn axis(r: RECT, vertical: bool) -> (i32, i32) {
+pub(super) fn axis(r: RECT, vertical: bool) -> (i32, i32) {
     if vertical {
         (r.top, r.bottom)
     } else {
         (r.left, r.right)
     }
 }
-fn blend(a: RECT, b: RECT, t: f32) -> RECT {
+pub(super) fn blend(a: RECT, b: RECT, t: f32) -> RECT {
     let mix = |x: i32, y: i32| x + ((y - x) as f32 * t).round() as i32;
     rect(
         mix(a.left, b.left),

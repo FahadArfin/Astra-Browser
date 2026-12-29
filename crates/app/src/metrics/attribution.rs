@@ -1,6 +1,6 @@
 //! Associate active WebView2 frames with renderer working sets. These are
 //! process measurements, including renderer overhead. Never divide shared RAM.
-use super::Row;
+use super::{processes, Process, Row};
 use std::{
     cell::Cell,
     collections::{hash_map::Entry, BTreeMap, HashMap},
@@ -77,6 +77,84 @@ struct Counter {
 
 type Counters = HashMap<u32, Counter>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PreviewMemory {
+    WorkingSet(u64),
+    Shared,
+    Unavailable,
+}
+
+pub(crate) struct PreviewReading {
+    before: HashMap<u32, u64>,
+    result: Cell<Option<PreviewMemory>>,
+}
+
+impl PreviewReading {
+    pub(crate) fn take(&self) -> Option<PreviewMemory> {
+        self.result.take()
+    }
+}
+
+/// Start one read for an open card. Drop its result slot when the card closes.
+/// No periodic process sampler, source URLs or frame placements are needed.
+pub(crate) fn preview_memory(
+    env: &ICoreWebView2Environment,
+    frame: u32,
+) -> Option<Rc<PreviewReading>> {
+    let runtime = env.cast::<ICoreWebView2Environment13>().ok()?;
+    let before: HashMap<_, _> = processes(Some(env))
+        .into_iter()
+        .filter(|(_, listing)| listing.description.0 == "Renderer")
+        .filter_map(|(pid, listing)| Some((pid, listing.open(pid)?.times()?.start)))
+        .collect();
+    if before.is_empty() {
+        return None;
+    }
+    let reading = Rc::new(PreviewReading {
+        before,
+        result: Cell::new(None),
+    });
+    let weak = Rc::downgrade(&reading);
+    let at = Instant::now();
+    let handler =
+        GetProcessExtendedInfosCompletedHandler::create(Box::new(move |status, infos| {
+            if let Some(reading) = weak.upgrade() {
+                let memory = (|| {
+                    if at.elapsed() > Duration::from_secs(4) {
+                        return None;
+                    }
+                    let mut summary = summarize(collect(status.ok().and(infos)?, false)?, false)?;
+                    let usage = summary.remove(&frame)?;
+                    let after = usage
+                        .pids
+                        .iter()
+                        .filter_map(|&pid| {
+                            let process = Process::open(pid)?;
+                            let start = process.times()?.start;
+                            let bytes = process
+                                .counters()
+                                .map(|sample| sample.WorkingSetSize as u64);
+                            Some((pid, Counter { start, bytes }))
+                        })
+                        .collect::<Counters>();
+                    let bytes =
+                        working_set(&usage, |pid| reading.before.get(&pid).copied(), &after)?;
+                    Some(if usage.shared {
+                        PreviewMemory::Shared
+                    } else {
+                        bytes.map_or(PreviewMemory::Unavailable, PreviewMemory::WorkingSet)
+                    })
+                })();
+                reading
+                    .result
+                    .set(Some(memory.unwrap_or(PreviewMemory::Unavailable)));
+            }
+            Ok(())
+        }));
+    unsafe { runtime.GetProcessExtendedInfos(&handler).ok()? };
+    Some(reading)
+}
+
 impl Sampler {
     /// Call after ProcessSampler::rows on the UI apartment. Consume one snapshot
     /// per refresh and start the next without pumping a nested message loop.
@@ -122,7 +200,11 @@ impl Sampler {
                     // Discard the full frame graph before returning to the
                     // message loop. Only root counts and unique PIDs need to
                     // survive until the next process sample.
-                    let summary = status.ok().and(infos).and_then(collect).and_then(summarize);
+                    let summary = status
+                        .ok()
+                        .and(infos)
+                        .and_then(|infos| collect(infos, true))
+                        .and_then(|frames| summarize(frames, true));
                     result.set(Some(summary.unwrap_or_default()));
                 }
                 Ok(())
@@ -288,7 +370,10 @@ fn info_id(info: &ICoreWebView2FrameInfo2) -> Option<u32> {
     (id != 0).then_some(id)
 }
 
-fn collect(infos: ICoreWebView2ProcessExtendedInfoCollection) -> Option<Frames> {
+fn collect(
+    infos: ICoreWebView2ProcessExtendedInfoCollection,
+    inspect_origins: bool,
+) -> Option<Frames> {
     let mut frames = Frames::new();
     let mut sites = HashMap::new();
     // Pages control frame counts. Reject partial snapshots on any error or
@@ -334,7 +419,7 @@ fn collect(infos: ICoreWebView2ProcessExtendedInfoCollection) -> Option<Frames> 
                         // the parent from this snapshot even when its renderer
                         // appears later. Standalone tabs need no URL reads.
                         for (key, source) in [(parent_id, &parent), (id, &info)] {
-                            if sites.len() < 1024 {
+                            if inspect_origins && sites.len() < 1024 {
                                 sites.entry(key).or_insert_with(|| Site::from_frame(source));
                             }
                         }
@@ -369,7 +454,7 @@ fn collect(infos: ICoreWebView2ProcessExtendedInfoCollection) -> Option<Frames> 
     Some(frames)
 }
 
-fn summarize(frames: Frames) -> Option<Summary> {
+fn summarize(frames: Frames, inspect_placements: bool) -> Option<Summary> {
     // Resolve cross-process children by ID. Count every root, including
     // WebViews absent from the dialog, when determining whether a PID is shared.
     // Keep the counts on each distinct (PID, root) pair. The PID order also
@@ -378,7 +463,7 @@ fn summarize(frames: Frames) -> Option<Summary> {
     for (&id, frame) in &frames {
         let (root, _) = frame.resolve(id, &frames, 128)?;
         let placement = owners.entry((frame.pid, root)).or_default();
-        if let Some(parent) = frame.parent {
+        if let Some(parent) = frame.parent.filter(|_| inspect_placements) {
             match frame.cross_site {
                 Some(true) if frames.get(&parent.get())?.pid != frame.pid => {
                     placement.separate += 1;
@@ -416,30 +501,40 @@ fn summarize(frames: Frames) -> Option<Summary> {
 
 fn account(mut summary: Summary, before: &Counters, after: &Counters) -> Summary {
     summary.retain(|_, usage| {
-        let mut total = (!usage.shared).then_some(0u64);
-        for pid in &usage.pids {
-            // Verify every PID even when shared or unreadable. A recycled
-            // child invalidates both the RAM and the placement observations.
-            let Some(sample) = after.get(pid) else {
-                return false;
-            };
-            if before
-                .get(pid)
-                .is_none_or(|prior| prior.start != sample.start)
-            {
-                return false;
-            }
-            total = total.and_then(|sum| sum.checked_add(sample.bytes?));
-        }
+        let Some(total) = working_set(
+            usage,
+            |pid| before.get(&pid).map(|prior| prior.start),
+            after,
+        ) else {
+            return false;
+        };
         usage.working_set_bytes = total;
         true
     });
     summary
 }
 
+fn working_set(
+    usage: &Usage,
+    before: impl Fn(u32) -> Option<u64>,
+    after: &Counters,
+) -> Option<Option<u64>> {
+    let mut total = (!usage.shared).then_some(0u64);
+    for &pid in &usage.pids {
+        // Verify every PID even when shared or unreadable. A recycled child
+        // invalidates both the RAM and the placement observations.
+        let sample = after.get(&pid)?;
+        if before(pid) != Some(sample.start) {
+            return None;
+        }
+        total = total.and_then(|sum| sum.checked_add(sample.bytes?));
+    }
+    Some(total)
+}
+
 #[cfg(test)]
 fn attribute(frames: &Frames, before: &Counters, after: &Counters) -> Option<Summary> {
-    Some(account(summarize(frames.clone())?, before, after))
+    Some(account(summarize(frames.clone(), true)?, before, after))
 }
 
 #[cfg(test)]

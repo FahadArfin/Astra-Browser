@@ -11,10 +11,10 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import sys
-import tempfile
 import time
 from unittest.mock import patch
 
+from wizard import disposable_workspace
 from keyboard_nav import GuiThreadInfo, VK_ESCAPE
 from smoke import (
     VK_CONTROL,
@@ -230,7 +230,7 @@ def main():
     failure = None
     try:
         with (
-            tempfile.TemporaryDirectory(prefix="astra-suggestions-") as profile,
+            disposable_workspace() as profile,
             loopback_fixture() as server,
         ):
             profile = Path(profile).resolve()

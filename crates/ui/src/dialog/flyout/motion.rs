@@ -2,13 +2,12 @@
 use std::{cell::Cell, time::Instant};
 use windows_sys::Win32::{Foundation::HWND, UI::WindowsAndMessaging::*};
 
+use crate::popup_motion::{ease, progress, DISMISS, REVEAL, TICK_MS};
+
 pub(super) const TIMER: usize = 0x4173;
-const REVEAL_MS: f32 = 185.0;
-const DISMISS_MS: f32 = 110.0;
+
 fn opacity(from: u8, to: u8, t: f32) -> u8 {
-    let t = t.clamp(0.0, 1.0);
-    let eased = t * t * (3.0 - 2.0 * t);
-    (f32::from(from) + (f32::from(to) - f32::from(from)) * eased).round() as u8
+    (f32::from(from) + (f32::from(to) - f32::from(from)) * ease(t)).round() as u8
 }
 
 #[derive(Clone, Copy)]
@@ -18,10 +17,18 @@ struct Flight {
     closing: bool,
 }
 
+#[derive(Clone, Copy)]
+struct Slide {
+    left: i32,
+    top: i32,
+    travel: i32,
+    offset: i32,
+}
+
 pub(super) struct Motion {
     enabled: Cell<bool>,
     slide: bool,
-    origin: Cell<Option<(i32, i32, i32)>>,
+    origin: Cell<Option<Slide>>,
     flight: Cell<Option<Flight>>,
     alpha: Cell<u8>,
 }
@@ -54,80 +61,90 @@ impl Motion {
     }
 
     unsafe fn translate(&self, hwnd: HWND, alpha: u8) {
-        if let Some((x, y, travel)) = self.origin.get() {
-            let shift = (travel * (255 - alpha as i32) + 127) / 255;
-            SetWindowPos(
-                hwnd,
-                std::ptr::null_mut(),
-                x,
-                y - shift,
-                0,
-                0,
-                SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER,
-            );
+        let Some(mut slide) = self.origin.get() else {
+            return;
+        };
+        let offset = (slide.travel * (255 - i32::from(alpha)) + 127) / 255;
+        if slide.offset == offset {
+            return;
         }
+        slide.offset = offset;
+        self.origin.set(Some(slide));
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            slide.left,
+            slide.top - offset,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER,
+        );
     }
+
     pub(super) unsafe fn reveal(&self, hwnd: HWND) {
         if !self.enabled.get() || self.alpha.get() != 0 {
             return;
         }
-        if SetTimer(hwnd, TIMER, 10, None) == 0 {
+        if SetTimer(hwnd, TIMER, TICK_MS, None) == 0 {
             self.disable(hwnd);
             return;
         }
-        if self.slide {
-            let mut r = Default::default();
-            if GetWindowRect(hwnd, &mut r) != 0 {
-                self.origin.set(Some((
-                    r.left,
-                    r.top,
-                    super::scale(super::window_dpi(hwnd), 8),
-                )));
-                self.translate(hwnd, 0);
-            }
-        }
+        self.prepare_slide(hwnd);
         self.flight.set(Some(Flight {
             start: Instant::now(),
             from: 0,
             closing: false,
         }));
+        self.translate(hwnd, 0);
     }
 
     pub(super) unsafe fn dismiss(&self, hwnd: HWND) -> bool {
+        let alpha = self.alpha.get();
         if !self.enabled.get()
+            || alpha == 0
             || !crate::animations_enabled()
-            || SetTimer(hwnd, TIMER, 10, None) == 0
+            || (self.flight.get().is_none() && SetTimer(hwnd, TIMER, TICK_MS, None) == 0)
         {
             return false;
         }
+        self.prepare_slide(hwnd);
         // A fast Escape reverses from the visible opacity, without a flash.
         self.flight.set(Some(Flight {
             start: Instant::now(),
-            from: self.alpha.get(),
+            from: alpha,
             closing: true,
         }));
         true
+    }
+
+    unsafe fn prepare_slide(&self, hwnd: HWND) {
+        if !self.slide || self.origin.get().is_some() {
+            return;
+        }
+        let mut bounds = Default::default();
+        if GetWindowRect(hwnd, &mut bounds) != 0 {
+            self.origin.set(Some(Slide {
+                left: bounds.left,
+                top: bounds.top,
+                travel: super::scale(super::window_dpi(hwnd), 8),
+                offset: 0,
+            }));
+        }
     }
 
     pub(super) unsafe fn tick(&self, hwnd: HWND) {
         let Some(flight) = self.flight.get() else {
             return;
         };
-        let ms = flight.start.elapsed().as_secs_f32() * 1000.0;
-        let duration = if flight.closing {
-            DISMISS_MS
+        let (duration, target) = if flight.closing {
+            (DISMISS, 0)
         } else {
-            REVEAL_MS
+            (REVEAL, 255)
         };
-        let t = ms / duration;
-        let alpha = opacity(flight.from, if flight.closing { 0 } else { 255 }, t);
-        if SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA) == 0 {
-            self.disable(hwnd);
-            return;
-        }
-        self.translate(hwnd, alpha);
-        self.alpha.set(alpha);
-        if t >= 1.0 {
+        let t = progress(flight.start.elapsed(), duration);
+        let alpha = opacity(flight.from, target, t);
+        self.apply_alpha(hwnd, alpha);
+        if alpha == target {
             self.stop(hwnd);
         }
     }
@@ -142,13 +159,29 @@ impl Motion {
         if let Some(flight) = self.flight.get() {
             self.stop(hwnd);
             if !flight.closing {
-                self.translate(hwnd, 255);
-                self.alpha.set(255);
-                if SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA) == 0 {
-                    self.disable(hwnd);
-                }
+                self.apply_alpha(hwnd, 255);
             }
         }
+    }
+
+    pub(super) unsafe fn reanchor(&self, hwnd: HWND) {
+        // A fade does not depend on the dialog bounds and can continue during layout.
+        if self.slide {
+            self.settle(hwnd);
+            self.origin.set(None);
+        }
+    }
+
+    unsafe fn apply_alpha(&self, hwnd: HWND, alpha: u8) {
+        if self.alpha.get() == alpha {
+            return;
+        }
+        if SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA) == 0 {
+            self.disable(hwnd);
+            return;
+        }
+        self.alpha.set(alpha);
+        self.translate(hwnd, alpha);
     }
 
     unsafe fn disable(&self, hwnd: HWND) {

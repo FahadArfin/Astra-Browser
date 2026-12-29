@@ -171,6 +171,9 @@ pub(super) unsafe fn highlight(hwnd: HWND, state: &Host, layout: &ui::Layout, hi
     if old == next {
         return;
     }
+    if state.caption_pressed.get() == 0 {
+        state.transitions.caption_changed(hwnd, layout, old, next);
+    }
     if old == HTMAXBUTTON {
         track_nonclient(hwnd, TME_CANCEL | TME_HOVER);
     }
@@ -191,15 +194,21 @@ pub(super) unsafe fn highlight(hwnd: HWND, state: &Host, layout: &ui::Layout, hi
 pub(super) unsafe fn press(hwnd: HWND, state: &Host, layout: &ui::Layout, code: u32) {
     state.preview.cancel(hwnd);
     state.press.set(None);
-    highlight(hwnd, state, layout, 0);
     state.caption_pressed.set(code);
+    highlight(hwnd, state, layout, 0);
+    state.transitions.clear_caption_hover(hwnd, layout);
     highlight(hwnd, state, layout, code);
     SetCapture(hwnd);
 }
 
-pub(super) unsafe fn release(hwnd: HWND, state: &Host, layout: &ui::Layout, code: u32) {
-    let down = state.caption_pressed.replace(0);
+pub(super) unsafe fn cancel(hwnd: HWND, state: &Host, layout: &ui::Layout) {
     highlight(hwnd, state, layout, 0);
+    state.caption_pressed.set(0);
+}
+
+pub(super) unsafe fn release(hwnd: HWND, state: &Host, layout: &ui::Layout, code: u32) {
+    let down = state.caption_pressed.get();
+    cancel(hwnd, state, layout);
     if GetCapture() == hwnd {
         ReleaseCapture();
     }

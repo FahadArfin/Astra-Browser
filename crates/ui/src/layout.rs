@@ -7,11 +7,13 @@ use windows_sys::Win32::{
 };
 
 mod groups;
+mod tab_lifecycle;
 
 #[derive(Default, Clone)]
 pub struct Layout {
     pub(crate) raised_group: Option<(u64, usize, RECT)>,
     pub(crate) fold_clip: Option<(u64, RECT)>,
+    pub(crate) tab_lifecycle: Option<tab_lifecycle::Paint>,
     pub address: RECT,
     pub content: RECT,
     pub second: Option<RECT>,

@@ -115,26 +115,26 @@ impl Theme {
 
         let mut theme = if self.dark {
             Self {
-                tray: color(0x323232),
-                surface: color(0x3d3d3d),
-                field: color(0x242424),
-                text: color(0xf5f5f5),
-                muted: color(0xd0d0d0),
-                edge: color(0x565656),
-                hover: color(0x494949),
-                selected: color(0x555555),
+                tray: color(0x242529),
+                surface: color(0x2d2e33),
+                field: color(0x1d1e22),
+                text: color(0xf4f4f5),
+                muted: color(0xbfc1c8),
+                edge: color(0x484a52),
+                hover: color(0x373940),
+                selected: color(0x42454d),
                 ..self
             }
         } else {
             Self {
-                tray: color(0xf3f3f3),
+                tray: color(0xf2f3f5),
                 surface: color(0xffffff),
-                field: color(0xf9f9f9),
-                text: color(0x1a1a1a),
-                muted: color(0x565656),
-                edge: color(0xd1d1d1),
-                hover: color(0xebebeb),
-                selected: color(0xe2e2e2),
+                field: color(0xf8f9fa),
+                text: color(0x20242c),
+                muted: color(0x535a64),
+                edge: color(0xd4d7dc),
+                hover: color(0xeceef1),
+                selected: color(0xe2e5ea),
                 ..self
             }
         };
@@ -261,10 +261,10 @@ mod tests {
     fn settings_palette_changes_neutrals_and_inherits_frame_accent() {
         for (mode, tray, surface, field, edge, hover, selected, muted) in [
             (
-                "dark", 0x323232, 0x3d3d3d, 0x242424, 0x565656, 0x494949, 0x555555, 0xd0d0d0,
+                "dark", 0x242529, 0x2d2e33, 0x1d1e22, 0x484a52, 0x373940, 0x42454d, 0xbfc1c8,
             ),
             (
-                "light", 0xf3f3f3, 0xffffff, 0xf9f9f9, 0xd1d1d1, 0xebebeb, 0xe2e2e2, 0x565656,
+                "light", 0xf2f3f5, 0xffffff, 0xf8f9fa, 0xd4d7dc, 0xeceef1, 0xe2e5ea, 0x535a64,
             ),
         ] {
             let settings = Settings {
@@ -290,7 +290,7 @@ mod tests {
                     panel.selected,
                     panel.muted
                 ],
-                [tray, surface, field, edge, hover, selected, muted]
+                [tray, surface, field, edge, hover, selected, muted].map(color)
             );
             assert_eq!(panel.hover_text, panel.text);
             assert_eq!(panel.selected_text, panel.text);

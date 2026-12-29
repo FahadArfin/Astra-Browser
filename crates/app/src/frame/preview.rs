@@ -1,8 +1,10 @@
-//! Hover reads only the last native snapshot and the in-memory thumbnail cache.
-//! It never requests a capture, creates a web view or changes tab lifecycle.
+//! Hover uses the native snapshot, the in-memory thumbnail cache and a
+//! one-shot renderer working-set read for a live tab.
 mod gpu;
 
 use super::*;
+use crate::metrics::attribution::{frame_id, preview_memory, PreviewMemory, PreviewReading};
+use std::time::{Duration, Instant};
 
 const PREVIEW_CLASS: PCWSTR = w!("AstraTabPreview");
 pub(super) const HOVER_TIMER: usize = 0xA517;
@@ -23,8 +25,34 @@ pub(super) struct Preview {
     id: Cell<Option<u64>>,
     popup: Cell<HWND>,
     image: RefCell<Option<Rc<Picture>>>,
+    memory: RefCell<Memory>,
     hardware_submissions: Cell<u32>,
     hardware_fallbacks: Cell<u32>,
+}
+
+#[derive(Default)]
+enum Memory {
+    #[default]
+    Waiting,
+    Reading(Rc<PreviewReading>, Instant),
+    Ready(PreviewMemory),
+}
+
+impl Memory {
+    fn label(&self, t: &Tab) -> Option<String> {
+        if !model::navigation::allowed(&t.url) {
+            return None;
+        }
+        Some(match self {
+            Self::Ready(PreviewMemory::WorkingSet(bytes)) => {
+                format!("Renderer RAM · {:.1} MiB", *bytes as f64 / 1_048_576.0)
+            }
+            Self::Ready(PreviewMemory::Shared) => "Renderer RAM · Shared".into(),
+            Self::Ready(PreviewMemory::Unavailable) => "Renderer RAM · Unavailable".into(),
+            _ if t.discarded || t.loading || t.failed => "Renderer RAM · Unavailable".into(),
+            _ => "Renderer RAM · Measuring…".into(),
+        })
+    }
 }
 
 fn tab_rect(view: &Snapshot, id: u64) -> Option<RECT> {
@@ -74,6 +102,7 @@ impl Preview {
             DestroyWindow(popup);
         }
         self.image.take();
+        self.memory.take();
     }
 
     pub(super) unsafe fn reconcile(
@@ -87,7 +116,8 @@ impl Preview {
         // the preview. A tab changing identity, location or origin must clear it.
         let bounds = |v: &Snapshot| tab_rect(v, id).map(|r| (r.left, r.top, r.right, r.bottom));
         if before.is_none_or(|v| {
-            v.geometry != after.geometry
+            !after.settings.tab_previews
+                || v.geometry != after.geometry
                 || v.window.active != after.window.active
                 || v.window.split != after.window.split
                 || v.settings.theme != after.settings.theme
@@ -107,7 +137,8 @@ impl Preview {
             return;
         }
         let mut pointer = POINT::default();
-        if state.private
+        if !view.settings.tab_previews
+            || state.private
             || view.geometry.3
             || state.press.get().is_some()
             || state.hover.get() != Some(Action::Select(id))
@@ -146,9 +177,15 @@ impl Preview {
         self.present(owner, state, view, id);
     }
 
-    // Reuse the shell tick. A late thumbnail should fill an open card without
-    // creating another popup, restarting its timeout or waking the page.
-    pub(super) unsafe fn refresh(&self, owner: HWND, state: &Host) {
+    // Reuse the shell tick for late results. Window messages and pointer
+    // motion work from the existing card and never query WebView2.
+    pub(super) unsafe fn refresh<'a>(
+        &self,
+        owner: HWND,
+        state: &Host,
+        env: Option<&ICoreWebView2Environment>,
+        core: impl FnOnce(u64) -> Option<&'a ICoreWebView2>,
+    ) {
         let Some(id) = self.id.get() else {
             return;
         };
@@ -156,23 +193,52 @@ impl Preview {
         let Some(image) = self.image.borrow().clone() else {
             return;
         };
-        if popup.is_null() {
+        if popup.is_null() || state.private {
+            return;
+        }
+        let view = state.view.borrow().clone();
+        let Some(view) = view.filter(|v| v.settings.tab_previews) else {
+            return;
+        };
+        let Some(t) = tab(&view, id) else { return };
+        let previous = self.memory.take();
+        let (memory, changed) = match previous {
+            Memory::Waiting => {
+                let request = env
+                    .filter(|_| !t.discarded && !t.loading && !t.failed)
+                    .filter(|_| model::navigation::allowed(&t.url))
+                    .and_then(|env| preview_memory(env, frame_id(core(id)?)?));
+                match request {
+                    Some(reading) => (Memory::Reading(reading, Instant::now()), false),
+                    None => (Memory::Ready(PreviewMemory::Unavailable), true),
+                }
+            }
+            Memory::Reading(reading, at) => match reading.take() {
+                Some(value) => (Memory::Ready(value), true),
+                None if at.elapsed() > Duration::from_secs(4) => {
+                    (Memory::Ready(PreviewMemory::Unavailable), true)
+                }
+                None => (Memory::Reading(reading, at), false),
+            },
+            ready => (ready, false),
+        };
+        // COM can re-enter the frame procedure and close the card.
+        if self.popup.get() != popup || self.id.get() != Some(id) {
+            return;
+        }
+        self.memory.replace(memory);
+        let recent = ui::previews::recent(id);
+        if changed || (image.thumbnail.is_none() && recent) {
+            drop(image);
+            self.present(owner, state, &view, id);
             return;
         }
         if let Some((_, bounds)) = image.thumbnail {
             // The cache briefly may be busy when the popup first paints.
             // Retry only the image area while the decoded capture is fresh.
-            if !image.thumbnail_drawn.get() && ui::previews::recent(id) {
+            if !image.thumbnail_drawn.get() && recent {
                 InvalidateRect(popup, &bounds, 0);
             }
-            return;
-        }
-        if !ui::previews::recent(id) {
-            return;
-        }
-        let view = state.view.borrow().clone();
-        if let Some(view) = view.filter(|v| v.settings.tab_previews) {
-            self.present(owner, state, &view, id);
         }
     }
 
@@ -191,7 +257,8 @@ impl Preview {
         let mut dy = 0;
         GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dy);
         let dpi = dpi.clamp(96, 768);
-        let Some(image) = Picture::build(owner, state, view, t, dpi) else {
+        let memory = self.memory.borrow().label(t);
+        let Some(image) = Picture::build(owner, state, view, t, dpi, memory.clone()) else {
             self.cancel(owner);
             return;
         };
@@ -208,10 +275,21 @@ impl Preview {
             self.cancel(owner);
             return;
         };
+        let mut name = format!("{}\n{}", page_title(t), fullscreen_origin(Some(t)));
+        if let Some(status) = ui::TabDormancy::of(t) {
+            name.push('\n');
+            name.push_str(status.description());
+        }
+        if let Some(memory) = memory {
+            name.push('\n');
+            name.push_str(&memory);
+        }
+        let name = wide(&name);
         let existing = self.popup.get();
         if !existing.is_null() {
-            if image.thumbnail.is_some() && self.id.get() == Some(id) {
+            if self.id.get() == Some(id) {
                 self.image.replace(Some(Rc::new(image)));
+                SetWindowTextW(existing, name.as_ptr());
                 SetWindowPos(
                     existing,
                     null_mut(),
@@ -225,12 +303,6 @@ impl Preview {
             }
             return;
         }
-        let mut name = format!("{}\n{}", page_title(t), fullscreen_origin(Some(t)));
-        if let Some(status) = ui::TabDormancy::of(t) {
-            name.push('\n');
-            name.push_str(status.description());
-        }
-        let name = wide(&name);
         let popup = CreateWindowExW(
             WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT,
             PREVIEW_CLASS,
@@ -315,7 +387,14 @@ struct Picture {
 }
 
 impl Picture {
-    unsafe fn build(owner: HWND, state: &Host, view: &Snapshot, t: &Tab, dpi: u32) -> Option<Self> {
+    unsafe fn build(
+        owner: HWND,
+        state: &Host,
+        view: &Snapshot,
+        t: &Tab,
+        dpi: u32,
+        memory: Option<String>,
+    ) -> Option<Self> {
         if state.private {
             return None;
         }
@@ -343,6 +422,7 @@ impl Picture {
             show_title.then_some(title),
             lines,
             ui::TabDormancy::of(t).map(|status| status.description()),
+            memory,
             thumbnail.then_some(t.id),
             state.colors.get(),
         );
@@ -357,12 +437,13 @@ impl Picture {
         title: Option<String>,
         lines: Vec<String>,
         status: Option<&str>,
+        memory: Option<String>,
         thumbnail: Option<u64>,
         (ink, paper): (u32, u32),
     ) -> Self {
         let d = |n| pixels(n, dpi);
         let width = d(304);
-        let mut labels = Vec::with_capacity(lines.len() + 2);
+        let mut labels = Vec::with_capacity(lines.len() + 3);
         let mut row = RECT {
             left: d(12),
             top: d(9),
@@ -388,6 +469,9 @@ impl Picture {
         }
         if let Some(status) = status {
             add_label(status.into(), d(19), d(12), 600, false);
+        }
+        if let Some(memory) = memory {
+            add_label(memory, d(19), d(12), 400, false);
         }
         let text_height = row.bottom + d(9);
         let thumbnail = thumbnail.map(|id| {
@@ -609,24 +693,26 @@ mod tests {
                     Some("Second tab".into()),
                     vec!["https://example.org".into(), ":8080".into()],
                     Some("Sleeping"),
+                    Some("Renderer RAM · Shared".into()),
                     thumbnail,
                     (0, 0),
                 )
             };
-            let text_height = d(31) + 2 * d(18) + d(19) + d(9);
+            let text_height = d(31) + 2 * d(18) + 2 * d(19) + d(9);
             let text_only = make(None);
             assert_eq!((text_only.width, text_only.height), (d(304), text_height));
             assert!(text_only.thumbnail.is_none());
-            assert_eq!(text_only.labels.len(), 4);
+            assert_eq!(text_only.labels.len(), 5);
             assert!(text_only.labels[1..3].iter().all(|label| label.is_origin));
             assert!(!text_only.labels[0].is_origin && !text_only.labels[3].is_origin);
             assert_eq!(text_only.labels[0].bounds.top, d(9));
-            assert_eq!(text_only.labels[3].bounds.bottom, text_height - d(9));
+            assert_eq!(text_only.labels[4].bounds.bottom, text_height - d(9));
 
             let origin_only = Picture::layout(
                 dpi,
                 None,
                 vec!["https://example.org".into()],
+                None,
                 None,
                 None,
                 (0, 0),

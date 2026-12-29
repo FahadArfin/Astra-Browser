@@ -1,4 +1,5 @@
 use super::{px, Popup, TEXT_LEADING, TEXT_TRAILING};
+use std::time::Instant;
 use ui::vector;
 use windows_sys::{
     core::w,
@@ -117,40 +118,40 @@ pub(super) unsafe fn draw(dc: HDC, mut bounds: RECT, popup: &Popup) {
         (d(TEXT_LEADING), popup.width - d(TEXT_TRAILING), d(16))
     };
     let mut utf16 = [0; 4096];
+    let selection = popup
+        .animation
+        .selection_levels(popup.selected, Instant::now());
     for (row, (label, url)) in popup.items.iter().enumerate() {
         let row_bounds = popup.row_bounds(row);
         if RectVisible(dc, &row_bounds) == 0 {
             continue;
         }
-        let selected = popup.selected == Some(row);
         let hovered = popup.hovered == Some(row);
         let pressed = popup.pressed == Some(row) && hovered;
-        let (text, muted) = if selected || pressed {
-            fill_row(
-                dc,
-                row_bounds,
-                if theme.high { 0 } else { d(12) },
-                theme.selected,
-            );
-            (theme.selected_text, theme.selected_text)
-        } else if hovered {
-            fill_row(
-                dc,
-                row_bounds,
-                if theme.high { 0 } else { d(12) },
-                theme.hover,
-            );
+        let (base, text, muted) = if hovered {
             let detail = if theme.high {
                 theme.hover_text
             } else {
                 theme.muted
             };
-            (theme.hover_text, detail)
+            (theme.hover, theme.hover_text, detail)
         } else {
-            (theme.text, theme.muted)
+            (theme.surface, theme.text, theme.muted)
         };
+        let level = if pressed { 255 } else { selection[row] };
+        let background = blend(base, theme.selected, level);
+        if hovered || level != 0 {
+            fill_row(
+                dc,
+                row_bounds,
+                if theme.high { 0 } else { d(12) },
+                background,
+            );
+        }
+        let text = blend(text, theme.selected_text, level);
+        let muted = blend(muted, theme.selected_text, level);
         let top = row_bounds.top;
-        if selected {
+        if selection[row] != 0 {
             let rail_x = if popup.rtl {
                 row_bounds.right - d(6)
             } else {
@@ -165,11 +166,15 @@ pub(super) unsafe fn draw(dc: HDC, mut bounds: RECT, popup: &Popup) {
                     bottom: top + d(28),
                 },
                 if theme.high { 0 } else { d(2) },
-                if theme.high {
-                    theme.selected_text
-                } else {
-                    theme.accent
-                },
+                blend(
+                    background,
+                    if theme.high {
+                        theme.selected_text
+                    } else {
+                        theme.accent
+                    },
+                    selection[row],
+                ),
             );
         }
 
@@ -213,6 +218,22 @@ pub(super) unsafe fn draw(dc: HDC, mut bounds: RECT, popup: &Popup) {
         );
     }
     RestoreDC(dc, saved);
+}
+
+fn blend(from: COLORREF, to: COLORREF, level: u8) -> COLORREF {
+    if level == 0 {
+        return from;
+    }
+    if level == 255 {
+        return to;
+    }
+    let level = u32::from(level);
+    let channel = |shift: u32| {
+        let from = (from >> shift) & 255;
+        let to = (to >> shift) & 255;
+        ((from * (255 - level) + to * level + 127) / 255) << shift
+    };
+    channel(0) | channel(8) | channel(16)
 }
 
 unsafe fn fill_row(dc: HDC, bounds: RECT, diameter: i32, color: COLORREF) {

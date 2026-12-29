@@ -934,7 +934,7 @@ pub(super) unsafe fn place_dialog(
     } else {
         (scale(dpi, 8), scale(dpi, 4))
     };
-    with_state(dialog, |flyout| flyout.motion.settle(dialog));
+    with_state(dialog, |flyout| flyout.motion.reanchor(dialog));
     let (above, below) = vertical_space(anchor, work, dpi);
     let width = width.clamp(1, (work.right - work.left - margin * 2).max(1));
     let height = height.clamp(1, (work.bottom - work.top - margin * 2).max(1));

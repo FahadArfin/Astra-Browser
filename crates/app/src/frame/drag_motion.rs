@@ -13,7 +13,6 @@ pub(super) const TIMER: usize = 0xa52b;
 pub(super) const PEEK_TIMER: usize = 0xa52e;
 const PEEK_MS: u32 = 400;
 const RETRACT_MS: u32 = 320;
-const FRAME_MS: u32 = 12;
 const HINT_DELAY: Duration = Duration::from_millis(75);
 const HOLD: Duration = Duration::from_millis(250);
 // Once a target is acquired, a small retreat should not restart the dwell.
@@ -42,6 +41,8 @@ struct Preview {
     dragged_offset: i32,
     limit: i32,
     plus_edge: i32,
+    squeeze: Option<(u64, Slide)>,
+    min_width: i32,
     candidate: Option<(u64, Instant, i32)>,
     group_hint: Option<(u64, Slide)>,
     group_slop: i32,
@@ -206,7 +207,8 @@ impl Preview {
         let dragged = dragged?;
         let mut bounds = bounds?;
         let mut limit = tabs.last()?.axis;
-        let plus_edge = bounds.right;
+        let gap = super::pixels(4, view.geometry.2);
+        let mut plus_edge = bounds.right;
         if !vertical && !pinned {
             let button = |a| {
                 view.layout
@@ -216,18 +218,15 @@ impl Preview {
             };
             if let (Some(plus), Some(search)) = (button(Action::NewTab), button(Action::SearchTabs))
             {
-                limit = limit.max(
-                    search.left
-                        - (plus.right - bounds.right)
-                        - tabs[dragged].width
-                        - super::pixels(4, view.geometry.2),
-                );
+                plus_edge = plus.left - gap;
+                limit =
+                    limit.max(search.left - (plus.right - plus_edge) - tabs[dragged].width - gap);
                 bounds.right = search.left;
                 bounds.top = 0;
                 bounds.bottom = view.layout.address.top;
             }
         }
-        let stride = tabs[dragged].width + super::pixels(4, view.geometry.2);
+        let stride = tabs[dragged].width + gap;
         let runs =
             view.layout
                 .hits
@@ -264,6 +263,8 @@ impl Preview {
             runs,
             limit,
             plus_edge,
+            squeeze: None,
+            min_width: super::pixels(86, view.geometry.2),
             candidate: None,
             group_hint: None,
             group_slop: super::pixels(22, view.geometry.2),
@@ -293,6 +294,39 @@ impl Preview {
         self.tabs[self.dragged].id == id && self.start.x == start.x && self.start.y == start.y
     }
 
+    fn position(&self, pointer: POINT) -> i32 {
+        let first = if self.vertical {
+            self.bounds.top
+        } else {
+            self.bounds.left
+        };
+        (axis(pointer, self.vertical) - self.grip).clamp(first, self.limit)
+    }
+
+    fn group_destination(&self, pointer: POINT, (gid, destination): (u64, usize)) -> (u64, usize) {
+        if !self.runs.iter().any(|run| run.gid == gid && !run.collapsed) {
+            return (gid, destination);
+        }
+        // Compare the leading edge of the lifted tab with the compacted group.
+        // The held tab has already vacated its old slot, including when it was
+        // outside the group. Using the original pointer/slot midpoints opens a
+        // second tab-sized hole when the chip moves across that old slot.
+        let position = self.position(pointer);
+        let gap = self.stride - self.tabs[self.dragged].width;
+        let mut after = None;
+        for (i, tab) in self.tabs.iter().enumerate() {
+            if i == self.dragged || tab.group != Some(gid) {
+                continue;
+            }
+            let edge = tab.axis - i32::from(i > self.dragged) * self.stride;
+            if position < edge + (tab.width + gap) / 2 {
+                return (gid, after.unwrap_or(tab.index));
+            }
+            after = Some(tab.index + 1);
+        }
+        (gid, after.unwrap_or(destination))
+    }
+
     fn update(
         &mut self,
         pointer: POINT,
@@ -311,11 +345,69 @@ impl Preview {
                 .filter(|&(slot, tab)| slot != source && tab.index < destination)
                 .count()
         };
-        let position =
-            (axis(pointer, self.vertical) - self.grip).clamp(self.tabs[0].axis, self.limit);
+        let position = self.position(pointer);
         let dragged_offset = position - self.tabs[source].axis;
         let mut changed = self.dragged_offset != dragged_offset;
         self.dragged_offset = dragged_offset;
+
+        // When the pointer is on the chip the lifted tab can straddle it.
+        // Borrow space from a plain preceding tab, keeping the grip fixed and
+        // moving the chip, rail and trailing tabs together. Never compress a
+        // pinned tab or another group's members.
+        let squeeze = rail.filter(|_| self.can_group).and_then(|gid| {
+            let run = self
+                .runs
+                .iter()
+                .find(|run| run.gid == gid && !run.collapsed)?;
+            let first = run.first - usize::from(self.dragged_index < run.first);
+            if destination != first {
+                return None;
+            }
+            let (i, prev) = self
+                .tabs
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(i, t)| *i != source && t.index < first)?;
+            if prev.group.is_some() {
+                return None;
+            }
+            let (chip, _) = self
+                .layout
+                .hits
+                .iter()
+                .find(|(_, a)| *a == Action::ToggleGroup(gid))?;
+            let gap = self.stride - self.tabs[source].width;
+            let prev_end = prev.axis + prev.width - i32::from(i > source) * self.stride;
+            let slot = chip.right + gap - i32::from(self.dragged_index < run.first) * self.stride;
+            let min_width = self.min_width;
+            if (chip.left - i32::from(self.dragged_index < run.first) * self.stride - prev_end)
+                .abs()
+                > gap * 3
+            {
+                return None;
+            }
+            Some((
+                prev.id,
+                (slot - position).clamp(0, (prev.width - min_width).max(0)),
+            ))
+        });
+        let shrink = squeeze.map_or(0, |(_, amount)| amount);
+        if let Some((id, _)) = squeeze.filter(|(_, amount)| *amount > 0) {
+            if self.squeeze.is_none_or(|(old, _)| old != id) {
+                self.squeeze = Some((
+                    id,
+                    Slide {
+                        from: 0,
+                        to: 0,
+                        started: now,
+                    },
+                ));
+            }
+        }
+        if let Some((_, slide)) = &mut self.squeeze {
+            changed |= slide.retarget(shrink, animate, now);
+        }
 
         // A tab takes one stride. Group labels are independent of that
         // stride and must travel with their members as the tab crosses them.
@@ -327,7 +419,14 @@ impl Preview {
             } else {
                 0
             };
-            changed |= self.tabs[i].offset.retarget(distance, animate, now);
+            let compress = if i != source && self.tabs[i].index >= destination {
+                shrink
+            } else {
+                0
+            };
+            changed |= self.tabs[i]
+                .offset
+                .retarget(distance - compress, animate, now);
         }
         for run in &mut self.runs {
             let was_before = self.dragged_index < run.first;
@@ -341,7 +440,8 @@ impl Preview {
             } else {
                 (i32::from(joining) - i32::from(member)) * self.stride
             };
-            changed |= run.shift.retarget(shift, animate, now);
+            let compress = if first >= destination { shrink } else { 0 };
+            changed |= run.shift.retarget(shift - compress, animate, now);
             changed |= run.grow.retarget(grow, animate, now);
         }
         if let Some(gid) = rail {
@@ -445,6 +545,7 @@ impl Preview {
                 .runs
                 .iter()
                 .any(|r| r.shift.active(now) || r.grow.active(now))
+            || self.squeeze.is_some_and(|(_, s)| s.active(now))
             || self.rail_fade.active(now)
             || self.previous_rail.is_some_and(|(_, fade)| fade.active(now))
             || self.tabs.iter().any(|tab| tab.offset.active(now))
@@ -622,6 +723,31 @@ impl DragMotion {
         ))
     }
 
+    fn resolve_slot(
+        &self,
+        view: &Snapshot,
+        id: u64,
+        at: POINT,
+        p: &Preview,
+    ) -> Option<(u64, usize)> {
+        let slot = self
+            .label_slot(view, id, at)
+            .or_else(|| super::group_slot(view, id, at, p.pinned))?;
+        Some(p.group_destination(at, slot))
+    }
+
+    pub(super) fn drop_slot(&self, view: &Snapshot, id: u64, at: POINT) -> Option<(u64, usize)> {
+        if let Some(p) = self
+            .preview
+            .borrow()
+            .as_ref()
+            .filter(|p| p.tabs[p.dragged].id == id && Rc::ptr_eq(&p.layout, &view.layout))
+        {
+            return self.resolve_slot(view, id, at, p);
+        }
+        self.label_slot(view, id, at)
+    }
+
     fn delay_ms(&self) -> u32 {
         if self.expanded.borrow().is_some() {
             RETRACT_MS
@@ -735,9 +861,7 @@ impl DragMotion {
                         }
                     }
                 }
-                let slot = self
-                    .label_slot(view, id, pointer)
-                    .or_else(|| super::group_slot(view, id, pointer, p.pinned));
+                let slot = self.resolve_slot(view, id, pointer, p);
                 let over = slot.map(|v| v.0);
                 timer_group = self.timer_group(over, &p.runs);
                 let changed = p.update(
@@ -764,7 +888,7 @@ impl DragMotion {
 
     fn schedule(&self, hwnd: HWND, active: bool) {
         if active && !self.running.get() {
-            if unsafe { SetTimer(hwnd, TIMER, FRAME_MS, None) } != 0 {
+            if unsafe { super::start_animation(hwnd, TIMER) } {
                 self.running.set(true);
             } else if let Some(p) = self.preview.borrow_mut().as_mut() {
                 for tab in &mut p.tabs {
@@ -772,7 +896,7 @@ impl DragMotion {
                 }
             }
         } else if !active && self.running.replace(false) {
-            unsafe { KillTimer(hwnd, TIMER) };
+            unsafe { super::stop_animation(hwnd, TIMER) };
         }
     }
 
@@ -806,7 +930,7 @@ impl DragMotion {
             return None;
         };
         let left = p.tabs[p.dragged].axis + p.dragged_offset;
-        if ((point.x - p.grip).clamp(p.tabs[0].axis, p.limit) - left).abs() > p.group_slop {
+        if (p.position(point) - left).abs() > p.group_slop {
             return None;
         }
         p.group
@@ -840,9 +964,13 @@ impl DragMotion {
             let offset = slot.offset.value(now);
             (offset != 0).then_some((slot.id, offset))
         }));
+        let squeeze = p
+            .squeeze
+            .map(|(id, s)| (id, s.value(now)))
+            .filter(|(_, amount)| *amount > 0);
         let plus_shift = if p.can_group {
             (p.tabs[p.dragged].axis + p.dragged_offset + p.tabs[p.dragged].width - p.plus_edge)
-                .max(0)
+                .max(-squeeze.map_or(0, |(_, amount)| amount))
         } else {
             0
         };
@@ -850,6 +978,7 @@ impl DragMotion {
             dragged,
             offsets,
             plus_shift,
+            squeeze,
             group_preview: p.group_hint.and_then(|(id, fade)| {
                 let level = fade.value(now) as u32;
                 (level > 0).then_some((id, level, p.group == Some(id)))
@@ -871,6 +1000,139 @@ impl DragMotion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hovering_a_chip_keeps_the_label_visible_and_the_trailing_strip_together() {
+        let mut session = model::Session::default();
+        let wid = session.new_window(String::new());
+        let plain = session.window(wid).unwrap().active;
+        let dragged = session.new_tab(wid, String::new(), false);
+        let first = session.new_tab(wid, String::new(), false);
+        let gid = session
+            .create_group(first, "Travel".into(), "#5998F6".into())
+            .unwrap();
+        let view = Snapshot::new(
+            session.window(wid).unwrap(),
+            &Default::default(),
+            (1280, 800, 96, false),
+            None,
+        );
+        let hit = |action| {
+            view.layout
+                .hits
+                .iter()
+                .find(|(_, a)| *a == action)
+                .unwrap()
+                .0
+        };
+        let start = POINT {
+            x: hit(Action::Select(dragged)).left + 86,
+            y: 21,
+        };
+        let chip = hit(Action::ToggleGroup(gid));
+        let now = Instant::now();
+        let mut preview = Preview::new(&view, dragged, start, None, now).unwrap();
+        let at = POINT {
+            x: (chip.left + chip.right) / 2 - preview.stride,
+            y: 21,
+        };
+        preview.update(at, 1, Some(gid), false, now);
+        let motion = DragMotion::default();
+        motion.preview.replace(Some(preview));
+        let offsets = motion.offsets().unwrap();
+        let (id, amount) = offsets.squeeze.unwrap();
+        assert_eq!(id, plain);
+        assert_eq!(offsets.plus_shift, -amount);
+        let lifted = hit(Action::Select(dragged)).left + offsets.offsets[0].1;
+        assert_eq!(lifted + 86, at.x);
+        assert_eq!(chip.right + offsets.runs[0].1 + 4, lifted);
+        assert!(offsets.offsets.contains(&(first, -amount)));
+    }
+
+    #[test]
+    fn a_tab_before_an_expanded_group_opens_its_preview_gap_at_the_grip() {
+        for (vertical, dpi) in [(false, 96), (false, 144), (true, 144)] {
+            let mut session = model::Session::default();
+            let wid = session.new_window(String::new());
+            let dragged = session.window(wid).unwrap().active;
+            let first = session.new_tab(wid, String::new(), false);
+            let second = session.new_tab(wid, String::new(), false);
+            let gid = session
+                .create_group(first, "Travel".into(), "#5998F6".into())
+                .unwrap();
+            session.set_group(second, Some(gid));
+            session.select(dragged);
+            let settings = model::Settings {
+                vertical,
+                ..Default::default()
+            };
+            let view = Snapshot::new(
+                session.window(wid).unwrap(),
+                &settings,
+                (1280, 800, dpi, false),
+                None,
+            );
+            let hit = |id| {
+                view.layout
+                    .hits
+                    .iter()
+                    .find_map(|&(r, action)| (action == Action::Select(id)).then_some(r))
+                    .unwrap()
+            };
+            let point = |r: RECT, grip| {
+                if vertical {
+                    POINT {
+                        x: r.left + 8,
+                        y: r.top + grip,
+                    }
+                } else {
+                    POINT {
+                        x: r.left + grip,
+                        y: r.top + 8,
+                    }
+                }
+            };
+            let origin = hit(dragged);
+            let width = if vertical {
+                origin.bottom - origin.top
+            } else {
+                origin.right - origin.left
+            };
+            let grip = width / 3;
+            let start = point(origin, grip);
+            let at = point(hit(first), grip);
+            let now = Instant::now();
+            let motion = DragMotion::default();
+            let mut preview = Preview::new(&view, dragged, start, None, now).unwrap();
+            assert_eq!(
+                super::super::group_slot(&view, dragged, at, false),
+                Some((gid, 0))
+            );
+            let slot = motion.resolve_slot(&view, dragged, at, &preview).unwrap();
+            assert_eq!(slot, (gid, 1));
+
+            preview.update(at, slot.1, Some(slot.0), true, now);
+            let left = &preview.tabs[1];
+            let right = &preview.tabs[2];
+            assert_eq!((left.id, right.id), (first, second));
+            assert_eq!(left.offset.value(now), 0);
+            assert_eq!(
+                left.offset.value(now + SLIDE / 2),
+                -(preview.stride + 1) / 2
+            );
+            let end = now + SLIDE;
+            let lifted = preview.position(at);
+            let gap = preview.stride - width;
+            assert_eq!(
+                left.axis + left.offset.value(end) + left.width + gap,
+                lifted
+            );
+            assert_eq!(lifted + width + gap, right.axis + right.offset.value(end));
+
+            motion.preview.replace(Some(preview));
+            assert_eq!(motion.drop_slot(&view, dragged, at), Some(slot));
+        }
+    }
 
     #[test]
     fn existing_group_tints_crossfade_reverse_and_clear() {

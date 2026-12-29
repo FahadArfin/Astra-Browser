@@ -30,6 +30,7 @@ const TEXT_TRAILING: i32 = 16;
 const MAX_ROWS: usize = 8;
 
 mod accessibility;
+mod animation;
 mod paint;
 
 pub struct Suggestions {
@@ -81,8 +82,9 @@ impl Suggestions {
         }
 
         items.truncate(placement.rows);
-        let (changed, layout_changed) = {
+        let (opening, changed, layout_changed) = {
             let mut popup = self.popup.borrow_mut();
+            let opening = !popup.active;
             let changed = popup.edit != edit || popup.items != items;
             if changed {
                 popup.clear();
@@ -99,28 +101,23 @@ impl Suggestions {
             }
             popup.width = placement.width;
             popup.rtl = placement.rtl;
-            (changed, layout_changed)
+            popup.placement = Some(placement);
+            popup.active = true;
+            (opening, changed, layout_changed)
         };
         unsafe {
-            let was_visible = IsWindowVisible(window) != 0;
-            if !was_visible {
+            if opening {
                 refresh_theme(&self.popup);
                 motion::apply_popup_preference(window);
+                animation::reveal(&self.popup);
             }
-            if SetWindowPos(
-                window,
-                HWND_TOP,
-                placement.x,
-                placement.y,
-                placement.width,
-                placement.height,
-                SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
-            ) == 0
-            {
-                self.hide();
+            let alpha = self.popup.borrow().animation.alpha();
+            if !placement.position(window, alpha, true) {
+                self.popup.borrow_mut().active = false;
+                animation::settle(&self.popup);
                 return;
             }
-            if !was_visible {
+            if opening {
                 notify(window, EVENT_OBJECT_SHOW, 0);
             } else if changed {
                 notify(window, EVENT_OBJECT_REORDER, 0);
@@ -136,13 +133,13 @@ impl Suggestions {
     }
 
     pub fn is_visible(&self) -> bool {
-        !self.popup.borrow().items.is_empty()
+        self.popup.borrow().active
     }
 
     pub fn step(&mut self, forward: bool) {
         let row = {
             let popup = self.popup.borrow();
-            let count = popup.items.len();
+            let count = popup.item_count();
             if count == 0 {
                 return;
             }
@@ -158,6 +155,9 @@ impl Suggestions {
 
     pub fn value(&self) -> Option<String> {
         let popup = self.popup.borrow();
+        if !popup.active {
+            return None;
+        }
         let (_, url) = popup.items.get(popup.selected?)?;
         Some(url.clone())
     }
@@ -214,6 +214,7 @@ struct Popup {
     owner: HWND,
     edit: HWND,
     wid: u64,
+    active: bool,
     items: Vec<(String, String)>,
     selected: Option<usize>,
     hovered: Option<usize>,
@@ -223,6 +224,8 @@ struct Popup {
     rtl: bool,
     theme: Option<Theme>,
     fonts: paint::Fonts,
+    placement: Option<Placement>,
+    animation: animation::Animation,
 }
 
 impl Popup {
@@ -233,6 +236,15 @@ impl Popup {
         self.selected = None;
         self.hovered = None;
         self.pressed = None;
+        self.animation.clear_selection();
+    }
+
+    fn item_count(&self) -> usize {
+        if self.active {
+            self.items.len()
+        } else {
+            0
+        }
     }
 
     fn hit(&self, position: LPARAM) -> Option<usize> {
@@ -243,7 +255,7 @@ impl Popup {
 
     fn hit_point(&self, x: i32, y: i32) -> Option<usize> {
         let inset = px(INSET, self.dpi);
-        if self.items.is_empty() || x < inset || x >= self.width - inset || y < inset {
+        if !self.active || x < inset || x >= self.width - inset || y < inset {
             return None;
         }
         let row = ((y - inset) / px(ROW_HEIGHT, self.dpi)) as usize;
@@ -272,10 +284,15 @@ impl Popup {
 fn select(data: &RefCell<Popup>, row: usize) {
     let (window, changed) = {
         let mut popup = data.borrow_mut();
+        if row >= popup.item_count() {
+            return;
+        }
         let previous = popup.selected.replace(row);
         let hovered = popup.hovered.take();
         let changed = previous != Some(row);
         if changed {
+            let window = popup.window;
+            popup.animation.selection_changed(window, previous);
             popup.invalidate_row(previous);
             popup.invalidate_row(Some(row));
         }
@@ -290,17 +307,17 @@ fn select(data: &RefCell<Popup>, row: usize) {
 }
 
 fn hide(data: &RefCell<Popup>) {
-    let (window, had_items) = {
+    let window = {
         let mut popup = data.borrow_mut();
-        let had_items = !popup.items.is_empty();
-        popup.clear();
-        (popup.window, had_items)
+        if !popup.active {
+            return;
+        }
+        popup.active = false;
+        popup.window
     };
     if !window.is_null() {
-        unsafe { ShowWindow(window, SW_HIDE) };
-        if had_items {
-            notify(window, EVENT_OBJECT_HIDE, 0);
-        }
+        animation::dismiss(data);
+        notify(window, EVENT_OBJECT_HIDE, 0);
     }
 }
 
@@ -341,6 +358,9 @@ fn notify(window: HWND, event: u32, child: i32) {
 fn activate(data: &RefCell<Popup>, row: usize) -> bool {
     let (wid, url) = {
         let popup = data.borrow();
+        if !popup.active {
+            return false;
+        }
         let Some((_, url)) = popup.items.get(row) else {
             return false;
         };
@@ -351,6 +371,7 @@ fn activate(data: &RefCell<Popup>, row: usize) -> bool {
     true
 }
 
+#[derive(Clone, Copy)]
 struct Placement {
     x: i32,
     y: i32,
@@ -359,9 +380,29 @@ struct Placement {
     dpi: u32,
     rows: usize,
     rtl: bool,
+    above: bool,
 }
 
 impl Placement {
+    fn clipped_height(self, alpha: u8) -> i32 {
+        self.height - (px(12, self.dpi) * i32::from(255 - alpha) + 127) / 255
+    }
+
+    unsafe fn position(self, window: HWND, alpha: u8, show: bool) -> bool {
+        let height = self.clipped_height(alpha);
+        let top = self.y + if self.above { self.height - height } else { 0 };
+        let flags = if show { SWP_SHOWWINDOW } else { SWP_NOZORDER };
+        SetWindowPos(
+            window,
+            HWND_TOP,
+            self.x,
+            top,
+            self.width,
+            height,
+            SWP_NOACTIVATE | SWP_NOOWNERZORDER | flags,
+        ) != 0
+    }
+
     fn for_edit(owner: HWND, edit: HWND, rows: usize) -> Option<Self> {
         let mut anchor = RECT::default();
         let mut monitor = MONITORINFO {
@@ -420,6 +461,7 @@ impl Placement {
             dpi,
             rows,
             rtl,
+            above: use_above,
         })
     }
 }
@@ -453,11 +495,17 @@ unsafe extern "system" fn window_proc(
                 .unwrap_or_else(|| DefWindowProcW(hwnd, message, wparam, lparam))
         }
         WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
+        WM_NCHITTEST if !data.borrow().active => HTTRANSPARENT as LRESULT,
         WM_ERASEBKGND => 1,
         WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED | WM_DWMCOMPOSITIONCHANGED => {
             refresh_theme(data);
             motion::apply_popup_preference(hwnd);
+            animation::refresh_preference(data);
             DefWindowProcW(hwnd, message, wparam, lparam)
+        }
+        WM_TIMER if wparam == animation::TIMER => {
+            animation::tick(data);
+            0
         }
         WM_PRINTCLIENT if wparam != 0 => {
             let mut bounds = RECT::default();
@@ -525,12 +573,16 @@ unsafe extern "system" fn window_proc(
             0
         }
         WM_NCDESTROY => {
+            KillTimer(hwnd, animation::TIMER);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             {
                 let mut popup = data.borrow_mut();
                 popup.window = null_mut();
                 popup.owner = null_mut();
                 popup.theme = None;
+                popup.active = false;
+                popup.placement = None;
+                popup.animation = animation::Animation::default();
                 popup.clear();
             }
             DefWindowProcW(hwnd, message, wparam, lparam)
@@ -553,6 +605,7 @@ mod tests {
         let popup = Popup {
             dpi: 144,
             width: 400,
+            active: true,
             items: vec![(String::new(), String::new()); 2],
             ..Popup::default()
         };

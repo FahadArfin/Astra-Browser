@@ -72,7 +72,10 @@ impl SuggestionList {
 
     fn interact(&self, child: &VARIANT, action: impl FnOnce(&RefCell<Popup>, usize)) -> Result<()> {
         let row = self.read(|popup| {
-            if unsafe { GetFocus() } != popup.edit || unsafe { IsWindowVisible(self.hwnd) } == 0 {
+            if !popup.active
+                || unsafe { GetFocus() } != popup.edit
+                || unsafe { IsWindowVisible(self.hwnd) } == 0
+            {
                 return Err(E_FAIL.into());
             }
             row(popup, child)?.ok_or_else(|| E_INVALIDARG.into())
@@ -86,7 +89,7 @@ impl SuggestionList {
 fn row(popup: &Popup, child: &VARIANT) -> Result<Option<usize>> {
     match i32::try_from(child)? {
         0 => Ok(None),
-        id if id > 0 && id as usize <= popup.items.len() => Ok(Some(id as usize - 1)),
+        id if id > 0 && id as usize <= popup.item_count() => Ok(Some(id as usize - 1)),
         _ => Err(E_INVALIDARG.into()),
     }
 }
@@ -165,7 +168,7 @@ impl IAccessible_Impl for SuggestionList_Impl {
     }
 
     fn accChildCount(&self) -> Result<i32> {
-        self.read(|popup| Ok(popup.items.len() as i32))
+        self.read(|popup| Ok(popup.item_count() as i32))
     }
 
     fn get_accChild(&self, child: &VARIANT) -> Result<IDispatch> {
@@ -215,7 +218,7 @@ impl IAccessible_Impl for SuggestionList_Impl {
                     state |= STATE_SYSTEM_SELECTED;
                 }
             }
-            if unsafe { IsWindowVisible(self.hwnd) } == 0 {
+            if !popup.active || unsafe { IsWindowVisible(self.hwnd) } == 0 {
                 state |= STATE_SYSTEM_INVISIBLE;
             }
             Ok((state as i32).into())
@@ -240,7 +243,13 @@ impl IAccessible_Impl for SuggestionList_Impl {
     }
 
     fn accSelection(&self) -> Result<VARIANT> {
-        self.read(|popup| Ok(popup.selected.map(child_id).unwrap_or_default()))
+        self.read(|popup| {
+            Ok(popup
+                .selected
+                .filter(|_| popup.active)
+                .map(child_id)
+                .unwrap_or_default())
+        })
     }
 
     fn get_accDefaultAction(&self, child: &VARIANT) -> Result<BSTR> {
@@ -290,7 +299,7 @@ impl IAccessible_Impl for SuggestionList_Impl {
 
     fn accNavigate(&self, direction: i32, child: &VARIANT) -> Result<VARIANT> {
         self.read(|popup| {
-            let len = popup.items.len();
+            let len = popup.item_count();
             let next = match (direction as u32, row(popup, child)?) {
                 (NAVDIR_FIRSTCHILD, None) if len > 0 => Some(0),
                 (NAVDIR_LASTCHILD, None) => len.checked_sub(1),
@@ -317,6 +326,9 @@ impl IAccessible_Impl for SuggestionList_Impl {
             return Ok(VARIANT::default());
         }
         self.read(|popup| {
+            if !popup.active {
+                return Ok(VARIANT::default());
+            }
             Ok(popup
                 .hit_point(point.x, point.y)
                 .map_or_else(|| 0i32.into(), child_id))

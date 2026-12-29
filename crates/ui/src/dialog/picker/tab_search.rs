@@ -1,4 +1,5 @@
 use super::*;
+use crate::popup_motion::{ease, progress, DISMISS, REVEAL, TICK_MS};
 use std::time::Instant;
 
 pub(super) const TIMER: usize = 0x4174;
@@ -55,8 +56,17 @@ pub(super) struct Search<'a> {
     pub(super) keys: &'a [String],
     pub(super) show_all: Cell<bool>,
     height: Cell<i32>,
-    flight: Cell<Option<(Instant, i32, i32)>>,
+    flight: Cell<Option<HeightFlight>>,
 }
+
+#[derive(Clone, Copy)]
+struct HeightFlight {
+    start: Instant,
+    from: i32,
+    target: i32,
+    width: i32,
+}
+
 pub(super) unsafe fn expand_empty(search: HWND, list: HWND) -> bool {
     SendMessageW(list, LB_GETCOUNT, 0, 0) == 0
         && control_text(search).trim().is_empty()
@@ -103,8 +113,7 @@ impl Search<'_> {
         let list = item(dialog, RESULTS);
         SendMessageW(list, LB_SETITEMHEIGHT, 0, d(ROW_HEIGHT) as LPARAM);
         SetWindowTextW(item(dialog, STATUS), wide("No matching tabs").as_ptr());
-        self.flight.set(None);
-        KillTimer(dialog, TIMER);
+        self.stop(dialog);
         self.height.set(top + 1);
         m.resize(width, top + 1);
     }
@@ -134,15 +143,23 @@ impl Search<'_> {
         } else {
             top + rows + 2 * pad
         };
-        if self.flight.get().is_some_and(|(_, _, end)| end == target) {
+        let flight = self.flight.get();
+        if flight.is_some_and(|flight| flight.target == target) {
             return;
         }
         let from = self.height.get();
-        if from != target && crate::animations_enabled() && SetTimer(dialog, TIMER, 12, None) != 0 {
-            self.flight.set(Some((Instant::now(), from, target)));
+        if from != target
+            && crate::animations_enabled()
+            && (flight.is_some() || SetTimer(dialog, TIMER, TICK_MS, None) != 0)
+        {
+            self.flight.set(Some(HeightFlight {
+                start: Instant::now(),
+                from,
+                target,
+                width,
+            }));
         } else {
-            self.flight.set(None);
-            KillTimer(dialog, TIMER);
+            self.stop(dialog);
             if from != target {
                 self.height.set(target);
                 m.resize(width, target);
@@ -150,22 +167,44 @@ impl Search<'_> {
         }
     }
     pub(super) unsafe fn tick(&self, dialog: HWND) {
-        let Some((start, from, to)) = self.flight.get() else {
+        let Some(flight) = self.flight.get() else {
             return;
         };
-        let t = (start.elapsed().as_secs_f32() / 0.18).min(1.);
-        let closing = flyout::closing(dialog);
-        if t >= 1. || closing {
-            KillTimer(dialog, TIMER);
-            self.flight.set(None);
-        }
-        if closing {
+        if flyout::closing(dialog) {
+            self.stop(dialog);
             return;
         }
-        let h = to + ((from - to) as f32 * (1. - t).powi(3)).round() as i32;
-        if self.height.replace(h) != h {
-            let m = Layout::new(dialog);
-            m.resize(Self::width(&m), h);
+        let duration = if flight.target > flight.from {
+            REVEAL
+        } else {
+            DISMISS
+        };
+        let t = progress(flight.start.elapsed(), duration);
+        if t == 1.0 {
+            self.stop(dialog);
+        }
+        let height = flight.from + ((flight.target - flight.from) as f32 * ease(t)).round() as i32;
+        self.apply_height(dialog, height, flight.width);
+    }
+
+    pub(super) unsafe fn motion_preference_changed(&self, dialog: HWND) {
+        if let Some(flight) = self.flight.get() {
+            if !crate::animations_enabled() {
+                self.stop(dialog);
+                self.apply_height(dialog, flight.target, flight.width);
+            }
+        }
+    }
+
+    unsafe fn stop(&self, dialog: HWND) {
+        if self.flight.take().is_some() {
+            KillTimer(dialog, TIMER);
+        }
+    }
+
+    unsafe fn apply_height(&self, dialog: HWND, height: i32, width: i32) {
+        if self.height.replace(height) != height {
+            Layout::new(dialog).resize(width, height);
         }
     }
 }

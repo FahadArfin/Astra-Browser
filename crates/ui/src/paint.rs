@@ -187,29 +187,29 @@ impl Palette {
             Self {
                 dark,
                 high: false,
-                tray: if private { 0x251C35 } else { 0x161922 },
-                surface: 0x222631,
-                field: 0x151922,
-                ink: 0xF2F4FB,
-                sub: 0xAFB9CE,
-                edge: 0x383E4E,
+                tray: if private { 0x251C35 } else { 0x18191D },
+                surface: 0x222429,
+                field: 0x17181C,
+                ink: 0xF3F4F6,
+                sub: 0xB5B9C3,
+                edge: 0x3C3F47,
                 accent: blend(accent, 0xFFFFFF, 41),
-                hover: 0x363D4C,
+                hover: 0x34373F,
                 hover_text: 0xFFFFFF,
             }
         } else {
             Self {
                 dark,
                 high: false,
-                tray: if private { 0xEEE7F9 } else { 0xE8ECF4 },
-                surface: 0xF8F9FC,
+                tray: if private { 0xEEE7F9 } else { 0xEDEFF2 },
+                surface: 0xF9FAFB,
                 field: 0xFFFFFF,
-                ink: 0x1B2436,
-                sub: 0x536079,
-                edge: 0xD5DBE7,
+                ink: 0x20242C,
+                sub: 0x555E6D,
+                edge: 0xD2D6DE,
                 accent,
-                hover: 0xDCE3F0,
-                hover_text: 0x111A2A,
+                hover: 0xE1E5EB,
+                hover_text: 0x20242C,
             }
         }
     }
@@ -1038,9 +1038,19 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    fn caption_controls(&self, l: &Layout, hot: u32, pressed: u32, maximized: bool) {
+    fn caption_controls(
+        &self,
+        l: &Layout,
+        hot: u32,
+        hover_level: &impl Fn(u32) -> u32,
+        pressed: u32,
+        maximized: bool,
+    ) {
         let p = self.colors;
         for (r, code) in l.controls {
+            if !overlaps(r, self.dirty) {
+                continue;
+            }
             let symbol = match code {
                 HTMINBUTTON => "\u{e921}",
                 HTMAXBUTTON if maximized => "\u{e923}",
@@ -1049,18 +1059,39 @@ impl<'a> Canvas<'a> {
                 _ => continue,
             };
             let mut ink = p.ink;
-            if hot == code && (pressed == 0 || pressed == code) {
+            let amount = if p.high || pressed != 0 {
+                100 * u32::from(hot == code && (pressed == 0 || pressed == code))
+            } else {
+                hover_level(code).min(100)
+            };
+            if amount != 0 {
                 let close = code == HTCLOSE && !p.high;
-                let bg = if close { 0xC42B1C } else { p.hover };
-                ink = if close { 0xffffff } else { p.hover_text };
-                self.fill(
-                    r,
-                    if pressed == code && !p.high {
-                        blend(bg, ink, 12)
+                let fill = if close { 0xC42B1C } else { p.hover };
+                let fg = if close { 0xffffff } else { p.hover_text };
+                let base = if overlaps(r, l.toolbar) {
+                    p.surface
+                } else {
+                    p.tray
+                };
+                let bg = if pressed == code && !p.high {
+                    blend(fill, fg, 12)
+                } else {
+                    blend(base, fill, amount)
+                };
+                ink = if close && !p.dark && amount != 100 {
+                    // A dark-to-white blend would lose contrast over the red fade.
+                    let lightness = luminance(bg);
+                    if (lightness + 0.05) / (luminance(p.ink) + 0.05) >= 4.5 {
+                        p.ink
+                    } else if lightness >= 0.179 {
+                        0x000000
                     } else {
-                        bg
-                    },
-                );
+                        fg
+                    }
+                } else {
+                    blend(p.ink, fg, amount)
+                };
+                self.fill(r, bg);
             }
             self.glyph(r, symbol, ink, true);
         }
@@ -1142,43 +1173,6 @@ impl<'a> Canvas<'a> {
         let p = self.colors;
         let id = tab.id;
         let w = state.window;
-        if !p.high && state.group_tints.iter().any(Option::is_some) {
-            let member = tab.group;
-            let mut tint = None;
-            for g in state
-                .group_tints
-                .iter()
-                .flatten()
-                .filter(|g| g.dragged == id || member == Some(g.group))
-            {
-                let base = if id == g.dragged || id == w.active {
-                    p.surface
-                } else {
-                    p.tray
-                };
-                let strength = if p.dark { 41 } else { 31 };
-                tint = Some(blend(
-                    tint.unwrap_or(base),
-                    g.color,
-                    g.level * strength / 100,
-                ));
-            }
-            if let Some(color) = tint {
-                return color;
-            }
-        }
-        if let Some(hint) = state.grouping.filter(|g| g.includes(id) && !p.high) {
-            let base = if id == hint.dragged || id == w.active {
-                p.surface
-            } else {
-                p.tray
-            };
-            return blend(
-                base,
-                hint.color,
-                hint.level * if p.dark { 41 } else { 31 } / 100,
-            );
-        }
         if let Some((old, t)) = state.selection {
             if id == old || id == w.active {
                 return blend(
@@ -1281,20 +1275,41 @@ impl<'a> Canvas<'a> {
         } else {
             hot_level
         };
-        let bg = self.tab_background(tab, hot_level, style, horizontal, state);
+        let base = self.tab_background(tab, hot_level, style, horizontal, state);
+        let hint = state.grouping.filter(|hint| hint.includes(tab.id));
+        let group_tint = state
+            .group_tints
+            .iter()
+            .flatten()
+            .filter(|tint| tint.dragged == tab.id || tab.group == Some(tint.group))
+            .fold(None, |tint, next| {
+                Some(match tint {
+                    None => (next.color, next.level),
+                    Some((color, level)) => {
+                        let total = level + next.level;
+                        (blend(color, next.color, next.level * 100 / total), total)
+                    }
+                })
+            });
+        let feedback = group_tint.or_else(|| hint.map(|hint| (hint.color, hint.level)));
+        let tint = feedback.filter(|_| !p.high);
+        let bg = tint.map_or(base, |(color, level)| {
+            let strength = if p.dark { 18 } else { 14 };
+            blend(base, color, level.min(100) * strength / 100)
+        });
         let highlighted = p.high && (active || lifted || hot_level != 0);
         let fg = if highlighted {
             p.hover_text
         } else {
-            blend(
-                if active || split || lifted {
-                    p.ink
-                } else {
-                    p.sub
-                },
-                p.hover_text,
-                hot_level,
-            )
+            let ink = if active || split || lifted {
+                p.ink
+            } else {
+                // A saturated preview can reduce contrast for an inactive title.
+                tint.map_or(p.sub, |(_, level)| {
+                    blend(p.sub, p.ink, level.min(100) * 35 / 100)
+                })
+            };
+            blend(ink, p.hover_text, hot_level)
         };
         if horizontal && (lifted || active || state.selection.is_some_and(|(old, _)| old == tab.id))
         {
@@ -1307,8 +1322,6 @@ impl<'a> Canvas<'a> {
                 ),
                 bg,
             );
-        } else if horizontal && state.grouping.is_some_and(|g| g.target == tab.id) {
-            self.foreground_tab(r, bg);
         } else if lifted || (active && !p.high) || split {
             let edge = if lifted {
                 if p.high {
@@ -1326,17 +1339,23 @@ impl<'a> Canvas<'a> {
             let inset_width = d(if lifted { 2 } else { 1 });
             self.rounded(r, 8, edge);
             self.rounded(inset(r, inset_width, inset_width), 7, bg);
-        } else if hot_level != 0
-            || active
-            || style == TabStyle::Sliding
-            || (!p.high
-                && state
-                    .group_tints
-                    .iter()
-                    .flatten()
-                    .any(|g| tab.group == Some(g.group)))
-        {
+        } else if hot_level != 0 || active || style == TabStyle::Sliding || tint.is_some() {
             self.rounded(r, 8, bg);
+        }
+        if let Some((color, level)) = feedback.filter(|_| {
+            (lifted && group_tint.is_some()) || hint.is_some_and(|hint| !p.high || hint.ready)
+        }) {
+            let rail = if horizontal {
+                rect(r.left + d(3), r.top, r.right - d(3), r.top + d(2))
+            } else {
+                rect(r.left, r.top + d(3), r.left + d(2), r.bottom - d(3))
+            };
+            let color = if p.high {
+                color
+            } else {
+                blend(p.tray, color, level.min(100))
+            };
+            self.rounded(rail, 1, color);
         }
         if active && !horizontal {
             let y = (r.top + r.bottom) / 2;
@@ -1832,7 +1851,8 @@ impl<'a> Canvas<'a> {
                     .iter()
                     .find_map(|&(id, dx)| (id == motion.dragged).then_some(dx))
                     .unwrap_or(0);
-                (tab.right + dx + self.d(4) - plus.left).max(0)
+                (tab.right + dx + self.d(4) - plus.left)
+                    .max(-motion.squeeze.map_or(0, |(_, amount)| amount))
             }
             _ => motion.plus_shift,
         }
@@ -1947,6 +1967,12 @@ impl<'a> Canvas<'a> {
                     if horizontal {
                         r.left += offset;
                         r.right += offset;
+                        if let Some((_, amount)) = motion.squeeze.filter(|(tab, _)| *tab == id) {
+                            if matches!(action, Action::Close(_)) {
+                                r.left -= amount;
+                            }
+                            r.right -= amount;
+                        }
                     } else {
                         r.top += offset;
                         r.bottom += offset;
@@ -1960,28 +1986,6 @@ impl<'a> Canvas<'a> {
                         self.draw_folded(r, clip, || {
                             self.tab_control(r, action, state, horizontal, style)
                         });
-                        if id == motion.dragged && action == Action::Select(id) {
-                            let mut color = self.colors.tray;
-                            for tint in state.group_tints.iter().flatten() {
-                                color = blend(color, tint.color, tint.level);
-                            }
-                            if color != self.colors.tray {
-                                let edge = if horizontal {
-                                    rect(r.left, r.top - self.d(2), r.right, r.top + self.d(1))
-                                } else {
-                                    rect(r.left, r.top, r.left + self.d(3), r.bottom)
-                                };
-                                self.fill(edge, color);
-                            }
-                        }
-                        if let Some(hint) = state.grouping.filter(|g| {
-                            g.ready && matches!(action, Action::Select(_)) && g.includes(id)
-                        }) {
-                            self.fill(
-                                rect(r.left, r.top - self.d(2), r.right, r.top + self.d(1)),
-                                hint.color,
-                            );
-                        }
                     }
                 }
                 if let Some(gpu) = self.gpu {
@@ -2088,7 +2092,7 @@ impl<'a> Canvas<'a> {
                 if let Some(group) = w.groups.iter().find(|group| group.id == run.id) {
                     let color = group_color(group, p);
                     if rail_visible {
-                        self.fill(rail, color);
+                        self.rounded(rail, 1, color);
                     }
                     if chip_visible {
                         let level = state
@@ -2096,7 +2100,7 @@ impl<'a> Canvas<'a> {
                             .iter()
                             .flatten()
                             .find(|g| g.group == group.id)
-                            .map_or(0, |g| g.level);
+                            .map_or(0, |g| g.level * 40 / 100);
                         let hot = hover_level(Action::ToggleGroup(group.id)).max(level);
                         self.group_chip(chip, group, color, hot);
                     }
@@ -2134,19 +2138,24 @@ impl<'a> Canvas<'a> {
                 continue;
             }
             match a {
-                Action::Select(_) | Action::Close(_) => {
+                Action::Select(id) | Action::Close(id) => {
                     if !moving {
-                        let clip = l.fold_clip.and_then(|(gid, bounds)| {
-                            let (Action::Select(id) | Action::Close(id)) = a else {
-                                return None;
-                            };
-                            w.tabs
-                                .iter()
-                                .any(|tab| tab.id == id && tab.group == Some(gid))
-                                .then_some(bounds)
+                        let lifecycle = l.tab_lifecycle.as_ref().filter(|tab| tab.id == id);
+                        let clip = lifecycle.map(|tab| tab.clip).or_else(|| {
+                            l.fold_clip.and_then(|(gid, bounds)| {
+                                w.tabs
+                                    .iter()
+                                    .any(|tab| tab.id == id && tab.group == Some(gid))
+                                    .then_some(bounds)
+                            })
                         });
-                        let draw =
-                            || self.tab_control(r, a, state, bar.left == 0, TabStyle::Static);
+                        let draw = || {
+                            if let Some(tab) = lifecycle.and_then(|tab| tab.closed.as_deref()) {
+                                self.tab(r, tab, state, bar.left == 0, TabStyle::Static);
+                            } else {
+                                self.tab_control(r, a, state, bar.left == 0, TabStyle::Static);
+                            }
+                        };
                         self.draw_folded(r, clip, draw);
                     }
                 }
@@ -2384,6 +2393,7 @@ pub unsafe fn paint(
     focused: bool,
     focus_level: u32,
     caption_hover: u32,
+    caption_hover_level: impl Fn(u32) -> u32,
     caption_pressed: u32,
     control_focus: Option<RECT>,
     tab_drop_marker: Option<RECT>,
@@ -2427,7 +2437,12 @@ pub unsafe fn paint(
 
         let hover_level = |action| {
             if p.high {
-                if hover == Some(action) {
+                if hover == Some(action)
+                    || matches!(
+                        (hover, action),
+                        (Some(Action::Reload), Action::Stop) | (Some(Action::Stop), Action::Reload)
+                    )
+                {
                     100
                 } else {
                     0
@@ -2511,7 +2526,13 @@ pub unsafe fn paint(
                     dirty: damage,
                 };
                 canvas.chrome(l, &chrome, false, None, tab_motion);
-                canvas.caption_controls(l, caption_hover, caption_pressed, IsZoomed(hwnd) != 0);
+                canvas.caption_controls(
+                    l,
+                    caption_hover,
+                    &caption_hover_level,
+                    caption_pressed,
+                    IsZoomed(hwnd) != 0,
+                );
                 if let Some(r) = tab_drop_marker.filter(|r| overlaps(*r, band)) {
                     canvas.fill(r, p.accent);
                 }
@@ -2549,7 +2570,13 @@ pub unsafe fn paint(
                     tab_motion,
                 );
                 if l.chrome_count != 0 && l.controls.iter().any(|&(r, _)| overlaps(r, dirty)) {
-                    canvas.caption_controls(l, caption_hover, caption_pressed, IsZoomed(hwnd) != 0);
+                    canvas.caption_controls(
+                        l,
+                        caption_hover,
+                        &caption_hover_level,
+                        caption_pressed,
+                        IsZoomed(hwnd) != 0,
+                    );
                 }
             } else if let Layer::Solid(color) = layer {
                 canvas.fill(dirty, color);
@@ -2679,8 +2706,10 @@ pub unsafe fn paint(
 }
 
 #[test]
-fn toolbar_button_fades_between_resting_and_hovered_fill() {
+fn toolbar_and_caption_buttons_fade_between_resting_and_hovered_fill() {
     let bounds = rect(0, 0, 34, 34);
+    let mut layout = Layout::default();
+    layout.controls[2] = (bounds, HTCLOSE);
     let resources = PaintResources {
         fonts: Default::default(),
         text: RefCell::new([0; 512]),
@@ -2718,18 +2747,26 @@ fn toolbar_button_fades_between_resting_and_hovered_fill() {
                 let canvas = Canvas::new(dc, 96, colors, &resources, bounds).unwrap();
                 canvas.fill(bounds, colors.surface);
                 canvas.button(bounds, Action::Menu, colors.surface, &state, 0);
-                GetPixel(dc, 5, 17)
+                let toolbar_fill = GetPixel(dc, 5, 17);
+                canvas.fill(bounds, colors.tray);
+                canvas.caption_controls(&layout, 0, &|_| amount, 0, false);
+                (toolbar_fill, GetPixel(dc, 5, 17))
             });
             SelectObject(dc, original);
             DeleteObject(bitmap);
             DeleteDC(dc);
             samples
         };
-        for (amount, fill) in levels.into_iter().zip(actual) {
+        for (amount, (toolbar_fill, caption_fill)) in levels.into_iter().zip(actual) {
             assert_eq!(
-                fill,
+                toolbar_fill,
                 rgb(blend(colors.surface, colors.hover, amount)),
-                "{theme} at hover level {amount}"
+                "{theme} toolbar at hover level {amount}"
+            );
+            assert_eq!(
+                caption_fill,
+                rgb(blend(colors.tray, 0xC42B1C, amount)),
+                "{theme} caption at hover level {amount}"
             );
         }
     }
@@ -2839,7 +2876,7 @@ fn contrast_chrome_paints_windows_system_colors() {
                 focus_level: 100,
             };
             assert!(canvas.chrome(&layout, &state, false, None, None));
-            canvas.caption_controls(&layout, HTCLOSE, HTCLOSE, false);
+            canvas.caption_controls(&layout, HTCLOSE, &|_| 0, HTCLOSE, false);
         }
         let actual = samples.map(|(_, x, y, _)| GetPixel(dc, x, y));
         let expected = samples.map(|(_, _, _, index)| GetSysColor(index));

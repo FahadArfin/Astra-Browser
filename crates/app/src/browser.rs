@@ -1579,7 +1579,7 @@ impl App {
                 }
                 return Ok(());
             }
-            Msg::SnapDrag(wid, action, to, index, group, x, y) => {
+            Msg::SnapDrag(wid, action, to, index, group, x, y, grip) => {
                 let Some(src) = self.frames.get(&wid) else {
                     return Ok(());
                 };
@@ -1669,7 +1669,7 @@ impl App {
                     unsafe {
                         SetForegroundWindow(frame.hwnd);
                     }
-                    frame.snap_drag(payload, (x, y), old, group);
+                    frame.snap_drag(payload, grip, (x, y), old, group);
                 }
                 return Ok(());
             }
@@ -1723,11 +1723,12 @@ impl App {
                 self.focus_view(origin.window);
                 return Ok(());
             }
-            Msg::TearOff(wid, id, x, y, live) => {
+            Msg::TearOff(wid, id, x, y, live, grip) => {
                 let Some(src) = self.frames.get(&wid).filter(|f| !f.fullscreen) else {
                     return Ok(());
                 };
-                if live && !src.owns_drag(Action::Select(id)) {
+                let action = Action::Select(id);
+                if live && !src.owns_drag(action) {
                     return Ok(());
                 }
                 let Some(w) = self.state.session.window(wid) else {
@@ -1747,10 +1748,11 @@ impl App {
                     split: w.split,
                     pair: w.streaming_pair,
                 });
-                let placement = src.tear_off_bounds(x, y);
                 let dest = if w.tabs.len() == 1 {
                     if !live {
-                        if let Some(bounds) = placement {
+                        if let Some(bounds) =
+                            src.tear_off_bounds((x, y), action, grip, w, &self.state.settings)
+                        {
                             src.move_to_drop(bounds);
                             self.dirty = true;
                         }
@@ -1765,7 +1767,8 @@ impl App {
                         return Ok(());
                     };
                     if let Some(w) = self.state.session.window_mut(dest) {
-                        w.bounds = placement;
+                        w.bounds =
+                            src.tear_off_bounds((x, y), action, grip, w, &self.state.settings);
                     }
                     self.dirty = true;
                     self.sync()?;
@@ -1776,7 +1779,7 @@ impl App {
                         SetForegroundWindow(frame.hwnd);
                     }
                     if live {
-                        frame.begin_live_drag(frame::Payload::Tab(id, origin), x, y);
+                        frame.begin_live_drag(frame::Payload::Tab(id, origin), grip, x, y);
                     } else if self.state.session.tab(id).is_some_and(|t| t.url.is_empty()) {
                         frame.focus_address();
                     } else {
@@ -1899,11 +1902,12 @@ impl App {
                 }
                 return Ok(());
             }
-            Msg::TearGroup(wid, gid, x, y, live) => {
+            Msg::TearGroup(wid, gid, x, y, live, grip) => {
                 let Some(src) = self.frames.get(&wid).filter(|f| !f.fullscreen) else {
                     return Ok(());
                 };
-                if live && !src.owns_drag(Action::ToggleGroup(gid)) {
+                let action = Action::ToggleGroup(gid);
+                if live && !src.owns_drag(action) {
                     return Ok(());
                 }
                 let Some(window) = self.state.session.window(wid) else {
@@ -1927,10 +1931,11 @@ impl App {
                     split: window.split,
                     pair: window.streaming_pair,
                 });
-                let placement = src.tear_off_bounds(x, y);
                 let dest = if window.tabs.iter().all(|t| t.group == Some(gid)) {
                     if !live {
-                        if let Some(bounds) = placement {
+                        if let Some(bounds) =
+                            src.tear_off_bounds((x, y), action, grip, window, &self.state.settings)
+                        {
                             src.move_to_drop(bounds);
                             self.dirty = true;
                         }
@@ -1943,7 +1948,8 @@ impl App {
                         return Ok(());
                     };
                     if let Some(w) = self.state.session.window_mut(dest) {
-                        w.bounds = placement;
+                        w.bounds =
+                            src.tear_off_bounds((x, y), action, grip, w, &self.state.settings);
                     }
                     self.dirty = true;
                     self.sync()?;
@@ -1954,7 +1960,7 @@ impl App {
                         SetForegroundWindow(frame.hwnd);
                     }
                     if live {
-                        frame.begin_live_drag(frame::Payload::Group(gid, origin), x, y);
+                        frame.begin_live_drag(frame::Payload::Group(gid, origin), grip, x, y);
                     } else {
                         self.focus_view(dest);
                     }

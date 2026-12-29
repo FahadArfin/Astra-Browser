@@ -539,6 +539,12 @@ unsafe extern "system" fn dialog_proc(dialog: HWND, message: u32, wp: WPARAM, lp
         return 0;
     };
     match message {
+        WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
+            if let Some(tabs) = &state.tabs {
+                tabs.motion_preference_changed(dialog);
+            }
+            0
+        }
         WM_DPICHANGED | WM_DISPLAYCHANGE => {
             // The dialog manager replaces the font before the posted layout refresh.
             PostMessageW(dialog, REFRESH_DPI_LAYOUT, 0, 0);

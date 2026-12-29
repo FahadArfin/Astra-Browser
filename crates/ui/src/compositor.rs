@@ -11,8 +11,7 @@ use windows::{
         Graphics::{
             Direct2D::{
                 Common::D2D_RECT_F, D2D1CreateDevice, ID2D1Device, ID2D1DeviceContext,
-                D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1_UNIT_MODE_PIXELS,
+                D2D1_ANTIALIAS_MODE_ALIASED, D2D1_UNIT_MODE_PIXELS,
             },
             Direct3D::D3D_DRIVER_TYPE_UNKNOWN,
             Direct3D11::{
@@ -169,7 +168,7 @@ impl Compositor {
     }
 
     /// Fill the damaged area of the strip in client pixels. The callback uses the supplied
-    /// transform and leaves the Direct2D drawing session open for DirectComposition.
+    /// transform, sets its antialias modes, and leaves the drawing session open for DirectComposition.
     /// A failed update detaches the visual so the caller can paint the HWND.
     pub(crate) unsafe fn present(
         &mut self,
@@ -238,8 +237,6 @@ impl Compositor {
         let context = update.context.as_ref().unwrap();
         context.SetDpi(96., 96.);
         context.SetUnitMode(D2D1_UNIT_MODE_PIXELS);
-        context.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-        context.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
         context.SetTransform(&Matrix3x2 {
             M11: 1.,
             M22: 1.,
