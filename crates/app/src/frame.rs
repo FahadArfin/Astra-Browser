@@ -2746,6 +2746,15 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
         }
     }
+    // A second left press without an intervening release interrupts the
+    // gesture. Its eventual up must never drop the old tab at a new point.
+    // Cancel before reading the temporary expanded layout, as on Escape.
+    if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK)
+        && state.press.get().is_some_and(|press| press.dragging)
+    {
+        cancel_tab_drag(hwnd, &state);
+        return 0;
+    }
     // Release the RefCell before calling any APIs that can dispatch messages.
     let current = state
         .drag_motion
@@ -3095,6 +3104,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                             || (p.y - start.y).abs()
                                 >= GetSystemMetricsForDpi(SM_CYDRAG, dpi))) =>
                 {
+                    // Ignore synthesized moves during strip reflow, just as
+                    // for whole-group drags. They must not promote a click.
+                    if GetCapture() != hwnd || wp & 1 == 0 {
+                        return 0;
+                    }
                     if !press.dragging {
                         press.dragging = true;
                         state.press.set(Some(press));

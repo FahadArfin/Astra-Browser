@@ -1043,6 +1043,21 @@ class TabsLive(TabFlows):
 
         _, height = self.place_drag_frames(self.frame)
         outside = (self.screen_metric(0) - 20, 30 + height // 2)
+        # On a shared desktop, real clicks can interrupt a posted drag. A
+        # second down must end the old gesture before its unrelated up arrives.
+        x, y, w, h = self.tab_rect(2, self.frame)
+        self.start_drag(self.frame, 3, (x + w // 2, y + h // 2), self.frame)
+        self.wait("the interrupted drag to capture", lambda: self.drag_capture(self.frame))
+        interrupt = self.drag_coordinates(self.frame, outside)
+        self.browser.post(self.frame, WM_MOUSEMOVE, 0, interrupt)
+        self.browser.post(self.frame, WM_LBUTTONDOWN, MK_LBUTTON, interrupt)
+        self.wait("a second press to cancel the old drag", lambda: not self.drag_capture(self.frame))
+        self.browser.post(self.frame, WM_LBUTTONUP, 0, interrupt)
+        self.active(3)
+        require(self.browser.frames() == [self.frame] and
+                [(owner, tab["id"]) for owner, tab in self.rows(4)] == original,
+                "An interrupted drag changed the saved tab order or detached a tab")
+
         self.start_drag(self.frame, 3, outside)
         detached = self.wait("the live tab frame before release", self.other_frame)
         self.wait("the detached tab to own capture", lambda: self.drag_capture(detached))
