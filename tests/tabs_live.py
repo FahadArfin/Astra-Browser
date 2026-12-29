@@ -38,7 +38,6 @@ STATE_BUSY, STATE_EXPANDED, STATE_COLLAPSED = 0x800, 0x200, 0x400
 GROUP = "127.0.0.1"
 FOLDER = "Loopback group bookmarks"
 SPLIT_DROP_HINT_CLASS = "AstraSplitDropHint"
-TAB_DRAG_PREVIEW_CLASS = "AstraTabDragPreview"
 NEW_TAB = "New tab"
 AUDIO_PAGE = 2
 AUDIO_ROUTE = "/tabflows/audio/"
@@ -1044,9 +1043,10 @@ class TabsLive(TabFlows):
 
         _, height = self.place_drag_frames(self.frame)
         outside = (self.screen_metric(0) - 20, 30 + height // 2)
-        end = self.start_drag(self.frame, 3, outside)
-        self.browser.post(self.frame, WM_LBUTTONUP, 0, end)
-        detached = self.wait("the frame created by dropping a tab onto the desktop", self.other_frame)
+        self.start_drag(self.frame, 3, outside)
+        detached = self.wait("the live tab frame before release", self.other_frame)
+        self.wait("the detached tab to own capture", lambda: self.drag_capture(detached))
+        self.browser.post(detached, WM_LBUTTONUP, 0, self.drag_coordinates(detached, outside))
         self.wait("the torn-off tab in its new frame", lambda: self.secondary_at(detached, 3))
 
         def committed():
@@ -1210,72 +1210,43 @@ class TabsLive(TabFlows):
         point = title.screen_point(width // 2 - title.px(25), height // 3)
         farther = title.screen_point(width // 2 + title.px(48), height // 3 - title.px(24))
 
-        def preview_bounds():
-            preview = self.window(TAB_DRAG_PREVIEW_CLASS)
-            if not preview:
-                return None
-            require(self.owner(preview, 4) == frame, "The drag preview belongs to the wrong window")
-            return title.bounds(preview)
-
-        def begin(point):
+        def begin(at):
             tabs = self.blank_tabs(frame)
             require(len(tabs) == 2 and tabs[1][0] & STATE_SELECTED, "The second blank tab must be active")
-            end = self.drag_from(frame, tabs[1][1], point, frame)
-            self.wait("the blank tab drag to own capture", lambda: self.drag_capture(frame))
-            return end
+            self.drag_from(frame, tabs[1][1], at, frame)
+            live = self.wait("a real frame before mouse-up", self.other_frame)
+            self.wait("capture and a blank tab in the new frame",
+                      lambda: self.drag_capture(live) and len(self.blank_tabs(live)) == 1)
+            return live
 
-        begin(farther)
-        first_preview = self.wait("the owned blank tab preview over the source content", preview_bounds)
-        require(all(0 <= first_preview[i] - farther[i] <= title.px(40) for i in (0, 1)),
-                "The drag preview did not initially open beside the pointer")
-        end = self.drag_coordinates(frame, point)
-        self.check_drag_point(frame, point)
-        self.browser.post(frame, WM_MOUSEMOVE, MK_LBUTTON, end)
+        live = begin(farther)
+        first = title.bounds(live)
+        self.browser.post(live, WM_MOUSEMOVE, MK_LBUTTON, self.drag_coordinates(live, point))
 
         def following():
-            bounds = preview_bounds()
-            if not bounds:
-                return None
-            drift = [abs((bounds[i] - first_preview[i]) - (point[i] - farther[i])) for i in (0, 1)]
+            bounds = title.bounds(live)
+            drift = [abs((bounds[i] - first[i]) - (point[i] - farther[i])) for i in (0, 1)]
             return bounds if max(drift) <= title.px(2) else None
 
-        followed = self.wait("the preview to move with the drag pointer", following, diagnostic=preview_bounds)
-        require(self.browser.frames() == [frame] and committed() == initial,
-                "Showing the preview moved a tab before release")
-        self.browser.key(frame, VK_ESCAPE)
-        self.wait("Escape to release capture and hide the preview",
-                  lambda: not self.drag_capture(frame) and not self.window(TAB_DRAG_PREVIEW_CLASS))
-        self.browser.post(frame, WM_LBUTTONUP, 0, end)
-
-        end = begin(point)
-        self.wait("the preview after restarting the drag", preview_bounds)
-        self.browser.post(frame, WM_CANCELMODE)
-        self.wait("cancel mode to release capture and hide the preview",
-                  lambda: not self.drag_capture(frame) and not self.window(TAB_DRAG_PREVIEW_CLASS))
-        self.browser.post(frame, WM_LBUTTONUP, 0, end)
-        # Keep checking through a session write so a queued drop cannot hide behind the preview check.
-        deadline = time.monotonic() + 0.35
-        while time.monotonic() < deadline:
-            require(self.browser.frames() == [frame] and committed() == initial,
-                    "A cancelled drag moved a blank tab")
-            time.sleep(0.05)
-
-        end = begin(point)
-        self.wait("the preview before dropping into the source content", preview_bounds)
-        self.browser.post(frame, WM_LBUTTONUP, 0, end)
-        detached = self.wait("a distinct frame for the blank tab released over its source", self.other_frame)
+        followed = self.wait("the real frame to follow the pointer", following)
+        self.browser.key(live, VK_ESCAPE)
+        self.wait("Escape to restore the original window and tab IDs",
+                  lambda: self.browser.frames() == [frame] and committed() == initial)
+        live = begin(point)
+        self.browser.post(live, WM_CANCELMODE)
+        self.wait("cancel mode to restore the original window and tab IDs",
+                  lambda: self.browser.frames() == [frame] and committed() == initial)
+        detached = begin(point)
+        self.browser.post(detached, WM_LBUTTONUP, 0, self.drag_coordinates(detached, point))
+        self.wait("the detached tab to release capture", lambda: not self.drag_capture(detached))
         self.wait("the same two tab IDs in separate start-page windows",
                   lambda: committed() == [(0, remaining, ""), (1, moved, "")]
                   and all(self.browser.state(window) == blank_state and len(self.blank_tabs(window)) == 1
                           for window in (frame, detached)))
-        require(not self.window(TAB_DRAG_PREVIEW_CLASS) and not self.drag_capture(frame),
-                "A completed tear-off retained the drag preview or capture")
-        left, top, right, _ = title.bounds(detached)
-        require(left <= point[0] < right and 0 <= point[1] - top <= title.px(100),
-                f"The detached frame {(left, top, right)} did not open near the drop point {point}")
+        require(self.other_frame() == detached, "Release replaced the live frame")
         self.passed("Tear off a blank tab over its own content", {
             "source_tab_id": remaining, "detached_tab_id": moved, "release": point,
-            "new_frame": title.bounds(detached), "preview_before": first_preview, "preview_after": followed,
+            "new_frame": title.bounds(detached), "live_before": first, "live_after": followed,
             "escape_cancelled": True, "capture_cancelled": True,
         })
 

@@ -1571,36 +1571,100 @@ impl App {
                 }
                 self.dirty = true;
             }
-            Msg::TearOff(wid, id, x, y) => {
-                let Some(src) = self.frames.get(&wid).filter(|frame| !frame.fullscreen) else {
-                    return Ok(());
-                };
-                if self.state.session.window_for_tab(id) != Some(wid) {
+            Msg::ReturnTab(wid, id, origin, split_side) => {
+                let s = &mut self.state.session;
+                if s.window_for_tab(id) != Some(wid) || s.window(origin.window).is_none() {
                     return Ok(());
                 }
+                s.move_tab(id, origin.window, origin.index);
+                if let Some(w) = s.window_mut(origin.window) {
+                    let group = origin
+                        .group
+                        .filter(|g| w.groups.iter().any(|item| item.id == *g));
+                    if let Some(t) = w.tabs.iter_mut().find(|t| t.id == id) {
+                        t.group = group;
+                    }
+                    let present = |id| {
+                        w.tabs
+                            .iter()
+                            .any(|t| t.id == id && t.workspace == w.workspace)
+                    };
+                    if present(origin.active) {
+                        w.active = origin.active;
+                    }
+                    w.split = origin.split.filter(|&v| v != w.active && present(v));
+                    w.streaming_pair = origin.pair.filter(|pair| pair.iter().copied().all(present));
+                }
+                if let Some(on_left) = split_side {
+                    s.split_drop(origin.window, id, on_left);
+                }
+                self.dirty = true;
+                self.sync()?;
+                if let Some(frame) = self.frames.get(&origin.window) {
+                    unsafe {
+                        SetForegroundWindow(frame.hwnd);
+                    }
+                }
+                self.focus_view(origin.window);
+                return Ok(());
+            }
+            Msg::TearOff(wid, id, x, y, live) => {
+                let Some(src) = self.frames.get(&wid).filter(|f| !f.fullscreen) else {
+                    return Ok(());
+                };
+                if live && !src.owns_drag(Action::Select(id)) {
+                    return Ok(());
+                }
+                let Some(w) = self.state.session.window(wid) else {
+                    return Ok(());
+                };
+                let Some(index) = w.tabs.iter().position(|t| t.id == id) else {
+                    return Ok(());
+                };
+                let origin = frame::TabOrigin {
+                    window: wid,
+                    index,
+                    active: w.active,
+                    group: w.tabs[index].group,
+                    split: w.split,
+                    pair: w.streaming_pair,
+                };
                 let placement = src.tear_off_bounds(x, y);
-                if let Some(dest) = self.state.session.detach(id) {
+                let dest = if w.tabs.len() == 1 {
+                    if !live {
+                        if let Some(bounds) = placement {
+                            src.move_to_drop(bounds);
+                            self.dirty = true;
+                        }
+                    }
+                    wid
+                } else {
+                    if let Some(t) = self.state.session.tab_mut(id) {
+                        t.group = None;
+                    }
+                    let Some(dest) = self.state.session.detach(id) else {
+                        return Ok(());
+                    };
                     if let Some(w) = self.state.session.window_mut(dest) {
                         w.bounds = placement;
                     }
                     self.dirty = true;
                     self.sync()?;
-                    if let Some(frame) = self.frames.get(&dest) {
-                        unsafe {
-                            SetForegroundWindow(frame.hwnd);
-                        }
-                        if self.state.session.tab(id).is_some_and(|t| t.url.is_empty()) {
-                            frame.focus_address();
-                        } else {
-                            self.focus_view(dest);
-                        }
+                    dest
+                };
+                if let Some(frame) = self.frames.get(&dest) {
+                    unsafe {
+                        SetForegroundWindow(frame.hwnd);
                     }
-                    return Ok(());
+                    if live {
+                        frame.begin_live_drag(frame::Payload::Tab(id, origin), x, y);
+                    } else if self.state.session.tab(id).is_some_and(|t| t.url.is_empty()) {
+                        frame.focus_address();
+                    } else {
+                        self.focus_view(dest);
+                    }
                 }
-                if let Some(bounds) = placement {
-                    src.move_to_drop(bounds);
-                    self.dirty = true;
-                }
+                return Ok(());
             }
             Msg::GroupDrop(wid, id, target) => {
                 let session = &mut self.state.session;
@@ -1672,7 +1736,7 @@ impl App {
                 let Some(src) = self.frames.get(&wid).filter(|f| !f.fullscreen) else {
                     return Ok(());
                 };
-                if live && !src.group_capture(gid) {
+                if live && !src.owns_drag(Action::ToggleGroup(gid)) {
                     return Ok(());
                 }
                 let Some(window) = self.state.session.window(wid) else {
@@ -1711,7 +1775,11 @@ impl App {
                         SetForegroundWindow(frame.hwnd);
                     }
                     if live {
-                        frame.begin_group_drag(gid, (wid, index, active), x, y);
+                        frame.begin_live_drag(
+                            frame::Payload::Group(gid, (wid, index, active)),
+                            x,
+                            y,
+                        );
                     } else {
                         self.focus_view(dest);
                     }
@@ -1756,6 +1824,16 @@ impl App {
                 self.state.session.move_tab(id, to, index);
                 self.state.session.select(id);
                 self.dirty = true;
+                if wid != to {
+                    self.sync()?;
+                    if let Some(frame) = self.frames.get(&to) {
+                        unsafe {
+                            SetForegroundWindow(frame.hwnd);
+                        }
+                    }
+                    self.focus_view(to);
+                    return Ok(());
+                }
             }
             Msg::Edit(wid) => {
                 if let Some(f) = self.frames.get(&wid) {

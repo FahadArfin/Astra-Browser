@@ -215,7 +215,7 @@ impl GroupMotion {
 
 /// Resolve a label or any of its members to the outside edge of the entire group.
 /// Include hidden members in the model index, but only drawn controls in the marker.
-fn destination(view: &Snapshot, p: POINT, pinned: bool) -> (usize, Option<RECT>) {
+pub(super) fn destination(view: &Snapshot, p: POINT, pinned: bool) -> (usize, Option<RECT>) {
     let axis = |r: RECT| {
         if view.settings.vertical {
             (r.top, r.bottom)
@@ -293,22 +293,43 @@ fn destination(view: &Snapshot, p: POINT, pinned: bool) -> (usize, Option<RECT>)
 }
 
 #[derive(Clone, Copy)]
+pub(crate) struct TabOrigin {
+    pub window: u64,
+    pub index: usize,
+    pub active: u64,
+    pub group: Option<u64>,
+    pub split: Option<u64>,
+    pub pair: Option<[u64; 2]>,
+}
+#[derive(Clone, Copy)]
+pub(crate) enum Payload {
+    Group(u64, (u64, usize, u64)),
+    Tab(u64, TabOrigin),
+}
+impl Payload {
+    fn action(self) -> Action {
+        match self {
+            Self::Group(id, _) => Action::ToggleGroup(id),
+            Self::Tab(id, _) => Action::Select(id),
+        }
+    }
+}
+#[derive(Clone, Copy)]
 struct Flight {
-    origin: (u64, usize, u64),
-    gid: u64,
+    payload: Payload,
     placement: super::WINDOWPLACEMENT,
 }
 impl super::Frame {
-    pub(crate) fn group_capture(&self, gid: u64) -> bool {
+    pub(crate) fn owns_drag(&self, action: Action) -> bool {
         self.host.group_motion.pending.set(false);
         (unsafe { GetCapture() == self.hwnd })
             && self
                 .host
                 .press
                 .get()
-                .is_some_and(|p| p.dragging && p.action == Action::ToggleGroup(gid))
+                .is_some_and(|p| p.dragging && p.action == action)
     }
-    pub(crate) fn begin_group_drag(&self, gid: u64, origin: (u64, usize, u64), x: i32, y: i32) {
+    pub(crate) fn begin_live_drag(&self, payload: Payload, x: i32, y: i32) {
         unsafe {
             let mut placement = super::WINDOWPLACEMENT {
                 length: std::mem::size_of::<super::WINDOWPLACEMENT>() as u32,
@@ -323,15 +344,14 @@ impl super::Frame {
                 return;
             }
             self.host.press.set(Some(Press {
-                action: Action::ToggleGroup(gid),
+                action: payload.action(),
                 start: POINT { x: 0, y: 0 },
                 dragging: true,
             }));
-            self.host.group_motion.flight.set(Some(Flight {
-                origin,
-                gid,
-                placement,
-            }));
+            self.host
+                .group_motion
+                .flight
+                .set(Some(Flight { payload, placement }));
             follow(self.hwnd, POINT { x, y });
         }
     }
@@ -354,26 +374,78 @@ unsafe fn follow(hwnd: HWND, screen: POINT) {
         );
     }
 }
+unsafe fn hide_origin_hint(wid: u64) {
+    let owner = super::HOSTS.with(|hosts| {
+        hosts.borrow().iter().find_map(|(&hwnd, host)| {
+            host.view
+                .try_borrow()
+                .ok()?
+                .as_ref()
+                .filter(|s| s.window.id == wid)
+                .map(|_| hwnd)
+        })
+    });
+    if let Some(hwnd) = owner {
+        super::split_hint::hide(hwnd);
+    }
+}
 pub(super) unsafe fn cancel(hwnd: HWND, state: &Host) {
     state.group_motion.pending.set(false);
     if let Some(f) = state.group_motion.flight.take() {
-        let (to, index, active) = f.origin;
         let wid = state.view.borrow().as_ref().map(|v| v.window.id);
         if let Some(wid) = wid {
-            if wid == to {
-                super::SetWindowPlacement(hwnd, &f.placement);
-            } else {
-                queue(Msg::CancelGroup(wid, f.gid, to, index, active));
+            match f.payload {
+                Payload::Tab(id, origin) if origin.window != wid => {
+                    hide_origin_hint(origin.window);
+                    queue(Msg::ReturnTab(wid, id, origin, None))
+                }
+                Payload::Group(gid, (to, index, active)) if to != wid => {
+                    queue(Msg::CancelGroup(wid, gid, to, index, active))
+                }
+                _ => {
+                    super::SetWindowPlacement(hwnd, &f.placement);
+                }
             }
         }
     }
 }
 
+pub(super) fn tab_extent(target: &Snapshot, pinned: bool) -> i32 {
+    let compact = target.settings.compact;
+    pixels(
+        if target.settings.vertical {
+            if compact {
+                32
+            } else {
+                38
+            }
+        } else if pinned {
+            if compact {
+                40
+            } else {
+                44
+            }
+        } else if compact {
+            202
+        } else {
+            236
+        },
+        target.geometry.2,
+    )
+}
+impl GroupMotion {
+    pub(super) fn flying(&self) -> bool {
+        self.flight.get().is_some()
+    }
+    pub(super) fn request(&self) -> bool {
+        !self.pending.replace(true)
+    }
+}
 pub(super) unsafe fn drag(
     hwnd: HWND,
     state: &Host,
     view: &Snapshot,
-    gid: u64,
+    action: Action,
     start: POINT,
     p: POINT,
     release: bool,
@@ -393,6 +465,45 @@ pub(super) unsafe fn drag(
         }
     }
     let target = tab_drop_target(hwnd, state, view, None, point);
+    if let Some(Flight {
+        payload: Payload::Tab(id, origin),
+        ..
+    }) = state.group_motion.flight.get()
+    {
+        if let Some(TabDropTarget::Window(dest, receiver, None)) = &target {
+            if receiver.window.id == origin.window
+                && *dest != hwnd
+                && [view, receiver.as_ref()].iter().all(|s| {
+                    s.window
+                        .active_tab()
+                        .is_some_and(|t| model::navigation::allowed(&t.url))
+                })
+            {
+                let mut at = screen;
+                if ScreenToClient(*dest, &mut at) != 0 {
+                    if let Some(left) =
+                        super::split_hint::side(&receiver.layout, receiver.geometry.2, at)
+                    {
+                        update_tab_drop_marker(None);
+                        if release {
+                            state.group_motion.flight.take();
+                            super::split_hint::hide(*dest);
+                            queue(Msg::ReturnTab(wid, id, origin, Some(left)));
+                        } else {
+                            super::split_hint::show(
+                                *dest,
+                                &receiver.layout,
+                                receiver.geometry.2,
+                                left,
+                            );
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+        hide_origin_hint(origin.window);
+    }
     let mut marker = None;
     let mut preview = None;
     let mut allowed = true;
@@ -431,6 +542,27 @@ pub(super) unsafe fn drag(
         }
         return;
     }
+    if let Action::Select(id) = action {
+        if let Some(TabDropTarget::Window(dest, target, Some(at))) = target {
+            let pinned = view.tab_order.iter().any(|t| t.id == id && t.pinned);
+            let (index, bounds) = destination(&target, at, pinned);
+            if release {
+                queue(Msg::Drag(wid, id, target.window.id, index));
+            } else {
+                update_tab_drop_marker(bounds.map(|rect| TabDropMarker {
+                    source: hwnd,
+                    destination: dest,
+                    rect,
+                    group_extent: tab_extent(&target, pinned),
+                }));
+                SetCursor(LoadCursorW(null_mut(), IDC_SIZEALL));
+            }
+        }
+        return;
+    }
+    let Action::ToggleGroup(gid) = action else {
+        return;
+    };
     match target {
         Some(TabDropTarget::Window(dest, _, Some(_))) if dest == hwnd => {
             let delta = if view.settings.vertical {
@@ -488,7 +620,7 @@ pub(super) unsafe fn drag(
             }
         }
         Some(TabDropTarget::Detach) => {
-            if release || !state.group_motion.pending.replace(true) {
+            if release || state.group_motion.request() {
                 queue(Msg::TearGroup(wid, gid, screen.x, screen.y, !release));
             }
         }

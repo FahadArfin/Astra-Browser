@@ -4,7 +4,7 @@
 mod accessibility;
 mod caption;
 mod drag_motion;
-mod drag_preview;
+pub(crate) use group_motion::{Payload, TabOrigin};
 mod drop_links;
 mod floating;
 mod group_motion;
@@ -182,13 +182,7 @@ pub fn register() -> Result<(), String> {
             lpszClassName: NOTICE_CLASS,
             ..Default::default()
         };
-        for definition in [
-            class,
-            notice,
-            preview::class(),
-            split_hint::class(),
-            drag_preview::class(),
-        ] {
+        for definition in [class, notice, preview::class(), split_hint::class()] {
             if RegisterClassExW(&definition) == 0 {
                 let err = io::Error::last_os_error();
                 if err.raw_os_error() != Some(ERROR_CLASS_ALREADY_EXISTS as i32) {
@@ -2370,6 +2364,7 @@ unsafe fn tab_drop_target(
     Some(TabDropTarget::Window(dest, view, strip_pos))
 }
 
+#[cfg(test)]
 fn marker_rect(view: &Snapshot, p: POINT, pinned: bool) -> Option<RECT> {
     let (_, r, after) = insertion_anchor(view, p, Some(pinned))?;
     Some(boundary_marker(view, r, after))
@@ -2419,7 +2414,6 @@ unsafe fn update_tab_drop_marker(next: Option<TabDropMarker>) {
 }
 
 unsafe fn clear_tab_drop_marker(hwnd: HWND) {
-    drag_preview::hide(hwnd);
     if let Some(owner) = host(hwnd) {
         owner.drag_motion.clear(hwnd);
         if let Some(view) = owner.view.borrow().as_ref() {
@@ -2457,20 +2451,9 @@ unsafe fn tab_drag_feedback(hwnd: HWND, src: &Host, view: &Snapshot, id: u64, p:
     }
     if matches!(target, Some(TabDropTarget::Detach)) {
         let mut screen = p;
-        if ClientToScreen(hwnd, &mut screen) != 0 {
-            if let Some(tab) = view.window.tabs.iter().find(|t| t.id == id) {
-                drag_preview::show(
-                    hwnd,
-                    screen,
-                    view.geometry.2,
-                    &page_title(tab),
-                    id,
-                    ui::theme::Theme::for_window(hwnd).dark,
-                );
-            }
+        if ClientToScreen(hwnd, &mut screen) != 0 && src.group_motion.request() {
+            queue(Msg::TearOff(view.window.id, id, screen.x, screen.y, true));
         }
-    } else {
-        drag_preview::hide(hwnd);
     }
     if let (Some(TabDropTarget::Window(dest, target, Some(at))), Some(press)) =
         (&target, src.press.get())
@@ -2491,18 +2474,17 @@ unsafe fn tab_drag_feedback(hwnd: HWND, src: &Host, view: &Snapshot, id: u64, p:
         src.drag_motion.clear(hwnd);
     }
     let marker = match &target {
-        Some(TabDropTarget::Window(destination, target, Some(p))) if *destination != hwnd => view
-            .window
-            .tabs
-            .iter()
-            .find(|tab| tab.id == id)
-            .and_then(|tab| marker_rect(target, *p, tab.pinned))
-            .map(|rect| TabDropMarker {
-                group_extent: 0,
-                source: hwnd,
-                destination: *destination,
-                rect,
-            }),
+        Some(TabDropTarget::Window(destination, target, Some(p))) if *destination != hwnd => {
+            let pinned = view.tab_order.iter().any(|t| t.id == id && t.pinned);
+            group_motion::destination(target, *p, pinned)
+                .1
+                .map(|rect| TabDropMarker {
+                    group_extent: group_motion::tab_extent(target, pinned),
+                    source: hwnd,
+                    destination: *destination,
+                    rect,
+                })
+        }
         _ => None,
     };
     update_tab_drop_marker(marker);
@@ -2533,12 +2515,18 @@ unsafe fn drop_tab(
         Some(TabDropTarget::Detach) => {
             let mut screen = p;
             if ClientToScreen(hwnd, &mut screen) != 0 {
-                queue(Msg::TearOff(wid, id, screen.x, screen.y));
+                queue(Msg::TearOff(wid, id, screen.x, screen.y, false));
             }
         }
         Some(TabDropTarget::Window(dest, target, strip_pos)) => {
-            let index =
-                strip_pos.map_or(target.tab_order.len(), |p| insertion_index(&target, id, p));
+            let index = strip_pos.map_or(target.tab_order.len(), |p| {
+                if dest == hwnd {
+                    insertion_index(&target, id, p)
+                } else {
+                    let pinned = view.tab_order.iter().any(|t| t.id == id && t.pinned);
+                    group_motion::destination(&target, p, pinned).0
+                }
+            });
             if dest == hwnd && in_tab_strip(&view.layout, p) {
                 if let Some(other) = intent.0 {
                     queue(Msg::GroupDrop(wid, id, other));
@@ -2986,7 +2974,15 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                         state.press.set(Some(press));
                         state.preview.cancel(hwnd);
                         hover(hwnd, &state, &view, None);
-                        group_motion::drag(hwnd, &state, &view, gid, start, p, false);
+                        group_motion::drag(
+                            hwnd,
+                            &state,
+                            &view,
+                            Action::ToggleGroup(gid),
+                            start,
+                            p,
+                            false,
+                        );
                     }
                 }
                 Some(
@@ -3007,9 +3003,13 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                         state.preview.cancel(hwnd);
                         SetFocus(hwnd);
                     }
-                    if GetCapture() == hwnd {
+                    if GetCapture() == hwnd && wp & 1 != 0 {
                         hover(hwnd, &state, &view, None);
-                        tab_drag_feedback(hwnd, &state, &view, id, p);
+                        if state.group_motion.flying() {
+                            group_motion::drag(hwnd, &state, &view, press.action, start, p, false);
+                        } else {
+                            tab_drag_feedback(hwnd, &state, &view, id, p);
+                        }
                     }
                 }
                 _ => {
@@ -3057,10 +3057,12 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             let Some(press) = state.press.take() else {
                 return 0;
             };
-            if let Action::ToggleGroup(gid) = press.action {
-                if press.dragging && GetCapture() == hwnd {
-                    group_motion::drag(hwnd, &state, &view, gid, press.start, p, true);
-                }
+            let live = state.group_motion.flying();
+            if press.dragging
+                && GetCapture() == hwnd
+                && (live || matches!(press.action, Action::ToggleGroup(_)))
+            {
+                group_motion::drag(hwnd, &state, &view, press.action, press.start, p, true);
             }
             let intent = match press.action {
                 Action::Select(id) if press.dragging && GetCapture() == hwnd => {
@@ -3077,6 +3079,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
             if press.dragging {
                 if let Action::Select(id) = press.action {
+                    if live {
+                        return 0;
+                    }
                     drop_tab(hwnd, &state, &view, id, p, intent);
                 }
             } else if layout.hit(p.x, p.y) == Some(press.action) {
