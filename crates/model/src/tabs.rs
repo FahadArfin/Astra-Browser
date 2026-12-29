@@ -812,7 +812,7 @@ impl Session {
     }
 
     /// Move every member and the original group into a new window.
-    fn take_group(&mut self, wid: u64, gid: u64) -> Option<Window> {
+    fn take_group(&mut self, wid: u64, gid: u64, restore: Option<u64>) -> Option<Window> {
         let source_index = self.windows.iter().position(|window| window.id == wid)?;
         let source = &self.windows[source_index];
         let group_index = source.groups.iter().position(|group| group.id == gid)?;
@@ -856,7 +856,18 @@ impl Session {
             self.windows.remove(source_index);
         } else {
             if let Some(index) = selection {
-                source.select_neighbor(index);
+                // A group passing through this window temporarily owned focus.
+                // Avoid opening a collapsed neighbor when the group leaves.
+                if let Some(active) = restore.filter(|id| {
+                    source
+                        .tabs
+                        .iter()
+                        .any(|t| t.id == *id && t.workspace == source.workspace)
+                }) {
+                    source.active = active;
+                } else {
+                    source.select_neighbor(index);
+                }
             }
             source.validate_split();
             shrink_sparse(&mut source.tabs);
@@ -876,7 +887,16 @@ impl Session {
     }
 
     pub fn move_group_to_new_window(&mut self, wid: u64, gid: u64) -> Option<u64> {
-        let group = self.take_group(wid, gid)?;
+        self.detach_dragged_group(wid, gid, None)
+    }
+
+    pub fn detach_dragged_group(
+        &mut self,
+        wid: u64,
+        gid: u64,
+        restore: Option<u64>,
+    ) -> Option<u64> {
+        let group = self.take_group(wid, gid, restore)?;
         // Keep all moved IDs visible to the allocator, even after ID wraparound.
         let index = self.windows.len();
         self.windows.push(group);
@@ -887,13 +907,24 @@ impl Session {
 
     /// Transfer the live tabs without closing, duplicating or archiving them.
     pub fn transfer_group(&mut self, wid: u64, gid: u64, dest: u64, index: usize) -> bool {
+        self.transfer_dragged_group(wid, gid, dest, index, None)
+    }
+
+    pub fn transfer_dragged_group(
+        &mut self,
+        wid: u64,
+        gid: u64,
+        dest: u64,
+        index: usize,
+        restore: Option<u64>,
+    ) -> bool {
         let Some(target) = self.window(dest) else {
             return false;
         };
         if wid == dest || index > target.tabs.len() || target.groups.iter().any(|g| g.id == gid) {
             return false;
         }
-        let Some(mut moved) = self.take_group(wid, gid) else {
+        let Some(mut moved) = self.take_group(wid, gid, restore) else {
             return false;
         };
         // Removing the final source tab can change the destination's window index.

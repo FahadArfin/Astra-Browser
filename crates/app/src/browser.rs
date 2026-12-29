@@ -1619,10 +1619,19 @@ impl App {
                 // A rejected group transfer must leave the original capture and drag intact.
                 let payload = match action {
                     Action::ToggleGroup(gid) => {
-                        if !self.state.session.transfer_group(wid, gid, to, index) {
+                        let receiver = self.state.session.window(to).map(|w| (to, w.active));
+                        if !self.state.session.transfer_dragged_group(
+                            wid,
+                            gid,
+                            to,
+                            index,
+                            src.receiver_selection(wid),
+                        ) {
                             return Ok(());
                         }
-                        frame::Payload::Group(gid, src.take_drag_origin().unwrap_or(fallback))
+                        let mut origin = src.take_drag_origin().unwrap_or(fallback);
+                        origin.receiver = receiver;
+                        frame::Payload::Group(gid, origin)
                     }
                     Action::Select(id) => {
                         // Keep a collapsed label under the cursor during handoff. Selecting
@@ -1852,12 +1861,14 @@ impl App {
                     wid
                 } else if let Some(target) = session.window(origin.window) {
                     let at = origin.index.min(target.tabs.len());
-                    if !session.transfer_group(wid, gid, origin.window, at) {
+                    let restore = origin.receiver.filter(|r| r.0 == wid).map(|r| r.1);
+                    if !session.transfer_dragged_group(wid, gid, origin.window, at, restore) {
                         return Ok(());
                     }
                     origin.window
                 } else if origin.solo {
-                    let Some(restored) = session.move_group_to_new_window(wid, gid) else {
+                    let restore = origin.receiver.filter(|r| r.0 == wid).map(|r| r.1);
+                    let Some(restored) = session.detach_dragged_group(wid, gid, restore) else {
                         return Ok(());
                     };
                     if let Some(w) = session.window_mut(restored) {
@@ -1926,7 +1937,9 @@ impl App {
                     }
                     wid
                 } else {
-                    let Some(dest) = self.state.session.move_group_to_new_window(wid, gid) else {
+                    let restore = origin.receiver.filter(|r| r.0 == wid).map(|r| r.1);
+                    let Some(dest) = self.state.session.detach_dragged_group(wid, gid, restore)
+                    else {
                         return Ok(());
                     };
                     if let Some(w) = self.state.session.window_mut(dest) {

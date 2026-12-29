@@ -107,8 +107,21 @@ pub(super) fn repaint(hwnd: HWND, view: &Snapshot) {
 }
 
 impl GroupMotion {
+    fn settle_strip(&self, hwnd: HWND, from: Rc<ui::Layout>, view: &Snapshot) {
+        if motion::animations_enabled() && unsafe { SetTimer(hwnd, GAP_TIMER, 12, None) } != 0 {
+            self.gap.replace(Some(Gap {
+                from,
+                to: view.layout.clone(),
+                started: Instant::now(),
+                closing: true,
+                animate: true,
+            }));
+            repaint(hwnd, view);
+        }
+    }
+
     pub(super) fn change(&self, hwnd: HWND, prev: &Snapshot, next: &Snapshot) {
-        self.gap.borrow_mut().take();
+        let prior_gap = self.gap.take();
         unsafe {
             KillTimer(hwnd, GAP_TIMER);
         }
@@ -131,6 +144,19 @@ impl GroupMotion {
             || next.geometry.3
             || prev.settings.vertical != next.settings.vertical
         {
+            return;
+        }
+        if prev.window.groups.iter().any(|g| {
+            !next.window.groups.iter().any(|n| n.id == g.id)
+                && prev.tab_order.iter().any(|t| t.group == Some(g.id))
+                && !next.tab_order.iter().any(|t| t.group == Some(g.id))
+        }) && prev.tab_order.len() > next.tab_order.len()
+        {
+            // Continue from the current on-screen positions on a quick reversal.
+            let from = prior_gap
+                .as_ref()
+                .map_or_else(|| prev.layout.clone(), Gap::layout);
+            self.settle_strip(hwnd, from, next);
             return;
         }
         let Some(group) = next.window.groups.iter().find(|g| {
@@ -463,6 +489,13 @@ impl super::Frame {
                 .get()
                 .is_some_and(|p| p.dragging && p.action == action)
     }
+    pub(crate) fn receiver_selection(&self, wid: u64) -> Option<u64> {
+        let Payload::Group(_, origin) = self.host.group_motion.docked.get()? else {
+            return None;
+        };
+        origin.receiver.filter(|r| r.0 == wid).map(|r| r.1)
+    }
+
     pub(crate) fn take_drag_origin(&self) -> Option<DragOrigin> {
         let motion = &self.host.group_motion;
         match motion
@@ -498,16 +531,7 @@ impl super::Frame {
             start: at,
             dragging: true,
         }));
-        if motion::animations_enabled() && unsafe { SetTimer(self.hwnd, GAP_TIMER, 12, None) } != 0
-        {
-            motion.gap.replace(Some(Gap {
-                from: old,
-                to: view.layout.clone(),
-                started: Instant::now(),
-                closing: true,
-                animate: true,
-            }));
-        }
+        motion.settle_strip(self.hwnd, old, &view);
         if let Payload::Tab(id, _) = payload {
             self.host
                 .drag_motion
@@ -525,7 +549,16 @@ impl super::Frame {
     }
 
     pub(crate) fn drag_layout(&self) -> Option<Rc<ui::Layout>> {
-        Some(self.host.view.borrow().as_ref()?.layout.clone())
+        let view = self.host.view.borrow();
+        let view = view.as_ref()?;
+        Some(
+            self.host
+                .group_motion
+                .gap
+                .borrow()
+                .as_ref()
+                .map_or_else(|| view.layout.clone(), Gap::layout),
+        )
     }
 
     pub(crate) fn capture_drag(&self) {
@@ -880,6 +913,44 @@ pub(super) unsafe fn drag(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn group_round_trip_restores_receiver_without_expanding_its_neighbor() {
+        for floating in [false, true] {
+            let mut s = model::Session::default();
+            let home = s.new_window(String::new());
+            let a = s.new_tab(home, String::new(), false);
+            let b = s.new_tab(home, String::new(), false);
+            let gid = s.create_group(a, "Music".into(), "#F59667".into()).unwrap();
+            s.set_group(b, Some(gid));
+            s.select(b);
+            let dest = s.new_window(String::new());
+            let active = s.window(dest).unwrap().active;
+            let neighbor = s.new_tab(dest, String::new(), false);
+            s.create_group(neighbor, "Work".into(), "#5998F6".into())
+                .unwrap();
+            s.select(active);
+            s.window_mut(dest).unwrap().groups[0].collapsed = true;
+            assert!(s.transfer_dragged_group(home, gid, dest, 1, None));
+            assert_eq!(s.window(dest).unwrap().active, b);
+            if floating {
+                let detached = s.detach_dragged_group(dest, gid, Some(active)).unwrap();
+                assert!(s.transfer_dragged_group(detached, gid, home, 1, None));
+                assert!(s.window(detached).is_none());
+            } else {
+                assert!(s.transfer_dragged_group(dest, gid, home, 1, Some(active)));
+            }
+            let receiver = s.window(dest).unwrap();
+            assert_eq!(receiver.active, active);
+            assert!(receiver.groups[0].collapsed);
+            let original = s.window(home).unwrap();
+            assert_eq!(original.active, b);
+            assert_eq!(
+                original.group_tabs(gid).map(|t| t.id).collect::<Vec<_>>(),
+                [a, b]
+            );
+        }
+    }
+
     #[test]
     fn leaving_receiver_keeps_fold_clock_and_removes_departing_tab() {
         for vertical in [false, true] {

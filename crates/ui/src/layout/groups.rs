@@ -290,8 +290,10 @@ impl Layout {
                 *r = blend(*old, *r, t);
             }
         }
-        for (r, old) in out.group_runs.iter_mut().zip(&from.group_runs) {
-            if r.id == old.id {
+        // A whole group entering or leaving changes every subsequent
+        // index. Keep each rail attached to its own animated label.
+        for r in &mut out.group_runs {
+            if let Some(old) = from.group_runs.iter().find(|old| old.id == r.id) {
                 r.chip = blend(old.chip, r.chip, t);
                 r.rail = blend(old.rail, r.rail, t);
             }
