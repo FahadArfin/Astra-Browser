@@ -346,6 +346,7 @@ fn dormancy_label_left(title_left: i32, right: i32, dpi: u32) -> Option<i32> {
 }
 
 struct ChromeState<'a> {
+    active_left: Option<i32>,
     window: &'a Window,
     site_muted_tabs: &'a HashSet<u64>,
     hover: Option<Action>,
@@ -1090,8 +1091,59 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    fn tab_background(&self, id: u64, w: &Window, hot: u32, style: TabStyle) -> u32 {
+    // The active tab shares the toolbar surface. Paint the convex top and
+    // concave feet at pixel centers so fractional DPI keeps the join smooth.
+    fn foreground_tab(&self, r: RECT, color: u32) {
+        let radius = self
+            .d(8)
+            .min((r.right - r.left) / 2)
+            .min((r.bottom - r.top) / 2);
+        let foot = self.d(6).min(radius);
+        self.fill(
+            rect(r.left, r.top + radius, r.right, r.bottom - foot),
+            color,
+        );
+        let arc = |y: i32, inset: f64| {
+            let offset = inset.floor() as i32;
+            let left = r.left + offset;
+            let right = r.right - offset;
+            self.fill(rect(left + 1, y, right - 1, y + 1), color);
+            let edge = blend(
+                color,
+                self.colors.tray,
+                ((inset - offset as f64) * 100.).round() as u32,
+            );
+            self.fill(rect(left, y, left + 1, y + 1), edge);
+            self.fill(rect(right - 1, y, right, y + 1), edge);
+        };
+        for y in 0..radius {
+            let dy = (radius - y) as f64 - 0.5;
+            arc(
+                r.top + y,
+                radius as f64 - ((radius * radius) as f64 - dy * dy).sqrt(),
+            );
+        }
+        for y in 0..foot {
+            let dy = y as f64 + 0.5;
+            arc(
+                r.bottom - foot + y,
+                ((foot * foot) as f64 - dy * dy).sqrt() - foot as f64,
+            );
+        }
+    }
+
+    fn tab_background(
+        &self,
+        id: u64,
+        w: &Window,
+        hot: u32,
+        style: TabStyle,
+        horizontal: bool,
+    ) -> u32 {
         let p = self.colors;
+        if horizontal && style == TabStyle::Static && id == w.active && !p.high {
+            return p.surface;
+        }
         if style == TabStyle::Lifted || id == w.active {
             if p.high {
                 p.hover
@@ -1165,7 +1217,7 @@ impl<'a> Canvas<'a> {
         let lifted = style == TabStyle::Lifted;
         let hot_level =
             (hover_level(Action::Select(tab.id)) + hover_level(Action::Close(tab.id))).min(100);
-        let bg = self.tab_background(tab.id, w, hot_level, style);
+        let bg = self.tab_background(tab.id, w, hot_level, style, horizontal);
         let highlighted = p.high && (active || lifted || hot_level != 0);
         let fg = if highlighted {
             p.hover_text
@@ -1180,7 +1232,17 @@ impl<'a> Canvas<'a> {
                 hot_level,
             )
         };
-        if lifted || (active && !p.high) || split {
+        if horizontal && active && style == TabStyle::Static {
+            self.foreground_tab(
+                rect(
+                    r.left,
+                    r.top - if tab.group.is_none() { d(2) } else { 0 },
+                    r.right,
+                    r.bottom + d(2),
+                ),
+                bg,
+            );
+        } else if lifted || (active && !p.high) || split {
             let edge = if lifted {
                 if p.high {
                     p.ink
@@ -1200,18 +1262,9 @@ impl<'a> Canvas<'a> {
         } else if hot_level != 0 || active || style == TabStyle::Sliding {
             self.rounded(r, 8, bg);
         }
-        if active {
-            let mark = if horizontal {
-                rect(
-                    r.left + d(8),
-                    r.top + d(1),
-                    (r.left + d(25)).min(r.right - d(8)),
-                    r.top + d(3),
-                )
-            } else {
-                let y = (r.top + r.bottom) / 2;
-                rect(r.left + d(2), y - d(7), r.left + d(4), y + d(7))
-            };
+        if active && !horizontal {
+            let y = (r.top + r.bottom) / 2;
+            let mark = rect(r.left + d(2), y - d(7), r.left + d(4), y + d(7));
             self.fill(mark, if p.high { fg } else { p.accent });
         }
         let compact = r.right - r.left < d(88);
@@ -1222,6 +1275,7 @@ impl<'a> Canvas<'a> {
             && !lifted
             && hot_level == 0
             && !compact
+            && state.active_left != Some(r.right + d(4))
         {
             self.fill(
                 rect(r.right - d(1), r.top + d(8), r.right, r.bottom - d(8)),
@@ -1637,7 +1691,7 @@ impl<'a> Canvas<'a> {
                 {
                     return;
                 }
-                let base = self.tab_background(id, w, hot, style);
+                let base = self.tab_background(id, w, hot, style, horizontal);
                 self.button(r, action, base, state, 0);
             }
             _ => {}
@@ -1809,7 +1863,13 @@ impl<'a> Canvas<'a> {
             .is_some_and(|motion| self.moving_tabs(l, state, motion, &visible, &paint_groups));
         // Hit precedence is the reverse of draw order.
         for &(r, a) in l.hits[..l.chrome_count].iter().rev() {
-            if !visible(r) {
+            // Partial repaints can touch just the curved foot outside the hit box.
+            let paint_bounds = if bar.left == 0 && a == Action::Select(w.active) {
+                inset(r, -self.d(6), -self.d(2))
+            } else {
+                r
+            };
+            if !visible(paint_bounds) {
                 continue;
             }
             match a {
@@ -2122,6 +2182,9 @@ pub unsafe fn paint(
             glyphs: icons::GlyphPainter::new(),
         };
         let chrome = ChromeState {
+            active_left: l.hits[..l.chrome_count]
+                .iter()
+                .find_map(|(r, a)| (*a == Action::Select(w.active)).then_some(r.left)),
             window: w,
             site_muted_tabs,
             hover,
@@ -2296,6 +2359,7 @@ fn toolbar_button_fades_between_resting_and_hovered_fill() {
             assert!(!original.is_null());
             let samples = levels.map(|amount| {
                 let state = ChromeState {
+                    active_left: None,
                     window: &window,
                     site_muted_tabs: &muted,
                     hover: (amount == 100).then_some(Action::Menu),
@@ -2383,10 +2447,10 @@ fn contrast_chrome_paints_windows_system_colors() {
             COLOR_HIGHLIGHT,
         ),
         (
-            "selected tab indicator",
+            "selected tab joins toolbar",
             active.left + 15,
-            active.top + 2,
-            COLOR_HIGHLIGHTTEXT,
+            layout.toolbar.top - 1,
+            COLOR_HIGHLIGHT,
         ),
         (
             "address outline",
@@ -2415,6 +2479,7 @@ fn contrast_chrome_paints_windows_system_colors() {
         {
             let canvas = Canvas::new(dc, dpi, colors, &resources, dirty).unwrap();
             let state = ChromeState {
+                active_left: None,
                 window: &window,
                 site_muted_tabs: &HashSet::new(),
                 hover: None,
