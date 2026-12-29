@@ -7,6 +7,7 @@ mod drag_motion;
 mod drag_preview;
 mod drop_links;
 mod floating;
+mod group_motion;
 pub(crate) mod keyboard;
 pub(crate) mod motion;
 mod preview;
@@ -404,6 +405,15 @@ impl Snapshot {
                     _ => None,
                 })
                 .collect();
+            // A collapsed label has no Select hit. Retain its pin lane for group dragging.
+            if window.groups.iter().any(|g| g.collapsed) {
+                displayed.extend(
+                    window
+                        .strip_entries()
+                        .filter(|t| t.pinned && t.group.is_some())
+                        .map(|t| t.id),
+                );
+            }
             // The panes can need a tab even with no corresponding hit rectangle.
             displayed.extend(window.active_tab().map(|tab| tab.id));
             if layout.second.is_some() {
@@ -699,6 +709,7 @@ struct Host {
     keyboard: keyboard::Navigation,
     press: Cell<Option<Press>>,
     drag_motion: drag_motion::DragMotion,
+    group_motion: group_motion::GroupMotion,
     middle_press: Cell<Option<Action>>,
     wheel: wheel::Wheel,
     resize: resize::Resize,
@@ -1117,6 +1128,7 @@ impl Frame {
                 keyboard: keyboard::Navigation::default(),
                 press: Cell::default(),
                 drag_motion: Default::default(),
+                group_motion: Default::default(),
                 middle_press: Cell::default(),
                 wheel: wheel::Wheel::default(),
                 resize: resize::Resize::default(),
@@ -1236,6 +1248,9 @@ impl Frame {
             };
             if unchanged_layout.is_none() {
                 clear_tab_drop_marker(self.hwnd);
+                if let Some(old) = prev {
+                    self.host.group_motion.change(self.hwnd, old, &view);
+                }
                 self.host.keyboard.reconcile(&view);
             }
             if let Some(old) = prev.filter(|old| {
@@ -2393,6 +2408,9 @@ unsafe fn clear_tab_drop_marker(hwnd: HWND) {
     drag_preview::hide(hwnd);
     if let Some(owner) = host(hwnd) {
         owner.drag_motion.clear(hwnd);
+        if let Some(view) = owner.view.borrow().as_ref() {
+            owner.group_motion.clear_drag(hwnd, view);
+        }
     }
     split_hint::hide(hwnd);
     if TAB_DROP_MARKER
@@ -2747,6 +2765,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         WM_TIMER if wp == preview::HOVER_TIMER => state.preview.show(hwnd, &state, &view),
         WM_TIMER if wp == transitions::TIMER => state.transitions.tick(hwnd, layout),
+        WM_TIMER if wp == group_motion::TIMER => state.group_motion.tick(hwnd, &view),
         WM_TIMER if wp == drag_motion::TIMER => state.drag_motion.tick(hwnd),
         WM_TIMER if wp == resize::TIMER => {
             // Let the resize loop reuse its layout unless another callback holds it.
@@ -2780,11 +2799,19 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             let hover = state.hover.get();
             let focused = GetFocus() == state.edit;
             let now = state.transitions.time();
+            let animation = if interim.is_none() {
+                state.group_motion.frame(&view)
+            } else {
+                None
+            };
+            let (paint_layout, window) = animation
+                .as_ref()
+                .map_or((layout, &view.window), |(l, w)| (l, w));
             ui::paint(
                 hwnd,
-                layout,
+                paint_layout,
                 dpi,
-                &view.window,
+                window,
                 &view.settings,
                 &view.site_muted_tabs,
                 hover,
@@ -2928,6 +2955,34 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             match state.press.get() {
                 Some(
                     mut press @ Press {
+                        action: Action::ToggleGroup(gid),
+                        start,
+                        ..
+                    },
+                ) if press.dragging
+                    || (p.x - start.x).abs() >= GetSystemMetricsForDpi(SM_CXDRAG, dpi)
+                    || (p.y - start.y).abs() >= GetSystemMetricsForDpi(SM_CYDRAG, dpi) =>
+                {
+                    if GetCapture() == hwnd {
+                        press.dragging = true;
+                        state.press.set(Some(press));
+                        state.preview.cancel(hwnd);
+                        hover(hwnd, &state, &view, None);
+                        let delta = if view.settings.vertical {
+                            p.y - start.y
+                        } else {
+                            p.x - start.x
+                        };
+                        state.group_motion.preview(
+                            hwnd,
+                            &view,
+                            layout.group_drag(&view.window, gid, delta).map(|v| v.0),
+                        );
+                        SetCursor(LoadCursorW(null_mut(), IDC_SIZEALL));
+                    }
+                }
+                Some(
+                    mut press @ Press {
                         action: Action::Select(id),
                         start,
                         ..
@@ -2994,6 +3049,20 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             let Some(press) = state.press.take() else {
                 return 0;
             };
+            if let Action::ToggleGroup(gid) = press.action {
+                if press.dragging && GetCapture() == hwnd && in_tab_strip(layout, p) {
+                    let delta = if view.settings.vertical {
+                        p.y - press.start.y
+                    } else {
+                        p.x - press.start.x
+                    };
+                    if let Some((_, Some((anchor, after)))) =
+                        layout.group_drag(&view.window, gid, delta)
+                    {
+                        queue(Msg::MoveGroup(wid, gid, anchor, after));
+                    }
+                }
+            }
             let intent = match press.action {
                 Action::Select(id) if press.dragging && GetCapture() == hwnd => {
                     state.drag_motion.drop_intent(id, p)

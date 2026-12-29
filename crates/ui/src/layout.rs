@@ -6,8 +6,12 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::{HTCAPTION, HTCLIENT, HTCLOSE, HTMAXBUTTON, HTMINBUTTON},
 };
 
-#[derive(Default)]
+mod groups;
+
+#[derive(Default, Clone)]
 pub struct Layout {
+    pub(crate) raised_group: Option<(u64, usize, RECT)>,
+    pub(crate) fold_clip: Option<(u64, RECT)>,
     pub address: RECT,
     pub content: RECT,
     pub second: Option<RECT>,
@@ -26,6 +30,7 @@ pub struct Layout {
     pub(crate) headers: Option<[RECT; 2]>,
 }
 
+#[derive(Clone)]
 pub(crate) struct GroupRun {
     pub(crate) id: u64,
     pub(crate) chip: RECT,

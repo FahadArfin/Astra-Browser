@@ -859,6 +859,62 @@ impl Session {
         Some(id)
     }
 
+    /// Reorder whole groups in the current workspace, keeping both pin lanes intact.
+    /// Use an identity rather than a stale strip index if a tab closes during the drag.
+    pub fn reorder_group(
+        &mut self,
+        wid: u64,
+        gid: u64,
+        anchor: crate::Action,
+        after: bool,
+    ) -> bool {
+        use crate::Action;
+        let Some(w) = self.window_mut(wid) else {
+            return false;
+        };
+        let key = |t: &Tab| t.group.map_or(Action::Select(t.id), Action::ToggleGroup);
+        let source = Action::ToggleGroup(gid);
+        if source == anchor || !w.groups.iter().any(|g| g.id == gid) {
+            return false;
+        }
+        let mut changed = false;
+        for pinned in [false, true] {
+            let slots: Vec<_> = w
+                .tabs
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| t.workspace == w.workspace && t.pinned == pinned)
+                .map(|(i, _)| i)
+                .collect();
+            let sequence: Vec<_> = slots.iter().map(|&i| key(&w.tabs[i])).collect();
+            if !sequence.contains(&source) || !sequence.contains(&anchor) {
+                continue;
+            }
+            // Sort only indices first. Swap each tab into place without copying its session data.
+            let mut order: Vec<_> = (0..slots.len())
+                .filter(|&i| sequence[i] != source)
+                .collect();
+            let at = if after {
+                order.iter().rposition(|&i| sequence[i] == anchor).unwrap() + 1
+            } else {
+                order.iter().position(|&i| sequence[i] == anchor).unwrap()
+            };
+            order.splice(at..at, (0..slots.len()).filter(|&i| sequence[i] == source));
+            for start in 0..order.len() {
+                let mut pos = start;
+                while order[pos] != start {
+                    let next = order[pos];
+                    w.tabs.swap(slots[pos], slots[next]);
+                    order[pos] = pos;
+                    pos = next;
+                    changed = true;
+                }
+                order[pos] = pos;
+            }
+        }
+        changed
+    }
+
     pub fn suggest_group_name(&mut self, wid: u64, gid: u64) {
         let Some(window) = self.window_mut(wid) else {
             return;
@@ -1628,6 +1684,40 @@ mod tests {
         assert!(session.window(dest).is_none());
         assert_eq!(tab_ids(session.window(next).unwrap()), [hidden, moved]);
         assert!(session.closed_windows.is_empty());
+    }
+
+    #[test]
+    fn drag_whole_group_preserves_state_and_other_groups() {
+        use crate::Action;
+        let mut s = Session::default();
+        let w = s.new_window("a".into());
+        let a = s.window(w).unwrap().active;
+        let b = s.new_tab(w, "b".into(), false);
+        let c = s.new_tab(w, "c".into(), false);
+        let d = s.new_tab(w, "d".into(), false);
+        let e = s.new_tab(w, "e".into(), true);
+        let g = s.create_group(a, "First".into(), "blue".into()).unwrap();
+        s.set_group(b, Some(g));
+        let h = s.create_group(c, "Second".into(), "green".into()).unwrap();
+        s.set_group(d, Some(h));
+        let ids = |s: &Session| {
+            s.window(w)
+                .unwrap()
+                .tabs
+                .iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>()
+        };
+        assert!(s.reorder_group(w, g, Action::ToggleGroup(h), true));
+        assert_eq!(ids(&s), [c, d, a, b, e]);
+        s.toggle_group(w, g);
+        assert!(s.reorder_group(w, g, Action::Select(e), true));
+        assert_eq!(ids(&s), [c, d, e, a, b]);
+        assert!(s.reorder_group(w, g, Action::ToggleGroup(h), false));
+        assert_eq!(ids(&s), [a, b, c, d, e]);
+        assert_eq!(s.window(w).unwrap().active, e);
+        assert!(s.window(w).unwrap().groups[0].collapsed);
+        assert!(!s.reorder_group(w, g, Action::Select(99999), false));
     }
 
     #[test]

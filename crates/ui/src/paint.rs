@@ -1881,8 +1881,11 @@ impl<'a> Canvas<'a> {
             }
         }
         // Keep each chip above sliding neighbors but below the lifted tab.
-        let paint_groups = || {
+        let paint_layer = |raised: bool| {
             for run in &l.group_runs {
+                if l.raised_group.is_some_and(|(gid, _, _)| gid == run.id) != raised {
+                    continue;
+                }
                 let rail_visible = visible(run.rail);
                 let chip_visible = visible(run.chip);
                 if !rail_visible && !chip_visible {
@@ -1900,10 +1903,16 @@ impl<'a> Canvas<'a> {
                 }
             }
         };
+        let paint_groups = || paint_layer(false);
         let moving = tab_motion
             .is_some_and(|motion| self.moving_tabs(l, state, motion, &visible, &paint_groups));
         // Hit precedence is the reverse of draw order.
-        for &(r, a) in l.hits[..l.chrome_count].iter().rev() {
+        for (index, &(r, a)) in l.hits[..l.chrome_count].iter().enumerate().rev() {
+            if let Some((_, _, cover)) = l.raised_group.filter(|(_, count, _)| index + 1 == *count)
+            {
+                paint_groups();
+                self.fill(cover, p.tray);
+            }
             let mut r = r;
             if moving && a == Action::NewTab {
                 let shift = tab_motion.map_or(0, |m| m.plus_shift);
@@ -1927,7 +1936,46 @@ impl<'a> Canvas<'a> {
             match a {
                 Action::Select(_) | Action::Close(_) => {
                     if !moving {
-                        self.tab_control(r, a, state, bar.left == 0, TabStyle::Static);
+                        let clip = l.fold_clip.and_then(|(gid, bounds)| {
+                            let (Action::Select(id) | Action::Close(id)) = a else {
+                                return None;
+                            };
+                            w.tabs
+                                .iter()
+                                .any(|tab| tab.id == id && tab.group == Some(gid))
+                                .then_some(bounds)
+                        });
+                        let draw =
+                            || self.tab_control(r, a, state, bar.left == 0, TabStyle::Static);
+                        if let Some(bounds) = clip {
+                            if intersection(r, bounds).is_none() {
+                                continue;
+                            }
+                            unsafe {
+                                if let Some(gpu) = self.gpu {
+                                    gpu.ctx.PushAxisAlignedClip(&resident::bounds(bounds),windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_ALIASED);
+                                    draw();
+                                    gpu.ctx.PopAxisAlignedClip();
+                                } else {
+                                    let saved = SaveDC(self.dc);
+                                    if saved != 0 {
+                                        if IntersectClipRect(
+                                            self.dc,
+                                            bounds.left,
+                                            bounds.top,
+                                            bounds.right,
+                                            bounds.bottom,
+                                        ) != ERROR
+                                        {
+                                            draw();
+                                        }
+                                        RestoreDC(self.dc, saved);
+                                    }
+                                }
+                            }
+                        } else {
+                            draw();
+                        }
                     }
                 }
                 Action::ToggleGroup(_) | Action::FocusAddress => {}
@@ -1942,7 +1990,7 @@ impl<'a> Canvas<'a> {
             }
         }
         if !moving {
-            paint_groups();
+            paint_layer(l.raised_group.is_some());
         }
         gdi_address
     }

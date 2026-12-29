@@ -1647,6 +1647,9 @@ impl App {
                     queue(Msg::Act(wid, Action::EditGroup(group)));
                 }
             }
+            Msg::MoveGroup(wid, gid, anchor, after) => {
+                self.dirty |= self.state.session.reorder_group(wid, gid, anchor, after);
+            }
             Msg::UnlinkDrop(wid, id, index) => {
                 if self.state.session.window_for_tab(id) != Some(wid) {
                     return Ok(());
