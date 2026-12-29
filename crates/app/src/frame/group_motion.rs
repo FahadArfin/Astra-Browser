@@ -372,7 +372,29 @@ pub(crate) struct DragOrigin {
     pub group: Option<u64>,
     pub split: Option<u64>,
     pub pair: Option<[u64; 2]>,
+    pub receiver: Option<(u64, u64)>,
 }
+
+impl DragOrigin {
+    // Removing the temporary active tab would otherwise select its nearest
+    // neighbor, which can silently open a different collapsed group.
+    pub(crate) fn leave_receiver(&mut self, session: &mut model::Session, wid: u64, id: u64) {
+        let Some((receiver, active)) = self.receiver.take() else {
+            return;
+        };
+        if receiver == wid
+            && session.window(wid).is_some_and(|w| {
+                w.active == id
+                    && w.tabs
+                        .iter()
+                        .any(|t| t.id == active && t.workspace == w.workspace)
+            })
+        {
+            session.select(active);
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum Payload {
     Group(u64, DragOrigin),
@@ -413,7 +435,13 @@ impl super::Frame {
         }
     }
 
-    pub(crate) fn snap_drag(&self, payload: Payload, at: (i32, i32), old: Rc<ui::Layout>) {
+    pub(crate) fn snap_drag(
+        &self,
+        payload: Payload,
+        at: (i32, i32),
+        old: Rc<ui::Layout>,
+        target_group: Option<u64>,
+    ) {
         let mut at = POINT { x: at.0, y: at.1 };
         let Some(view) = self.host.view.borrow().clone() else {
             return;
@@ -441,6 +469,9 @@ impl super::Frame {
             }));
         }
         if let Payload::Tab(id, _) = payload {
+            self.host
+                .drag_motion
+                .anchor_incoming(&view, target_group, at);
             self.host.drag_motion.update(
                 self.hwnd,
                 &view,

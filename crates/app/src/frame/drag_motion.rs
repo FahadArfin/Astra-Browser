@@ -491,6 +491,21 @@ impl DragMotion {
             })
     }
 
+    // Use the receiver's hit before insertion. The extra tab can shrink
+    // the strip enough to move another group under a stationary pointer.
+    pub(super) fn anchor_incoming(&self, view: &Snapshot, group: Option<u64>, at: POINT) {
+        self.label.set(
+            group
+                .filter(|gid| {
+                    view.window
+                        .groups
+                        .iter()
+                        .any(|g| g.id == *gid && g.collapsed)
+                })
+                .map(|gid| (gid, at)),
+        );
+    }
+
     pub(super) fn label_slot(&self, view: &Snapshot, id: u64, at: POINT) -> Option<(u64, usize)> {
         let (gid, anchor) = self.label.get()?;
         let slop = super::pixels(8, view.geometry.2);
@@ -764,6 +779,59 @@ mod tests {
         motion.hover_group(std::ptr::null_mut(), 12, Some(34), POINT { x: 51, y: 20 });
         let (tab, group, started, at) = motion.hover.get().unwrap();
         assert_eq!((tab, group, started, at.x, at.y), (12, 34, since, 51, 20));
+    }
+
+    #[test]
+    fn incoming_tab_keeps_the_pre_snap_group_when_the_strip_shrinks() {
+        let mut session = model::Session::default();
+        let source = session.new_window(String::new());
+        let dragged = session.window(source).unwrap().active;
+        let dest = session.new_window(String::new());
+        let a = session.new_tab(dest, String::new(), false);
+        let b = session.new_tab(dest, String::new(), false);
+        let first = session
+            .create_group(a, "Travel".into(), "#5998F6".into())
+            .unwrap();
+        session
+            .create_group(b, "Work".into(), "#F59667".into())
+            .unwrap();
+        for _ in 0..3 {
+            session.new_tab(dest, String::new(), false);
+        }
+        let w = session.window_mut(dest).unwrap();
+        w.groups.iter_mut().for_each(|g| g.collapsed = true);
+        let snapshot = |w: &model::Window| {
+            Snapshot::new(w, &model::Settings::default(), (1080, 650, 96, false), None)
+        };
+        let old = snapshot(w);
+        let chip = old
+            .layout
+            .hits
+            .iter()
+            .find(|(_, a)| *a == Action::ToggleGroup(first))
+            .unwrap()
+            .0;
+        let at = POINT {
+            x: chip.right - 4,
+            y: chip.top + 5,
+        };
+        let (gid, _) = super::super::group_slot(&old, dragged, at, false).unwrap();
+        assert_eq!(gid, first);
+        session.place_dragged_tab(dragged, dest, 2, None);
+        let view = snapshot(session.window(dest).unwrap());
+        assert_ne!(
+            super::super::group_slot(&view, dragged, at, false).map(|s| s.0),
+            Some(first)
+        );
+        let motion = DragMotion::default();
+        motion.anchor_incoming(&view, Some(gid), at);
+        let preview = Preview::new(&view, dragged, at, None, Instant::now()).unwrap();
+        let slot = motion.label_slot(&view, dragged, at).unwrap();
+        assert_eq!(slot, (first, 1));
+        assert_eq!(motion.timer_group(Some(slot.0), &preview.runs), Some(first));
+        assert!(motion
+            .label_slot(&view, dragged, POINT { x: at.x + 50, ..at })
+            .is_none());
     }
 
     #[test]

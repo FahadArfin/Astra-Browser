@@ -1603,6 +1603,7 @@ impl App {
                     return Ok(());
                 };
                 let fallback = frame::DragOrigin {
+                    receiver: None,
                     solo: match action {
                         Action::ToggleGroup(gid) => w.tabs.iter().all(|t| t.group == Some(gid)),
                         _ => w.tabs.len() == 1,
@@ -1643,8 +1644,11 @@ impl App {
                                 Some((last + 1, None))
                             })
                             .unwrap_or((index, group));
+                        let mut origin = src.take_drag_origin().unwrap_or(fallback);
+                        origin.leave_receiver(&mut self.state.session, wid, id);
+                        origin.receiver = self.state.session.window(to).map(|w| (to, w.active));
                         self.state.session.place_dragged_tab(id, to, index, group);
-                        frame::Payload::Tab(id, src.take_drag_origin().unwrap_or(fallback))
+                        frame::Payload::Tab(id, origin)
                     }
                     _ => return Ok(()),
                 };
@@ -1656,7 +1660,7 @@ impl App {
                     unsafe {
                         SetForegroundWindow(frame.hwnd);
                     }
-                    frame.snap_drag(payload, (x, y), old);
+                    frame.snap_drag(payload, (x, y), old, group);
                 }
                 return Ok(());
             }
@@ -1665,6 +1669,7 @@ impl App {
                 if s.window_for_tab(id) != Some(wid) {
                     return Ok(());
                 }
+                origin.leave_receiver(s, wid, id);
                 if origin.solo && s.window(origin.window).is_none() {
                     let Some(restored) = s.detach(id) else {
                         return Ok(());
@@ -1722,7 +1727,8 @@ impl App {
                 let Some(index) = w.tabs.iter().position(|t| t.id == id) else {
                     return Ok(());
                 };
-                let origin = src.take_drag_origin().unwrap_or_else(|| frame::DragOrigin {
+                let mut origin = src.take_drag_origin().unwrap_or_else(|| frame::DragOrigin {
+                    receiver: None,
                     solo: w.tabs.len() == 1,
                     bounds: src.bounds().or(w.bounds),
                     window: wid,
@@ -1742,6 +1748,7 @@ impl App {
                     }
                     wid
                 } else {
+                    origin.leave_receiver(&mut self.state.session, wid, id);
                     if let Some(t) = self.state.session.tab_mut(id) {
                         t.group = None;
                     }
@@ -1899,6 +1906,7 @@ impl App {
                     return Ok(());
                 };
                 let origin = src.take_drag_origin().unwrap_or_else(|| frame::DragOrigin {
+                    receiver: None,
                     solo: window.tabs.iter().all(|t| t.group == Some(gid)),
                     bounds: src.bounds().or(window.bounds),
                     window: wid,
