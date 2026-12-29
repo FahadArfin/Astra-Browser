@@ -14,7 +14,10 @@ pub(super) const PEEK_TIMER: usize = 0xa52e;
 const PEEK_MS: u32 = 400;
 const RETRACT_MS: u32 = 320;
 const FRAME_MS: u32 = 12;
-const HOLD: Duration = Duration::from_millis(340);
+const HOLD: Duration = Duration::from_millis(250);
+// Once a target is acquired, a small retreat should not restart the dwell.
+const ENTER_PERCENT: i32 = 18;
+const KEEP_PERCENT: i32 = 10;
 const SLIDE: Duration = Duration::from_millis(105);
 
 #[derive(Default)]
@@ -39,6 +42,7 @@ struct Preview {
     limit: i32,
     plus_edge: i32,
     candidate: Option<(u64, Instant, i32)>,
+    group_slop: i32,
     group: Option<u64>,
     can_group: bool,
     rail: Option<u64>,
@@ -258,6 +262,7 @@ impl Preview {
             limit,
             plus_edge,
             candidate: None,
+            group_slop: super::pixels(22, view.geometry.2),
             group: None,
             can_group: !vertical && !pinned,
             pinned,
@@ -358,7 +363,12 @@ impl Preview {
                     let left = slot.axis + slot.offset.to;
                     let overlap =
                         (position + dragged.width).min(left + slot.width) - position.max(left);
-                    (overlap * 100 >= dragged.width.min(slot.width) * 30)
+                    let threshold = if self.candidate.is_some_and(|(id, _, _)| id == slot.id) {
+                        KEEP_PERCENT
+                    } else {
+                        ENTER_PERCENT
+                    };
+                    (overlap * 100 >= dragged.width.min(slot.width) * threshold)
                         .then_some((overlap, slot.id))
                 })
                 .max()
@@ -367,7 +377,7 @@ impl Preview {
                 || (self.group.is_none()
                     && self
                         .candidate
-                        .is_some_and(|(_, _, x)| (position - x).abs() > 8))
+                        .is_some_and(|(_, _, x)| (position - x).abs() > self.group_slop))
             {
                 self.candidate = candidate.map(|id| (id, now, position));
                 changed |= self.group.take().is_some();
@@ -709,7 +719,7 @@ impl DragMotion {
             return None;
         };
         let left = p.tabs[p.dragged].axis + p.dragged_offset;
-        if ((point.x - p.grip).clamp(p.tabs[0].axis, p.limit) - left).abs() > 12 {
+        if ((point.x - p.grip).clamp(p.tabs[0].axis, p.limit) - left).abs() > p.group_slop {
             return None;
         }
         p.group
@@ -767,6 +777,41 @@ impl DragMotion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_overlap_and_hand_motion_keep_group_dwell_but_a_pass_does_not() {
+        for dpi in [96, 144] {
+            let mut session = model::Session::default();
+            let wid = session.new_window(String::new());
+            let dragged = session.window(wid).unwrap().active;
+            let peer = session.new_tab(wid, String::new(), false);
+            let view = Snapshot::new(
+                session.window(wid).unwrap(),
+                &model::Settings::default(),
+                (1800, 900, dpi, false),
+                None,
+            );
+            let now = Instant::now();
+            let mut p = Preview::new(&view, dragged, POINT { x: 60, y: 20 }, None, now).unwrap();
+            let width = p.tabs[0].width;
+            let at = |percent| POINT {
+                x: p.tabs[1].axis - width + p.grip + width * percent / 100,
+                y: 20,
+            };
+            let (edge, near, retreat, past) = (at(5), at(20), at(14), at(45));
+            p.update(edge, 0, None, false, now);
+            assert!(p.candidate.is_none());
+            p.update(near, 0, None, false, now);
+            let later = now + Duration::from_millis(180);
+            p.update(retreat, 0, None, false, later);
+            assert_eq!(p.candidate.map(|(id, t, _)| (id, t)), Some((peer, now)));
+            p.update(past, 0, None, false, later);
+            assert_eq!(p.candidate.unwrap().1, later);
+            assert!(p.group.is_none());
+            p.update(edge, 0, None, false, later);
+            assert!(p.candidate.is_none());
+        }
+    }
 
     #[test]
     fn hovering_within_a_label_preserves_dwell_and_updates_pointer() {
