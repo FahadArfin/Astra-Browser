@@ -244,6 +244,7 @@ fn import_windows(session: &mut Session, mut windows: Vec<migration::Window>) {
                 Group {
                     id,
                     name: group.title,
+                    auto_name: Some(false),
                     color: group.color,
                     collapsed: group.collapsed,
                 }

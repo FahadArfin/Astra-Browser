@@ -122,16 +122,29 @@ pub(super) fn group_action(
                 "#395BD9", "#168577", "#8B54C1", "#BC6A25", "#C04F76", "#477B35",
             ];
             let color = COLORS[window.groups.len() % COLORS.len()];
+            let suggested = session
+                .tab(id)
+                .and_then(|t| t.group_site_label())
+                .unwrap_or_default();
             let selection = crate::frame::with_action_flyout(hwnd, Action::Select(id), || {
-                group_editor::show(hwnd, "", color, true)
+                group_editor::show(hwnd, &suggested, color, true)
             });
             if let Some(selection) = selection {
-                session.create_group(id, selection.name, selection.color);
+                let automatic = selection.name == suggested;
+                let name = if automatic {
+                    String::new()
+                } else {
+                    selection.name
+                };
+                if let Some(group) = session.create_group(id, name, selection.color) {
+                    session.suggest_group_name(wid, group);
+                }
             }
             Nothing
         }
         Action::AddToGroup(group) => {
             session.set_group(id, Some(group));
+            session.suggest_group_name(wid, group);
             Nothing
         }
         Action::EditGroup(gid) => {
@@ -154,6 +167,7 @@ pub(super) fn group_action(
             let recolor = selection.color != group.color;
             if selection.name != group.name {
                 session.rename_group(wid, gid, selection.name);
+                session.suggest_group_name(wid, gid);
             }
             if recolor {
                 session.recolor_group(wid, gid, selection.color);

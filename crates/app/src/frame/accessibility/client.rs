@@ -1151,10 +1151,9 @@ mod tests {
             "1 tab is outside the visible strip."
         );
 
-        // The eighth row represents the collapsed group. Its 22-DIP
-        // label and 4-DIP gap also have to fit above that tab.
+        // The collapsed group occupies just its label and gap.
         let last_row = Snapshot::new(&window, &settings, (900, 436, 96, false), Some(&view));
-        assert_eq!(last_row.layout.hidden_tab_count(), 1);
+        assert_eq!(last_row.layout.hidden_tab_count(), 0);
         let taller = Snapshot::new(&window, &settings, (900, 462, 96, false), Some(&last_row));
         assert!(taller
             .layout

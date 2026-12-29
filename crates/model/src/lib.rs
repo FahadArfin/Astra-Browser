@@ -43,6 +43,8 @@ impl Tab {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Group {
+    /// None is a group from before automatic labels were tracked.
+    pub auto_name: Option<bool>,
     pub id: u64,
     pub name: String,
     pub color: String,

@@ -49,6 +49,7 @@ fn fixture() -> State {
         ..Tab::default()
     };
     let group = Group {
+        auto_name: Some(true),
         id: 50,
         name: "Reading".into(),
         color: "blue".into(),

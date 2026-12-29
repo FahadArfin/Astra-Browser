@@ -1632,13 +1632,14 @@ impl App {
                 } else {
                     (target, id)
                 };
-                let name = format!("Group {}", window.groups.len() + 1);
+                let name = String::new();
                 let Some(group) =
                     existing.or_else(|| session.create_group(anchor, name, "#5998F6".into()))
                 else {
                     return Ok(());
                 };
                 session.set_group(joining, Some(group));
+                session.suggest_group_name(wid, group);
                 session.select(id);
                 self.dirty = true;
                 self.sync()?;

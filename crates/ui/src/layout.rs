@@ -72,9 +72,16 @@ fn tab_page<'a>(
     group_step: i32,
     minimum: impl Fn(StripTab<'a>) -> i32,
 ) -> TabPage<'a> {
+    let minimum = |entry: StripTab<'a>| {
+        if entry.group.is_some_and(|g| g.collapsed) {
+            0
+        } else {
+            minimum(entry)
+        }
+    };
     let active = w.active_tab().map(|tab| tab.id);
     let groups: HashMap<_, _> = w.groups.iter().map(|group| (group.id, group)).collect();
-    let mut tabs = w.visible_tabs().map(|tab| StripTab {
+    let mut tabs = w.strip_entries().map(|tab| StripTab {
         tab,
         group: tab.group.and_then(|group| groups.get(&group).copied()),
     });
@@ -196,8 +203,18 @@ impl Layout {
             }
         });
         self.hidden = page.hidden;
-        let pinned = page.tabs.iter().filter(|entry| entry.tab.pinned).count() as i32;
-        let unpinned = page.tabs.len() as i32 - pinned;
+        let mut pinned = 0;
+        let mut unpinned = 0;
+        for entry in &page.tabs {
+            if entry.group.is_some_and(|g| g.collapsed) {
+                continue;
+            }
+            if entry.tab.pinned {
+                pinned += 1;
+            } else {
+                unpinned += 1;
+            }
+        }
         let groups = page
             .tabs
             .iter()
@@ -232,6 +249,10 @@ impl Layout {
                     self.group_run(group.id, chip, rail);
                     x += step;
                 }
+            }
+            if entry.group.is_some_and(|g| g.collapsed) {
+                previous = Some(entry);
+                continue;
             }
             let step = if entry.tab.pinned {
                 pinned_step
@@ -303,6 +324,10 @@ impl Layout {
                         y += chip_step;
                     }
                 }
+                if entry.group.is_some_and(|g| g.collapsed) {
+                    previous = Some(entry);
+                    continue;
+                }
                 self.tab(rect(edge, y, end, y + button), entry.tab, dpi);
                 if let Some(run) = self
                     .group_runs
@@ -315,7 +340,7 @@ impl Layout {
                 previous = Some(entry);
             }
         } else {
-            self.hidden = w.visible_tabs().count();
+            self.hidden = w.strip_entries().count();
         }
         if y + button <= bottom {
             self.add(rect(edge, y, end, y + button), Action::NewTab);
@@ -741,16 +766,31 @@ mod tests {
         let l = layout(1200, 800, 96, &w, &Settings::default(), false);
         for a in [
             Action::Select(1),
-            Action::Select(3),
             Action::Close(1),
-            Action::Close(3),
             Action::ToggleGroup(9),
             Action::SiteInfo,
             Action::Bookmark,
         ] {
             hit_center(&l, a);
         }
-        assert!(!l.hits.iter().any(|(_, a)| matches!(a, Action::Select(2))));
+        for vertical in [false, true] {
+            let l = layout(
+                1200,
+                800,
+                96,
+                &w,
+                &Settings {
+                    vertical,
+                    ..Default::default()
+                },
+                false,
+            );
+            hit_center(&l, Action::ToggleGroup(9));
+            assert!(!l
+                .hits
+                .iter()
+                .any(|(_, a)| matches!(a, Action::Select(2 | 3) | Action::Close(2 | 3))));
+        }
     }
 
     #[test]

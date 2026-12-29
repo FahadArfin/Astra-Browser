@@ -8,14 +8,57 @@ const CLOSED_BUDGET: ArchiveSize = ArchiveSize {
     bytes: 8 * 1024 * 1024,
 };
 
+impl Tab {
+    pub fn group_site_label(&self) -> Option<String> {
+        let url = Url::parse(&self.url).ok()?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return None;
+        }
+        let host = url.domain()?;
+        let host = host.trim_end_matches('.');
+        let host = host.strip_prefix("www.").unwrap_or(host);
+        let name = [
+            ("youtube.com", "YouTube"),
+            ("youtu.be", "YouTube"),
+            ("youtube-nocookie.com", "YouTube"),
+            ("x.com", "X"),
+            ("twitter.com", "X"),
+            ("twitch.tv", "Twitch"),
+            ("google.com", "Google"),
+            ("reddit.com", "Reddit"),
+            ("github.com", "GitHub"),
+            ("discord.com", "Discord"),
+            ("kick.com", "Kick"),
+        ]
+        .into_iter()
+        .find(|(domain, _)| {
+            host == *domain || host.strip_suffix(domain).is_some_and(|p| p.ends_with('.'))
+        })
+        .map_or(host, |(_, name)| name);
+        (!name.is_empty()).then(|| name.to_owned())
+    }
+}
+
 impl Window {
-    /// Collect the tabs shown in this workspace, including collapsed group representatives.
+    /// Collect the tabs shown in this workspace, excluding collapsed groups.
     pub fn visible(&self) -> Vec<&Tab> {
         self.visible_tabs().collect()
     }
 
-    /// Iterate over this workspace with one representative per collapsed group.
     pub fn visible_tabs(&self) -> impl Iterator<Item = &Tab> {
+        let hidden: HashSet<_> = self
+            .groups
+            .iter()
+            .filter(|g| g.collapsed)
+            .map(|g| g.id)
+            .collect();
+        self.tabs.iter().filter(move |t| {
+            t.workspace == self.workspace && !t.group.is_some_and(|g| hidden.contains(&g))
+        })
+    }
+
+    /// One position per collapsed label, with no individual tab or close button.
+    pub fn strip_entries(&self) -> impl Iterator<Item = &Tab> {
         let collapsed: HashSet<_> = self
             .groups
             .iter()
@@ -125,6 +168,11 @@ impl Window {
         if self.split == Some(id) {
             self.split = Some(self.active);
         }
+        if let Some(gid) = self.tabs[index].group {
+            if let Some(group) = self.groups.iter_mut().find(|g| g.id == gid) {
+                group.collapsed = false;
+            }
+        }
         self.active = id;
         self.workspace.clone_from(&self.tabs[index].workspace);
         self.validate_split();
@@ -180,7 +228,7 @@ impl Window {
             .or_else(|| right.chain(left).next());
         self.active = neighbor.map_or(0, |tab| tab.id);
         if let Some(tab) = neighbor {
-            self.workspace.clone_from(&tab.workspace);
+            self.select_tab(tab.id);
         }
     }
 
@@ -634,6 +682,7 @@ impl Session {
         let window = &mut self.windows[window];
         window.groups.push(Group {
             id: gid,
+            auto_name: Some(name.trim().is_empty()),
             name,
             color,
             collapsed: false,
@@ -674,6 +723,7 @@ impl Session {
             })
             .take(512)
             .collect();
+        group.auto_name = Some(name.trim().is_empty());
         name.trim().clone_into(&mut group.name);
         true
     }
@@ -809,9 +859,82 @@ impl Session {
         Some(id)
     }
 
+    pub fn suggest_group_name(&mut self, wid: u64, gid: u64) {
+        let Some(window) = self.window_mut(wid) else {
+            return;
+        };
+        let Some(index) = window.groups.iter().position(|g| g.id == gid) else {
+            return;
+        };
+        let group = &window.groups[index];
+        let legacy_default = group.name.trim().is_empty()
+            || group
+                .name
+                .strip_prefix("Group ")
+                .is_some_and(|n| n.parse::<usize>().is_ok());
+        if !group.auto_name.unwrap_or(legacy_default) {
+            return;
+        }
+        let mut counts = BTreeMap::new();
+        let mut total = 0;
+        for tab in window.group_tabs(gid) {
+            let Some(name) = tab.group_site_label() else {
+                continue;
+            };
+            *counts.entry(name).or_insert(0usize) += 1;
+            total += 1;
+        }
+        let group = &mut window.groups[index];
+        group.auto_name = Some(true);
+        group.name = counts
+            .into_iter()
+            .find(|(_, count)| *count > total / 2)
+            .map_or_else(|| format!("Group {}", index + 1), |(name, _)| name);
+    }
+
     pub fn toggle_group(&mut self, wid: u64, gid: u64) {
-        if let Some(group) = self.group_mut(wid, gid) {
-            group.collapsed = !group.collapsed;
+        let Some(group) = self.group_mut(wid, gid) else {
+            return;
+        };
+        group.collapsed = !group.collapsed;
+        if !group.collapsed {
+            return;
+        }
+        self.suggest_group_name(wid, gid);
+        let Some(window) = self.window_mut(wid) else {
+            return;
+        };
+        let member = |id| window.group_tabs(gid).any(|t| t.id == id);
+        let switch = member(window.active);
+        if switch || window.split.is_some_and(member) {
+            window.split = None;
+            window.streaming_pair = None;
+        }
+        if switch {
+            let index = window
+                .tabs
+                .iter()
+                .position(|t| t.id == window.active)
+                .unwrap();
+            let hidden: HashSet<_> = window
+                .groups
+                .iter()
+                .filter(|g| g.collapsed)
+                .map(|g| g.id)
+                .collect();
+            let next = window.tabs[index + 1..]
+                .iter()
+                .chain(window.tabs[..index].iter().rev())
+                .find(|t| {
+                    t.workspace == window.workspace
+                        && !t.group.is_some_and(|id| hidden.contains(&id))
+                })
+                .map(|t| t.id);
+            if let Some(id) = next {
+                window.select_tab(id)
+            } else {
+                self.new_tab(wid, String::new(), true);
+            }
         }
     }
 
@@ -831,6 +954,7 @@ impl Session {
             .or(first)
             .map_or(0, |tab| tab.id);
         window.workspace = workspace;
+        window.select_tab(window.active);
         window.validate_split();
     }
 
@@ -971,6 +1095,7 @@ impl Session {
             let color = COLORS[window.groups.len() % COLORS.len()].into();
             window.groups.push(Group {
                 id,
+                auto_name: Some(false),
                 name: host,
                 color,
                 collapsed: false,
@@ -1444,7 +1569,8 @@ mod tests {
         session.set_group(hidden, Some(gid));
         session.toggle_pin(second);
         session.toggle_split(wid, second);
-        session.toggle_group(wid, gid);
+        // Simulate a restored legacy session where a collapsed group still owns a split.
+        session.window_mut(wid).unwrap().groups[0].collapsed = true;
         session.tab_mut(second).unwrap().scroll = 25;
         session.tab_mut(hidden).unwrap().muted = true;
         session.window_mut(wid).unwrap().streaming_pair = Some([first, second]);
@@ -1505,7 +1631,52 @@ mod tests {
     }
 
     #[test]
-    fn collapse_keeps_the_selected_member_visible_and_switching_filters_workspaces() {
+    fn auto_names_follow_sites_until_renamed() {
+        let mut s = Session::default();
+        let w = s.new_window("https://m.youtube.com/watch?v=xyz".into());
+        let a = s.window(w).unwrap().active;
+        let g = s.create_group(a, String::new(), "blue".into()).unwrap();
+        for url in ["https://youtu.be/test", "https://x.com/post"] {
+            let id = s.new_tab(w, url.into(), false);
+            s.set_group(id, Some(g));
+        }
+        let outside = s.new_tab(w, "https://example.org".into(), false);
+        s.toggle_group(w, g);
+        let win = s.window(w).unwrap();
+        assert_eq!(win.groups[0].name, "YouTube");
+        assert_eq!(win.active, outside);
+        assert_eq!(win.visible().len(), 1);
+        assert_eq!(win.strip_entries().count(), 2);
+        s.toggle_group(w, g);
+        assert_eq!(s.window(w).unwrap().visible().len(), 4);
+        s.tab_mut(a).unwrap().url = "https://twitter.com/test".into();
+        s.toggle_group(w, g);
+        assert_eq!(s.window(w).unwrap().groups[0].name, "X");
+        s.rename_group(w, g, "Group 7".into());
+        let mut s: Session = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        s.select(a);
+        assert!(!s.window(w).unwrap().groups[0].collapsed);
+        s.toggle_group(w, g);
+        assert_eq!(s.window(w).unwrap().groups[0].name, "Group 7");
+        for (url, expected) in [
+            ("https://www.twitch.tv/test", "Twitch"),
+            ("https://docs.google.com", "Google"),
+            ("https://notyoutube.com", "notyoutube.com"),
+        ] {
+            assert_eq!(
+                Tab {
+                    url: url.into(),
+                    ..Default::default()
+                }
+                .group_site_label()
+                .as_deref(),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn collapse_hides_all_members_and_switching_filters_workspaces() {
         let mut session = Session::default();
         let wid = session.new_window("https://first.test/".into());
         let first = session.window(wid).unwrap().active;
@@ -1522,8 +1693,9 @@ mod tests {
                 .iter()
                 .map(|tab| tab.id)
                 .collect::<Vec<_>>(),
-            [second]
+            [window.active]
         );
+        assert!(window.active_tab().unwrap().group.is_none());
 
         session.set_workspace(wid, "Personal".into());
         assert!(session.window(wid).unwrap().visible().is_empty());
@@ -1576,14 +1748,11 @@ mod tests {
         session.toggle_group(wid, group);
 
         for (steps, expected) in [
-            (2, last),
             (2, middle),
-            (-2, last),
+            (-2, middle),
             (3, last),
-            (1, first),
+            (1, middle),
             (-1, last),
-            (-1, middle),
-            (1, last),
         ] {
             let target = session.window(wid).unwrap().cycle_destination(steps);
             assert_eq!(target, Some(expected));
