@@ -475,6 +475,13 @@ pub(super) fn layout() -> Template {
     form.note("Upgrade addresses to HTTPS and block insecure links and redirects. Localhost and loopback IP addresses can still use HTTP.");
 
     form.page(Page::Performance);
+    form.group("Video playback");
+    form.checkbox(
+        super::AUTO_NATIVE,
+        "Automatically play YouTube and Twitch in the native player",
+        0,
+    );
+    form.note("Public links open signed out in mpv using external helpers. This closes chat and page history. Use Page > Play in native player to return to the website.");
     form.group("Memory management");
     form.combo(MODE, "Memory &mode");
     form.number(SLEEP, "&Sleep delay in minutes", true);

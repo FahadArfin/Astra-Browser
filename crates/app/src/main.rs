@@ -399,6 +399,7 @@ struct App {
     dirty: bool,
     modifiers: [bool; 3],
     native_players: Vec<native_player::Session>,
+    native_attempts: HashMap<u64, native_player::Source>,
     video_handoff: Option<unload::Handoff>,
     last_sweep: Instant,
     pressure: model::lifecycle::Pressure,
@@ -515,6 +516,7 @@ impl App {
             dirty: true,
             modifiers: [false; 3],
             native_players: Vec::new(),
+            native_attempts: HashMap::new(),
             video_handoff: None,
             last_sweep: Instant::now(),
             pressure: Default::default(),
@@ -758,6 +760,7 @@ impl App {
                 }
             } else if m.message == WM_TIMER && m.hwnd.is_null() && m.wParam == timer {
                 self.poll_native();
+                self.auto_native(true);
                 self.poll_transport();
                 self.expire_auto_float()?;
                 self.poll_dislike_lookup();

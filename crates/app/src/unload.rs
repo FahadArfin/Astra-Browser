@@ -225,6 +225,16 @@ impl App {
         id: u64,
         native: Option<crate::native_player::Source>,
     ) -> Result<(), String> {
+        self.handoff_video(window, id, native, false)
+    }
+
+    pub(super) fn handoff_video(
+        &mut self,
+        window: u64,
+        id: u64,
+        native: Option<crate::native_player::Source>,
+        automatic: bool,
+    ) -> Result<(), String> {
         let Some(tab) = self.state.session.tab(id) else {
             return Ok(());
         };
@@ -273,13 +283,15 @@ impl App {
         } else {
             "Move video to WebRust2"
         };
-        if !dialog::confirm(self.frames[&window].hwnd, title, &prompt) || !stamp.is_current() {
+        if (!automatic && !dialog::confirm(self.frames[&window].hwnd, title, &prompt))
+            || !stamp.is_current()
+        {
             return Ok(());
         }
         let (sender, launch) = std::sync::mpsc::sync_channel(1);
         let epoch = live.epoch;
         if let Some(source) = native {
-            self.open_native(window, source, Some(sender))?;
+            self.start_native(window, source, Some(sender), automatic)?;
         } else {
             Request::new(Engine::Mse, &target)?.open_tracked(Some(sender), tab.muted)?;
         }

@@ -115,6 +115,7 @@ pub struct Settings {
     pub lean_streaming: bool,
     pub compact_javascript: bool,
     pub auto_float_video: bool,
+    pub auto_native_player: bool,
     pub tab_previews: bool,
     pub release_sleepers: bool,
     pub blocked_screen_share: BTreeSet<String>,
@@ -186,6 +187,7 @@ impl Default for Settings {
             lean_streaming: false,
             compact_javascript: false,
             auto_float_video: false,
+            auto_native_player: false,
             tab_previews: true,
             release_sleepers: false,
             blocked_screen_share: BTreeSet::new(),
@@ -358,6 +360,8 @@ mod profile_tests {
     fn existing_profiles_keep_default_js_until_explicit_opt_in() {
         let mut settings: Settings = serde_json::from_str(r#"{"lean_streaming":true}"#).unwrap();
         assert!(settings.lean_streaming && !settings.compact_javascript);
+        assert!(!settings.auto_native_player);
+        settings.auto_native_player = true;
         settings.compact_javascript = true;
         let saved = serde_json::to_vec(&settings).unwrap();
         let restored: Settings = serde_json::from_slice(&saved).unwrap();

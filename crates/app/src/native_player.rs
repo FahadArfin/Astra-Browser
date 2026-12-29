@@ -70,6 +70,7 @@ pub(super) struct Session {
     owner: u64,
     pub(super) tab: u64,
     pub(super) pending: bool,
+    automatic: bool,
     started: std::time::Instant,
     host: Host,
     fullscreen: Arc<AtomicBool>,
@@ -151,13 +152,80 @@ impl App {
         true
     }
 
+    // A manual return or a failed resolver stays on the site for this video.
+    fn go_website(&mut self, wid: u64, id: u64, url: &str) -> Result<(), String> {
+        if let Some(source) = Source::parse(url) {
+            self.native_attempts.insert(id, source);
+        }
+        self.go_inner(wid, url)
+    }
+
+    pub(super) fn auto_native(&mut self, live_page: bool) {
+        if !self.state.settings.auto_native_player || self.profile.private || self.closing.is_some()
+        {
+            return;
+        }
+        if !live_page {
+            self.native_attempts.retain(|id, source| {
+                self.state
+                    .session
+                    .tab(*id)
+                    .is_some_and(|t| Source::parse(&t.url).as_ref() == Some(source))
+            });
+        }
+        for index in 0..self.state.session.windows.len() {
+            let w = &self.state.session.windows[index];
+            let Some(t) = w.active_tab() else { continue };
+            let (wid, id) = (w.id, t.id);
+            if t.url.is_empty()
+                || t.pinned
+                || t.keep_awake
+                || t.failed
+                || t.sleeping
+                || w.split.is_some()
+                || self.live.contains_key(&id) != live_page
+                || self.creating.contains_key(&id)
+                || self.native_players.iter().any(|p| p.tab == id)
+                || !self.frames.contains_key(&wid)
+                || unsafe { IsIconic(self.frames[&wid].hwnd) } != 0
+            {
+                continue;
+            }
+            let Some(source) = Source::parse(&t.url) else {
+                self.native_attempts.remove(&id);
+                continue;
+            };
+            if self.native_attempts.get(&id) == Some(&source)
+                || self.native_players.iter().any(|p| p.source == source)
+            {
+                continue;
+            }
+            if live_page
+                && (self.video_handoff.is_some()
+                    || !w.can_unload_tab(id)
+                    || self.live[&id]
+                        .view
+                        .document_stamp_for_source(&t.url)
+                        .is_none())
+            {
+                continue;
+            }
+            self.native_attempts.insert(id, source.clone());
+            if live_page {
+                let _ = self.handoff_video(wid, id, Some(source), true);
+            } else if self.start_native(wid, source, None, true).is_ok() {
+                self.eager.retain(|tab| *tab != id);
+            }
+        }
+    }
+
     pub(super) fn native_menu(&mut self, wid: u64, id: u64, url: &str) -> Result<(), String> {
         if self
             .native_players
             .iter()
             .any(|p| p.tab == id && !p.pending)
         {
-            return self.go(wid, url);
+            return self.go_website(wid, id, url);
         }
         let page = model::player::local(url).map(|p| p.website());
         if let Some(source) = Source::parse(page.as_deref().unwrap_or(url)) {
@@ -182,6 +250,16 @@ impl App {
         source: Source,
         launch: Option<SyncSender<PlayerWindow>>,
     ) -> Result<(), String> {
+        self.start_native(owner, source, launch, false)
+    }
+
+    pub(super) fn start_native(
+        &mut self,
+        owner: u64,
+        source: Source,
+        launch: Option<SyncSender<PlayerWindow>>,
+        automatic: bool,
+    ) -> Result<(), String> {
         if self.profile.private || self.closing.is_some() {
             return Err("Open the native player in a regular Astra window.".into());
         }
@@ -196,7 +274,7 @@ impl App {
             .settings
             .muted_sites
             .contains(&model::navigation::origin(page))
-            || (launch.is_some()
+            || ((automatic || launch.is_some())
                 && self
                     .state
                     .session
@@ -225,7 +303,8 @@ impl App {
             })
             .map_err(|_| "Could not start the native player worker.")?;
         let active = self.state.session.window(owner).unwrap().active;
-        let tab = if !pending
+        let tab = if !automatic
+            && !pending
             && self
                 .state
                 .session
@@ -251,6 +330,7 @@ impl App {
         self.native_players.push(Session {
             tab,
             pending,
+            automatic,
             host,
             fullscreen,
             commands,
@@ -261,7 +341,7 @@ impl App {
             cancel,
             worker: Some(worker),
         });
-        if !pending {
+        if !automatic && !pending {
             self.sync()?;
             self.focus_view(owner);
         }
@@ -300,6 +380,15 @@ impl App {
                 let result = worker
                     .join()
                     .unwrap_or_else(|_| Err("The native player stopped unexpectedly.".into()));
+                if p.automatic && result.is_err() {
+                    if !p.pending {
+                        if let Some(t) = self.state.session.tab_mut(p.tab) {
+                            t.failed = false;
+                            t.title.clear();
+                        }
+                    }
+                    return false;
+                }
                 if let (Err(error), Some(frame), None) =
                     (result, self.frames.get(&p.owner), &self.closing)
                 {

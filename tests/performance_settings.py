@@ -27,7 +27,7 @@ MEMORY_MODE = 130
 SLEEP_DELAY = 131
 MEMORY_TARGET = 132
 SLEEP_EXCLUSIONS = 133
-PERFORMANCE_CHECKBOXES = {"tab_previews": 134, "release_sleepers": 135}
+PERFORMANCE_CHECKBOXES = {"tab_previews": 134, "release_sleepers": 135, "auto_native_player": 136}
 START_FRESH = 101
 WM_COMMAND = 0x0111
 CB_GETCURSEL = 0x0147
@@ -146,10 +146,10 @@ class SettingsBrowser(WizardBrowser):
 
 def run(exe, out, timeout):
     defaults = {"mode": "Balanced", "sleep_minutes": 15, "memory_mb": 2048, "exclusions": [],
-                "tab_previews": True, "release_sleepers": False}
+                "tab_previews": True, "release_sleepers": False, "auto_native_player": False}
     expected = {"mode": TARGET_MODE, "sleep_minutes": int(TARGET_DELAY),
                 "memory_mb": int(TARGET_MEMORY), "exclusions": EXPECTED_EXCLUSIONS,
-                "tab_previews": False, "release_sleepers": True}
+                "tab_previews": False, "release_sleepers": True, "auto_native_player": True}
     with disposable_workspace() as workspace, run_server() as server:
         profile = workspace / "data"
         database = profile / "profiles" / "Default" / "session.sqlite3"

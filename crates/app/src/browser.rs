@@ -260,6 +260,20 @@ impl App {
                 .tab(p.tab)
                 .is_some_and(|t| !t.url.is_empty() && t.url != model::SETTINGS_URL)
         });
+        for w in &self.state.session.windows {
+            if !self.frames.contains_key(&w.id) {
+                let frame = Frame::new(
+                    w,
+                    &self.state.settings,
+                    self.profile.private,
+                    self.size,
+                    SW_SHOW,
+                    self.no_address_menu_clipboard,
+                )?;
+                self.frames.insert(w.id, frame);
+            }
+        }
+        self.auto_native(false);
         let _retired_presentation = self.retire_invalid_presentation();
         let presentation = self.auto_float.placement();
         let s = &mut self.state.session;
@@ -279,17 +293,6 @@ impl App {
         let mut locations = HashMap::with_capacity(self.live.len() + self.creating.0.len());
         let mut redraw = HashSet::new();
         for (wi, w) in s.windows.iter_mut().enumerate() {
-            if !self.frames.contains_key(&w.id) {
-                let f = Frame::new(
-                    w,
-                    &self.state.settings,
-                    self.profile.private,
-                    self.size,
-                    SW_SHOW,
-                    self.no_address_menu_clipboard,
-                )?;
-                self.frames.insert(w.id, f);
-            }
             let frame = self.frames.get_mut(&w.id).unwrap();
             // The native sizing loop can move both visible panes while the
             // application queue is paused. Only accept bounds from this exact
@@ -714,6 +717,12 @@ impl App {
         }
     }
     pub(super) fn go(&mut self, wid: u64, input: &str) -> Result<(), String> {
+        if let Some(w) = self.state.session.window(wid) {
+            self.native_attempts.remove(&w.active);
+        }
+        self.go_inner(wid, input)
+    }
+    pub(super) fn go_inner(&mut self, wid: u64, input: &str) -> Result<(), String> {
         let Some(w) = self.state.session.window(wid) else {
             return Ok(());
         };

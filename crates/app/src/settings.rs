@@ -88,6 +88,7 @@ const HOME: u16 = 121;
 const SEARCH: u16 = 122;
 const BACKGROUND: u16 = 123;
 const HTTPS_ONLY: u16 = 607;
+const AUTO_NATIVE: u16 = 136;
 const MODE: u16 = 130;
 const SLEEP: u16 = 131;
 const MEMORY: u16 = 132;
@@ -726,6 +727,7 @@ macro_rules! settings_fields {
             HOME => home,
             SEARCH => search,
             HTTPS_ONLY => https_only,
+            AUTO_NATIVE => auto_native_player,
             MODE => mode,
             SLEEP => sleep_minutes,
             MEMORY => memory_mb,
@@ -859,6 +861,7 @@ unsafe fn populate(
         (RESTORE, settings.restore),
         (HTTPS_ONLY, settings.https_only),
         (TAB_PREVIEWS, settings.tab_previews),
+        (AUTO_NATIVE, settings.auto_native_player),
         (RELEASE_SLEEPERS, settings.release_sleepers),
         (POPUPS, settings.block_popups),
         (EXTENSIONS, settings.extensions),
@@ -1011,6 +1014,7 @@ unsafe fn read_settings(
         (RESTORE, &mut settings.restore),
         (HTTPS_ONLY, &mut settings.https_only),
         (TAB_PREVIEWS, &mut settings.tab_previews),
+        (AUTO_NATIVE, &mut settings.auto_native_player),
         (RELEASE_SLEEPERS, &mut settings.release_sleepers),
         (POPUPS, &mut settings.block_popups),
         (EXTENSIONS, &mut settings.extensions),
