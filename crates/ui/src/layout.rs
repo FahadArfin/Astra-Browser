@@ -112,6 +112,10 @@ fn tab_page<'a>(
 }
 
 impl Layout {
+    pub fn toolbar_bottom(&self) -> i32 {
+        self.toolbar.bottom
+    }
+
     /// Tabs eligible for this strip that do not fit in its current layout.
     pub fn hidden_tab_count(&self) -> usize {
         self.hidden

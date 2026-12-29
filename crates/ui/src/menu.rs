@@ -7,7 +7,7 @@ use windows_sys::Win32::Foundation::{HWND, POINT};
 use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, GetWindowLongPtrW, GWL_EXSTYLE, HMENU, MF_CHECKED,
-    MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, TPM_LEFTALIGN, TPM_RIGHTALIGN, WS_EX_TOPMOST,
+    MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, TPM_LEFTALIGN, WS_EX_TOPMOST,
 };
 
 mod glyphs;
@@ -119,10 +119,16 @@ impl<T: Copy> Menu<'_, T> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Placement {
+    AtPoint(u32),
+    BelowToolbar,
+}
+
 fn show<T: Copy>(
     hwnd: HWND,
     anchor: (i32, i32),
-    align: u32,
+    placement: Placement,
     shortcut: impl Fn(T) -> Option<String>,
     icon: impl Fn(T) -> Option<Icon>,
     fill: impl FnOnce(&mut Menu<'_, T>),
@@ -134,13 +140,13 @@ fn show<T: Copy>(
     if unsafe { ClientToScreen(hwnd, &mut anchor) } == 0 {
         return None;
     }
-    show_at_screen(hwnd, anchor, align, shortcut, icon, fill)
+    show_at_screen(hwnd, anchor, placement, shortcut, icon, fill)
 }
 
 fn show_at_screen<T: Copy>(
     hwnd: HWND,
     anchor: POINT,
-    align: u32,
+    placement: Placement,
     shortcut: impl Fn(T) -> Option<String>,
     icon: impl Fn(T) -> Option<Icon>,
     fill: impl FnOnce(&mut Menu<'_, T>),
@@ -156,14 +162,20 @@ fn show_at_screen<T: Copy>(
         return None;
     }
     let selected = unsafe {
-        render::track(hwnd, menu.popup.0, anchor, align, |id, submenu, label| {
-            if submenu {
-                return glyphs::submenu(label);
-            }
-            id.checked_sub(1)
-                .and_then(|index| menu.commands.get(index as usize))
-                .and_then(|command| command.icon.or_else(|| icon(command.value)))
-        })
+        render::track(
+            hwnd,
+            menu.popup.0,
+            anchor,
+            placement,
+            |id, submenu, label| {
+                if submenu {
+                    return glyphs::submenu(label);
+                }
+                id.checked_sub(1)
+                    .and_then(|index| menu.commands.get(index as usize))
+                    .and_then(|command| command.icon.or_else(|| icon(command.value)))
+            },
+        )
     };
     // USER32 consumes Escape and returns zero when the menu is dismissed.
     let selected = selected.checked_sub(1)?;
@@ -194,7 +206,7 @@ pub fn history_menu(
     show_at_screen(
         hwnd,
         anchor,
-        TPM_LEFTALIGN,
+        Placement::AtPoint(TPM_LEFTALIGN),
         |_| None,
         |choice| match choice {
             Manage => glyphs::action(Action::History),
@@ -263,7 +275,7 @@ pub fn main_menu(
     show(
         hwnd,
         anchor,
-        TPM_RIGHTALIGN,
+        Placement::BelowToolbar,
         |action| shortcuts::display(action, s),
         glyphs::action,
         |menu| {
@@ -464,7 +476,7 @@ pub fn tab_menu(
     show(
         hwnd,
         (x, y),
-        TPM_LEFTALIGN,
+        Placement::AtPoint(TPM_LEFTALIGN),
         |_| None,
         glyphs::action,
         |menu| {
@@ -534,7 +546,7 @@ pub fn choose(hwnd: HWND, x: i32, y: i32, items: &[String]) -> Option<usize> {
     show(
         hwnd,
         (x, y),
-        TPM_LEFTALIGN,
+        Placement::AtPoint(TPM_LEFTALIGN),
         |_| None,
         |_| None,
         |menu| {

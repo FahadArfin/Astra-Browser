@@ -62,6 +62,43 @@ pub(super) struct Style {
     row_height: i32,
 }
 
+// Limit only the root menu. USER32 scrolls overflow instead of shifting
+// the menu upward over the toolbar. Submenus retain their full work area.
+pub(super) unsafe fn fit_below_toolbar(hwnd: HWND, popup: HMENU, anchor: POINT) {
+    let mut work = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let mut client = RECT::default();
+    if GetMonitorInfoW(
+        MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST),
+        &mut work,
+    ) == 0
+        || GetClientRect(hwnd, &mut client) == 0
+    {
+        return;
+    }
+    let mut bottom = POINT {
+        x: client.right,
+        y: client.bottom,
+    };
+    if ClientToScreen(hwnd, &mut bottom) == 0 {
+        return;
+    }
+    let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+    let available = bottom.y.min(work.rcWork.bottom) - anchor.y - scale(dpi, 8);
+    // Allow Windows to choose another position if even one scrollable row won't fit.
+    if available >= scale(dpi, 96) {
+        let info = MENUINFO {
+            cbSize: size_of::<MENUINFO>() as u32,
+            fMask: MIM_MAXHEIGHT,
+            cyMax: available as u32,
+            ..Default::default()
+        };
+        SetMenuInfo(popup, &info);
+    }
+}
+
 impl Style {
     pub(super) unsafe fn new(
         hwnd: HWND,

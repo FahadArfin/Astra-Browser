@@ -1377,8 +1377,11 @@ impl Frame {
             layout
                 .hits
                 .iter()
-                .find(|(_, action)| *action == Action::Menu)
-                .map(|(bounds, _)| (bounds.right, bounds.bottom))
+                .find(|(_, action)| *action == Action::Menu)?;
+            // Match the download panel's web content edge, even in split view.
+            let dpi = unsafe { GetDpiForWindow(self.hwnd) };
+            let (first, second) = child_bounds(self.hwnd, layout, dpi, self.fullscreen);
+            Some((second.unwrap_or(first).right, layout.toolbar_bottom()))
         };
         if let Some((layout, _)) = self.host.resize.layout.borrow().as_ref() {
             return anchor(layout);
@@ -2908,11 +2911,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     drop_tab(hwnd, &state, &view, id, p);
                 }
             } else if layout.hit(p.x, p.y) == Some(press.action) {
-                if press.action == Action::Menu {
-                    queue(Msg::At(wid, press.action, p.x, p.y));
-                } else {
-                    queue(Msg::Act(wid, press.action));
-                }
+                queue(Msg::Act(wid, press.action));
             }
         }
         WM_CAPTURECHANGED | WM_CANCELMODE => {

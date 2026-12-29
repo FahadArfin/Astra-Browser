@@ -442,7 +442,7 @@ impl App {
         }
         if a == Menu {
             let reddit_commands = reddit::commands(&url);
-            let anchor = point.or_else(|| f.menu_anchor()).unwrap_or((x, y));
+            let anchor = f.menu_anchor().or(point).unwrap_or((x, y));
             if let Some(action) = f.track_chrome_menu(|| {
                 ui::menu::main_menu(
                     hwnd,

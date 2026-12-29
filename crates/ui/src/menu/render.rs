@@ -26,18 +26,31 @@ use style::Style;
 /// `hwnd` and `menu` must be valid handles belonging to the calling UI thread.
 /// The caller must keep `menu` alive until the menu loop has returned.
 pub unsafe fn track_popup(hwnd: HWND, menu: HMENU, anchor: POINT, align: u32) -> u32 {
-    track(hwnd, menu, anchor, align, |_, _, label| {
-        glyphs::editing(label)
-    })
+    track(
+        hwnd,
+        menu,
+        anchor,
+        super::Placement::AtPoint(align),
+        |_, _, label| glyphs::editing(label),
+    )
 }
 
 pub(super) unsafe fn track(
     hwnd: HWND,
     menu: HMENU,
     anchor: POINT,
-    align: u32,
+    placement: super::Placement,
     icon: impl Fn(u32, bool, &str) -> Option<Icon>,
 ) -> u32 {
+    let align = match placement {
+        super::Placement::AtPoint(flags) => flags,
+        super::Placement::BelowToolbar => TPM_RIGHTALIGN,
+    };
+    let limit_height = |popup: HMENU| {
+        if matches!(placement, super::Placement::BelowToolbar) {
+            style::fit_below_toolbar(hwnd, popup, anchor);
+        }
+    };
     let rtl = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_LAYOUTRTL != 0;
     let alignment = if rtl { align | TPM_LAYOUTRTL } else { align };
     let flags = alignment | TPM_RIGHTBUTTON | TPM_RETURNCMD;
@@ -47,6 +60,7 @@ pub(super) unsafe fn track(
             if let Some(_subclass) = Subclass::install(hwnd, session.clone()) {
                 // Keep item data, fonts and the background brush until the menu
                 // loop and every native menu handle have been destroyed.
+                limit_height(styled.0);
                 let result =
                     TrackPopupMenuEx(styled.0, flags, anchor.x, anchor.y, hwnd, ptr::null());
                 drop(styled);
@@ -55,6 +69,7 @@ pub(super) unsafe fn track(
             drop(styled);
         }
     }
+    limit_height(menu);
     TrackPopupMenuEx(
         menu,
         flags | TPM_NONOTIFY,
