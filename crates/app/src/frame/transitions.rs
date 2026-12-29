@@ -162,7 +162,7 @@ fn hover_slot(entries: &[Option<(HoverTarget, Fade)>], action: HoverTarget, now:
 }
 
 impl Transitions {
-    fn enabled(&self) -> bool {
+    pub(super) fn enabled(&self) -> bool {
         self.enabled.get().unwrap_or_else(|| {
             let enabled = motion::animations_enabled();
             self.enabled.set(Some(enabled));

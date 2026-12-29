@@ -100,7 +100,7 @@ pub(super) fn repaint(hwnd: HWND, view: &Snapshot) {
         left: 0,
         top: 0,
         right: view.geometry.0,
-        bottom: view.layout.toolbar_bottom(),
+        bottom: view.layout.address.top,
     };
     if view.settings.vertical {
         r.right = view.layout.content.left;

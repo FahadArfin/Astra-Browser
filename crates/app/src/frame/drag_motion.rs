@@ -1,8 +1,8 @@
 //! Temporary tab-strip positions during a native captured drag.
 
 use super::{
-    in_tab_strip, motion, same_rect, Action, Cell, InvalidateRect, KillTimer, RefCell, SetTimer,
-    Snapshot, HWND, POINT, RECT,
+    in_tab_strip, same_rect, Action, Cell, InvalidateRect, KillTimer, RefCell, SetTimer, Snapshot,
+    HWND, POINT, RECT,
 };
 use std::{
     rc::Rc,
@@ -24,6 +24,8 @@ const SLIDE: Duration = Duration::from_millis(105);
 pub(super) struct DragMotion {
     preview: RefCell<Option<Preview>>,
     running: Cell<bool>,
+    pending_move: Cell<bool>,
+    finishing_slide: Cell<bool>,
     hover: Cell<Option<(u64, u64, Instant, POINT)>>,
     expanded: RefCell<Option<(u64, Rc<Snapshot>)>>,
     // Preserve the intended label while folding shifts the strip beneath the pointer.
@@ -804,7 +806,7 @@ impl DragMotion {
         pointer: POINT,
         destination: usize,
     ) {
-        let animate = motion::animations_enabled();
+        let animate = super::host(hwnd).is_some_and(|owner| owner.transitions.enabled());
         let now = Instant::now();
         let mut timer_group = None;
         let (old, next, active) = {
@@ -872,14 +874,26 @@ impl DragMotion {
                     now,
                 );
                 let active = p.active(now);
-                let redraw = rebuild || changed || (self.running.get() && !active);
+                let redraw = rebuild || changed;
                 (redraw.then_some(p.bounds), active)
             });
             (old, next, active)
         };
 
         self.hover_group(hwnd, id, timer_group, pointer);
-        self.schedule(hwnd, active);
+        // Input can arrive many times per refresh. Resolve every hit for
+        // correct dwell and drop semantics, but only paint the latest pose.
+        let already_ticking = self.running.get();
+        if next.is_some() && already_ticking {
+            self.pending_move.set(true);
+        }
+        if active {
+            self.finishing_slide.set(true);
+        }
+        self.schedule(hwnd, active || next.is_some() || already_ticking);
+        if already_ticking && self.running.get() && old.is_none() {
+            return;
+        }
         let old = old.filter(|r| next.is_none_or(|next| !same_rect(*r, next)));
         for bounds in [old, next].into_iter().flatten() {
             unsafe { InvalidateRect(hwnd, &bounds, 0) };
@@ -911,12 +925,19 @@ impl DragMotion {
             .map_or((None, false), |p| {
                 let now = Instant::now();
                 if p.candidate.is_some() {
-                    p.advance_group(now, motion::animations_enabled());
+                    p.advance_group(
+                        now,
+                        super::host(hwnd).is_some_and(|owner| owner.transitions.enabled()),
+                    );
                 }
                 (Some(p.bounds), p.active(now))
             });
-        self.schedule(hwnd, active);
-        if let Some(bounds) = bounds {
+        let moved = self.pending_move.replace(false);
+        // Leave one interval for the next input burst. An idle tick should
+        // only disarm the clock, except for the last frame of a slide.
+        let finishing = self.finishing_slide.replace(active);
+        self.schedule(hwnd, active || moved);
+        if let Some(bounds) = bounds.filter(|_| moved || active || finishing) {
             unsafe { InvalidateRect(hwnd, &bounds, 0) };
         }
     }
@@ -948,6 +969,8 @@ impl DragMotion {
             }
         }
         let old = self.preview.take();
+        self.pending_move.set(false);
+        self.finishing_slide.set(false);
         self.schedule(hwnd, false);
         if let Some(p) = old {
             unsafe { InvalidateRect(hwnd, &p.bounds, 0) };

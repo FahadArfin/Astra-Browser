@@ -356,7 +356,7 @@ mod tests {
     #[test]
     fn high_refresh_intervals_preserve_phase_without_catch_up() {
         let previous = Instant::now();
-        for (hz, nanos) in [(144, 6_944_445), (240, 4_166_667)] {
+        for (hz, nanos) in [(144, 6_944_445), (240, 4_166_667), (280, 3_571_429)] {
             let cadence = interval(hz);
             assert_eq!(cadence, Duration::from_nanos(nanos));
             let on_time = previous + Duration::from_millis(1);

@@ -629,6 +629,15 @@ impl Snapshot {
             view.layout.second.is_none()
                 && view.window.active_tab().is_some_and(|t| !t.url.is_empty())
         };
+        // Regrouping inactive tabs must not redraw the entire wallpaper.
+        // A resize or a change of pane still needs the full home page.
+        let same_home = self.geometry == old.geometry
+            && self.layout.second.is_none()
+            && old.layout.second.is_none()
+            && same_rect(self.layout.content, old.layout.content)
+            && [self, old]
+                .iter()
+                .all(|v| v.window.active_tab().is_some_and(|t| t.url.is_empty()));
         (!fullscreen
             && !old.geometry.3
             && dpi == old.geometry.2
@@ -638,8 +647,7 @@ impl Snapshot {
             && self.window.active == old.window.active
             && Rc::ptr_eq(&self.settings, &old.settings)
             && !self.settings.vertical
-            && single_web_pane(self)
-            && single_web_pane(old))
+            && (same_home || (single_web_pane(self) && single_web_pane(old))))
         .then_some(RECT {
             left: 0,
             top: 0,
@@ -2635,7 +2643,10 @@ unsafe fn tab_drag_feedback(hwnd: HWND, src: &Host, view: &Snapshot, id: u64, p:
     } else {
         IDC_NO
     };
-    SetCursor(LoadCursorW(null_mut(), cursor));
+    let cursor = LoadCursorW(null_mut(), cursor);
+    if GetCursor() != cursor {
+        SetCursor(cursor);
+    }
 }
 
 unsafe fn drop_tab(
@@ -2961,6 +2972,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             } else {
                 state.clock.fallback_tick(hwnd, advance)
             };
+            // WM_PAINT is lower priority than queued pointer messages.
+            // Flush the coalesced damage once per animation deadline.
+            if scheduled && GetUpdateRect(hwnd, null_mut(), 0) != 0 {
+                UpdateWindow(hwnd);
+            }
             if !scheduled {
                 state.transitions.clear(hwnd, layout);
                 state.drag_motion.clear(hwnd);
@@ -3771,6 +3787,30 @@ mod tests {
         assert!(caption_changed(Some(&before), Some(&after)));
         after.title = "Latest articles".into();
         assert!(caption_changed(Some(&before), Some(&after)));
+    }
+
+    #[test]
+    fn folding_behind_home_only_repaints_chrome_until_the_page_changes() {
+        let mut session = model::Session::default();
+        let wid = session.new_window(String::new());
+        let active = session.window(wid).unwrap().active;
+        let other = session.new_tab(wid, String::new(), false);
+        let group = session
+            .create_group(other, "Work".into(), "#5998F6".into())
+            .unwrap();
+        session.select(active);
+        let settings = Settings::default();
+        let size = (1280, 820, 96, false);
+        let old = Snapshot::new(session.window(wid).unwrap(), &settings, size, None);
+        session.toggle_group(wid, group);
+        let w = session.window(wid).unwrap();
+        let folded = Snapshot::new(w, &settings, size, Some(&old));
+        assert_eq!(
+            folded.toolbar_damage(&old).unwrap().bottom,
+            folded.layout.content.top
+        );
+        let smaller = Snapshot::new(w, &settings, (1100, 800, 96, false), Some(&folded));
+        assert!(smaller.toolbar_damage(&folded).is_none());
     }
 
     #[test]
