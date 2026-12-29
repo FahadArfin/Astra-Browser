@@ -80,6 +80,13 @@ impl Layout {
                 shift(r, vertical, offset);
             } else if let Some(prev) = start.get(a).copied() {
                 *r = blend(prev, *r, t);
+            } else if closing && !vertical && matches!(a, Action::Select(_) | Action::Close(_)) {
+                // Tabs returning from overflow have no starting rectangle.
+                // Reveal them in the space opening before the new-tab button
+                // instead of painting them across the moving neighbors.
+                if let Some(plus) = start.get(&Action::NewTab) {
+                    *r = blend(rect(plus.left, r.top, plus.left, r.bottom), *r, t);
+                }
             }
         }
         if closing {

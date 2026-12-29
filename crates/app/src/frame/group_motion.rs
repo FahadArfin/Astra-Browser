@@ -21,6 +21,37 @@ struct Slide {
     from: f32,
 }
 impl Slide {
+    fn retarget_fold(&mut self, prev: &Snapshot, next: &Snapshot) -> bool {
+        if !self.closing
+            || prev.geometry != next.geometry
+            || prev.settings.vertical != next.settings.vertical
+            || prev.window.id != next.window.id
+            || prev.tab_order.len() != next.tab_order.len() + 1
+            || next.tab_order.iter().any(|t| t.id == prev.window.active)
+            || ![prev, next].iter().all(|v| {
+                v.window
+                    .groups
+                    .iter()
+                    .any(|g| g.id == self.gid && g.collapsed)
+            })
+        {
+            return false;
+        }
+        let mut window = next.window.clone();
+        for tab in self.window.group_tabs(self.gid) {
+            if !window.tabs.iter().any(|t| t.id == tab.id)
+                && next
+                    .tab_order
+                    .iter()
+                    .any(|t| t.id == tab.id && t.group == Some(self.gid))
+            {
+                Rc::make_mut(&mut window).tabs.push(tab.clone());
+            }
+        }
+        self.window = window;
+        true
+    }
+
     fn phase(&self) -> (Option<&LeadOut>, f32) {
         let elapsed = self.start.elapsed().as_secs_f32();
         let (closing, t) = match &self.lead_out {
@@ -80,6 +111,15 @@ impl GroupMotion {
         self.gap.borrow_mut().take();
         unsafe {
             KillTimer(hwnd, GAP_TIMER);
+        }
+        // Leaving a receiver starts a fold before the captured tab moves
+        // out of its model. Keep that clock and the expanded starting layout
+        // through the subsequent sync, but paint against the new tab list.
+        if let Some(slide) = self.slide.borrow_mut().as_mut() {
+            if slide.retarget_fold(prev, next) {
+                repaint(hwnd, next);
+                return;
+            }
         }
         let previous = self.slide.borrow_mut().take();
         if previous.is_some() {
@@ -840,6 +880,64 @@ pub(super) unsafe fn drag(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn leaving_receiver_keeps_fold_clock_and_removes_departing_tab() {
+        for vertical in [false, true] {
+            let mut s = model::Session::default();
+            let w = s.new_window(String::new());
+            let home = s.window(w).unwrap().active;
+            let a = s.new_tab(w, String::new(), false);
+            let gid = s
+                .create_group(a, "Travel".into(), "#5998F6".into())
+                .unwrap();
+            let dragged = s.new_tab(w, String::new(), false);
+            s.select(dragged);
+            let settings = model::Settings {
+                vertical,
+                ..Default::default()
+            };
+            let snapshot = |s: &model::Session| {
+                Snapshot::new(
+                    s.window(w).unwrap(),
+                    &settings,
+                    (1280, 800, 96, false),
+                    None,
+                )
+            };
+            let expanded = snapshot(&s);
+            s.window_mut(w).unwrap().groups[0].collapsed = true;
+            let before = snapshot(&s);
+            let start = Instant::now();
+            let mut slide = Slide {
+                old: expanded.layout.clone(),
+                window: expanded.window.clone(),
+                gid,
+                start,
+                closing: true,
+                from: 0.,
+                lead_out: None,
+            };
+            s.select(home);
+            s.detach(dragged).unwrap();
+            let after = snapshot(&s);
+            assert!(slide.retarget_fold(&before, &after));
+            assert_eq!(slide.start, start);
+            let mid = after
+                .layout
+                .group_slide(&slide.old, &slide.window, gid, true, 0.5)
+                .unwrap();
+            assert!(mid
+                .hits
+                .iter()
+                .any(|(_, action)| *action == Action::Select(a)));
+            assert!(!mid
+                .hits
+                .iter()
+                .any(|(_, action)| *action == Action::Select(dragged)));
+            assert!(!slide.retarget_fold(&after, &after));
+        }
+    }
+
     #[test]
     fn tab_crosses_group_boundaries_at_the_previewed_slot() {
         for vertical in [false, true] {
