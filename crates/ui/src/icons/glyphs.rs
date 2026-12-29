@@ -17,7 +17,7 @@ const ICON_SIDE: f32 = 16.0;
 const STROKE: f32 = 1.55;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Glyph {
+pub(crate) enum Glyph {
     Back,
     Forward,
     Home,
@@ -53,7 +53,7 @@ enum Glyph {
 }
 
 impl Glyph {
-    fn from_symbol(symbol: &str) -> Option<Self> {
+    pub(crate) fn from_symbol(symbol: &str) -> Option<Self> {
         Some(match symbol {
             "\u{e72b}" => Self::Back,
             "\u{e72a}" => Self::Forward,
@@ -90,6 +90,26 @@ impl Glyph {
             _ => return None,
         })
     }
+
+    pub(crate) fn with_mask<T>(self, side: usize, paint: impl FnOnce(&[u8]) -> T) -> T {
+        MASKS.with(|cache| paint(cache.borrow_mut().get(self, side)))
+    }
+}
+
+pub(crate) fn glyph_bounds(bounds: RECT, side: i32) -> Option<RECT> {
+    let (width, height) = (bounds.right - bounds.left, bounds.bottom - bounds.top);
+    let side = side.min(width).min(height);
+    if !(8..=MAX_SIDE as i32).contains(&side) {
+        return None;
+    }
+    let left = bounds.left + (width - side) / 2;
+    let top = bounds.top + (height - side) / 2;
+    Some(RECT {
+        left,
+        top,
+        right: left + side,
+        bottom: top + side,
+    })
 }
 
 struct Mask {
@@ -163,22 +183,11 @@ impl GlyphPainter {
         let Some(glyph) = Glyph::from_symbol(symbol) else {
             return false;
         };
-        let (width, height) = (bounds.right - bounds.left, bounds.bottom - bounds.top);
-        let side = side.min(width).min(height);
-        if !(8..=MAX_SIDE as i32).contains(&side) {
+        let Some(destination) = glyph_bounds(bounds, side) else {
             return false;
-        }
-        let left = bounds.left + (width - side) / 2;
-        let top = bounds.top + (height - side) / 2;
-        let destination = RECT {
-            left,
-            top,
-            right: left + side,
-            bottom: top + side,
         };
-        MASKS.with(|cache| {
-            let mut cache = cache.borrow_mut();
-            let mask = cache.get(glyph, side as usize);
+        let side = destination.right - destination.left;
+        glyph.with_mask(side as usize, |mask| {
             self.draw_mask(dc, destination, side, mask, color)
         })
     }

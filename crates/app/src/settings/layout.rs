@@ -499,6 +499,12 @@ pub(super) fn layout() -> Template {
     form.note("Enter one hostname or web address per line. Subdomains are included.");
     form.group("Tabs");
     form.checkbox(TAB_PREVIEWS, "Show tab previews", 0);
+    form.checkbox(
+        super::GPU_STRIP,
+        "Use GPU rendering for tabs and toolbar",
+        0,
+    );
+    form.note("Uses additional system memory. Paused for vertical tabs, lean playback and Maximum Memory Savings.");
 
     form.page(Page::Privacy);
     form.group("Site protection");

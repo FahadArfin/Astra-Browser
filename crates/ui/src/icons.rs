@@ -2,7 +2,7 @@
 //! No network requests, disk cache, or long-lived GDI handles.
 mod glyphs;
 
-pub(crate) use glyphs::{release_glyph_cache, GlyphPainter};
+pub(crate) use glyphs::{glyph_bounds, release_glyph_cache, Glyph, GlyphPainter};
 use png::{ColorType, Decoder, Limits, Transformations};
 use std::{
     collections::{HashMap, VecDeque},
@@ -20,7 +20,7 @@ const CAPACITY: usize = 256;
 const DEFAULT_BUDGET: usize = 1024 * 1024;
 
 #[derive(PartialEq, Eq, Hash)]
-struct Icon {
+pub(crate) struct Icon {
     width: usize,
     height: usize,
     opaque: bool,
@@ -268,11 +268,35 @@ pub fn stats() -> (usize, usize) {
     cache().stats()
 }
 
-fn get(id: u64) -> Option<Arc<Icon>> {
+pub(crate) fn get(id: u64) -> Option<Arc<Icon>> {
     cache().get(id)
 }
 
 impl Icon {
+    pub(crate) fn bgra(&self) -> (usize, usize, &[[u8; 4]]) {
+        (self.width, self.height, &self.pixels)
+    }
+
+    pub(crate) fn destination(&self, bounds: RECT, side: i32) -> Option<RECT> {
+        let (w, h) = (self.width as i32, self.height as i32);
+        let side = side
+            .min(bounds.right - bounds.left)
+            .min(bounds.bottom - bounds.top);
+        if side < 1 {
+            return None;
+        }
+        let width = (side * w / w.max(h)).max(1);
+        let height = (side * h / w.max(h)).max(1);
+        let left = (bounds.left + bounds.right - width) / 2;
+        let top = (bounds.top + bounds.bottom - height) / 2;
+        Some(RECT {
+            left,
+            top,
+            right: left + width,
+            bottom: top + height,
+        })
+    }
+
     fn byte_len(&self) -> usize {
         size_of_val(self.pixels.as_ref())
     }
@@ -320,14 +344,11 @@ pub(crate) unsafe fn site_icon(
 
 unsafe fn draw_image(dc: HDC, icon: &Icon, bounds: RECT, side: i32, background: u32) -> bool {
     let (w, h) = (icon.width as i32, icon.height as i32);
-    let side = side
-        .min(bounds.right - bounds.left)
-        .min(bounds.bottom - bounds.top);
-    if side < 1 {
+    let Some(destination) = icon.destination(bounds, side) else {
         return false;
-    }
-    let dw = (side * w / w.max(h)).max(1);
-    let dh = (side * h / w.max(h)).max(1);
+    };
+    let dw = destination.right - destination.left;
+    let dh = destination.bottom - destination.top;
     // The scratch buffer lives for this paint only. No heap traffic on
     // hover, resize or redraw, and opaque icons require no compositing.
     let mut scratch;
@@ -360,8 +381,8 @@ unsafe fn draw_image(dc: HDC, icon: &Icon, bounds: RECT, side: i32, background: 
     }
     let lines = StretchDIBits(
         dc,
-        (bounds.left + bounds.right - dw) / 2,
-        (bounds.top + bounds.bottom - dh) / 2,
+        destination.left,
+        destination.top,
         dw,
         dh,
         0,

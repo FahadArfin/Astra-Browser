@@ -150,6 +150,7 @@ static INDEX: &[Entry] = {
         Entry::setting(Downloads, "Open downloads folder", DOWNLOAD_FOLDER, "directory location explorer files"),
         Entry::setting(Accessibility, "Page zoom", ACCESS_ZOOM, "scale magnify content text readability"),
         Entry::setting(Accessibility, "Keyboard shortcuts", ACCESS_SHORTCUTS, "keys navigation hotkeys commands"),
+        Entry::setting(Performance, "Use GPU rendering for tabs and toolbar", super::GPU_STRIP, "directcomposition direct2d graphics acceleration d3d11 vram"),
         Entry::setting(Performance, "Memory mode", MODE, "ram memory saver savings balanced maximum"),
         Entry::setting(Performance, "Sleep delay in minutes", SLEEP, "tab sleeping idle timeout"),
         Entry::setting(Performance, "Memory target in MB", MEMORY, "ram limit pressure threshold"),

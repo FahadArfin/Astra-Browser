@@ -364,6 +364,7 @@ impl Snapshot {
                         collapsed: settings.collapsed,
                         compact: settings.compact,
                         mica: settings.mica,
+                        gpu_strip: settings.gpu_strip,
                         tab_previews: settings.tab_previews,
                         mode: settings.mode.clone(),
                         lean_streaming: settings.lean_streaming,
@@ -485,6 +486,7 @@ impl Snapshot {
             && self.settings.collapsed == settings.collapsed
             && self.settings.compact == settings.compact
             && self.settings.mica == settings.mica
+            && self.settings.gpu_strip == settings.gpu_strip
             && self.settings.tab_previews == settings.tab_previews
             && self.settings.mode == settings.mode
             && self.settings.lean_streaming == settings.lean_streaming
@@ -710,6 +712,7 @@ struct Host {
     writing: Cell<bool>,
     address: Cell<Address>,
     address_paint: Cell<ui::AddressPaintStats>,
+    strip: ui::ChromeSurface,
 }
 
 impl Host {
@@ -894,7 +897,8 @@ impl Frame {
 
     pub(super) fn address_paint_summary(&self) -> String {
         format!(
-            "{}\n{}",
+            "{}\n{}\n{}",
+            self.host.strip.summary(),
             self.host.address_paint.get().summary(),
             self.host.preview.paint_summary()
         )
@@ -1126,6 +1130,7 @@ impl Frame {
                 writing: Cell::default(),
                 address: Cell::default(),
                 address_paint: Cell::default(),
+                strip: Default::default(),
             });
             HOSTS.with(|hosts| hosts.borrow_mut().insert(hwnd, host.clone()));
             let mut frame = Self {
@@ -1193,6 +1198,7 @@ impl Frame {
                 || prev.is_none_or(|v| {
                     v.settings.theme != s.theme
                         || v.settings.mica != s.mica
+                        || v.settings.gpu_strip != s.gpu_strip
                         || v.settings.accent != s.accent
                 });
             if theme_changed {
@@ -1652,6 +1658,7 @@ impl Drop for Frame {
             clear_tab_drop_marker(self.hwnd);
             self.host.preview.cancel(self.hwnd);
             self.host.dismiss_notice();
+            self.host.strip.release();
             self.host.resize.shutdown(self.hwnd);
             self.address_accessibility.clear();
             drop(self.link_drop.take());
@@ -2802,6 +2809,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 state.drag_motion.offsets().as_ref(),
                 state.transitions.selection(now),
                 &state.address_paint,
+                &state.strip,
             );
         }
         WM_CTLCOLOREDIT if lp as HWND == state.edit => {
@@ -2854,6 +2862,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_SIZE => {
             if wp == SIZE_MINIMIZED as usize {
                 resize();
+                state.strip.release();
                 // A minimize can interrupt a modal drag before WM_EXITSIZEMOVE.
                 // Restore through normal app sync with the current visible panes.
                 state.transitions.clear(hwnd, layout);
@@ -2866,12 +2875,14 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_POWERBROADCAST if wp as u32 == PBT_APMRESUMEAUTOMATIC => {
             // The compositor can resume on a different output configuration
             // while the native window keeps the same size and position.
+            state.strip.release();
             crate::metrics::adapter::display_changed();
             state.resize.display_changed();
             state.resize.request(wid, true);
             return 1;
         }
         WM_DISPLAYCHANGE => {
+            state.strip.release();
             crate::metrics::adapter::display_changed();
             state.resize.display_changed();
             state.transitions.invalidate_preferences(hwnd, layout);
@@ -2892,6 +2903,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 state.wheel.invalidate_routing();
             }
             if msg == WM_DWMCOMPOSITIONCHANGED {
+                state.strip.release();
                 crate::metrics::adapter::display_changed();
                 state.resize.display_changed();
                 state.resize.request(wid, true);

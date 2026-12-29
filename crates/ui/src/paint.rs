@@ -1,4 +1,8 @@
 mod backdrop;
+mod gpu_icons;
+mod gpu_text;
+mod resident;
+pub use resident::ChromeSurface;
 
 use super::{
     home, icons,
@@ -656,15 +660,20 @@ struct PaintResources {
     glyphs: icons::GlyphPainter,
 }
 
-impl PaintResources {
-    fn font(&self, face: Face, dpi: u32) -> HFONT {
-        let (size, weight, family) = match face {
+impl Face {
+    fn font_spec(self) -> (i32, i32, *const u16) {
+        match self {
             Face::Body => (14, 400, w!("Segoe UI")),
             Face::Strong => (14, 600, w!("Segoe UI")),
             Face::Small => (12, 600, w!("Segoe UI")),
             Face::Icon => (16, 400, w!("Segoe Fluent Icons")),
             Face::Mini => (12, 400, w!("Segoe Fluent Icons")),
-        };
+        }
+    }
+}
+impl PaintResources {
+    fn font(&self, face: Face, dpi: u32) -> HFONT {
+        let (size, weight, family) = face.font_spec();
         *self.fonts[face as usize].get_or_init(|| unsafe {
             CreateFontW(
                 -px(size, dpi),
@@ -706,6 +715,7 @@ impl Drop for PaintResources {
 }
 
 struct Canvas<'a> {
+    gpu: Option<&'a resident::Gpu<'a>>,
     dc: HDC,
     dpi: u32,
     colors: Palette,
@@ -724,7 +734,9 @@ enum TabStyle {
 impl Drop for Canvas<'_> {
     fn drop(&mut self) {
         unsafe {
-            RestoreDC(self.dc, self.saved);
+            if self.gpu.is_none() {
+                RestoreDC(self.dc, self.saved);
+            }
         }
     }
 }
@@ -745,6 +757,7 @@ impl<'a> Canvas<'a> {
         SelectObject(dc, GetStockObject(DC_BRUSH));
         SelectObject(dc, GetStockObject(NULL_PEN));
         Some(Self {
+            gpu: None,
             dc,
             dpi,
             colors,
@@ -761,6 +774,10 @@ impl<'a> Canvas<'a> {
             return;
         }
         unsafe {
+            if let Some(gpu) = self.gpu {
+                gpu.ctx.FillRectangle(&resident::bounds(r), gpu.ink(color));
+                return;
+            }
             SetDCBrushColor(self.dc, rgb(color));
             FillRect(self.dc, &r, GetStockObject(DC_BRUSH));
         }
@@ -790,6 +807,10 @@ impl<'a> Canvas<'a> {
         }
         let diameter = self.d(radius * 2);
         unsafe {
+            if let Some(gpu) = self.gpu {
+                gpu.rounded(r, diameter as f32 / 2., color, false);
+                return true;
+            }
             if crate::vector::rounded(self.dc, r, diameter as f32 / 2., rgb(color), None) {
                 return true;
             }
@@ -801,6 +822,13 @@ impl<'a> Canvas<'a> {
     }
     fn label(&self, mut r: RECT, text: &str, face: Face, color: u32, center: bool) {
         if r.right <= r.left || text.is_empty() || !overlaps(r, self.dirty) {
+            return;
+        }
+        if let Some(gpu) = self.gpu {
+            if !unsafe { gpu_text::label(gpu.ctx, gpu.ink(color), r, text, face, self.dpi, center) }
+            {
+                gpu.ok.set(false)
+            }
             return;
         }
         // Bound work on page-provided titles and URLs.
@@ -833,9 +861,15 @@ impl<'a> Canvas<'a> {
         }
         let side = self.d(if small { 12 } else { 16 });
         if unsafe {
-            self.resources
-                .glyphs
-                .draw(self.dc, symbol, r, side, rgb(color))
+            if let Some(gpu) = self.gpu {
+                gpu.icons
+                    .borrow_mut()
+                    .glyph(gpu.ctx, symbol, r, side, rgb(color))
+            } else {
+                self.resources
+                    .glyphs
+                    .draw(self.dc, symbol, r, side, rgb(color))
+            }
         } {
             return;
         }
@@ -848,11 +882,25 @@ impl<'a> Canvas<'a> {
         );
     }
 
+    unsafe fn favicon(&self, id: u64, r: RECT, side: i32, bg: u32) -> bool {
+        if let Some(gpu) = self.gpu {
+            gpu.icons.borrow_mut().favicon(gpu.ctx, id, r, side, bg)
+        } else {
+            icons::draw(self.dc, id, r, side, bg)
+        }
+    }
     fn focus_ring(&self, bounds: RECT) {
         let p = self.colors;
         let margin = self.d(1);
         let mut r = inset(bounds, margin, margin);
         unsafe {
+            if let Some(gpu) = self.gpu {
+                for stroke in 0..self.d(2) {
+                    gpu.rounded(r, (self.d(6) - stroke) as f32, p.accent, true);
+                    r = inset(r, 1, 1);
+                }
+                return;
+            }
             let pen = SelectObject(self.dc, GetStockObject(DC_PEN));
             let brush = SelectObject(self.dc, GetStockObject(HOLLOW_BRUSH));
             for stroke in 0..self.d(2) {
@@ -903,6 +951,13 @@ impl<'a> Canvas<'a> {
         self.rounded(rect(left, top, left + size, top + size), 6, badge);
         match state {
             TabDormancy::Sleeping => {
+                if let Some(gpu) = self.gpu {
+                    unsafe {
+                        gpu.oval(rect(x - d(7), y - d(6), x + d(6), y + d(7)), fg);
+                        gpu.oval(rect(x - d(2), y - d(8), x + d(8), y + d(4)), badge);
+                    }
+                    return;
+                }
                 // Cut an offset oval out of the filled oval to make a crescent.
                 unsafe {
                     if !crate::vector::ellipse(
@@ -941,8 +996,14 @@ impl<'a> Canvas<'a> {
                     point(-stem, -d(1)),
                 ];
                 unsafe {
-                    SetDCBrushColor(self.dc, rgb(fg));
-                    Polygon(self.dc, arrow.as_ptr(), arrow.len() as i32);
+                    if let Some(gpu) = self.gpu {
+                        if gpu.polygon(&arrow, fg).is_none() {
+                            gpu.ok.set(false)
+                        }
+                    } else {
+                        SetDCBrushColor(self.dc, rgb(fg));
+                        Polygon(self.dc, arrow.as_ptr(), arrow.len() as i32);
+                    }
                 }
                 self.fill(rect(x - d(7), y + d(5), x + d(7), y + d(7)), fg);
             }
@@ -985,6 +1046,27 @@ impl<'a> Canvas<'a> {
             .min((r.right - r.left) / 2)
             .min((r.bottom - r.top) / 2);
         let foot = self.d(6).min(radius);
+        if let Some(gpu) = self.gpu {
+            let area = rect(r.left - foot, r.top, r.right + foot, r.bottom);
+            unsafe {
+                let path = gpu.ctx.GetFactory().ok().and_then(|factory| {
+                    crate::vector::tab_path(
+                        &factory,
+                        area,
+                        radius,
+                        foot,
+                        area.left as f32,
+                        area.top as f32,
+                    )
+                });
+                if let Some(path) = path {
+                    gpu.ctx.FillGeometry(&path, gpu.ink(color), None)
+                } else {
+                    gpu.ok.set(false)
+                }
+            }
+            return;
+        }
         if unsafe { crate::vector::tab(self.dc, r, radius, foot, rgb(color)) } {
             return;
         }
@@ -1082,7 +1164,17 @@ impl<'a> Canvas<'a> {
             self.rounded(inset(r, self.d(1), self.d(1)), 6, background);
         } else {
             unsafe {
-                crate::controls::smooth_round(self.dc, r, self.d(7), rgb(background), rgb(p.tray));
+                if let Some(gpu) = self.gpu {
+                    gpu.rounded(r, self.d(7) as f32, background, false)
+                } else {
+                    crate::controls::smooth_round(
+                        self.dc,
+                        r,
+                        self.d(7),
+                        rgb(background),
+                        rgb(p.tray),
+                    );
+                }
             }
         }
         let width = r.right - r.left;
@@ -1243,7 +1335,7 @@ impl<'a> Canvas<'a> {
                 && !settings
                 && overlaps(bounds, self.dirty)
                 && !tab.url.is_empty()
-                && unsafe { icons::draw(self.dc, tab.id, bounds, d(16), bg) }
+                && unsafe { self.favicon(tab.id, bounds, d(16), bg) }
         };
         if compact {
             let width = r.right - r.left;
@@ -1556,7 +1648,7 @@ impl<'a> Canvas<'a> {
             self.fill(rect(r.left, r.bottom - 1, r.right, r.bottom), p.edge);
         }
         let mark = rect(r.left + d(6), r.top, r.left + d(26), r.bottom - d(1));
-        if overlaps(mark, self.dirty) && !unsafe { icons::draw(self.dc, tab.id, mark, d(14), bg) } {
+        if overlaps(mark, self.dirty) && !unsafe { self.favicon(tab.id, mark, d(14), bg) } {
             self.glyph(
                 mark,
                 if tab.url.is_empty() {
@@ -1659,15 +1751,25 @@ impl<'a> Canvas<'a> {
                 paint_groups();
             }
             unsafe {
-                let saved = SaveDC(self.dc);
-                if saved == 0 {
-                    return false;
-                }
-                if IntersectClipRect(self.dc, strip.left, strip.top, strip.right, strip.bottom)
-                    == ERROR
-                {
-                    RestoreDC(self.dc, saved);
-                    return false;
+                let saved = if let Some(gpu) = self.gpu {
+                    gpu.ctx.PushAxisAlignedClip(
+                        &resident::bounds(strip),
+                        windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_ALIASED,
+                    );
+                    0
+                } else {
+                    SaveDC(self.dc)
+                };
+                if self.gpu.is_none() {
+                    if saved == 0 {
+                        return false;
+                    }
+                    if IntersectClipRect(self.dc, strip.left, strip.top, strip.right, strip.bottom)
+                        == ERROR
+                    {
+                        RestoreDC(self.dc, saved);
+                        return false;
+                    }
                 }
                 for &(mut r, action) in hits.iter().rev() {
                     let (Action::Select(id) | Action::Close(id)) = action else {
@@ -1705,7 +1807,11 @@ impl<'a> Canvas<'a> {
                         }
                     }
                 }
-                RestoreDC(self.dc, saved);
+                if let Some(gpu) = self.gpu {
+                    gpu.ctx.PopAxisAlignedClip()
+                } else {
+                    RestoreDC(self.dc, saved);
+                }
             }
         }
         true
@@ -2064,6 +2170,7 @@ pub unsafe fn paint(
     tab_motion: Option<&TabMotion>,
     selection: Option<(u64, u32)>,
     address_stats: &Cell<AddressPaintStats>,
+    strip: &ChromeSurface,
 ) {
     let mut ps = PAINTSTRUCT::default();
     let target = BeginPaint(hwnd, &mut ps);
@@ -2147,6 +2254,48 @@ pub unsafe fn paint(
             private,
             focus_level,
         };
+        let band = rect(0, 0, l.toolbar.right, l.toolbar.bottom);
+        let eligible = s.gpu_strip
+            && l.chrome_count != 0
+            && !p.high
+            && !s.vertical
+            && !streaming
+            && (s.mode.eq_ignore_ascii_case("Balanced")
+                || s.mode.eq_ignore_ascii_case("Performance"))
+            && band.right > 0
+            && band.bottom > 0;
+        let composed = if eligible {
+            strip.paint(hwnd, band, dirty, |gpu, damage| {
+                let canvas = Canvas {
+                    gpu: Some(gpu),
+                    dc: null_mut(),
+                    dpi,
+                    colors: p,
+                    saved: 0,
+                    resources: &resources,
+                    dirty: damage,
+                };
+                canvas.chrome(l, &chrome, false, None, tab_motion);
+                canvas.caption_controls(l, caption_hover, caption_pressed, IsZoomed(hwnd) != 0);
+                if let Some(r) = tab_drop_marker.filter(|r| overlaps(*r, band)) {
+                    canvas.fill(r, p.accent);
+                }
+                if let Some(r) = control_focus.filter(|r| overlaps(*r, band)) {
+                    canvas.focus_ring(r);
+                }
+            })
+        } else {
+            if strip.active() {
+                strip.release();
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+            }
+            false
+        };
+        if composed && overlaps(l.omnibox, dirty) {
+            let mut stats = address_stats.get();
+            stats.record(AddressPainter::Direct2d);
+            address_stats.set(stats);
+        }
         let draw = |dc: HDC, dirty: RECT, layer: Layer, address_ready: Option<RECT>| {
             let canvas = Canvas::new(dc, dpi, p, &resources, dirty)?;
             // Canvas restores the original paint clip before the next region.
@@ -2211,6 +2360,12 @@ pub unsafe fn paint(
             Some(gdi_address)
         };
         for mut region in regions {
+            if composed {
+                region.top = region.top.max(band.bottom);
+                if region.top >= region.bottom {
+                    continue;
+                }
+            }
             // The horizontal title band is the only area extended into
             // glass. Resolve alpha uniformly across the grip, tabs and
             // controls. Keep the address box on its existing GDI/D2D path.

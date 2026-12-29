@@ -93,6 +93,7 @@ const MODE: u16 = 130;
 const SLEEP: u16 = 131;
 const MEMORY: u16 = 132;
 const EXCLUSIONS: u16 = 133;
+const GPU_STRIP: u16 = 137;
 const TAB_PREVIEWS: u16 = 134;
 const RELEASE_SLEEPERS: u16 = 135;
 const TRACKING: u16 = 140;
@@ -734,6 +735,7 @@ macro_rules! settings_fields {
             SLEEP => sleep_minutes,
             MEMORY => memory_mb,
             EXCLUSIONS => exclusions,
+            GPU_STRIP=>gpu_strip,
             TAB_PREVIEWS => tab_previews,
             RELEASE_SLEEPERS => release_sleepers,
             TRACKING => tracking,
@@ -862,6 +864,7 @@ unsafe fn populate(
         (AUTO_FLOAT_VIDEO, settings.auto_float_video),
         (RESTORE, settings.restore),
         (HTTPS_ONLY, settings.https_only),
+        (GPU_STRIP, settings.gpu_strip),
         (TAB_PREVIEWS, settings.tab_previews),
         (AUTO_NATIVE, settings.auto_native_player),
         (RELEASE_SLEEPERS, settings.release_sleepers),
@@ -1015,6 +1018,7 @@ unsafe fn read_settings(
         (AUTO_FLOAT_VIDEO, &mut settings.auto_float_video),
         (RESTORE, &mut settings.restore),
         (HTTPS_ONLY, &mut settings.https_only),
+        (GPU_STRIP, &mut settings.gpu_strip),
         (TAB_PREVIEWS, &mut settings.tab_previews),
         (AUTO_NATIVE, &mut settings.auto_native_player),
         (RELEASE_SLEEPERS, &mut settings.release_sleepers),

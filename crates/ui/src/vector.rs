@@ -419,11 +419,31 @@ pub(crate) unsafe fn tab(dc: HDC, mut r: RECT, radius: i32, foot: i32, c: COLORR
     let Some(factory) = factory() else {
         return false;
     };
-    let Ok(path) = factory.CreatePathGeometry() else {
+    let Some(path) = tab_path(&factory, r, radius, foot, 0., 0.) else {
         return false;
     };
-    let Ok(sink) = path.Open() else { return false };
-    let pt = |x, y| Vector2 { X: x, Y: y };
+    draw(dc, r, |s, _, _| {
+        s.brush.SetColor(&ink(c));
+        s.target.FillGeometry(&path, &s.brush, None);
+    })
+}
+
+pub(crate) unsafe fn tab_path(
+    factory: &ID2D1Factory,
+    r: RECT,
+    radius: i32,
+    foot: i32,
+    ox: f32,
+    oy: f32,
+) -> Option<ID2D1PathGeometry> {
+    let Ok(path) = factory.CreatePathGeometry() else {
+        return None;
+    };
+    let Ok(sink) = path.Open() else { return None };
+    let pt = |x, y| Vector2 {
+        X: x + ox,
+        Y: y + oy,
+    };
     let h = (r.bottom - r.top) as f32;
     let w = (r.right - r.left) as f32;
     let f = foot as f32;
@@ -450,14 +470,10 @@ pub(crate) unsafe fn tab(dc: HDC, mut r: RECT, radius: i32, foot: i32, c: COLORR
     curve(pt(w - f, h - f + k * f), pt(w - k * f, h), pt(w, h));
     sink.EndFigure(D2D1_FIGURE_END_CLOSED);
     if sink.Close().is_err() {
-        return false;
+        return None;
     }
-    draw(dc, r, |s, _, _| {
-        s.brush.SetColor(&ink(c));
-        s.target.FillGeometry(&path, &s.brush, None);
-    })
+    Some(path)
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

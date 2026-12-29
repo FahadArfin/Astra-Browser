@@ -1,5 +1,6 @@
 //! Native browser chrome. All layout geometry, including hit targets and WebView
 //! bounds, is in physical client pixels for the current monitor.
+mod compositor;
 pub mod controls;
 pub mod dialog;
 pub mod home;
@@ -24,7 +25,7 @@ pub struct TabMotion {
 }
 pub use paint::{
     address_colors, dark, high_contrast, paint, release_paint_cache, site_tooltip,
-    AddressPaintStats, TabDormancy,
+    AddressPaintStats, ChromeSurface, TabDormancy,
 };
 
 use windows_sys::Win32::Foundation::RECT;
