@@ -3,6 +3,7 @@
 mod button;
 mod field;
 
+pub(crate) use button::switch_glyph;
 pub use button::switch_label_width;
 
 use crate::{px, theme::Theme};

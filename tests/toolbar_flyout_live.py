@@ -28,8 +28,8 @@ from surfaces_live import BLANK, GW_OWNER, PW_CLIENTONLY, Review, wait_for
 from titlebar import HTCLIENT, WM_LBUTTONDOWN, WM_LBUTTONUP, TitleBar, packed_point
 
 
-TOOLS = {"Extensions": "Extensions · Off", "Bookmarks": "Bookmarks", "Downloads": "Downloads"}
-ENABLED_EXTENSIONS = {"Extensions": "Extensions · None installed"}
+TOOLS = {"Extensions": "Extensions", "Bookmarks": "Bookmarks", "Downloads": "Downloads"}
+ENABLED_EXTENSIONS = {"Extensions": "Extensions"}
 GWL_STYLE, GWL_EXSTYLE = -16, -20
 WS_POPUP, WS_EX_TOOLWINDOW, WS_EX_APPWINDOW = 0x80000000, 0x80, 0x40000
 WS_EX_LAYERED, LWA_ALPHA = 0x80000, 0x0002

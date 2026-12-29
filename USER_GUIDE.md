@@ -1,4 +1,4 @@
-# Astra Browser 0.1.40 user guide
+# Astra Browser 0.1.41 user guide
 
 Astra is a local Windows x64 browser built in Rust. Its frame, address field, tabs, start page, menus, preferences, import wizard and task manager use Win32. Microsoft Edge WebView2 Evergreen renders websites. A new empty window starts without a web renderer.
 
@@ -6,7 +6,7 @@ Astra is a local Windows x64 browser built in Rust. Its frame, address field, ta
 
 [Download the latest Windows release](https://github.com/FahadArfin/Astra-Browser/releases/latest) · [Privacy and security](SECURITY.md) · [Limitations](KNOWN_LIMITATIONS.md)
 
-This guide covers Astra 0.1.40. Check the version on the release page before following the WebRust2 setup steps.
+This guide covers Astra 0.1.41. Check the version on the release page before following the WebRust2 setup steps.
 
 ![Astra 0.1.23 on Windows with the Alpine night new tab page](https://raw.githubusercontent.com/FahadArfin/Astra-Browser/main/assets/new-tab.png)
 
@@ -29,7 +29,7 @@ Reuse the same configuration to start a fresh session with the same Astra build.
 
 **Experimental, for public test videos only.** WebRust2 MSE runs official YouTube and Twitch embeds in a separate player built with Servo and GStreamer. The standard launch uses the current Windows user token with process and image controls. Avoid private URLs, sign-ins and credentials. Your URL appears in process arguments.
 
-1. Locate the Astra 0.1.40 installation or extract its portable ZIP into a fresh writable folder on a local drive. This version requires WebRust2 MSE 0.1.8. If you upgraded an existing installation, close Astra and the Servo player, then move the old `WebRust2\mse` folder out of that installation for rollback. The MSE installer requires that target folder to be absent.
+1. Locate the Astra 0.1.41 installation or extract its portable ZIP into a fresh writable folder on a local drive. This version requires WebRust2 MSE 0.1.8. If you upgraded an existing installation, close Astra and the Servo player, then move the old `WebRust2\mse` folder out of that installation for rollback. The MSE installer requires that target folder to be absent.
 2. Verify the MSE ZIP before extracting it. Use the installer from x64 PowerShell 7.3 or later. Pass `-AstraDirectory` with the folder containing astra.exe. The installer checks the required GStreamer packages and puts the private runtime under `WebRust2\mse`. [MSE 0.1.8 download and checksum](https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.8) · [Verification and setup](https://github.com/FahadArfin/WebRust2/blob/mse-v0.1.8/mse/package/INSTALL.md)
 3. From the folder containing astra.exe, run one of these commands.
 
@@ -160,7 +160,9 @@ Lean streaming also defers extra launch URLs until you select them, lowers the n
 
 - Drag a tab to the left or right edge of a page. Release when the preview appears to place the tab on that side. Press Esc to cancel. To switch split view on or off without dragging, use **View → Split view** or `Ctrl+\`. Drag an empty part of the tab strip to snap the whole window with Windows.
 - Native menus, the address suggestions, Settings, the new tab page and browser dialogs now follow the same appearance. Short lists open directly. Longer lists keep their search field.
-- Open Bookmarks, Extensions or Downloads from a blank tab. **Extension settings** takes you directly to the enable option in **Settings → Extensions**. Enabling extensions still requires saving and restarting Astra.
+- Select the puzzle piece → **Block ads**, then reload the page. This optional, profile-wide filter blocks requests to common ad servers in WebView2. It works without extensions and leaves your custom filters intact. It does not remove empty spaces or reliably block ads served by the video site itself.
+- **Manage extensions** opens Settings. Enable extension support, save and restart Astra once. Under **Get extensions**, choose a publisher, download the Chromium Manifest V3 ZIP, and extract it to a permanent folder. Return to **Get extensions → Install or update from folder**, select the folder containing manifest.json and review permissions. Astra cannot install from the Edge or Chrome store. Publisher links do not guarantee compatibility.
+- Select an installed extension in the puzzle-piece menu to open its available controls, disable it or remove it. Advanced tools and component information remain under **Settings → Extensions → Manage installed extensions**.
 - Fixed the white edges of restored windows and a frame painting issue that could cover the tab strip with a second title bar until you moved the pointer.
 
 ![Astra Settings with the live browser preview, accent colors and layout controls](https://raw.githubusercontent.com/FahadArfin/Astra-Browser/main/assets/settings.png)
@@ -219,7 +221,7 @@ Use Windows 11 x64 with the [WebView2 Evergreen Runtime](https://developer.micro
 
 - Run **astra.exe** to use regular storage in `%LOCALAPPDATA%\Astra`. A first-run dialog offers import or a fresh start.
 - For portable use, extract the entire ZIP to a writable directory and open **Launch Astra Portable.cmd**. This launcher keeps the data root in the adjacent `profile` folder. Opening the EXE directly uses regular local storage. Keep portable profiles private. Website sessions protected by Windows may not transfer between computers.
-- For a per-user installation, run **Astra-Browser-0.1.40-win-x64-Setup.exe**. Remove Astra from Windows **Settings → Apps → Installed apps**. The uninstaller leaves browsing data intact. Setup does not change the default browser.
+- For a per-user installation, run **Astra-Browser-0.1.41-win-x64-Setup.exe**. Remove Astra from Windows **Settings → Apps → Installed apps**. The uninstaller leaves browsing data intact. Setup does not change the default browser.
 
 For an isolated trial from a PowerShell prompt in the extracted folder, run
 

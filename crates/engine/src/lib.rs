@@ -134,6 +134,7 @@ impl ProfilePreferences {
         let hosts_changed = current.host_rules.rules != settings.blocked_hosts;
         if hosts_changed
             || current.lean_streaming != settings.lean_streaming
+            || current.block_ads != settings.block_ads
             || current.block_known_trackers != settings.block_known_trackers
             || current.tracker_exceptions != settings.tracker_exceptions
             || current.tracker_site_exceptions != settings.tracker_site_exceptions
@@ -152,6 +153,7 @@ impl ProfilePreferences {
             *current = Rc::new(PreferenceSnapshot {
                 settings: Settings {
                     lean_streaming: settings.lean_streaming,
+                    block_ads: settings.block_ads,
                     block_known_trackers: settings.block_known_trackers,
                     tracker_exceptions: settings.tracker_exceptions.clone(),
                     tracker_site_exceptions: settings.tracker_site_exceptions.clone(),

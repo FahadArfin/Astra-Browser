@@ -638,6 +638,7 @@ pub fn disabled(
 
 #[derive(Clone, Copy)]
 pub(crate) enum EntryPoint {
+    Toolbar(u64),
     Manager,
     ActionPicker(ActionScope),
 }
@@ -678,6 +679,12 @@ pub(crate) fn show(
     });
     let manager = Rc::new(Manager {
         hwnd,
+        toolbar_window: if let EntryPoint::Toolbar(wid) = entry {
+            Some(wid)
+        } else {
+            None
+        },
+        block_ads: settings.block_ads,
         core: context.core.clone(),
         frankerfacez_chat: context.frankerfacez_chat,
         inventory: inventory.to_vec(),
@@ -688,7 +695,7 @@ pub(crate) fn show(
     post(Box::new(move || {
         if unsafe { IsWindow(hwnd) } != 0 {
             match entry {
-                EntryPoint::Manager => manager.refresh(),
+                EntryPoint::Manager | EntryPoint::Toolbar(_) => manager.refresh(),
                 EntryPoint::ActionPicker(scope) => manager.refresh_actions(scope),
             }
         }
@@ -792,7 +799,84 @@ enum ExtensionAction {
     Remove,
 }
 
-struct Manager {
+/// The toolbar only lists user-installed items. Component inventory, diagnostics
+/// and developer tools remain available through the Settings page.
+pub(crate) fn toolbar(
+    hwnd: HWND,
+    wid: u64,
+    block_ads: bool,
+    installed: &[Item],
+    manager: Option<&Rc<Manager>>,
+    open_url: &OpenUrl,
+) {
+    let mut rows = vec![format!(
+        "Block ads  ·  {}",
+        if block_ads { "On" } else { "Off" }
+    )];
+    let mut icons = vec![ChoiceIcon::Shield(block_ads)];
+    rows.extend(extension_choice_labels(installed.iter(), true));
+    icons.extend(
+        installed
+            .iter()
+            .map(|item| ChoiceIcon::Installed(item.enabled)),
+    );
+    rows.extend(["Manage extensions".into(), "Get extensions".into()]);
+    icons.extend([ChoiceIcon::Settings, ChoiceIcon::Download]);
+    loop {
+        let picked = crate::frame::with_action_flyout(hwnd, Action::Extensions, || {
+            dialog::choose_with_icons(hwnd, "Extensions", "", &rows, None, &icons)
+        });
+        match picked {
+            Some(0) => crate::queue(crate::Msg::ToggleAds(wid)),
+            Some(i) if i <= installed.len() => {
+                if !manager.is_some_and(|m| m.manage(&installed[i - 1])) {
+                    continue;
+                }
+            }
+            Some(i) if i == installed.len() + 1 => crate::queue(crate::Msg::ExtensionSettings(wid)),
+            Some(_) => {
+                let choices = [
+                    "uBlock Origin Lite  ·  Chromium ZIP".into(),
+                    "Dark Reader  ·  Chrome MV3 ZIP".into(),
+                    if manager.is_some() {
+                        "Install or update from folder…"
+                    } else {
+                        "Enable extensions in Settings"
+                    }
+                    .into(),
+                    "Back to extensions".into(),
+                ];
+                match crate::frame::with_action_flyout(hwnd, Action::Extensions, || {
+                    dialog::choose_with_icons(hwnd, "Get extensions",
+                        "Open a publisher’s release page. Extract the ZIP, then select the folder containing manifest.json.",
+                        &choices, None, &[ChoiceIcon::Extension, ChoiceIcon::Extension, ChoiceIcon::Folder, ChoiceIcon::Back])
+                }) {
+                    Some(0) => {
+                        open_url("https://github.com/uBlockOrigin/uBOL-home/releases/latest")
+                    }
+                    Some(1) => open_url("https://github.com/darkreader/darkreader/releases/latest"),
+                    Some(2) => {
+                        if let Some(m) = manager {
+                            if !m.install() {
+                                continue;
+                            }
+                        } else {
+                            crate::queue(crate::Msg::ExtensionSettings(wid));
+                        }
+                    }
+                    Some(_) => continue,
+                    None => {}
+                }
+            }
+            None => {}
+        }
+        break;
+    }
+}
+
+pub(crate) struct Manager {
+    toolbar_window: Option<u64>,
+    block_ads: bool,
     hwnd: HWND,
     core: ICoreWebView2,
     frankerfacez_chat: Option<FrankerFaceZChat>,
@@ -939,6 +1023,17 @@ impl Manager {
             .take_while(|item| !item.is_runtime_component())
             .count();
         let (installed, components) = items.split_at(installed_count);
+        if let Some(wid) = self.toolbar_window {
+            toolbar(
+                self.hwnd,
+                wid,
+                self.block_ads,
+                installed,
+                Some(&self),
+                &self.open_url,
+            );
+            return;
+        }
         let mut choices = extension_choice_labels(installed.iter(), true);
         let mut actions = (0..installed_count)
             .map(ManagerAction::Manage)

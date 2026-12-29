@@ -66,8 +66,53 @@ const TRACKER_RULE_LENGTHS: [bool; MAX_DOMAIN_WITH_ROOT_DOT] = {
     lengths
 };
 
+// Local ad-serving domains only. Never match a substring of a DNS label.
+const AD_HOSTS: &[&str] = &[
+    "adform.net",
+    "adition.com",
+    "adnxs.com",
+    "ads.amazon.com",
+    "ads.linkedin.com",
+    "ads.pinterest.com",
+    "ads.reddit.com",
+    "ads.twitter.com",
+    "ads.yahoo.com",
+    "ads.youtube.com",
+    "adservice.google.com",
+    "adsrvr.org",
+    "adtech.de",
+    "advertising.com",
+    "amazon-adsystem.com",
+    "bidder.criteo.com",
+    "bidswitch.net",
+    "casalemedia.com",
+    "contextweb.com",
+    "criteo.net",
+    "doubleclick.net",
+    "flashtalking.com",
+    "googleadservices.com",
+    "googlesyndication.com",
+    "googletagservices.com",
+    "indexww.com",
+    "moatads.com",
+    "openx.net",
+    "outbrain.com",
+    "pubmatic.com",
+    "rubiconproject.com",
+    "smartadserver.com",
+    "taboola.com",
+    "teads.tv",
+    "triplelift.com",
+    "yieldmo.com",
+    "yieldoptimizer.com",
+];
+
+fn ad_host(host: &str) -> bool {
+    host_suffixes(host).any(|suffix| AD_HOSTS.binary_search(&suffix).is_ok())
+}
+
 pub(super) fn enabled(settings: &PreferenceSnapshot) -> bool {
-    settings.block_known_trackers || !settings.host_rules.rules.is_empty()
+    settings.block_ads || settings.block_known_trackers || !settings.host_rules.rules.is_empty()
 }
 
 /// Share the immutable Settings list and sort only its index.
@@ -683,7 +728,9 @@ pub(super) fn install(
                         return Ok(());
                     }
                     let block = with_http_host(uri, |host, domain| {
-                        if current.host_rules.blocks(host, domain) {
+                        if (current.block_ads && domain && ad_host(host))
+                            || current.host_rules.blocks(host, domain)
+                        {
                             return true;
                         }
                         if !current.block_known_trackers
@@ -799,6 +846,25 @@ mod tests {
         assert!(subresource(COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT));
         assert!(subresource(COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE));
         assert!(subresource(COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH));
+    }
+
+    #[test]
+    fn ad_filter_is_independent_and_respects_domain_boundaries() {
+        use super::{ad_host, enabled, PreferenceSnapshot, AD_HOSTS};
+        assert!(AD_HOSTS.windows(2).all(|pair| pair[0] < pair[1]));
+        for host in AD_HOSTS {
+            assert!(ad_host(host));
+            assert!(ad_host(&format!("cdn.{host}")));
+            assert!(!ad_host(&format!("fake{host}")));
+            assert!(!ad_host(&format!("{host}.example")));
+        }
+        let mut prefs = PreferenceSnapshot::default();
+        assert!(!enabled(&prefs));
+        prefs.settings.block_ads = true;
+        assert!(enabled(&prefs));
+        prefs.settings.block_known_trackers = true;
+        prefs.settings.block_ads = false;
+        assert!(enabled(&prefs));
     }
 
     #[test]

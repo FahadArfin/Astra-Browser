@@ -124,11 +124,11 @@ class FixtureHandler(BaseHTTPRequestHandler):
 
 
 class FixtureServer(ThreadingHTTPServer):
-    def __init__(self):
+    def __init__(self, tracker_host=TRACKER_HOST):
         super().__init__((HOST, 0), FixtureHandler)
         self.authority = f"{HOST}:{self.server_port}"
         self.origin = f"http://{self.authority}"
-        self.tracker_authority = f"{TRACKER_HOST}:{self.server_port}"
+        self.tracker_authority = f"{tracker_host}:{self.server_port}"
         self.documents = {f"/document/{phase}": phase for phase in PHASES}
         self.workers = {f"/shared-worker/{phase}.js": phase for phase in PHASES}
         self.images = {self.image_url(phase): phase for phase in PHASES}
@@ -144,9 +144,9 @@ class FixtureServer(ThreadingHTTPServer):
 
 
 @contextmanager
-def fixture():
+def fixture(tracker_host=TRACKER_HOST):
     # This loopback proxy serves its own files and rejects CONNECT and unknown URLs.
-    with FixtureServer() as server:
+    with FixtureServer(tracker_host) as server:
         worker = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
         worker.start()
         try:

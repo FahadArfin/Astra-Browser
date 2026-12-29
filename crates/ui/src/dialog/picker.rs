@@ -54,6 +54,8 @@ pub enum ChoiceIcon {
     Bookmark,
     Page,
     Extension,
+    Shield(bool),
+    Installed(bool),
     Settings,
     Lock,
     Info,
@@ -76,7 +78,8 @@ impl ChoiceIcon {
             Self::Forward => "\u{e72a}",
             Self::Bookmark => "\u{e734}",
             Self::Page => "\u{e7c3}",
-            Self::Extension => "\u{ea86}",
+            Self::Shield(_) => "\u{ea18}",
+            Self::Extension | Self::Installed(_) => "\u{ea86}",
             Self::Settings => "\u{e713}",
             Self::Lock => "\u{e72e}",
             Self::Info => "\u{e946}",
@@ -318,7 +321,13 @@ impl Picker<'_> {
         let status = item(dialog, STATUS);
         let dpi = window_dpi(dialog);
         let pad = metrics.px(16);
-        let row_height = metrics.px(ROW_HEIGHT);
+        let row_height = metrics.px(
+            if matches!(self.icons.first(), Some(ChoiceIcon::Shield(_))) {
+                48
+            } else {
+                ROW_HEIGHT
+            },
+        );
         let visible_rows = (self.labels.len().min(MAX_VISIBLE_ROWS as usize) as i32).max(1);
         let scrollbar = GetSystemMetricsForDpi(SM_CXVSCROLL, dpi);
         let extent =
@@ -359,7 +368,9 @@ impl Picker<'_> {
         } else {
             0
         };
-        let scroll_height = if extent + vertical_scroll_width > inner {
+        let scroll_height = if !matches!(self.icons.first(), Some(ChoiceIcon::Shield(_)))
+            && extent + vertical_scroll_width > inner
+        {
             GetSystemMetricsForDpi(SM_CYHSCROLL, dpi)
         } else {
             0
@@ -475,7 +486,7 @@ impl Picker<'_> {
     }
 
     unsafe fn refresh_extent(&self, list: HWND) {
-        if self.tabs.is_some() {
+        if self.tabs.is_some() || matches!(self.icons.first(), Some(ChoiceIcon::Shield(_))) {
             return;
         }
         let count = SendMessageW(list, LB_GETCOUNT, 0, 0).max(0) as usize;
@@ -725,6 +736,58 @@ unsafe fn draw_row(dialog: HWND, state: &Picker<'_>, draw: &DRAWITEMSTRUCT) {
         let mut format = DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER;
         if rtl {
             format |= DT_RTLREADING;
+        }
+        let extensions = matches!(state.icons.first(), Some(ChoiceIcon::Shield(_)));
+        if extensions && !leading_right {
+            use windows_sys::Win32::Graphics::Gdi::DT_END_ELLIPSIS;
+            let title = full
+                .windows(5)
+                .rposition(|s| s == [32, 32, 183, 32, 32])
+                .map_or(full, |at| &full[..at]);
+            match state.icons.get(draw.itemData) {
+                Some(ChoiceIcon::Shield(on)) => {
+                    crate::controls::switch_glyph(
+                        dc,
+                        RECT {
+                            right: row.right - pad,
+                            ..row
+                        },
+                        dpi,
+                        theme,
+                        true,
+                        false,
+                        *on,
+                    );
+                    rect.right -= scale(dpi, 50);
+                }
+                Some(ChoiceIcon::Installed(on)) => {
+                    let mut end = rect;
+                    end.left = end.right - side;
+                    GlyphPainter::new().draw(dc, "\u{e76c}", end, side, text_color);
+                    rect.right = end.left - pad;
+                    let mut status = rect;
+                    rect.bottom -= scale(dpi, 10);
+                    status.top += scale(dpi, 10);
+                    let label: Vec<_> = if *on { "Enabled" } else { "Disabled" }
+                        .encode_utf16()
+                        .collect();
+                    SetTextColor(dc, if muted { theme.muted } else { text_color });
+                    crate::text::label(dc, &label, &mut status, format);
+                    SetTextColor(dc, text_color);
+                }
+                Some(ChoiceIcon::Settings) => {
+                    let line = RECT {
+                        bottom: bounds.top + 1,
+                        ..bounds
+                    };
+                    SetDCBrushColor(dc, theme.edge);
+                    FillRect(dc, &line, brush);
+                }
+                _ => {}
+            }
+            crate::text::label(dc, title, &mut rect, format | DT_END_ELLIPSIS);
+            RestoreDC(dc, saved);
+            return;
         }
         let width = if state.tabs.is_some() {
             format |= windows_sys::Win32::Graphics::Gdi::DT_END_ELLIPSIS;

@@ -1461,6 +1461,13 @@ impl App {
             Msg::NavigationHistory(wid, back) => self.request_navigation_history(wid, back),
             Msg::NavigationHistoryReady(reply) => self.show_navigation_history(reply),
             Msg::Act(wid, a) => return self.action(wid, a, None, None),
+            Msg::ToggleAds(wid) => {
+                if let Some(frame) = self.frames.get(&wid) {
+                    let mut next = self.state.settings.clone();
+                    next.block_ads = !next.block_ads;
+                    self.apply_preferences(wid, frame.hwnd, next, None);
+                }
+            }
             Msg::ExtensionSettings(wid) => {
                 if self.profile.private {
                     return Ok(());

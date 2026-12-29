@@ -1,6 +1,7 @@
 """Exercise Astra's extension panels and Task Manager attribution in an isolated desktop."""
 
 import argparse
+import tracker_preset_live
 from contextlib import closing
 import ctypes
 from ctypes import wintypes as w
@@ -24,7 +25,7 @@ from wizard import IDOK, WM_CHAR, disposable_workspace
 
 NAME = "Astra Panel Fixture"
 DISPLAY_NAME = f"\u2068{NAME}\u2069"
-EMPTY = "Extensions · None installed"
+EMPTY = "Extensions"
 MANAGER = "Extensions"
 INSTALL = "Install or update from folder…"
 INSTALL_TITLE = "Install and enable this extension?"
@@ -326,7 +327,8 @@ def verify_permission_review(browser, frame, folder, checks):
     optional_host = f'\n\nOptional site access\n"{optional_site}"\n\n'
 
     def prompt(listing, *sections):
-        browser.choose(listing, INSTALL)
+        browser.choose(listing, "Get extensions")
+        browser.choose(browser.owned_dialog(frame, "Get extensions"), INSTALL)
         browser.choose_folder(frame, folder)
         return browser.checked_prompt(frame, INSTALL_TITLE, (*identity, *sections))
 
@@ -346,9 +348,9 @@ def verify_permission_review(browser, frame, folder, checks):
     fresh = prompt(empty, '\n\nPermissions\n"storage"\n\n', optional_host)
     browser.post(fresh, WM_COMMAND, IDCANCEL)
     empty = browser.owned_dialog(frame, EMPTY)
-    browser.choose(empty, "Refresh list")
+    browser.close_dialog(empty)
     browser.wait("previous inventory dialog to close", lambda: not browser.owns(empty))
-    empty = browser.owned_dialog(frame, EMPTY)
+    empty = browser.open_manager(frame, EMPTY)
     checks.append("A fresh review separated the required API and optional site. "
                   "Cancel left the refreshed inventory empty.")
 
@@ -429,6 +431,21 @@ def verify(browser, folder, url, checks):
     browser.post(empty, WM_CLOSE)
 
 
+def verify_ads(browser, server, checks):
+    frame = browser.first_frame()
+    browser.wait("address control", lambda: browser.address(frame))
+    for before, after in [("Off", "On"), ("On", "Off")]:
+        tracker_preset_live.TrackerBrowser.check_phase(browser, frame, server, before.lower(), {})
+        menu = browser.open_manager(frame, MANAGER)
+        browser.choose(menu, f"Block ads  ·  {before}")
+        browser.wait("ad switch menu closed", lambda: not browser.owns(menu))
+        menu = browser.open_manager(frame, MANAGER)
+        if f"Block ads  ·  {after}" not in browser.rows(menu)[1]:
+            raise SmokeFailure("Ad blocking switch did not change")
+        browser.close_dialog(menu)
+    checks.append("Ad hosts loaded with the switch off and were blocked for images and shared workers with it on")
+
+
 def run(exe, out, checks):
     with disposable_workspace() as workspace, loopback_fixture() as server:
         folder = workspace / "fixture"
@@ -442,6 +459,14 @@ def run(exe, out, checks):
             verify(browser, folder, server.url("one"), checks)
         finally:
             browser.cleanup()
+        with tracker_preset_live.fixture("ads.doubleclick.net") as ads:
+            ad_out = out / "ads"
+            ad_out.mkdir()
+            browser = PanelBrowser(exe, profile, ad_out, ads.server_port)
+            try:
+                verify_ads(browser, ads, checks)
+            finally:
+                browser.cleanup()
 
 
 def main():

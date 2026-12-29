@@ -302,7 +302,7 @@ fn colors(
     (theme.field, theme.text, theme.edge)
 }
 
-unsafe fn switch_glyph(
+pub(crate) unsafe fn switch_glyph(
     dc: HDC,
     row: RECT,
     dpi: u32,

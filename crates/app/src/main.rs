@@ -211,6 +211,7 @@ enum Msg {
     RefreshAppearance(u64),
     Close(u64),
     Act(u64, Action),
+    ToggleAds(u64),
     ExtensionSettings(u64),
     TabWheel(u64, i32),
     AccessibilitySelect(u64, u64),

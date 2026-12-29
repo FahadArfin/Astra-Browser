@@ -40,6 +40,17 @@ impl App {
         {
             return Err("Password tools are available in regular Astra profiles.".into());
         }
+        if matches!(tool, Tool::Extensions(EntryPoint::Toolbar(_))) && !self.extensions {
+            extension_ui::toolbar(
+                hwnd,
+                window,
+                self.state.settings.block_ads,
+                &[],
+                None,
+                &open_in_profile_tab(window),
+            );
+            return Ok(());
+        }
         if matches!(tool, Tool::Extensions(EntryPoint::Manager)) && !self.extensions {
             extension_ui::disabled(
                 hwnd,

@@ -547,10 +547,15 @@ pub(super) fn layout() -> Template {
     form.action(super::ACCESS_SHORTCUTS, "Customize keyboard shortcuts");
 
     form.page(Page::Extensions);
-    form.group("Manage extensions");
+    form.group("Installed extensions");
+    form.action(MANAGE_EXTENSIONS, "Manage installed extensions");
+    form.note("Select an extension to open its controls, disable it or remove it.");
+    form.group("Extension support");
     form.checkbox(EXTENSIONS, "Enable extensions", 0);
     form.note("Restart Astra after changing this setting. Only install extensions from folders you trust.");
-    form.action(MANAGE_EXTENSIONS, "Manage installed extensions");
+    form.group("Get extensions");
+    form.note("Use the puzzle piece → Get extensions to find publisher downloads. Extract a Manifest V3 ZIP and keep its folder in place. Store installs are unavailable.");
+    form.note("For built-in ad blocking, turn on Block ads in the puzzle-piece menu. No extension or restart required.");
 
     form.page(Page::About);
     form.group("Astra Browser");

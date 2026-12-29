@@ -326,7 +326,13 @@ impl App {
         if filter_failed {
             dialog::info(hwnd, "Content filters", "Some tabs could not apply the updated rules. Their previous rules are still active. Close and reopen those tabs to retry.");
         }
-        if let Some(next) = follow {
+        if let Some(Action::Extensions) = follow {
+            if let Err(error) =
+                self.request_profile_tool(wid, Tool::Extensions(EntryPoint::Manager))
+            {
+                dialog::info(hwnd, "Extensions", &error);
+            }
+        } else if let Some(next) = follow {
             queue(Msg::Act(wid, next));
         }
     }
@@ -1027,7 +1033,7 @@ impl App {
             Translate => translation::open(hwnd, self.live.get(&id).map(|l| &l.view.core)),
             ClearData => return self.request_profile_tool(wid, Tool::ClearData),
             Extensions => {
-                return self.request_profile_tool(wid, Tool::Extensions(EntryPoint::Manager))
+                return self.request_profile_tool(wid, Tool::Extensions(EntryPoint::Toolbar(wid)))
             }
             OpenExtensionAction | OpenPasswordManagerExtension => {
                 let scope = if a == OpenPasswordManagerExtension {
