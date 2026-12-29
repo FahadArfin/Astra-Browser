@@ -1,53 +1,15 @@
 //! Choose which saved pages can start before creating any WebView.
-use model::{navigation, Session, Tab, Window};
+use model::{Session, Tab, Window};
 use std::ptr::null_mut;
 use ui::dialog;
 
-/// Returns the window to activate when the user chooses an individual page.
-pub(super) fn restore(session: &mut Session, interactive: bool) -> Result<Option<u64>, String> {
-    if !interactive {
-        // With no startup prompt, keep saved pages paused until selected.
-        // Eagerly restoring the last active pages can repeat the same crash.
-        pause_except(session, None);
-        return Ok(None);
-    }
-
-    let windows = session.windows.len();
-    let tabs: usize = session.windows.iter().map(|w| w.tabs.len()).sum();
-    let mut labels = vec![
-        format!("Keep all {tabs} tabs paused until selected"),
-        format!("Restore all {windows} windows and load the visible pages"),
-        "Start fresh and move windows to Reopen closed window".to_owned(),
-    ];
-    let mut choices = Vec::new();
-    for (index, window) in session.windows.iter().enumerate() {
-        let Some(active) = window.active_tab().filter(|tab| !tab.url.is_empty()) else {
-            continue;
-        };
-        // Never put restored titles, URL queries or fragments in a native prompt.
-        let site = navigation::origin(&active.url);
-        labels.push(format!(
-            "Load only {site} in window {} and pause the rest",
-            index + 1
-        ));
-        choices.push(window.id);
-    }
-
-    // Returning an error aborts startup before App::save, leaving the dirty
-    // marker and the original session available for the next launch.
-    const CANCEL: &str =
-        "Recovery canceled. Open Astra again to choose how to restore the session.";
-    let selected = dialog::pick(
-        null_mut(),
-        "Recover Astra after an unexpected exit",
-        &labels,
-    )
-    .ok_or(CANCEL)?;
-    match selected {
-        0 => pause_except(session, None),
-        1 => {}
-        2 => {
-            let before = session.closed.len() + session.closed_windows.len() + windows;
+pub(super) fn restore(session: &mut Session, interactive: bool) -> Result<(), String> {
+    let tabs = session.windows.iter().map(|w| w.tabs.len()).sum();
+    match interactive.then(|| dialog::restore_tabs(tabs)).flatten() {
+        Some(true) => {} // Normal restore loads visible pages only.
+        Some(false) => {
+            let before =
+                session.closed.len() + session.closed_windows.len() + session.windows.len();
             session.closed_windows.append(&mut session.windows);
             session.trim_closed();
             let omitted = before - session.closed.len() - session.closed_windows.len();
@@ -55,22 +17,19 @@ pub(super) fn restore(session: &mut Session, interactive: bool) -> Result<Option
                 null_mut(),
                 "Some windows or tabs would be lost",
                 &format!(
-                    "The recently closed list cannot hold everything. Starting fresh will discard {omitted} entries, which may include whole windows. Continue?\n\nChoose No to exit without saving. Reopen Astra and select paused tabs to keep everything."
+                    "Starting fresh will remove {omitted} entries from recently closed tabs and windows. Continue?"
                 ),
             ) {
-                return Err(CANCEL.into());
+                // Abort before saving so the original session is still recoverable.
+                return Err("Recovery canceled. Reopen Astra to restore your tabs.".into());
             }
         }
-        index => {
-            let window = *choices.get(index - 3).ok_or(CANCEL)?;
-            pause_except(session, Some(window));
-            return Ok(Some(window));
-        }
+        None => pause(session),
     }
-    Ok(None)
+    Ok(())
 }
 
-fn pause_except(session: &mut Session, keep: Option<u64>) {
+fn pause(session: &mut Session) {
     // Only active and split panes create controllers during restore. Keep the
     // original tabs, groups and streaming pairs, and reuse a native start page
     // where possible so repeated crashes don't accumulate blank tabs.
@@ -86,7 +45,7 @@ fn pause_except(session: &mut Session, keep: Option<u64>) {
     let needed = session
         .windows
         .iter()
-        .filter(|window| keep != Some(window.id) && blank_id(window).is_none())
+        .filter(|window| blank_id(window).is_none())
         .count();
     let mut ids = if needed == 0 {
         Vec::new()
@@ -96,9 +55,6 @@ fn pause_except(session: &mut Session, keep: Option<u64>) {
     .into_iter();
     for window in &mut session.windows {
         window.split = None;
-        if keep == Some(window.id) {
-            continue;
-        }
         if let Some(id) = blank_id(window) {
             window.active = id;
         } else {
@@ -118,18 +74,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn recovery_can_isolate_a_single_page_even_with_split_panes() {
+    fn dismissed_recovery_pauses_split_panes_without_duplicating_blank_tabs() {
         let mut session = Session::default();
         let first = session.new_window("https://one.invalid/".into());
         let second = session.new_window("https://two.invalid/".into());
         let other = session.new_tab(first, "https://three.invalid/".into(), false);
         session.toggle_split(first, other);
-        pause_except(&mut session, Some(first));
+        restore(&mut session, false).unwrap();
         assert!(session.windows.iter().all(|w| w.split.is_none()));
-        assert_eq!(
-            session.windows[0].active_tab().unwrap().url,
-            "https://one.invalid/"
-        );
         assert!(session
             .window(second)
             .unwrap()

@@ -430,11 +430,9 @@ impl App {
         if a.no_restore || !state.settings.restore {
             state.session = Default::default();
         }
-        let recovery_window = if unclean && !state.session.windows.is_empty() {
-            recovery::restore(&mut state.session, !a.no_first)?
-        } else {
-            None
-        };
+        if unclean && !state.session.windows.is_empty() {
+            recovery::restore(&mut state.session, !a.no_first)?;
+        }
         // Private settings never reach the persistent store. In a regular
         // window the menu checkmark always reflects the saved preference.
         if a.private && a.compact_js {
@@ -480,7 +478,7 @@ impl App {
             }
             wid
         } else {
-            recovery_window.unwrap_or(state.session.windows[0].id)
+            state.session.windows[0].id
         };
         let extensions = state.settings.extensions && !a.private;
         let mut app = Self {

@@ -23,9 +23,9 @@ from runner import (  # noqa: E402
 )
 
 
-RECOVERY_TITLE = "Recover Astra after an unexpected exit"
+RECOVERY_TITLE = "Astra"
 TDM_CLICK_BUTTON, START_FRESH = 0x0466, 101
-LB_SETCURSEL, LB_GETTEXT, LB_GETCOUNT = 0x0186, 0x0189, 0x018B
+WM_CLOSE, IDNO = 0x0010, 7
 WM_COMMAND, IDOK = 0x0111, 1
 WAIT_TIMEOUT, CRASH_EXIT_CODE = 258, 125
 PAGES = (1, 2)
@@ -72,25 +72,19 @@ def send(job, hwnd, message, wparam=0, lparam=0):
     return ctypes.c_ssize_t(result.value).value
 
 
-def keep_paused(job, report):
+def answer(job, report, choice, count):
     hwnd = wait(job, "the native crash recovery dialog", lambda: dialog(job, RECOVERY_TITLE))
-    listing = job.api.find_child(hwnd, None, "ListBox", None)
-    require(listing and job.api.control_id(listing) == 102, "Missing recovery choices")
-    count = send(job, listing, LB_GETCOUNT)
-    require(count == 4, f"Expected four recovery choices for one window, found {count}")
-    rows = []
-    for index in range(count):
-        label = ctypes.create_unicode_buffer(512)
-        require(send(job, listing, LB_GETTEXT, index, ctypes.addressof(label)) > 0,
-                "Could not read a recovery choice")
-        rows.append(label.value)
-    wanted = "Keep all 2 tabs paused until selected"
-    require(rows.count(wanted) == 1, f"Expected the keep-paused choice in {rows!r}")
-    index = rows.index(wanted)
-    require(send(job, listing, LB_SETCURSEL, index) == index,
-            "Could not highlight the keep-paused choice")
-    require(job.post_owned(hwnd, WM_COMMAND, IDOK), "Could not confirm recovery choice")
-    report["dialog"] = {"title": RECOVERY_TITLE, "choices": rows, "selected": wanted}
+    require(not job.api.find_child(hwnd, None, "ListBox", None), "Unexpected recovery list")
+    for caption in ("Restore tabs?", f"{count} tabs from your last session"):
+        require(job.api.find_child(hwnd, None, "Static", caption), f"Missing {caption}")
+    for label, command in [("Yes", IDOK), ("No", IDNO)]:
+        button = job.api.find_child(hwnd, None, "Button", label)
+        require(button and job.api.control_id(button) == command, f"Missing {label}")
+    if choice is None:
+        require(job.post_owned(hwnd, WM_CLOSE), "Could not dismiss recovery")
+    else:
+        require(job.post_owned(hwnd, WM_COMMAND, choice), "Could not answer recovery")
+    report.setdefault("responses", []).append({None: "dismiss", IDOK: "Yes", IDNO: "No"}[choice])
 
 
 def read_session(database):
@@ -217,7 +211,7 @@ def run(exe, server, profile, report):
         return None
 
     with start(browser, profile, server, desktop, []) as job:
-        keep_paused(job, report)
+        answer(job, report, None, 2)
         frame = wait(job, "the recovered Astra frame", lambda: job.main_window("Astra"))
         paused = wait(job, "exact original tabs behind the active start tab", committed_paused)
         require(job.owned_title(frame) == "New tab \u2014 Astra", "Recovery did not open the native start page")
@@ -235,6 +229,27 @@ def run(exe, server, profile, report):
         require(requests() == {1: 2, 2: 1}, f"Unexpected document requests after selection: {requests()!r}")
         report["selected"] = {"session": restored, "document_requests": requests(),
                               "title": job.owned_title(frame)}
+
+        crash(job)
+
+    with start(browser, profile, server, desktop, []) as job:
+        answer(job, report, IDOK, 3)
+        frame = wait(job, "restored frame", lambda: job.main_window("Astra"))
+        wait(job, "active tab reloaded", lambda: page_matches(job, frame, 1, 3))
+        expected[0]["title"] = fixture_title(1, 3)
+        wait(job, "preserved selection", lambda: selection_saved(expected, expected[0]["id"]))
+        require(requests() == {1: 3, 2: 1}, "Background page reloaded")
+        crash(job)
+
+    with start(browser, profile, server, desktop, []) as job:
+        answer(job, report, IDNO, 3)
+        frame = wait(job, "fresh frame", lambda: job.main_window("Astra"))
+        def fresh():
+            state = read_session(database)
+            return (state and len(state["tabs"]) == 1 and not state["tabs"][0]["url"]
+                    and all(url in json.dumps(state["other_session_rows"]) for url in urls))
+        wait(job, "fresh tab and previous session in closed history", fresh)
+        require(requests() == {1: 3, 2: 1}, "No reloaded a saved page")
 
 
 def main():
@@ -262,7 +277,7 @@ def main():
         if not report["profile_removed"]:
             report.update(status="failed", error="The disposable profile could not be removed")
         (args.out / "results.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    print("Astra crash recovery passed with a paused restart and one selected page reload")
+    print("Astra crash recovery passed with dismissal, Yes and No")
     return int(report["status"] != "passed")
 
 

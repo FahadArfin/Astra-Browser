@@ -26,6 +26,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 mod flyout;
 mod modal;
+mod recovery;
+pub use recovery::restore_tabs;
 mod picker;
 
 pub use flyout::{finish, with_flyout};
