@@ -8,7 +8,8 @@ use std::mem::size_of;
 use std::ptr::null;
 use std::rc::Rc;
 use ui::theme::Theme;
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use ui::vector;
+use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::UI::Controls::{
     DRAWITEMSTRUCT, ODS_FOCUS, ODS_NOFOCUSRECT, ODS_SELECTED, WM_MOUSELEAVE,
@@ -213,8 +214,12 @@ unsafe fn fill(dc: HDC, rect: &RECT, color: u32) {
     }
 }
 
-unsafe fn round(dc: HDC, rect: RECT, color: u32, border: u32, radius: i32) {
+unsafe fn round(dc: HDC, rect: RECT, color: u32, border: u32, diameter: i32) {
     if rect.right <= rect.left || rect.bottom <= rect.top {
+        return;
+    }
+    let stroke = (color != border).then_some((border, 1.0));
+    if vector::rounded(dc, rect, diameter as f32 / 2.0, color, stroke) {
         return;
     }
     let brush = CreateSolidBrush(color);
@@ -228,8 +233,8 @@ unsafe fn round(dc: HDC, rect: RECT, color: u32, border: u32, radius: i32) {
             rect.top,
             rect.right,
             rect.bottom,
-            radius,
-            radius,
+            diameter,
+            diameter,
         );
         SelectObject(dc, old_pen);
         SelectObject(dc, old_brush);
@@ -239,6 +244,35 @@ unsafe fn round(dc: HDC, rect: RECT, color: u32, border: u32, radius: i32) {
     }
     if !brush.is_null() {
         DeleteObject(brush);
+    }
+}
+
+pub(super) unsafe fn stroke(dc: HDC, points: &[(i32, i32)], color: COLORREF, width: i32) {
+    if vector::polyline(dc, points, color, width as f32) {
+        return;
+    }
+    let pen = CreatePen(PS_SOLID, width, color);
+    if !pen.is_null() {
+        let old = SelectObject(dc, pen);
+        let points: Vec<_> = points.iter().map(|&(x, y)| POINT { x, y }).collect();
+        Polyline(dc, points.as_ptr(), points.len() as i32);
+        SelectObject(dc, old);
+        DeleteObject(pen);
+    }
+}
+
+pub(super) unsafe fn outline_ellipse(dc: HDC, bounds: RECT, color: COLORREF, width: i32) {
+    if vector::ellipse_outline(dc, bounds, color, width as f32) {
+        return;
+    }
+    let pen = CreatePen(PS_SOLID, width, color);
+    if !pen.is_null() {
+        let old_pen = SelectObject(dc, pen);
+        let old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+        Ellipse(dc, bounds.left, bounds.top, bounds.right, bounds.bottom);
+        SelectObject(dc, old_brush);
+        SelectObject(dc, old_pen);
+        DeleteObject(pen);
     }
 }
 
@@ -357,26 +391,14 @@ unsafe fn paint_scrollbar(hwnd: HWND, dc: HDC, theme: Theme) {
         round(dc, thumb, theme.muted, theme.muted, px(9, dpi));
     }
     if engaged || show_focus {
-        let pen = CreatePen(PS_SOLID, px(1, dpi).max(1), theme.text);
-        if !pen.is_null() {
-            let old = SelectObject(dc, pen);
-            let x = (rect.left + rect.right) / 2;
-            let rise = px(2, dpi);
-            let arm = px(3, dpi);
-            let edge = (bar.dxyLineButton / 2).max(px(5, dpi));
-            for (y, direction) in [(edge, -1), (rect.bottom - edge, 1)] {
-                let points = [
-                    POINT { x: x - arm, y },
-                    POINT {
-                        x,
-                        y: y + direction * rise,
-                    },
-                    POINT { x: x + arm, y },
-                ];
-                Polyline(dc, points.as_ptr(), points.len() as i32);
-            }
-            SelectObject(dc, old);
-            DeleteObject(pen);
+        let width = px(1, dpi).max(1);
+        let x = (rect.left + rect.right) / 2;
+        let rise = px(2, dpi);
+        let arm = px(3, dpi);
+        let edge = (bar.dxyLineButton / 2).max(px(5, dpi));
+        for (y, direction) in [(edge, -1), (rect.bottom - edge, 1)] {
+            let points = [(x - arm, y), (x, y + direction * rise), (x + arm, y)];
+            stroke(dc, &points, theme.text, width);
         }
     }
     if show_focus {

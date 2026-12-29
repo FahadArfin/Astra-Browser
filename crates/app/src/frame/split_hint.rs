@@ -1,7 +1,7 @@
 //! A native drop preview drawn over the page while its frame holds tab capture.
 
 use super::*;
-use ui::theme::Theme;
+use ui::{theme::Theme, vector};
 
 const CLASS: PCWSTR = w!("AstraSplitDropHint");
 const CLEAR: u32 = 0x00fd_01fe;
@@ -219,6 +219,12 @@ unsafe fn round(dc: HDC, rect: RECT, radius: i32, color: u32) {
     );
 }
 
+unsafe fn round_opaque(dc: HDC, rect: RECT, radius: i32, color: u32) {
+    if !vector::rounded(dc, rect, radius as f32, color, None) {
+        round(dc, rect, radius, color);
+    }
+}
+
 unsafe fn paint(dc: HDC, client: RECT, hint: Hint) {
     let d = |dip| pixels(dip, hint.dpi);
     let theme = Theme::for_window(hint.owner);
@@ -233,8 +239,9 @@ unsafe fn paint(dc: HDC, client: RECT, hint: Hint) {
         let keyline = d(1).max(1);
         let accent = visible(if theme.high { theme.text } else { theme.accent });
         // Two edges keep the outline legible over both dark and light pages.
+        // Pixels on the transparent boundary must keep the exact layer key.
         round(dc, frame, d(8), visible(theme.surface));
-        round(dc, inset(frame, keyline), d(7), accent);
+        round_opaque(dc, inset(frame, keyline), d(7), accent);
         round(dc, inset(frame, keyline + d(2)), d(5), CLEAR);
 
         if frame.bottom - frame.top >= d(52) && frame.right - frame.left >= d(146) {
@@ -247,7 +254,7 @@ unsafe fn paint(dc: HDC, client: RECT, hint: Hint) {
                 bottom: middle_y + d(18),
             };
             round(dc, badge, d(8), visible(theme.surface));
-            round(dc, inset(badge, keyline), d(7), visible(theme.primary));
+            round_opaque(dc, inset(badge, keyline), d(7), visible(theme.primary));
             paint_label(dc, badge, hint, theme);
         }
     }
@@ -265,7 +272,7 @@ unsafe fn paint_label(dc: HDC, badge: RECT, hint: Hint, theme: Theme) {
         right: badge.left + d(32),
         bottom: badge.top + d(26),
     };
-    round(dc, icon, d(2), ink);
+    round_opaque(dc, icon, d(2), ink);
     let cutout = inset(icon, d(1).max(1));
     let divider = (cutout.left + cutout.right) / 2;
     let cutout = if hint.left {
@@ -279,7 +286,7 @@ unsafe fn paint_label(dc: HDC, badge: RECT, hint: Hint, theme: Theme) {
             ..cutout
         }
     };
-    round(dc, cutout, d(1), visible(theme.primary));
+    round_opaque(dc, cutout, d(1), visible(theme.primary));
 
     let font = CreateFontW(
         -d(14),

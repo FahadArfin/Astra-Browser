@@ -409,86 +409,7 @@ impl ChromeState<'_> {
 // directly to the paint DC so it does not take space in the DC target's bitmap.
 mod accelerated {
     use super::{overlaps, px, rect, ChromeState, Layout, Palette, RectVisible, HDC, RECT};
-    use std::{cell::RefCell, ptr::null_mut, time::Instant};
-    use windows::Win32::{
-        Foundation::RECT as Bounds,
-        Graphics::{
-            Direct2D::{Common::*, *},
-            Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
-            Gdi::HDC as PaintDc,
-        },
-    };
-
-    use windows_sys::Win32::{
-        Foundation::HWND,
-        UI::WindowsAndMessaging::{KillTimer, SetTimer},
-    };
-
-    // Keep the target warm during bursts of focus transitions and resizing,
-    // then free it even if the only subsequent paints are inside WebView2.
-    // A thread timer follows the shared target across browser windows and
-    // dispatches on the same UI thread as the single-threaded D2D factory.
-    const IDLE_MS: u32 = 5_000;
-
-    struct Surface {
-        brush: ID2D1SolidColorBrush,
-        target: ID2D1DCRenderTarget,
-        timer: usize,
-        last_draw: Instant,
-    }
-
-    impl Drop for Surface {
-        fn drop(&mut self) {
-            unsafe { KillTimer(null_mut(), self.timer) };
-        }
-    }
-
-    unsafe extern "system" fn expire(_: HWND, _: u32, timer: usize, _: u32) {
-        // KillTimer cannot retract an already queued message. Ignore stale
-        // callbacks and defer cleanup if a nested paint has the cache busy.
-        let _ = CACHE.try_with(|cache| {
-            let Ok(mut slot) = cache.try_borrow_mut() else {
-                return;
-            };
-            if let Cache::Ready(surface) = &*slot {
-                if surface.timer == timer
-                    && surface.last_draw.elapsed().as_millis() >= u128::from(IDLE_MS)
-                {
-                    *slot = Cache::Cold;
-                }
-            }
-        });
-    }
-
-    enum Cache {
-        Cold,
-        Ready(Surface),
-        Failed(Instant),
-    }
-
-    thread_local! {
-        static CACHE: RefCell<Cache> = const { RefCell::new(Cache::Cold) };
-    }
-
-    pub(super) fn release() {
-        CACHE.with(|cache| {
-            if let Ok(mut slot) = cache.try_borrow_mut() {
-                // Preserve the retry delay if the adapter was unavailable.
-                if matches!(&*slot, Cache::Ready(_)) {
-                    *slot = Cache::Cold;
-                }
-            }
-        });
-    }
-
-    pub(super) fn target_status() -> &'static str {
-        CACHE.with(|cache| match cache.try_borrow().as_deref() {
-            Ok(Cache::Ready(_)) => "Cached",
-            Ok(Cache::Failed(t)) if t.elapsed().as_secs() < 30 => "Waiting to retry",
-            Ok(_) => "Released",
-            Err(_) => "Busy",
-        })
-    }
+    use windows::Win32::Graphics::Direct2D::{Common::*, *};
 
     fn color(rgb: u32) -> D2D1_COLOR_F {
         D2D1_COLOR_F {
@@ -579,37 +500,6 @@ mod accelerated {
         assert!(address_area(&layout, rect(0, 60, 252, 129)).is_none());
     }
 
-    impl Surface {
-        unsafe fn new() -> Option<Self> {
-            let factory: ID2D1Factory =
-                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).ok()?;
-            let target = factory
-                .CreateDCRenderTarget(&D2D1_RENDER_TARGET_PROPERTIES {
-                    r#type: D2D1_RENDER_TARGET_TYPE_HARDWARE,
-                    pixelFormat: D2D1_PIXEL_FORMAT {
-                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                        alphaMode: D2D1_ALPHA_MODE_IGNORE,
-                    },
-                    // Layout coordinates are already in physical pixels.
-                    dpiX: 96.0,
-                    dpiY: 96.0,
-                    ..Default::default()
-                })
-                .ok()?;
-            let brush = target.CreateSolidColorBrush(&color(0), None).ok()?;
-            let timer = SetTimer(null_mut(), 0, IDLE_MS, Some(expire));
-            if timer == 0 {
-                return None;
-            }
-            Some(Self {
-                brush,
-                target,
-                timer,
-                last_draw: Instant::now(),
-            })
-        }
-    }
-
     pub(super) unsafe fn address(
         dc: HDC,
         area: RECT,
@@ -623,35 +513,15 @@ mod accelerated {
             return None;
         }
         let address = state.address_layers(l.omnibox, p, dpi);
-        CACHE.with(|cache| {
-            let mut slot = cache.try_borrow_mut().ok()?;
-            if matches!(&*slot, Cache::Failed(t) if t.elapsed().as_secs() < 30) {
-                return None;
+        let tiles = address_tiles(area, 4096)?;
+        let divider = rect(bar.left, bar.bottom - px(1, dpi), bar.right, bar.bottom);
+        let mut submitted = false;
+        for tile in tiles {
+            if RectVisible(dc, &tile) == 0 {
+                continue;
             }
-            if !matches!(&*slot, Cache::Ready(_)) {
-                let Some(surface) = Surface::new() else {
-                    *slot = Cache::Failed(Instant::now());
-                    return None;
-                };
-                *slot = Cache::Ready(surface);
-            }
-            let Cache::Ready(surface) = &mut *slot else {
-                return None;
-            };
-            let (target, brush) = (&surface.target, &surface.brush);
-            let tiles = address_tiles(area, target.GetMaximumBitmapSize())?;
-            let divider = rect(bar.left, bar.bottom - px(1, dpi), bar.right, bar.bottom);
-            let mut submitted = false;
-            for tile in tiles {
-                if RectVisible(dc, &tile) == 0 {
-                    continue;
-                }
-                let bounds = Bounds {
-                    left: tile.left,
-                    top: tile.top,
-                    right: tile.right,
-                    bottom: tile.bottom,
-                };
+            if !crate::vector::render(dc, tile, true, |surface, _, _| {
+                let (target, brush) = (&surface.target, &surface.brush);
                 // Translate the complete shapes, never round the corners
                 // of individual tiles. The target clips at each seam.
                 let local = |r: RECT| D2D_RECT_F {
@@ -660,11 +530,6 @@ mod accelerated {
                     right: (r.right - tile.left) as f32,
                     bottom: (r.bottom - tile.top) as f32,
                 };
-                if target.BindDC(PaintDc(dc), &bounds).is_err() {
-                    *slot = Cache::Failed(Instant::now());
-                    return None;
-                }
-                target.BeginDraw();
                 target.Clear(Some(&color(p.surface)));
                 if overlaps(divider, tile) {
                     brush.SetColor(&color(p.edge));
@@ -685,29 +550,24 @@ mod accelerated {
                         brush,
                     );
                 }
-                // On failure repaint the entire dirty region through GDI,
-                // including any strips already presented by Direct2D.
-                if target.EndDraw(None, None).is_err() {
-                    *slot = Cache::Failed(Instant::now());
-                    return None;
-                }
-                submitted = true;
-            }
-            if !submitted {
+            }) {
                 return None;
             }
-            surface.last_draw = Instant::now();
-            Some(area)
-        })
+            submitted = true;
+        }
+        if !submitted {
+            return None;
+        }
+        Some(area)
     }
 }
 
-/// Release this UI thread's cached Direct2D address target. The next paint
-/// can recreate it in Performance mode.
+/// Release cached resources on the UI thread. The next paint recreates them.
 pub fn release_paint_cache() {
     crate::text::release();
+    crate::vector::release();
     home::release_wallpaper();
-    accelerated::release();
+    crate::vector::release();
     icons::release_glyph_cache();
 }
 
@@ -759,7 +619,7 @@ impl AddressPaintStats {
             self.gdi,
             self.fallback,
             self.failed,
-            accelerated::target_status()
+            crate::vector::backend()
         )
     }
 }
@@ -930,6 +790,9 @@ impl<'a> Canvas<'a> {
         }
         let diameter = self.d(radius * 2);
         unsafe {
+            if crate::vector::rounded(self.dc, r, diameter as f32 / 2., rgb(color), None) {
+                return true;
+            }
             SetDCBrushColor(self.dc, rgb(color));
             RoundRect(
                 self.dc, r.left, r.top, r.right, r.bottom, diameter, diameter,
@@ -1004,10 +867,13 @@ impl<'a> Canvas<'a> {
                     p.field
                 };
                 let diameter = 2 * (self.d(6) - stroke);
-                SetDCPenColor(self.dc, rgb(color));
-                RoundRect(
-                    self.dc, r.left, r.top, r.right, r.bottom, diameter, diameter,
-                );
+                if !crate::vector::rounded_outline(self.dc, r, diameter as f32 / 2., rgb(color), 1.)
+                {
+                    SetDCPenColor(self.dc, rgb(color));
+                    RoundRect(
+                        self.dc, r.left, r.top, r.right, r.bottom, diameter, diameter,
+                    );
+                }
                 r = inset(r, 1, 1);
             }
             SelectObject(self.dc, brush);
@@ -1039,10 +905,24 @@ impl<'a> Canvas<'a> {
             TabDormancy::Sleeping => {
                 // Cut an offset oval out of the filled oval to make a crescent.
                 unsafe {
-                    SetDCBrushColor(self.dc, rgb(fg));
-                    Ellipse(self.dc, x - d(7), y - d(6), x + d(6), y + d(7));
-                    SetDCBrushColor(self.dc, rgb(badge));
-                    Ellipse(self.dc, x - d(2), y - d(8), x + d(8), y + d(4));
+                    if !crate::vector::ellipse(
+                        self.dc,
+                        rect(x - d(7), y - d(6), x + d(6), y + d(7)),
+                        rgb(fg),
+                        None,
+                    ) {
+                        SetDCBrushColor(self.dc, rgb(fg));
+                        Ellipse(self.dc, x - d(7), y - d(6), x + d(6), y + d(7));
+                    }
+                    if !crate::vector::ellipse(
+                        self.dc,
+                        rect(x - d(2), y - d(8), x + d(8), y + d(4)),
+                        rgb(badge),
+                        None,
+                    ) {
+                        SetDCBrushColor(self.dc, rgb(badge));
+                        Ellipse(self.dc, x - d(2), y - d(8), x + d(8), y + d(4));
+                    }
                 }
             }
             TabDormancy::Unloaded => {
@@ -1105,6 +985,9 @@ impl<'a> Canvas<'a> {
             .min((r.right - r.left) / 2)
             .min((r.bottom - r.top) / 2);
         let foot = self.d(6).min(radius);
+        if unsafe { crate::vector::tab(self.dc, r, radius, foot, rgb(color)) } {
+            return;
+        }
         self.fill(
             rect(r.left, r.top + radius, r.right, r.bottom - foot),
             color,
@@ -2185,16 +2068,14 @@ pub unsafe fn paint(
     let mut ps = PAINTSTRUCT::default();
     let target = BeginPaint(hwnd, &mut ps);
     let dirty = ps.rcPaint;
-    // A second hardware target for native controls is useful in Performance
-    // mode. Keep its device allocations out of the lightweight player.
+    // Retain hardware batching for the address layers in Performance mode.
     let streaming = s.lean_streaming
         || w.active_tab()
             .is_some_and(|tab| tab.url.starts_with(model::player::ROOT));
     let accelerate =
         !streaming && l.chrome_count != 0 && s.mode.eq_ignore_ascii_case("Performance");
-    if !accelerate {
-        accelerated::release();
-    }
+    crate::vector::performance(accelerate);
+
     if !target.is_null() && dirty.left < dirty.right && dirty.top < dirty.bottom {
         // WS_CLIPCHILDREN applies to the target, not to a memory DC. Skip
         // entirely occluded panes before resolving fonts, theme or tab state.
@@ -2216,9 +2097,7 @@ pub unsafe fn paint(
             MAX_BUFFER_PIXELS
         };
         let p = Palette::new(s, private, high_contrast());
-        if accelerate && p.high {
-            accelerated::release();
-        }
+
         let hover_level = |action| {
             if p.high {
                 if hover == Some(action) {

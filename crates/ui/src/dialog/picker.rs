@@ -650,7 +650,7 @@ unsafe fn draw_row(dialog: HWND, state: &Picker<'_>, draw: &DRAWITEMSTRUCT) {
     let brush = GetStockObject(DC_BRUSH);
     SetDCBrushColor(dc, theme.surface);
     FillRect(dc, &bounds, brush);
-    let radius = scale(dpi, 10);
+    let diameter = scale(dpi, 10);
     let inset = scale(dpi, 2);
     let row = RECT {
         left: bounds.left + inset,
@@ -659,13 +659,16 @@ unsafe fn draw_row(dialog: HWND, state: &Picker<'_>, draw: &DRAWITEMSTRUCT) {
         bottom: bounds.bottom - inset,
     };
     if selected || (hover && !theme.high) {
-        SetDCBrushColor(dc, fill);
         if theme.high {
+            SetDCBrushColor(dc, fill);
             FillRect(dc, &bounds, brush);
-        } else {
+        } else if !crate::vector::rounded(dc, row, diameter as f32 / 2.0, fill, None) {
+            SetDCBrushColor(dc, fill);
             SelectObject(dc, brush);
             SelectObject(dc, GetStockObject(NULL_PEN));
-            RoundRect(dc, row.left, row.top, row.right, row.bottom, radius, radius);
+            RoundRect(
+                dc, row.left, row.top, row.right, row.bottom, diameter, diameter,
+            );
         }
     }
 

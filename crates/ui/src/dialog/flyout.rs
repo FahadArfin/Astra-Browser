@@ -679,22 +679,25 @@ unsafe fn paint_header_button(dialog: HWND, draw: &NMCUSTOMDRAW) -> bool {
         } else {
             (theme.hover, theme.hover_text)
         };
-        SetDCBrushColor(dc, fill);
         if theme.high {
+            SetDCBrushColor(dc, fill);
             FillRect(dc, &rect, brush);
         } else {
-            SelectObject(dc, brush);
-            SelectObject(dc, GetStockObject(NULL_PEN));
             let diameter = scale(dpi, 12);
-            RoundRect(
-                dc,
-                rect.left,
-                rect.top,
-                rect.right,
-                rect.bottom,
-                diameter,
-                diameter,
-            );
+            if !crate::vector::rounded(dc, rect, diameter as f32 / 2.0, fill, None) {
+                SetDCBrushColor(dc, fill);
+                SelectObject(dc, brush);
+                SelectObject(dc, GetStockObject(NULL_PEN));
+                RoundRect(
+                    dc,
+                    rect.left,
+                    rect.top,
+                    rect.right,
+                    rect.bottom,
+                    diameter,
+                    diameter,
+                );
+            }
         }
         ink
     } else if theme.high {
@@ -866,17 +869,21 @@ unsafe fn paint_separator(dialog: HWND) {
     } else {
         scale(window_dpi(dialog), RADIUS * 2)
     };
-    let region = CreateRoundRectRgn(
-        0,
-        0,
-        client.right + 1,
-        client.bottom + 1,
-        diameter,
-        diameter,
-    );
-    if !region.is_null() {
-        FrameRgn(dc, region, brush, 1, 1);
-        DeleteObject(region);
+    if theme.high
+        || !crate::vector::rounded_outline(dc, client, diameter as f32 / 2.0, theme.edge, 1.0)
+    {
+        let region = CreateRoundRectRgn(
+            0,
+            0,
+            client.right + 1,
+            client.bottom + 1,
+            diameter,
+            diameter,
+        );
+        if !region.is_null() {
+            FrameRgn(dc, region, brush, 1, 1);
+            DeleteObject(region);
+        }
     }
     SetDCBrushColor(dc, old);
     ReleaseDC(dialog, dc);

@@ -413,11 +413,21 @@ impl Style {
     unsafe fn draw_dot(&self, dc: HDC, x: i32, y: i32, rgb: Option<u32>, outline: u32) {
         let radius = self.px(5);
         // Stored colors are RRGGBB and Win32 uses BBGGRR.
-        SetDCBrushColor(dc, rgb.map_or(outline, |color| color.swap_bytes() >> 8));
+        let fill = rgb.map_or(outline, |color| color.swap_bytes() >> 8);
+        let bounds = RECT {
+            left: x - radius,
+            top: y - radius,
+            right: x + radius,
+            bottom: y + radius,
+        };
+        if crate::vector::ellipse(dc, bounds, fill, Some((outline, 1.0))) {
+            return;
+        }
+        SetDCBrushColor(dc, fill);
         SetDCPenColor(dc, outline);
         SelectObject(dc, GetStockObject(DC_BRUSH));
         SelectObject(dc, GetStockObject(DC_PEN));
-        Ellipse(dc, x - radius, y - radius, x + radius, y + radius);
+        Ellipse(dc, bounds.left, bounds.top, bounds.right, bounds.bottom);
     }
 
     unsafe fn stroke(
@@ -428,13 +438,17 @@ impl Style {
         width: i32,
         ink: u32,
     ) {
-        let pen = CreatePen(PS_SOLID, self.px(width), ink);
+        let width = self.px(width);
+        let points = points.map(|(x, y)| (center.x + self.px(x), center.y + self.px(y)));
+        if crate::vector::line(dc, points[0], points[1], ink, width as f32)
+            && crate::vector::line(dc, points[1], points[2], ink, width as f32)
+        {
+            return;
+        }
+        let pen = CreatePen(PS_SOLID, width, ink);
         if !pen.is_null() {
             let previous = SelectObject(dc, pen);
-            let points = points.map(|(x, y)| POINT {
-                x: center.x + self.px(x),
-                y: center.y + self.px(y),
-            });
+            let points = points.map(|(x, y)| POINT { x, y });
             Polyline(dc, points.as_ptr(), points.len() as i32);
             SelectObject(dc, previous);
             DeleteObject(pen);
@@ -535,6 +549,9 @@ unsafe fn fill(dc: HDC, bounds: RECT, color: u32) {
 }
 
 unsafe fn round_fill(dc: HDC, bounds: RECT, radius: i32, color: u32) {
+    if crate::vector::rounded(dc, bounds, radius as f32, color, None) {
+        return;
+    }
     SetDCBrushColor(dc, color);
     SelectObject(dc, GetStockObject(DC_BRUSH));
     SelectObject(dc, GetStockObject(NULL_PEN));

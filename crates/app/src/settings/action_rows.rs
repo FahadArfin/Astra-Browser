@@ -1,8 +1,10 @@
 //! Inline actions in Settings cards retain their native button input and accessibility.
 
 use super::layout::px;
+use super::visual::{outline_ellipse, stroke};
 use std::{mem::size_of, ptr::null};
 use ui::theme::Theme;
+use ui::vector;
 use windows_sys::Win32::{
     Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::Gdi::*,
@@ -116,10 +118,11 @@ pub(super) unsafe fn draw(item: &DRAWITEMSTRUCT, theme: Theme, dpi: u32) -> bool
         bottom: row.bottom - scale(2),
     };
     if (hot || pressed) && face.right > face.left && face.bottom > face.top {
-        SetDCBrushColor(dc, background);
         if theme.high {
+            SetDCBrushColor(dc, background);
             FillRect(dc, &face, brush);
-        } else {
+        } else if !vector::rounded(dc, face, scale(12) as f32 / 2.0, background, None) {
+            SetDCBrushColor(dc, background);
             SelectObject(dc, brush);
             SelectObject(dc, GetStockObject(NULL_PEN));
             let diameter = scale(12);
@@ -143,20 +146,21 @@ pub(super) unsafe fn draw(item: &DRAWITEMSTRUCT, theme: Theme, dpi: u32) -> bool
             x: row.left + scale(20),
             y: row.top + (height - scale(16)) / 2,
             dpi,
+            ink,
         };
-        icon.with_pen(ink, || icon.paint(item.CtlID));
+        icon.paint(item.CtlID);
         let chevron = Outline {
             dc,
             x: row.right - scale(25),
             y: row.top + (height - scale(10)) / 2,
             dpi,
+            ink: if theme.high || !enabled {
+                ink
+            } else {
+                theme.muted
+            },
         };
-        let cue = if theme.high || !enabled {
-            ink
-        } else {
-            theme.muted
-        };
-        chevron.with_pen(cue, || chevron.line([(0, 0), (5, 5), (0, 10)]));
+        chevron.line([(0, 0), (5, 5), (0, 10)]);
         draw_label(
             dc,
             button,
@@ -208,38 +212,33 @@ struct Outline {
     x: i32,
     y: i32,
     dpi: u32,
+    ink: COLORREF,
 }
 
 impl Outline {
-    unsafe fn with_pen(&self, ink: COLORREF, draw: impl FnOnce()) {
-        let pen = CreatePen(PS_SOLID, px(1, self.dpi).max(1), ink);
-        if pen.is_null() {
-            return;
-        }
-        let old_pen = SelectObject(self.dc, pen);
-        let old_brush = SelectObject(self.dc, GetStockObject(NULL_BRUSH));
-        draw();
-        SelectObject(self.dc, old_brush);
-        SelectObject(self.dc, old_pen);
-        DeleteObject(pen);
-    }
-
-    fn point(&self, (x, y): (i32, i32)) -> POINT {
-        POINT {
-            x: self.x + px(x, self.dpi),
-            y: self.y + px(y, self.dpi),
-        }
+    fn point(&self, (x, y): (i32, i32)) -> (i32, i32) {
+        (self.x + px(x, self.dpi), self.y + px(y, self.dpi))
     }
 
     unsafe fn line<const N: usize>(&self, points: [(i32, i32); N]) {
         let points = points.map(|point| self.point(point));
-        Polyline(self.dc, points.as_ptr(), N as i32);
+        stroke(self.dc, &points, self.ink, px(1, self.dpi).max(1));
     }
 
     unsafe fn oval(&self, top_left: (i32, i32), bottom_right: (i32, i32)) {
-        let a = self.point(top_left);
-        let b = self.point(bottom_right);
-        Ellipse(self.dc, a.x, a.y, b.x, b.y);
+        let (left, top) = self.point(top_left);
+        let (right, bottom) = self.point(bottom_right);
+        outline_ellipse(
+            self.dc,
+            RECT {
+                left,
+                top,
+                right,
+                bottom,
+            },
+            self.ink,
+            px(1, self.dpi).max(1),
+        );
     }
 
     unsafe fn paint(&self, id: u32) {

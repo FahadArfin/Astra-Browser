@@ -1,10 +1,7 @@
 use super::*;
-use windows_sys::Win32::{
-    Foundation::POINT,
-    UI::{
-        Controls::{GetComboBoxInfo, COMBOBOXINFO, WM_MOUSELEAVE},
-        Input::KeyboardAndMouse::{GetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT},
-    },
+use windows_sys::Win32::UI::{
+    Controls::{GetComboBoxInfo, COMBOBOXINFO, WM_MOUSELEAVE},
+    Input::KeyboardAndMouse::{GetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT},
 };
 
 pub(super) unsafe fn has_border(hwnd: HWND) -> bool {
@@ -236,28 +233,17 @@ unsafe fn paint_combo(hwnd: HWND, dc: HDC, theme: Theme, hot: bool) {
     };
     let arrow_y = (rect.top + rect.bottom) / 2;
     let wing = px(4, scale);
-    let pen = CreatePen(PS_SOLID, px(1, scale).max(1), text);
-    if !pen.is_null() {
-        let previous = SelectObject(dc, pen);
-        let tip = if open { -1 } else { 1 };
-        let points = [
-            POINT {
-                x: arrow_x - wing,
-                y: arrow_y - tip * wing / 2,
-            },
-            POINT {
-                x: arrow_x,
-                y: arrow_y + tip * wing / 2,
-            },
-            POINT {
-                x: arrow_x + wing,
-                y: arrow_y - tip * wing / 2,
-            },
-        ];
-        Polyline(dc, points.as_ptr(), points.len() as i32);
-        SelectObject(dc, previous);
-        DeleteObject(pen);
-    }
+    let tip = if open { -1 } else { 1 };
+    stroked_glyph(
+        dc,
+        [
+            (arrow_x - wing, arrow_y - tip * wing / 2),
+            (arrow_x, arrow_y + tip * wing / 2),
+            (arrow_x + wing, arrow_y - tip * wing / 2),
+        ],
+        text,
+        px(1, scale).max(1),
+    );
 
     let mut text_rect = inset(rect, px(9, scale), 0);
     if arrow_left {

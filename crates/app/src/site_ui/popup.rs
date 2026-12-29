@@ -3,6 +3,7 @@
 use ui::{
     dialog::{finish, Template},
     theme::Theme,
+    vector,
 };
 use windows_sys::{
     core::w,
@@ -260,12 +261,14 @@ unsafe fn draw_row(draw: &NMCUSTOMDRAW, action: SiteAction, theme: Theme) -> boo
     } else {
         (theme.surface, theme.text, theme.muted)
     };
-    if hot || pressed {
+    let diameter = px(8);
+    if (hot || pressed) && !vector::rounded(dc, row, diameter as f32 / 2.0, background, None) {
         SelectObject(dc, brush);
         SelectObject(dc, GetStockObject(NULL_PEN));
         SetDCBrushColor(dc, background);
-        let round = px(8);
-        RoundRect(dc, row.left, row.top, row.right, row.bottom, round, round);
+        RoundRect(
+            dc, row.left, row.top, row.right, row.bottom, diameter, diameter,
+        );
     }
 
     let (label, glyph) = action.presentation();

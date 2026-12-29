@@ -1,7 +1,7 @@
 //! A small, input-transparent window silhouette for a detached tab drag.
 
 use super::*;
-use ui::theme::Theme;
+use ui::{theme::Theme, vector};
 
 const CLASS: PCWSTR = w!("AstraTabDragPreview");
 const WIDTH: i32 = 264;
@@ -263,6 +263,9 @@ unsafe fn fill(dc: HDC, bounds: RECT, color: u32) {
 }
 
 unsafe fn round(dc: HDC, bounds: RECT, diameter: i32, color: u32) {
+    if vector::rounded(dc, bounds, diameter as f32 / 2.0, color, None) {
+        return;
+    }
     SetDCBrushColor(dc, color);
     RoundRect(
         dc,
@@ -439,24 +442,32 @@ unsafe fn paint_controls(dc: HDC, right: i32, dpi: u32, ink: u32) {
     let y = d(19);
     let arm = d(3);
     let width = d(1);
-    let pen = CreatePen(PS_SOLID, width, ink);
-    if pen.is_null() {
-        return;
-    }
-    let old_pen = SelectObject(dc, pen);
-    let old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-    let line = |x1, y1, x2, y2| {
-        MoveToEx(dc, x1, y1, null_mut());
-        LineTo(dc, x2, y2);
+    let path = |points: &[(i32, i32)]| {
+        if !vector::polyline(dc, points, ink, width as f32) {
+            let pen = CreatePen(PS_SOLID, width, ink);
+            if !pen.is_null() {
+                let old = SelectObject(dc, pen);
+                let (x, y) = points[0];
+                MoveToEx(dc, x, y, null_mut());
+                for &(x, y) in &points[1..] {
+                    LineTo(dc, x, y);
+                }
+                SelectObject(dc, old);
+                DeleteObject(pen);
+            }
+        }
     };
     let x = right - d(51);
-    line(x - arm, y + arm, x + arm + width, y + arm);
+    path(&[(x - arm, y + arm), (x + arm + width, y + arm)]);
     let x = right - d(32);
-    Rectangle(dc, x - arm, y - arm, x + arm + width, y + arm + width);
+    path(&[
+        (x - arm, y - arm),
+        (x + arm, y - arm),
+        (x + arm, y + arm),
+        (x - arm, y + arm),
+        (x - arm, y - arm),
+    ]);
     let x = right - d(13);
-    line(x - arm, y - arm, x + arm + width, y + arm + width);
-    line(x - arm, y + arm, x + arm + width, y - arm - width);
-    SelectObject(dc, old_brush);
-    SelectObject(dc, old_pen);
-    DeleteObject(pen);
+    path(&[(x - arm, y - arm), (x + arm + width, y + arm + width)]);
+    path(&[(x - arm, y + arm), (x + arm + width, y - arm - width)]);
 }

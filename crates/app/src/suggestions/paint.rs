@@ -1,8 +1,9 @@
 use super::{px, Popup, TEXT_LEADING, TEXT_TRAILING};
+use ui::vector;
 use windows_sys::{
     core::w,
     Win32::{
-        Foundation::{COLORREF, POINT, RECT},
+        Foundation::{COLORREF, RECT},
         Graphics::Gdi::*,
     },
 };
@@ -125,12 +126,20 @@ pub(super) unsafe fn draw(dc: HDC, mut bounds: RECT, popup: &Popup) {
         let hovered = popup.hovered == Some(row);
         let pressed = popup.pressed == Some(row) && hovered;
         let (text, muted) = if selected || pressed {
-            SetDCBrushColor(dc, theme.selected);
-            fill_row(dc, &row_bounds, if theme.high { 0 } else { d(12) });
+            fill_row(
+                dc,
+                row_bounds,
+                if theme.high { 0 } else { d(12) },
+                theme.selected,
+            );
             (theme.selected_text, theme.selected_text)
         } else if hovered {
-            SetDCBrushColor(dc, theme.hover);
-            fill_row(dc, &row_bounds, if theme.high { 0 } else { d(12) });
+            fill_row(
+                dc,
+                row_bounds,
+                if theme.high { 0 } else { d(12) },
+                theme.hover,
+            );
             let detail = if theme.high {
                 theme.hover_text
             } else {
@@ -147,23 +156,20 @@ pub(super) unsafe fn draw(dc: HDC, mut bounds: RECT, popup: &Popup) {
             } else {
                 row_bounds.left + d(4)
             };
-            SetDCBrushColor(
-                dc,
-                if theme.high {
-                    theme.selected_text
-                } else {
-                    theme.accent
-                },
-            );
             fill_row(
                 dc,
-                &RECT {
+                RECT {
                     left: rail_x,
                     right: rail_x + d(2),
                     top: top + d(8),
                     bottom: top + d(28),
                 },
                 if theme.high { 0 } else { d(2) },
+                if theme.high {
+                    theme.selected_text
+                } else {
+                    theme.accent
+                },
             );
         }
 
@@ -209,9 +215,13 @@ pub(super) unsafe fn draw(dc: HDC, mut bounds: RECT, popup: &Popup) {
     RestoreDC(dc, saved);
 }
 
-unsafe fn fill_row(dc: HDC, bounds: &RECT, diameter: i32) {
+unsafe fn fill_row(dc: HDC, bounds: RECT, diameter: i32, color: COLORREF) {
+    if diameter > 0 && vector::rounded(dc, bounds, diameter as f32 / 2.0, color, None) {
+        return;
+    }
+    SetDCBrushColor(dc, color);
     if diameter == 0 {
-        FillRect(dc, bounds, GetStockObject(DC_BRUSH));
+        FillRect(dc, &bounds, GetStockObject(DC_BRUSH));
     } else {
         RoundRect(
             dc,
@@ -227,54 +237,83 @@ unsafe fn fill_row(dc: HDC, bounds: &RECT, diameter: i32) {
 
 unsafe fn draw_icon(dc: HDC, icon: Icon, x: i32, y: i32, dpi: u32, color: COLORREF) {
     let d = |value| px(value, dpi);
-    let pen = CreatePen(PS_SOLID, d(1), color);
-    if pen.is_null() {
-        return;
-    }
-    let old_pen = SelectObject(dc, pen);
-    let old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-    let point = |dx, dy| POINT {
-        x: x + d(dx),
-        y: y + d(dy),
+    let width = d(1);
+    let pen = CreatePen(PS_SOLID, width, color);
+    let old_pen = if pen.is_null() {
+        pen
+    } else {
+        SelectObject(dc, pen)
     };
-    let ellipse = |l, t, r, b| Ellipse(dc, x + d(l), y + d(t), x + d(r), y + d(b));
+    let old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    let point = |dx, dy| (x + d(dx), y + d(dy));
+    let rect = |left, top, right, bottom| RECT {
+        left: x + d(left),
+        top: y + d(top),
+        right: x + d(right),
+        bottom: y + d(bottom),
+    };
+    let ellipse = |bounds: RECT| {
+        if !vector::ellipse_outline(dc, bounds, color, width as f32) && !pen.is_null() {
+            Ellipse(dc, bounds.left, bounds.top, bounds.right, bounds.bottom);
+        }
+    };
+    let path = |points: &[(i32, i32)]| {
+        if !vector::polyline(dc, points, color, width as f32) && !pen.is_null() {
+            let (x, y) = points[0];
+            MoveToEx(dc, x, y, std::ptr::null_mut());
+            for &(x, y) in &points[1..] {
+                LineTo(dc, x, y);
+            }
+        }
+    };
     match icon {
         Icon::Search => {
-            ellipse(1, 1, 12, 12);
-            Polyline(dc, [point(10, 10), point(15, 15)].as_ptr(), 2);
+            ellipse(rect(1, 1, 12, 12));
+            path(&[point(10, 10), point(15, 15)]);
         }
         Icon::History => {
-            ellipse(1, 1, 16, 16);
-            Polyline(dc, [point(8, 4), point(8, 8), point(11, 10)].as_ptr(), 3);
+            ellipse(rect(1, 1, 16, 16));
+            path(&[point(8, 4), point(8, 8), point(11, 10)]);
         }
         Icon::Bookmark => {
-            Polyline(
-                dc,
-                [
-                    point(4, 2),
-                    point(12, 2),
-                    point(12, 14),
-                    point(8, 11),
-                    point(4, 14),
-                    point(4, 2),
-                ]
-                .as_ptr(),
-                6,
-            );
+            path(&[
+                point(4, 2),
+                point(12, 2),
+                point(12, 14),
+                point(8, 11),
+                point(4, 14),
+                point(4, 2),
+            ]);
         }
         Icon::Tab => {
-            RoundRect(dc, x + d(1), y + d(2), x + d(16), y + d(14), d(4), d(4));
-            Polyline(dc, [point(2, 6), point(14, 6)].as_ptr(), 2);
+            let bounds = rect(1, 2, 16, 14);
+            let diameter = d(4);
+            if !vector::rounded_outline(dc, bounds, diameter as f32 / 2.0, color, width as f32)
+                && !pen.is_null()
+            {
+                RoundRect(
+                    dc,
+                    bounds.left,
+                    bounds.top,
+                    bounds.right,
+                    bounds.bottom,
+                    diameter,
+                    diameter,
+                );
+            }
+            path(&[point(2, 6), point(14, 6)]);
         }
         Icon::Address => {
-            ellipse(1, 1, 16, 16);
-            ellipse(5, 1, 12, 16);
-            Polyline(dc, [point(2, 8), point(15, 8)].as_ptr(), 2);
+            ellipse(rect(1, 1, 16, 16));
+            ellipse(rect(5, 1, 12, 16));
+            path(&[point(2, 8), point(15, 8)]);
         }
     }
     SelectObject(dc, old_brush);
-    SelectObject(dc, old_pen);
-    DeleteObject(pen);
+    if !pen.is_null() {
+        SelectObject(dc, old_pen);
+        DeleteObject(pen);
+    }
 }
 
 unsafe fn draw_line(dc: HDC, parts: &[&str], text: &mut [u16], mut line: RECT, flags: u32) {

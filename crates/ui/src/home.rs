@@ -729,6 +729,15 @@ unsafe fn round_box(hdc: HDC, bounds: RECT, radius: i32, fill: COLORREF, edge: O
     if bounds.right <= bounds.left || bounds.bottom <= bounds.top {
         return;
     }
+    if crate::vector::rounded(
+        hdc,
+        bounds,
+        radius as f32,
+        fill,
+        edge.map(|color| (color, 1.0)),
+    ) {
+        return;
+    }
     let pen = select_pen(hdc, edge);
     let brush = select_brush(hdc, Some(fill));
     RoundRect(

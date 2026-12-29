@@ -3,14 +3,9 @@
 use std::cell::RefCell;
 use windows::{
     core::w,
-    Win32::{
-        Foundation::RECT as Bounds,
-        Graphics::{
-            Direct2D::{Common::*, *},
-            DirectWrite::*,
-            Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
-            Gdi::HDC as Dc,
-        },
+    Win32::Graphics::{
+        Direct2D::{Common::*, *},
+        DirectWrite::*,
     },
 };
 use windows_sys::Win32::{Foundation::RECT, Graphics::Gdi::*};
@@ -18,8 +13,6 @@ use windows_sys::Win32::{Foundation::RECT, Graphics::Gdi::*};
 type CachedFormat = ((i32, i32, u32), IDWriteTextFormat);
 struct Renderer {
     write: IDWriteFactory,
-    target: ID2D1DCRenderTarget,
-    brush: ID2D1SolidColorBrush,
     formats: Vec<CachedFormat>,
 }
 thread_local! {static RENDERER:RefCell<Option<Renderer>>=const{RefCell::new(None)};}
@@ -35,28 +28,8 @@ pub(crate) fn release() {
 impl Renderer {
     unsafe fn new() -> Option<Self> {
         let write: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
-        let factory: ID2D1Factory =
-            D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).ok()?;
-        let target = factory
-            .CreateDCRenderTarget(&D2D1_RENDER_TARGET_PROPERTIES {
-                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-                pixelFormat: D2D1_PIXEL_FORMAT {
-                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_IGNORE,
-                },
-                dpiX: 96.,
-                dpiY: 96.,
-                ..Default::default()
-            })
-            .ok()?;
-        target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-        let brush = target
-            .CreateSolidColorBrush(&D2D1_COLOR_F::default(), None)
-            .ok()?;
         Some(Self {
             write,
-            target,
-            brush,
             formats: Vec::new(),
         })
     }
@@ -119,36 +92,31 @@ impl Renderer {
         face: LOGFONTW,
     ) -> Option<()> {
         let format = self.format(-face.lfHeight, face.lfWeight, flags)?;
-        let bounds = Bounds {
-            left: r.left,
-            right: r.right,
-            top: r.top,
-            bottom: r.bottom,
-        };
-        self.target.BindDC(Dc(dc), &bounds).ok()?;
         let c = GetTextColor(dc);
-        self.brush.SetColor(&D2D1_COLOR_F {
-            r: (c & 255) as f32 / 255.,
-            g: ((c >> 8) & 255) as f32 / 255.,
-            b: ((c >> 16) & 255) as f32 / 255.,
-            a: 1.,
-        });
-        let area = D2D_RECT_F {
-            left: 0.,
-            top: 0.,
-            right: (r.right - r.left) as f32,
-            bottom: (r.bottom - r.top) as f32,
-        };
-        self.target.BeginDraw();
-        self.target.DrawText(
-            s,
-            &format,
-            &area,
-            &self.brush,
-            D2D1_DRAW_TEXT_OPTIONS_CLIP,
-            DWRITE_MEASURING_MODE_NATURAL,
-        );
-        self.target.EndDraw(None, None).ok()
+        crate::vector::draw(dc, r, |surface, _, _| {
+            surface.brush.SetColor(&D2D1_COLOR_F {
+                r: (c & 255) as f32 / 255.,
+                g: ((c >> 8) & 255) as f32 / 255.,
+                b: ((c >> 16) & 255) as f32 / 255.,
+                a: 1.,
+            });
+            let area = D2D_RECT_F {
+                left: 0.,
+                top: 0.,
+                right: (r.right - r.left) as f32,
+                bottom: (r.bottom - r.top) as f32,
+            };
+
+            surface.target.DrawText(
+                s,
+                &format,
+                &area,
+                &surface.brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        })
+        .then_some(())
     }
 }
 

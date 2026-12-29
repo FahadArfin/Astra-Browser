@@ -10,6 +10,7 @@ mod paint;
 pub mod previews;
 pub mod text;
 pub mod theme;
+pub mod vector;
 
 pub use layout::{layout, Layout};
 

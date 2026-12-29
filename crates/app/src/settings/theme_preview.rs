@@ -1,6 +1,8 @@
 //! The Appearance card’s native illustration of Astra’s browser chrome.
 
+use super::visual::stroke;
 use ui::theme::Theme;
+use ui::vector;
 use windows_sys::{
     w,
     Win32::{
@@ -47,6 +49,12 @@ unsafe fn fill(dc: HDC, bounds: RECT, color: COLORREF) {
 }
 
 unsafe fn rounded(dc: HDC, bounds: RECT, diameter: i32, color: COLORREF) {
+    if !vector::rounded(dc, bounds, diameter as f32 / 2.0, color, None) {
+        rounded_gdi(dc, bounds, diameter, color);
+    }
+}
+
+unsafe fn rounded_gdi(dc: HDC, bounds: RECT, diameter: i32, color: COLORREF) {
     SetDCBrushColor(dc, color);
     RoundRect(
         dc,
@@ -60,8 +68,10 @@ unsafe fn rounded(dc: HDC, bounds: RECT, diameter: i32, color: COLORREF) {
 }
 
 unsafe fn bordered(dc: HDC, bounds: RECT, diameter: i32, edge: COLORREF, color: COLORREF) {
-    rounded(dc, bounds, diameter, edge);
-    rounded(dc, inset(bounds, 1), (diameter - 2).max(1), color);
+    if !vector::rounded(dc, bounds, diameter as f32 / 2.0, color, Some((edge, 1.0))) {
+        rounded_gdi(dc, bounds, diameter, edge);
+        rounded_gdi(dc, inset(bounds, 1), (diameter - 2).max(1), color);
+    }
 }
 
 unsafe fn gradient(dc: HDC, bounds: RECT, top: COLORREF, bottom: COLORREF) {
@@ -348,25 +358,31 @@ impl Scene {
         };
         // The same tilt, satellite and four concave points as the home mark.
         let tilted = |x, y| point(x * 0.848 + y * 0.530, y * 0.848 - x * 0.530);
-        let outline: [POINT; 33] = std::array::from_fn(|index| {
+        let outline: [(i32, i32); 33] = std::array::from_fn(|index| {
             let angle = index as f32 * std::f32::consts::TAU / 32.0;
             let (sine, cosine) = angle.sin_cos();
-            tilted(cosine * 14.0, sine * 5.0)
+            let point = tilted(cosine * 14.0, sine * 5.0);
+            (point.x, point.y)
         });
-        SelectObject(dc, GetStockObject(DC_PEN));
-        SetDCPenColor(dc, orbit);
-        Polyline(dc, outline.as_ptr(), outline.len() as i32);
-        SelectObject(dc, GetStockObject(NULL_PEN));
+        stroke(dc, &outline, orbit, 1);
         let satellite = tilted(13.7, -2.1);
         let radius = self.px(1).max(1);
-        SetDCBrushColor(dc, orbit);
-        Ellipse(
-            dc,
+        let satellite = rect(
             satellite.x - radius,
             satellite.y - radius,
             satellite.x + radius,
             satellite.y + radius,
         );
+        if !vector::ellipse(dc, satellite, orbit, None) {
+            SetDCBrushColor(dc, orbit);
+            Ellipse(
+                dc,
+                satellite.left,
+                satellite.top,
+                satellite.right,
+                satellite.bottom,
+            );
+        }
 
         let points = [
             (0.0, -11.0),

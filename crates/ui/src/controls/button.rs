@@ -229,16 +229,17 @@ unsafe fn draw_command(
     } else {
         (rect.right - px(11, dpi), 1)
     };
-    let pen = CreatePen(PS_SOLID, px(1, dpi).max(1), text);
-    if !pen.is_null() {
-        let old = SelectObject(dc, pen);
-        let arm = px(4, dpi);
-        MoveToEx(dc, arrow_x - direction * arm, center_y - arm, null_mut());
-        LineTo(dc, arrow_x, center_y);
-        LineTo(dc, arrow_x - direction * arm, center_y + arm);
-        SelectObject(dc, old);
-        DeleteObject(pen);
-    }
+    let arm = px(4, dpi);
+    stroked_glyph(
+        dc,
+        [
+            (arrow_x - direction * arm, center_y - arm),
+            (arrow_x, center_y),
+            (arrow_x - direction * arm, center_y + arm),
+        ],
+        text,
+        px(1, dpi).max(1),
+    );
     let mut flags = DT_SINGLELINE | DT_END_ELLIPSIS | DT_VCENTER;
     if rtl {
         rect.left += px(27, dpi);
@@ -346,14 +347,17 @@ pub(crate) unsafe fn switch_glyph(
         (theme.field, theme.muted, mix(theme.edge, theme.text, 38))
     };
     let border = px(1, dpi).max(1);
-    smooth_round(dc, track, height / 2, edge, surface);
-    smooth_round(
-        dc,
-        inset(track, border, border),
-        height / 2 - border,
-        background,
-        edge,
-    );
+    let stroke = (background != edge).then_some((edge, border as f32));
+    if theme.high || !crate::vector::rounded(dc, track, height as f32 / 2.0, background, stroke) {
+        smooth_round_gdi(dc, track, height / 2, edge, surface);
+        smooth_round_gdi(
+            dc,
+            inset(track, border, border),
+            height / 2 - border,
+            background,
+            edge,
+        );
+    }
 
     let mut knob = inset(track, px(3, dpi), px(3, dpi));
     let diameter = knob.bottom - knob.top;
@@ -362,7 +366,9 @@ pub(crate) unsafe fn switch_glyph(
     } else {
         knob.right = knob.left + diameter;
     }
-    smooth_round(dc, knob, diameter / 2, thumb, background);
+    if theme.high || !crate::vector::ellipse(dc, knob, thumb, None) {
+        smooth_round_gdi(dc, knob, diameter / 2, thumb, background);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -389,12 +395,10 @@ unsafe fn check_glyph(
         return;
     }
     if radio {
-        rounded(
-            dc,
-            inset(rect, px(5, dpi), px(5, dpi)),
-            ink,
-            px(3, dpi).max(1),
-        );
+        let dot = inset(rect, px(5, dpi), px(5, dpi));
+        if !crate::vector::ellipse(dc, dot, ink, None) {
+            rounded_gdi(dc, dot, ink, px(3, dpi).max(1));
+        }
         return;
     }
     let w = rect.right - rect.left;
@@ -412,15 +416,16 @@ unsafe fn check_glyph(
             ink,
         );
     } else {
-        let pen = CreatePen(PS_SOLID, thick, ink);
-        if !pen.is_null() {
-            let previous = SelectObject(dc, pen);
-            MoveToEx(dc, rect.left + w / 4, mid, null_mut());
-            LineTo(dc, rect.left + w * 7 / 16, mid + w / 5);
-            LineTo(dc, rect.right - w / 5, mid - w / 4);
-            SelectObject(dc, previous);
-            DeleteObject(pen);
-        }
+        stroked_glyph(
+            dc,
+            [
+                (rect.left + w / 4, mid),
+                (rect.left + w * 7 / 16, mid + w / 5),
+                (rect.right - w / 5, mid - w / 4),
+            ],
+            ink,
+            thick,
+        );
     }
 }
 

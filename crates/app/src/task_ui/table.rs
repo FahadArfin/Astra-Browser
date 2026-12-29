@@ -2,7 +2,7 @@
 
 use super::scale;
 use std::ptr::null;
-use ui::theme::Theme;
+use ui::{theme::Theme, vector};
 use windows_sys::{
     core::w,
     Win32::{
@@ -374,16 +374,23 @@ unsafe fn draw_header(draw: &NMCUSTOMDRAW, theme: Theme) -> LRESULT {
     if item.fmt & (HDF_SORTUP | HDF_SORTDOWN) != 0 && label.right - label.left >= scale(12, dpi) {
         let arrow_x = label.right - scale(4, dpi);
         let middle_y = (rect.top + rect.bottom) / 2;
-        let pen = CreatePen(PS_SOLID, line, foreground);
-        if !pen.is_null() {
-            let old = SelectObject(dc, pen);
-            let dx = scale(4, dpi);
-            let dy = scale(2, dpi) * if item.fmt & HDF_SORTDOWN != 0 { 1 } else { -1 };
-            MoveToEx(dc, arrow_x - dx, middle_y - dy, std::ptr::null_mut());
-            LineTo(dc, arrow_x, middle_y + dy);
-            LineTo(dc, arrow_x + dx, middle_y - dy);
-            SelectObject(dc, old);
-            DeleteObject(pen);
+        let dx = scale(4, dpi);
+        let dy = scale(2, dpi) * if item.fmt & HDF_SORTDOWN != 0 { 1 } else { -1 };
+        let arrow = [
+            (arrow_x - dx, middle_y - dy),
+            (arrow_x, middle_y + dy),
+            (arrow_x + dx, middle_y - dy),
+        ];
+        if !vector::polyline(dc, &arrow, foreground, line as f32) {
+            let pen = CreatePen(PS_SOLID, line, foreground);
+            if !pen.is_null() {
+                let old = SelectObject(dc, pen);
+                MoveToEx(dc, arrow[0].0, arrow[0].1, std::ptr::null_mut());
+                LineTo(dc, arrow[1].0, arrow[1].1);
+                LineTo(dc, arrow[2].0, arrow[2].1);
+                SelectObject(dc, old);
+                DeleteObject(pen);
+            }
         }
         label.right -= scale(16, dpi);
     }

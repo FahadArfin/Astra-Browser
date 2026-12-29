@@ -14,7 +14,7 @@ use std::{
 use windows_sys::{
     core::w,
     Win32::{
-        Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM},
+        Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::{
             Dwm::{
                 DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR,
@@ -440,6 +440,13 @@ unsafe fn fill(dc: HDC, rect: &RECT, color: COLORREF) {
 /// # Safety
 /// The DC must be valid and its backing surface must have the supplied background.
 pub unsafe fn smooth_round(dc: HDC, r: RECT, radius: i32, color: COLORREF, background: COLORREF) {
+    if radius > 0 && crate::vector::rounded(dc, r, radius as f32, color, None) {
+        return;
+    }
+    smooth_round_gdi(dc, r, radius, color, background);
+}
+
+unsafe fn smooth_round_gdi(dc: HDC, r: RECT, radius: i32, color: COLORREF, background: COLORREF) {
     let rad = radius
         .min((r.right - r.left) / 2)
         .min((r.bottom - r.top) / 2);
@@ -481,6 +488,12 @@ pub unsafe fn smooth_round(dc: HDC, r: RECT, radius: i32, color: COLORREF, backg
 }
 
 unsafe fn rounded(dc: HDC, rect: RECT, color: COLORREF, radius: i32) {
+    if !crate::vector::rounded(dc, rect, radius as f32, color, None) {
+        rounded_gdi(dc, rect, color, radius);
+    }
+}
+
+unsafe fn rounded_gdi(dc: HDC, rect: RECT, color: COLORREF, radius: i32) {
     if rect.right <= rect.left || rect.bottom <= rect.top {
         return;
     }
@@ -511,11 +524,37 @@ unsafe fn rounded_border(
 ) {
     let width = px(1, dpi).max(1);
     let radius = px(radius, dpi).max(1);
-    rounded(dc, rect, edge, radius);
-    rounded(
+    let stroke = (background != edge).then_some((edge, width as f32));
+    if crate::vector::rounded(dc, rect, radius as f32, background, stroke) {
+        return;
+    }
+    rounded_gdi(dc, rect, edge, radius);
+    rounded_gdi(
         dc,
         inset(rect, width, width),
         background,
         (radius - width).max(1),
     );
+}
+
+unsafe fn stroked_glyph(dc: HDC, points: [(i32, i32); 3], color: COLORREF, width: i32) {
+    let points = if crate::vector::line(dc, points[0], points[1], color, width as f32) {
+        if crate::vector::line(dc, points[1], points[2], color, width as f32) {
+            return;
+        }
+        &points[1..]
+    } else {
+        &points[..]
+    };
+    let pen = CreatePen(PS_SOLID, width, color);
+    if !pen.is_null() {
+        let previous = SelectObject(dc, pen);
+        let mut native = [POINT::default(); 3];
+        for (point, &(x, y)) in native.iter_mut().zip(points) {
+            *point = POINT { x, y };
+        }
+        Polyline(dc, native.as_ptr(), points.len() as i32);
+        SelectObject(dc, previous);
+        DeleteObject(pen);
+    }
 }

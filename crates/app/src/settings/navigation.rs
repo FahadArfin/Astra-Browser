@@ -1,3 +1,4 @@
+use super::visual::{outline_ellipse, stroke};
 use super::{
     read_text, send, set_text, wide, Page, ABOUT_HELP, ABOUT_UPDATES, ACCENT, ACCESS_SHORTCUTS,
     ACCESS_ZOOM, AUTO_FLOAT_VIDEO, BACKGROUND, BLOCKED_HOSTS, BLOCK_KNOWN_TRACKERS, CLEAR_DATA,
@@ -12,6 +13,7 @@ use std::{
     ptr::{null, null_mut},
 };
 use ui::theme::Theme;
+use ui::vector;
 use windows::{
     core::GUID,
     Win32::{
@@ -740,21 +742,33 @@ unsafe fn draw_search_icon(edit: HWND, dc: HDC) {
             RestoreDC(dc, saved);
         }
     }
-    let pen = CreatePen(PS_SOLID, px(1, dpi).max(1), ink);
-    if pen.is_null() {
-        return;
-    }
-    let old_pen = SelectObject(dc, pen);
-    let old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-    Ellipse(dc, x, y, x + px(11, dpi), y + px(11, dpi));
-    MoveToEx(dc, x + px(9, dpi), y + px(9, dpi), null_mut());
-    LineTo(dc, x + px(14, dpi), y + px(14, dpi));
-    SelectObject(dc, old_brush);
-    SelectObject(dc, old_pen);
-    DeleteObject(pen);
+    let width = px(1, dpi).max(1);
+    let diameter = px(11, dpi);
+    outline_ellipse(
+        dc,
+        RECT {
+            left: x,
+            top: y,
+            right: x + diameter,
+            bottom: y + diameter,
+        },
+        ink,
+        width,
+    );
+    let start = px(9, dpi);
+    let end = px(14, dpi);
+    stroke(
+        dc,
+        &[(x + start, y + start), (x + end, y + end)],
+        ink,
+        width,
+    );
 }
 
-unsafe fn rounded(dc: HDC, bounds: RECT, color: u32, radius: i32) {
+unsafe fn rounded(dc: HDC, bounds: RECT, color: u32, diameter: i32) {
+    if vector::rounded(dc, bounds, diameter as f32 / 2.0, color, None) {
+        return;
+    }
     let brush = CreateSolidBrush(color);
     if brush.is_null() {
         return;
@@ -767,8 +781,8 @@ unsafe fn rounded(dc: HDC, bounds: RECT, color: u32, radius: i32) {
         bounds.top,
         bounds.right,
         bounds.bottom,
-        radius,
-        radius,
+        diameter,
+        diameter,
     );
     SelectObject(dc, old_pen);
     SelectObject(dc, old_brush);
@@ -968,32 +982,30 @@ unsafe fn glyph(dc: HDC, page: Page, origin: POINT, dpi: u32, ink: u32) {
         Page::Extensions => (PUZZLE, &[]),
         Page::About => (INFO, &[(1, 1, 16, 16)]),
     };
-    let pen = CreatePen(PS_SOLID, px(1, dpi).max(1), ink);
-    if pen.is_null() {
+    let width = px(1, dpi).max(1);
+    if vector::icon(dc, origin, dpi, ink, strokes, ellipses) {
         return;
     }
-    let old_pen = SelectObject(dc, pen);
-    let old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-    for stroke in strokes {
-        let mut points = [POINT::default(); 11];
-        for (point, (x, y)) in points.iter_mut().zip(stroke.iter()) {
-            point.x = origin.x + px(*x, dpi);
-            point.y = origin.y + px(*y, dpi);
+    for path in strokes {
+        let mut points = [(0, 0); 11];
+        for (point, &(x, y)) in points.iter_mut().zip(path.iter()) {
+            *point = (origin.x + px(x, dpi), origin.y + px(y, dpi));
         }
-        Polyline(dc, points.as_ptr(), stroke.len() as i32);
+        stroke(dc, &points[..path.len()], ink, width);
     }
     for &(left, top, right, bottom) in ellipses {
-        Ellipse(
+        outline_ellipse(
             dc,
-            origin.x + px(left, dpi),
-            origin.y + px(top, dpi),
-            origin.x + px(right, dpi),
-            origin.y + px(bottom, dpi),
+            RECT {
+                left: origin.x + px(left, dpi),
+                top: origin.y + px(top, dpi),
+                right: origin.x + px(right, dpi),
+                bottom: origin.y + px(bottom, dpi),
+            },
+            ink,
+            width,
         );
     }
-    SelectObject(dc, old_brush);
-    SelectObject(dc, old_pen);
-    DeleteObject(pen);
 }
 
 unsafe fn text(dc: HDC, caption: &str, mut bounds: RECT, color: u32, flags: u32) {

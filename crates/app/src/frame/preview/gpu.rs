@@ -170,8 +170,7 @@ impl Surface {
             .iter()
             .map(|label| Text::new(&write, label))
             .collect::<Option<Vec<_>>>()?;
-        let factory: ID2D1Factory =
-            D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).ok()?;
+        let factory: ID2D1Factory = ui::vector::factory()?;
         let target = factory
             .CreateHwndRenderTarget(
                 &D2D1_RENDER_TARGET_PROPERTIES {

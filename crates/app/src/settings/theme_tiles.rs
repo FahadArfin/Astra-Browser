@@ -231,6 +231,10 @@ fn tint(base: COLORREF, color: COLORREF, amount: u32) -> COLORREF {
 }
 
 unsafe fn rounded(dc: HDC, bounds: RECT, diameter: i32, color: COLORREF, edge: COLORREF) {
+    let stroke = (color != edge).then_some((edge, 1.0));
+    if ui::vector::rounded(dc, bounds, diameter as f32 / 2.0, color, stroke) {
+        return;
+    }
     SetDCBrushColor(dc, color);
     SetDCPenColor(dc, edge);
     RoundRect(
@@ -366,31 +370,48 @@ unsafe fn paint(hwnd: HWND, dc: HDC, theme: Theme, index: usize) {
 }
 
 unsafe fn paint_icon(dc: HDC, index: usize, origin: POINT, dpi: u32, ink: COLORREF) {
-    let point = |(x, y)| POINT {
-        x: origin.x + px(x, dpi),
-        y: origin.y + px(y, dpi),
+    use super::visual::{outline_ellipse, stroke};
+
+    let point = |(x, y)| (origin.x + px(x, dpi), origin.y + px(y, dpi));
+    let bounds = |a, b| {
+        let (left, top) = point(a);
+        let (right, bottom) = point(b);
+        RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }
     };
-    let pen = CreatePen(PS_SOLID, px(1, dpi).max(1), ink);
-    if pen.is_null() {
-        return;
-    }
-    let previous_pen = SelectObject(dc, pen);
-    let previous_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    let width = px(1, dpi).max(1);
     match index {
         0 => {
-            let top = point((1, 2));
-            let bottom = point((14, 11));
-            let corner = px(3, dpi);
-            RoundRect(dc, top.x, top.y, bottom.x, bottom.y, corner, corner);
-            let stand = [(7, 10), (7, 13)].map(point);
-            let base = [(4, 13), (10, 13)].map(point);
-            Polyline(dc, stand.as_ptr(), stand.len() as i32);
-            Polyline(dc, base.as_ptr(), base.len() as i32);
+            let screen = bounds((1, 2), (14, 11));
+            let diameter = px(3, dpi);
+            if !ui::vector::rounded_outline(dc, screen, diameter as f32 / 2.0, ink, width as f32) {
+                let pen = CreatePen(PS_SOLID, width, ink);
+                if !pen.is_null() {
+                    let old_pen = SelectObject(dc, pen);
+                    let old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+                    RoundRect(
+                        dc,
+                        screen.left,
+                        screen.top,
+                        screen.right,
+                        screen.bottom,
+                        diameter,
+                        diameter,
+                    );
+                    SelectObject(dc, old_brush);
+                    SelectObject(dc, old_pen);
+                    DeleteObject(pen);
+                }
+            }
+            stroke(dc, &[(7, 10), (7, 13)].map(point), ink, width);
+            stroke(dc, &[(4, 13), (10, 13)].map(point), ink, width);
         }
         1 => {
-            let top = point((4, 4));
-            let bottom = point((11, 11));
-            Ellipse(dc, top.x, top.y, bottom.x, bottom.y);
+            outline_ellipse(dc, bounds((4, 4), (11, 11)), ink, width);
             let rays = [
                 [(7, 0), (7, 2)],
                 [(7, 12), (7, 14)],
@@ -402,8 +423,7 @@ unsafe fn paint_icon(dc: HDC, index: usize, origin: POINT, dpi: u32, ink: COLORR
                 [(11, 3), (12, 2)],
             ];
             for ray in rays {
-                let points = ray.map(point);
-                Polyline(dc, points.as_ptr(), points.len() as i32);
+                stroke(dc, &ray.map(point), ink, width);
             }
         }
         _ => {
@@ -425,11 +445,17 @@ unsafe fn paint_icon(dc: HDC, index: usize, origin: POINT, dpi: u32, ink: COLORR
                 (5, 3),
                 (7, 1),
             ]
-            .map(point);
-            PolyBezier(dc, crescent.as_ptr(), crescent.len() as u32);
+            .map(|at| {
+                let (x, y) = point(at);
+                POINT { x, y }
+            });
+            let pen = CreatePen(PS_SOLID, width, ink);
+            if !pen.is_null() {
+                let old_pen = SelectObject(dc, pen);
+                PolyBezier(dc, crescent.as_ptr(), crescent.len() as u32);
+                SelectObject(dc, old_pen);
+                DeleteObject(pen);
+            }
         }
     }
-    SelectObject(dc, previous_brush);
-    SelectObject(dc, previous_pen);
-    DeleteObject(pen);
 }
