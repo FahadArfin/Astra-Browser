@@ -1,4 +1,4 @@
-# Astra Browser 0.1.31 user guide
+# Astra Browser 0.1.32 user guide
 
 Astra is a local Windows x64 browser built in Rust. Its frame, address field, tabs, start page, menus, preferences, import wizard and task manager use Win32. Microsoft Edge WebView2 Evergreen renders websites. A new empty window starts without a web renderer.
 
@@ -6,7 +6,7 @@ Astra is a local Windows x64 browser built in Rust. Its frame, address field, ta
 
 [Download the latest Windows release](https://github.com/FahadArfin/Astra-Browser/releases/latest) · [Privacy and security](SECURITY.md) · [Limitations](KNOWN_LIMITATIONS.md)
 
-This guide covers Astra 0.1.31. Check the version on the release page before following the WebRust2 setup steps.
+This guide covers Astra 0.1.32. Check the version on the release page before following the WebRust2 setup steps.
 
 ![Astra 0.1.23 on Windows with the Alpine night new tab page](https://raw.githubusercontent.com/FahadArfin/Astra-Browser/main/assets/new-tab.png)
 
@@ -29,7 +29,7 @@ Reuse the same configuration to start a fresh session with the same Astra build.
 
 **Experimental, for public test videos only.** WebRust2 MSE runs official YouTube and Twitch embeds in a separate player built with Servo and GStreamer. The standard launch uses the current Windows user token with process and image controls. Avoid private URLs, sign-ins and credentials. Your URL appears in process arguments.
 
-1. Locate the Astra 0.1.31 installation or extract its portable ZIP into a fresh writable folder on a local drive. This version requires WebRust2 MSE 0.1.8. If you upgraded an existing installation, close Astra and the Servo player, then move the old `WebRust2\mse` folder out of that installation for rollback. The MSE installer requires that target folder to be absent.
+1. Locate the Astra 0.1.32 installation or extract its portable ZIP into a fresh writable folder on a local drive. This version requires WebRust2 MSE 0.1.8. If you upgraded an existing installation, close Astra and the Servo player, then move the old `WebRust2\mse` folder out of that installation for rollback. The MSE installer requires that target folder to be absent.
 2. Verify the MSE ZIP before extracting it. Use the installer from x64 PowerShell 7.3 or later. Pass `-AstraDirectory` with the folder containing astra.exe. The installer checks the required GStreamer packages and puts the private runtime under `WebRust2\mse`. [MSE 0.1.8 download and checksum](https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.8) · [Verification and setup](https://github.com/FahadArfin/WebRust2/blob/mse-v0.1.8/mse/package/INSTALL.md)
 3. From the folder containing astra.exe, run one of these commands.
 
@@ -152,7 +152,7 @@ Lean streaming also defers extra launch URLs until you select them, lowers the n
 
 - Open **Settings** from the menu, type `astra://settings` in the address bar or start Astra with `--settings`. Settings stays in a browser tab. Search all 12 sections from the top of the page. Narrow windows replace the sidebar with a category picker. Save and Reset appear when you have pending edits.
 - Choose System, Light or Dark and select an accent in **Appearance**. The browser preview updates as you make changes. Select the hex value to pick another color. Choose **Alpine night**, **Alpine dawn** or **Solid color** for new tabs, or let the landscape follow your browser theme. **Preview in new tab** opens the actual start page. Press Ctrl+W to return. The artwork is bundled locally.
-- Drag a tab along the strip to reorder it or pull it away from the strip to create a window. To color-code related tabs, right-click a tab and choose **Add tab to group → New group**. Click the group name to collapse or expand it. Right-click the name to edit the group.
+- Drag a tab along the strip to reorder it or pull it away from the strip to create a window. To color-code related tabs, right-click a tab and choose **Move tab to group → New group**. Click the group name to collapse or expand it. Right-click the name to edit the group.
 - Right-click **Back** or **Forward** to revisit a page in the current tab. Right-clicking an empty area no longer opens the browser menu. Click the three dots or press Alt+F for that menu.
 - Bookmarks, Extensions, Downloads and Site information open next to their toolbar controls. Press Esc or click outside to dismiss them. The rounded panels follow the Windows animation preference.
 - Closing tabs and windows no longer raises the generic unsaved-page warning. Save drafts before closing. Astra still checks for active downloads.
@@ -166,7 +166,7 @@ Lean streaming also defers extra launch URLs until you select them, lowers the n
 
 ## Changes in 0.1.20
 
-- A sleeping tab can be unloaded from its **Tab memory** menu. Astra checks for unsaved edits after confirmation. With split view open, you can release a third tab without closing either visible pane.
+- To unload a background tab, press **Shift+Esc**, choose **Details**, select the tab and choose **Unload**. Astra checks for unsaved edits after confirmation. With split view open, you can release a third tab without closing either visible pane.
 - **Ctrl+Shift+F9** accepts public YouTube and Twitch links without the scheme. Hidden Twitch chat releases Astra's optional emote display copies. The player window must belong to the pinned Servo host before a handoff can unload a page.
 - Bookmarks and history remember the current list page. If you recover a single window after a crash, that window comes to the front. The Page menu keeps navigation available in narrow windows.
 - The browser releases idle thumbnail decoding resources and uses smaller history and profile snapshots. **--require-unelevated** lets you refuse a browser launch with administrator privileges.
@@ -206,7 +206,7 @@ Lean streaming also defers extra launch URLs until you select them, lowers the n
 
 ## Also available
 
-- **Tab memory → Unload tab** releases the page while preserving its URL, title and tab position. It opens a blank native tab when you unload the active page. Save edits first. Pinned tabs, Keep awake tabs, split views and pending transfers are protected.
+- **Task Manager → Details → Unload** releases the page while preserving its URL, title and tab position. It opens a blank native tab when you unload the active page. Save edits first. Pinned tabs, Keep awake tabs, split views and pending transfers are protected.
 - **Extensions** opens settings and action pages declared by reviewed unpacked extensions. These are separate windows. Disabling or removing an extension closes its panels. Keep the installed folder intact.
 - **Media controls** lets you choose a playing tab and share playback with Windows. It can send its title and artist to the system and respond to Play and Pause. Disconnect from the same menu. Sharing is off by default and unavailable in private windows.
 - **Downloads** can keep Astra open while transfers are progressing. Cancel stops waiting and leaves your tabs open. If only paused, interrupted or unconfirmed transfers remain, Astra asks you to review them.
@@ -218,7 +218,7 @@ Use Windows 11 x64 with the [WebView2 Evergreen Runtime](https://developer.micro
 
 - Run **astra.exe** to use regular storage in `%LOCALAPPDATA%\Astra`. A first-run dialog offers import or a fresh start.
 - For portable use, extract the entire ZIP to a writable directory and open **Launch Astra Portable.cmd**. This launcher keeps the data root in the adjacent `profile` folder. Opening the EXE directly uses regular local storage. Keep portable profiles private. Website sessions protected by Windows may not transfer between computers.
-- For a per-user installation, run **Astra-Browser-0.1.31-win-x64-Setup.exe**. Remove Astra from Windows **Settings → Apps → Installed apps**. The uninstaller leaves browsing data intact. Setup does not change the default browser.
+- For a per-user installation, run **Astra-Browser-0.1.32-win-x64-Setup.exe**. Remove Astra from Windows **Settings → Apps → Installed apps**. The uninstaller leaves browsing data intact. Setup does not change the default browser.
 
 For an isolated trial from a PowerShell prompt in the extracted folder, run
 
@@ -273,7 +273,7 @@ Tabs and window controls share the top row. Drop one HTTPS link on the tab strip
 | History, downloads, bookmark, bookmarks | Ctrl+H, Ctrl+J, Ctrl+D, Ctrl+Shift+O |
 | Print preview, Windows print dialog | Ctrl+P, Ctrl+Shift+P |
 | Fullscreen, developer tools | F11, F12 |
-| Inspect processes and tabs | Shift+Escape. Select a loaded tab and choose **Playback** for decoder details. |
+| Inspect processes and tabs | Shift+Escape. Choose **Details** and select a loaded tab and choose **Playback** for decoder details. |
 | Inspect the current video | Ctrl+Shift+U |
 | View GPU memory and 4K60 codec estimates | Ctrl+Shift+G or **Tools → GPU and memory** |
 | Release eligible background pages | Ctrl+Shift+F8 or **Tools → Free memory now** |
@@ -295,7 +295,7 @@ Tabs and window controls share the top row. Drop one HTTPS link on the tab strip
 
 For a website you trust, open **Site information → Site permissions → Notifications** to review or change its permission. Non-persistent notifications can appear as an eight-second native banner in the browser. **Open** returns to the originating tab and reports the click to the site. **Dismiss** closes the banner. Astra hides its banners in private browsing and while the source window is minimized or fullscreen.
 
-Use **Find renderer** in Task Manager to select the largest measured renderer for the selected tab. Task Manager lets you sort the tab list by column, including **Hidden for** and **Playback**. Live audio indicators update while the dialog is open. The selected and foreground tabs can also report quiet playback. Use **Playback** or **DevTools** to inspect a live tab. Task Manager can identify WebView2 network services and dedicated extension renderers when Windows exposes their roles. Allow a refresh for CPU, GPU and process details. Task Manager's TCP column counts established IPv4 and IPv6 connections per process. The details show rates only where Windows supplies continuous counters. The **Renderer PID(s)** and **Renderer RAM** columns join active frames to the same process sample. RAM here means working set, including shared pages. A process serving multiple tabs shows **Shared**. A dash means the association or sample is unavailable. Inspect a process for UDP endpoint counts. The heading shows private commit, peak and the recent 15-minute change when enough samples exist. It flags sustained growth at a steady tab count when the process history meets the warning thresholds. Memory history stays in RAM for at most one hour. A warning is a reason to investigate.
+Use **Details → Find renderer** in Task Manager to select the largest measured renderer for the selected tab. Task Manager lets you sort the tab list by column, including **Hidden for** and **Playback**. Live audio indicators update while the dialog is open. The selected and foreground tabs can also report quiet playback. Use **Playback** or **DevTools** to inspect a live tab. Task Manager can identify WebView2 network services and dedicated extension renderers when Windows exposes their roles. Allow a refresh for CPU, GPU and process details. Task Manager's TCP column counts established IPv4 and IPv6 connections per process. The details show rates only where Windows supplies continuous counters. The **Renderer PID(s)** and **Renderer RAM** columns join active frames to the same process sample. RAM here means working set, including shared pages. A process serving multiple tabs shows **Shared**. A dash means the association or sample is unavailable. Inspect a process for UDP endpoint counts. The heading shows private commit, peak and the recent 15-minute change when enough samples exist. It flags sustained growth at a steady tab count when the process history meets the warning thresholds. Memory history stays in RAM for at most one hour. A warning is a reason to investigate.
 
 Right-click a tab to pin, group, mute, suspend, move or duplicate it. Drag between Astra windows in the same profile. **… → View** controls vertical tabs, split view, compact mode and always-on-top. Use the streaming workspace in **Tabs and workspaces** to choose a player and a second page. Moving an existing tab retains its live controller. **Tools → Float tab above other windows** keeps a page visible in a resizable browser window. The website's own picture-in-picture API depends on its player and user-activation rules.
 
@@ -325,7 +325,7 @@ Leave video format selection on automatic. On the tested Radeon RX 9070 XT, WebV
 
 To favor lower RAM use, open **… → Settings → System and performance**, choose **Maximum Memory Savings**, set **Sleep delay in minutes** to **5**, then save. Eligible background pages can enter low-memory mode before the sleep deadline. A five-minute delay is a suggested starting point. Use **Keep awake** for tabs that must stay active. Keep important video visible in split view or a floating window.
 
-**Shift+Escape** opens Task Manager. Compare the private working set with dedicated and shared GPU memory separately. **Ctrl+Shift+U** shows page-reported dimensions, dropped frames, elapsed time, contiguous buffer duration and, when WebView2 can identify one player, its decoder, codec and texture format. The separate canPlayType list describes playback capabilities. **Tools → Media controls** can also target another live tab and seek by ten seconds within its available playback range. **Set volume** accepts a whole number from 0 to 100 for the selected media player. Browser tab mute remains independent.
+**Shift+Escape** opens Task Manager. Search by title or PID, filter by **Tabs & extensions**, **Browser** or **All tasks**, and click a column to sort. Each process appears once. Shared renderers and embedded players show process totals. Network covers sampled TCP traffic only. A dash means no separate reading is available. Choose **Details** for GPU counters, tab controls and extension diagnostics. Compare the private working set with dedicated and shared GPU memory separately. **Ctrl+Shift+U** shows page-reported dimensions, dropped frames, elapsed time, contiguous buffer duration and, when WebView2 can identify one player, its decoder, codec and texture format. The separate canPlayType list describes playback capabilities. **Tools → Media controls** can also target another live tab and seek by ten seconds within its available playback range. **Set volume** accepts a whole number from 0 to 100 for the selected media player. Browser tab mute remains independent.
 
 ## Build and inspect
 

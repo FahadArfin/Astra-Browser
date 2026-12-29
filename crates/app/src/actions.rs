@@ -468,9 +468,9 @@ impl App {
                     && !t.url.is_empty()
                     && w.active != tab
                     && w.split != Some(tab);
-                if let Some(action) = f.track_chrome_menu(|| {
-                    ui::menu::tab_menu(hwnd, x, y, t, w, self.can_unload_tab(w, tab), preview)
-                }) {
+                if let Some(action) =
+                    f.track_chrome_menu(|| ui::menu::tab_menu(hwnd, x, y, t, w, preview))
+                {
                     if action == PreviewTab {
                         if preview {
                             f.show_preview(tab);
@@ -981,6 +981,10 @@ impl App {
                     &self.state,
                     &details,
                     self.trend.description(),
+                    self.native_players
+                        .iter()
+                        .map(|p| (p.handle() as usize, p.tab))
+                        .collect(),
                 ) {
                     if let Some(w) = self.state.session.window_for_tab(tab) {
                         return self.action(w, action, Some(tab), None);

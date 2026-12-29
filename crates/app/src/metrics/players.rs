@@ -1,4 +1,4 @@
-//! Register only pinned WebRust2 MSE children started by this Astra instance.
+//! Register WebRust2 MSE and embedded mpv children started by this Astra instance.
 //! Their launch workers own the leases. Sampling opens no URL or command line.
 use super::{Listing, Process};
 use std::{
@@ -12,6 +12,7 @@ const DETAIL: &str = "Servo runs the page, JavaScript, media and graphics in a s
 const APP_CONTAINER_DETAIL: &str = "Servo runs the page, JavaScript, media and graphics in one process. Astra checked the Windows AppContainer token and single-process job at launch.";
 
 struct Registration {
+    host: Option<usize>,
     start: u64,
     detail: &'static str,
 }
@@ -27,7 +28,28 @@ pub(crate) struct Lease {
     start: u64,
 }
 
+pub(crate) fn host(pid: u32, start: Option<u64>) -> Option<usize> {
+    let live = registry();
+    let entry = live.get(&pid)?;
+    (Some(entry.start) == start).then_some(entry.host).flatten()
+}
+
 impl Lease {
+    pub(crate) fn mpv(child: &std::process::Child, host: usize) -> Option<Self> {
+        use std::os::windows::io::AsRawHandle;
+        let start = Process::read_times(child.as_raw_handle())?.start;
+        let pid = child.id();
+        registry().insert(
+            pid,
+            Registration {
+                start,
+                host: Some(host),
+                detail: "Embedded native video player",
+            },
+        );
+        Some(Self { pid, start })
+    }
+
     pub(crate) fn new(pid: u32, process: HANDLE, app_container_attested: bool) -> Option<Self> {
         let start = Process::read_times(process)?.start;
         let detail = if app_container_attested {
@@ -35,7 +57,14 @@ impl Lease {
         } else {
             DETAIL
         };
-        registry().insert(pid, Registration { start, detail });
+        registry().insert(
+            pid,
+            Registration {
+                start,
+                detail,
+                host: None,
+            },
+        );
         Some(Self { pid, start })
     }
 }
@@ -55,7 +84,14 @@ impl Drop for Lease {
 pub(super) fn extend(listings: &mut BTreeMap<u32, Listing>) {
     for (&pid, entry) in &*registry() {
         listings.entry(pid).or_insert(Listing {
-            description: (ROLE, entry.detail),
+            description: (
+                if entry.host.is_some() {
+                    "Native player"
+                } else {
+                    ROLE
+                },
+                entry.detail,
+            ),
             launched_at: Some(entry.start),
         });
     }
@@ -71,6 +107,7 @@ mod tests {
             (
                 42,
                 Registration {
+                    host: None,
                     start: 10,
                     detail: APP_CONTAINER_DETAIL,
                 },
@@ -78,6 +115,7 @@ mod tests {
             (
                 92,
                 Registration {
+                    host: None,
                     start: 24,
                     detail: DETAIL,
                 },

@@ -1222,7 +1222,7 @@ impl<'a> Canvas<'a> {
         }
         let mut left = r.left + d(8);
         let mut right = r.right - d(8);
-        let show_close = !tab.pinned && !compact;
+        let show_close = !compact && (!tab.pinned || hot_level != 0);
         if show_close {
             right = r.right - d(32);
         }
@@ -1272,6 +1272,15 @@ impl<'a> Canvas<'a> {
         };
         if compact {
             let width = r.right - r.left;
+            if hot_level != 0 && width >= d(24) {
+                if width >= d(40) {
+                    let slot = rect(r.left, r.top, r.right - d(21), r.bottom);
+                    if !icon(slot) {
+                        self.glyph(slot, status, status_color, true);
+                    }
+                }
+                return;
+            }
             let show_pin = tab.pinned && width >= d(28);
             let audio_badge = audio.filter(|_| attention && width >= d(36));
             let mut primary = r;
@@ -1614,6 +1623,12 @@ impl<'a> Canvas<'a> {
             Action::Close(id) => {
                 let level = state.hover_level;
                 let hot = (level(Action::Select(id)) + level(action)).min(100);
+                if hot == 0
+                    && (r.right - r.left < self.d(23)
+                        || w.tabs.iter().any(|t| t.id == id && t.pinned))
+                {
+                    return;
+                }
                 let base = self.tab_background(id, w, hot, style);
                 self.button(r, action, base, state, 0);
             }

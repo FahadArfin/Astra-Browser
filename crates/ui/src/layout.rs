@@ -144,11 +144,16 @@ impl Layout {
     fn tab(&mut self, r: RECT, tab: &Tab, dpi: u32) {
         let d = |n| px(n, dpi);
         let width = r.right - r.left;
-        if width >= d(88) && !tab.pinned {
+        if width >= d(24) {
             let mid = (r.top + r.bottom) / 2;
-            let half = d(12);
+            let half = d(12).min((r.bottom - r.top) / 2);
+            let (left, right) = if width < d(88) {
+                (r.right - d(22).min((width - 1) / 2), r.right - d(1))
+            } else {
+                (r.right - d(28), r.right - d(4))
+            };
             self.add(
-                rect(r.right - d(28), mid - half, r.right - d(4), mid + half),
+                rect(left, mid - half, right, mid + half),
                 Action::Close(tab.id),
             );
         }
@@ -679,7 +684,20 @@ mod tests {
     }
 
     #[test]
-    fn grouped_tab_targets_take_precedence_and_pin_has_no_close() {
+    fn narrow_tabs_keep_separate_select_and_close_targets() {
+        for dpi in [96, 120, 144, 192] {
+            for width in [24, 34, 42, 80, 88, 218] {
+                let mut l = Layout::default();
+                let w = window(1);
+                l.tab(rect(0, 0, px(width, dpi), px(30, dpi)), &w.tabs[0], dpi);
+                hit_center(&l, Action::Select(1));
+                hit_center(&l, Action::Close(1));
+            }
+        }
+    }
+
+    #[test]
+    fn grouped_tab_targets_take_precedence_and_pins_can_close() {
         let mut w = window(3);
         w.tabs[0].pinned = true;
         w.tabs[1].group = Some(9);
@@ -693,6 +711,7 @@ mod tests {
         for a in [
             Action::Select(1),
             Action::Select(3),
+            Action::Close(1),
             Action::Close(3),
             Action::ToggleGroup(9),
             Action::SiteInfo,
@@ -700,10 +719,7 @@ mod tests {
         ] {
             hit_center(&l, a);
         }
-        assert!(!l
-            .hits
-            .iter()
-            .any(|(_, a)| matches!(a, Action::Close(1) | Action::Select(2))));
+        assert!(!l.hits.iter().any(|(_, a)| matches!(a, Action::Select(2))));
     }
 
     #[test]

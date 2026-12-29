@@ -83,6 +83,7 @@ pub(super) fn play(
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map_err(|_| "Could not start mpv.")?;
+    let _lease = crate::metrics::players::Lease::mpv(&child, control.hwnd);
 
     let result = client
         .write_all(&request)

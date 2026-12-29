@@ -52,6 +52,8 @@ pub struct Row {
     pub video_codec: Option<f64>,
     pub gpu_sampled_at: Option<Instant>,
     pub tcp_connections: Option<u32>,
+    pub tcp_rate: Option<f64>,
+    pub priority: Option<&'static str>,
 }
 
 impl Row {
@@ -323,6 +325,16 @@ impl ProcessSampler {
                 ..Row::default()
             };
             if let Some(process) = process {
+                use windows_sys::Win32::System::Threading::*;
+                row.priority = match unsafe { GetPriorityClass(process.0) } {
+                    IDLE_PRIORITY_CLASS => Some("Low"),
+                    BELOW_NORMAL_PRIORITY_CLASS => Some("Below normal"),
+                    NORMAL_PRIORITY_CLASS => Some("Normal"),
+                    ABOVE_NORMAL_PRIORITY_CLASS => Some("Above normal"),
+                    HIGH_PRIORITY_CLASS => Some("High"),
+                    REALTIME_PRIORITY_CLASS => Some("Realtime"),
+                    _ => None,
+                };
                 if let Some(c) = process.counters() {
                     row.memory_available = true;
                     row.working_set_bytes = c.WorkingSetSize as u64;

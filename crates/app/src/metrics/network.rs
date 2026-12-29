@@ -541,6 +541,7 @@ pub(super) fn collect(
             continue;
         }
         let rates = previous.and_then(|previous| now.tcp.rates(&previous.tcp));
+        row.tcp_rate = rates.as_ref().map(|r| r.received + r.sent);
         if let Some(rates) = &rates {
             let Rates {
                 connections,

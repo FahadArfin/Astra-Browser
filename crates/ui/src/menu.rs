@@ -453,13 +453,11 @@ pub fn tab_menu(
     y: i32,
     tab: &Tab,
     window: &Window,
-    can_unload: bool,
     preview: bool,
 ) -> Option<Action> {
     use Action::*;
 
     let web_page = navigation::allowed(&tab.url);
-    let split = window.split.is_some() && (window.active == tab.id || window.split == Some(tab.id));
     let tab_group = tab
         .group
         .and_then(|id| window.groups.iter().find(|group| group.id == id));
@@ -470,24 +468,13 @@ pub fn tab_menu(
         |_| None,
         glyphs::action,
         |menu| {
-            menu.item("&New tab", NewTab);
-            menu.when("&Reload tab", Reload, web_page);
+            menu.when("&Refresh", Reload, web_page);
             menu.item("&Duplicate tab", Duplicate);
+            menu.item("&Close tab", CloseTab);
             menu.separator();
             menu.toggle("&Pin tab", Pin, tab.pinned);
             menu.toggle("&Mute tab", Mute, tab.muted);
-            menu.toggle_when(
-                "Show in &split view",
-                Split,
-                split,
-                can_split(window, tab.id),
-            );
-            menu.submenu("Mo&ve tab", |move_tab| {
-                move_tab.item("Move &left", MoveLeft);
-                move_tab.item("Move &right", MoveRight);
-                move_tab.item("Move to a &new window", Detach);
-            });
-            menu.submenu("Add tab to &group", |group| {
+            menu.submenu("Move tab to &group", |group| {
                 group.item("&New group…", NewGroup);
                 let mut destinations = window
                     .groups
@@ -516,19 +503,6 @@ pub fn tab_menu(
                 };
                 menu.item(label, ToggleGroup(group.id));
             }
-            menu.submenu("Tab memor&y", |memory| {
-                memory.toggle("&Keep tab awake", KeepAwake, tab.keep_awake);
-                if tab.sleeping {
-                    memory.item("&Wake tab", Wake);
-                } else {
-                    memory.when("&Sleep tab", Sleep, web_page && !tab.keep_awake);
-                }
-                memory.when("&Unload tab…", UnloadTab, can_unload);
-            });
-            menu.separator();
-            menu.item("&Close tab", CloseTab);
-            menu.item("Close &other tabs", CloseOthers);
-            menu.item("Close tabs to the r&ight", CloseRight);
             if preview {
                 menu.separator();
                 menu.item("Show pr&eview", PreviewTab);

@@ -19,6 +19,7 @@ pub(super) fn action(action: Action) -> Option<Icon> {
     use Action::*;
 
     Some(Icon::Glyph(match action {
+        Duplicate => 0xe8c8,
         NewTab => 0xe7c3,
         NewGroup => 0xe710,
         NewWindow | Detach => 0xe78b,
@@ -93,9 +94,7 @@ pub(super) fn submenu(label: &str) -> Option<Icon> {
         "&View" => 0xe890,
         "&Page" => 0xe8a5,
         "T&ools" => 0xe90f,
-        "Mo&ve tab" => 0xe8ab,
-        "Add tab to &group" => 0xe902,
-        "Tab memor&y" => 0xe950,
+        "Move tab to &group" => 0xe902,
         "Reddit navigation" => 0xe72a,
         _ => return None,
     }))

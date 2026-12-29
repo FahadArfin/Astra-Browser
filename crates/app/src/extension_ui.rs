@@ -146,6 +146,26 @@ pub(crate) struct TaskInventory {
 }
 
 impl TaskInventory {
+    pub(crate) fn frame_names(&self) -> HashMap<u32, String> {
+        let mut names = HashMap::<u32, String>::new();
+        if let Ok(frames) = &self.frames {
+            for item in &self.items {
+                if let Some(pids) = frames.matching_renderers(&item.id) {
+                    for &pid in pids.keys() {
+                        let label = names.entry(pid).or_default();
+                        if label.len() < 256 {
+                            if !label.is_empty() {
+                                label.push_str(", ");
+                            }
+                            label.extend(display(&item.name).chars().take(96));
+                        }
+                    }
+                }
+            }
+        }
+        names
+    }
+
     pub(crate) fn frame_roles(&self) -> HashMap<u32, ExtensionFrameRole> {
         self.frames.as_ref().map_or_else(
             |_| HashMap::new(),

@@ -648,6 +648,12 @@ impl App {
             return true;
         }
         let action = model::shortcuts::lookup(vk, ctrl, shift, alt, &self.state.settings);
+        if action == Some(Action::TaskManager) {
+            if msg.lParam & (1 << 30) == 0 {
+                queue(Msg::Act(wid, Action::TaskManager));
+            }
+            return true;
+        }
         if let Some(tab) = native_tab {
             // Let the child handle editing, mnemonics, and arrows. Browser
             // accelerators (including Ctrl+W and Ctrl+Tab) still work here.

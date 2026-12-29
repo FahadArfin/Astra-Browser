@@ -47,6 +47,7 @@ use windows_sys::{
     },
 };
 
+mod overview;
 mod resource_investigation;
 mod tab_network;
 mod table;
@@ -61,7 +62,7 @@ const TAB_NETWORK: u16 = 116;
 const METRICS_NOTE: &str = "Process samples refresh every 2 seconds. Memory is in MiB. A dash means unavailable.\nRenderer RAM is the mapped processes' working set. Shared renderers have no per-tab total.\nGPU counters cover whole processes. GPU memory marked ≥ is a lower bound.\nExtension frame labels describe the last Extensions snapshot.";
 const TAB_NOTE: &str = "State at opening · Last activity from shown views, navigation and playback";
 
-const TAB_ACTIONS: [(u16, &str, i32, Action); 7] = [
+const TAB_ACTIONS: [(u16, &str, i32, Action); 8] = [
     (102, "&Suspend", 88, Action::Sleep),
     (103, "&Wake", 72, Action::Wake),
     (104, "&Reload", 80, Action::Reload),
@@ -69,6 +70,7 @@ const TAB_ACTIONS: [(u16, &str, i32, Action); 7] = [
     (106, "Close &tab", 92, Action::CloseTab),
     (109, "Play&back details", 128, Action::PlaybackStats),
     (110, "De&vTools", 88, Action::DevTools),
+    (117, "&Unload", 78, Action::UnloadTab),
 ];
 
 const PROCESS_COLUMNS: [(&str, i32); 11] = [
@@ -362,6 +364,8 @@ struct Manager<'a> {
     extension_lookup: Option<ExtensionLookup>,
     extension_inventory_open: bool,
     extension_roles: ExtensionRoles,
+    extension_names: HashMap<u32, String>,
+    passive_inventory: bool,
     tabs: Vec<TabRow<'a>>,
     playback_watches: [Option<(u64, PlaybackObservation)>; 3],
     extra_playback_tab: Option<u64>,
@@ -374,6 +378,8 @@ struct Manager<'a> {
     process_sample: u64,
     renderer_sampler: Sampler,
     controls: Controls,
+    panel: overview::Panel,
+    player_tabs: HashMap<usize, u64>,
     process_sort: ColumnSort,
     tab_sort: Option<ColumnSort>,
     fonts: [HFONT; 3],
@@ -442,6 +448,7 @@ pub fn show(
     state: &State,
     details: &HashMap<u64, TabStatus<'_>>,
     trend: Option<String>,
+    player_tabs: HashMap<usize, u64>,
 ) -> Option<(u64, Action)> {
     let tab_count = state
         .session
@@ -472,7 +479,9 @@ pub fn show(
                 .and_then(engine::ActivityClock::last_observed);
             tabs.push(TabRow {
                 id: tab.id,
-                title: if tab.title.is_empty() {
+                title: if tab.url.is_empty() {
+                    "New tab"
+                } else if tab.title.is_empty() {
                     "Untitled tab"
                 } else {
                     &tab.title
@@ -520,6 +529,8 @@ pub fn show(
         extension_lookup: None,
         extension_inventory_open: false,
         extension_roles: ExtensionRoles::new(),
+        extension_names: HashMap::new(),
+        passive_inventory: false,
         tabs,
         playback_watches: Default::default(),
         extra_playback_tab: None,
@@ -532,6 +543,8 @@ pub fn show(
         process_sample: 0,
         renderer_sampler: Sampler::default(),
         controls: Controls::default(),
+        panel: Default::default(),
+        player_tabs,
         process_sort: ColumnSort {
             index: 4,
             descending: true,
@@ -611,7 +624,7 @@ unsafe extern "system" fn dialog_proc(
     match message {
         WM_INITDIALOG => {
             if manager.initialize(dialog) {
-                SetFocus(manager.controls.processes);
+                SetFocus(manager.panel.list);
             } else {
                 EndDialog(dialog, -1);
             }
@@ -632,6 +645,7 @@ unsafe extern "system" fn dialog_proc(
         WM_THEMECHANGED | WM_SYSCOLORCHANGE | WM_SETTINGCHANGE => {
             table::refresh(manager.controls.processes);
             table::refresh(manager.controls.tabs);
+            table::refresh(manager.panel.list);
             return 0;
         }
         WM_TIMER if wparam == REFRESH_TIMER => {
@@ -647,6 +661,10 @@ unsafe extern "system" fn dialog_proc(
                     unmatched,
                 }) = manager.take_extension_lookup()
                 {
+                    manager.refresh_panel();
+                    if std::mem::take(&mut manager.passive_inventory) {
+                        return 1;
+                    }
                     manager.extension_inventory_open = true;
                     // The inventory owns its snapshot. Release live observation work
                     // while the Task Manager lists are behind the modal dialog.
@@ -700,7 +718,9 @@ unsafe extern "system" fn dialog_proc(
             let notification = &*(lparam as *const NMHDR);
             if notification.code == LVN_COLUMNCLICK {
                 let column = (*(lparam as *const NMLISTVIEW)).iSubItem as usize;
-                if notification.hwndFrom == manager.controls.processes
+                if notification.hwndFrom == manager.panel.list {
+                    manager.sort_panel(column);
+                } else if notification.hwndFrom == manager.controls.processes
                     && column < PROCESS_COLUMNS.len()
                 {
                     manager.process_sort =
@@ -722,6 +742,7 @@ unsafe extern "system" fn dialog_proc(
                     manager.sort_tabs(true);
                 }
             } else if notification.code == LVN_ITEMCHANGED {
+                manager.panel.enable_close();
                 manager.update_buttons();
             } else if notification.hwndFrom == manager.controls.processes
                 && notification.code == NM_DBLCLK
@@ -731,9 +752,19 @@ unsafe extern "system" fn dialog_proc(
                 inspect_process(dialog, summary);
             }
         }
+        WM_COMMAND if wparam as u16 == overview::SEARCH && (wparam >> 16) as u32 == EN_CHANGE => {
+            manager.refresh_panel()
+        }
         WM_COMMAND if (wparam >> 16) as u16 == BN_CLICKED as u16 => {
             let command = wparam as u16;
-            if command == IDCANCEL as u16 {
+            if (overview::FIRST..=overview::DETAILS).contains(&command) {
+                manager.switch_panel(dialog, (command - overview::FIRST) as usize);
+            } else if command == overview::END_TAB {
+                if let Some(id) = manager.panel.selected_tab() {
+                    manager.outcome = Some((id, Action::CloseTab));
+                    EndDialog(dialog, 1);
+                }
+            } else if command == IDCANCEL as u16 {
                 EndDialog(dialog, 0);
             } else if command == INSPECT {
                 let summary = manager.process_summary();
@@ -749,6 +780,7 @@ unsafe extern "system" fn dialog_proc(
                     tab_network::show(dialog, &view);
                 }
             } else if command == EXTENSIONS {
+                manager.passive_inventory = false;
                 if !manager.start_extension_lookup() {
                     drop(manager);
                     ui::dialog::info(
@@ -822,13 +854,19 @@ impl Manager<'_> {
             *control = button(dialog, id, title);
         }
         self.controls.close = button(dialog, IDCANCEL as u16, "Close");
-        if self.controls.all().any(|control| control.is_null()) {
+        self.panel.create(dialog);
+        if self
+            .controls
+            .all()
+            .chain(self.panel.handles())
+            .any(|control| control.is_null())
+        {
             return false;
         }
 
         self.set_fonts();
         ui::controls::install(dialog);
-        for list in [self.controls.processes, self.controls.tabs] {
+        for list in [self.controls.processes, self.controls.tabs, self.panel.list] {
             table::install(list, self.dpi);
         }
         add_columns(
@@ -845,20 +883,22 @@ impl Manager<'_> {
         add_columns(self.controls.tabs, &TAB_COLUMNS, self.dpi, |index| {
             matches!(index, TAB_LAST_ACTIVITY_COLUMN | TAB_RENDERER_RAM_COLUMN)
         });
+        self.panel.setup(self.dpi);
         self.render_tabs(true);
-        self.layout(dialog);
+        self.switch_panel(dialog, 2);
         if let Some(index) = self.tabs.iter().position(|t| t.id == self.active_tab) {
             select_row(self.controls.tabs, Some(index));
             SendMessageW(self.controls.tabs, LVM_ENSUREVISIBLE, index, 0);
         }
         self.refresh_processes(true);
         self.refresh_playback();
+        self.passive_inventory = self.start_extension_lookup();
         SetTimer(dialog, REFRESH_TIMER, REFRESH_MS, None);
         true
     }
 
     unsafe fn change_dpi(&mut self, dialog: HWND, dpi: u32, bounds: &RECT) {
-        for list in [self.controls.processes, self.controls.tabs] {
+        for list in [self.controls.processes, self.controls.tabs, self.panel.list] {
             let header = SendMessageW(list, LVM_GETHEADER, 0, 0) as HWND;
             let count = SendMessageW(header, HDM_GETITEMCOUNT, 0, 0);
             for index in 0..count as usize {
@@ -873,7 +913,7 @@ impl Manager<'_> {
         }
         self.dpi = dpi;
         self.set_fonts();
-        for list in [self.controls.processes, self.controls.tabs] {
+        for list in [self.controls.processes, self.controls.tabs, self.panel.list] {
             table::set_row_height(list, dpi);
         }
         SetWindowPos(
@@ -920,7 +960,7 @@ impl Manager<'_> {
                 font
             }
         });
-        for handle in self.controls.all() {
+        for handle in self.controls.all().chain(self.panel.handles()) {
             let font = if [self.controls.process_label, self.controls.tab_label].contains(&handle) {
                 heading
             } else if [
@@ -941,6 +981,9 @@ impl Manager<'_> {
     }
 
     unsafe fn layout(&self, dialog: HWND) {
+        if self.panel.list.is_null() || self.layout_panel(dialog) {
+            return;
+        }
         let mut rect = RECT::default();
         GetClientRect(dialog, &mut rect);
         let px = |value| scale(value, self.dpi);
@@ -1001,7 +1044,7 @@ impl Manager<'_> {
         let close_x = (right - px(80)).max(margin);
         let close_row = row + i32::from(x > close_x);
         let footer_top = rect.bottom - margin - button_height - close_row * button_step;
-        let process_header_end = section(self.controls.process_label, margin, &process_commands);
+        let process_header_end = section(self.controls.process_label, px(56), &process_commands);
 
         let dc = GetDC(dialog);
         let old_font = if dc.is_null() || self.fonts[2].is_null() {
@@ -1207,6 +1250,7 @@ impl Manager<'_> {
         }
         if resample {
             self.refresh_tab_renderers();
+            self.refresh_panel();
         }
         self.update_buttons();
     }
@@ -1541,6 +1585,10 @@ impl Manager<'_> {
                 ))
             })
             .collect();
+        self.extension_names = inventory
+            .as_ref()
+            .map(|inventory| inventory.frame_names())
+            .unwrap_or_default();
         self.extension_roles = extension_roles;
         Some(ExtensionSnapshot {
             inventory,
@@ -1695,6 +1743,7 @@ fn action_allowed(tab: &TabRow<'_>, action: Action) -> bool {
     match action {
         Action::Sleep => tab.can_suspend && !tab.playback.is_some_and(Playback::active),
         Action::Wake => tab.can_wake,
+        Action::UnloadTab => tab.can_inspect || tab.can_wake,
         Action::PlaybackStats | Action::DevTools => tab.can_inspect,
         _ => true,
     }
