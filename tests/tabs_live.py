@@ -1029,6 +1029,31 @@ class TabsLive(TabFlows):
         end = self.start_drag(source, 3, (target.x, target.y), self.frame)
         self.browser.post(source, WM_LBUTTONUP, 0, end)
 
+    def covered_strip_drag(self, point):
+        # A non-activating overlay can win WindowFromPoint without taking
+        # capture. A captured move there must not spawn a floating frame.
+        user = ctypes.WinDLL("user32", use_last_error=True)
+        hwnd, text, number = wintypes.HWND, wintypes.LPCWSTR, ctypes.c_int
+        create = bind(user, "CreateWindowExW", hwnd, wintypes.DWORD, text, text, wintypes.DWORD,
+                      number, number, number, number, hwnd, hwnd, hwnd, hwnd)
+        destroy = bind(user, "DestroyWindow", wintypes.BOOL, hwnd)
+        # WS_EX_NOACTIVATE | WS_EX_TOPMOST, WS_POPUP | WS_VISIBLE
+        overlay = create(0x08000008, "BUTTON", "", 0x90000000, point[0] - 12, point[1] - 12,
+                         24, 24, None, None, None, None)
+        if not overlay:
+            raise win_error("CreateWindowExW for drag overlay")
+        try:
+            require(self.window_from_point(wintypes.POINT(*point)) == overlay,
+                    "Drag overlay did not cover the intended point")
+            self.browser.post(self.frame, WM_MOUSEMOVE, MK_LBUTTON, self.drag_coordinates(self.frame, point))
+            deadline = time.monotonic() + 0.4
+            while time.monotonic() < deadline:
+                require(self.drag_capture(self.frame) and self.browser.frames() == [self.frame],
+                        "Moving under an overlay detached a tab or lost capture")
+                time.sleep(0.02)
+        finally:
+            destroy(overlay)
+
     def drag_tear_off_and_insert(self):
         url = self.server.url(3)
         initial = self.rows(4)
@@ -1048,6 +1073,8 @@ class TabsLive(TabFlows):
         x, y, w, h = self.tab_rect(2, self.frame)
         self.start_drag(self.frame, 3, (x + w // 2, y + h // 2), self.frame)
         self.wait("the interrupted drag to capture", lambda: self.drag_capture(self.frame))
+        if not self.args.hosted_display:
+            self.covered_strip_drag((x + w // 2 + 2, y + h // 2))
         interrupt = self.drag_coordinates(self.frame, outside)
         self.browser.post(self.frame, WM_MOUSEMOVE, 0, interrupt)
         self.browser.post(self.frame, WM_LBUTTONDOWN, MK_LBUTTON, interrupt)
@@ -1182,7 +1209,10 @@ class TabsLive(TabFlows):
             edge = edges(image, target)
             peer_title = similarity(neighbor_ink, ink(image, source_x)) if slide else None
             observed.update(target=target, dragged_title=dragged_title, edge=edge, normal=normal, peer_title=peer_title)
-            return image if dragged_title >= 0.8 and edge == normal and (
+            # The grouping preview tints the entire tab during the hold.
+            # Both edges should match its current fill even midway through the fade.
+            fill = pixel(image, target + px(44), y + px(5))
+            return image if dragged_title >= 0.8 and edge == [fill, fill] and (
                 peer_title is None or peer_title >= 0.8) else None
 
         try:

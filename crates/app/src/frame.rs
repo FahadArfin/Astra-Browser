@@ -2374,6 +2374,7 @@ unsafe fn tab_drop_target(
     dragged: Option<u64>,
     mut p: POINT,
 ) -> Option<TabDropTarget> {
+    let local = p;
     if ClientToScreen(hwnd, &mut p) == 0 {
         return None;
     }
@@ -2382,7 +2383,24 @@ unsafe fn tab_drop_target(
     let Some(target) = host(dest) else {
         // An owned Astra popup can cover a strip but is not a tear-off target.
         let owner = GetAncestor(hit, GA_ROOTOWNER);
-        return (!source_view.geometry.3 && host(owner).is_none()).then_some(TabDropTarget::Detach);
+        let (width, height, _, fullscreen) = source_view.geometry;
+        if fullscreen || host(owner).is_some() {
+            return None;
+        }
+        // WindowFromPoint can see a transient overlay instead of the strip.
+        // Keep the captured drag local while still inside it. An actual Astra
+        // frame above us already won the hit test, preserving window transfers.
+        if local.x < width && local.y < height && in_tab_strip(&source_view.layout, local) {
+            if caption::button(source_view.layout.frame_hit(local.x, local.y)) {
+                return None;
+            }
+            let view = src
+                .drag_motion
+                .expanded()
+                .or_else(|| src.view.borrow().clone())?;
+            return Some(TabDropTarget::Window(hwnd, view, Some(local)));
+        }
+        return Some(TabDropTarget::Detach);
     };
     if src.private != target.private || ScreenToClient(dest, &mut p) == 0 {
         return None;
