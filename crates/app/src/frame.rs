@@ -666,6 +666,7 @@ struct Press {
 
 #[derive(Clone, Copy)]
 struct TabDropMarker {
+    group_extent: i32,
     source: HWND,
     destination: HWND,
     rect: RECT,
@@ -2403,6 +2404,15 @@ unsafe fn update_tab_drop_marker(next: Option<TabDropMarker>) {
     }) {
         return;
     }
+    if let Some(prev) = old.filter(|m| {
+        m.group_extent > 0
+            && next.is_none_or(|n| n.destination != m.destination || n.group_extent == 0)
+    }) {
+        group_motion::gap(prev.destination, None);
+    }
+    if let Some(next) = next.filter(|m| m.group_extent > 0) {
+        group_motion::gap(next.destination, Some((next.rect, next.group_extent)));
+    }
     for marker in [old, next].into_iter().flatten() {
         InvalidateRect(marker.destination, &marker.rect, 0);
     }
@@ -2426,6 +2436,7 @@ unsafe fn clear_tab_drop_marker(hwnd: HWND) {
 }
 
 unsafe fn cancel_tab_drag(hwnd: HWND, state: &Host) {
+    group_motion::cancel(hwnd, state);
     state.press.set(None);
     clear_tab_drop_marker(hwnd);
     if GetCapture() == hwnd {
@@ -2487,6 +2498,7 @@ unsafe fn tab_drag_feedback(hwnd: HWND, src: &Host, view: &Snapshot, id: u64, p:
             .find(|tab| tab.id == id)
             .and_then(|tab| marker_rect(target, *p, tab.pinned))
             .map(|rect| TabDropMarker {
+                group_extent: 0,
                 source: hwnd,
                 destination: *destination,
                 rect,
@@ -2769,6 +2781,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         WM_TIMER if wp == preview::HOVER_TIMER => state.preview.show(hwnd, &state, &view),
         WM_TIMER if wp == transitions::TIMER => state.transitions.tick(hwnd, layout),
+        WM_TIMER if wp == group_motion::GAP_TIMER => state.group_motion.tick_gap(hwnd, &view),
         WM_TIMER if wp == group_motion::TIMER => state.group_motion.tick(hwnd, &view),
         WM_TIMER if wp == drag_motion::TIMER => state.drag_motion.tick(hwnd),
         WM_TIMER if wp == resize::TIMER => {
@@ -2967,7 +2980,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     || (p.x - start.x).abs() >= GetSystemMetricsForDpi(SM_CXDRAG, dpi)
                     || (p.y - start.y).abs() >= GetSystemMetricsForDpi(SM_CYDRAG, dpi) =>
                 {
-                    if GetCapture() == hwnd {
+                    // Window moves synthesize cursor updates even without a button.
+                    if GetCapture() == hwnd && wp & 1 != 0 {
                         press.dragging = true;
                         state.press.set(Some(press));
                         state.preview.cancel(hwnd);
@@ -3070,6 +3084,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
         }
         WM_CAPTURECHANGED | WM_CANCELMODE => {
+            group_motion::cancel(hwnd, &state);
             state.press.set(None);
             state.middle_press.set(None);
             clear_tab_drop_marker(hwnd);

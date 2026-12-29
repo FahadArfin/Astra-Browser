@@ -196,9 +196,147 @@ impl Layout {
     }
 }
 
+impl Layout {
+    /// Reserve room for an incoming group, keeping the address bar and window
+    /// controls fixed. Use spare space first, compress only on a crowded strip.
+    pub fn incoming_group(&self, marker: RECT, extent: i32) -> Self {
+        let mut out = self.clone();
+        let vertical = self.toolbar.left > 0;
+        let at = if vertical {
+            (marker.top + marker.bottom) / 2
+        } else {
+            (marker.left + marker.right) / 2
+        };
+        let controls = &mut out.hits[..out.chrome_count];
+        let Some(plus) = controls
+            .iter()
+            .find(|(_, a)| *a == Action::NewTab)
+            .map(|(r, _)| *r)
+        else {
+            return out;
+        };
+        let first = controls
+            .iter()
+            .filter(|(_, a)| matches!(a, Action::Select(_) | Action::ToggleGroup(_)))
+            .map(|(r, _)| axis(*r, vertical).0)
+            .min()
+            .unwrap_or(axis(plus, vertical).0);
+        let end = axis(plus, vertical).1;
+        let limit = if vertical {
+            controls
+                .iter()
+                .filter(|(r, a)| matches!(a, Action::Vertical | Action::SearchTabs) && r.top >= end)
+                .map(|(r, _)| r.top)
+                .min()
+                .unwrap_or(self.content.bottom)
+        } else {
+            self.caption_backdrop.right
+        };
+        let spare = (limit - end - 4).max(0);
+        let span = (axis(plus, vertical).0 - first).max(1);
+        let width = extent.min(spare + span / 3).max(0);
+        let squeeze = (width - spare).max(0);
+        let project = |x: i32| {
+            x - (((x - first).clamp(0, span) as i64 * squeeze as i64) / span as i64) as i32
+                + if x >= at { width } else { 0 }
+        };
+        let adjust = |r: &mut RECT| {
+            let (lo, hi) = axis(*r, vertical);
+            let a = project(lo);
+            let b = project(hi - 1) + 1;
+            if vertical {
+                r.top = a;
+                r.bottom = b;
+            } else {
+                r.left = a;
+                r.right = b;
+            }
+        };
+        for (r, action) in controls {
+            match action {
+                Action::ToggleGroup(_) | Action::Select(_) | Action::Close(_) => adjust(r),
+                Action::NewTab => shift(r, vertical, width - squeeze),
+                _ => {}
+            }
+        }
+        for run in &mut out.group_runs {
+            adjust(&mut run.chip);
+            adjust(&mut run.rail);
+        }
+        out
+    }
+
+    pub fn tween_strip(&self, from: &Self, t: f32) -> Self {
+        let mut out = self.clone();
+        for ((r, a), (old, b)) in out.hits[..out.chrome_count].iter_mut().zip(&from.hits) {
+            if a == b
+                && matches!(
+                    a,
+                    Action::NewTab | Action::ToggleGroup(_) | Action::Select(_) | Action::Close(_)
+                )
+            {
+                *r = blend(*old, *r, t);
+            }
+        }
+        for (r, old) in out.group_runs.iter_mut().zip(&from.group_runs) {
+            if r.id == old.id {
+                r.chip = blend(old.chip, r.chip, t);
+                r.rail = blend(old.rail, r.rail, t);
+            }
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn receiving_tabs_make_room_and_reverse_without_moving_the_toolbar() {
+        let w = Window {
+            active: 1,
+            tabs: (1..=3)
+                .map(|id| Tab {
+                    id,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        for vertical in [false, true] {
+            let base = layout(
+                1260,
+                820,
+                96,
+                &w,
+                &Settings {
+                    vertical,
+                    ..Default::default()
+                },
+                false,
+            );
+            let position = |l: &Layout, id| {
+                axis(
+                    l.hits
+                        .iter()
+                        .find(|(_, a)| *a == Action::Select(id))
+                        .unwrap()
+                        .0,
+                    vertical,
+                )
+                .0
+            };
+            let x = position(&base, 2);
+            let open = base.incoming_group(rect(x - 2, x - 2, x + 2, x + 2), 110);
+            let mid = open.tween_strip(&base, 0.5);
+            assert_eq!(position(&open, 1), position(&base, 1));
+            assert!(position(&mid, 2) > x && position(&mid, 2) < position(&open, 2));
+            assert_eq!(position(&base.tween_strip(&open, 1.), 2), x);
+            assert_eq!(base.address.left, mid.address.left);
+            assert_eq!(base.address.top, mid.address.top);
+        }
+    }
+
     #[test]
     fn slide_and_drag_follow_the_whole_block_on_both_axes() {
         let mut w = Window {

@@ -23,6 +23,9 @@ impl Slide {
 #[derive(Default)]
 pub(super) struct GroupMotion {
     slide: RefCell<Option<Slide>>,
+    gap: RefCell<Option<Gap>>,
+    flight: Cell<Option<Flight>>,
+    pending: Cell<bool>,
     drag: RefCell<Option<Rc<ui::Layout>>>,
 }
 
@@ -44,6 +47,10 @@ fn repaint(hwnd: HWND, view: &Snapshot) {
 
 impl GroupMotion {
     pub(super) fn change(&self, hwnd: HWND, prev: &Snapshot, next: &Snapshot) {
+        self.gap.borrow_mut().take();
+        unsafe {
+            KillTimer(hwnd, GAP_TIMER);
+        }
         let previous = self.slide.borrow_mut().take();
         if previous.is_some() {
             unsafe {
@@ -118,6 +125,9 @@ impl GroupMotion {
         if let Some(layout) = self.drag.borrow().as_ref() {
             return Some((layout.clone(), view.window.clone()));
         }
+        if let Some(gap) = self.gap.borrow().as_ref() {
+            return Some((gap.layout(), view.window.clone()));
+        }
         let slide = self.slide.borrow();
         let s = slide.as_ref()?;
         let layout = view
@@ -128,10 +138,80 @@ impl GroupMotion {
 }
 
 use super::{
-    boundary_marker, drag_preview, in_tab_strip, null_mut, queue, tab_drop_target,
-    update_tab_drop_marker, Action, ClientToScreen, Host, LoadCursorW, Msg, SetCursor,
-    TabDropMarker, TabDropTarget, IDC_NO, IDC_SIZEALL, POINT,
+    boundary_marker, in_tab_strip, null_mut, queue, tab_drop_target, update_tab_drop_marker,
+    Action, ClientToScreen, Host, LoadCursorW, Msg, SetCursor, TabDropMarker, TabDropTarget,
+    IDC_NO, IDC_SIZEALL, POINT,
 };
+
+use super::{
+    host, pixels, Cell, GetCapture, Press, ScreenToClient, SetCapture, SetWindowPos,
+    SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
+};
+pub(super) const GAP_TIMER: usize = 0xa52d;
+struct Gap {
+    from: Rc<ui::Layout>,
+    to: Rc<ui::Layout>,
+    started: Instant,
+    closing: bool,
+    animate: bool,
+}
+impl Gap {
+    fn time(&self) -> f32 {
+        if self.animate {
+            (self.started.elapsed().as_secs_f32() / 0.145).min(1.)
+        } else {
+            1.
+        }
+    }
+    fn layout(&self) -> Rc<ui::Layout> {
+        let t = self.time();
+        if t >= 1. {
+            self.to.clone()
+        } else {
+            Rc::new(self.to.tween_strip(&self.from, 1. - (1. - t).powi(3)))
+        }
+    }
+}
+pub(super) fn gap(hwnd: HWND, next: Option<(RECT, i32)>) {
+    let Some(state) = host(hwnd) else { return };
+    let Some(view) = state.view.borrow().clone() else {
+        return;
+    };
+    let g = &state.group_motion.gap;
+    let from = g
+        .borrow()
+        .as_ref()
+        .map_or_else(|| view.layout.clone(), Gap::layout);
+    let to = next.map_or_else(
+        || view.layout.clone(),
+        |(r, n)| Rc::new(view.layout.incoming_group(r, n)),
+    );
+    let animate =
+        motion::animations_enabled() && unsafe { SetTimer(hwnd, GAP_TIMER, 12, None) } != 0;
+    g.replace((animate || next.is_some()).then_some(Gap {
+        from,
+        to,
+        started: Instant::now(),
+        closing: next.is_none(),
+        animate,
+    }));
+    repaint(hwnd, &view);
+}
+impl GroupMotion {
+    pub(super) fn tick_gap(&self, hwnd: HWND, view: &Snapshot) {
+        let mut gap = self.gap.borrow_mut();
+        if gap.as_ref().is_none_or(|g| g.time() >= 1.) {
+            unsafe {
+                KillTimer(hwnd, GAP_TIMER);
+            }
+            if gap.as_ref().is_some_and(|g| g.closing) {
+                gap.take();
+            }
+        }
+        drop(gap);
+        repaint(hwnd, view);
+    }
+}
 
 /// Resolve a label or any of its members to the outside edge of the entire group.
 /// Include hidden members in the model index, but only drawn controls in the marker.
@@ -212,6 +292,83 @@ fn destination(view: &Snapshot, p: POINT, pinned: bool) -> (usize, Option<RECT>)
     })
 }
 
+#[derive(Clone, Copy)]
+struct Flight {
+    origin: (u64, usize, u64),
+    gid: u64,
+    placement: super::WINDOWPLACEMENT,
+}
+impl super::Frame {
+    pub(crate) fn group_capture(&self, gid: u64) -> bool {
+        self.host.group_motion.pending.set(false);
+        (unsafe { GetCapture() == self.hwnd })
+            && self
+                .host
+                .press
+                .get()
+                .is_some_and(|p| p.dragging && p.action == Action::ToggleGroup(gid))
+    }
+    pub(crate) fn begin_group_drag(&self, gid: u64, origin: (u64, usize, u64), x: i32, y: i32) {
+        unsafe {
+            let mut placement = super::WINDOWPLACEMENT {
+                length: std::mem::size_of::<super::WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            super::GetWindowPlacement(self.hwnd, &mut placement);
+            if super::IsZoomed(self.hwnd) != 0 {
+                super::ShowWindow(self.hwnd, super::SW_RESTORE);
+            }
+            SetCapture(self.hwnd);
+            if GetCapture() != self.hwnd {
+                return;
+            }
+            self.host.press.set(Some(Press {
+                action: Action::ToggleGroup(gid),
+                start: POINT { x: 0, y: 0 },
+                dragging: true,
+            }));
+            self.host.group_motion.flight.set(Some(Flight {
+                origin,
+                gid,
+                placement,
+            }));
+            follow(self.hwnd, POINT { x, y });
+        }
+    }
+}
+unsafe fn follow(hwnd: HWND, screen: POINT) {
+    // Leave the cursor above the moving frame so WindowFromPoint sees the strip beneath.
+    let dpi = super::GetDpiForWindow(hwnd);
+    let x = screen.x - pixels(34, dpi);
+    let y = screen.y + pixels(12, dpi);
+    let mut r = RECT::default();
+    if super::GetWindowRect(hwnd, &mut r) != 0 && (r.left != x || r.top != y) {
+        SetWindowPos(
+            hwnd,
+            null_mut(),
+            x,
+            y,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER,
+        );
+    }
+}
+pub(super) unsafe fn cancel(hwnd: HWND, state: &Host) {
+    state.group_motion.pending.set(false);
+    if let Some(f) = state.group_motion.flight.take() {
+        let (to, index, active) = f.origin;
+        let wid = state.view.borrow().as_ref().map(|v| v.window.id);
+        if let Some(wid) = wid {
+            if wid == to {
+                super::SetWindowPlacement(hwnd, &f.placement);
+            } else {
+                queue(Msg::CancelGroup(wid, f.gid, to, index, active));
+            }
+        }
+    }
+}
+
 pub(super) unsafe fn drag(
     hwnd: HWND,
     state: &Host,
@@ -221,13 +378,58 @@ pub(super) unsafe fn drag(
     p: POINT,
     release: bool,
 ) {
-    let target = tab_drop_target(hwnd, state, view, None, p);
     let wid = view.window.id;
+    let mut screen = p;
+    if ClientToScreen(hwnd, &mut screen) == 0 {
+        return;
+    }
+    let flying = state.group_motion.flight.get().is_some();
+    let mut point = p;
+    if flying {
+        follow(hwnd, screen);
+        point = screen;
+        if ScreenToClient(hwnd, &mut point) == 0 {
+            return;
+        }
+    }
+    let target = tab_drop_target(hwnd, state, view, None, point);
     let mut marker = None;
     let mut preview = None;
     let mut allowed = true;
-    if !matches!(target, Some(TabDropTarget::Detach)) {
-        drag_preview::hide(hwnd);
+    if flying && release {
+        state.group_motion.flight.take();
+    }
+    if flying && !matches!(&target, Some(TabDropTarget::Window(dest, _, Some(_))) if *dest != hwnd)
+    {
+        update_tab_drop_marker(None);
+        if release {
+            if let Some(work) = super::monitor_info(super::MonitorFromPoint(
+                screen,
+                super::MONITOR_DEFAULTTONEAREST,
+            )) {
+                let mut r = RECT::default();
+                if super::GetWindowRect(hwnd, &mut r) != 0 {
+                    let [x, y, _, _] = super::fit(
+                        [r.left, r.top, r.right - r.left, r.bottom - r.top],
+                        work.rcWork,
+                        super::GetDpiForWindow(hwnd),
+                        false,
+                    );
+                    SetWindowPos(
+                        hwnd,
+                        null_mut(),
+                        x,
+                        y,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+                    );
+                }
+            }
+        } else {
+            SetCursor(LoadCursorW(null_mut(), IDC_SIZEALL));
+        }
+        return;
     }
     match target {
         Some(TabDropTarget::Window(dest, _, Some(_))) if dest == hwnd => {
@@ -256,7 +458,29 @@ pub(super) unsafe fn drag(
             if release {
                 queue(Msg::TransferGroup(wid, gid, target.window.id, index));
             } else {
+                let count = view
+                    .tab_order
+                    .iter()
+                    .filter(|t| t.group == Some(gid))
+                    .count();
+                let collapsed = view
+                    .window
+                    .groups
+                    .iter()
+                    .any(|g| g.id == gid && g.collapsed);
+                let extent = if target.settings.vertical {
+                    if collapsed {
+                        26
+                    } else {
+                        26 + 38 * count.min(4) as i32
+                    }
+                } else if collapsed {
+                    84
+                } else {
+                    76 + (if target.settings.compact { 202 } else { 236 }) * count.min(3) as i32
+                };
                 marker = bounds.map(|rect| TabDropMarker {
+                    group_extent: pixels(extent, target.geometry.2),
                     source: hwnd,
                     destination: dest,
                     rect,
@@ -264,30 +488,8 @@ pub(super) unsafe fn drag(
             }
         }
         Some(TabDropTarget::Detach) => {
-            let mut screen = p;
-            if ClientToScreen(hwnd, &mut screen) != 0 {
-                if release {
-                    queue(Msg::TearGroup(wid, gid, screen.x, screen.y));
-                } else if let Some(group) = view.window.groups.iter().find(|g| g.id == gid) {
-                    let count = view
-                        .tab_order
-                        .iter()
-                        .filter(|t| t.group == Some(gid))
-                        .count();
-                    let title = format!(
-                        "{} · {count} {}",
-                        group.name,
-                        if count == 1 { "tab" } else { "tabs" }
-                    );
-                    drag_preview::show(
-                        hwnd,
-                        screen,
-                        view.geometry.2,
-                        &title,
-                        gid,
-                        ui::theme::Theme::for_window(hwnd).dark,
-                    );
-                }
+            if release || !state.group_motion.pending.replace(true) {
+                queue(Msg::TearGroup(wid, gid, screen.x, screen.y, !release));
             }
         }
         _ => allowed = false,

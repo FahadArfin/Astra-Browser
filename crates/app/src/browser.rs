@@ -1647,39 +1647,76 @@ impl App {
                     queue(Msg::Act(wid, Action::EditGroup(group)));
                 }
             }
-            Msg::TearGroup(wid, gid, x, y) => {
+            Msg::CancelGroup(wid, gid, to, index, active) => {
+                let session = &mut self.state.session;
+                if let Some(target) = session.window(to) {
+                    let at = index.min(target.tabs.len());
+                    if session.transfer_group(wid, gid, to, at) {
+                        if session.window_for_tab(active) == Some(to)
+                            && session.window(to).is_some_and(|w| w.active != active)
+                        {
+                            session.select(active);
+                        }
+                        self.dirty = true;
+                        self.sync()?;
+                        if let Some(frame) = self.frames.get(&to) {
+                            unsafe {
+                                SetForegroundWindow(frame.hwnd);
+                            }
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+            Msg::TearGroup(wid, gid, x, y, live) => {
                 let Some(src) = self.frames.get(&wid).filter(|f| !f.fullscreen) else {
                     return Ok(());
                 };
+                if live && !src.group_capture(gid) {
+                    return Ok(());
+                }
                 let Some(window) = self.state.session.window(wid) else {
                     return Ok(());
                 };
-                if !window
-                    .group_tabs(gid)
-                    .any(|t| t.workspace == window.workspace)
-                {
+                let Some(index) = window
+                    .tabs
+                    .iter()
+                    .position(|t| t.group == Some(gid) && t.workspace == window.workspace)
+                else {
                     return Ok(());
-                }
+                };
+                let active = window.active;
                 let placement = src.tear_off_bounds(x, y);
-                if window.tabs.iter().all(|t| t.group == Some(gid)) {
-                    if let Some(bounds) = placement {
-                        src.move_to_drop(bounds);
-                        self.dirty = true;
+                let dest = if window.tabs.iter().all(|t| t.group == Some(gid)) {
+                    if !live {
+                        if let Some(bounds) = placement {
+                            src.move_to_drop(bounds);
+                            self.dirty = true;
+                        }
                     }
-                } else if let Some(dest) = self.state.session.move_group_to_new_window(wid, gid) {
+                    wid
+                } else {
+                    let Some(dest) = self.state.session.move_group_to_new_window(wid, gid) else {
+                        return Ok(());
+                    };
                     if let Some(w) = self.state.session.window_mut(dest) {
                         w.bounds = placement;
                     }
                     self.dirty = true;
                     self.sync()?;
-                    if let Some(frame) = self.frames.get(&dest) {
-                        unsafe {
-                            SetForegroundWindow(frame.hwnd);
-                        }
+                    dest
+                };
+                if let Some(frame) = self.frames.get(&dest) {
+                    unsafe {
+                        SetForegroundWindow(frame.hwnd);
                     }
-                    self.focus_view(dest);
-                    return Ok(());
+                    if live {
+                        frame.begin_group_drag(gid, (wid, index, active), x, y);
+                    } else {
+                        self.focus_view(dest);
+                    }
                 }
+                return Ok(());
             }
             Msg::TransferGroup(wid, gid, to, index) => {
                 if !self.frames.contains_key(&wid)
