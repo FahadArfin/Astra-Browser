@@ -276,6 +276,10 @@ impl Layout {
     pub fn tween_strip(&self, from: &Self, t: f32) -> Self {
         let mut out = self.clone();
         for (i, (r, a)) in out.hits[..out.chrome_count].iter_mut().enumerate() {
+            // The raised block already follows the pointer at full speed.
+            if out.raised_group.is_some_and(|(_, count, _)| i < count) {
+                continue;
+            }
             // Docking inserts new controls. Match existing tabs by identity across the shift.
             let previous = from
                 .hits
@@ -293,6 +297,9 @@ impl Layout {
         // A whole group entering or leaving changes every subsequent
         // index. Keep each rail attached to its own animated label.
         for r in &mut out.group_runs {
+            if out.raised_group.is_some_and(|(gid, _, _)| gid == r.id) {
+                continue;
+            }
             if let Some(old) = from.group_runs.iter().find(|old| old.id == r.id) {
                 r.chip = blend(old.chip, r.chip, t);
                 r.rail = blend(old.rail, r.rail, t);
@@ -388,8 +395,14 @@ mod tests {
             let chip = Action::ToggleGroup(9);
             let dx = start(&preview, chip) - start(&open, chip);
             assert!(dx > 0);
+            let sliding = preview.tween_strip(&open, 0.5);
+            let peer = Action::Select(3);
+            assert!(start(&preview, peer) < start(&sliding, peer));
+            assert!(start(&sliding, peer) < start(&open, peer));
+            assert_eq!(start(&sliding, chip), start(&preview, chip));
             for a in [Action::Select(1), Action::Select(2), Action::Close(1)] {
                 assert_eq!(start(&preview, a) - start(&open, a), dx);
+                assert_eq!(start(&sliding, a), start(&preview, a));
             }
             w.groups[0].collapsed = true;
             let closed = layout(1250, 820, 96, &w, &settings, false);

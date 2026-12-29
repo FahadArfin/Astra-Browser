@@ -87,7 +87,12 @@ pub(super) struct GroupMotion {
     flight: Cell<Option<Flight>>,
     pending: Cell<bool>,
     docked: Cell<Option<Payload>>,
-    drag: RefCell<Option<Rc<ui::Layout>>>,
+    drag: RefCell<Option<GroupPreview>>,
+}
+
+struct GroupPreview {
+    layout: Rc<ui::Layout>,
+    anchor: Option<(Action, bool)>,
 }
 
 pub(super) fn repaint(hwnd: HWND, view: &Snapshot) {
@@ -108,15 +113,21 @@ pub(super) fn repaint(hwnd: HWND, view: &Snapshot) {
 
 impl GroupMotion {
     fn settle_strip(&self, hwnd: HWND, from: Rc<ui::Layout>, view: &Snapshot) {
+        self.animate_to(hwnd, from, view.layout.clone());
+        repaint(hwnd, view);
+    }
+
+    fn animate_to(&self, hwnd: HWND, from: Rc<ui::Layout>, to: Rc<ui::Layout>) {
         if motion::animations_enabled() && unsafe { SetTimer(hwnd, GAP_TIMER, 12, None) } != 0 {
             self.gap.replace(Some(Gap {
                 from,
-                to: view.layout.clone(),
+                to,
                 started: Instant::now(),
                 closing: true,
                 animate: true,
             }));
-            repaint(hwnd, view);
+        } else {
+            self.gap.take();
         }
     }
 
@@ -144,6 +155,20 @@ impl GroupMotion {
             || next.geometry.3
             || prev.settings.vertical != next.settings.vertical
         {
+            return;
+        }
+        // A release can arrive mid-slide. Finish from the painted positions
+        // when the model commits the new order.
+        if let Some(gap) = prior_gap.as_ref().filter(|gap| {
+            gap.closing
+                && prev.tab_order.len() == next.tab_order.len()
+                && prev
+                    .tab_order
+                    .iter()
+                    .zip(next.tab_order.iter())
+                    .any(|(a, b)| a.id != b.id)
+        }) {
+            self.settle_strip(hwnd, gap.layout(), next);
             return;
         }
         if prev.window.groups.iter().any(|g| {
@@ -224,13 +249,31 @@ impl GroupMotion {
         }
         repaint(hwnd, view);
     }
-    pub(super) fn preview(&self, hwnd: HWND, view: &Snapshot, layout: Option<ui::Layout>) {
-        self.drag.replace(layout.map(Rc::new));
+    fn preview(&self, hwnd: HWND, view: &Snapshot, next: Option<GroupPreview>) {
+        let Some(next) = next else {
+            self.clear_drag(hwnd, view);
+            return;
+        };
+        let previous = self.drag.take();
+        // Only crossing a slot starts a new slide. Pointer motion inside
+        // the same slot updates the raised block without resetting the clock.
+        if previous.as_ref().and_then(|p| p.anchor) != next.anchor {
+            let from = self.gap.borrow().as_ref().map_or_else(
+                || previous.map_or_else(|| view.layout.clone(), |p| p.layout),
+                Gap::layout,
+            );
+            self.animate_to(hwnd, from, next.layout.clone());
+        } else if let Some(gap) = self.gap.borrow_mut().as_mut() {
+            gap.to = next.layout.clone();
+        }
+        self.drag.replace(Some(next));
         repaint(hwnd, view);
     }
+
     pub(super) fn clear_drag(&self, hwnd: HWND, view: &Snapshot) {
-        if self.drag.borrow_mut().take().is_some() {
-            repaint(hwnd, view);
+        if let Some(held) = self.drag.take() {
+            let from = self.gap.borrow().as_ref().map_or(held.layout, Gap::layout);
+            self.settle_strip(hwnd, from, view);
         }
     }
     pub(super) fn frame(
@@ -238,11 +281,11 @@ impl GroupMotion {
         view: &Snapshot,
         held: Option<u64>,
     ) -> Option<(Rc<ui::Layout>, Rc<Window>)> {
-        if let Some(layout) = self.drag.borrow().as_ref() {
-            return Some((layout.clone(), view.window.clone()));
-        }
         if let Some(gap) = self.gap.borrow().as_ref() {
             return Some((gap.layout(), view.window.clone()));
+        }
+        if let Some(held) = self.drag.borrow().as_ref() {
+            return Some((held.layout.clone(), view.window.clone()));
         }
         let slide = self.slide.borrow();
         let s = slide.as_ref()?;
@@ -526,12 +569,41 @@ impl super::Frame {
         }
         let motion = &self.host.group_motion;
         motion.docked.set(Some(payload));
+        // The snap point can be well outside the inserted label, especially
+        // at the end of a sparse strip. Rebase the grip in receiver coordinates.
+        let mut start = at;
+        motion.settle_strip(self.hwnd, old, &view);
+        if let Payload::Group(gid, _) = payload {
+            if let Some((chip, _)) = view
+                .layout
+                .hits
+                .iter()
+                .find(|(_, a)| *a == payload.action())
+            {
+                let delta = if view.settings.vertical {
+                    start.y = (chip.top + chip.bottom) / 2;
+                    at.y - start.y
+                } else {
+                    start.x = (chip.left + chip.right) / 2;
+                    at.x - start.x
+                };
+                if let Some((layout, anchor)) = view.layout.group_drag(&view.window, gid, delta) {
+                    motion.preview(
+                        self.hwnd,
+                        &view,
+                        Some(GroupPreview {
+                            layout: Rc::new(layout),
+                            anchor,
+                        }),
+                    );
+                }
+            }
+        }
         self.host.press.set(Some(Press {
             action: payload.action(),
-            start: at,
+            start,
             dragging: true,
         }));
-        motion.settle_strip(self.hwnd, old, &view);
         if let Payload::Tab(id, _) = payload {
             self.host
                 .drag_motion
@@ -839,7 +911,10 @@ pub(super) unsafe fn drag(
                         queue(Msg::MoveGroup(wid, gid, a, after));
                     }
                 } else {
-                    preview = Some(layout);
+                    preview = Some(GroupPreview {
+                        layout: Rc::new(layout),
+                        anchor,
+                    });
                 }
             }
         }
