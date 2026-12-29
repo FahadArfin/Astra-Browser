@@ -26,6 +26,7 @@ pub(super) struct GroupMotion {
     gap: RefCell<Option<Gap>>,
     flight: Cell<Option<Flight>>,
     pending: Cell<bool>,
+    docked: Cell<Option<(u64, TabOrigin)>>,
     drag: RefCell<Option<Rc<ui::Layout>>>,
 }
 
@@ -294,6 +295,8 @@ pub(super) fn destination(view: &Snapshot, p: POINT, pinned: bool) -> (usize, Op
 
 #[derive(Clone, Copy)]
 pub(crate) struct TabOrigin {
+    pub solo: bool,
+    pub bounds: Option<[i32; 4]>,
     pub window: u64,
     pub index: usize,
     pub active: u64,
@@ -329,6 +332,66 @@ impl super::Frame {
                 .get()
                 .is_some_and(|p| p.dragging && p.action == action)
     }
+    pub(crate) fn take_drag_origin(&self) -> Option<TabOrigin> {
+        let motion = &self.host.group_motion;
+        if let Some(Flight {
+            payload: Payload::Tab(_, origin),
+            ..
+        }) = motion.flight.take()
+        {
+            return Some(origin);
+        }
+        motion.docked.take().map(|(_, origin)| origin)
+    }
+
+    pub(crate) fn snap_tab(&self, id: u64, origin: TabOrigin, at: (i32, i32), old: Rc<ui::Layout>) {
+        let mut at = POINT { x: at.0, y: at.1 };
+        let Some(view) = self.host.view.borrow().clone() else {
+            return;
+        };
+        unsafe {
+            if ScreenToClient(self.hwnd, &mut at) == 0 || GetCapture() != self.hwnd {
+                return;
+            }
+        }
+        let motion = &self.host.group_motion;
+        motion.docked.set(Some((id, origin)));
+        self.host.press.set(Some(Press {
+            action: Action::Select(id),
+            start: at,
+            dragging: true,
+        }));
+        if motion::animations_enabled() && unsafe { SetTimer(self.hwnd, GAP_TIMER, 12, None) } != 0
+        {
+            motion.gap.replace(Some(Gap {
+                from: old,
+                to: view.layout.clone(),
+                started: Instant::now(),
+                closing: true,
+                animate: true,
+            }));
+        }
+        self.host.drag_motion.update(
+            self.hwnd,
+            &view,
+            id,
+            at,
+            at,
+            super::insertion_index(&view, id, at),
+        );
+        repaint(self.hwnd, &view);
+    }
+
+    pub(crate) fn drag_layout(&self) -> Option<Rc<ui::Layout>> {
+        Some(self.host.view.borrow().as_ref()?.layout.clone())
+    }
+
+    pub(crate) fn capture_tab(&self) {
+        unsafe {
+            SetCapture(self.hwnd);
+        }
+    }
+
     pub(crate) fn begin_live_drag(&self, payload: Payload, x: i32, y: i32) {
         unsafe {
             let mut placement = super::WINDOWPLACEMENT {
@@ -391,6 +454,11 @@ unsafe fn hide_origin_hint(wid: u64) {
 }
 pub(super) unsafe fn cancel(hwnd: HWND, state: &Host) {
     state.group_motion.pending.set(false);
+    if let Some((id, origin)) = state.group_motion.docked.take() {
+        if let Some(view) = state.view.borrow().as_ref() {
+            queue(Msg::ReturnTab(view.window.id, id, origin, None));
+        }
+    }
     if let Some(f) = state.group_motion.flight.take() {
         let wid = state.view.borrow().as_ref().map(|v| v.window.id);
         if let Some(wid) = wid {
@@ -434,6 +502,9 @@ pub(super) fn tab_extent(target: &Snapshot, pinned: bool) -> i32 {
     )
 }
 impl GroupMotion {
+    pub(super) fn commit_snap(&self) {
+        self.docked.set(None);
+    }
     pub(super) fn flying(&self) -> bool {
         self.flight.get().is_some()
     }
@@ -549,6 +620,16 @@ pub(super) unsafe fn drag(
             if release {
                 queue(Msg::Drag(wid, id, target.window.id, index));
             } else {
+                if state.group_motion.request() {
+                    queue(Msg::SnapTab(
+                        wid,
+                        id,
+                        target.window.id,
+                        index,
+                        screen.x,
+                        screen.y,
+                    ));
+                }
                 update_tab_drop_marker(bounds.map(|rect| TabDropMarker {
                     source: hwnd,
                     destination: dest,

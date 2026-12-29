@@ -1073,8 +1073,23 @@ class TabsLive(TabFlows):
 
         x, y, width, height = self.tab_rect(2)
         before_tab = (x + width // 5, y + height // 2)
-        end = self.start_drag(detached, 3, before_tab, self.frame)
-        self.browser.post(detached, WM_LBUTTONUP, 0, end)
+        self.start_drag(detached, 3, before_tab, self.frame)
+        self.wait("capture to transfer before mouse-up",
+                  lambda: self.browser.frames() == [self.frame] and self.drag_capture(self.frame))
+        self.active(3)
+        x, y, width, height = self.tab_rect(2)
+        across = self.drag_coordinates(self.frame, (x + width * 3 // 4, y + height // 2))
+        self.browser.post(self.frame, WM_MOUSEMOVE, MK_LBUTTON, across)
+        time.sleep(0.16)
+        require(self.drag_capture(self.frame), "Snap lost the drag during continued reordering")
+        self.browser.post(self.frame, WM_LBUTTONUP, 0, across)
+        idx = remaining.index((0, anchor)) + 1
+        crossed = [*remaining[:idx], (0, moved), *remaining[idx:]]
+        self.wait("the snapped tab to pass its neighbor without another click", lambda: committed() == crossed)
+        self.passed("Snap and continue dragging", {"tab_id": moved, "order": [tab for _, tab in crossed]})
+        x, y, width, height = self.tab_rect(2)
+        end = self.start_drag(self.frame, 3, (x + width // 5, y + height // 2), self.frame)
+        self.browser.post(self.frame, WM_LBUTTONUP, 0, end)
         self.active(3)
         self.wait("the empty drag source to close", lambda: self.browser.frames() == [self.frame])
         index = remaining.index((0, anchor))
@@ -1126,12 +1141,14 @@ class TabsLive(TabFlows):
         def similarity(expected, actual):
             return len(expected & actual) / len(expected | actual)
 
+        time.sleep(0.2)
         still = capture()
         source_ink, neighbor_ink = ink(still, source_x), ink(still, peer_x)
         require(len(source_ink) >= 25 and len(neighbor_ink) >= 25, "The captured tabs had no usable title pixels")
-        accent = pixel(still, source_x + px(12), y + px(2))
         middle = y + source[3] // 2
-        require(accent != pixel(still, source_x + px(1), middle), "The static tab already had a lifted edge")
+        def edges(image, left):
+            return [pixel(image, col, middle) for col in (left + px(1), left + source[2] - px(2))]
+        normal = edges(still, source_x)
         still.save(self.args.out / "tab-motion-before.png")
 
         first = (neighbor[0] + neighbor[2] // 4, after_tab[1])
@@ -1141,13 +1158,16 @@ class TabsLive(TabFlows):
 
         def moving(point, *, slide=False):
             image = capture()
-            # The last tab slot stops the lifted tab before it covers New tab.
-            target = min(peer_x, point[0] - origin_x - source[2] // 2)
-            dragged_title = similarity(source_ink, ink(image, target))
-            edge = [pixel(image, col, middle) for col in (target + px(1), target + source[2] - px(2))]
+            # The new-tab button slides aside when the strip has spare room.
+            pointer_x = point[0] - origin_x - source[2] // 2
+            target = min(peer_x, pointer_x)
+            # Accessibility bounds include rounded edges. Allow for DPI pixel rounding.
+            dragged_title, target = max((similarity(source_ink, ink(image, col)), col)
+                                        for col in range(target - px(2), pointer_x + px(2) + 1))
+            edge = edges(image, target)
             peer_title = similarity(neighbor_ink, ink(image, source_x)) if slide else None
-            observed.update(target=target, dragged_title=dragged_title, edge=edge, accent=accent, peer_title=peer_title)
-            return image if dragged_title >= 0.8 and all(color == accent for color in edge) and (
+            observed.update(target=target, dragged_title=dragged_title, edge=edge, normal=normal, peer_title=peer_title)
+            return image if dragged_title >= 0.8 and edge == normal and (
                 peer_title is None or peer_title >= 0.8) else None
 
         try:
@@ -1169,9 +1189,9 @@ class TabsLive(TabFlows):
             image = capture()
             return image if (similarity(source_ink, ink(image, source_x)) >= 0.8
                              and similarity(neighbor_ink, ink(image, peer_x)) >= 0.8
-                             and pixel(image, source_x + px(1), middle) != accent) else None
+                             and edges(image, source_x) == normal) else None
 
-        self.wait("the strip title positions and inactive edge to return after Escape", restored).save(
+        self.wait("the strip title positions and normal edges to return after Escape", restored).save(
             self.args.out / "tab-motion-cancelled.png")
         require(self.browser.frames() == [frame] and [(owner, tab["id"]) for owner, tab in self.rows(4)] == expected_order,
                 "A cancelled in-strip drag moved tabs in the session")

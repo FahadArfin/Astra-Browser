@@ -2476,14 +2476,24 @@ unsafe fn tab_drag_feedback(hwnd: HWND, src: &Host, view: &Snapshot, id: u64, p:
     let marker = match &target {
         Some(TabDropTarget::Window(destination, target, Some(p))) if *destination != hwnd => {
             let pinned = view.tab_order.iter().any(|t| t.id == id && t.pinned);
-            group_motion::destination(target, *p, pinned)
-                .1
-                .map(|rect| TabDropMarker {
-                    group_extent: group_motion::tab_extent(target, pinned),
-                    source: hwnd,
-                    destination: *destination,
-                    rect,
-                })
+            let (index, bounds) = group_motion::destination(target, *p, pinned);
+            let mut screen = *p;
+            if ClientToScreen(*destination, &mut screen) != 0 && src.group_motion.request() {
+                queue(Msg::SnapTab(
+                    view.window.id,
+                    id,
+                    target.window.id,
+                    index,
+                    screen.x,
+                    screen.y,
+                ));
+            }
+            bounds.map(|rect| TabDropMarker {
+                group_extent: group_motion::tab_extent(target, pinned),
+                source: hwnd,
+                destination: *destination,
+                rect,
+            })
         }
         _ => None,
     };
@@ -3057,6 +3067,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             let Some(press) = state.press.take() else {
                 return 0;
             };
+            state.group_motion.commit_snap();
             let live = state.group_motion.flying();
             if press.dragging
                 && GetCapture() == hwnd

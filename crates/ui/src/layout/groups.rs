@@ -268,13 +268,18 @@ impl Layout {
 
     pub fn tween_strip(&self, from: &Self, t: f32) -> Self {
         let mut out = self.clone();
-        for ((r, a), (old, b)) in out.hits[..out.chrome_count].iter_mut().zip(&from.hits) {
-            if a == b
-                && matches!(
-                    a,
-                    Action::NewTab | Action::ToggleGroup(_) | Action::Select(_) | Action::Close(_)
-                )
-            {
+        for (i, (r, a)) in out.hits[..out.chrome_count].iter_mut().enumerate() {
+            // Docking inserts new controls. Match existing tabs by identity across the shift.
+            let previous = from
+                .hits
+                .get(i)
+                .filter(|(_, b)| a == b)
+                .or_else(|| from.hits[..from.chrome_count].iter().find(|(_, b)| a == b));
+            let Some((old, _)) = previous else { continue };
+            if matches!(
+                a,
+                Action::NewTab | Action::ToggleGroup(_) | Action::Select(_) | Action::Close(_)
+            ) {
                 *r = blend(*old, *r, t);
             }
         }

@@ -1571,9 +1571,64 @@ impl App {
                 }
                 self.dirty = true;
             }
-            Msg::ReturnTab(wid, id, origin, split_side) => {
+            Msg::SnapTab(wid, id, to, index, x, y) => {
+                let Some(src) = self.frames.get(&wid) else {
+                    return Ok(());
+                };
+                if !src.owns_drag(Action::Select(id)) || wid == to {
+                    return Ok(());
+                }
+                let Some(dest) = self.frames.get(&to).filter(|f| !f.fullscreen) else {
+                    return Ok(());
+                };
+                let Some(old) = dest.drag_layout() else {
+                    return Ok(());
+                };
+                let Some(w) = self.state.session.window(wid) else {
+                    return Ok(());
+                };
+                let Some(slot) = w.tabs.iter().position(|t| t.id == id) else {
+                    return Ok(());
+                };
+                // Disarm the old frame before SetCapture synchronously sends WM_CAPTURECHANGED.
+                let origin = src.take_drag_origin().unwrap_or_else(|| frame::TabOrigin {
+                    solo: w.tabs.len() == 1,
+                    bounds: src.bounds().or(w.bounds),
+                    window: wid,
+                    index: slot,
+                    active: w.active,
+                    group: w.tabs[slot].group,
+                    split: w.split,
+                    pair: w.streaming_pair,
+                });
+                dest.capture_tab();
+                self.state.session.move_tab(id, to, index);
+                self.state.session.select(id);
+                self.dirty = true;
+                self.sync()?;
+                if let Some(frame) = self.frames.get(&to) {
+                    unsafe {
+                        SetForegroundWindow(frame.hwnd);
+                    }
+                    frame.snap_tab(id, origin, (x, y), old);
+                }
+                return Ok(());
+            }
+            Msg::ReturnTab(wid, id, mut origin, split_side) => {
                 let s = &mut self.state.session;
-                if s.window_for_tab(id) != Some(wid) || s.window(origin.window).is_none() {
+                if s.window_for_tab(id) != Some(wid) {
+                    return Ok(());
+                }
+                if origin.solo && s.window(origin.window).is_none() {
+                    let Some(restored) = s.detach(id) else {
+                        return Ok(());
+                    };
+                    origin.window = restored;
+                    if let Some(w) = s.window_mut(restored) {
+                        w.bounds = origin.bounds;
+                    }
+                }
+                if s.window(origin.window).is_none() {
                     return Ok(());
                 }
                 s.move_tab(id, origin.window, origin.index);
@@ -1621,14 +1676,16 @@ impl App {
                 let Some(index) = w.tabs.iter().position(|t| t.id == id) else {
                     return Ok(());
                 };
-                let origin = frame::TabOrigin {
+                let origin = src.take_drag_origin().unwrap_or_else(|| frame::TabOrigin {
+                    solo: w.tabs.len() == 1,
+                    bounds: src.bounds().or(w.bounds),
                     window: wid,
                     index,
                     active: w.active,
                     group: w.tabs[index].group,
                     split: w.split,
                     pair: w.streaming_pair,
-                };
+                });
                 let placement = src.tear_off_bounds(x, y);
                 let dest = if w.tabs.len() == 1 {
                     if !live {

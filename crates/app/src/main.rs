@@ -233,6 +233,7 @@ enum Msg {
     CancelGroup(u64, u64, u64, usize, u64),
     Drag(u64, u64, u64, usize),
     TearOff(u64, u64, i32, i32, bool),
+    SnapTab(u64, u64, u64, usize, i32, i32),
     ReturnTab(u64, u64, frame::TabOrigin, Option<bool>),
     SettingsApply(u64, u64, Box<model::Settings>, Option<Action>),
     SplitDrop {
