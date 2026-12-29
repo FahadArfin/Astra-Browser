@@ -40,6 +40,10 @@ fn blend(a: u32, b: u32, percent: u32) -> u32 {
     channel(16) | channel(8) | channel(0)
 }
 
+fn tab_ease(t: u32) -> u32 {
+    (t * t * (300 - 2 * t) + 5000) / 10000
+}
+
 fn luminance(color: u32) -> f64 {
     let channel = |shift: u32| {
         let srgb = f64::from((color >> shift) & 255) / 255.0;
@@ -346,6 +350,8 @@ fn dormancy_label_left(title_left: i32, right: i32, dpi: u32) -> Option<i32> {
 }
 
 struct ChromeState<'a> {
+    grouping: Option<(u64, u64, u32)>,
+    selection: Option<(u64, u32)>,
     active_left: Option<i32>,
     window: &'a Window,
     site_muted_tabs: &'a HashSet<u64>,
@@ -1139,8 +1145,18 @@ impl<'a> Canvas<'a> {
         hot: u32,
         style: TabStyle,
         horizontal: bool,
+        selection: Option<(u64, u32)>,
     ) -> u32 {
         let p = self.colors;
+        if let Some((old, t)) = selection {
+            if id == old || id == w.active {
+                return blend(
+                    blend(p.tray, p.hover, hot),
+                    p.surface,
+                    if id == old { 100 - t } else { t },
+                );
+            }
+        }
         if horizontal && style == TabStyle::Static && id == w.active && !p.high {
             return p.surface;
         }
@@ -1217,7 +1233,12 @@ impl<'a> Canvas<'a> {
         let lifted = style == TabStyle::Lifted;
         let hot_level =
             (hover_level(Action::Select(tab.id)) + hover_level(Action::Close(tab.id))).min(100);
-        let bg = self.tab_background(tab.id, w, hot_level, style, horizontal);
+        let hot_level = if horizontal && !p.high {
+            tab_ease(hot_level)
+        } else {
+            hot_level
+        };
+        let bg = self.tab_background(tab.id, w, hot_level, style, horizontal, state.selection);
         let highlighted = p.high && (active || lifted || hot_level != 0);
         let fg = if highlighted {
             p.hover_text
@@ -1232,7 +1253,16 @@ impl<'a> Canvas<'a> {
                 hot_level,
             )
         };
-        if horizontal && active && style == TabStyle::Static {
+        if let Some((_, _, edge)) = state
+            .grouping
+            .filter(|&(a, b, _)| tab.id == a || tab.id == b)
+        {
+            self.rounded(r, 8, edge);
+            self.rounded(inset(r, d(2), d(2)), 6, bg);
+        } else if horizontal
+            && (active || state.selection.is_some_and(|(old, _)| old == tab.id))
+            && style == TabStyle::Static
+        {
             self.foreground_tab(
                 rect(
                     r.left,
@@ -1691,7 +1721,12 @@ impl<'a> Canvas<'a> {
                 {
                     return;
                 }
-                let base = self.tab_background(id, w, hot, style, horizontal);
+                let hot = if horizontal && !self.colors.high {
+                    tab_ease(hot)
+                } else {
+                    hot
+                };
+                let base = self.tab_background(id, w, hot, style, horizontal, state.selection);
                 self.button(r, action, base, state, 0);
             }
             _ => {}
@@ -1721,6 +1756,13 @@ impl<'a> Canvas<'a> {
                     a.bottom.max(b.bottom),
                 )
             });
+        let strip = strip.map(|mut r| {
+            if horizontal {
+                r.right += motion.plus_shift;
+                r.bottom = l.toolbar.top;
+            }
+            r
+        });
         let Some(strip) = strip.filter(|&r| visible(r)) else {
             paint_groups();
             return true;
@@ -1863,8 +1905,19 @@ impl<'a> Canvas<'a> {
             .is_some_and(|motion| self.moving_tabs(l, state, motion, &visible, &paint_groups));
         // Hit precedence is the reverse of draw order.
         for &(r, a) in l.hits[..l.chrome_count].iter().rev() {
+            let mut r = r;
+            if moving && a == Action::NewTab {
+                let shift = tab_motion.map_or(0, |m| m.plus_shift);
+                r.left += shift;
+                r.right += shift;
+            }
             // Partial repaints can touch just the curved foot outside the hit box.
-            let paint_bounds = if bar.left == 0 && a == Action::Select(w.active) {
+            let paint_bounds = if bar.left == 0
+                && (a == Action::Select(w.active)
+                    || state
+                        .selection
+                        .is_some_and(|(old, _)| a == Action::Select(old)))
+            {
                 inset(r, -self.d(6), -self.d(2))
             } else {
                 r
@@ -2116,6 +2169,7 @@ pub unsafe fn paint(
     control_focus: Option<RECT>,
     tab_drop_marker: Option<RECT>,
     tab_motion: Option<&TabMotion>,
+    selection: Option<(u64, u32)>,
     address_stats: &Cell<AddressPaintStats>,
 ) {
     let mut ps = PAINTSTRUCT::default();
@@ -2182,6 +2236,18 @@ pub unsafe fn paint(
             glyphs: icons::GlyphPainter::new(),
         };
         let chrome = ChromeState {
+            grouping: tab_motion.and_then(|motion| {
+                let target = motion.group_target?;
+                let color = w
+                    .tabs
+                    .iter()
+                    .find(|tab| tab.id == target)?
+                    .group
+                    .and_then(|gid| w.groups.iter().find(|g| g.id == gid))
+                    .map_or(if p.high { p.ink } else { 0x78A9FF }, |g| group_color(g, p));
+                Some((motion.dragged, target, color))
+            }),
+            selection: selection.filter(|_| !p.high && !s.vertical && tab_motion.is_none()),
             active_left: l.hits[..l.chrome_count]
                 .iter()
                 .find_map(|(r, a)| (*a == Action::Select(w.active)).then_some(r.left)),
@@ -2359,6 +2425,8 @@ fn toolbar_button_fades_between_resting_and_hovered_fill() {
             assert!(!original.is_null());
             let samples = levels.map(|amount| {
                 let state = ChromeState {
+                    grouping: None,
+                    selection: None,
                     active_left: None,
                     window: &window,
                     site_muted_tabs: &muted,
@@ -2479,6 +2547,8 @@ fn contrast_chrome_paints_windows_system_colors() {
         {
             let canvas = Canvas::new(dc, dpi, colors, &resources, dirty).unwrap();
             let state = ChromeState {
+                grouping: None,
+                selection: None,
                 active_left: None,
                 window: &window,
                 site_muted_tabs: &HashSet::new(),

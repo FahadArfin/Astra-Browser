@@ -1602,6 +1602,59 @@ impl App {
                     self.dirty = true;
                 }
             }
+            Msg::GroupDrop(wid, id, target) => {
+                let session = &mut self.state.session;
+                let Some(window) = session.window(wid) else {
+                    return Ok(());
+                };
+                let member = |key| {
+                    window
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == key && !t.pinned && t.workspace == window.workspace)
+                };
+                let (Some(tab), Some(other)) = (member(id), member(target)) else {
+                    return Ok(());
+                };
+                if id == target || (tab.group.is_some() && tab.group == other.group) {
+                    return Ok(());
+                }
+                let existing = other.group;
+                let (anchor, joining) = if existing.is_none()
+                    && tab.group.is_none()
+                    && window
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == id || t.id == target)
+                        .is_some_and(|t| t.id == id)
+                {
+                    (id, target)
+                } else {
+                    (target, id)
+                };
+                let name = format!("Group {}", window.groups.len() + 1);
+                let Some(group) =
+                    existing.or_else(|| session.create_group(anchor, name, "#5998F6".into()))
+                else {
+                    return Ok(());
+                };
+                session.set_group(joining, Some(group));
+                session.select(id);
+                self.dirty = true;
+                self.sync()?;
+                if existing.is_none() {
+                    queue(Msg::Act(wid, Action::EditGroup(group)));
+                }
+            }
+            Msg::UnlinkDrop(wid, id, index) => {
+                if self.state.session.window_for_tab(id) != Some(wid) {
+                    return Ok(());
+                }
+                self.state.session.set_group(id, None);
+                self.state.session.move_tab(id, wid, index);
+                self.state.session.select(id);
+                self.dirty = true;
+            }
             Msg::Drag(wid, id, to, index) => {
                 if self.state.session.window_for_tab(id) != Some(wid)
                     || !self.frames.contains_key(&to)

@@ -225,6 +225,8 @@ enum Msg {
     At(u64, Action, i32, i32),
     NavigationHistory(u64, bool),
     NavigationHistoryReady(navigation_history::Reply),
+    GroupDrop(u64, u64, u64),
+    UnlinkDrop(u64, u64, usize),
     Drag(u64, u64, u64, usize),
     TearOff(u64, u64, i32, i32),
     SettingsApply(u64, u64, Box<model::Settings>, Option<Action>),

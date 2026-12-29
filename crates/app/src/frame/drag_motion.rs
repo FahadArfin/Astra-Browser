@@ -10,7 +10,8 @@ use std::{
 };
 
 pub(super) const TIMER: usize = 0xa52b;
-const FRAME_MS: u32 = 16;
+const FRAME_MS: u32 = 12;
+const HOLD: Duration = Duration::from_millis(340);
 const SLIDE: Duration = Duration::from_millis(105);
 
 #[derive(Default)]
@@ -28,6 +29,11 @@ struct Preview {
     dragged: usize,
     dragged_index: usize,
     dragged_offset: i32,
+    limit: i32,
+    plus_edge: i32,
+    candidate: Option<(u64, Instant, i32)>,
+    group: Option<u64>,
+    can_group: bool,
     tabs: Vec<Slot>,
 }
 
@@ -36,6 +42,8 @@ struct Slot {
     // Full-list index after the dragged tab is removed.
     index: usize,
     axis: i32,
+    width: i32,
+    group: Option<u64>,
     offset: Slide,
 }
 
@@ -152,6 +160,8 @@ impl Preview {
                 id: tab_id,
                 index: index - usize::from(index > source),
                 axis: pos,
+                width: length(r),
+                group: tab.group,
                 offset: Slide {
                     from: 0,
                     to: 0,
@@ -165,13 +175,42 @@ impl Preview {
                 bottom: b.bottom.max(r.bottom),
             }));
         }
+        let dragged = dragged?;
+        let mut bounds = bounds?;
+        let mut limit = tabs.last()?.axis;
+        let plus_edge = bounds.right;
+        if !vertical && !pinned {
+            let button = |a| {
+                view.layout
+                    .hits
+                    .iter()
+                    .find_map(|(r, action)| (*action == a).then_some(*r))
+            };
+            if let (Some(plus), Some(search)) = (button(Action::NewTab), button(Action::SearchTabs))
+            {
+                limit = limit.max(
+                    search.left
+                        - (plus.right - bounds.right)
+                        - tabs[dragged].width
+                        - super::pixels(4, view.geometry.2),
+                );
+                bounds.right = search.left;
+                bounds.top = 0;
+                bounds.bottom = view.layout.address.top;
+            }
+        }
         Some(Self {
+            limit,
+            plus_edge,
+            candidate: None,
+            group: None,
+            can_group: !vertical && !pinned,
             layout: view.layout.clone(),
             vertical,
             start,
             grip,
-            bounds: bounds?,
-            dragged: dragged?,
+            bounds,
+            dragged,
             dragged_index: source,
             dragged_offset: 0,
             tabs,
@@ -193,8 +232,8 @@ impl Preview {
                 .filter(|&(slot, tab)| slot != source && tab.index < destination)
                 .count()
         };
-        let position = (axis(pointer, self.vertical) - self.grip)
-            .clamp(self.tabs[0].axis, self.tabs[self.tabs.len() - 1].axis);
+        let position =
+            (axis(pointer, self.vertical) - self.grip).clamp(self.tabs[0].axis, self.limit);
         let dragged_offset = position - self.tabs[source].axis;
         let mut changed = self.dragged_offset != dragged_offset;
         self.dragged_offset = dragged_offset;
@@ -212,11 +251,40 @@ impl Preview {
             let distance = self.tabs[slot].axis - self.tabs[i].axis;
             changed |= self.tabs[i].offset.retarget(distance, animate, now);
         }
+        if self.can_group {
+            let dragged = &self.tabs[source];
+            let candidate = self
+                .tabs
+                .iter()
+                .filter(|slot| {
+                    slot.id != dragged.id
+                        && (dragged.group.is_none() || slot.group != dragged.group)
+                })
+                .filter_map(|slot| {
+                    let left = slot.axis + slot.offset.to;
+                    let overlap =
+                        (position + dragged.width).min(left + slot.width) - position.max(left);
+                    (overlap * 100 >= dragged.width.min(slot.width) * 30)
+                        .then_some((overlap, slot.id))
+                })
+                .max()
+                .map(|(_, id)| id);
+            if candidate != self.candidate.map(|(id, _, _)| id)
+                || (self.group.is_none()
+                    && self
+                        .candidate
+                        .is_some_and(|(_, _, x)| (position - x).abs() > 8))
+            {
+                self.candidate = candidate.map(|id| (id, now, position));
+                changed |= self.group.take().is_some();
+            }
+        }
         changed
     }
 
     fn active(&self, now: Instant) -> bool {
-        self.tabs.iter().any(|tab| tab.offset.active(now))
+        (self.candidate.is_some() && self.group.is_none())
+            || self.tabs.iter().any(|tab| tab.offset.active(now))
     }
 }
 
@@ -278,13 +346,41 @@ impl DragMotion {
         if !self.running.get() {
             return;
         }
-        let (bounds, active) = self.preview.borrow().as_ref().map_or((None, false), |p| {
-            (Some(p.bounds), p.active(Instant::now()))
-        });
+        let (bounds, active) = self
+            .preview
+            .borrow_mut()
+            .as_mut()
+            .map_or((None, false), |p| {
+                let now = Instant::now();
+                if let Some((target, since, _)) = p.candidate {
+                    if now.duration_since(since) >= HOLD {
+                        p.group = Some(target);
+                    }
+                }
+                (Some(p.bounds), p.active(now))
+            });
         self.schedule(hwnd, active);
         if let Some(bounds) = bounds {
             unsafe { InvalidateRect(hwnd, &bounds, 0) };
         }
+    }
+
+    pub(super) fn drop_intent(&self, id: u64, point: POINT) -> (Option<u64>, bool) {
+        let state = self.preview.borrow();
+        let Some(p) = state
+            .as_ref()
+            .filter(|p| p.can_group && p.tabs[p.dragged].id == id)
+        else {
+            return (None, false);
+        };
+        let left = p.tabs[p.dragged].axis + p.dragged_offset;
+        if ((point.x - p.grip).clamp(p.tabs[0].axis, p.limit) - left).abs() > 12 {
+            return (None, false);
+        }
+        (
+            p.group,
+            p.tabs[p.dragged].group.is_some() && left > p.plus_edge,
+        )
     }
 
     pub(super) fn clear(&self, hwnd: HWND) {
@@ -305,6 +401,17 @@ impl DragMotion {
             let offset = slot.offset.value(now);
             (offset != 0).then_some((slot.id, offset))
         }));
-        Some(ui::TabMotion { dragged, offsets })
+        let plus_shift = if p.can_group {
+            (p.tabs[p.dragged].axis + p.dragged_offset + p.tabs[p.dragged].width - p.plus_edge)
+                .max(0)
+        } else {
+            0
+        };
+        Some(ui::TabMotion {
+            dragged,
+            offsets,
+            plus_shift,
+            group_target: p.group,
+        })
     }
 }

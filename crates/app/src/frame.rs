@@ -543,6 +543,8 @@ impl Snapshot {
     // the dynamic site description independently.
     fn same_tooltips(&self, other: &Self) -> bool {
         self.geometry.2 == other.geometry.2
+            // Pinned tabs retain their close action but change its hover target.
+            && (Rc::ptr_eq(&self.tab_order, &other.tab_order) || self.tab_order == other.tab_order)
             && self.settings.vertical == other.settings.vertical
             && self.settings.collapsed == other.settings.collapsed
             && self.settings.shortcuts == other.settings.shortcuts
@@ -1229,6 +1231,19 @@ impl Frame {
             if unchanged_layout.is_none() {
                 clear_tab_drop_marker(self.hwnd);
                 self.host.keyboard.reconcile(&view);
+            }
+            if let Some(old) = prev.filter(|old| {
+                !s.vertical
+                    && !self.fullscreen
+                    && old.window.active != w.active
+                    && view.window.tabs.iter().any(|t| t.id == old.window.active)
+            }) {
+                self.host.transitions.switched(
+                    self.hwnd,
+                    &view.layout,
+                    old.window.active,
+                    w.active,
+                );
             }
             self.host.view.replace(Some(view.clone()));
             let caption_height = view.layout.controls[0].0.bottom;
@@ -2458,7 +2473,14 @@ unsafe fn tab_drag_feedback(hwnd: HWND, src: &Host, view: &Snapshot, id: u64, p:
     SetCursor(LoadCursorW(null_mut(), cursor));
 }
 
-unsafe fn drop_tab(hwnd: HWND, src: &Host, view: &Snapshot, id: u64, p: POINT) {
+unsafe fn drop_tab(
+    hwnd: HWND,
+    src: &Host,
+    view: &Snapshot,
+    id: u64,
+    p: POINT,
+    intent: (Option<u64>, bool),
+) {
     let wid = view.window.id;
     match tab_drop_target(hwnd, src, view, id, p) {
         Some(TabDropTarget::Split { on_left }) => queue(Msg::SplitDrop {
@@ -2476,6 +2498,16 @@ unsafe fn drop_tab(hwnd: HWND, src: &Host, view: &Snapshot, id: u64, p: POINT) {
         Some(TabDropTarget::Window(dest, target, strip_pos)) => {
             let index =
                 strip_pos.map_or(target.tab_order.len(), |p| insertion_index(&target, id, p));
+            if dest == hwnd && in_tab_strip(&view.layout, p) {
+                if let Some(other) = intent.0 {
+                    queue(Msg::GroupDrop(wid, id, other));
+                    return;
+                }
+                if intent.1 {
+                    queue(Msg::UnlinkDrop(wid, id, index));
+                    return;
+                }
+            }
             queue(Msg::Drag(wid, id, target.window.id, index));
             if dest != hwnd {
                 SetForegroundWindow(dest);
@@ -2491,7 +2523,12 @@ unsafe fn redraw_action(hwnd: HWND, layout: &ui::Layout, action: Action) {
             || matches!((a, action),
             (Action::Select(id), Action::Close(other)) if id == other)
         {
-            InflateRect(&mut rect, 2, 2);
+            if matches!(a, Action::Select(_)) && rect.bottom <= layout.address.top {
+                let margin = (rect.bottom - rect.top) / 4 + 1;
+                InflateRect(&mut rect, margin, margin);
+            } else {
+                InflateRect(&mut rect, 2, 2);
+            }
             InvalidateRect(hwnd, &rect, 0);
         }
     }
@@ -2763,6 +2800,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     .filter(|m| m.destination == hwnd)
                     .map(|m| m.rect),
                 state.drag_motion.offsets().as_ref(),
+                state.transitions.selection(now),
                 &state.address_paint,
             );
         }
@@ -2944,6 +2982,12 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             let Some(press) = state.press.take() else {
                 return 0;
             };
+            let intent = match press.action {
+                Action::Select(id) if press.dragging && GetCapture() == hwnd => {
+                    state.drag_motion.drop_intent(id, p)
+                }
+                _ => (None, false),
+            };
             if press.dragging {
                 clear_tab_drop_marker(hwnd);
                 SetCursor(LoadCursorW(null_mut(), IDC_ARROW));
@@ -2953,7 +2997,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
             if press.dragging {
                 if let Action::Select(id) = press.action {
-                    drop_tab(hwnd, &state, &view, id, p);
+                    drop_tab(hwnd, &state, &view, id, p, intent);
                 }
             } else if layout.hit(p.x, p.y) == Some(press.action) {
                 queue(Msg::Act(wid, press.action));

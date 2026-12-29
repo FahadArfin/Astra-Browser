@@ -43,6 +43,7 @@ pub(super) struct Transitions {
     // several controls before their fades complete.
     hover: Cell<[Option<(Action, Fade)>; 4]>,
     focus: Cell<Option<Fade>>,
+    selected: Cell<Option<(u64, u64, Instant)>>,
     enabled: Cell<Option<bool>>,
     cadence: Cell<Option<(HMONITOR, u32)>>,
     running: Cell<bool>,
@@ -112,6 +113,20 @@ impl Transitions {
                 .find_map(|(target, fade)| (action == target).then(|| fade.level(now)))
         })
         .unwrap_or_else(|| level(hot))
+    }
+
+    pub(super) unsafe fn switched(&self, hwnd: HWND, layout: &ui::Layout, old: u64, new: u64) {
+        if old == new || !self.enabled() {
+            return;
+        }
+        self.selected.set(Some((old, new, Instant::now())));
+        self.schedule(hwnd, layout);
+    }
+
+    pub(super) fn selection(&self, now: Option<Instant>) -> Option<(u64, u32)> {
+        let (old, _, start) = self.selected.get()?;
+        let t = (now?.saturating_duration_since(start).as_secs_f64() / 0.155).min(1.);
+        Some((old, (100. * t * t * (3. - 2. * t)).round() as u32))
     }
 
     pub(super) fn focus_level(&self, focused: bool, now: Option<Instant>) -> u32 {
@@ -192,7 +207,9 @@ impl Transitions {
     }
 
     unsafe fn schedule(&self, hwnd: HWND, layout: &ui::Layout) {
-        let active = self.hover.get().iter().any(Option::is_some) || self.focus.get().is_some();
+        let active = self.selected.get().is_some()
+            || self.hover.get().iter().any(Option::is_some)
+            || self.focus.get().is_some();
         if active && !self.running.get() {
             if SetTimer(hwnd, TIMER, self.interval_ms(hwnd), None) != 0 {
                 self.running.set(true);
@@ -209,6 +226,17 @@ impl Transitions {
             return;
         }
         let now = Instant::now();
+        if let Some((old, new, _)) = self.selected.get() {
+            for id in [old, new] {
+                redraw_action(hwnd, layout, Action::Select(id));
+            }
+            if self
+                .selection(Some(now))
+                .is_some_and(|(_, percent)| percent >= 100)
+            {
+                self.selected.set(None);
+            }
+        }
         let mut entries = self.hover.get();
         for entry in &mut entries {
             if let Some((action, fade)) = *entry {
@@ -229,6 +257,11 @@ impl Transitions {
     }
 
     pub(super) unsafe fn clear(&self, hwnd: HWND, layout: &ui::Layout) {
+        if let Some((old, new, _)) = self.selected.take() {
+            for id in [old, new] {
+                redraw_action(hwnd, layout, Action::Select(id));
+            }
+        }
         for (action, _) in self.hover.take().into_iter().flatten() {
             self.redraw_hover(hwnd, layout, action);
         }

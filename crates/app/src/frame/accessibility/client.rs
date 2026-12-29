@@ -1077,7 +1077,7 @@ mod tests {
             "Search open tabs by name, address, or workspace."
         );
 
-        let one_hidden = Snapshot::new(window, &settings, (1000, 900, 96, false), Some(&wide));
+        let one_hidden = Snapshot::new(window, &settings, (900, 900, 96, false), Some(&wide));
         assert_eq!(
             search_tabs_description(&one_hidden).to_string(),
             "1 tab is outside the visible strip."

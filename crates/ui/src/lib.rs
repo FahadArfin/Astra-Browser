@@ -17,6 +17,8 @@ pub use layout::{layout, Layout};
 /// The immutable hit layout remains the reference for drop positions.
 pub struct TabMotion {
     pub dragged: u64,
+    pub plus_shift: i32,
+    pub group_target: Option<u64>,
     pub offsets: Vec<(u64, i32)>,
 }
 pub use paint::{
