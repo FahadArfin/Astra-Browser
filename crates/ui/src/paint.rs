@@ -372,7 +372,16 @@ impl GroupHint {
     }
 }
 
+#[derive(Clone, Copy)]
+struct GroupTint {
+    group: u64,
+    dragged: u64,
+    color: u32,
+    level: u32,
+}
+
 struct ChromeState<'a> {
+    group_tints: [Option<GroupTint>; 2],
     grouping: Option<GroupHint>,
     selection: Option<(u64, u32)>,
     active_left: Option<i32>,
@@ -1124,14 +1133,40 @@ impl<'a> Canvas<'a> {
 
     fn tab_background(
         &self,
-        id: u64,
-        w: &Window,
+        tab: &Tab,
         hot: u32,
         style: TabStyle,
         horizontal: bool,
         state: &ChromeState<'_>,
     ) -> u32 {
         let p = self.colors;
+        let id = tab.id;
+        let w = state.window;
+        if !p.high && state.group_tints.iter().any(Option::is_some) {
+            let member = tab.group;
+            let mut tint = None;
+            for g in state
+                .group_tints
+                .iter()
+                .flatten()
+                .filter(|g| g.dragged == id || member == Some(g.group))
+            {
+                let base = if id == g.dragged || id == w.active {
+                    p.surface
+                } else {
+                    p.tray
+                };
+                let strength = if p.dark { 41 } else { 31 };
+                tint = Some(blend(
+                    tint.unwrap_or(base),
+                    g.color,
+                    g.level * strength / 100,
+                ));
+            }
+            if let Some(color) = tint {
+                return color;
+            }
+        }
         if let Some(hint) = state.grouping.filter(|g| g.includes(id) && !p.high) {
             let base = if id == hint.dragged || id == w.active {
                 p.surface
@@ -1246,7 +1281,7 @@ impl<'a> Canvas<'a> {
         } else {
             hot_level
         };
-        let bg = self.tab_background(tab.id, w, hot_level, style, horizontal, state);
+        let bg = self.tab_background(tab, hot_level, style, horizontal, state);
         let highlighted = p.high && (active || lifted || hot_level != 0);
         let fg = if highlighted {
             p.hover_text
@@ -1291,7 +1326,16 @@ impl<'a> Canvas<'a> {
             let inset_width = d(if lifted { 2 } else { 1 });
             self.rounded(r, 8, edge);
             self.rounded(inset(r, inset_width, inset_width), 7, bg);
-        } else if hot_level != 0 || active || style == TabStyle::Sliding {
+        } else if hot_level != 0
+            || active
+            || style == TabStyle::Sliding
+            || (!p.high
+                && state
+                    .group_tints
+                    .iter()
+                    .flatten()
+                    .any(|g| tab.group == Some(g.group)))
+        {
             self.rounded(r, 8, bg);
         }
         if active && !horizontal {
@@ -1728,7 +1772,10 @@ impl<'a> Canvas<'a> {
                 } else {
                     hot
                 };
-                let base = self.tab_background(id, w, hot, style, horizontal, state);
+                let Some(tab) = w.tabs.iter().find(|tab| tab.id == id) else {
+                    return;
+                };
+                let base = self.tab_background(tab, hot, style, horizontal, state);
                 self.button(r, action, base, state, 0);
             }
             _ => {}
@@ -1914,19 +1961,17 @@ impl<'a> Canvas<'a> {
                             self.tab_control(r, action, state, horizontal, style)
                         });
                         if id == motion.dragged && action == Action::Select(id) {
-                            if let Some((gid, level)) = motion.rail.filter(|(_, level)| *level > 0)
-                            {
-                                if let Some(g) = state.window.groups.iter().find(|g| g.id == gid) {
-                                    let edge = if horizontal {
-                                        rect(r.left, r.top - self.d(2), r.right, r.top + self.d(1))
-                                    } else {
-                                        rect(r.left, r.top, r.left + self.d(3), r.bottom)
-                                    };
-                                    self.fill(
-                                        edge,
-                                        blend(self.colors.tray, group_color(g, self.colors), level),
-                                    );
-                                }
+                            let mut color = self.colors.tray;
+                            for tint in state.group_tints.iter().flatten() {
+                                color = blend(color, tint.color, tint.level);
+                            }
+                            if color != self.colors.tray {
+                                let edge = if horizontal {
+                                    rect(r.left, r.top - self.d(2), r.right, r.top + self.d(1))
+                                } else {
+                                    rect(r.left, r.top, r.left + self.d(3), r.bottom)
+                                };
+                                self.fill(edge, color);
                             }
                         }
                         if let Some(hint) = state.grouping.filter(|g| {
@@ -2046,7 +2091,13 @@ impl<'a> Canvas<'a> {
                         self.fill(rail, color);
                     }
                     if chip_visible {
-                        let hot = hover_level(Action::ToggleGroup(group.id));
+                        let level = state
+                            .group_tints
+                            .iter()
+                            .flatten()
+                            .find(|g| g.group == group.id)
+                            .map_or(0, |g| g.level);
+                        let hot = hover_level(Action::ToggleGroup(group.id)).max(level);
                         self.group_chip(chip, group, color, hot);
                     }
                 }
@@ -2401,6 +2452,18 @@ pub unsafe fn paint(
             glyphs: icons::GlyphPainter::new(),
         };
         let chrome = ChromeState {
+            group_tints: tab_motion.map_or([None; 2], |motion| {
+                motion.group_tints.map(|entry| {
+                    let (gid, level) = entry.filter(|(_, level)| *level > 0)?;
+                    let group = w.groups.iter().find(|g| g.id == gid)?;
+                    Some(GroupTint {
+                        group: gid,
+                        dragged: motion.dragged,
+                        color: group_color(group, p),
+                        level,
+                    })
+                })
+            }),
             grouping: tab_motion.and_then(|motion| {
                 let (target, level, ready) = motion.group_preview?;
                 Some(GroupHint {
@@ -2641,6 +2704,7 @@ fn toolbar_button_fades_between_resting_and_hovered_fill() {
             assert!(!original.is_null());
             let samples = levels.map(|amount| {
                 let state = ChromeState {
+                    group_tints: [None; 2],
                     grouping: None,
                     selection: None,
                     active_left: None,
@@ -2763,6 +2827,7 @@ fn contrast_chrome_paints_windows_system_colors() {
         {
             let canvas = Canvas::new(dc, dpi, colors, &resources, dirty).unwrap();
             let state = ChromeState {
+                group_tints: [None; 2],
                 grouping: None,
                 selection: None,
                 active_left: None,

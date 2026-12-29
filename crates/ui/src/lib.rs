@@ -22,7 +22,8 @@ pub struct TabMotion {
     pub plus_shift: i32,
     /// Target, tint intensity (0–100), and whether release will group.
     pub group_preview: Option<(u64, u32, bool)>,
-    pub rail: Option<(u64, u32)>,
+    /// Outgoing and incoming group IDs with their current highlight strength.
+    pub group_tints: [Option<(u64, u32)>; 2],
     pub runs: Vec<(u64, i32, i32)>,
     pub offsets: Vec<(u64, i32)>,
 }

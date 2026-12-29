@@ -49,6 +49,7 @@ struct Preview {
     can_group: bool,
     rail: Option<u64>,
     rail_fade: Slide,
+    previous_rail: Option<(u64, Slide)>,
     pinned: bool,
     tabs: Vec<Slot>,
     stride: i32,
@@ -270,6 +271,7 @@ impl Preview {
             can_group: !vertical && !pinned,
             pinned,
             rail: None,
+            previous_rail: None,
             rail_fade: Slide {
                 from: 0,
                 to: 0,
@@ -344,9 +346,22 @@ impl Preview {
         }
         if let Some(gid) = rail {
             if self.rail != rail {
+                // Reverse from the visible amount when crossing back quickly.
+                let from = self
+                    .previous_rail
+                    .filter(|(id, _)| *id == gid)
+                    .map_or(0, |(_, fade)| fade.value(now));
+                self.previous_rail = self.rail.map(|id| {
+                    let mut fade = self.rail_fade;
+                    fade.retarget(0, animate, now);
+                    (id, fade)
+                });
                 self.rail = Some(gid);
-                self.rail_fade.from = 0;
-                self.rail_fade.to = 0;
+                self.rail_fade = Slide {
+                    from,
+                    to: from,
+                    started: now,
+                };
                 changed = true;
             }
         }
@@ -431,6 +446,7 @@ impl Preview {
                 .iter()
                 .any(|r| r.shift.active(now) || r.grow.active(now))
             || self.rail_fade.active(now)
+            || self.previous_rail.is_some_and(|(_, fade)| fade.active(now))
             || self.tabs.iter().any(|tab| tab.offset.active(now))
     }
 }
@@ -646,6 +662,10 @@ impl DragMotion {
                 // neighboring tabs or the label at their unshifted positions.
                 if let (Some(prev), Some(next)) = (previous.as_ref(), state.as_mut()) {
                     if prev.same_drag(id, start) && prev.vertical == next.vertical {
+                        // A collapsed group opening rebuilds the strip mid-hover.
+                        next.rail = prev.rail;
+                        next.rail_fade = prev.rail_fade;
+                        next.previous_rail = prev.previous_rail;
                         for tab in &mut next.tabs {
                             if let Some(old) = prev.tabs.iter().find(|t| t.id == tab.id) {
                                 tab.offset = old.offset;
@@ -808,7 +828,11 @@ impl DragMotion {
                 .iter()
                 .map(|r| (r.gid, r.shift.value(now), r.grow.value(now)))
                 .collect(),
-            rail: p.rail.map(|gid| (gid, p.rail_fade.value(now) as u32)),
+            group_tints: [
+                p.previous_rail
+                    .map(|(gid, fade)| (gid, fade.value(now) as u32)),
+                p.rail.map(|gid| (gid, p.rail_fade.value(now) as u32)),
+            ],
         })
     }
 }
@@ -816,6 +840,34 @@ impl DragMotion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn existing_group_tints_crossfade_reverse_and_clear() {
+        let mut session = model::Session::default();
+        let wid = session.new_window(String::new());
+        let id = session.window(wid).unwrap().active;
+        let now = Instant::now();
+        let view = Snapshot::new(
+            session.window(wid).unwrap(),
+            &model::Settings::default(),
+            (1280, 800, 96, false),
+            None,
+        );
+        let at = POINT { x: 50, y: 20 };
+        let mut p = Preview::new(&view, id, at, None, now).unwrap();
+        p.update(at, 0, Some(5), true, now);
+        let switch = now + SLIDE;
+        p.update(at, 0, Some(9), true, switch);
+        let mid = switch + SLIDE / 2;
+        assert_eq!(p.previous_rail.unwrap().1.value(mid), 50);
+        assert_eq!(p.rail_fade.value(mid), 50);
+        p.update(at, 0, Some(5), true, mid);
+        assert_eq!(p.rail_fade.value(mid), 50);
+        assert_eq!(p.previous_rail.unwrap().0, 9);
+        p.update(at, 0, None, true, mid);
+        assert_eq!(p.rail_fade.value(mid + SLIDE), 0);
+        assert!(!p.active(mid + SLIDE));
+    }
 
     #[test]
     fn tint_precedes_group_commit_and_fades_when_tabs_separate() {
