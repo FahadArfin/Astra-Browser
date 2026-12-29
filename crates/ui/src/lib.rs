@@ -8,6 +8,7 @@ mod layout;
 pub mod menu;
 mod paint;
 pub mod previews;
+pub mod text;
 pub mod theme;
 
 pub use layout::{layout, Layout};

@@ -698,6 +698,7 @@ mod accelerated {
 /// Release this UI thread's cached Direct2D address target. The next paint
 /// can recreate it in Performance mode.
 pub fn release_paint_cache() {
+    crate::text::release();
     home::release_wallpaper();
     accelerated::release();
     icons::release_glyph_cache();
@@ -953,7 +954,7 @@ impl<'a> Canvas<'a> {
         unsafe {
             SelectObject(self.dc, self.resources.font(face, self.dpi));
             SetTextColor(self.dc, rgb(color));
-            DrawTextW(self.dc, units.as_ptr(), len as i32, &mut r, flags);
+            crate::text::label(self.dc, &units[..len], &mut r, flags);
         }
     }
     fn glyph(&self, r: RECT, symbol: &str, color: u32, small: bool) {

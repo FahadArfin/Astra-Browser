@@ -388,10 +388,9 @@ unsafe fn text(dc: HDC, label: &str, mut rect: RECT, color: u32) {
     SetBkMode(dc, TRANSPARENT as i32);
     SetTextColor(dc, color);
     let units: Vec<_> = label.encode_utf16().collect();
-    DrawTextW(
+    ui::text::label(
         dc,
-        units.as_ptr(),
-        units.len() as i32,
+        &units,
         &mut rect,
         DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
     );
@@ -511,10 +510,9 @@ unsafe fn draw_identity(
         .encode_utf16()
         .collect();
     let mut centered = disc;
-    DrawTextW(
+    ui::text::label(
         dc,
-        glyph.as_ptr(),
-        glyph.len() as i32,
+        &glyph,
         &mut centered,
         DT_SINGLELINE | DT_NOPREFIX | DT_CENTER | DT_VCENTER,
     );
@@ -634,6 +632,46 @@ pub(super) unsafe fn draw_item(hwnd: HWND, state: &RefCell<Editor>, item: &DRAWI
             .any(|control| control.id == id && control.on_canvas()) =>
         {
             draw_canvas(hwnd, item, theme, dpi);
+        }
+        id if item.CtlType == windows_sys::Win32::UI::Controls::ODT_STATIC && id >= 200 => {
+            let Some(role) = state
+                .borrow()
+                .controls
+                .iter()
+                .find(|c| c.id == id)
+                .map(|c| c.font)
+            else {
+                return false;
+            };
+            let dc = item.hDC;
+            let saved = SaveDC(dc);
+            if saved == 0 {
+                return false;
+            }
+            fill(dc, &item.rcItem, theme.surface);
+            SelectObject(dc, state.borrow().fonts.for_role(role));
+            SetBkMode(dc, TRANSPARENT as i32);
+            SetTextColor(
+                dc,
+                if matches!(role, FontRole::Note) {
+                    theme.muted
+                } else {
+                    theme.text
+                },
+            );
+            let title = wide(&super::read_text(hwnd, id));
+            let mut rect = item.rcItem;
+            let mut flags = DT_WORDBREAK;
+            if GetWindowLongW(item.hwndItem, GWL_STYLE) as u32
+                & windows_sys::Win32::System::SystemServices::SS_NOPREFIX
+                != 0
+            {
+                flags |= DT_NOPREFIX;
+            } else if SendMessageW(hwnd, WM_QUERYUISTATE, 0, 0) as u32 & UISF_HIDEACCEL != 0 {
+                flags |= DT_HIDEPREFIX;
+            }
+            ui::text::label(dc, &title[..title.len() - 1], &mut rect, flags);
+            RestoreDC(dc, saved);
         }
         COMMANDS => {
             let font = state.borrow().fonts.for_role(FontRole::Body);

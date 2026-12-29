@@ -182,7 +182,7 @@ pub(super) unsafe fn custom_draw(
             rect.top += ((rect.bottom - measured.bottom) / 2).max(0);
             text_flags |= DT_WORD_ELLIPSIS;
         }
-        DrawTextW(dc, units.as_ptr(), count, &mut rect, text_flags);
+        crate::text::label(dc, &units[..count as usize], &mut rect, text_flags);
     }
     RestoreDC(dc, saved);
     Some(CDRF_SKIPDEFAULT as LRESULT)

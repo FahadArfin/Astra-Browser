@@ -348,10 +348,9 @@ unsafe fn paint(hwnd: HWND, dc: HDC, theme: Theme, index: usize) {
     paint_icon(dc, index, icon, dpi, glyph_ink);
     SetBkMode(dc, TRANSPARENT as i32);
     SetTextColor(dc, ink);
-    DrawTextW(
+    ui::text::label(
         dc,
-        text.as_ptr(),
-        text.len() as i32,
+        &text,
         &mut label,
         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
     );

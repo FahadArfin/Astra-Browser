@@ -194,7 +194,7 @@ impl Template {
     }
 
     fn label(&mut self, title: &str, slot: Slot) -> &mut Placement {
-        self.control(200 + self.count, STATIC, title, 0, slot)
+        self.control(200 + self.count, STATIC, title, SS_OWNERDRAW, slot)
     }
 
     fn note(&mut self, title: &'static str) {
@@ -202,7 +202,7 @@ impl Template {
             200 + self.count,
             STATIC,
             title,
-            SS_NOPREFIX,
+            SS_OWNERDRAW | SS_NOPREFIX,
             Slot::Row {
                 max_width: i32::MAX,
                 height: 18,

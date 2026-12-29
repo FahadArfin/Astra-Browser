@@ -576,10 +576,9 @@ impl Font {
         let previous = SelectObject(hdc, self.object());
         SetTextColor(hdc, color);
         with_utf16(text, |units| {
-            DrawTextW(
+            crate::text::label(
                 hdc,
-                units.as_ptr(),
-                units.len() as i32,
+                units,
                 &mut bounds,
                 align | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
             );

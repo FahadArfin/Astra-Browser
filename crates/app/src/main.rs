@@ -926,11 +926,14 @@ fn main() {
         // Release them outside the RefCell borrow and discard callbacks during COM teardown.
         QUEUE_CLOSED.set(true);
         drop(QUEUE.with(|q| std::mem::take(&mut *q.borrow_mut())));
+        // Drop UI-thread drawing resources while the apartment is still alive.
+        ui::release_paint_cache();
         OleUninitialize();
         drop(private_profile);
         let result = result.and_then(|restart| restart.map_or(Ok(()), |restart| restart.launch()));
         if let Err(error) = result {
             dialog::info(null_mut(), "Astra Browser", &error);
+            ui::release_paint_cache();
         }
     }
 }

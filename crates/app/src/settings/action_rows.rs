@@ -194,10 +194,9 @@ unsafe fn draw_label(dc: HDC, button: HWND, mut bounds: RECT, ink: COLORREF) {
     }
     SetTextColor(dc, ink);
     SetBkMode(dc, TRANSPARENT as i32);
-    DrawTextW(
+    ui::text::label(
         dc,
-        caption.as_ptr(),
-        length,
+        &caption[..length as usize],
         &mut bounds,
         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
     );

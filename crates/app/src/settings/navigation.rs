@@ -1002,10 +1002,9 @@ unsafe fn text(dc: HDC, caption: &str, mut bounds: RECT, color: u32, flags: u32)
     let label = wide(caption);
     SetTextColor(dc, color);
     SetBkMode(dc, TRANSPARENT as i32);
-    DrawTextW(
+    ui::text::label(
         dc,
-        label.as_ptr(),
-        (label.len() - 1) as i32,
+        &label[..label.len() - 1],
         &mut bounds,
         DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX | flags,
     );

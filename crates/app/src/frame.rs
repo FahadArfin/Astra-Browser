@@ -1657,7 +1657,7 @@ fn window_text(hwnd: HWND) -> Vec<u16> {
 
 // The stock cue banner uses the system gray text color, which can be
 // unreadable on a dark custom background. Leave all text and IME handling
-// to EDIT and draw just the hint when its native field is empty.
+// to EDIT. Draw the hint or resting address with the same renderer as tabs.
 unsafe extern "system" fn edit_proc(
     hwnd: HWND,
     msg: u32,
@@ -1714,7 +1714,14 @@ unsafe extern "system" fn edit_proc(
         return keyboard::unicode_char(hwnd, wp, lp);
     }
     let result = DefSubclassProc(hwnd, msg, wp, lp);
-    if !matches!(msg, WM_PAINT | WM_PRINTCLIENT) || GetWindowTextLengthW(hwnd) != 0 {
+    if matches!(msg, WM_SETFOCUS | WM_KILLFOCUS) {
+        InvalidateRect(hwnd, null(), 0);
+    }
+    if !matches!(msg, WM_PAINT | WM_PRINTCLIENT) {
+        return result;
+    }
+    let filled = GetWindowTextLengthW(hwnd) != 0;
+    if filled && (GetFocus() == hwnd || ui::high_contrast()) {
         return result;
     }
     let Some(state) = host(GetParent(hwnd)) else {
@@ -1745,25 +1752,36 @@ unsafe extern "system" fn edit_proc(
         SetTextColor(dc, hint);
         SetBkMode(dc, TRANSPARENT as i32);
         SelectObject(dc, SendMessageW(hwnd, WM_GETFONT, 0, 0) as HFONT);
-        for hint in [
-            "Search or enter a web address",
-            "Search or enter URL",
-            "Search",
-        ] {
-            let text = wide(hint);
-            let count = text.len() as i32 - 1;
-            let mut ext = SIZE::default();
-            if GetTextExtentPoint32W(dc, text.as_ptr(), count, &mut ext) != 0
-                && ext.cx <= r.right - r.left
+        if filled {
+            // Native editing retains the caret, selection, scrolling and IME.
+            // Keep long or scrolled URLs on that path to preserve visible origin.
+            if GetWindowTextLengthW(hwnd) <= 2048
+                && SendMessageW(hwnd, EM_GETFIRSTVISIBLELINE, 0, 0) == 0
             {
-                DrawTextW(
-                    dc,
-                    text.as_ptr(),
-                    count,
-                    &mut r,
-                    DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
-                );
-                break;
+                r.left = 0;
+                SetTextColor(dc, fg);
+                ui::text::resting_address(dc, &window_text(hwnd), r, bg);
+            }
+        } else {
+            for hint in [
+                "Search or enter a web address",
+                "Search or enter URL",
+                "Search",
+            ] {
+                let text = wide(hint);
+                let count = text.len() as i32 - 1;
+                let mut ext = SIZE::default();
+                if GetTextExtentPoint32W(dc, text.as_ptr(), count, &mut ext) != 0
+                    && ext.cx <= r.right - r.left
+                {
+                    ui::text::label(
+                        dc,
+                        &text[..count as usize],
+                        &mut r,
+                        DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+                    );
+                    break;
+                }
             }
         }
         RestoreDC(dc, saved);
