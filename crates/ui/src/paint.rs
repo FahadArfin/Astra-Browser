@@ -1743,6 +1743,27 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    fn moving_plus_shift(&self, l: &Layout, motion: &TabMotion) -> i32 {
+        if l.fold_clip.is_none() || l.toolbar.left != 0 {
+            return motion.plus_shift;
+        }
+        // During a fold the plus button is itself moving. Measure the
+        // overhang from this frame, rather than the final collapsed strip.
+        let hits = &l.hits[..l.chrome_count];
+        let find = |action| hits.iter().find_map(|(r, a)| (*a == action).then_some(r));
+        match (find(Action::Select(motion.dragged)), find(Action::NewTab)) {
+            (Some(tab), Some(plus)) => {
+                let dx = motion
+                    .offsets
+                    .iter()
+                    .find_map(|&(id, dx)| (id == motion.dragged).then_some(dx))
+                    .unwrap_or(0);
+                (tab.right + dx + self.d(4) - plus.left).max(0)
+            }
+            _ => motion.plus_shift,
+        }
+    }
+
     fn moving_tabs(
         &self,
         l: &Layout,
@@ -1770,7 +1791,7 @@ impl<'a> Canvas<'a> {
             if horizontal {
                 r.top = 0;
                 r.left -= self.d(6);
-                r.right += motion.plus_shift + self.d(6);
+                r.right += self.moving_plus_shift(l, motion) + self.d(6);
                 r.bottom = l.toolbar.top;
             }
             r
@@ -1813,11 +1834,42 @@ impl<'a> Canvas<'a> {
                     if (id == motion.dragged) != (style == TabStyle::Lifted) {
                         continue;
                     }
+                    let mut folded_shift = 0;
+                    let clip = l.fold_clip.and_then(|(gid, mut bounds)| {
+                        if !state
+                            .window
+                            .tabs
+                            .iter()
+                            .any(|t| t.id == id && t.group == Some(gid))
+                        {
+                            return None;
+                        }
+                        if let Some(&(_, shift, _)) = motion.runs.iter().find(|run| run.0 == gid) {
+                            // Closing members are animation-only. Their slots are
+                            // already gone, so keep them aligned with the moving chip.
+                            if state
+                                .window
+                                .groups
+                                .iter()
+                                .any(|g| g.id == gid && g.collapsed)
+                            {
+                                folded_shift = shift;
+                            }
+                            if horizontal {
+                                bounds.left += shift;
+                                bounds.right += shift;
+                            } else {
+                                bounds.top += shift;
+                                bounds.bottom += shift;
+                            }
+                        }
+                        Some(bounds)
+                    });
                     let offset = motion
                         .offsets
                         .iter()
                         .find_map(|&(tab, offset)| (tab == id).then_some(offset))
-                        .unwrap_or(0);
+                        .unwrap_or(folded_shift);
                     if horizontal {
                         r.left += offset;
                         r.right += offset;
@@ -1831,28 +1883,6 @@ impl<'a> Canvas<'a> {
                         } else {
                             style
                         };
-                        let clip = l.fold_clip.and_then(|(gid, mut bounds)| {
-                            if !state
-                                .window
-                                .tabs
-                                .iter()
-                                .any(|t| t.id == id && t.group == Some(gid))
-                            {
-                                return None;
-                            }
-                            if let Some(&(_, shift, _)) =
-                                motion.runs.iter().find(|run| run.0 == gid)
-                            {
-                                if horizontal {
-                                    bounds.left += shift;
-                                    bounds.right += shift;
-                                } else {
-                                    bounds.top += shift;
-                                    bounds.bottom += shift;
-                                }
-                            }
-                            Some(bounds)
-                        });
                         self.draw_folded(r, clip, || {
                             self.tab_control(r, action, state, horizontal, style)
                         });
@@ -2007,7 +2037,7 @@ impl<'a> Canvas<'a> {
             }
             let mut r = r;
             if moving && a == Action::NewTab {
-                let shift = tab_motion.map_or(0, |m| m.plus_shift);
+                let shift = tab_motion.map_or(0, |m| self.moving_plus_shift(l, m));
                 r.left += shift;
                 r.right += shift;
             }

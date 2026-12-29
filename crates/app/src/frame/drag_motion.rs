@@ -12,6 +12,7 @@ use std::{
 pub(super) const TIMER: usize = 0xa52b;
 pub(super) const PEEK_TIMER: usize = 0xa52e;
 const PEEK_MS: u32 = 400;
+const RETRACT_MS: u32 = 320;
 const FRAME_MS: u32 = 12;
 const HOLD: Duration = Duration::from_millis(340);
 const SLIDE: Duration = Duration::from_millis(105);
@@ -21,7 +22,7 @@ pub(super) struct DragMotion {
     preview: RefCell<Option<Preview>>,
     running: Cell<bool>,
     hover: Cell<Option<(u64, u64, Instant, POINT)>>,
-    expanded: RefCell<Option<Rc<Snapshot>>>,
+    expanded: RefCell<Option<(u64, Rc<Snapshot>)>>,
 }
 
 struct Preview {
@@ -64,6 +65,7 @@ struct Slot {
     offset: Slide,
 }
 
+#[derive(Clone, Copy)]
 struct Slide {
     from: i32,
     to: i32,
@@ -396,7 +398,7 @@ impl super::Frame {
             return;
         };
         if (tab, group) != (id, gid)
-            || since.elapsed() < Duration::from_millis(PEEK_MS.into())
+            || since.elapsed() < Duration::from_millis(motion.delay_ms().into())
             || unsafe { super::GetCapture() } != self.hwnd
         {
             return;
@@ -413,28 +415,37 @@ impl super::Frame {
         let Some(old) = self.host.view.borrow().clone() else {
             return;
         };
-        let Some(index) = window
-            .groups
-            .iter()
-            .position(|g| g.id == gid && g.collapsed)
-        else {
-            return;
+        let next = if let Some(expanded) = motion.expanded() {
+            // Only a temporary reveal has an exit timer. Keep the same
+            // capture, pointer and grip as the underlying strip slides back.
+            motion.expanded.take();
+            self.host.group_motion.change(self.hwnd, &expanded, &old);
+            old
+        } else {
+            let Some(index) = window
+                .groups
+                .iter()
+                .position(|g| g.id == gid && g.collapsed)
+            else {
+                return;
+            };
+            // Project only the visible tabs. Restore the session flag before any
+            // Win32 calls so neither persistence nor cancellation needs a rollback.
+            window.groups[index].collapsed = false;
+            let next = Rc::new(Snapshot::new(window, settings, old.geometry, Some(&old)));
+            window.groups[index].collapsed = true;
+            if !next
+                .layout
+                .hits
+                .iter()
+                .any(|(_, a)| *a == Action::Select(id))
+            {
+                return;
+            }
+            self.host.group_motion.change(self.hwnd, &old, &next);
+            motion.expanded.replace(Some((gid, next.clone())));
+            next
         };
-        // Project only the visible tabs. Restore the session flag before any
-        // Win32 calls so neither persistence nor cancellation needs a rollback.
-        window.groups[index].collapsed = false;
-        let next = Rc::new(Snapshot::new(window, settings, old.geometry, Some(&old)));
-        window.groups[index].collapsed = true;
-        if !next
-            .layout
-            .hits
-            .iter()
-            .any(|(_, a)| *a == Action::Select(id))
-        {
-            return;
-        }
-        self.host.group_motion.change(self.hwnd, &old, &next);
-        motion.expanded.replace(Some(next.clone()));
         motion.update(
             self.hwnd,
             &next,
@@ -453,7 +464,25 @@ impl DragMotion {
     }
 
     pub(super) fn expanded(&self) -> Option<Rc<Snapshot>> {
-        self.expanded.borrow().clone()
+        self.expanded
+            .borrow()
+            .as_ref()
+            .map(|(_, view)| view.clone())
+    }
+
+    fn timer_group(&self, over: Option<u64>, runs: &[Run]) -> Option<u64> {
+        match self.expanded.borrow().as_ref() {
+            Some((open, _)) => (over != Some(*open)).then_some(*open),
+            None => over.filter(|gid| runs.iter().any(|r| r.gid == *gid && r.collapsed)),
+        }
+    }
+
+    fn delay_ms(&self) -> u32 {
+        if self.expanded.borrow().is_some() {
+            RETRACT_MS
+        } else {
+            PEEK_MS
+        }
     }
 
     fn cancel_hover(&self, hwnd: HWND) {
@@ -472,7 +501,7 @@ impl DragMotion {
         }
         self.cancel_hover(hwnd);
         if let Some(gid) = group {
-            if unsafe { SetTimer(hwnd, PEEK_TIMER, PEEK_MS, None) } != 0 {
+            if unsafe { SetTimer(hwnd, PEEK_TIMER, self.delay_ms(), None) } != 0 {
                 self.hover.set(Some((id, gid, Instant::now(), point)));
             }
         }
@@ -484,7 +513,8 @@ impl DragMotion {
         let Some((id, gid, since, _)) = self.hover.get() else {
             return;
         };
-        let remaining = Duration::from_millis(PEEK_MS.into()).saturating_sub(since.elapsed());
+        let remaining =
+            Duration::from_millis(self.delay_ms().into()).saturating_sub(since.elapsed());
         if !remaining.is_zero() {
             unsafe {
                 SetTimer(hwnd, PEEK_TIMER, remaining.as_millis() as u32 + 1, None);
@@ -505,7 +535,7 @@ impl DragMotion {
     ) {
         let animate = motion::animations_enabled();
         let now = Instant::now();
-        let mut collapsed = None;
+        let mut timer_group = None;
         let (old, next, active) = {
             let mut state = self.preview.borrow_mut();
             let rebuild = state
@@ -514,18 +544,30 @@ impl DragMotion {
             let old = if rebuild {
                 let previous = state.take();
                 *state = Preview::new(view, id, start, previous.as_ref(), now);
+                // Rebuilding against the folded layout must not restart the
+                // neighboring tabs or the label at their unshifted positions.
+                if let (Some(prev), Some(next)) = (previous.as_ref(), state.as_mut()) {
+                    if prev.same_drag(id, start) && prev.vertical == next.vertical {
+                        for tab in &mut next.tabs {
+                            if let Some(old) = prev.tabs.iter().find(|t| t.id == tab.id) {
+                                tab.offset = old.offset;
+                            }
+                        }
+                        for run in &mut next.runs {
+                            if let Some(old) = prev.runs.iter().find(|r| r.gid == run.gid) {
+                                run.shift = old.shift;
+                            }
+                        }
+                    }
+                }
                 previous.map(|p| p.bounds)
             } else {
                 None
             };
             let (next, active) = state.as_mut().map_or((None, false), |p| {
                 let slot = super::group_slot(view, id, pointer, p.pinned);
-                collapsed = slot.and_then(|(gid, _)| {
-                    p.runs
-                        .iter()
-                        .any(|r| r.gid == gid && r.collapsed)
-                        .then_some(gid)
-                });
+                let over = slot.map(|v| v.0);
+                timer_group = self.timer_group(over, &p.runs);
                 let changed = p.update(
                     pointer,
                     slot.map_or(destination, |v| v.1),
@@ -540,7 +582,7 @@ impl DragMotion {
             (old, next, active)
         };
 
-        self.hover_group(hwnd, id, collapsed, pointer);
+        self.hover_group(hwnd, id, timer_group, pointer);
         self.schedule(hwnd, active);
         let old = old.filter(|r| next.is_none_or(|next| !same_rect(*r, next)));
         for bounds in [old, next].into_iter().flatten() {
@@ -602,7 +644,7 @@ impl DragMotion {
 
     pub(super) fn clear(&self, hwnd: HWND) {
         self.cancel_hover(hwnd);
-        if let Some(expanded) = self.expanded.take() {
+        if let Some((_, expanded)) = self.expanded.take() {
             if let Some(host) = super::host(hwnd) {
                 if let Some(base) = host.view.borrow().as_ref() {
                     host.group_motion.change(hwnd, &expanded, base);
@@ -689,6 +731,13 @@ mod tests {
             let expanded = Snapshot::new(w, &settings, base.geometry, Some(&base));
             w.groups[0].collapsed = true;
             assert!(base.window.groups[0].collapsed);
+            let motion = DragMotion::default();
+            assert_eq!(motion.timer_group(None, &[]), None);
+            motion.expanded.replace(Some((gid, Rc::new(expanded))));
+            assert_eq!(motion.delay_ms(), RETRACT_MS);
+            assert_eq!(motion.timer_group(None, &[]), Some(gid));
+            assert_eq!(motion.timer_group(Some(gid), &[]), None);
+            let expanded = motion.expanded().unwrap();
             for (index, id) in [first, second].into_iter().enumerate() {
                 let r = expanded
                     .layout
