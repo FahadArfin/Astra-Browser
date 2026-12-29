@@ -793,7 +793,7 @@ impl Session {
     }
 
     /// Move every member and the original group into a new window.
-    pub fn move_group_to_new_window(&mut self, wid: u64, gid: u64) -> Option<u64> {
+    fn take_group(&mut self, wid: u64, gid: u64) -> Option<Window> {
         let source_index = self.windows.iter().position(|window| window.id == wid)?;
         let source = &self.windows[source_index];
         let group_index = source.groups.iter().position(|group| group.id == gid)?;
@@ -806,7 +806,6 @@ impl Session {
         })?;
         let active = selected.id;
         let workspace = selected.workspace.clone();
-        let id = self.alloc();
 
         let source = &mut self.windows[source_index];
         let group = source.groups.remove(group_index);
@@ -845,7 +844,6 @@ impl Session {
         }
 
         let mut window = Window {
-            id,
             tabs,
             active,
             groups: vec![group],
@@ -855,8 +853,57 @@ impl Session {
             ..Window::default()
         };
         window.validate_split();
-        self.windows.push(window);
+        Some(window)
+    }
+
+    pub fn move_group_to_new_window(&mut self, wid: u64, gid: u64) -> Option<u64> {
+        let group = self.take_group(wid, gid)?;
+        // Keep all moved IDs visible to the allocator, even after ID wraparound.
+        let index = self.windows.len();
+        self.windows.push(group);
+        let id = self.alloc();
+        self.windows[index].id = id;
         Some(id)
+    }
+
+    /// Transfer the live tabs without closing, duplicating or archiving them.
+    pub fn transfer_group(&mut self, wid: u64, gid: u64, dest: u64, index: usize) -> bool {
+        let Some(target) = self.window(dest) else {
+            return false;
+        };
+        if wid == dest || index > target.tabs.len() || target.groups.iter().any(|g| g.id == gid) {
+            return false;
+        }
+        let Some(mut moved) = self.take_group(wid, gid) else {
+            return false;
+        };
+        // Removing the final source tab can change the destination's window index.
+        let target = self
+            .window_mut(dest)
+            .expect("validated distinct destination");
+        let collapsed = moved.groups[0].collapsed;
+        target.groups.append(&mut moved.groups);
+        for tab in &mut moved.tabs {
+            tab.workspace.clone_from(&target.workspace);
+            tab.workspace_selected = false;
+        }
+        let pinned = target.tabs.partition_point(|t| t.pinned);
+        let incoming = moved.tabs.partition_point(|t| t.pinned);
+        // Insert regular tabs first so the pin boundary is still in original coordinates.
+        target.tabs.splice(
+            index.max(pinned)..index.max(pinned),
+            moved.tabs.drain(incoming..),
+        );
+        target
+            .tabs
+            .splice(index.min(pinned)..index.min(pinned), moved.tabs);
+        if !collapsed {
+            target.active = moved.active;
+            target.split = moved.split;
+            target.streaming_pair = moved.streaming_pair;
+            target.validate_split();
+        }
+        true
     }
 
     /// Reorder whole groups in the current workspace, keeping both pin lanes intact.
@@ -1684,6 +1731,46 @@ mod tests {
         assert!(session.window(dest).is_none());
         assert_eq!(tab_ids(session.window(next).unwrap()), [hidden, moved]);
         assert!(session.closed_windows.is_empty());
+    }
+
+    #[test]
+    fn group_transfer_round_trip_preserves_order_and_closes_only_empty_source() {
+        let mut s = Session::default();
+        let w = s.new_window("keep".into());
+        let keep = s.window(w).unwrap().active;
+        let a = s.new_tab(w, "a".into(), true);
+        let b = s.new_tab(w, "b".into(), false);
+        let g = s.create_group(a, "Reading".into(), "blue".into()).unwrap();
+        s.set_group(b, Some(g));
+        s.toggle_split(w, b);
+        let popped = s.move_group_to_new_window(w, g).unwrap();
+        let before = s.clone();
+        assert!(!s.transfer_group(popped, g, popped, 0));
+        assert!(!s.transfer_group(popped, g, w, 99));
+        assert!(!s.transfer_group(popped, g, 9999, 0));
+        assert_eq!(s, before);
+        assert!(s.transfer_group(popped, g, w, 0));
+        assert!(s.window(popped).is_none());
+        let win = s.window(w).unwrap();
+        assert_eq!(
+            win.tabs.iter().map(|t| t.id).collect::<Vec<_>>(),
+            [a, b, keep]
+        );
+        assert_eq!((win.active, win.split), (a, Some(b)));
+        assert_eq!(win.groups, before.window(popped).unwrap().groups);
+        s.toggle_group(w, g);
+        let dest = s.new_window("dest".into());
+        let selected = s.window(dest).unwrap().active;
+        s.toggle_pin(selected);
+        assert!(s.transfer_group(w, g, dest, 0));
+        assert_eq!(s.window(w).unwrap().active, keep);
+        let win = s.window(dest).unwrap();
+        assert!(win.groups[0].collapsed);
+        assert_eq!(win.active, selected);
+        assert_eq!(
+            win.tabs.iter().map(|t| t.id).collect::<Vec<_>>(),
+            [selected, a, b]
+        );
     }
 
     #[test]

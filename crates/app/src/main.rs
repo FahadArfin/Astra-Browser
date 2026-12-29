@@ -228,6 +228,8 @@ enum Msg {
     GroupDrop(u64, u64, u64),
     UnlinkDrop(u64, u64, usize),
     MoveGroup(u64, u64, Action, bool),
+    TransferGroup(u64, u64, u64, usize),
+    TearGroup(u64, u64, i32, i32),
     Drag(u64, u64, u64, usize),
     TearOff(u64, u64, i32, i32),
     SettingsApply(u64, u64, Box<model::Settings>, Option<Action>),

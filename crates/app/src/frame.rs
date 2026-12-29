@@ -2311,7 +2311,7 @@ unsafe fn tab_drop_target(
     hwnd: HWND,
     src: &Host,
     source_view: &Snapshot,
-    dragged: u64,
+    dragged: Option<u64>,
     mut p: POINT,
 ) -> Option<TabDropTarget> {
     if ClientToScreen(hwnd, &mut p) == 0 {
@@ -2338,7 +2338,7 @@ unsafe fn tab_drop_target(
     }
     // Only a tab captured by this frame may split it. A drag on the
     // empty part of the title row stays with Windows for normal Snap.
-    if dest == hwnd {
+    if let Some(dragged) = dragged.filter(|_| dest == hwnd) {
         if let Some(on_left) = split_hint::side(&view.layout, view.geometry.2, p) {
             let w = &view.window;
             if w.split_peer(dragged).is_some()
@@ -2371,9 +2371,13 @@ unsafe fn tab_drop_target(
 
 fn marker_rect(view: &Snapshot, p: POINT, pinned: bool) -> Option<RECT> {
     let (_, r, after) = insertion_anchor(view, p, Some(pinned))?;
+    Some(boundary_marker(view, r, after))
+}
+
+fn boundary_marker(view: &Snapshot, r: RECT, after: bool) -> RECT {
     let half = pixels(2, view.geometry.2).max(1);
     let inset = pixels(5, view.geometry.2);
-    Some(if view.settings.vertical {
+    if view.settings.vertical {
         let y = if after { r.bottom } else { r.top };
         RECT {
             left: r.left + inset,
@@ -2389,7 +2393,7 @@ fn marker_rect(view: &Snapshot, p: POINT, pinned: bool) -> Option<RECT> {
             right: x + half,
             bottom: r.bottom - inset,
         }
-    })
+    }
 }
 
 unsafe fn update_tab_drop_marker(next: Option<TabDropMarker>) {
@@ -2431,7 +2435,7 @@ unsafe fn cancel_tab_drag(hwnd: HWND, state: &Host) {
 }
 
 unsafe fn tab_drag_feedback(hwnd: HWND, src: &Host, view: &Snapshot, id: u64, p: POINT) {
-    let target = tab_drop_target(hwnd, src, view, id, p);
+    let target = tab_drop_target(hwnd, src, view, Some(id), p);
     if GetCapture() != hwnd {
         return;
     }
@@ -2507,7 +2511,7 @@ unsafe fn drop_tab(
     intent: (Option<u64>, bool),
 ) {
     let wid = view.window.id;
-    match tab_drop_target(hwnd, src, view, id, p) {
+    match tab_drop_target(hwnd, src, view, Some(id), p) {
         Some(TabDropTarget::Split { on_left }) => queue(Msg::SplitDrop {
             wid,
             dragged: id,
@@ -2968,17 +2972,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                         state.press.set(Some(press));
                         state.preview.cancel(hwnd);
                         hover(hwnd, &state, &view, None);
-                        let delta = if view.settings.vertical {
-                            p.y - start.y
-                        } else {
-                            p.x - start.x
-                        };
-                        state.group_motion.preview(
-                            hwnd,
-                            &view,
-                            layout.group_drag(&view.window, gid, delta).map(|v| v.0),
-                        );
-                        SetCursor(LoadCursorW(null_mut(), IDC_SIZEALL));
+                        group_motion::drag(hwnd, &state, &view, gid, start, p, false);
                     }
                 }
                 Some(
@@ -3050,17 +3044,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 return 0;
             };
             if let Action::ToggleGroup(gid) = press.action {
-                if press.dragging && GetCapture() == hwnd && in_tab_strip(layout, p) {
-                    let delta = if view.settings.vertical {
-                        p.y - press.start.y
-                    } else {
-                        p.x - press.start.x
-                    };
-                    if let Some((_, Some((anchor, after)))) =
-                        layout.group_drag(&view.window, gid, delta)
-                    {
-                        queue(Msg::MoveGroup(wid, gid, anchor, after));
-                    }
+                if press.dragging && GetCapture() == hwnd {
+                    group_motion::drag(hwnd, &state, &view, gid, press.start, p, true);
                 }
             }
             let intent = match press.action {

@@ -1647,6 +1647,57 @@ impl App {
                     queue(Msg::Act(wid, Action::EditGroup(group)));
                 }
             }
+            Msg::TearGroup(wid, gid, x, y) => {
+                let Some(src) = self.frames.get(&wid).filter(|f| !f.fullscreen) else {
+                    return Ok(());
+                };
+                let Some(window) = self.state.session.window(wid) else {
+                    return Ok(());
+                };
+                if !window
+                    .group_tabs(gid)
+                    .any(|t| t.workspace == window.workspace)
+                {
+                    return Ok(());
+                }
+                let placement = src.tear_off_bounds(x, y);
+                if window.tabs.iter().all(|t| t.group == Some(gid)) {
+                    if let Some(bounds) = placement {
+                        src.move_to_drop(bounds);
+                        self.dirty = true;
+                    }
+                } else if let Some(dest) = self.state.session.move_group_to_new_window(wid, gid) {
+                    if let Some(w) = self.state.session.window_mut(dest) {
+                        w.bounds = placement;
+                    }
+                    self.dirty = true;
+                    self.sync()?;
+                    if let Some(frame) = self.frames.get(&dest) {
+                        unsafe {
+                            SetForegroundWindow(frame.hwnd);
+                        }
+                    }
+                    self.focus_view(dest);
+                    return Ok(());
+                }
+            }
+            Msg::TransferGroup(wid, gid, to, index) => {
+                if !self.frames.contains_key(&wid)
+                    || !self.frames.contains_key(&to)
+                    || !self.state.session.transfer_group(wid, gid, to, index)
+                {
+                    return Ok(());
+                }
+                self.dirty = true;
+                self.sync()?;
+                if let Some(frame) = self.frames.get(&to) {
+                    unsafe {
+                        SetForegroundWindow(frame.hwnd);
+                    }
+                }
+                self.focus_view(to);
+                return Ok(());
+            }
             Msg::MoveGroup(wid, gid, anchor, after) => {
                 self.dirty |= self.state.session.reorder_group(wid, gid, anchor, after);
             }
