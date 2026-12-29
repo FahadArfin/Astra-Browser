@@ -126,6 +126,25 @@ impl App {
         risk: bool,
         scroll: Option<i32>,
     ) -> Result<(), String> {
+        let id = check.id;
+        let issued = check.issued;
+        let embedded = check.player.as_ref().is_some_and(PlayerWindow::embedded);
+        let result = self.apply_unload(check, risk, scroll);
+        if embedded {
+            // A failed edit or transfer check must also release the hidden
+            // player. Never retire a newer attempt from a late callback.
+            self.native_players
+                .retain(|p| p.tab != id || !p.pending || p.started > issued);
+        }
+        result
+    }
+
+    fn apply_unload(
+        &mut self,
+        check: Check,
+        risk: bool,
+        scroll: Option<i32>,
+    ) -> Result<(), String> {
         let Check {
             window,
             id,
@@ -149,6 +168,16 @@ impl App {
         }
         downloads::refresh(&live.view.core);
         if risk || issued.elapsed() > Duration::from_secs(3) || downloads::active(id) {
+            if self
+                .native_players
+                .iter()
+                .any(|p| p.tab == id && p.pending && p.automatic && p.started <= issued)
+            {
+                if let Some(attempt) = self.native_attempts.get_mut(&id) {
+                    attempt.retry_at = None;
+                }
+                return Ok(());
+            }
             if let Some(frame) = self.frames.get(&window) {
                 dialog::info(
                     frame.hwnd,
@@ -171,7 +200,7 @@ impl App {
             let Some(session) = self
                 .native_players
                 .iter_mut()
-                .find(|p| p.tab == id && p.pending)
+                .find(|p| p.tab == id && p.pending && p.started <= issued)
             else {
                 return Ok(());
             };
@@ -320,12 +349,22 @@ impl App {
     /// Use the shell's existing maintenance tick. A missing player, changed
     /// document or stale command leaves the page loaded.
     pub(super) fn pump_video_handoff(&mut self) {
-        let Some(mut handoff) = self.video_handoff.take() else {
+        let Some(handoff) = self.video_handoff.take() else {
             return;
         };
+        let id = handoff.check.id;
+        if !self.advance_video_handoff(handoff) {
+            // The receiver is gone. A muted worker can no longer attach to
+            // this document and would otherwise block a retry for 24 seconds.
+            self.native_players.retain(|p| p.tab != id || !p.pending);
+        }
+    }
+
+    // True while waiting for playback or for the final edit check.
+    fn advance_video_handoff(&mut self, mut handoff: Handoff) -> bool {
         let check = &mut handoff.check;
         let Some(live) = self.live.get(&check.id) else {
-            return;
+            return false;
         };
         if self.closing.is_some()
             || check.issued.elapsed() > HANDOFF_WAIT
@@ -339,17 +378,17 @@ impl App {
                 .tab(check.id)
                 .is_none_or(|tab| tab.url != handoff.source)
         {
-            return;
+            return false;
         }
         if check.player.is_none() {
             match handoff.launch.try_recv() {
                 Ok(player) => check.player = Some(player),
-                Err(TryRecvError::Disconnected) => return,
+                Err(TryRecvError::Disconnected) => return false,
                 Err(TryRecvError::Empty) => {}
             }
         }
         if check.player.as_ref().is_some_and(|host| !host.running()) {
-            return;
+            return false;
         }
         if !check
             .player
@@ -357,7 +396,7 @@ impl App {
             .is_some_and(PlayerWindow::ready_for_handoff)
         {
             self.video_handoff = Some(handoff);
-            return;
+            return true;
         }
         if live.view.capture_blocks_reclaim()
             || live
@@ -366,13 +405,14 @@ impl App {
                 .is_none()
             || !check.stamp.is_current()
         {
-            return;
+            return false;
         }
         let mut check = handoff.check;
         check.issued = Instant::now();
         engine::security::edits(&live.view.core, move |risk, scroll| {
             queue(Msg::UnloadChecked(check, risk, scroll));
         });
+        true
     }
 }
 

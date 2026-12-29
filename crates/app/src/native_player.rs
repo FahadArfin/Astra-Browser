@@ -154,12 +154,38 @@ pub(super) struct Control {
     pub commands: mpsc::Receiver<&'static str>,
 }
 
+// Bound retries per tab and canonical video. A manual return to the web
+// must survive the site's playlist and tracking-parameter rewrites.
+pub(super) struct Attempt {
+    source: Source,
+    pub(super) retry_at: Option<std::time::Instant>,
+}
+
+impl Attempt {
+    fn stay_on_web(source: Source) -> Self {
+        Self {
+            source,
+            retry_at: None,
+        }
+    }
+
+    fn next(previous: Option<&Self>, source: Source, now: std::time::Instant) -> Option<Self> {
+        if let Some(attempt) = previous.filter(|a| a.source == source) {
+            return (now >= attempt.retry_at?).then(|| Self::stay_on_web(source));
+        }
+        Some(Self {
+            source,
+            retry_at: Some(now + std::time::Duration::from_secs(5)),
+        })
+    }
+}
+
 pub(super) struct Session {
     owner: u64,
     pub(super) tab: u64,
     pub(super) pending: bool,
-    automatic: bool,
-    started: std::time::Instant,
+    pub(super) automatic: bool,
+    pub(super) started: std::time::Instant,
     host: Host,
     fullscreen: Arc<AtomicBool>,
     commands: mpsc::SyncSender<&'static str>,
@@ -368,10 +394,11 @@ impl App {
         true
     }
 
-    // A manual return or a failed resolver stays on the site for this video.
+    // An explicit return stays on the site for this video.
     fn go_website(&mut self, wid: u64, id: u64, url: &str) -> Result<(), String> {
         if let Some(source) = Source::parse(url) {
-            self.native_attempts.insert(id, source);
+            self.native_attempts
+                .insert(id, Attempt::stay_on_web(source));
         }
         self.go_inner(wid, url)
     }
@@ -382,11 +409,11 @@ impl App {
             return;
         }
         if !live_page {
-            self.native_attempts.retain(|id, source| {
+            self.native_attempts.retain(|id, attempt| {
                 self.state
                     .session
                     .tab(*id)
-                    .is_some_and(|t| Source::parse(&t.url).as_ref() == Some(source))
+                    .is_some_and(|t| Source::parse(&t.url).as_ref() == Some(&attempt.source))
             });
         }
         for index in 0..self.state.session.windows.len() {
@@ -411,8 +438,17 @@ impl App {
                 self.native_attempts.remove(&id);
                 continue;
             };
-            if self.native_attempts.get(&id) == Some(&source)
-                || self.native_players.iter().any(|p| p.source == source)
+            let Some(attempt) = Attempt::next(
+                self.native_attempts.get(&id),
+                source,
+                std::time::Instant::now(),
+            ) else {
+                continue;
+            };
+            if self
+                .native_players
+                .iter()
+                .any(|p| p.source == attempt.source)
             {
                 continue;
             }
@@ -426,7 +462,8 @@ impl App {
             {
                 continue;
             }
-            self.native_attempts.insert(id, source.clone());
+            let source = attempt.source.clone();
+            self.native_attempts.insert(id, attempt);
             if live_page {
                 let _ = self.handoff_video(wid, id, Some(source), true);
             } else if self.start_native(wid, source, None, true).is_ok() {
@@ -625,5 +662,36 @@ impl App {
             self.dirty = true;
             let _ = self.sync();
         }
+    }
+}
+
+#[cfg(test)]
+mod auto_tests {
+    use super::{Attempt, Source};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn interrupted_radio_link_retries_once_and_manual_return_sticks() {
+        let video = Source::parse(
+            "https://www.youtube.com/watch?v=aqz-KE-bpKQ&list=RDaqz-KE-bpKQ&start_radio=1",
+        )
+        .unwrap();
+        let canonical = Source::parse("https://www.youtube.com/watch?v=aqz-KE-bpKQ").unwrap();
+        assert_eq!(video, canonical);
+        let now = Instant::now();
+        let later = now + Duration::from_secs(5);
+        let first = Attempt::next(None, video.clone(), now).unwrap();
+        assert!(Attempt::next(Some(&first), canonical.clone(), now).is_none());
+        let second = Attempt::next(Some(&first), canonical.clone(), later).unwrap();
+        assert!(Attempt::next(
+            Some(&second),
+            video.clone(),
+            later + Duration::from_secs(60)
+        )
+        .is_none());
+        let manual = Attempt::stay_on_web(video);
+        assert!(Attempt::next(Some(&manual), canonical, later).is_none());
+        let channel = Source::parse("https://www.twitch.tv/eslcs").unwrap();
+        assert!(Attempt::next(Some(&manual), channel, now).is_some());
     }
 }

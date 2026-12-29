@@ -400,7 +400,7 @@ struct App {
     modifiers: [bool; 3],
     native_players: Vec<native_player::Session>,
     player_hold: std::cell::Cell<Option<native_player::Hold>>,
-    native_attempts: HashMap<u64, native_player::Source>,
+    native_attempts: HashMap<u64, native_player::Attempt>,
     video_handoff: Option<unload::Handoff>,
     last_sweep: Instant,
     pressure: model::lifecycle::Pressure,

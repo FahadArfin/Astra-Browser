@@ -296,6 +296,10 @@ impl App {
         let old_page_theme = self.state.settings.page_theme;
         let old_sleep_minutes = self.state.settings.sleep_minutes;
         let old_exclusions = self.state.settings.exclusions.clone();
+        if self.state.settings.auto_native_player != next.auto_native_player {
+            self.native_attempts.clear();
+            self.native_players.retain(|p| !(p.pending && p.automatic));
+        }
         self.state.settings = next;
         self.dirty = true;
         if self.state.settings.sleep_minutes != old_sleep_minutes
@@ -1094,6 +1098,9 @@ impl App {
                     }
                     return Ok(());
                 };
+                if matches!(a, Reload | HardReload) {
+                    self.native_attempts.remove(&id);
+                }
                 let c = &l.view.core;
                 match a {
                     Back => unsafe {
