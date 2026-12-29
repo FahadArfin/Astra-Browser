@@ -711,7 +711,8 @@ impl App {
                     }
                     VK_RETURN => {
                         if msg.lParam & (1 << 30) == 0 {
-                            if let Some(url) = site.query(&f.text()) {
+                            if let Some(url) = self.popup.value().or_else(|| site.query(&f.text()))
+                            {
                                 self.popup.hide();
                                 queue(Msg::Go(wid, url));
                             }
@@ -814,7 +815,9 @@ impl App {
             if r == 0 {
                 break;
             }
-            if m.message == WM_TIMER
+            if m.message == suggestions::predict::READY && m.hwnd.is_null() {
+                self.popup.finish(&self.frames, &self.state.settings);
+            } else if m.message == WM_TIMER
                 && m.hwnd.is_null()
                 && self
                     .gpu_report

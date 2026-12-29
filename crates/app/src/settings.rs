@@ -87,6 +87,7 @@ const RESTORE: u16 = 120;
 const HOME: u16 = 121;
 const SEARCH: u16 = 122;
 const BACKGROUND: u16 = 123;
+const PREDICTIONS: u16 = 617;
 const HTTPS_ONLY: u16 = 607;
 const AUTO_NATIVE: u16 = 136;
 const MODE: u16 = 130;
@@ -729,6 +730,7 @@ macro_rules! settings_fields {
             RESTORE => restore,
             HOME => home,
             SEARCH => search,
+            PREDICTIONS => live_predictions,
             HTTPS_ONLY => https_only,
             AUTO_NATIVE => auto_native_player,
             MODE => mode,
@@ -863,6 +865,7 @@ unsafe fn populate(
         (COMPACT, settings.compact),
         (AUTO_FLOAT_VIDEO, settings.auto_float_video),
         (RESTORE, settings.restore),
+        (PREDICTIONS, settings.live_predictions),
         (HTTPS_ONLY, settings.https_only),
         (GPU_STRIP, settings.gpu_strip),
         (TAB_PREVIEWS, settings.tab_previews),
@@ -1017,6 +1020,7 @@ unsafe fn read_settings(
         (COMPACT, &mut settings.compact),
         (AUTO_FLOAT_VIDEO, &mut settings.auto_float_video),
         (RESTORE, &mut settings.restore),
+        (PREDICTIONS, &mut settings.live_predictions),
         (HTTPS_ONLY, &mut settings.https_only),
         (GPU_STRIP, &mut settings.gpu_strip),
         (TAB_PREVIEWS, &mut settings.tab_previews),

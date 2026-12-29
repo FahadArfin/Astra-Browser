@@ -17,7 +17,7 @@ use windows_sys::{
             Accessibility::{IsWinEventHookInstalled, NotifyWinEvent},
             Controls::WM_MOUSELEAVE,
             HiDpi::GetDpiForWindow,
-            Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT},
+            Input::KeyboardAndMouse::{GetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT},
             WindowsAndMessaging::*,
         },
     },
@@ -32,8 +32,10 @@ const MAX_ROWS: usize = 8;
 mod accessibility;
 mod animation;
 mod paint;
+pub(crate) mod predict;
 
 pub struct Suggestions {
+    predictions: predict::Predictions,
     // The window procedure holds a pointer to this allocation until WM_NCDESTROY.
     popup: Rc<RefCell<Popup>>,
 }
@@ -41,6 +43,7 @@ pub struct Suggestions {
 impl Default for Suggestions {
     fn default() -> Self {
         Self {
+            predictions: Default::default(),
             popup: Rc::new_cyclic(|weak| {
                 RefCell::new(Popup {
                     weak: weak.clone(),
@@ -52,11 +55,65 @@ impl Default for Suggestions {
 }
 
 impl Suggestions {
+    pub fn request(&self, site: crate::site_search::Site, text: &str) {
+        let popup = self.popup.borrow();
+        if popup.active
+            && popup
+                .items
+                .first()
+                .is_some_and(|r| r.0.starts_with("Search "))
+        {
+            self.predictions.request(site, text);
+        }
+    }
+
+    pub fn finish(
+        &mut self,
+        frames: &std::collections::HashMap<u64, crate::frame::Frame>,
+        settings: &model::Settings,
+    ) {
+        let Some((site, query, rows)) = self.predictions.take() else {
+            return;
+        };
+        let (edit, wid, mut items) = {
+            let popup = self.popup.borrow();
+            if !settings.live_predictions
+                || !popup.active
+                || popup.selected.is_some()
+                || popup.pressed.is_some()
+                || unsafe { GetFocus() } != popup.edit
+            {
+                return;
+            }
+            (popup.edit, popup.wid, popup.items.clone())
+        };
+        let Some(frame) = frames.get(&wid) else {
+            return;
+        };
+        if frame.edit != edit
+            || frame.address_is_composing()
+            || frame.text() != query
+            || frame
+                .search_site()
+                .unwrap_or(crate::site_search::Site::Google)
+                != site
+        {
+            return;
+        }
+        for row in rows {
+            if !items.iter().any(|r| r.1 == row.1) {
+                items.push(row);
+            }
+        }
+        self.show(frame.hwnd, edit, wid, items);
+    }
+
     pub fn refresh_theme(&mut self) {
         refresh_theme(&self.popup);
     }
 
     pub fn show(&mut self, hwnd: HWND, edit: HWND, wid: u64, mut items: Vec<(String, String)>) {
+        self.predictions.cancel();
         if items.is_empty() {
             self.hide();
             return;
@@ -129,6 +186,7 @@ impl Suggestions {
     }
 
     pub fn hide(&mut self) {
+        self.predictions.cancel();
         hide(&self.popup);
     }
 

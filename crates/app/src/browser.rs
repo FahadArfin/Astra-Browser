@@ -2023,6 +2023,17 @@ impl App {
                                 wid,
                                 crate::site_search::rows(&value, &self.state, f.search_site()),
                             );
+                            let settings = &self.state.settings;
+                            if settings.live_predictions && !self.profile.private {
+                                if let Some(site) = f.search_site().or_else(|| {
+                                    settings
+                                        .search
+                                        .eq_ignore_ascii_case("Google")
+                                        .then_some(crate::site_search::Site::Google)
+                                }) {
+                                    self.popup.request(site, &value);
+                                }
+                            }
                         }
                     }
                 }

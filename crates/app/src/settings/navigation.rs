@@ -145,6 +145,7 @@ static INDEX: &[Entry] = {
         Entry::setting(Startup, "Restore previous windows and tabs", RESTORE, "session launch continue reopen startup"),
         Entry::setting(Startup, "Home page", HOME, "homepage start url address"),
         Entry::setting(Startup, "Search engine", SEARCH, "address bar google bing duckduckgo brave ecosia"),
+        Entry::setting(Startup, "Show live Google and YouTube suggestions", super::PREDICTIONS, "address bar autocomplete predictions search privacy"),
         Entry::setting(Startup, "Require HTTPS for web pages", HTTPS_ONLY, "secure upgrade http https only"),
         Entry::setting(Downloads, "Open downloads", DOWNLOAD_MANAGE, "files transfers download history"),
         Entry::setting(Downloads, "Open downloads folder", DOWNLOAD_FOLDER, "directory location explorer files"),

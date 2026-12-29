@@ -1,4 +1,4 @@
-# Astra Browser 0.1.72 user guide
+# Astra Browser 0.1.73 user guide
 
 Astra is a local Windows x64 browser built in Rust. Its frame, address field, tabs, start page, menus, preferences, import wizard and task manager use Win32. Microsoft Edge WebView2 Evergreen renders websites. A new empty window starts without a web renderer.
 
@@ -6,7 +6,7 @@ Astra is a local Windows x64 browser built in Rust. Its frame, address field, ta
 
 [Download the latest Windows release](https://github.com/FahadArfin/Astra-Browser/releases/latest) · [Privacy and security](SECURITY.md) · [Limitations](KNOWN_LIMITATIONS.md)
 
-This guide covers Astra 0.1.72. Check the version on the release page before following the WebRust2 setup steps.
+This guide covers Astra 0.1.73. Check the version on the release page before following the WebRust2 setup steps.
 
 ![Astra 0.1.23 on Windows with the Alpine night new tab page](https://raw.githubusercontent.com/FahadArfin/Astra-Browser/main/assets/new-tab.png)
 
@@ -40,7 +40,7 @@ Reuse the same configuration to start a fresh session with the same Astra build.
 
 **Experimental, for public test videos only.** WebRust2 MSE runs official YouTube and Twitch embeds in a separate player built with Servo and GStreamer. The standard launch uses the current Windows user token with process and image controls. Avoid private URLs, sign-ins and credentials. Your URL appears in process arguments.
 
-1. Locate the Astra 0.1.72 installation or extract its portable ZIP into a fresh writable folder on a local drive. This version requires WebRust2 MSE 0.1.8. If you upgraded an existing installation, close Astra and the Servo player, then move the old `WebRust2\mse` folder out of that installation for rollback. The MSE installer requires that target folder to be absent.
+1. Locate the Astra 0.1.73 installation or extract its portable ZIP into a fresh writable folder on a local drive. This version requires WebRust2 MSE 0.1.8. If you upgraded an existing installation, close Astra and the Servo player, then move the old `WebRust2\mse` folder out of that installation for rollback. The MSE installer requires that target folder to be absent.
 2. Verify the MSE ZIP before extracting it. Use the installer from x64 PowerShell 7.3 or later. Pass `-AstraDirectory` with the folder containing astra.exe. The installer checks the required GStreamer packages and puts the private runtime under `WebRust2\mse`. [MSE 0.1.8 download and checksum](https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.8) · [Verification and setup](https://github.com/FahadArfin/WebRust2/blob/mse-v0.1.8/mse/package/INSTALL.md)
 3. From the folder containing astra.exe, run one of these commands.
 
@@ -232,7 +232,7 @@ Use Windows 11 x64 with the [WebView2 Evergreen Runtime](https://developer.micro
 
 - Run **astra.exe** to use regular storage in `%LOCALAPPDATA%\Astra`. A first-run dialog offers import or a fresh start.
 - For portable use, extract the entire ZIP to a writable directory and open **Launch Astra Portable.cmd**. This launcher keeps the data root in the adjacent `profile` folder. Opening the EXE directly uses regular local storage. Keep portable profiles private. Website sessions protected by Windows may not transfer between computers.
-- For a per-user installation, run **Astra-Browser-0.1.72-win-x64-Setup.exe**. Remove Astra from Windows **Settings → Apps → Installed apps**. The uninstaller leaves browsing data intact. Setup does not change the default browser.
+- For a per-user installation, run **Astra-Browser-0.1.73-win-x64-Setup.exe**. Remove Astra from Windows **Settings → Apps → Installed apps**. The uninstaller leaves browsing data intact. Setup does not change the default browser.
 
 For an isolated trial from a PowerShell prompt in the extracted folder, run
 
@@ -294,7 +294,8 @@ Tabs and window controls share the top row. Drop one HTTPS link on the tab strip
 | Play or pause the current page | Ctrl+Shift+Space or the media play/pause key |
 | Change the largest visible image | Alt+Plus to enlarge, Alt+Minus to shrink, Alt+0 to reset |
 | Search Google or YouTube directly | Type google.com or youtube.com, press Tab, type your query and press Enter. Escape returns to the domain. Backspace also leaves an empty site search. |
-| Show local matches | Press Ctrl+Down in the address bar for open tabs, bookmarks and history. Normal typing suggests destinations locally without sending keystrokes to a search engine. |
+| Live predictions | Under **Settings → Start, home and search → Address bar**, enable **Show live Google and YouTube suggestions**. After a pause, Astra sends partial searches to Google for Google searches and YouTube Tab searches. Use ↓ and Enter to choose a suggestion. Off by default and unavailable in private windows. |
+| Show local matches | Press Ctrl+Down in the address bar for open tabs, bookmarks and history. Local matches stay on this device. |
 | Move between page, address bar and browser controls | F6 or Shift+F6. Use Tab or arrow keys, Enter or Space to activate, and Escape to leave. |
 | Translate selected text | Ctrl+Shift+Y or **Page → Translate text** |
 | Change the default zoom | **Settings → Appearance**. Ctrl+0 removes the current site’s override. |
