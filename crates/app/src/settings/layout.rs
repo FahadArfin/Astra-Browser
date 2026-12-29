@@ -461,6 +461,7 @@ pub(super) fn layout() -> Template {
     form.note("Choose a percentage from 25% to 500%.");
     form.group("New tab page");
     form.combo(BACKGROUND, "&Background");
+    form.action(super::EDIT_SITES, "Choose home shortcuts");
     form.button(super::PREVIEW_BACKGROUND, "Preview in new tab", 174);
 
     form.page(Page::Startup);

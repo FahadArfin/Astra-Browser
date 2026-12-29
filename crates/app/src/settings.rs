@@ -111,6 +111,7 @@ const BLOCK_KNOWN_TRACKERS: u16 = 162;
 const TRACKER_EXCEPTIONS: u16 = 163;
 const TRACKER_DETAILS: u16 = 164;
 
+const EDIT_SITES: u16 = 395;
 const MAX_INPUT: usize = 8192;
 const MAX_BLOCKED_HOSTS: usize = 8192;
 const MAX_TRACKER_EXCEPTIONS: usize = 256;
@@ -119,18 +120,18 @@ const MAX_FILTER_INPUT: usize = (MAX_BLOCKED_HOSTS + 1) * 1024;
 const MAX_TRACKER_INPUT: usize = (MAX_TRACKER_EXCEPTIONS + 1) * 1024;
 
 // Labels and persisted values share an ordering for native combo-box selection.
-const THEMES: &[(&str, &str)] = &[
+pub(crate) const THEMES: &[(&str, &str)] = &[
     ("Follow system", "system"),
     ("Light", "light"),
     ("Dark", "dark"),
 ];
-const BACKGROUNDS: &[(&str, &str)] = &[
+pub(crate) const BACKGROUNDS: &[(&str, &str)] = &[
     ("Match browser theme", "auto"),
     ("Alpine night", "night"),
     ("Alpine dawn", "dawn"),
     ("Solid color", "plain"),
 ];
-const SEARCH_ENGINES: &[(&str, &str)] = &[
+pub(crate) const SEARCH_ENGINES: &[(&str, &str)] = &[
     ("Google", "Google"),
     ("Bing", "Bing"),
     ("DuckDuckGo", "DuckDuckGo"),

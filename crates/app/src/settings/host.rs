@@ -77,8 +77,13 @@ impl Panel {
         }
         let identity = if profile.private {
             "Private window\nTemporary browsing session".to_owned()
-        } else {
+        } else if settings.profile_label.is_empty() {
             format!("{}\nLocal profile on this device", profile.name)
+        } else {
+            format!(
+                "{}\nLocal profile · {}",
+                settings.profile_label, profile.name
+            )
         };
         unsafe {
             set_text(hwnd, PROFILE_IDENTITY, &identity);
@@ -541,6 +546,7 @@ impl State {
             }
             (SAVE_CHANGES, BN_CLICKED) => self.submit(hwnd, None, false),
             (RESET_EDITS, BN_CLICKED) => self.reset(hwnd),
+            (EDIT_SITES, BN_CLICKED) => queue(Msg::EditSites(self.wid.get())),
             (PREVIEW_BACKGROUND, BN_CLICKED) => queue(Msg::Act(self.wid.get(), Action::NewTab)),
             (ACCENT, BN_CLICKED) => {
                 if choose_accent(hwnd, self) {

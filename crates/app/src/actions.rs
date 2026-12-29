@@ -665,7 +665,7 @@ impl App {
                 }
             }
             Quick(i) => {
-                if let Some((_, url)) = ui::home::LINKS.get(i) {
+                if let Some((_, url)) = ui::home::site(i) {
                     return self.go(wid, url);
                 }
             }
@@ -1252,6 +1252,7 @@ impl App {
             self.state.settings.first_run = false;
             self.dirty = true;
             if decision.is_none() {
+                store.save_ref(&self.state)?;
                 if let Some(frame) = self.frames.get(&wid) {
                     frame.focus_address();
                 }
@@ -1261,6 +1262,34 @@ impl App {
             return Ok(());
         };
         match decision {
+            wizard::Decision::Guided(mut draft) => {
+                draft.settings.first_run = false;
+                if self.env.is_none() && !self.initializing {
+                    self.extensions = draft.settings.extensions;
+                }
+                self.apply_preferences(wid, hwnd, draft.settings, None);
+                self.save()?;
+                self.sync()?;
+                if draft.import {
+                    self.import(wid, hwnd, false)?;
+                }
+                if draft.google {
+                    queue(Msg::DroppedLink(wid, "https://accounts.google.com/".into()));
+                }
+                if draft.microsoft {
+                    queue(Msg::DroppedLink(
+                        wid,
+                        "https://account.microsoft.com/".into(),
+                    ));
+                }
+                if draft.reading {
+                    if self.extensions {
+                        return self
+                            .request_profile_tool(wid, Tool::Extensions(EntryPoint::Reading));
+                    }
+                    dialog::info(hwnd,"Reading Time","Restart Astra, then choose Extensions → Get extensions → Astra Reading Time.");
+                }
+            }
             wizard::Decision::Merge(request) => {
                 import_adapter::check_window_capacity(
                     self.state.session.windows.len(),

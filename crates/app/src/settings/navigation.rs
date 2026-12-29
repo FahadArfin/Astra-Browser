@@ -130,6 +130,7 @@ static INDEX: &[Entry] = {
         Entry::setting(Profiles, "Import browser data", PROFILE_IMPORT, "bookmarks favorites passwords history migrate transfer"),
         Entry::setting(Passwords, "Password managers", PASSWORD_MANAGE, "credentials autofill login vault"),
         Entry::setting(Appearance, "Browser theme", THEME, "dark light system colors mode"),
+        Entry::setting(Appearance, "Choose home shortcuts", super::EDIT_SITES, "new tab quick links icons apps favorites"),
         Entry::setting(Appearance, "New tab background", BACKGROUND, "wallpaper image alpine night dawn solid color gradient"),
         Entry::setting(Appearance, "Accent color", ACCENT, "colour highlight custom"),
         Entry::setting(Appearance, "Use Mica", MICA, "backdrop transparency material"),

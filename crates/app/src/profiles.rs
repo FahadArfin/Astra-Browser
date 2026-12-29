@@ -63,6 +63,45 @@ fn redirected(meta: &Metadata) -> bool {
     meta.is_symlink()
 }
 
+pub(crate) fn reading_bundle(profile: &Path) -> Result<PathBuf, String> {
+    use std::io::Write;
+    let folder = profile.join("reading-time-v1");
+    let files = [
+        (
+            "manifest.json",
+            include_bytes!("../../../extensions/reading-time/manifest.json").as_slice(),
+        ),
+        (
+            "reading.js",
+            include_bytes!("../../../extensions/reading-time/reading.js").as_slice(),
+        ),
+    ];
+    match fs::create_dir(&folder) {
+        Ok(()) => {
+            for (name, data) in files {
+                fs::File::create_new(folder.join(name))
+                    .and_then(|mut f| f.write_all(data))
+                    .map_err(io_error)?;
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && directory(&folder) => {
+            for (name, data) in files {
+                let p = folder.join(name);
+                let meta = fs::symlink_metadata(&p).map_err(io_error)?;
+                if redirected(&meta)
+                    || !meta.is_file()
+                    || meta.len() != data.len() as u64
+                    || fs::read(&p).map_err(io_error)? != data
+                {
+                    return Err("Reading Time files have changed. Installation stopped.".into());
+                }
+            }
+        }
+        Err(e) => return Err(io_error(e)),
+    }
+    Ok(folder)
+}
+
 fn directory(path: &Path) -> bool {
     path.symlink_metadata()
         .is_ok_and(|m| m.is_dir() && !redirected(&m))

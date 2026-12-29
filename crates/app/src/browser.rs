@@ -1461,6 +1461,17 @@ impl App {
             Msg::NavigationHistory(wid, back) => self.request_navigation_history(wid, back),
             Msg::NavigationHistoryReady(reply) => self.show_navigation_history(reply),
             Msg::Act(wid, a) => return self.action(wid, a, None, None),
+            Msg::EditSites(wid) => {
+                if let Some(frame) = self.frames.get(&wid) {
+                    if let Some(sites) =
+                        wizard::setup::choose_sites(frame.hwnd, &self.state.settings)
+                    {
+                        self.state.settings.home_sites = sites;
+                        self.dirty = true;
+                        self.sync()?;
+                    }
+                }
+            }
             Msg::ToggleAds(wid) => {
                 if let Some(frame) = self.frames.get(&wid) {
                     let mut next = self.state.settings.clone();

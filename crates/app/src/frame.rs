@@ -358,6 +358,7 @@ impl Snapshot {
                     Rc::new(Settings {
                         theme: settings.theme.clone(),
                         new_tab_background: settings.new_tab_background.clone(),
+                        home_sites: settings.home_sites,
                         accent: settings.accent,
                         vertical: settings.vertical,
                         collapsed: settings.collapsed,
@@ -477,6 +478,7 @@ impl Snapshot {
 
     fn matches_settings(&self, settings: &Settings) -> bool {
         self.settings.theme == settings.theme
+            && self.settings.home_sites == settings.home_sites
             && self.settings.new_tab_background == settings.new_tab_background
             && self.settings.accent == settings.accent
             && self.settings.vertical == settings.vertical
@@ -1195,7 +1197,10 @@ impl Frame {
                 self.apply_theme(s);
             }
             let repaint_page = theme_changed
-                || prev.is_some_and(|old| old.settings.new_tab_background != s.new_tab_background);
+                || prev.is_some_and(|old| {
+                    old.settings.home_sites != s.home_sites
+                        || old.settings.new_tab_background != s.new_tab_background
+                });
             let reactivated = self.host.show_on_activation.replace(false);
             if let Some(v) = prev {
                 if !theme_changed

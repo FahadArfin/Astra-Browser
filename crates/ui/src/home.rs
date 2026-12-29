@@ -26,7 +26,39 @@ pub const LINKS: &[(&str, &str)] = &[
     ("Gmail", "https://mail.google.com/"),
     ("Google Drive", "https://drive.google.com/"),
 ];
-const TILE_COUNT: usize = LINKS.len() + 1;
+pub const EXTRA: &[(&str, &str)] = &[
+    ("Bing", "https://www.bing.com/"),
+    ("Wikipedia", "https://www.wikipedia.org/"),
+    ("Amazon", "https://www.amazon.com/"),
+    ("Netflix", "https://www.netflix.com/"),
+    ("Outlook", "https://outlook.live.com/"),
+    ("Instagram", "https://www.instagram.com/"),
+    ("LinkedIn", "https://www.linkedin.com/"),
+];
+pub const COUNT: usize = LINKS.len() + EXTRA.len();
+pub fn site(index: usize) -> Option<&'static (&'static str, &'static str)> {
+    LINKS.iter().chain(EXTRA).nth(index)
+}
+const ART: [&[u8]; COUNT] = [
+    include_bytes!("../../../assets/quick/x.com.png"),
+    include_bytes!("../../../assets/quick/youtube.com.png"),
+    include_bytes!("../../../assets/quick/twitch.tv.png"),
+    include_bytes!("../../../assets/quick/kick.com.png"),
+    include_bytes!("../../../assets/quick/reddit.com.png"),
+    include_bytes!("../../../assets/quick/discord.com.png"),
+    include_bytes!("../../../assets/quick/github.com.png"),
+    include_bytes!("../../../assets/quick/chatgpt.com.png"),
+    include_bytes!("../../../assets/quick/google.com.png"),
+    include_bytes!("../../../assets/quick/mail.google.com.png"),
+    include_bytes!("../../../assets/quick/drive.google.com.png"),
+    include_bytes!("../../../assets/quick/bing.com.png"),
+    include_bytes!("../../../assets/quick/wikipedia.org.png"),
+    include_bytes!("../../../assets/quick/amazon.com.png"),
+    include_bytes!("../../../assets/quick/netflix.com.png"),
+    include_bytes!("../../../assets/quick/outlook.live.com.png"),
+    include_bytes!("../../../assets/quick/instagram.com.png"),
+    include_bytes!("../../../assets/quick/linkedin.com.png"),
+];
 
 pub struct HomeLayout {
     body: RECT,
@@ -34,7 +66,7 @@ pub struct HomeLayout {
     density: Density,
     brand: Option<RECT>,
     search: RECT,
-    links: [RECT; LINKS.len()],
+    links: [RECT; COUNT],
     import: Option<RECT>,
 }
 
@@ -129,13 +161,19 @@ impl HomeSpacing {
         self.search_height + self.grid_gap + rows as i32 * self.row_height
     }
 
-    fn fits(&self, width: i32, height: i32) -> bool {
-        let rows = TILE_COUNT.div_ceil(self.columns(width));
+    fn fits(&self, width: i32, height: i32, count: usize) -> bool {
+        let rows = count.div_ceil(self.columns(width));
         self.brand_height + self.search_gap + self.controls_height(rows) + self.top_margin <= height
     }
 }
 
-pub fn layout(body: RECT, dpi: u32) -> HomeLayout {
+#[cfg(test)]
+fn layout(body: RECT, dpi: u32) -> HomeLayout {
+    selected_layout(body, dpi, model::Settings::default().home_sites)
+}
+pub fn selected_layout(body: RECT, dpi: u32, sites: u32) -> HomeLayout {
+    let sites = sites & ((1 << COUNT) - 1);
+    let count = sites.count_ones() as usize + 1;
     let px = |value| scale(value, dpi);
     let width = (body.right - body.left).max(0);
     let height = (body.bottom - body.top).max(0);
@@ -145,15 +183,15 @@ pub fn layout(body: RECT, dpi: u32) -> HomeLayout {
     let search_width = available.min(px(588));
     let regular = HomeSpacing::new(dpi, Density::Regular);
     let compact = HomeSpacing::new(dpi, Density::Compact);
-    let (density, spacing) = if width >= px(528) && regular.fits(search_width, height) {
+    let (density, spacing) = if width >= px(528) && regular.fits(search_width, height, count) {
         (Density::Regular, regular)
-    } else if compact.fits(search_width, height) {
+    } else if compact.fits(search_width, height, count) {
         (Density::Compact, compact)
     } else {
         (Density::Minimal, HomeSpacing::new(dpi, Density::Minimal))
     };
     let columns = spacing.columns(search_width);
-    let rows = TILE_COUNT.div_ceil(columns);
+    let rows = count.div_ceil(columns);
     let cell_width = search_width / columns as i32;
     let controls_height = spacing.controls_height(rows);
     let brand_height = spacing.brand_height + spacing.search_gap;
@@ -172,7 +210,7 @@ pub fn layout(body: RECT, dpi: u32) -> HomeLayout {
     let grid_top = search.bottom + spacing.grid_gap;
     let cell = |index| {
         let row = index / columns;
-        let row_items = columns.min(TILE_COUNT - row * columns);
+        let row_items = columns.min(count - row * columns);
         let left =
             center - (row_items as i32 * cell_width) / 2 + (index % columns) as i32 * cell_width;
         let top = grid_top + row as i32 * spacing.row_height;
@@ -183,8 +221,16 @@ pub fn layout(body: RECT, dpi: u32) -> HomeLayout {
             spacing.row_height - px(2),
         )
     };
-    let links = std::array::from_fn(&cell);
-    let import = cell(LINKS.len());
+    let mut slot = 0;
+    let links = std::array::from_fn(|index| {
+        if sites & (1 << index) == 0 {
+            return RECT::default();
+        }
+        let r = cell(slot);
+        slot += 1;
+        r
+    });
+    let import = cell(slot);
     let import = (import.right > import.left && import.bottom <= body.bottom).then_some(import);
     HomeLayout {
         body,
@@ -382,22 +428,51 @@ unsafe fn paint_brand(
         mix(mark_color, theme.muted, 58)
     };
     let mark_bounds = rect(row_left, middle - mark_width / 2, mark_width, mark_width);
-    glyphs::draw(
-        icons,
-        hdc,
-        Mark::Orbit,
-        mark_bounds,
-        mark_width,
-        orbit_color,
-    );
-    let drawn = glyphs::draw(
-        icons,
-        hdc,
-        Mark::Compass,
-        mark_bounds,
-        mark_width,
-        mark_color,
-    );
+    use windows_sys::Win32::{System::LibraryLoader::GetModuleHandleW, UI::WindowsAndMessaging::*};
+    let icon = if theme.high {
+        std::ptr::null_mut()
+    } else {
+        LoadImageW(
+            GetModuleHandleW(std::ptr::null()),
+            1usize as _,
+            IMAGE_ICON,
+            mark_width,
+            mark_width,
+            LR_SHARED,
+        )
+    };
+    let drawn = if !icon.is_null()
+        && DrawIconEx(
+            hdc,
+            mark_bounds.left,
+            mark_bounds.top,
+            icon,
+            mark_width,
+            mark_width,
+            0,
+            std::ptr::null_mut(),
+            DI_NORMAL,
+        ) != 0
+    {
+        true
+    } else {
+        glyphs::draw(
+            icons,
+            hdc,
+            Mark::Orbit,
+            mark_bounds,
+            mark_width,
+            orbit_color,
+        );
+        glyphs::draw(
+            icons,
+            hdc,
+            Mark::Compass,
+            mark_bounds,
+            mark_width,
+            mark_color,
+        )
+    };
     let title_height = px(if regular { 66 } else { 32 });
     let word = rect(
         if drawn {
@@ -518,7 +593,11 @@ unsafe fn paint_link(
         );
     }
     let mark = index.map_or(Mark::Import, Mark::Service);
-    glyphs::draw(icons, hdc, mark, tile, px(glyph_size), glyph_ink);
+    if !index.is_some_and(|i| {
+        crate::icons::site_icon(hdc, i, ART[i], tile, px(glyph_size), rgb(tile_fill))
+    }) {
+        glyphs::draw(icons, hdc, mark, tile, px(glyph_size), glyph_ink);
+    }
     let text_top = tile.bottom + px(gap) + rise;
     let text = RECT {
         top: text_top,
@@ -527,7 +606,7 @@ unsafe fn paint_link(
     };
     let name = match index {
         Some(10) if font.width(hdc, LINKS[10].0) > text.right - text.left => "Drive",
-        Some(index) => LINKS[index].0,
+        Some(index) => site(index).unwrap().0,
         None => "Import",
     };
     if !theme.high {
@@ -731,6 +810,18 @@ fn mix(front: COLORREF, back: COLORREF, percent: u32) -> COLORREF {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selected_sites_keep_ids_and_pack_visible_shortcuts() {
+        for (i, png) in ART.iter().enumerate() {
+            assert!(crate::icons::valid_site_icon(png), "{}", site(i).unwrap().0);
+        }
+        let body = rect(0, 0, 1000, 700);
+        let home = selected_layout(body, 96, (1 << 3) | (1 << 17) | (1 << 31));
+        assert_eq!(home.links().map(|(i, _)| i).collect::<Vec<_>>(), [3, 17]);
+        assert_eq!(home.links[3].top, home.import.unwrap().top);
+        assert_eq!(selected_layout(body, 96, 0).hits().count(), 2);
+    }
 
     #[test]
     fn short_home_keeps_all_actions_inside_the_content_area() {

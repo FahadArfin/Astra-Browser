@@ -211,6 +211,7 @@ enum Msg {
     RefreshAppearance(u64),
     Close(u64),
     Act(u64, Action),
+    EditSites(u64),
     ToggleAds(u64),
     ExtensionSettings(u64),
     TabWheel(u64, i32),
@@ -420,6 +421,10 @@ unsafe extern "system" fn expire_previews(_: HWND, _: u32, _: usize, _: u32) {
 impl App {
     fn new(a: Args, profile: profiles::Profile) -> Result<Self, String> {
         let restart_options = runtime_restart::Options::for_startup(&a);
+        let fresh = !a.private
+            && !a.no_first
+            && !profile.dir.join("session.sqlite3").exists()
+            && profile.list().len() == 1;
         let (store, mut state, unclean) = if a.private {
             (None, State::default(), false)
         } else {
@@ -427,7 +432,7 @@ impl App {
             (Some(s), d, c)
         };
         navigation::sanitize(&mut state);
-        let first = state.settings.first_run && !a.private && !a.no_first;
+        let first = state.settings.first_run && fresh;
         if a.no_restore || !state.settings.restore {
             state.session = Default::default();
         }

@@ -129,6 +129,8 @@ pub struct Settings {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub extension_pages: BTreeMap<String, [Option<String>; 2]>,
     pub first_run: bool,
+    pub profile_label: String,
+    pub home_sites: u32,
     pub restore: bool,
 }
 impl Settings {
@@ -199,6 +201,8 @@ impl Default for Settings {
             extensions: false,
             extension_pages: BTreeMap::new(),
             first_run: true,
+            profile_label: String::new(),
+            home_sites: (1 << 11) - 1,
             restore: true,
         }
     }

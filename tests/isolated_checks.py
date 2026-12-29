@@ -58,6 +58,7 @@ CHECKS = {
     "reading_live": [],
     "appearance_live": [],
     "appearance_contrast": ["--require-high-contrast"],
+    "guided_setup_live": [],
     "extension_panel_live": [],
     "password_manager_action_live": [],
     "tracker_preset_live": [],

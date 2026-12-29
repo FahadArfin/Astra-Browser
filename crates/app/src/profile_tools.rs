@@ -299,6 +299,7 @@ impl App {
                     hwnd,
                     entry,
                     extension_ui::Context {
+                        profile_dir: &self.profile.dir,
                         core: &core,
                         frankerfacez_chat,
                     },

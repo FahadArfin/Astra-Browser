@@ -2175,7 +2175,7 @@ pub unsafe fn paint(
                 } else {
                     home::paint(
                         dc,
-                        &home::layout(r, dpi),
+                        &home::selected_layout(r, dpi, s.home_sites),
                         &crate::theme::Theme::from_palette(p.for_home(s, private)),
                         s.new_tab_background != "plain",
                         hover.as_ref(),

@@ -639,6 +639,7 @@ pub fn disabled(
 #[derive(Clone, Copy)]
 pub(crate) enum EntryPoint {
     Toolbar(u64),
+    Reading,
     Manager,
     ActionPicker(ActionScope),
 }
@@ -650,6 +651,7 @@ pub(crate) enum ActionScope {
 }
 
 pub(crate) struct Context<'a> {
+    pub(crate) profile_dir: &'a Path,
     pub(crate) core: &'a ICoreWebView2,
     pub(crate) frankerfacez_chat: Option<FrankerFaceZChat>,
 }
@@ -685,6 +687,8 @@ pub(crate) fn show(
             None
         },
         block_ads: settings.block_ads,
+        setup_reading: matches!(entry, EntryPoint::Reading),
+        profile_dir: context.profile_dir.to_owned(),
         core: context.core.clone(),
         frankerfacez_chat: context.frankerfacez_chat,
         inventory: inventory.to_vec(),
@@ -695,6 +699,9 @@ pub(crate) fn show(
     post(Box::new(move || {
         if unsafe { IsWindow(hwnd) } != 0 {
             match entry {
+                EntryPoint::Reading => {
+                    manager.reading();
+                }
                 EntryPoint::Manager | EntryPoint::Toolbar(_) => manager.refresh(),
                 EntryPoint::ActionPicker(scope) => manager.refresh_actions(scope),
             }
@@ -844,12 +851,13 @@ pub(crate) fn toolbar(
                         "Enable extensions in Settings"
                     }
                     .into(),
+                    "Astra Reading Time  ·  Included".into(),
                     "Back to extensions".into(),
                 ];
                 match crate::frame::with_action_flyout(hwnd, Action::Extensions, || {
                     dialog::choose_with_icons(hwnd, "Get extensions",
                         "Open a publisher’s release page. Extract the ZIP, then select the folder containing manifest.json.",
-                        &choices, None, &[ChoiceIcon::Extension, ChoiceIcon::Extension, ChoiceIcon::Folder, ChoiceIcon::Back])
+                        &choices, None, &[ChoiceIcon::Extension, ChoiceIcon::Extension, ChoiceIcon::Folder, ChoiceIcon::Extension, ChoiceIcon::Back])
                 }) {
                     Some(0) => {
                         open_url("https://github.com/uBlockOrigin/uBOL-home/releases/latest")
@@ -860,6 +868,13 @@ pub(crate) fn toolbar(
                             if !m.install() {
                                 continue;
                             }
+                        } else {
+                            crate::queue(crate::Msg::ExtensionSettings(wid));
+                        }
+                    }
+                    Some(3) => {
+                        if let Some(m) = manager {
+                            m.reading();
                         } else {
                             crate::queue(crate::Msg::ExtensionSettings(wid));
                         }
@@ -875,6 +890,8 @@ pub(crate) fn toolbar(
 }
 
 pub(crate) struct Manager {
+    setup_reading: bool,
+    profile_dir: std::path::PathBuf,
     toolbar_window: Option<u64>,
     block_ads: bool,
     hwnd: HWND,
@@ -1178,6 +1195,19 @@ impl Manager {
         let Some(folder) = dialog::folder(self.hwnd) else {
             return false;
         };
+        self.install_folder(folder)
+    }
+
+    fn reading(self: &Rc<Self>) {
+        match crate::profiles::reading_bundle(&self.profile_dir) {
+            Ok(folder) => {
+                self.install_folder(folder);
+            }
+            Err(e) => dialog::info(self.hwnd, "Reading Time", &e),
+        }
+    }
+
+    fn install_folder(self: &Rc<Self>, folder: std::path::PathBuf) -> bool {
         let Some(summary) = review(self.hwnd, &folder, None, &self.shortcut_settings) else {
             return false;
         };
@@ -1205,7 +1235,9 @@ impl Manager {
         match result {
             Ok(Some((id, pages))) => {
                 remember_pages(id.clone(), Some(pages));
-                self.refresh_for(Some(RefreshTarget::Installed(id)));
+                if !self.setup_reading {
+                    self.refresh_for(Some(RefreshTarget::Installed(id)));
+                }
             }
             Ok(None) => {
                 dialog::info(

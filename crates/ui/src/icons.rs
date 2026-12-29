@@ -294,6 +294,31 @@ pub unsafe fn draw(dc: HDC, id: u64, bounds: RECT, side: i32, background: u32) -
     let Some(icon) = get(id) else {
         return false;
     };
+    draw_image(dc, &icon, bounds, side, background)
+}
+
+#[cfg(test)]
+pub(crate) fn valid_site_icon(bytes: &[u8]) -> bool {
+    decode(bytes).is_some()
+}
+
+pub(crate) unsafe fn site_icon(
+    dc: HDC,
+    index: usize,
+    png: &[u8],
+    bounds: RECT,
+    side: i32,
+    background: u32,
+) -> bool {
+    static SITES: [std::sync::OnceLock<Option<Icon>>; crate::home::COUNT] =
+        [const { std::sync::OnceLock::new() }; crate::home::COUNT];
+    SITES[index]
+        .get_or_init(|| decode(png))
+        .as_ref()
+        .is_some_and(|i| draw_image(dc, i, bounds, side, background))
+}
+
+unsafe fn draw_image(dc: HDC, icon: &Icon, bounds: RECT, side: i32, background: u32) -> bool {
     let (w, h) = (icon.width as i32, icon.height as i32);
     let side = side
         .min(bounds.right - bounds.left)

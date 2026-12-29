@@ -499,7 +499,8 @@ pub fn layout(
         }
     }
     if active.is_none_or(|t| t.url.is_empty()) {
-        l.hits.extend(home::layout(l.content, dpi).hits());
+        l.hits
+            .extend(home::selected_layout(l.content, dpi, s.home_sites).hits());
     }
     l
 }

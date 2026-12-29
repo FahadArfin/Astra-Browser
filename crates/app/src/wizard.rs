@@ -1,5 +1,6 @@
 //! Native first-run and local migration dialogs.
 
+pub(crate) mod setup;
 pub(crate) mod task_page;
 mod window_selection;
 
@@ -75,16 +76,22 @@ const GUIDE: &str = "1. Switch to the profile you want to copy in Edge or Chrome
     For an Edge Favorites HTML file, open Favorites in Edge, choose More options, and select Export favorites.";
 
 pub enum Decision {
+    Guided(Box<setup::Draft>),
     Merge(ImportRequest),
     New(String, ImportRequest),
     Rollback,
 }
 
-fn welcome(hwnd: HWND) -> bool {
+const GUIDE_SETUP: i32 = 124;
+fn welcome(hwnd: HWND) -> i32 {
     let content = format!(
         "Bring over tabs, bookmarks and more from Edge or Chrome, or set up a fresh Astra profile.\n\n{SIGN_IN}"
     );
     let buttons = [
+        (
+            GUIDE_SETUP,
+            "Personalize Astra\nSet up your profile, appearance, home shortcuts and extensions.",
+        ),
         (
             CHOOSE_FILE,
             "Import from Edge or Chrome\nBring your workspace over from a local companion export.",
@@ -106,12 +113,12 @@ fn welcome(hwnd: HWND) -> bool {
         ..TaskPage::default()
     };
     match page.show(hwnd) {
-        Some(button) => button == CHOOSE_FILE,
-        None => dialog::confirm(
+        Some(button) => button,
+        None => if dialog::confirm(
             hwnd,
             "Welcome to Astra",
             &format!("{content}\n\n{SMARTSCREEN}\n{MICROSOFT_PRIVACY}\n\nImport from Edge or Chrome now?"),
-        ),
+        ) {CHOOSE_FILE} else {START_FRESH},
     }
 }
 
@@ -125,12 +132,21 @@ pub fn run(
     if !from_setup {
         return run_sources(hwnd, state, profile, false, can_rollback);
     }
-    while welcome(hwnd) {
-        if let Some(decision) = run_sources(hwnd, state, profile, true, false) {
-            return Some(decision);
+    loop {
+        match welcome(hwnd) {
+            GUIDE_SETUP => {
+                if let Some(d) = setup::run(hwnd, &state.settings, &profile.name) {
+                    return Some(Decision::Guided(d));
+                }
+            }
+            CHOOSE_FILE => {
+                if let Some(d) = run_sources(hwnd, state, profile, true, false) {
+                    return Some(d);
+                }
+            }
+            _ => return None,
         }
     }
-    None
 }
 
 fn run_sources(

@@ -491,8 +491,7 @@ fn name(view: &Snapshot, target: Target) -> String {
                 title
             }
         }
-        Action::Quick(index) => ui::home::LINKS
-            .get(index)
+        Action::Quick(index) => ui::home::site(index)
             .map_or("Quick link", |(title, _)| title)
             .into(),
         Action::ToggleGroup(id) => group(view, id)
