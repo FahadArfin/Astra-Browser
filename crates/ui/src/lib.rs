@@ -21,6 +21,8 @@ pub struct TabMotion {
     pub dragged: u64,
     pub plus_shift: i32,
     pub group_target: Option<u64>,
+    pub rail: Option<(u64, u32)>,
+    pub runs: Vec<(u64, i32, i32)>,
     pub offsets: Vec<(u64, i32)>,
 }
 pub use paint::{

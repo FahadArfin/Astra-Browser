@@ -1797,6 +1797,22 @@ impl<'a> Canvas<'a> {
                             style
                         };
                         self.tab_control(r, action, state, horizontal, style);
+                        if id == motion.dragged && action == Action::Select(id) {
+                            if let Some((gid, level)) = motion.rail.filter(|(_, level)| *level > 0)
+                            {
+                                if let Some(g) = state.window.groups.iter().find(|g| g.id == gid) {
+                                    let edge = if horizontal {
+                                        rect(r.left, r.top - self.d(2), r.right, r.top + self.d(1))
+                                    } else {
+                                        rect(r.left, r.top, r.left + self.d(3), r.bottom)
+                                    };
+                                    self.fill(
+                                        edge,
+                                        blend(self.colors.tray, group_color(g, self.colors), level),
+                                    );
+                                }
+                            }
+                        }
                         if let Some((_, _, edge)) = state.grouping.filter(|&(a, b, _)| {
                             matches!(action, Action::Select(_)) && (a == id || b == id)
                         }) {
@@ -1886,19 +1902,36 @@ impl<'a> Canvas<'a> {
                 if l.raised_group.is_some_and(|(gid, _, _)| gid == run.id) != raised {
                     continue;
                 }
-                let rail_visible = visible(run.rail);
-                let chip_visible = visible(run.chip);
+                let mut chip = run.chip;
+                let mut rail = run.rail;
+                if let Some(&(_, shift, grow)) =
+                    tab_motion.and_then(|m| m.runs.iter().find(|r| r.0 == run.id))
+                {
+                    if bar.left == 0 {
+                        chip.left += shift;
+                        chip.right += shift;
+                        rail.left += shift;
+                        rail.right = (rail.right + shift + grow).max(chip.right);
+                    } else {
+                        chip.top += shift;
+                        chip.bottom += shift;
+                        rail.top += shift;
+                        rail.bottom = (rail.bottom + shift + grow).max(chip.bottom);
+                    }
+                }
+                let rail_visible = visible(rail);
+                let chip_visible = visible(chip);
                 if !rail_visible && !chip_visible {
                     continue;
                 }
                 if let Some(group) = w.groups.iter().find(|group| group.id == run.id) {
                     let color = group_color(group, p);
                     if rail_visible {
-                        self.fill(run.rail, color);
+                        self.fill(rail, color);
                     }
                     if chip_visible {
                         let hot = hover_level(Action::ToggleGroup(group.id));
-                        self.group_chip(run.chip, group, color, hot);
+                        self.group_chip(chip, group, color, hot);
                     }
                 }
             }

@@ -2255,6 +2255,71 @@ fn insertion_anchor(view: &Snapshot, p: POINT, pinned: Option<bool>) -> Option<(
     last
 }
 
+/// Resolve against stationary slots, never the moving preview. The narrow gap
+/// between members stays inside their rail. The outer edges allow ungrouping.
+fn group_slot(view: &Snapshot, dragged: u64, p: POINT, pinned: bool) -> Option<(u64, usize)> {
+    if !in_tab_strip(&view.layout, p) {
+        return None;
+    }
+    let pos = if view.settings.vertical { p.y } else { p.x };
+    let tabs = &view.tab_order;
+    let mut previous = None;
+    for &(r, action) in &view.layout.hits {
+        if !in_tab_strip(
+            &view.layout,
+            POINT {
+                x: r.left,
+                y: r.top,
+            },
+        ) {
+            continue;
+        }
+        let (lo, hi) = if view.settings.vertical {
+            (r.top, r.bottom)
+        } else {
+            (r.left, r.right)
+        };
+        let (group, member) = match action {
+            Action::ToggleGroup(gid) => (Some(gid), None),
+            Action::Select(id) => (
+                tabs.iter()
+                    .find(|t| t.id == id && t.pinned == pinned)
+                    .and_then(|t| t.group),
+                Some(id),
+            ),
+            _ => continue,
+        };
+        if pos >= hi {
+            previous = group;
+            continue;
+        }
+        let gid = group?;
+        if member.is_none()
+            && pos < (lo + hi) / 2
+            && tabs.iter().any(|t| t.id == dragged && t.group == group)
+        {
+            // The leading half of your own label is an exit, including at the far left.
+            return None;
+        }
+        if pos < lo && previous != group {
+            return None;
+        }
+        let index = tabs.iter().position(|t| {
+            t.in_workspace
+                && t.group == group
+                && t.pinned == pinned
+                && member.is_none_or(|id| t.id == id)
+        })?;
+        let after = member.is_some() && pos >= (lo + hi) / 2;
+        let raw = index + usize::from(after);
+        return Some((
+            gid,
+            raw - usize::from(tabs[..raw].iter().any(|t| t.id == dragged)),
+        ));
+    }
+    None
+}
+
 fn insertion_index(view: &Snapshot, dragged: u64, p: POINT) -> usize {
     // Session::move_tab expects a position in the full post-removal list.
     let tabs = &view.tab_order;
@@ -2477,13 +2542,15 @@ unsafe fn tab_drag_feedback(hwnd: HWND, src: &Host, view: &Snapshot, id: u64, p:
         Some(TabDropTarget::Window(destination, target, Some(p))) if *destination != hwnd => {
             let pinned = view.tab_order.iter().any(|t| t.id == id && t.pinned);
             let (index, bounds) = group_motion::destination(target, *p, pinned);
+            let slot = group_slot(target, id, *p, pinned);
             let mut screen = *p;
             if ClientToScreen(*destination, &mut screen) != 0 && src.group_motion.request() {
                 queue(Msg::SnapDrag(
                     view.window.id,
                     Action::Select(id),
                     target.window.id,
-                    index,
+                    slot.map_or(index, |v| v.1),
+                    slot.map(|v| v.0),
                     screen.x,
                     screen.y,
                 ));
@@ -2512,7 +2579,7 @@ unsafe fn drop_tab(
     view: &Snapshot,
     id: u64,
     p: POINT,
-    intent: (Option<u64>, bool),
+    intent: Option<u64>,
 ) {
     let wid = view.window.id;
     match tab_drop_target(hwnd, src, view, Some(id), p) {
@@ -2537,17 +2604,26 @@ unsafe fn drop_tab(
                     group_motion::destination(&target, p, pinned).0
                 }
             });
-            if dest == hwnd && in_tab_strip(&view.layout, p) {
-                if let Some(other) = intent.0 {
+            let source = view.tab_order.iter().find(|t| t.id == id);
+            let slot = strip_pos.and_then(|at| group_slot(&target, id, at, source?.pinned));
+            if dest == hwnd && in_tab_strip(&view.layout, p) && slot.is_none() {
+                if let Some(other) = intent {
                     queue(Msg::GroupDrop(wid, id, other));
                     return;
                 }
-                if intent.1 {
-                    queue(Msg::UnlinkDrop(wid, id, index));
-                    return;
-                }
             }
-            queue(Msg::Drag(wid, id, target.window.id, index));
+            let group = if dest == hwnd && !in_tab_strip(&view.layout, p) {
+                source.and_then(|t| t.group)
+            } else {
+                slot.map(|v| v.0)
+            };
+            queue(Msg::Drag(
+                wid,
+                id,
+                target.window.id,
+                slot.map_or(index, |v| v.1),
+                group,
+            ));
             if dest != hwnd {
                 SetForegroundWindow(dest);
             }
@@ -3079,7 +3155,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 Action::Select(id) if press.dragging && GetCapture() == hwnd => {
                     state.drag_motion.drop_intent(id, p)
                 }
-                _ => (None, false),
+                _ => None,
             };
             if press.dragging {
                 clear_tab_drop_marker(hwnd);

@@ -620,6 +620,25 @@ impl Session {
         Some(pinned)
     }
 
+    /// The strip has already resolved a post-removal slot. set_group would
+    /// append to the group and lose the exact position the user picked.
+    pub fn place_dragged_tab(&mut self, id: u64, to: u64, index: usize, group: Option<u64>) {
+        let previous = self.tab(id).and_then(|t| t.group);
+        self.move_tab(id, to, index);
+        let Some(w) = self.window_mut(to) else { return };
+        let group = group.filter(|gid| w.groups.iter().any(|g| g.id == *gid));
+        let Some(tab) = w.tabs.iter_mut().find(|t| t.id == id) else {
+            return;
+        };
+        tab.group = group;
+        self.select(id);
+        if previous != group {
+            for gid in [previous, group].into_iter().flatten() {
+                self.suggest_group_name(to, gid);
+            }
+        }
+    }
+
     pub fn move_tab(&mut self, id: u64, dest_wid: u64, index: usize) {
         let Some((source, tab_index)) = self.tab_location(id) else {
             return;

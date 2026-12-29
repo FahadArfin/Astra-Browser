@@ -34,7 +34,20 @@ struct Preview {
     candidate: Option<(u64, Instant, i32)>,
     group: Option<u64>,
     can_group: bool,
+    rail: Option<u64>,
+    rail_fade: Slide,
+    pinned: bool,
     tabs: Vec<Slot>,
+    stride: i32,
+    runs: Vec<Run>,
+}
+
+struct Run {
+    gid: u64,
+    first: usize,
+    collapsed: bool,
+    shift: Slide,
+    grow: Slide,
 }
 
 struct Slot {
@@ -199,12 +212,53 @@ impl Preview {
                 bounds.bottom = view.layout.address.top;
             }
         }
+        let stride = tabs[dragged].width + super::pixels(4, view.geometry.2);
+        let runs =
+            view.layout
+                .hits
+                .iter()
+                .filter_map(|(r, action)| {
+                    let Action::ToggleGroup(gid) = *action else {
+                        return None;
+                    };
+                    let first = view.tab_order.iter().position(|t| {
+                        t.in_workspace && t.group == Some(gid) && t.pinned == pinned
+                    })?;
+                    let collapsed = view.window.groups.iter().find(|g| g.id == gid)?.collapsed;
+                    if vertical {
+                        bounds.top = bounds.top.min(r.top);
+                    } else {
+                        bounds.left = bounds.left.min(r.left);
+                    }
+                    let slide = || Slide {
+                        from: 0,
+                        to: 0,
+                        started: now,
+                    };
+                    Some(Run {
+                        gid,
+                        first,
+                        collapsed,
+                        shift: slide(),
+                        grow: slide(),
+                    })
+                })
+                .collect();
         Some(Self {
+            stride,
+            runs,
             limit,
             plus_edge,
             candidate: None,
             group: None,
             can_group: !vertical && !pinned,
+            pinned,
+            rail: None,
+            rail_fade: Slide {
+                from: 0,
+                to: 0,
+                started: now,
+            },
             layout: view.layout.clone(),
             vertical,
             start,
@@ -221,7 +275,14 @@ impl Preview {
         self.tabs[self.dragged].id == id && self.start.x == start.x && self.start.y == start.y
     }
 
-    fn update(&mut self, pointer: POINT, destination: usize, animate: bool, now: Instant) -> bool {
+    fn update(
+        &mut self,
+        pointer: POINT,
+        destination: usize,
+        rail: Option<u64>,
+        animate: bool,
+        now: Instant,
+    ) -> bool {
         let source = self.dragged;
         let target = if destination == self.dragged_index {
             source
@@ -238,28 +299,53 @@ impl Preview {
         let mut changed = self.dragged_offset != dragged_offset;
         self.dragged_offset = dragged_offset;
 
-        // Shift each crossed tab into the previous tab rectangle. The
-        // underlying slots already leave room for group pills and controls.
+        // A tab takes one stride. Group labels are independent of that
+        // stride and must travel with their members as the tab crosses them.
         for i in 0..self.tabs.len() {
-            let slot = if source < i && i <= target {
-                i - 1
+            let distance = if source < i && i <= target {
+                -self.stride
             } else if target <= i && i < source {
-                i + 1
+                self.stride
             } else {
-                i
+                0
             };
-            let distance = self.tabs[slot].axis - self.tabs[i].axis;
             changed |= self.tabs[i].offset.retarget(distance, animate, now);
         }
-        if self.can_group {
+        for run in &mut self.runs {
+            let was_before = self.dragged_index < run.first;
+            let first = run.first - usize::from(was_before);
+            let joining = rail == Some(run.gid);
+            let before = destination < first || (destination == first && !joining);
+            let shift = (i32::from(before) - i32::from(was_before)) * self.stride;
+            let member = self.tabs[source].group == Some(run.gid);
+            let grow = if run.collapsed {
+                0
+            } else {
+                (i32::from(joining) - i32::from(member)) * self.stride
+            };
+            changed |= run.shift.retarget(shift, animate, now);
+            changed |= run.grow.retarget(grow, animate, now);
+        }
+        if let Some(gid) = rail {
+            if self.rail != rail {
+                self.rail = Some(gid);
+                self.rail_fade.from = 0;
+                self.rail_fade.to = 0;
+                changed = true;
+            }
+        }
+        changed |= self
+            .rail_fade
+            .retarget(if rail.is_some() { 100 } else { 0 }, animate, now);
+        if rail.is_some() {
+            self.candidate = None;
+            changed |= self.group.take().is_some();
+        } else if self.can_group && self.tabs[source].group.is_none() {
             let dragged = &self.tabs[source];
             let candidate = self
                 .tabs
                 .iter()
-                .filter(|slot| {
-                    slot.id != dragged.id
-                        && (dragged.group.is_none() || slot.group != dragged.group)
-                })
+                .filter(|slot| slot.id != dragged.id && slot.group.is_none())
                 .filter_map(|slot| {
                     let left = slot.axis + slot.offset.to;
                     let overlap =
@@ -284,6 +370,11 @@ impl Preview {
 
     fn active(&self, now: Instant) -> bool {
         (self.candidate.is_some() && self.group.is_none())
+            || self
+                .runs
+                .iter()
+                .any(|r| r.shift.active(now) || r.grow.active(now))
+            || self.rail_fade.active(now)
             || self.tabs.iter().any(|tab| tab.offset.active(now))
     }
 }
@@ -313,7 +404,14 @@ impl DragMotion {
                 None
             };
             let (next, active) = state.as_mut().map_or((None, false), |p| {
-                let changed = p.update(pointer, destination, animate, now);
+                let slot = super::group_slot(view, id, pointer, p.pinned);
+                let changed = p.update(
+                    pointer,
+                    slot.map_or(destination, |v| v.1),
+                    slot.map(|v| v.0),
+                    animate,
+                    now,
+                );
                 let active = p.active(now);
                 let redraw = rebuild || changed || (self.running.get() && !active);
                 (redraw.then_some(p.bounds), active)
@@ -365,22 +463,19 @@ impl DragMotion {
         }
     }
 
-    pub(super) fn drop_intent(&self, id: u64, point: POINT) -> (Option<u64>, bool) {
+    pub(super) fn drop_intent(&self, id: u64, point: POINT) -> Option<u64> {
         let state = self.preview.borrow();
         let Some(p) = state
             .as_ref()
             .filter(|p| p.can_group && p.tabs[p.dragged].id == id)
         else {
-            return (None, false);
+            return None;
         };
         let left = p.tabs[p.dragged].axis + p.dragged_offset;
         if ((point.x - p.grip).clamp(p.tabs[0].axis, p.limit) - left).abs() > 12 {
-            return (None, false);
+            return None;
         }
-        (
-            p.group,
-            p.tabs[p.dragged].group.is_some() && left > p.plus_edge,
-        )
+        p.group
     }
 
     pub(super) fn clear(&self, hwnd: HWND) {
@@ -412,6 +507,12 @@ impl DragMotion {
             offsets,
             plus_shift,
             group_target: p.group,
+            runs: p
+                .runs
+                .iter()
+                .map(|r| (r.gid, r.shift.value(now), r.grow.value(now)))
+                .collect(),
+            rail: p.rail.map(|gid| (gid, p.rail_fade.value(now) as u32)),
         })
     }
 }

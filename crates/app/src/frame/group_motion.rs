@@ -622,8 +622,11 @@ pub(super) unsafe fn drag(
         if let Some(TabDropTarget::Window(dest, target, Some(at))) = target {
             let pinned = view.tab_order.iter().any(|t| t.id == id && t.pinned);
             let (index, bounds) = destination(&target, at, pinned);
+            let slot = super::group_slot(&target, id, at, pinned);
+            let index = slot.map_or(index, |v| v.1);
+            let group = slot.map(|v| v.0);
             if release {
-                queue(Msg::Drag(wid, id, target.window.id, index));
+                queue(Msg::Drag(wid, id, target.window.id, index, group));
             } else {
                 if state.group_motion.request() {
                     queue(Msg::SnapDrag(
@@ -631,6 +634,7 @@ pub(super) unsafe fn drag(
                         action,
                         target.window.id,
                         index,
+                        group,
                         screen.x,
                         screen.y,
                     ));
@@ -682,6 +686,7 @@ pub(super) unsafe fn drag(
                         action,
                         target.window.id,
                         index,
+                        None,
                         screen.x,
                         screen.y,
                     ));
@@ -735,6 +740,89 @@ pub(super) unsafe fn drag(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tab_crosses_group_boundaries_at_the_previewed_slot() {
+        for vertical in [false, true] {
+            let mut s = model::Session::default();
+            let w = s.new_window(String::new());
+            let dragged = s.window(w).unwrap().active;
+            let a = s.new_tab(w, String::new(), false);
+            let b = s.new_tab(w, String::new(), false);
+            let gid = s
+                .create_group(a, "Travel".into(), "#5998F6".into())
+                .unwrap();
+            s.set_group(b, Some(gid));
+            let end = s.new_tab(w, String::new(), false);
+            let settings = model::Settings {
+                vertical,
+                ..Default::default()
+            };
+            let snapshot = |s: &model::Session| {
+                Snapshot::new(
+                    s.window(w).unwrap(),
+                    &settings,
+                    (1280, 800, 96, false),
+                    None,
+                )
+            };
+            let point = |view: &Snapshot, action| {
+                let r = view
+                    .layout
+                    .hits
+                    .iter()
+                    .find(|(_, a)| *a == action)
+                    .unwrap()
+                    .0;
+                POINT {
+                    x: r.left + 2,
+                    y: r.top + 2,
+                }
+            };
+            let v = snapshot(&s);
+            let at = point(&v, Action::Select(b));
+            assert_eq!(
+                super::super::group_slot(&v, dragged, at, false),
+                Some((gid, 1))
+            );
+            assert_eq!(super::super::group_slot(&v, dragged, at, true), None);
+            s.place_dragged_tab(dragged, w, 1, Some(gid));
+            assert_eq!(
+                s.window(w)
+                    .unwrap()
+                    .group_tabs(gid)
+                    .map(|t| t.id)
+                    .collect::<Vec<_>>(),
+                [a, dragged, b]
+            );
+            let v = snapshot(&s);
+            let out = point(&v, Action::Select(end));
+            assert_eq!(super::super::group_slot(&v, dragged, out, false), None);
+            s.place_dragged_tab(
+                dragged,
+                w,
+                super::super::insertion_index(&v, dragged, out),
+                None,
+            );
+            assert_eq!(s.tab(dragged).unwrap().group, None);
+            assert_eq!(
+                s.window(w)
+                    .unwrap()
+                    .tabs
+                    .iter()
+                    .map(|t| t.id)
+                    .collect::<Vec<_>>(),
+                [a, b, dragged, end]
+            );
+            s.toggle_group(w, gid);
+            let v = snapshot(&s);
+            let label = point(&v, Action::ToggleGroup(gid));
+            assert_eq!(
+                super::super::group_slot(&v, dragged, label, false),
+                Some((gid, 0))
+            );
+        }
+    }
+
     #[test]
     fn snapped_group_can_cross_a_neighbor_without_expanding_or_losing_members() {
         for collapsed in [false, true] {

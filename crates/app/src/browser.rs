@@ -1571,7 +1571,7 @@ impl App {
                 }
                 self.dirty = true;
             }
-            Msg::SnapDrag(wid, action, to, index, x, y) => {
+            Msg::SnapDrag(wid, action, to, index, group, x, y) => {
                 let Some(src) = self.frames.get(&wid) else {
                     return Ok(());
                 };
@@ -1616,8 +1616,7 @@ impl App {
                         frame::Payload::Group(gid, src.take_drag_origin().unwrap_or(fallback))
                     }
                     Action::Select(id) => {
-                        self.state.session.move_tab(id, to, index);
-                        self.state.session.select(id);
+                        self.state.session.place_dragged_tab(id, to, index, group);
                         frame::Payload::Tab(id, src.take_drag_origin().unwrap_or(fallback))
                     }
                     _ => return Ok(()),
@@ -1934,23 +1933,13 @@ impl App {
             Msg::MoveGroup(wid, gid, anchor, after) => {
                 self.dirty |= self.state.session.reorder_group(wid, gid, anchor, after);
             }
-            Msg::UnlinkDrop(wid, id, index) => {
-                if self.state.session.window_for_tab(id) != Some(wid) {
-                    return Ok(());
-                }
-                self.state.session.set_group(id, None);
-                self.state.session.move_tab(id, wid, index);
-                self.state.session.select(id);
-                self.dirty = true;
-            }
-            Msg::Drag(wid, id, to, index) => {
+            Msg::Drag(wid, id, to, index, group) => {
                 if self.state.session.window_for_tab(id) != Some(wid)
                     || !self.frames.contains_key(&to)
                 {
                     return Ok(());
                 }
-                self.state.session.move_tab(id, to, index);
-                self.state.session.select(id);
+                self.state.session.place_dragged_tab(id, to, index, group);
                 self.dirty = true;
                 if wid != to {
                     self.sync()?;
