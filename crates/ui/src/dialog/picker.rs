@@ -747,6 +747,7 @@ unsafe fn draw_row(dialog: HWND, state: &Picker<'_>, draw: &DRAWITEMSTRUCT) {
             match state.icons.get(draw.itemData) {
                 Some(ChoiceIcon::Shield(on)) => {
                     crate::controls::switch_glyph(
+                        fill,
                         dc,
                         RECT {
                             right: row.right - pad,

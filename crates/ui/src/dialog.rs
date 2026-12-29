@@ -213,10 +213,15 @@ fn path_from_wide(path: &[u16]) -> PathBuf {
 pub struct Template {
     words: Vec<u16>,
     items: Vec<usize>,
+    dropdown: Option<bool>,
 }
 
 impl Template {
     /// Creates a dialog sized in dialog units, centered over its owner.
+    /// Use a compact headerless drop-down when launched from a tab strip.
+    pub fn tab_dropdown(&mut self, save_on_click_away: bool) {
+        self.dropdown = Some(save_on_click_away);
+    }
     pub fn new(title: &str, width: u16, height: u16) -> Self {
         Self::with_point_size(title, width, height, 9)
     }
@@ -226,6 +231,7 @@ impl Template {
         let mut template = Self {
             words: Vec::new(),
             items: Vec::new(),
+            dropdown: None,
         };
         template.dword(
             WS_POPUP | WS_CAPTION | WS_SYSMENU | (DS_MODALFRAME | DS_CENTER | DS_SETFONT) as u32,

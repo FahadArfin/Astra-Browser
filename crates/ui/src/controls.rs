@@ -436,6 +436,50 @@ unsafe fn fill(dc: HDC, rect: &RECT, color: COLORREF) {
     FillRect(dc, rect, brush);
 }
 
+/// Fill a small rounded control with fractional coverage along its arcs.
+/// # Safety
+/// The DC must be valid and its backing surface must have the supplied background.
+pub unsafe fn smooth_round(dc: HDC, r: RECT, radius: i32, color: COLORREF, background: COLORREF) {
+    let rad = radius
+        .min((r.right - r.left) / 2)
+        .min((r.bottom - r.top) / 2);
+    if rad <= 0 {
+        return;
+    }
+    let brush = GetStockObject(DC_BRUSH);
+    let previous = SetDCBrushColor(dc, color);
+    let span = |left, top, right, bottom| {
+        if right > left && bottom > top {
+            FillRect(
+                dc,
+                &RECT {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                },
+                brush,
+            );
+        }
+    };
+    span(r.left, r.top + rad, r.right, r.bottom - rad);
+    for i in 0..rad {
+        let dy = (rad - i) as f32 - 0.5;
+        let offset = rad as f32 - ((rad * rad) as f32 - dy * dy).sqrt();
+        let left = r.left + offset as i32;
+        let right = r.right - offset as i32;
+        let edge = mix(color, background, (offset.fract() * 100.).round() as u32);
+        for y in [r.top + i, r.bottom - i - 1] {
+            SetDCBrushColor(dc, color);
+            span(left + 1, y, right - 1, y + 1);
+            SetDCBrushColor(dc, edge);
+            span(left, y, left + 1, y + 1);
+            span(right - 1, y, right, y + 1);
+        }
+    }
+    SetDCBrushColor(dc, previous);
+}
+
 unsafe fn rounded(dc: HDC, rect: RECT, color: COLORREF, radius: i32) {
     if rect.right <= rect.left || rect.bottom <= rect.top {
         return;

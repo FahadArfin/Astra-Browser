@@ -1,5 +1,4 @@
-//! Fade the live flyout in place. Only opacity changes during the transition,
-//! keeping the text and hit targets at their final screen coordinates.
+//! Fade live flyouts. Tab menus also slide a few pixels with their hit targets.
 use std::{cell::Cell, time::Instant};
 use windows_sys::Win32::{Foundation::HWND, UI::WindowsAndMessaging::*};
 
@@ -21,14 +20,18 @@ struct Flight {
 
 pub(super) struct Motion {
     enabled: Cell<bool>,
+    slide: bool,
+    origin: Cell<Option<(i32, i32, i32)>>,
     flight: Cell<Option<Flight>>,
     alpha: Cell<u8>,
 }
 
 impl Motion {
-    pub(super) fn new(enabled: bool) -> Self {
+    pub(super) fn new(enabled: bool, slide: bool) -> Self {
         Self {
             enabled: Cell::new(enabled),
+            slide,
+            origin: Cell::new(None),
             flight: Cell::new(None),
             alpha: Cell::new(255),
         }
@@ -50,6 +53,20 @@ impl Motion {
         }
     }
 
+    unsafe fn translate(&self, hwnd: HWND, alpha: u8) {
+        if let Some((x, y, travel)) = self.origin.get() {
+            let shift = (travel * (255 - alpha as i32) + 127) / 255;
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                x,
+                y - shift,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER,
+            );
+        }
+    }
     pub(super) unsafe fn reveal(&self, hwnd: HWND) {
         if !self.enabled.get() || self.alpha.get() != 0 {
             return;
@@ -57,6 +74,17 @@ impl Motion {
         if SetTimer(hwnd, TIMER, 10, None) == 0 {
             self.disable(hwnd);
             return;
+        }
+        if self.slide {
+            let mut r = Default::default();
+            if GetWindowRect(hwnd, &mut r) != 0 {
+                self.origin.set(Some((
+                    r.left,
+                    r.top,
+                    super::scale(super::window_dpi(hwnd), 8),
+                )));
+                self.translate(hwnd, 0);
+            }
         }
         self.flight.set(Some(Flight {
             start: Instant::now(),
@@ -97,6 +125,7 @@ impl Motion {
             self.disable(hwnd);
             return;
         }
+        self.translate(hwnd, alpha);
         self.alpha.set(alpha);
         if t >= 1.0 {
             self.stop(hwnd);
@@ -113,6 +142,7 @@ impl Motion {
         if let Some(flight) = self.flight.get() {
             self.stop(hwnd);
             if !flight.closing {
+                self.translate(hwnd, 255);
                 self.alpha.set(255);
                 if SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA) == 0 {
                     self.disable(hwnd);
@@ -123,6 +153,7 @@ impl Motion {
 
     unsafe fn disable(&self, hwnd: HWND) {
         self.stop(hwnd);
+        self.translate(hwnd, 255);
         self.enabled.set(false);
         let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
         SetWindowLongW(hwnd, GWL_EXSTYLE, (ex & !WS_EX_LAYERED) as i32);

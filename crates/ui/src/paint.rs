@@ -1157,7 +1157,7 @@ impl<'a> Canvas<'a> {
                 );
             }
         }
-        if horizontal && style == TabStyle::Static && id == w.active && !p.high {
+        if horizontal && (style == TabStyle::Lifted || id == w.active) && !p.high {
             return p.surface;
         }
         if style == TabStyle::Lifted || id == w.active {
@@ -1198,7 +1198,9 @@ impl<'a> Canvas<'a> {
             self.rounded(r, 7, p.ink);
             self.rounded(inset(r, self.d(1), self.d(1)), 6, background);
         } else {
-            self.rounded(r, 7, background);
+            unsafe {
+                crate::controls::smooth_round(self.dc, r, self.d(7), rgb(background), rgb(p.tray));
+            }
         }
         let width = r.right - r.left;
         let title = group_title(group);
@@ -1253,15 +1255,7 @@ impl<'a> Canvas<'a> {
                 hot_level,
             )
         };
-        if let Some((_, _, edge)) = state
-            .grouping
-            .filter(|&(a, b, _)| tab.id == a || tab.id == b)
-        {
-            self.rounded(r, 8, edge);
-            self.rounded(inset(r, d(2), d(2)), 6, bg);
-        } else if horizontal
-            && (active || state.selection.is_some_and(|(old, _)| old == tab.id))
-            && style == TabStyle::Static
+        if horizontal && (lifted || active || state.selection.is_some_and(|(old, _)| old == tab.id))
         {
             self.foreground_tab(
                 rect(
@@ -1272,6 +1266,12 @@ impl<'a> Canvas<'a> {
                 ),
                 bg,
             );
+        } else if horizontal
+            && state
+                .grouping
+                .is_some_and(|(_, target, _)| target == tab.id)
+        {
+            self.foreground_tab(r, bg);
         } else if lifted || (active && !p.high) || split {
             let edge = if lifted {
                 if p.high {
@@ -1758,7 +1758,9 @@ impl<'a> Canvas<'a> {
             });
         let strip = strip.map(|mut r| {
             if horizontal {
-                r.right += motion.plus_shift;
+                r.top = 0;
+                r.left -= self.d(6);
+                r.right += motion.plus_shift + self.d(6);
                 r.bottom = l.toolbar.top;
             }
             r
@@ -1810,6 +1812,14 @@ impl<'a> Canvas<'a> {
                             style
                         };
                         self.tab_control(r, action, state, horizontal, style);
+                        if let Some((_, _, edge)) = state.grouping.filter(|&(a, b, _)| {
+                            matches!(action, Action::Select(_)) && (a == id || b == id)
+                        }) {
+                            self.fill(
+                                rect(r.left, r.top - self.d(2), r.right, r.top + self.d(1)),
+                                edge,
+                            );
+                        }
                     }
                 }
                 RestoreDC(self.dc, saved);

@@ -5,7 +5,7 @@ use windows_sys::{
     core::w,
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, WPARAM},
-        System::SystemServices::{SS_ETCHEDHORZ, SS_RIGHT},
+        System::SystemServices::SS_RIGHT,
         UI::{
             Controls::{
                 CheckRadioButton, IsDlgButtonChecked, BST_CHECKED, CDRF_SKIPDEFAULT,
@@ -41,7 +41,7 @@ struct Swatch<'a> {
 const PALETTE: [Swatch<'static>; 9] = [
     Swatch {
         label: "Blue",
-        color: "#395BD9",
+        color: "#5998F6",
     },
     Swatch {
         label: "Purple",
@@ -143,28 +143,29 @@ fn template(state: &Editor<'_>) -> Template {
     } else {
         "Edit tab group"
     };
-    let footer = if state.create { 86 } else { 165 };
-    let mut template = Template::with_point_size(title, 198, footer + 27, 10);
-    template.add(STATIC, u16::MAX, 0, 0, [9, 8, 72, 11], "Group &name");
+    let mut template =
+        Template::with_point_size(title, 162, if state.create { 82 } else { 126 }, 10);
+    template.tab_dropdown(!state.create);
     template.add(
         EDIT,
         NAME as u16,
         WS_TABSTOP | ES_AUTOHSCROLL as u32,
         WS_EX_CLIENTEDGE,
-        [9, 21, 180, 19],
+        [7, 7, 148, 17],
         state.name,
     );
-    template.add(STATIC, NAME_ERROR as u16, SS_RIGHT, 0, [83, 8, 106, 11], "");
-    template.add(STATIC, u16::MAX, 0, 0, [9, 47, 85, 11], "Group color");
+    if state.create {
+        template.add(STATIC, NAME_ERROR as u16, SS_RIGHT, 0, [7, 45, 148, 11], "");
+    }
     template.add(
         STATIC,
         SELECTED_COLOR as u16,
         SS_RIGHT,
         0,
-        [96, 47, 93, 11],
+        [0, 0, 0, 0],
         state.swatches[state.initial].label,
     );
-    let left = (198 - 18 * state.swatches.len() as u16) / 2;
+    let left = (162 - 15 * state.swatches.len() as u16) / 2;
     for (index, swatch) in state.swatches.iter().enumerate() {
         let mut style = BS_AUTORADIOBUTTON as u32;
         if index == 0 {
@@ -178,12 +179,11 @@ fn template(state: &Editor<'_>) -> Template {
             (FIRST_SWATCH + index) as u16,
             style,
             0,
-            [left + 18 * index as u16, 59, 18, 19],
+            [left + 15 * index as u16, 26, 15, 17],
             swatch.label,
         );
     }
     if !state.create {
-        template.add(STATIC, u16::MAX, SS_ETCHEDHORZ, 0, [9, 83, 180, 1], "");
         for (index, (id, label)) in [
             (NEW_TAB, "New &tab in group"),
             (MOVE_WINDOW, "&Move group to new window"),
@@ -197,29 +197,31 @@ fn template(state: &Editor<'_>) -> Template {
             template.add(
                 BUTTON,
                 id as u16,
-                WS_TABSTOP | group_start | (BS_PUSHBUTTON | BS_LEFT) as u32,
+                WS_TABSTOP | group_start | (BS_PUSHBUTTON | BS_LEFT | BS_FLAT) as u32,
                 0,
-                [9, 88 + 18 * index as u16, 180, 16],
+                [5, 46 + 19 * index as u16, 152, 18],
                 label,
             );
         }
     }
-    template.add(
-        BUTTON,
-        IDCANCEL as u16,
-        WS_GROUP | WS_TABSTOP | BS_PUSHBUTTON as u32,
-        0,
-        [79, footer, 52, 19],
-        "Cancel",
-    );
-    template.add(
-        BUTTON,
-        IDOK as u16,
-        WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
-        0,
-        [137, footer, 52, 19],
-        if state.create { "&Create" } else { "&Save" },
-    );
+    if state.create {
+        template.add(
+            BUTTON,
+            IDCANCEL as u16,
+            WS_GROUP | WS_TABSTOP | BS_PUSHBUTTON as u32,
+            0,
+            [45, 57, 52, 18],
+            "Cancel",
+        );
+        template.add(
+            BUTTON,
+            IDOK as u16,
+            WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
+            0,
+            [103, 57, 52, 18],
+            "&Create",
+        );
+    }
     template
 }
 
@@ -230,6 +232,13 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             SetWindowLongPtrW(hwnd, CONTEXT, lp);
             let edit = GetDlgItem(hwnd, NAME);
             SendMessageW(edit, EM_SETLIMITTEXT, NAME_LIMIT * 2, 0);
+            let pad = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd) as isize / 12;
+            SendMessageW(
+                edit,
+                windows_sys::Win32::UI::Controls::EM_SETMARGINS,
+                3,
+                pad | (pad << 16),
+            );
             check_swatch(hwnd, state, state.initial);
             ui::controls::install(hwnd);
             ui::controls::set_muted(GetDlgItem(hwnd, SELECTED_COLOR));
@@ -242,7 +251,9 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             let id = i32::from(wp as u16);
             let notification = (wp >> 16) as u32;
             if id == NAME && notification == EN_CHANGE {
-                SetDlgItemTextW(hwnd, NAME_ERROR, w!(""));
+                if !GetDlgItem(hwnd, NAME_ERROR).is_null() {
+                    SetDlgItemTextW(hwnd, NAME_ERROR, w!(""));
+                }
                 return 1;
             }
             if notification != BN_CLICKED {

@@ -2,11 +2,11 @@
 use std::mem::size_of;
 use ui::theme::Theme;
 use windows_sys::Win32::{
-    Foundation::{COLORREF, RECT},
+    Foundation::RECT,
     Graphics::Gdi::{
-        DrawFocusRect, Ellipse, FillRect, GetStockObject, RestoreDC, SaveDC, SelectObject,
-        SetBkColor, SetDCBrushColor, SetTextColor, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER,
-        BI_RGB, DC_BRUSH, DIB_RGB_COLORS, HDC, NULL_PEN, SRCCOPY,
+        DrawFocusRect, FillRect, GetStockObject, RestoreDC, SaveDC, SelectObject, SetBkColor,
+        SetDCBrushColor, SetTextColor, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+        DC_BRUSH, DIB_RGB_COLORS, NULL_PEN, SRCCOPY,
     },
     UI::{
         Controls::{BST_CHECKED, BST_HOT, CDDS_PREPAINT, CDIS_HOT, NMCUSTOMDRAW},
@@ -48,13 +48,27 @@ pub(crate) unsafe fn draw(draw: &NMCUSTOMDRAW, rgb: Option<u32>) -> bool {
     SetDCBrushColor(dc, background);
     FillRect(dc, &rect, brush);
 
-    if checked {
-        disc(dc, center, px(11), ink);
-        disc(dc, center, px(9), background);
-    }
-    disc(dc, center, px(8), if theme.high { ink } else { theme.edge });
+    let disc = |radius: i32, color, base| {
+        let (x, y) = center;
+        ui::controls::smooth_round(
+            dc,
+            RECT {
+                left: x - radius,
+                top: y - radius,
+                right: x + radius,
+                bottom: y + radius,
+            },
+            radius,
+            color,
+            base,
+        );
+    };
     let color = rgb.map_or(theme.accent, |rgb| rgb.swap_bytes() >> 8);
-    disc(dc, center, px(7), color);
+    if checked {
+        disc(px(11), ink, background);
+        disc(px(9), background, ink);
+    }
+    disc(px(7), color, background);
 
     if GetFocus() == button
         && SendMessageW(button, WM_QUERYUISTATE, 0, 0) as u32 & UISF_HIDEFOCUS == 0
@@ -213,9 +227,4 @@ fn mix(from: u32, to: u32, amount: f32) -> u32 {
         ((start + (end - start) * amount).round() as u32) << shift
     };
     channel(0) | channel(8) | channel(16)
-}
-
-unsafe fn disc(dc: HDC, (x, y): (i32, i32), radius: i32, color: COLORREF) {
-    SetDCBrushColor(dc, color);
-    Ellipse(dc, x - radius, y - radius, x + radius, y + radius);
 }

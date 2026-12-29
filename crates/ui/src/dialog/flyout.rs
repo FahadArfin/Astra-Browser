@@ -100,6 +100,7 @@ pub(super) fn take_anchor(owner: HWND) -> Option<Anchor> {
 }
 
 struct Flyout {
+    dropdown: Option<bool>,
     trigger: Option<RECT>,
     anchor: RECT,
     callback: DLGPROC,
@@ -151,8 +152,10 @@ pub(super) unsafe fn show(
 
     let animate = crate::animations_enabled();
     let size = prepare_template(&mut template, animate);
+    let dropdown = template.dropdown;
     let aligned = template.aligned();
     let flyout = Flyout {
+        dropdown,
         trigger: placement.trigger,
         anchor: placement.bounds,
         callback,
@@ -161,7 +164,7 @@ pub(super) unsafe fn show(
         dialog: Cell::new(null_mut()),
         result: Cell::new(None),
         heading_font: Cell::new(null_mut()),
-        motion: motion::Motion::new(animate),
+        motion: motion::Motion::new(animate, dropdown.is_some()),
         shape: Cell::new(None),
     };
     let previous_focus = GetFocus();
@@ -236,6 +239,13 @@ fn prepare_template(template: &mut Template, animate: bool) -> RECT {
     let [extended_lo, extended_hi] =
         split(WS_EX_TOOLWINDOW | if animate { WS_EX_LAYERED } else { 0 });
     template.words[..4].copy_from_slice(&[style_lo, style_hi, extended_lo, extended_hi]);
+    if template.dropdown.is_some() {
+        return RECT {
+            right: template.words[7].into(),
+            bottom: template.words[8].into(),
+            ..Default::default()
+        };
+    }
     template.words[8] += HEADER_HEIGHT;
     for &start in &template.items {
         template.words[start + 5] += HEADER_HEIGHT;
@@ -294,6 +304,9 @@ unsafe fn run(flyout: &Flyout, owner: HWND) -> Option<MSG> {
             break;
         }
         if !inside && is_press(message.message) {
+            if flyout.dropdown == Some(true) {
+                SendMessageW(dialog, WM_COMMAND, IDOK as usize, 0);
+            }
             let toggle = belongs_to(owner, message.hwnd)
                 && anchor_press(&message, &flyout.trigger.unwrap_or(flyout.anchor));
             return (!toggle).then_some(message);
@@ -440,8 +453,10 @@ unsafe extern "system" fn dialog_proc(dialog: HWND, message: u32, wp: WPARAM, lp
         }
         let mut bounds = flyout.size;
         MapDialogRect(dialog, &mut bounds);
-        SetWindowTextW(item(dialog, HEADING), wide(&control_text(dialog)).as_ptr());
-        apply_heading_font(dialog, flyout);
+        if flyout.dropdown.is_none() {
+            SetWindowTextW(item(dialog, HEADING), wide(&control_text(dialog)).as_ptr());
+            apply_heading_font(dialog, flyout);
+        }
         let work = work_area(flyout.anchor);
         let dpi = window_dpi(dialog);
         place_dialog(
@@ -525,7 +540,7 @@ unsafe extern "system" fn window_proc(
             flyout.motion.settle(dialog);
             let result = DefSubclassProc(dialog, message, wp, lp);
             if flyout.dialog.get() == dialog {
-                if message == WM_DPICHANGED {
+                if message == WM_DPICHANGED && flyout.dropdown.is_none() {
                     apply_heading_font(dialog, flyout);
                 }
                 let mut window = RECT::default();
@@ -767,6 +782,9 @@ pub(super) unsafe fn header_height(dialog: HWND) -> i32 {
 }
 
 pub(super) unsafe fn header_width(dialog: HWND) -> i32 {
+    if item(dialog, HEADING).is_null() {
+        return 0;
+    }
     let heading = item(dialog, HEADING);
     let dpi = window_dpi(dialog);
     text_width(heading, &control_text(heading))
@@ -774,6 +792,9 @@ pub(super) unsafe fn header_width(dialog: HWND) -> i32 {
 }
 
 unsafe fn layout_header(dialog: HWND) {
+    if item(dialog, HEADING).is_null() {
+        return;
+    }
     let dpi = window_dpi(dialog);
     let header = header_height(dialog);
     let mut client = RECT::default();
@@ -815,6 +836,9 @@ unsafe fn layout_header(dialog: HWND) {
 }
 
 unsafe fn paint_separator(dialog: HWND) {
+    if item(dialog, HEADING).is_null() {
+        return;
+    }
     let dc = GetDC(dialog);
     if dc.is_null() {
         return;
@@ -909,12 +933,17 @@ pub(super) unsafe fn place_dialog(
     let height = height.clamp(1, (work.bottom - work.top - margin * 2).max(1));
     let mut owner = RECT::default();
     GetWindowRect(GetWindow(dialog, GW_OWNER), &mut owner);
-    let left = if anchor.left + anchor.right < owner.left + owner.right {
+    let dropdown = with_state(dialog, |f| f.dropdown.is_some()).unwrap_or(false);
+    let left = if dropdown {
+        anchor
+            .left
+            .min((owner.right - width - scale(dpi, 4)).max(owner.left))
+    } else if anchor.left + anchor.right < owner.left + owner.right {
         anchor.left
     } else {
         anchor.right - width
     };
-    let top = if height <= below || below >= above {
+    let top = if dropdown || height <= below || below >= above {
         anchor.bottom + gap
     } else {
         anchor.top - gap - height

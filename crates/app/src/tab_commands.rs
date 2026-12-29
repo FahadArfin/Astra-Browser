@@ -151,18 +151,15 @@ pub(super) fn group_action(
             let Some(selection) = selection else {
                 return Nothing;
             };
+            let recolor = selection.color != group.color;
+            if selection.name != group.name {
+                session.rename_group(wid, gid, selection.name);
+            }
+            if recolor {
+                session.recolor_group(wid, gid, selection.color);
+            }
             match selection.action {
-                group_editor::Action::Save => {
-                    let rename = selection.name != group.name;
-                    let recolor = selection.color != group.color;
-                    if rename {
-                        session.rename_group(wid, gid, selection.name);
-                    }
-                    if recolor {
-                        session.recolor_group(wid, gid, selection.color);
-                    }
-                    Nothing
-                }
+                group_editor::Action::Save => Nothing,
                 group_editor::Action::NewTab => session
                     .new_tab_in_group(wid, gid)
                     .map_or(Nothing, |_| Focus(wid)),

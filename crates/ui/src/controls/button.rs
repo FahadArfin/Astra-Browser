@@ -81,7 +81,13 @@ pub(super) unsafe fn custom_draw(
     if push {
         // Keep the native button type so the dialog manager continues to
         // choose the Enter action as focus moves.
-        rounded_border(dc, rect, scale, background, edge, 6);
+        if style & BS_FLAT as u32 != 0 && !theme.high {
+            if hot || pressed {
+                smooth_round(dc, rect, px(6, scale), background, theme.surface);
+            }
+        } else {
+            rounded_border(dc, rect, scale, background, edge, 6);
+        }
         if focused {
             let ring = inset(rect, px(3, scale), px(3, scale));
             rounded_border(dc, ring, scale, background, focus_color, 4);
@@ -108,6 +114,7 @@ pub(super) unsafe fn custom_draw(
         }
         if switch_row {
             switch_glyph(
+                row_color,
                 dc,
                 rect,
                 scale,
@@ -302,7 +309,9 @@ fn colors(
     (theme.field, theme.text, theme.edge)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn switch_glyph(
+    surface: COLORREF,
     dc: HDC,
     row: RECT,
     dpi: u32,
@@ -336,7 +345,15 @@ pub(crate) unsafe fn switch_glyph(
     } else {
         (theme.field, theme.muted, mix(theme.edge, theme.text, 38))
     };
-    rounded_border(dc, track, dpi, background, edge, 10);
+    let border = px(1, dpi).max(1);
+    smooth_round(dc, track, height / 2, edge, surface);
+    smooth_round(
+        dc,
+        inset(track, border, border),
+        height / 2 - border,
+        background,
+        edge,
+    );
 
     let mut knob = inset(track, px(3, dpi), px(3, dpi));
     let diameter = knob.bottom - knob.top;
@@ -345,7 +362,7 @@ pub(crate) unsafe fn switch_glyph(
     } else {
         knob.right = knob.left + diameter;
     }
-    rounded(dc, knob, thumb, (diameter + 1) / 2);
+    smooth_round(dc, knob, diameter / 2, thumb, background);
 }
 
 #[allow(clippy::too_many_arguments)]

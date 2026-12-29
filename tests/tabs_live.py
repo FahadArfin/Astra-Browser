@@ -637,7 +637,7 @@ class TabsLive(TabFlows):
         require(self.control_text(self.item(editor, 102)) == "Green", "The editor lost the current color")
         write_name(editor, renamed)
         choose_color(editor, 111, "Purple")
-        self.browser.post(self.item(editor, 1), BM_CLICK)
+        self.browser.key(self.item(editor, 101), 0x0D)  # Enter saves the inline editor
         updated = self.wait("the renamed and recolored group", lambda: saved(renamed, "#8B54C1"))
         require(updated["id"] == group["id"], "Editing replaced the original group")
         require(f"{original} group" not in self.layout(), "The old group name still appears in the tab strip")
