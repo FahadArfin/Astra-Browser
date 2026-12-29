@@ -2580,6 +2580,7 @@ unsafe fn drop_tab(
     id: u64,
     p: POINT,
     intent: Option<u64>,
+    label: Option<(u64, usize)>,
 ) {
     let wid = view.window.id;
     match tab_drop_target(hwnd, src, view, Some(id), p) {
@@ -2608,7 +2609,9 @@ unsafe fn drop_tab(
                 }
             });
             let source = view.tab_order.iter().find(|t| t.id == id);
-            let slot = strip_pos.and_then(|at| group_slot(target, id, at, source?.pinned));
+            let slot = label
+                .filter(|_| dest == hwnd)
+                .or_else(|| strip_pos.and_then(|at| group_slot(target, id, at, source?.pinned)));
             if dest == hwnd && in_tab_strip(&view.layout, p) && slot.is_none() {
                 if let Some(other) = intent {
                     queue(Msg::GroupDrop(wid, id, other));
@@ -3160,6 +3163,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             {
                 group_motion::drag(hwnd, &state, &view, press.action, press.start, p, true);
             }
+            let label = match press.action {
+                Action::Select(id) if press.dragging => state.drag_motion.label_slot(&view, id, p),
+                _ => None,
+            };
             let intent = match press.action {
                 Action::Select(id) if press.dragging && GetCapture() == hwnd => {
                     state.drag_motion.drop_intent(id, p)
@@ -3178,7 +3185,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     if live {
                         return 0;
                     }
-                    drop_tab(hwnd, &state, &view, id, p, intent);
+                    drop_tab(hwnd, &state, &view, id, p, intent, label);
                 }
             } else if layout.hit(p.x, p.y) == Some(press.action) {
                 queue(Msg::Act(wid, press.action));

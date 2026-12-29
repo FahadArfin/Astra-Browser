@@ -5,7 +5,14 @@ use std::time::Instant;
 pub(super) const TIMER: usize = 0xa52c;
 const SECONDS: f32 = 0.2;
 
+struct LeadOut {
+    layout: Rc<ui::Layout>,
+    window: Rc<Window>,
+    gid: u64,
+}
+
 struct Slide {
+    lead_out: Option<LeadOut>,
     old: Rc<ui::Layout>,
     window: Rc<Window>,
     gid: u64,
@@ -14,9 +21,31 @@ struct Slide {
     from: f32,
 }
 impl Slide {
+    fn phase(&self) -> (Option<&LeadOut>, f32) {
+        let elapsed = self.start.elapsed().as_secs_f32();
+        let (closing, t) = match &self.lead_out {
+            Some(first) => {
+                let t = elapsed / (SECONDS * 0.8);
+                if t < 1. {
+                    (Some(first), t)
+                } else {
+                    (None, (t - 1.).min(1.))
+                }
+            }
+            None => (None, (elapsed / SECONDS).min(1.)),
+        };
+        (
+            closing,
+            self.from + (1.0 - self.from) * t * t * (3.0 - 2.0 * t),
+        )
+    }
     fn progress(&self) -> f32 {
-        let t = (self.start.elapsed().as_secs_f32() / SECONDS).min(1.0);
-        self.from + (1.0 - self.from) * t * t * (3.0 - 2.0 * t)
+        let (first, t) = self.phase();
+        if first.is_some() {
+            0.
+        } else {
+            t
+        }
     }
 }
 
@@ -89,6 +118,7 @@ impl GroupMotion {
         }
         if unsafe { SetTimer(hwnd, TIMER, 12, None) } != 0 {
             *self.slide.borrow_mut() = Some(Slide {
+                lead_out: None,
                 old: prev.layout.clone(),
                 window,
                 gid: group.id,
@@ -99,6 +129,21 @@ impl GroupMotion {
             repaint(hwnd, next);
         }
     }
+    // Both phases use the folded strip as their shared endpoint. One
+    // clock keeps the handoff continuous even if a timer tick is missed.
+    pub(super) fn handoff(&self, hwnd: HWND, prev: &Snapshot, base: &Snapshot, next: &Snapshot) {
+        self.change(hwnd, prev, base);
+        let first = self.slide.take();
+        self.change(hwnd, base, next);
+        if let (Some(first), Some(second)) = (first, self.slide.borrow_mut().as_mut()) {
+            second.lead_out = Some(LeadOut {
+                layout: first.old,
+                window: first.window,
+                gid: first.gid,
+            });
+        }
+    }
+
     pub(super) fn tick(&self, hwnd: HWND, view: &Snapshot) {
         if self
             .slide
@@ -135,9 +180,18 @@ impl GroupMotion {
         }
         let slide = self.slide.borrow();
         let s = slide.as_ref()?;
-        let mut layout =
-            view.layout
-                .group_slide(&s.old, &s.window, s.gid, s.closing, s.progress())?;
+        let (first, t) = s.phase();
+        let (mut layout, window) = match first {
+            Some(f) => (
+                s.old.group_slide(&f.layout, &f.window, f.gid, true, t)?,
+                &f.window,
+            ),
+            None => (
+                view.layout
+                    .group_slide(&s.old, &s.window, s.gid, s.closing, t)?,
+                &s.window,
+            ),
+        };
         // Drag offsets use final slot coordinates. Don't add the reveal
         // animation's displacement to the tab held under the pointer.
         if let Some(id) = held {
@@ -149,7 +203,7 @@ impl GroupMotion {
                 }
             }
         }
-        Some((Rc::new(layout), s.window.clone()))
+        Some((Rc::new(layout), window.clone()))
     }
 }
 

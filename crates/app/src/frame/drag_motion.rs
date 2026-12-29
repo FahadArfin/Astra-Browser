@@ -23,6 +23,8 @@ pub(super) struct DragMotion {
     running: Cell<bool>,
     hover: Cell<Option<(u64, u64, Instant, POINT)>>,
     expanded: RefCell<Option<(u64, Rc<Snapshot>)>>,
+    // Preserve the intended label while folding shifts the strip beneath the pointer.
+    label: Cell<Option<(u64, POINT)>>,
 }
 
 struct Preview {
@@ -415,11 +417,12 @@ impl super::Frame {
         let Some(old) = self.host.view.borrow().clone() else {
             return;
         };
-        let next = if let Some(expanded) = motion.expanded() {
+        let current = motion.expanded.borrow().clone();
+        let next = if let Some((_, expanded)) = current.as_ref().filter(|(open, _)| *open == gid) {
             // Only a temporary reveal has an exit timer. Keep the same
             // capture, pointer and grip as the underlying strip slides back.
             motion.expanded.take();
-            self.host.group_motion.change(self.hwnd, &expanded, &old);
+            self.host.group_motion.change(self.hwnd, expanded, &old);
             old
         } else {
             let Some(index) = window
@@ -442,7 +445,14 @@ impl super::Frame {
             {
                 return;
             }
-            self.host.group_motion.change(self.hwnd, &old, &next);
+            if let Some((_, previous)) = current {
+                self.host
+                    .group_motion
+                    .handoff(self.hwnd, &previous, &old, &next);
+                motion.label.set(Some((gid, at)));
+            } else {
+                self.host.group_motion.change(self.hwnd, &old, &next);
+            }
             motion.expanded.replace(Some((gid, next.clone())));
             next
         };
@@ -471,10 +481,35 @@ impl DragMotion {
     }
 
     fn timer_group(&self, over: Option<u64>, runs: &[Run]) -> Option<u64> {
-        match self.expanded.borrow().as_ref() {
-            Some((open, _)) => (over != Some(*open)).then_some(*open),
-            None => over.filter(|gid| runs.iter().any(|r| r.gid == *gid && r.collapsed)),
+        // A second collapsed label takes precedence over a plain exit.
+        over.filter(|gid| runs.iter().any(|r| r.gid == *gid && r.collapsed))
+            .or_else(|| {
+                self.expanded
+                    .borrow()
+                    .as_ref()
+                    .and_then(|(open, _)| (over != Some(*open)).then_some(*open))
+            })
+    }
+
+    pub(super) fn label_slot(&self, view: &Snapshot, id: u64, at: POINT) -> Option<(u64, usize)> {
+        let (gid, anchor) = self.label.get()?;
+        let slop = super::pixels(8, view.geometry.2);
+        if !in_tab_strip(&view.layout, at)
+            || (at.x - anchor.x).abs() > slop
+            || (at.y - anchor.y).abs() > slop
+        {
+            self.label.set(None);
+            return None;
         }
+        let pinned = view.tab_order.iter().find(|t| t.id == id)?.pinned;
+        let first = view
+            .tab_order
+            .iter()
+            .position(|t| t.in_workspace && t.group == Some(gid) && t.pinned == pinned)?;
+        Some((
+            gid,
+            first - usize::from(view.tab_order[..first].iter().any(|t| t.id == id)),
+        ))
     }
 
     fn delay_ms(&self) -> u32 {
@@ -565,7 +600,30 @@ impl DragMotion {
                 None
             };
             let (next, active) = state.as_mut().map_or((None, false), |p| {
-                let slot = super::group_slot(view, id, pointer, p.pinned);
+                // A shifted label may be over a stationary member's slot.
+                // Prefer the visible chip, then fall back to the stable layout.
+                if self.label_slot(view, id, pointer).is_none()
+                    && in_tab_strip(&view.layout, pointer)
+                {
+                    for run in p.runs.iter().filter(|r| r.collapsed) {
+                        let shift = run.shift.value(now);
+                        let pos = axis(pointer, p.vertical) - shift;
+                        if view.layout.hits.iter().any(|(r, a)| {
+                            *a == Action::ToggleGroup(run.gid)
+                                && if p.vertical {
+                                    (r.top..r.bottom).contains(&pos)
+                                } else {
+                                    (r.left..r.right).contains(&pos)
+                                }
+                        }) {
+                            self.label.set(Some((run.gid, pointer)));
+                            break;
+                        }
+                    }
+                }
+                let slot = self
+                    .label_slot(view, id, pointer)
+                    .or_else(|| super::group_slot(view, id, pointer, p.pinned));
                 let over = slot.map(|v| v.0);
                 timer_group = self.timer_group(over, &p.runs);
                 let changed = p.update(
@@ -643,6 +701,7 @@ impl DragMotion {
     }
 
     pub(super) fn clear(&self, hwnd: HWND) {
+        self.label.set(None);
         self.cancel_hover(hwnd);
         if let Some((_, expanded)) = self.expanded.take() {
             if let Some(host) = super::host(hwnd) {
@@ -705,6 +764,66 @@ mod tests {
         motion.hover_group(std::ptr::null_mut(), 12, Some(34), POINT { x: 51, y: 20 });
         let (tab, group, started, at) = motion.hover.get().unwrap();
         assert_eq!((tab, group, started, at.x, at.y), (12, 34, since, 51, 20));
+    }
+
+    #[test]
+    fn handoff_tracks_the_second_label_across_a_fold_until_the_pointer_moves() {
+        for vertical in [false, true] {
+            let mut session = model::Session::default();
+            let wid = session.new_window(String::new());
+            let dragged = session.window(wid).unwrap().active;
+            let a = session.new_tab(wid, String::new(), false);
+            let b = session.new_tab(wid, String::new(), false);
+            let first = session
+                .create_group(a, "Travel".into(), "#5998F6".into())
+                .unwrap();
+            let second = session
+                .create_group(b, "Work".into(), "#F59667".into())
+                .unwrap();
+            session.select(dragged);
+            let settings = model::Settings {
+                vertical,
+                ..Default::default()
+            };
+            let w = session.window_mut(wid).unwrap();
+            let snapshot =
+                |w: &model::Window| Snapshot::new(w, &settings, (1280, 800, 96, false), None);
+            w.groups
+                .iter_mut()
+                .for_each(|g| g.collapsed = g.id == second);
+            let from = Rc::new(snapshot(w));
+            let chip = from
+                .layout
+                .hits
+                .iter()
+                .find(|(_, a)| *a == Action::ToggleGroup(second))
+                .unwrap()
+                .0;
+            let at = POINT {
+                x: chip.left + 4,
+                y: chip.top + 4,
+            };
+            let preview = Preview::new(&from, dragged, at, None, Instant::now()).unwrap();
+            let motion = DragMotion::default();
+            motion.expanded.replace(Some((first, from)));
+            assert_eq!(
+                motion.timer_group(Some(second), &preview.runs),
+                Some(second)
+            );
+            assert_eq!(motion.timer_group(Some(first), &preview.runs), None);
+            motion.label.set(Some((second, at)));
+            w.groups
+                .iter_mut()
+                .for_each(|g| g.collapsed = g.id == first);
+            let to = snapshot(w);
+            assert_eq!(motion.label_slot(&to, dragged, at), Some((second, 1)));
+            let moved = POINT {
+                x: at.x + 12,
+                y: at.y,
+            };
+            assert_eq!(motion.label_slot(&to, dragged, moved), None);
+            assert_eq!(motion.label_slot(&to, dragged, at), None);
+        }
     }
 
     #[test]
