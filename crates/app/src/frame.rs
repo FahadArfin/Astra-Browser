@@ -4,7 +4,7 @@
 mod accessibility;
 mod caption;
 mod drag_motion;
-pub(crate) use group_motion::{Payload, TabOrigin};
+pub(crate) use group_motion::{DragOrigin, Payload};
 mod drop_links;
 mod floating;
 mod group_motion;
@@ -2479,9 +2479,9 @@ unsafe fn tab_drag_feedback(hwnd: HWND, src: &Host, view: &Snapshot, id: u64, p:
             let (index, bounds) = group_motion::destination(target, *p, pinned);
             let mut screen = *p;
             if ClientToScreen(*destination, &mut screen) != 0 && src.group_motion.request() {
-                queue(Msg::SnapTab(
+                queue(Msg::SnapDrag(
                     view.window.id,
-                    id,
+                    Action::Select(id),
                     target.window.id,
                     index,
                     screen.x,

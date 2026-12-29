@@ -1571,11 +1571,11 @@ impl App {
                 }
                 self.dirty = true;
             }
-            Msg::SnapTab(wid, id, to, index, x, y) => {
+            Msg::SnapDrag(wid, action, to, index, x, y) => {
                 let Some(src) = self.frames.get(&wid) else {
                     return Ok(());
                 };
-                if !src.owns_drag(Action::Select(id)) || wid == to {
+                if !src.owns_drag(action) || wid == to {
                     return Ok(());
                 }
                 let Some(dest) = self.frames.get(&to).filter(|f| !f.fullscreen) else {
@@ -1587,12 +1587,18 @@ impl App {
                 let Some(w) = self.state.session.window(wid) else {
                     return Ok(());
                 };
-                let Some(slot) = w.tabs.iter().position(|t| t.id == id) else {
+                let Some(slot) = w.tabs.iter().position(|t| match action {
+                    Action::Select(id) => t.id == id,
+                    Action::ToggleGroup(gid) => t.group == Some(gid) && t.workspace == w.workspace,
+                    _ => false,
+                }) else {
                     return Ok(());
                 };
-                // Disarm the old frame before SetCapture synchronously sends WM_CAPTURECHANGED.
-                let origin = src.take_drag_origin().unwrap_or_else(|| frame::TabOrigin {
-                    solo: w.tabs.len() == 1,
+                let fallback = frame::DragOrigin {
+                    solo: match action {
+                        Action::ToggleGroup(gid) => w.tabs.iter().all(|t| t.group == Some(gid)),
+                        _ => w.tabs.len() == 1,
+                    },
                     bounds: src.bounds().or(w.bounds),
                     window: wid,
                     index: slot,
@@ -1600,17 +1606,31 @@ impl App {
                     group: w.tabs[slot].group,
                     split: w.split,
                     pair: w.streaming_pair,
-                });
-                dest.capture_tab();
-                self.state.session.move_tab(id, to, index);
-                self.state.session.select(id);
+                };
+                // A rejected group transfer must leave the original capture and drag intact.
+                let payload = match action {
+                    Action::ToggleGroup(gid) => {
+                        if !self.state.session.transfer_group(wid, gid, to, index) {
+                            return Ok(());
+                        }
+                        frame::Payload::Group(gid, src.take_drag_origin().unwrap_or(fallback))
+                    }
+                    Action::Select(id) => {
+                        self.state.session.move_tab(id, to, index);
+                        self.state.session.select(id);
+                        frame::Payload::Tab(id, src.take_drag_origin().unwrap_or(fallback))
+                    }
+                    _ => return Ok(()),
+                };
+                // SetCapture synchronously cancels the previous frame's press.
+                dest.capture_drag();
                 self.dirty = true;
                 self.sync()?;
                 if let Some(frame) = self.frames.get(&to) {
                     unsafe {
                         SetForegroundWindow(frame.hwnd);
                     }
-                    frame.snap_tab(id, origin, (x, y), old);
+                    frame.snap_drag(payload, (x, y), old);
                 }
                 return Ok(());
             }
@@ -1676,7 +1696,7 @@ impl App {
                 let Some(index) = w.tabs.iter().position(|t| t.id == id) else {
                     return Ok(());
                 };
-                let origin = src.take_drag_origin().unwrap_or_else(|| frame::TabOrigin {
+                let origin = src.take_drag_origin().unwrap_or_else(|| frame::DragOrigin {
                     solo: w.tabs.len() == 1,
                     bounds: src.bounds().or(w.bounds),
                     window: wid,
@@ -1768,26 +1788,72 @@ impl App {
                     queue(Msg::Act(wid, Action::EditGroup(group)));
                 }
             }
-            Msg::CancelGroup(wid, gid, to, index, active) => {
+            Msg::CancelGroup(wid, gid, origin) => {
                 let session = &mut self.state.session;
-                if let Some(target) = session.window(to) {
-                    let at = index.min(target.tabs.len());
-                    if session.transfer_group(wid, gid, to, at) {
-                        if session.window_for_tab(active) == Some(to)
-                            && session.window(to).is_some_and(|w| w.active != active)
-                        {
-                            session.select(active);
+                let to = if wid == origin.window {
+                    // The group snapped back to its starting window at a different slot.
+                    let Some(w) = session.window(wid) else {
+                        return Ok(());
+                    };
+                    let mut others = w
+                        .tabs
+                        .iter()
+                        .filter(|t| t.group != Some(gid))
+                        .enumerate()
+                        .filter(|(_, t)| t.workspace == w.workspace);
+                    let mut anchor = None;
+                    for (index, tab) in &mut others {
+                        let after = index < origin.index;
+                        anchor = Some((
+                            tab.group
+                                .map_or(Action::Select(tab.id), Action::ToggleGroup),
+                            after,
+                        ));
+                        if !after {
+                            break;
                         }
-                        self.dirty = true;
-                        self.sync()?;
-                        if let Some(frame) = self.frames.get(&to) {
-                            unsafe {
-                                SetForegroundWindow(frame.hwnd);
-                            }
-                        }
+                    }
+                    if let Some((anchor, after)) = anchor {
+                        session.reorder_group(wid, gid, anchor, after);
+                    }
+                    wid
+                } else if let Some(target) = session.window(origin.window) {
+                    let at = origin.index.min(target.tabs.len());
+                    if !session.transfer_group(wid, gid, origin.window, at) {
                         return Ok(());
                     }
+                    origin.window
+                } else if origin.solo {
+                    let Some(restored) = session.move_group_to_new_window(wid, gid) else {
+                        return Ok(());
+                    };
+                    if let Some(w) = session.window_mut(restored) {
+                        w.bounds = origin.bounds;
+                    }
+                    restored
+                } else {
+                    return Ok(());
+                };
+                if let Some(w) = session.window_mut(to) {
+                    let present = |id| {
+                        w.tabs
+                            .iter()
+                            .any(|t| t.id == id && t.workspace == w.workspace)
+                    };
+                    if present(origin.active) {
+                        w.active = origin.active;
+                    }
+                    w.split = origin.split.filter(|&v| v != w.active && present(v));
+                    w.streaming_pair = origin.pair.filter(|pair| pair.iter().copied().all(present));
                 }
+                self.dirty = true;
+                self.sync()?;
+                if let Some(frame) = self.frames.get(&to) {
+                    unsafe {
+                        SetForegroundWindow(frame.hwnd);
+                    }
+                }
+                return Ok(());
             }
             Msg::TearGroup(wid, gid, x, y, live) => {
                 let Some(src) = self.frames.get(&wid).filter(|f| !f.fullscreen) else {
@@ -1806,7 +1872,16 @@ impl App {
                 else {
                     return Ok(());
                 };
-                let active = window.active;
+                let origin = src.take_drag_origin().unwrap_or_else(|| frame::DragOrigin {
+                    solo: window.tabs.iter().all(|t| t.group == Some(gid)),
+                    bounds: src.bounds().or(window.bounds),
+                    window: wid,
+                    index,
+                    active: window.active,
+                    group: Some(gid),
+                    split: window.split,
+                    pair: window.streaming_pair,
+                });
                 let placement = src.tear_off_bounds(x, y);
                 let dest = if window.tabs.iter().all(|t| t.group == Some(gid)) {
                     if !live {
@@ -1832,11 +1907,7 @@ impl App {
                         SetForegroundWindow(frame.hwnd);
                     }
                     if live {
-                        frame.begin_live_drag(
-                            frame::Payload::Group(gid, (wid, index, active)),
-                            x,
-                            y,
-                        );
+                        frame.begin_live_drag(frame::Payload::Group(gid, origin), x, y);
                     } else {
                         self.focus_view(dest);
                     }

@@ -26,7 +26,7 @@ pub(super) struct GroupMotion {
     gap: RefCell<Option<Gap>>,
     flight: Cell<Option<Flight>>,
     pending: Cell<bool>,
-    docked: Cell<Option<(u64, TabOrigin)>>,
+    docked: Cell<Option<Payload>>,
     drag: RefCell<Option<Rc<ui::Layout>>>,
 }
 
@@ -294,7 +294,7 @@ pub(super) fn destination(view: &Snapshot, p: POINT, pinned: bool) -> (usize, Op
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct TabOrigin {
+pub(crate) struct DragOrigin {
     pub solo: bool,
     pub bounds: Option<[i32; 4]>,
     pub window: u64,
@@ -306,8 +306,8 @@ pub(crate) struct TabOrigin {
 }
 #[derive(Clone, Copy)]
 pub(crate) enum Payload {
-    Group(u64, (u64, usize, u64)),
-    Tab(u64, TabOrigin),
+    Group(u64, DragOrigin),
+    Tab(u64, DragOrigin),
 }
 impl Payload {
     fn action(self) -> Action {
@@ -332,19 +332,19 @@ impl super::Frame {
                 .get()
                 .is_some_and(|p| p.dragging && p.action == action)
     }
-    pub(crate) fn take_drag_origin(&self) -> Option<TabOrigin> {
+    pub(crate) fn take_drag_origin(&self) -> Option<DragOrigin> {
         let motion = &self.host.group_motion;
-        if let Some(Flight {
-            payload: Payload::Tab(_, origin),
-            ..
-        }) = motion.flight.take()
+        match motion
+            .flight
+            .take()
+            .map(|f| f.payload)
+            .or_else(|| motion.docked.take())?
         {
-            return Some(origin);
+            Payload::Tab(_, origin) | Payload::Group(_, origin) => Some(origin),
         }
-        motion.docked.take().map(|(_, origin)| origin)
     }
 
-    pub(crate) fn snap_tab(&self, id: u64, origin: TabOrigin, at: (i32, i32), old: Rc<ui::Layout>) {
+    pub(crate) fn snap_drag(&self, payload: Payload, at: (i32, i32), old: Rc<ui::Layout>) {
         let mut at = POINT { x: at.0, y: at.1 };
         let Some(view) = self.host.view.borrow().clone() else {
             return;
@@ -355,9 +355,9 @@ impl super::Frame {
             }
         }
         let motion = &self.host.group_motion;
-        motion.docked.set(Some((id, origin)));
+        motion.docked.set(Some(payload));
         self.host.press.set(Some(Press {
-            action: Action::Select(id),
+            action: payload.action(),
             start: at,
             dragging: true,
         }));
@@ -371,14 +371,16 @@ impl super::Frame {
                 animate: true,
             }));
         }
-        self.host.drag_motion.update(
-            self.hwnd,
-            &view,
-            id,
-            at,
-            at,
-            super::insertion_index(&view, id, at),
-        );
+        if let Payload::Tab(id, _) = payload {
+            self.host.drag_motion.update(
+                self.hwnd,
+                &view,
+                id,
+                at,
+                at,
+                super::insertion_index(&view, id, at),
+            );
+        }
         repaint(self.hwnd, &view);
     }
 
@@ -386,7 +388,7 @@ impl super::Frame {
         Some(self.host.view.borrow().as_ref()?.layout.clone())
     }
 
-    pub(crate) fn capture_tab(&self) {
+    pub(crate) fn capture_drag(&self) {
         unsafe {
             SetCapture(self.hwnd);
         }
@@ -454,9 +456,12 @@ unsafe fn hide_origin_hint(wid: u64) {
 }
 pub(super) unsafe fn cancel(hwnd: HWND, state: &Host) {
     state.group_motion.pending.set(false);
-    if let Some((id, origin)) = state.group_motion.docked.take() {
+    if let Some(payload) = state.group_motion.docked.take() {
         if let Some(view) = state.view.borrow().as_ref() {
-            queue(Msg::ReturnTab(view.window.id, id, origin, None));
+            queue(match payload {
+                Payload::Tab(id, origin) => Msg::ReturnTab(view.window.id, id, origin, None),
+                Payload::Group(gid, origin) => Msg::CancelGroup(view.window.id, gid, origin),
+            });
         }
     }
     if let Some(f) = state.group_motion.flight.take() {
@@ -467,8 +472,8 @@ pub(super) unsafe fn cancel(hwnd: HWND, state: &Host) {
                     hide_origin_hint(origin.window);
                     queue(Msg::ReturnTab(wid, id, origin, None))
                 }
-                Payload::Group(gid, (to, index, active)) if to != wid => {
-                    queue(Msg::CancelGroup(wid, gid, to, index, active))
+                Payload::Group(gid, origin) if origin.window != wid => {
+                    queue(Msg::CancelGroup(wid, gid, origin))
                 }
                 _ => {
                     super::SetWindowPlacement(hwnd, &f.placement);
@@ -621,9 +626,9 @@ pub(super) unsafe fn drag(
                 queue(Msg::Drag(wid, id, target.window.id, index));
             } else {
                 if state.group_motion.request() {
-                    queue(Msg::SnapTab(
+                    queue(Msg::SnapDrag(
                         wid,
-                        id,
+                        action,
                         target.window.id,
                         index,
                         screen.x,
@@ -671,6 +676,16 @@ pub(super) unsafe fn drag(
             if release {
                 queue(Msg::TransferGroup(wid, gid, target.window.id, index));
             } else {
+                if state.group_motion.request() {
+                    queue(Msg::SnapDrag(
+                        wid,
+                        action,
+                        target.window.id,
+                        index,
+                        screen.x,
+                        screen.y,
+                    ));
+                }
                 let count = view
                     .tab_order
                     .iter()
@@ -720,6 +735,46 @@ pub(super) unsafe fn drag(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn snapped_group_can_cross_a_neighbor_without_expanding_or_losing_members() {
+        for collapsed in [false, true] {
+            for vertical in [false, true] {
+                let mut session = model::Session::default();
+                let src = session.new_window(String::new());
+                let a = session.new_tab(src, String::new(), false);
+                let b = session.new_tab(src, String::new(), false);
+                let gid = session
+                    .create_group(a, "Travel".into(), "#5998F6".into())
+                    .unwrap();
+                session.set_group(b, Some(gid));
+                session.window_mut(src).unwrap().groups[0].collapsed = collapsed;
+                let dest = session.new_window(String::new());
+                let peer = session.window(dest).unwrap().active;
+                assert!(session.transfer_group(src, gid, dest, 0));
+                let view = Snapshot::new(
+                    session.window(dest).unwrap(),
+                    &model::Settings {
+                        vertical,
+                        ..Default::default()
+                    },
+                    (1280, 800, 96, false),
+                    None,
+                );
+                let (_, anchor) = view.layout.group_drag(&view.window, gid, 1000).unwrap();
+                let (action, after) = anchor.unwrap();
+                assert_eq!(action, Action::Select(peer));
+                assert!(after && session.reorder_group(dest, gid, action, after));
+                let w = session.window(dest).unwrap();
+                assert_eq!(
+                    w.tabs.iter().map(|t| t.id).collect::<Vec<_>>(),
+                    [peer, a, b]
+                );
+                assert_eq!(w.groups[0].collapsed, collapsed);
+                assert_eq!(w.group_tabs(gid).count(), 2);
+            }
+        }
+    }
+
     #[test]
     fn group_drop_uses_outer_boundaries_even_when_members_are_hidden() {
         let mut s = model::Session::default();
