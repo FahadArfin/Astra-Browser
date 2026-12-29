@@ -335,6 +335,7 @@ pub fn main_menu(
                     active.is_some_and(|tab| navigation::storable_url(&tab.url).is_some()),
                 );
                 page.when("Open in &default browser", External, web_page);
+                page.when("Play in &native player…", NativePlayer, !private);
                 page.when("&Bookmark this page", Bookmark, web_page && !private);
                 page.when("&Site information", SiteInfo, web_page);
                 page.toggle_when(

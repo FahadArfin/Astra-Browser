@@ -112,7 +112,11 @@ pub fn focused_website(raw: &str) -> Option<String> {
     let target = from_site(url.as_str())?;
     let watch =
         matches!(target, Target::YouTube(_)) && url.path().trim_end_matches('/') == "/watch";
-    for (key, _) in url.query_pairs() {
+    for (key, value) in url.query_pairs() {
+        // YouTube may append this automatically during initial page load.
+        if watch && key == "themeRefresh" && value == "1" {
+            continue;
+        }
         if !(watch && key == "v")
             && !matches!(
                 key.as_ref(),

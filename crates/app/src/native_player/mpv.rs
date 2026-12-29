@@ -1,0 +1,346 @@
+use super::{Source, Tools};
+use crate::webrust2_routes::PlayerWindow;
+use serde_json::{json, Value};
+use std::{
+    fs::{File, OpenOptions},
+    io::{self, Read, Write},
+    os::windows::{
+        fs::OpenOptionsExt,
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        process::CommandExt,
+    },
+    process::{self, Child, Command, ExitStatus, Stdio},
+    ptr::null_mut,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::SyncSender,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use windows_sys::Win32::{
+    Foundation::INVALID_HANDLE_VALUE,
+    Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG},
+    Storage::FileSystem::{
+        FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
+        SECURITY_IDENTIFICATION,
+    },
+    System::{
+        Pipes::{
+            CreateNamedPipeW, GetNamedPipeClientProcessId, PeekNamedPipe,
+            PIPE_REJECT_REMOTE_CLIENTS,
+        },
+        Threading::CREATE_NO_WINDOW,
+    },
+};
+
+const PIPE_BUFFER_BYTES: u32 = 64 * 1024;
+const MAX_LOAD_BYTES: usize = 16 * 1024;
+const LOAD_REQUEST_ID: u64 = 1;
+const POLL: Duration = Duration::from_millis(50);
+const IPC_START_TIMEOUT: Duration = Duration::from_secs(10);
+const EXIT_TIMEOUT: Duration = Duration::from_secs(2);
+const IPC_ERROR: &str = "Lost the connection to the native player.";
+
+pub(super) fn play(
+    tools: &Tools,
+    source: &Source,
+    urls: &[String],
+    cancel: &AtomicBool,
+    launch: Option<SyncSender<PlayerWindow>>,
+    muted: bool,
+) -> Result<(), String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    let request = load_request(source, urls)?;
+    let (server, mut client) =
+        private_pipe().map_err(|_| "Could not create the native player connection.")?;
+    let mut child = Command::new(&tools.mpv)
+        .args(player_args(source))
+        .arg(if muted { "--mute=yes" } else { "--mute=no" })
+        .stdin(Stdio::from(server))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|_| "Could not start mpv.")?;
+
+    let result = client
+        .write_all(&request)
+        .map_err(|_| IPC_ERROR.to_owned())
+        .and_then(|()| monitor(&mut child, &mut client, cancel, launch));
+    if !matches!(child.try_wait(), Ok(Some(_))) {
+        // Older Windows builds of mpv do not quit solely on disconnection.
+        let _ = client.write_all(b"{\"command\":[\"quit\"]}\n");
+        let deadline = Instant::now() + EXIT_TIMEOUT;
+        while Instant::now() < deadline {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                return result;
+            }
+            let _ = read_pending(&mut client, &mut [0_u8; 4096]);
+            thread::sleep(POLL);
+        }
+        if child.kill().is_err() && !matches!(child.try_wait(), Ok(Some(_))) {
+            return Err("Could not stop mpv.".into());
+        }
+        child
+            .wait()
+            .map_err(|_| "Could not confirm that mpv closed.")?;
+    }
+    result
+}
+
+fn player_args(source: &Source) -> impl Iterator<Item = &'static str> {
+    let profile = match source {
+        Source::Youtube(_) => [
+            "--title=Astra Native Player - YouTube | ${height}p ${container-fps} fps | ${audio-codec-name} | ${time-pos}",
+            "--force-media-title=YouTube",
+            "--demuxer-max-bytes=8MiB",
+            "--demuxer-max-back-bytes=1MiB",
+            "--cache-secs=20",
+        ],
+        Source::Twitch(_) => [
+            "--title=Astra Native Player - Twitch | ${height}p ${container-fps} fps | ${audio-codec-name} | ${time-pos}",
+            "--force-media-title=Twitch",
+            "--demuxer-max-bytes=2MiB",
+            "--demuxer-max-back-bytes=0",
+            "--cache-secs=2",
+        ],
+    };
+    [
+        "--no-config",
+        "--no-ytdl",
+        "--terminal=no",
+        "--input-ipc-client=fd://0",
+        "--idle=once",
+        "--osc=yes",
+        "--vo=gpu-next",
+        "--gpu-api=d3d11",
+        "--gpu-context=d3d11",
+        "--hwdec=d3d11va",
+        "--cache=yes",
+        "--cache-on-disk=no",
+        "--demuxer-donate-buffer=no",
+    ]
+    .into_iter()
+    .chain(profile)
+}
+
+fn load_request(source: &Source, urls: &[String]) -> Result<Vec<u8>, String> {
+    let command = match (source, urls) {
+        (_, [media]) => json!(["loadfile", media]),
+        (Source::Youtube(_), [video, audio]) => {
+            // An append operation treats the entire signed URL as one path.
+            json!(["loadfile", video, "replace", -1, {"audio-files-append": audio}])
+        }
+        _ => return Err("The resolver returned an unexpected set of media streams.".into()),
+    };
+    let mut request =
+        serde_json::to_vec(&json!({"command": command, "request_id": LOAD_REQUEST_ID}))
+            .map_err(|_| "Could not prepare the native player request.")?;
+    // Keep both load and quit writes inside the pipe buffer even before mpv reads.
+    if request.len() >= MAX_LOAD_BYTES {
+        return Err("The resolver returned an oversized media address.".into());
+    }
+    request.push(b'\n');
+    Ok(request)
+}
+
+fn private_pipe() -> io::Result<(OwnedHandle, File)> {
+    let mut random = 0_u128;
+    // SAFETY: BCrypt writes exactly the specified number of bytes to random.
+    let status = unsafe {
+        BCryptGenRandom(
+            null_mut(),
+            (&mut random as *mut u128).cast(),
+            size_of::<u128>() as u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status != 0 {
+        return Err(io::Error::other("Could not generate an IPC pipe name"));
+    }
+    let name = format!(r"\\.\pipe\AstraNativePlayer-{random:032x}");
+    let wide_name: Vec<_> = name.encode_utf16().chain([0]).collect();
+    // SAFETY: name is NUL-terminated. The default security descriptor is sufficient
+    // because only a single local instance can connect, and we verify its client.
+    let server = unsafe {
+        CreateNamedPipeW(
+            wide_name.as_ptr(),
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_REJECT_REMOTE_CLIENTS,
+            1,
+            PIPE_BUFFER_BYTES,
+            PIPE_BUFFER_BYTES,
+            0,
+            std::ptr::null(),
+        )
+    };
+    if server == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: CreateNamedPipeW transferred this handle to Astra on success.
+    let server = unsafe { OwnedHandle::from_raw_handle(server) };
+    let client = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .security_qos_flags(SECURITY_IDENTIFICATION)
+        .open(name)?;
+    let mut client_pid = 0;
+    // SAFETY: server stays open and client_pid is valid writable storage.
+    if unsafe { GetNamedPipeClientProcessId(server.as_raw_handle(), &mut client_pid) } == 0
+        || client_pid != process::id()
+    {
+        return Err(io::Error::other("Unexpected IPC client"));
+    }
+    // The child inherits only the already-connected server end as standard input.
+    Ok((server, client))
+}
+
+fn read_pending(client: &mut File, buffer: &mut [u8]) -> io::Result<usize> {
+    let mut available = 0;
+    // SAFETY: the pipe and output storage stay valid. Only this worker reads it.
+    if unsafe {
+        PeekNamedPipe(
+            client.as_raw_handle(),
+            null_mut(),
+            0,
+            null_mut(),
+            &mut available,
+            null_mut(),
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let count = buffer.len().min(available as usize);
+    if count == 0 {
+        Ok(0)
+    } else {
+        client.read(&mut buffer[..count])
+    }
+}
+
+fn monitor(
+    child: &mut Child,
+    client: &mut File,
+    cancel: &AtomicBool,
+    mut launch: Option<SyncSender<PlayerWindow>>,
+) -> Result<(), String> {
+    let deadline = Instant::now() + IPC_START_TIMEOUT;
+    let mut reply = Vec::new();
+    let mut playing = false;
+    let mut buffer = [0_u8; 4096];
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        if let Some(status) = child.try_wait().map_err(|_| IPC_ERROR)? {
+            return exit_result(status);
+        }
+        match read_pending(client, &mut buffer) {
+            Ok(count) if !playing => {
+                reply.extend_from_slice(&buffer[..count]);
+                while let Some(end) = reply.iter().position(|&byte| byte == b'\n') {
+                    let message = serde_json::from_slice::<Value>(&reply[..end]);
+                    reply.drain(..=end);
+                    if let Ok(message) = message {
+                        if message["request_id"].as_u64() == Some(LOAD_REQUEST_ID)
+                            && message["error"].as_str() != Some("success")
+                        {
+                            return Err("mpv rejected the media request.".into());
+                        }
+                        if message["event"] == "end-file" && message["reason"] == "error" {
+                            return Err("mpv could not play this stream.".into());
+                        }
+                        // Only offer to release the source tab after actual playback starts.
+                        if message["event"] == "playback-restart" {
+                            if let (Some(tx), Some(window)) =
+                                (launch.take(), PlayerWindow::native(child))
+                            {
+                                let _ = tx.send(window);
+                            }
+                            playing = true;
+                            break;
+                        }
+                    }
+                }
+                if !playing && (Instant::now() >= deadline || reply.len() >= MAX_LOAD_BYTES) {
+                    return Err("mpv did not start playback in time.".into());
+                }
+            }
+            Ok(_) => {} // Keep draining IPC events so mpv can close normally.
+            Err(_) => {
+                // mpv closes its side of the pipe just before process exit.
+                let deadline = Instant::now() + EXIT_TIMEOUT;
+                while Instant::now() < deadline && !cancel.load(Ordering::Relaxed) {
+                    if let Some(status) = child.try_wait().map_err(|_| IPC_ERROR)? {
+                        return exit_result(status);
+                    }
+                    thread::sleep(POLL);
+                }
+                return if cancel.load(Ordering::Relaxed) {
+                    Ok(())
+                } else {
+                    Err(IPC_ERROR.into())
+                };
+            }
+        }
+        thread::sleep(POLL);
+    }
+}
+
+fn exit_result(status: ExitStatus) -> Result<(), String> {
+    if status.success() {
+        Ok(())
+    } else {
+        Err("mpv exited with a playback error.".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_source_specific_arguments_without_media_addresses() {
+        let youtube = Source::Youtube("https://example.test/video".into());
+        let twitch = Source::Twitch("https://example.test/channel".into());
+        let youtube_args: Vec<_> = player_args(&youtube).collect();
+        let twitch_args: Vec<_> = player_args(&twitch).collect();
+        for args in [&youtube_args, &twitch_args] {
+            for required in [
+                "--no-config",
+                "--no-ytdl",
+                "--vo=gpu-next",
+                "--gpu-api=d3d11",
+                "--hwdec=d3d11va",
+                "--input-ipc-client=fd://0",
+                "--idle=once",
+            ] {
+                assert!(args.contains(&required));
+            }
+            assert!(args.iter().all(|arg| !arg.contains("example.test")));
+        }
+        assert!(youtube_args.contains(&"--demuxer-max-bytes=8MiB"));
+        assert!(youtube_args.contains(&"--demuxer-max-back-bytes=1MiB"));
+        assert!(youtube_args.contains(&"--cache-secs=20"));
+        assert!(twitch_args.contains(&"--demuxer-max-bytes=2MiB"));
+        assert!(twitch_args.contains(&"--demuxer-max-back-bytes=0"));
+        assert!(twitch_args.contains(&"--cache-secs=2"));
+    }
+
+    #[test]
+    fn attaches_split_audio_as_a_single_per_file_option() {
+        let video = "https://example.test/video?key=a&part=2";
+        let audio = "https://example.test/audio?key=b;part=3,4";
+        let urls = [video.to_owned(), audio.to_owned()];
+        let request = load_request(&Source::Youtube(String::new()), &urls).unwrap();
+        assert_eq!(request.last(), Some(&b'\n'));
+        let parsed: Value = serde_json::from_slice(&request).unwrap();
+        assert_eq!(parsed["command"][1], video);
+        assert_eq!(parsed["command"][4]["audio-files-append"], audio);
+        assert!(load_request(&Source::Twitch(String::new()), &urls).is_err());
+    }
+}

@@ -81,11 +81,21 @@ impl Drop for OpenWindow {
 /// A duplicated handle identifies the exact verified host even if Windows
 /// reuses its numeric process ID. It has no control over the player's job.
 pub(super) struct PlayerWindow {
+    playback_confirmed: bool,
     pid: u32,
     process: std::os::windows::io::OwnedHandle,
 }
 
 impl PlayerWindow {
+    pub(super) fn native(child: &std::process::Child) -> Option<Self> {
+        use std::os::windows::io::AsHandle;
+        Some(Self {
+            playback_confirmed: true,
+            pid: child.id(),
+            process: child.as_handle().try_clone_to_owned().ok()?,
+        })
+    }
+
     pub(super) fn running(&self) -> bool {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::{
@@ -95,7 +105,12 @@ impl PlayerWindow {
         unsafe { WaitForSingleObject(self.process.as_raw_handle(), 0) == WAIT_TIMEOUT }
     }
 
-    pub(super) fn foreground(&self) -> bool {
+    pub(super) fn ready_for_handoff(&self) -> bool {
+        // mpv's inherited IPC reports playback-restart before we receive its
+        // process handle. Servo has no such signal, so require foreground there.
+        if self.playback_confirmed {
+            return self.running();
+        }
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
             IsWindowVisible,

@@ -59,7 +59,7 @@ pub(super) fn action(action: Action) -> Option<Icon> {
         TaskManager => 0xe7c4,
         DevTools => 0xe756,
         Media => 0xe714,
-        PlayPause => 0xe768,
+        PlayPause | NativePlayer => 0xe768,
         PlaybackStats => 0xe9d2,
         Pip => 0xe8a1,
         LightweightPlayer => 0xe90e,

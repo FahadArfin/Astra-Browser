@@ -24,6 +24,7 @@ mod import_adapter;
 mod library;
 mod media_keys;
 mod metrics;
+mod native_player;
 mod navigation_history;
 mod notices;
 mod notify;
@@ -84,6 +85,7 @@ struct Args {
     lean: bool,
     compact_js: bool,
     player: bool,
+    native: Option<native_player::Source>,
     media_session: bool,
     memory_saver: bool,
     size: Option<(i32, i32)>,
@@ -96,6 +98,7 @@ impl Args {
             profile: "Default".into(),
             ..Default::default()
         };
+        let mut native = false;
         while let Some(arg) = args.next() {
             let s = arg.to_string_lossy();
             match s.as_ref() {
@@ -118,6 +121,7 @@ impl Args {
                 "--no-address-menu-clipboard" => a.no_address_menu_clipboard = true,
                 "--require-unelevated" => a.require_unelevated = true,
                 "--lazy" => a.lazy = true,
+                "--native-player" if !native => native = true,
                 "--lightweight-player" => a.player = true,
                 "--webrust2-player" if !a.media_session => a.media_session = true,
                 "--lean-streaming" => a.lean = true,
@@ -146,6 +150,19 @@ impl Args {
                     );
                 }
             }
+        }
+        if native {
+            if a.private || a.open_settings || a.media_session || a.player || a.urls.len() != 1 {
+                return Err(
+                    "Use --native-player with one public video or channel in a regular window."
+                        .into(),
+                );
+            }
+            a.native = Some(
+                native_player::Source::parse(&a.urls.remove(0))
+                    .ok_or("Use a direct public YouTube video or Twitch channel URL.")?,
+            );
+            a.lazy = true;
         }
         if a.open_settings && (a.media_session || a.player) {
             return Err("Open Settings in a regular browser window, outside player mode.".into());
@@ -381,6 +398,7 @@ struct App {
     gpu_report: Option<resources::GpuReport>,
     dirty: bool,
     modifiers: [bool; 3],
+    native_players: Vec<native_player::Session>,
     video_handoff: Option<unload::Handoff>,
     last_sweep: Instant,
     pressure: model::lifecycle::Pressure,
@@ -496,6 +514,7 @@ impl App {
             gpu_report: None,
             dirty: true,
             modifiers: [false; 3],
+            native_players: Vec::new(),
             video_handoff: None,
             last_sweep: Instant::now(),
             pressure: Default::default(),
@@ -554,7 +573,9 @@ impl App {
         } else {
             app.sync()?;
         }
-        if !a.open_settings && first {
+        if let Some(source) = a.native {
+            app.open_native(wid, source, None)?;
+        } else if !a.open_settings && first {
             queue(Msg::Welcome(wid))
         } else if app
             .state
@@ -728,6 +749,7 @@ impl App {
                     self.hide_capture();
                 }
             } else if m.message == WM_TIMER && m.hwnd.is_null() && m.wParam == timer {
+                self.poll_native();
                 self.poll_transport();
                 self.expire_auto_float()?;
                 self.poll_dislike_lookup();

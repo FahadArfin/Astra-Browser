@@ -27,6 +27,7 @@ Browser options
   --no-address-menu-clipboard  Skip clipboard access in the address menu.
 
 Playback options
+  --native-player URL          Play public YouTube or Twitch live in mpv.
   --lightweight-player URL     Open a supported video or Twitch channel.
   --webrust2-player URL        Start a private session for one supported link.
   --compact-js                 Request compact JavaScript settings.

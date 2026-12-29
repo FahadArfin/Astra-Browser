@@ -329,6 +329,7 @@ pub enum Action {
     NewGroup,
     AddToGroup(u64),
     EditGroup(u64),
+    NativePlayer,
 }
 
 /// A local native tab. This must never be passed to a web controller or

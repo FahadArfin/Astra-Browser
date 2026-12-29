@@ -853,6 +853,11 @@ impl App {
                     return Ok(());
                 }
             }
+            NativePlayer => {
+                if !private && id == w.active {
+                    return self.native_menu(wid, id, &url);
+                }
+            }
             LightweightPlayer => {
                 if id == w.active {
                     return self.toggle_player(hwnd, id, &url);
@@ -978,7 +983,7 @@ impl App {
                     }
                 }
             }
-            MoveVideoToServo => return self.move_video(wid, id),
+            MoveVideoToServo => return self.move_video(wid, id, None),
             UnloadTab => return self.request_unload(wid, id),
             Sleep => self.probe(id, true),
             Wake => {

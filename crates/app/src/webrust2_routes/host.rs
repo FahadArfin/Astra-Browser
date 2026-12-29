@@ -73,7 +73,11 @@ impl HostProcess {
             return None;
         };
         let (pid, process) = process.tracking_handle().ok()?;
-        Some(super::PlayerWindow { pid, process })
+        Some(super::PlayerWindow {
+            pid,
+            process,
+            playback_confirmed: false,
+        })
     }
 
     pub(super) fn wait(self) -> (io::Result<ExitStatus>, io::Result<()>) {

@@ -160,7 +160,7 @@ impl App {
         }
         if player
             .as_ref()
-            .is_some_and(|host| !host.foreground() || live.view.capture_blocks_reclaim())
+            .is_some_and(|host| !host.ready_for_handoff() || live.view.capture_blocks_reclaim())
         {
             return Ok(());
         }
@@ -198,8 +198,13 @@ pub(super) struct Handoff {
 
 impl App {
     /// Keep consent, the document stamp and all COM objects on the UI thread.
-    /// The worker only sends an owned handle to the verified Servo child.
-    pub(super) fn move_video(&mut self, window: u64, id: u64) -> Result<(), String> {
+    /// The worker sends an owned handle to the selected player process.
+    pub(super) fn move_video(
+        &mut self,
+        window: u64,
+        id: u64,
+        native: Option<crate::native_player::Source>,
+    ) -> Result<(), String> {
         let Some(tab) = self.state.session.tab(id) else {
             return Ok(());
         };
@@ -221,7 +226,6 @@ impl App {
             .map(|video| video.website())
             .or_else(|| model::player::focused_website(&source))
             .ok_or("Use a direct public YouTube or Twitch link without a playlist or timestamp.")?;
-        let request = Request::new(Engine::Mse, &target)?;
         let Some(live) = self.live.get(&id) else {
             return Ok(());
         };
@@ -234,26 +238,38 @@ impl App {
                 "Finish downloads, calls and screen sharing before moving this video.".into(),
             );
         }
-        let prompt = format!(
+        let prompt = if native.is_some() {
+            format!("Play this public link signed out in a separate mpv window?\n\n{target}\n\nAstra sends this link to an external helper. Once playback starts, Astra will try to unload this page to save memory. Save edits first. Chat and back history will close. Select the saved tab to reload it.")
+        } else {
+            format!(
             "Open this public video in the experimental Servo player?\n\n{target}\n\n\
              This separate player runs outside the WebView2 sandbox. Avoid private links and sign-ins.\n\n\
              Bring the player window to the front within 20 seconds. Astra will check whether it can unload this page to release memory. \
              Playback may start over or require a click. Save any edits first. Chat and back history will close. Select the saved tab to reload it."
-        );
-        if !dialog::confirm(self.frames[&window].hwnd, "Move video to WebRust2", &prompt)
-            || !stamp.is_current()
-        {
+        )
+        };
+        let title = if native.is_some() {
+            "Play in native player"
+        } else {
+            "Move video to WebRust2"
+        };
+        if !dialog::confirm(self.frames[&window].hwnd, title, &prompt) || !stamp.is_current() {
             return Ok(());
         }
         let (sender, launch) = std::sync::mpsc::sync_channel(1);
-        request.open_tracked(Some(sender), tab.muted)?;
+        let epoch = live.epoch;
+        if let Some(source) = native {
+            self.open_native(window, source, Some(sender))?;
+        } else {
+            Request::new(Engine::Mse, &target)?.open_tracked(Some(sender), tab.muted)?;
+        }
         self.video_handoff = Some(Handoff {
             check: Box::new(Check {
                 window,
                 id,
                 active: id,
                 issued: Instant::now(),
-                epoch: live.epoch,
+                epoch,
                 stamp,
                 player: None,
             }),
@@ -264,7 +280,7 @@ impl App {
     }
 
     /// Use the shell's existing maintenance tick. A missing player, changed
-    /// document, stale command or a focus change leaves the page loaded.
+    /// document or stale command leaves the page loaded.
     pub(super) fn pump_video_handoff(&mut self) {
         let Some(mut handoff) = self.video_handoff.take() else {
             return;
@@ -297,7 +313,11 @@ impl App {
         if check.player.as_ref().is_some_and(|host| !host.running()) {
             return;
         }
-        if !check.player.as_ref().is_some_and(PlayerWindow::foreground) {
+        if !check
+            .player
+            .as_ref()
+            .is_some_and(PlayerWindow::ready_for_handoff)
+        {
             self.video_handoff = Some(handoff);
             return;
         }
