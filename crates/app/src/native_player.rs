@@ -16,13 +16,75 @@ use std::{
 };
 use tools::Tools;
 use ui::dialog;
-use windows_sys::Win32::System::SystemServices::SS_BLACKRECT;
+use windows_sys::Win32::System::SystemServices::{SS_BLACKRECT, SS_NOTIFY};
 use windows_sys::Win32::{
-    Foundation::{HWND, RECT},
-    UI::WindowsAndMessaging::*,
+    Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+    Graphics::Gdi::MapWindowPoints,
+    UI::{
+        Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture, SetFocus},
+        Shell::{DefSubclassProc, SetWindowSubclass},
+        WindowsAndMessaging::*,
+    },
 };
 
 struct Host(HWND);
+
+// mpv uses WS_DISABLED for its --wid video child. Hit-test the host as a
+// client area and relay mouse input to the embedded surface in its own coordinates.
+unsafe extern "system" fn player_input(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    _: usize,
+    _: usize,
+) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_NCHITTEST => return HTCLIENT as LRESULT,
+            WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP | WM_MOUSEWHEEL
+            | WM_MOUSEHWHEEL => {
+                let child = FindWindowExW(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    windows_sys::w!("mpv"),
+                    std::ptr::null(),
+                );
+                if !child.is_null() {
+                    let mut pos = POINT {
+                        x: lp as i16 as i32,
+                        y: (lp >> 16) as i16 as i32,
+                    };
+                    if !matches!(msg, WM_MOUSEWHEEL | WM_MOUSEHWHEEL) {
+                        MapWindowPoints(hwnd, child, &mut pos, 1);
+                    }
+                    let coords = (pos.x as u16 as usize | ((pos.y as u16 as usize) << 16)) as isize;
+                    if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) {
+                        SetFocus(GetParent(hwnd));
+                        SetCapture(hwnd);
+                    }
+                    if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP) {
+                        PostMessageW(child, WM_MOUSEMOVE, wp, coords);
+                    }
+                    // Windows replaces the second down with DBLCLK on STATIC.
+                    // mpv detects double clicks itself and needs a balanced pair.
+                    let input = if msg == WM_LBUTTONDBLCLK {
+                        WM_LBUTTONDOWN
+                    } else {
+                        msg
+                    };
+                    PostMessageW(child, input, wp, coords);
+                }
+                if msg == WM_LBUTTONUP && GetCapture() == hwnd {
+                    ReleaseCapture();
+                }
+                return 0;
+            }
+            _ => {}
+        }
+        DefSubclassProc(hwnd, msg, wp, lp)
+    }
+}
 
 impl Host {
     fn new(parent: HWND) -> Result<Self, String> {
@@ -33,7 +95,7 @@ impl Host {
                 0,
                 windows_sys::w!("STATIC"),
                 windows_sys::w!("Opening video…"),
-                WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS | SS_BLACKRECT,
+                WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS | SS_BLACKRECT | SS_NOTIFY,
                 0,
                 0,
                 640,
@@ -47,7 +109,11 @@ impl Host {
         if hwnd.is_null() {
             Err("Could not create the playback area.".into())
         } else {
-            Ok(Self(hwnd))
+            let host = Self(hwnd);
+            if unsafe { SetWindowSubclass(hwnd, Some(player_input), 1, 0) } == 0 {
+                return Err("Could not initialize player input.".into());
+            }
+            Ok(host)
         }
     }
 }
