@@ -20,7 +20,7 @@ use super::{Source, Tools};
 
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(35);
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
-const MAX_OUTPUT: usize = 32 * 1024;
+const MAX_OUTPUT: usize = 2 * 1024 * 1024;
 
 const YOUTUBE_DOMAINS: &[&str] = &["googlevideo.com"];
 const TWITCH_DOMAINS: &[&str] = &["ttvnw.net", "twitchcdn.net"];
@@ -31,7 +31,11 @@ const YOUTUBE_FORMAT: &str = concat!(
     "bv*[height<=1080][fps<=?60]+ba/",
     "b[height<=1080][fps<=?60]"
 );
-const TWITCH_QUALITIES: &str = "1080p60,1080p,720p60,720p,480p60,480p,360p,160p,best";
+pub(super) struct Streams {
+    pub initial: Vec<String>,
+    pub options: std::collections::BTreeMap<u32, Vec<String>>,
+    pub previews: Vec<super::preview::Sheet>,
+}
 
 const START_FAILED: &str = "Could not start the native video resolver.";
 const UNAVAILABLE: &str = "No public stream was available for native playback.";
@@ -43,8 +47,8 @@ pub(super) fn resolve(
     tools: &Tools,
     source: &Source,
     cancel: &AtomicBool,
-) -> Result<Vec<String>, String> {
-    let (mut command, domains, max_urls) = match source {
+) -> Result<Streams, String> {
+    let mut command = match source {
         Source::Youtube(page) => {
             let mut command = Command::new(&tools.yt_dlp);
             command.args([
@@ -62,6 +66,7 @@ pub(super) fn resolve(
                 "0",
                 "--extractor-retries",
                 "0",
+                "--print","%(formats.:.{protocol,acodec,vcodec,height,width,rows,columns,url,fps,fragments})j",
                 "--get-url",
                 "--format",
                 YOUTUBE_FORMAT,
@@ -72,7 +77,7 @@ pub(super) fn resolve(
                 command.arg("--js-runtimes").arg(runtime);
             }
             command.arg("--").arg(page);
-            (command, YOUTUBE_DOMAINS, 2)
+            command
         }
         Source::Twitch(page) => {
             let mut command = Command::new(&tools.streamlink);
@@ -88,17 +93,158 @@ pub(super) fn resolve(
                     "8",
                     "--loglevel",
                     "none",
-                    "--stream-url",
+                    "--json",
                     "--",
                 ])
-                .arg(page)
-                .arg(TWITCH_QUALITIES);
-            (command, TWITCH_DOMAINS, 1)
+                .arg(page);
+            command
         }
     };
 
     let output = read_resolver_output(&mut command, cancel)?;
-    parse_media_urls(&output, domains, max_urls).map_err(str::to_owned)
+    catalog(source, &output).map_err(str::to_owned)
+}
+
+fn catalog(source: &Source, output: &[u8]) -> Result<Streams, &'static str> {
+    use serde_json::Value;
+    use std::collections::BTreeMap;
+    let mut options = BTreeMap::new();
+    let mut previews = Vec::new();
+    let initial = match source {
+        Source::Youtube(_) => {
+            let mut links = Vec::new();
+            let mut formats = Vec::new();
+            for line in output.split(|b| *b == b'\n') {
+                if line.starts_with(b"[") {
+                    formats =
+                        serde_json::from_slice::<Vec<Value>>(line).map_err(|_| INVALID_OUTPUT)?;
+                } else if !line.is_empty() {
+                    links.extend_from_slice(line);
+                    links.push(b'\n');
+                }
+            }
+            let initial = parse_media_urls(&links, YOUTUBE_DOMAINS, 2)?;
+            let audio = initial.get(1).map(String::as_str).or_else(|| {
+                formats
+                    .iter()
+                    .rev()
+                    .filter(|f| {
+                        f["protocol"] == "https"
+                            && f["vcodec"] == "none"
+                            && f["acodec"].as_str().is_some_and(|c| c.starts_with("mp4a"))
+                    })
+                    .filter_map(|f| f["url"].as_str())
+                    .find(|s| is_media_url(s, YOUTUBE_DOMAINS))
+            });
+            let mut scores = BTreeMap::new();
+            for f in &formats {
+                if f["protocol"] == "mhtml" && f["width"] == 160 {
+                    let Some(cols) = f["columns"].as_u64().filter(|n| (1..=10).contains(n)) else {
+                        continue;
+                    };
+                    let Some(rows) = f["rows"].as_u64().filter(|n| (1..=10).contains(n)) else {
+                        continue;
+                    };
+                    let Some(fps) = f["fps"].as_f64().filter(|n| *n > 0. && *n <= 10.) else {
+                        continue;
+                    };
+                    if let Some(sheets) = f["fragments"].as_array() {
+                        for part in sheets.iter().take(1024) {
+                            let Some(url) = part["url"]
+                                .as_str()
+                                .filter(|s| is_media_url(s, &["i.ytimg.com"]))
+                            else {
+                                break;
+                            };
+                            previews.push(super::preview::Sheet {
+                                url: url.into(),
+                                cols: cols as u32,
+                                rows: rows as u32,
+                                fps,
+                            });
+                        }
+                    }
+                }
+                if f["protocol"] != "https" || f["vcodec"] == "none" {
+                    continue;
+                }
+                let Some(height) = f["height"]
+                    .as_u64()
+                    .filter(|v| (100..=4320).contains(v))
+                    .map(|v| v as u32)
+                else {
+                    continue;
+                };
+                let Some(url) = f["url"]
+                    .as_str()
+                    .filter(|s| is_media_url(s, YOUTUBE_DOMAINS))
+                else {
+                    continue;
+                };
+                let score = (
+                    f["fps"].as_f64().unwrap_or(0.).min(60.) as u32,
+                    f["vcodec"].as_str().is_some_and(|v| v.starts_with("av01")),
+                );
+                if scores.get(&height).is_some_and(|s| s >= &score) {
+                    continue;
+                }
+                let mut pair = vec![url.to_owned()];
+                if f["acodec"] == "none" {
+                    let Some(a) = audio else { continue };
+                    pair.push(a.to_owned());
+                }
+                options.insert(height, pair);
+                scores.insert(height, score);
+            }
+            initial
+        }
+        Source::Twitch(page) => {
+            let data: Value = serde_json::from_slice(output).map_err(|_| INVALID_OUTPUT)?;
+            let streams = data["streams"].as_object().ok_or(INVALID_OUTPUT)?;
+            let mut rates = BTreeMap::new();
+            for (name, stream) in streams {
+                let Some((h, rate)) = name.split_once('p') else {
+                    continue;
+                };
+                let Some(height) = h.parse::<u32>().ok().filter(|n| (100..=4320).contains(n))
+                else {
+                    continue;
+                };
+                let fps = rate.parse::<u32>().unwrap_or(0);
+                if rates.get(&height).is_some_and(|old| *old >= fps) {
+                    continue;
+                }
+                let Some(url) = stream["url"]
+                    .as_str()
+                    .filter(|s| is_media_url(s, TWITCH_DOMAINS))
+                else {
+                    continue;
+                };
+                options.insert(height, vec![url.to_owned()]);
+                rates.insert(height, fps);
+            }
+            let channel = page.rsplit('/').next().ok_or(INVALID_OUTPUT)?;
+            previews.push(super::preview::Sheet {
+                url: format!(
+                    "https://static-cdn.jtvnw.net/previews-ttv/live_user_{channel}-160x90.jpg"
+                ),
+                cols: 1,
+                rows: 1,
+                fps: 0.,
+            });
+            options
+                .range(..=1080)
+                .next_back()
+                .or_else(|| options.first_key_value())
+                .map(|(_, v)| v.clone())
+                .ok_or(UNAVAILABLE)?
+        }
+    };
+    Ok(Streams {
+        initial,
+        options,
+        previews,
+    })
 }
 
 fn read_resolver_output(
@@ -245,6 +391,36 @@ fn is_media_url(raw: &str, domains: &[&str]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quality_options_keep_audio_and_reject_untrusted_variants() {
+        let source = Source::Youtube(String::new());
+        let data=br#"[{"height":720,"protocol":"https","vcodec":"av01","acodec":"none","url":"https://v.googlevideo.com/720"},{"height":480,"protocol":"https","vcodec":"av01","url":"https://evil.invalid/video"}]
+https://v.googlevideo.com/1080
+https://a.googlevideo.com/audio
+"#;
+        let streams = catalog(&source, data).unwrap();
+        assert_eq!(streams.options.len(), 1);
+        assert_eq!(
+            streams.options[&720],
+            [
+                "https://v.googlevideo.com/720",
+                "https://a.googlevideo.com/audio"
+            ]
+        );
+    }
+
+    #[test]
+    fn twitch_prefers_highest_fps_per_height_and_starts_at_most_1080_when_possible() {
+        let data=br#"{"streams":{"720p30":{"url":"https://edge.ttvnw.net/low"},"720p60":{"url":"https://edge.ttvnw.net/high"},"1440p60":{"url":"https://edge.ttvnw.net/source"},"best":{"url":"https://edge.ttvnw.net/source"}}}"#;
+        let streams = catalog(
+            &Source::Twitch("https://www.twitch.tv/example".into()),
+            data,
+        )
+        .unwrap();
+        assert_eq!(streams.initial, ["https://edge.ttvnw.net/high"]);
+        assert_eq!(streams.options.len(), 2);
+    }
 
     #[test]
     fn youtube_media_urls_preserve_video_then_audio_and_signature() {

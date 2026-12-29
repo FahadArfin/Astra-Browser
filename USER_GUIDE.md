@@ -1,4 +1,4 @@
-# Astra Browser 0.1.28 user guide
+# Astra Browser 0.1.29 user guide
 
 Astra is a local Windows x64 browser built in Rust. Its frame, address field, tabs, start page, menus, preferences, import wizard and task manager use Win32. Microsoft Edge WebView2 Evergreen renders websites. A new empty window starts without a web renderer.
 
@@ -6,7 +6,7 @@ Astra is a local Windows x64 browser built in Rust. Its frame, address field, ta
 
 [Download the latest Windows release](https://github.com/FahadArfin/Astra-Browser/releases/latest) · [Privacy and security](SECURITY.md) · [Limitations](KNOWN_LIMITATIONS.md)
 
-This guide covers Astra 0.1.28. Check the version on the release page before following the WebRust2 setup steps.
+This guide covers Astra 0.1.29. Check the version on the release page before following the WebRust2 setup steps.
 
 ![Astra 0.1.23 on Windows with the Alpine night new tab page](https://raw.githubusercontent.com/FahadArfin/Astra-Browser/main/assets/new-tab.png)
 
@@ -29,7 +29,7 @@ Reuse the same configuration to start a fresh session with the same Astra build.
 
 **Experimental, for public test videos only.** WebRust2 MSE runs official YouTube and Twitch embeds in a separate player built with Servo and GStreamer. The standard launch uses the current Windows user token with process and image controls. Avoid private URLs, sign-ins and credentials. Your URL appears in process arguments.
 
-1. Locate the Astra 0.1.28 installation or extract its portable ZIP into a fresh writable folder on a local drive. This version requires WebRust2 MSE 0.1.8. If you upgraded an existing installation, close Astra and the Servo player, then move the old `WebRust2\mse` folder out of that installation for rollback. The MSE installer requires that target folder to be absent.
+1. Locate the Astra 0.1.29 installation or extract its portable ZIP into a fresh writable folder on a local drive. This version requires WebRust2 MSE 0.1.8. If you upgraded an existing installation, close Astra and the Servo player, then move the old `WebRust2\mse` folder out of that installation for rollback. The MSE installer requires that target folder to be absent.
 2. Verify the MSE ZIP before extracting it. Use the installer from x64 PowerShell 7.3 or later. Pass `-AstraDirectory` with the folder containing astra.exe. The installer checks the required GStreamer packages and puts the private runtime under `WebRust2\mse`. [MSE 0.1.8 download and checksum](https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.8) · [Verification and setup](https://github.com/FahadArfin/WebRust2/blob/mse-v0.1.8/mse/package/INSTALL.md)
 3. From the folder containing astra.exe, run one of these commands.
 
@@ -114,7 +114,7 @@ Press **Ctrl+Shift+K** again to return to the full site. Use this if the provide
 
 For automatic playback, turn on **Settings → System and performance → Video playback → Automatically play YouTube and Twitch in the native player** and save changes. This is off by default. In regular windows, eligible public links in the active tab go to external tools without a prompt. Playback replaces the page, including chat and its back history. Use **… → Page → Play in native player** again for the full website. Private windows, pinned tabs, Keep awake tabs, split view, standalone playlists and timestamped links stay on the web. If the tools cannot open the stream, Astra falls back to the website.
 
-Open a public YouTube video or a live Twitch channel and choose **… → Page → Play in native player…**. You can also choose the same command from a blank new tab and paste the public link at the prompt. Astra embeds mpv in the tab. Use the round play button, drag the volume slider, or click fullscreen. The gear menu shows resolution and frame rate, offers a sleep timer and switches between fit and fill. For seekable videos it also offers playback speed. The CC button appears when the stream includes a subtitle track and space allows. Seekable videos include a scrub bar with time previews, 10-second jumps and playback speed. Live streams show a LIVE indicator. YouTube watch links with a playlist open the selected video only. Return to the website to continue the playlist. With the player focused, use **Space** to pause or resume, **F** for fullscreen and **Esc** to exit fullscreen. This is an opt-in, signed-out session without access to your browser cookies. When you approve moving a video, Astra checks for unsaved edits and active transfers before unloading the source tab. Choose the same menu command again to return to the site. Switching tabs hides the video and keeps playback running. Closing the tab stops playback. Astra requests D3D11 hardware acceleration and uses smaller playback caches. Stream URLs can expire without automatic renewal. If playback stops for that reason, press **F5** to request a fresh stream.
+Open a public YouTube video or a live Twitch channel and choose **… → Page → Play in native player…**. You can also choose the same command from a blank new tab and paste the public link at the prompt. Astra embeds mpv in the tab. Use the round play button, drag the volume slider, or click fullscreen. Choose **Settings (gear) → Quality** to switch to an available resolution. YouTube resumes near the current position and Twitch reconnects to the live stream. Higher resolutions can use more memory. The gear also offers a sleep timer and switches between fit and fill. Move the pointer over the timeline for a timestamp and, where available, a YouTube storyboard image or Twitch channel snapshot. Twitch previews can lag the live feed and do not provide rewind. Astra requests preview images from the provider on hover. Move away to fade the controls during playback. For seekable videos it also offers playback speed. The CC button appears when the stream includes a subtitle track and space allows. Seekable videos include a scrub bar with time previews, 10-second jumps and playback speed. Live streams show a LIVE indicator. YouTube watch links with a playlist open the selected video only. Return to the website to continue the playlist. With the player focused, use **Space** to pause or resume, **F** for fullscreen and **Esc** to exit fullscreen. This is an opt-in, signed-out session without access to your browser cookies. When you approve moving a video, Astra checks for unsaved edits and active transfers before unloading the source tab. Choose the same menu command again to return to the site. Switching tabs hides the video and keeps playback running. Closing the tab stops playback. Astra requests D3D11 hardware acceleration and uses smaller playback caches. Stream URLs can expire without automatic renewal. If playback stops for that reason, press **F5** to request a fresh stream.
 
 Install current Windows versions of the tools for your provider.
 
@@ -218,7 +218,7 @@ Use Windows 11 x64 with the [WebView2 Evergreen Runtime](https://developer.micro
 
 - Run **astra.exe** to use regular storage in `%LOCALAPPDATA%\Astra`. A first-run dialog offers import or a fresh start.
 - For portable use, extract the entire ZIP to a writable directory and open **Launch Astra Portable.cmd**. This launcher keeps the data root in the adjacent `profile` folder. Opening the EXE directly uses regular local storage. Keep portable profiles private. Website sessions protected by Windows may not transfer between computers.
-- For a per-user installation, run **Astra-Browser-0.1.28-win-x64-Setup.exe**. Remove Astra from Windows **Settings → Apps → Installed apps**. The uninstaller leaves browsing data intact. Setup does not change the default browser.
+- For a per-user installation, run **Astra-Browser-0.1.29-win-x64-Setup.exe**. Remove Astra from Windows **Settings → Apps → Installed apps**. The uninstaller leaves browsing data intact. Setup does not change the default browser.
 
 For an isolated trial from a PowerShell prompt in the extracted folder, run
 

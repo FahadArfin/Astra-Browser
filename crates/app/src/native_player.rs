@@ -1,5 +1,6 @@
 //! Public links only. The UI thread never receives signed playback URLs.
 mod mpv;
+mod preview;
 mod resolver;
 mod source;
 mod tools;
@@ -21,7 +22,11 @@ use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::Gdi::MapWindowPoints,
     UI::{
-        Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture, SetFocus},
+        Controls::WM_MOUSELEAVE,
+        Input::KeyboardAndMouse::{
+            GetCapture, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE,
+            TRACKMOUSEEVENT,
+        },
         Shell::{DefSubclassProc, SetWindowSubclass},
         WindowsAndMessaging::*,
     },
@@ -42,8 +47,16 @@ unsafe extern "system" fn player_input(
     unsafe {
         match msg {
             WM_NCHITTEST => return HTCLIENT as LRESULT,
-            WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP | WM_MOUSEWHEEL
-            | WM_MOUSEHWHEEL => {
+            WM_MOUSELEAVE | WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP
+            | WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+                if msg == WM_MOUSEMOVE {
+                    TrackMouseEvent(&mut TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    });
+                }
                 let child = FindWindowExW(
                     hwnd,
                     std::ptr::null_mut(),
@@ -51,6 +64,15 @@ unsafe extern "system" fn player_input(
                     std::ptr::null(),
                 );
                 if !child.is_null() {
+                    // mpv tracks leave on its disabled child, which can fire even
+                    // while the pointer is over the host. Only the host knows
+                    // when to clear the hover target.
+                    if msg == WM_MOUSELEAVE {
+                        if GetCapture() != hwnd {
+                            PostMessageW(child, WM_MOUSEMOVE, 0, 0);
+                        }
+                        return 0;
+                    }
                     let mut pos = POINT {
                         x: lp as i16 as i32,
                         y: (lp >> 16) as i16 as i32,
@@ -365,7 +387,7 @@ impl App {
             .spawn(move || {
                 let tools = Tools::discover(&selected)?;
                 let urls = resolver::resolve(&tools, &selected, &stop)?;
-                mpv::play(&tools, &selected, &urls, &stop, launch, control)
+                mpv::play(&tools, &selected, urls, &stop, launch, control)
             })
             .map_err(|_| "Could not start the native player worker.")?;
         let active = self.state.session.window(owner).unwrap().active;

@@ -26,6 +26,53 @@ local function timer(minutes)
         end)
     end
 end
+local heights, fps, serial = {}, -1, 0
+local wanted, tile_key, tile_path, shown, request_timer
+local function thumbnail(key,px,py)
+    if key~=wanted then
+        wanted=key
+        if request_timer then request_timer:kill() end
+        if key then
+            request_timer=mp.add_timeout(.09,function()
+                serial=serial+1
+                mp.set_property_native('user-data/astra-preview',{key=key,serial=serial})
+            end)
+        end
+    end
+    if key and tile_key==key and tile_path then
+        local ox,oy=math.floor(px*scale-144),math.floor(py*scale-162)
+        local id=tile_path..':'..ox..':'..oy
+        if shown~=id then
+            mp.commandv('overlay-add',37,ox,oy,tile_path,0,'bgra',288,162,1152)
+            shown=id
+        end
+    elseif shown then
+        mp.commandv('overlay-remove',37)
+        shown=nil
+    end
+    if not key and tile_path then
+        tile_key,tile_path=nil,nil
+        mp.set_property_native('user-data/astra-preview',{clear=true})
+    end
+end
+local activity=mp.get_time()+1
+local fade_timer
+-- Interpolate from the current opacity, even on a mid-animation reversal.
+-- Run the frame timer only during the transition. No idle animation loop.
+local fade_from,fade_to,fade_start,fade_duration=0,0,0,1
+local function opacity_transition(now,hide)
+    local t=clamp((now-fade_start)/fade_duration)
+    local alpha=fade_from+(fade_to-fade_from)*t*t*(3-2*t)
+    local target=hide and 1 or 0
+    if target~=fade_to then
+        fade_from,fade_to,fade_start=alpha,target,now
+        fade_duration=(hide and .42 or .17)*math.max(.35,math.sqrt(math.abs(target-alpha)))
+    end
+    if fade_timer then
+        if alpha==target then fade_timer:kill() else fade_timer:resume() end
+    end
+    return alpha
+end
 local function draw()
     local w,h=mp.get_osd_size()
     if not w or w<2 or h<2 then return end
@@ -33,6 +80,17 @@ local function draw()
     width,height=w/scale,h/scale
     local x,y=pointer()
     local bar,row=height-67,height-34
+    local paused=mp.get_property_bool('pause')
+    local now=mp.get_time()
+    local on_bar=y>=bar-16 and y<=height and x>=0 and x<=width
+    local hide=not (held or menu or paused or on_bar) and now-activity>=.8
+    local fade=opacity_transition(now,hide)
+    if hide and fade>=1 then
+        thumbnail(nil)
+        if last then osd:remove();last=nil end
+        buttons={}
+        return
+    end
     local a=assdraw.ass_new()
     local function paint(color,alpha)
         a:new_event()
@@ -86,13 +144,24 @@ local function draw()
     end
     rect(16,bar-thick,endx,bar+thick,thick,red)
     if vod then dot(endx,bar,(hover or dragging) and 8 or 6,red) end
-    if (hover or dragging) and not menu then
-        local px=math.min(width-48,math.max(48,x))
-        rect(px-40,bar-50,px+40,bar-17,16,black,40)
-        label(px,bar-34,clock(fraction(x)*dur),17)
+    local live_hover=not vod and fps==0 and ((y>=bar-14 and y<=bar+10) or (x>=118 and x<=322 and math.abs(y-row)<21))
+    if (hover or dragging or live_hover) and not menu then
+        local margin=math.max(65,149/scale)
+        local px=math.min(width-margin,math.max(margin,x))
+        local key=fps>=0 and math.floor(math.min(math.max(0,dur-.1),fraction(x)*dur)*fps) or nil
+        if not live_hover then
+            local marker=16+fraction(x)*(width-32)
+            rect(marker-1,bar-18,marker+1,bar+5,1,white,20)
+            dot(marker,bar,6,white)
+            dot(marker,bar,3,black)
+        end
+        thumbnail(w>=300 and h>=310 and key or nil,px,bar-72)
+        rect(px-57,bar-63,px+57,bar-21,21,black,16)
+        label(px,bar-42,live_hover and 'LIVE' or clock(fraction(x)*dur),24)
+    else
+        thumbnail(nil)
     end
 
-    local paused=mp.get_property_bool('pause')
     local function toggle() mp.commandv('cycle','pause') end
     pill(14,58)
     button(36,paused and 'Play   K' or 'Pause   K',toggle)
@@ -201,7 +270,24 @@ local function draw()
             add('Video fit',get('panscan',0)>0 and 'Fill' or 'Fit',function()
                 mp.set_property_number('panscan',get('panscan',0)>0 and 0 or 1)
             end)
-            add('Resolution',string.format('%dp  %d fps',quality,math.floor(get('container-fps',0)+.5)))
+            if #heights>0 then
+                add('Quality',string.format('%dp  %d fps   ›',quality,math.floor(get('container-fps',0)+.5)),function() menu='quality' end)
+            else
+                add('Resolution',string.format('%dp  %d fps',quality,math.floor(get('container-fps',0)+.5)))
+            end
+        elseif menu=='quality' then
+            add('‹   Quality','',function() menu='main' end)
+            for _,v in ipairs(heights) do
+                local suffix=v>=2160 and '  4K' or (v>=720 and '  HD' or '')
+                add(v..'p'..suffix,v==quality and '✓' or '',function()
+                    menu=nil
+                    if v~=quality then
+                        serial=serial+1
+                        mp.set_property_native('user-data/astra-quality',{height=v,position=vod and get('time-pos',0) or 0,serial=serial})
+                        mp.osd_message('Switching to '..v..'p…',1)
+                    end
+                end)
+            end
         else
             local speed=menu=='speed'
             add(speed and '‹   Playback speed' or '‹   Sleep timer','',function() menu='main' end)
@@ -231,13 +317,23 @@ local function draw()
         rect(cx-half,bar-48,cx+half,bar-15,10,black,42)
         label(cx,bar-32,tip[1],16)
     end
+    if fade>0 then
+        local alpha=math.floor(255*fade)
+        a.text=a.text:gsub('\\1a&H(%x%x)&',function(hex)
+            return string.format('\\1a&H%02X&',math.floor(alpha+(1-fade)*tonumber(hex,16)))
+        end):gsub('\\fnSegoe',string.format('\\1a&H%02X&\\fnSegoe',alpha))
+    end
     if last~=a.text or width~=osd.res_x or height~=osd.res_y then
         last=a.text
         osd.res_x,osd.res_y,osd.data=width,height,last
         osd:update()
     end
 end
+fade_timer=mp.add_periodic_timer(1/60,draw)
+fade_timer:kill()
 mp.add_forced_key_binding('MBTN_LEFT','astra-click',function(e)
+    activity=mp.get_time()
+    if not last then draw() end
     local x,y=pointer()
     if e.event=='down' or e.event=='press' then
         held=nil
@@ -258,15 +354,29 @@ mp.add_forced_key_binding('MBTN_LEFT','astra-click',function(e)
     draw()
 end,{complex=true})
 mp.add_forced_key_binding('mouse_move','astra-hover',function()
+    activity=mp.get_time()
     if held and held.kind=='volume' then held.fn(pointer()) end
     local _,y=pointer()
-    if menu or y>height-85 or held or last_hover then draw() end
+    if fade_to==1 or not last or menu or y>height-85 or held or last_hover then draw() end
     last_hover=y>height-85
 end)
 mp.add_forced_key_binding('MBTN_LEFT_DBL','astra-full',function()
     local _,y=pointer()
     if y<height-80 and not menu then mp.commandv('cycle','fullscreen') end
 end)
+mp.register_script_message('astra-catalog',function(list,rate)
+    heights={}
+    for h in list:gmatch('%d+') do heights[#heights+1]=tonumber(h) end
+    fps=tonumber(rate) or -1
+    draw()
+end)
+mp.register_script_message('astra-tile',function(key,path)
+    if tonumber(key)==wanted then
+        tile_key,tile_path=wanted,path
+        draw()
+    end
+end)
+
 mp.observe_property('osd-dimensions','native',draw)
-mp.observe_property('pause','bool',draw)
+mp.observe_property('pause','bool',function() activity=mp.get_time();draw() end)
 mp.add_periodic_timer(0.25,draw)

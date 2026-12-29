@@ -1,6 +1,6 @@
 [package]
 name = "astra"
-version = "0.1.28"
+version = "0.1.29"
 edition = "2021"
 
 [dependencies]
@@ -16,6 +16,7 @@ engine = {path="../engine"}
 ui = {path="../ui"}
 storage = {path="../storage"}
 migration = {path="../migration"}
+image = { version = "=0.25.10", default-features = false, features = ["jpeg", "webp"] }
 
 [dev-dependencies]
 windows-sys = { workspace = true, features = ["Win32_System_StationsAndDesktops"] }

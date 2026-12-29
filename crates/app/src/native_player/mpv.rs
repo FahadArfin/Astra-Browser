@@ -45,7 +45,7 @@ const IPC_ERROR: &str = "Lost the connection to the native player.";
 pub(super) fn play(
     tools: &Tools,
     source: &Source,
-    urls: &[String],
+    streams: super::resolver::Streams,
     cancel: &AtomicBool,
     launch: Option<SyncSender<PlayerWindow>>,
     control: super::Control,
@@ -53,7 +53,8 @@ pub(super) fn play(
     if cancel.load(Ordering::Relaxed) {
         return Ok(());
     }
-    let request = load_request(source, urls)?;
+    let request = load_request(source, &streams.initial)?;
+    let mut playback = Playback::new(source, streams);
     let (server, mut client) =
         private_pipe().map_err(|_| "Could not create the native player connection.")?;
     let controls = Controls::create().ok();
@@ -86,7 +87,16 @@ pub(super) fn play(
     let result = client
         .write_all(&request)
         .map_err(|_| IPC_ERROR.to_owned())
-        .and_then(|()| monitor(&mut child, &mut client, cancel, launch, &control));
+        .and_then(|()| {
+            monitor(
+                &mut child,
+                &mut client,
+                cancel,
+                launch,
+                &control,
+                &mut playback,
+            )
+        });
     if !matches!(child.try_wait(), Ok(Some(_))) {
         // Older Windows builds of mpv do not quit solely on disconnection.
         let _ = client.write_all(b"{\"command\":[\"quit\"]}\n");
@@ -138,6 +148,17 @@ fn player_args(source: &Source) -> impl Iterator<Item = &'static str> {
         "--gpu-api=d3d11",
         "--gpu-context=d3d11",
         "--hwdec=d3d11va",
+        "--vd-lavc-threads=1",
+        "--hwdec-extra-frames=3",
+        "--swapchain-depth=1",
+        "--cache-pause-wait=0.5",
+        "--audio-buffer=0.1",
+        "--load-stats-overlay=no",
+        "--load-console=no",
+        "--load-select=no",
+        "--load-auto-profiles=no",
+        "--demuxer-lavf-probesize=512KiB",
+        "--demuxer-lavf-analyzeduration=1",
         "--cache=yes",
         "--cache-on-disk=no",
         "--demuxer-donate-buffer=no",
@@ -197,7 +218,7 @@ impl Drop for Controls {
         let _ = std::fs::remove_file(&self.path);
     }
 }
-fn random_id() -> io::Result<u128> {
+pub(super) fn random_id() -> io::Result<u128> {
     let mut random = 0_u128;
     // SAFETY: BCrypt writes exactly the specified number of bytes to random.
     let status = unsafe {
@@ -276,12 +297,112 @@ fn read_pending(client: &mut File, buffer: &mut [u8]) -> io::Result<usize> {
     }
 }
 
+struct Playback<'a> {
+    source: &'a Source,
+    urls: Vec<String>,
+    options: std::collections::BTreeMap<u32, Vec<String>>,
+    preview: Option<super::preview::Worker>,
+    fps: f64,
+    previous: Option<Vec<String>>,
+    position: f64,
+}
+impl<'a> Playback<'a> {
+    fn new(source: &'a Source, streams: super::resolver::Streams) -> Self {
+        let fps = streams.previews.first().map_or(-1., |s| s.fps);
+        Self {
+            source,
+            urls: streams.initial,
+            options: streams.options,
+            preview: super::preview::Worker::new(streams.previews),
+            fps,
+            previous: None,
+            position: 0.,
+        }
+    }
+    fn announce(&self, client: &mut File) -> Result<(), String> {
+        let heights = self
+            .options
+            .keys()
+            .rev()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        for (id, name) in [
+            (3, "user-data/astra-quality"),
+            (4, "user-data/astra-preview"),
+        ] {
+            writeln!(
+                client,
+                "{}",
+                json!({"command":["observe_property",id,name]})
+            )
+            .map_err(|_| IPC_ERROR)?;
+        }
+        writeln!(
+            client,
+            "{}",
+            json!({"command":["script-message","astra-catalog",heights,self.fps.to_string()]})
+        )
+        .map_err(|_| IPC_ERROR)?;
+        Ok(())
+    }
+    fn reload(&self, client: &mut File) -> Result<(), String> {
+        let mut msg: Value = serde_json::from_slice(&load_request(self.source, &self.urls)?)
+            .map_err(|_| IPC_ERROR)?;
+        let mut opts = msg["command"].get(4).cloned().unwrap_or_else(|| json!({}));
+        if matches!(self.source, Source::Youtube(_)) && self.position > 0. {
+            opts["start"] = json!(self.position.to_string());
+        }
+        msg["command"] = json!(["loadfile", self.urls[0], "replace", -1, opts]);
+        writeln!(client, "{msg}").map_err(|_| IPC_ERROR.to_owned())
+    }
+    fn property(&mut self, msg: &Value, client: &mut File) -> Result<(), String> {
+        let data = &msg["data"];
+        if msg["name"] == "user-data/astra-quality" && self.previous.is_none() {
+            if let Some(urls) = data["height"]
+                .as_u64()
+                .and_then(|v| u32::try_from(v).ok())
+                .and_then(|h| self.options.get(&h))
+            {
+                self.position = data["position"].as_f64().unwrap_or(0.).clamp(0., 604800.);
+                if *urls != self.urls {
+                    self.previous = Some(std::mem::replace(&mut self.urls, urls.clone()));
+                    self.reload(client)?;
+                }
+            }
+        } else if msg["name"] == "user-data/astra-preview" {
+            if data["clear"] == true {
+                if let Some(worker) = &mut self.preview {
+                    worker.displayed = None;
+                }
+            }
+            if let (Some(worker), Some(key)) = (
+                &self.preview,
+                data["key"].as_u64().and_then(|v| u32::try_from(v).ok()),
+            ) {
+                let _ = worker.request.send(key);
+            }
+        }
+        Ok(())
+    }
+    fn preview_ready(&mut self, client: &mut File) -> Result<(), String> {
+        if let Some(worker) = &mut self.preview {
+            if let Ok(tile) = worker.ready.try_recv() {
+                writeln!(client,"{}",json!({"command":["script-message","astra-tile",tile.key.to_string(),tile.path.to_string_lossy()]})).map_err(|_|IPC_ERROR)?;
+                worker.displayed = Some(tile);
+            }
+        }
+        Ok(())
+    }
+}
+
 fn monitor(
     child: &mut Child,
     client: &mut File,
     cancel: &AtomicBool,
     mut launch: Option<SyncSender<PlayerWindow>>,
     control: &super::Control,
+    playback: &mut Playback,
 ) -> Result<(), String> {
     let deadline = Instant::now() + IPC_START_TIMEOUT;
     let mut reply = Vec::new();
@@ -296,6 +417,7 @@ fn monitor(
         if let Some(status) = child.try_wait().map_err(|_| IPC_ERROR)? {
             return exit_result(status);
         }
+        playback.preview_ready(client)?;
         while let Ok(command) = control.commands.try_recv() {
             let line = json!({"command":command.split_ascii_whitespace().collect::<Vec<_>>()});
             writeln!(client, "{line}").map_err(|_| IPC_ERROR)?;
@@ -307,6 +429,25 @@ fn monitor(
                     let message = serde_json::from_slice::<Value>(&reply[..end]);
                     reply.drain(..=end);
                     if let Ok(message) = message {
+                        if message["event"] == "property-change" {
+                            playback.property(&message, client)?;
+                        }
+                        if message["event"] == "playback-restart" {
+                            playback.previous = None;
+                            if !playing {
+                                playback.announce(client)?;
+                            }
+                        }
+                        if (message["event"] == "end-file" && message["reason"] == "error")
+                            || (message["request_id"] == LOAD_REQUEST_ID
+                                && message["error"] != "success")
+                        {
+                            if let Some(previous) = playback.previous.take() {
+                                playback.urls = previous;
+                                playback.reload(client)?;
+                                continue;
+                            }
+                        }
                         if message["event"] == "property-change" && message["name"] == "fullscreen"
                         {
                             if let Some(value) = message["data"].as_bool() {
