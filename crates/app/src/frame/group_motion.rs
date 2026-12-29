@@ -30,7 +30,7 @@ pub(super) struct GroupMotion {
     drag: RefCell<Option<Rc<ui::Layout>>>,
 }
 
-fn repaint(hwnd: HWND, view: &Snapshot) {
+pub(super) fn repaint(hwnd: HWND, view: &Snapshot) {
     let mut r = RECT {
         left: 0,
         top: 0,
@@ -122,7 +122,11 @@ impl GroupMotion {
             repaint(hwnd, view);
         }
     }
-    pub(super) fn frame(&self, view: &Snapshot) -> Option<(Rc<ui::Layout>, Rc<Window>)> {
+    pub(super) fn frame(
+        &self,
+        view: &Snapshot,
+        held: Option<u64>,
+    ) -> Option<(Rc<ui::Layout>, Rc<Window>)> {
         if let Some(layout) = self.drag.borrow().as_ref() {
             return Some((layout.clone(), view.window.clone()));
         }
@@ -131,9 +135,20 @@ impl GroupMotion {
         }
         let slide = self.slide.borrow();
         let s = slide.as_ref()?;
-        let layout = view
-            .layout
-            .group_slide(&s.old, &s.window, s.gid, s.closing, s.progress())?;
+        let mut layout =
+            view.layout
+                .group_slide(&s.old, &s.window, s.gid, s.closing, s.progress())?;
+        // Drag offsets use final slot coordinates. Don't add the reveal
+        // animation's displacement to the tab held under the pointer.
+        if let Some(id) = held {
+            for (r, action) in &mut layout.hits {
+                if matches!(*action,Action::Select(t)|Action::Close(t) if t==id) {
+                    if let Some((actual, _)) = view.layout.hits.iter().find(|(_, a)| a == action) {
+                        *r = *actual;
+                    }
+                }
+            }
+        }
         Some((Rc::new(layout), s.window.clone()))
     }
 }

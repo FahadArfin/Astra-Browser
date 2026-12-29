@@ -1571,6 +1571,14 @@ impl App {
                 }
                 self.dirty = true;
             }
+            Msg::PeekGroup(wid, id, gid) => {
+                if let (Some(frame), Some(window)) =
+                    (self.frames.get(&wid), self.state.session.window_mut(wid))
+                {
+                    frame.peek_group(window, &self.state.settings, id, gid);
+                }
+                return Ok(());
+            }
             Msg::SnapDrag(wid, action, to, index, group, x, y) => {
                 let Some(src) = self.frames.get(&wid) else {
                     return Ok(());
@@ -1616,6 +1624,25 @@ impl App {
                         frame::Payload::Group(gid, src.take_drag_origin().unwrap_or(fallback))
                     }
                     Action::Select(id) => {
+                        // Keep a collapsed label under the cursor during handoff. Selecting
+                        // a member now would expand it before the hover delay.
+                        let (index, group) = self
+                            .state
+                            .session
+                            .window(to)
+                            .and_then(|target| {
+                                let gid = group?;
+                                if !target.groups.iter().any(|g| g.id == gid && g.collapsed) {
+                                    return None;
+                                }
+                                let last = target.tabs.iter().rposition(|t| {
+                                    t.group == group
+                                        && t.workspace == target.workspace
+                                        && t.pinned == w.tabs[slot].pinned
+                                })?;
+                                Some((last + 1, None))
+                            })
+                            .unwrap_or((index, group));
                         self.state.session.place_dragged_tab(id, to, index, group);
                         frame::Payload::Tab(id, src.take_drag_origin().unwrap_or(fallback))
                     }

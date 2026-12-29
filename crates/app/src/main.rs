@@ -232,6 +232,7 @@ enum Msg {
     CancelGroup(u64, u64, frame::DragOrigin),
     Drag(u64, u64, u64, usize, Option<u64>),
     TearOff(u64, u64, i32, i32, bool),
+    PeekGroup(u64, u64, u64),
     SnapDrag(u64, Action, u64, usize, Option<u64>, i32, i32),
     ReturnTab(u64, u64, frame::DragOrigin, Option<bool>),
     SettingsApply(u64, u64, Box<model::Settings>, Option<Action>),

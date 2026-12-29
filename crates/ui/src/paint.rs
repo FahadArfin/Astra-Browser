@@ -1708,6 +1708,41 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    fn draw_folded(&self, r: RECT, clip: Option<RECT>, draw: impl FnOnce()) {
+        if let Some(bounds) = clip {
+            if intersection(r, bounds).is_none() {
+                return;
+            }
+            unsafe {
+                if let Some(gpu) = self.gpu {
+                    gpu.ctx.PushAxisAlignedClip(
+                        &resident::bounds(bounds),
+                        windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_ALIASED,
+                    );
+                    draw();
+                    gpu.ctx.PopAxisAlignedClip();
+                } else {
+                    let saved = SaveDC(self.dc);
+                    if saved != 0 {
+                        if IntersectClipRect(
+                            self.dc,
+                            bounds.left,
+                            bounds.top,
+                            bounds.right,
+                            bounds.bottom,
+                        ) != ERROR
+                        {
+                            draw();
+                        }
+                        RestoreDC(self.dc, saved);
+                    }
+                }
+            }
+        } else {
+            draw();
+        }
+    }
+
     fn moving_tabs(
         &self,
         l: &Layout,
@@ -1796,7 +1831,31 @@ impl<'a> Canvas<'a> {
                         } else {
                             style
                         };
-                        self.tab_control(r, action, state, horizontal, style);
+                        let clip = l.fold_clip.and_then(|(gid, mut bounds)| {
+                            if !state
+                                .window
+                                .tabs
+                                .iter()
+                                .any(|t| t.id == id && t.group == Some(gid))
+                            {
+                                return None;
+                            }
+                            if let Some(&(_, shift, _)) =
+                                motion.runs.iter().find(|run| run.0 == gid)
+                            {
+                                if horizontal {
+                                    bounds.left += shift;
+                                    bounds.right += shift;
+                                } else {
+                                    bounds.top += shift;
+                                    bounds.bottom += shift;
+                                }
+                            }
+                            Some(bounds)
+                        });
+                        self.draw_folded(r, clip, || {
+                            self.tab_control(r, action, state, horizontal, style)
+                        });
                         if id == motion.dragged && action == Action::Select(id) {
                             if let Some((gid, level)) = motion.rail.filter(|(_, level)| *level > 0)
                             {
@@ -1980,35 +2039,7 @@ impl<'a> Canvas<'a> {
                         });
                         let draw =
                             || self.tab_control(r, a, state, bar.left == 0, TabStyle::Static);
-                        if let Some(bounds) = clip {
-                            if intersection(r, bounds).is_none() {
-                                continue;
-                            }
-                            unsafe {
-                                if let Some(gpu) = self.gpu {
-                                    gpu.ctx.PushAxisAlignedClip(&resident::bounds(bounds),windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_ALIASED);
-                                    draw();
-                                    gpu.ctx.PopAxisAlignedClip();
-                                } else {
-                                    let saved = SaveDC(self.dc);
-                                    if saved != 0 {
-                                        if IntersectClipRect(
-                                            self.dc,
-                                            bounds.left,
-                                            bounds.top,
-                                            bounds.right,
-                                            bounds.bottom,
-                                        ) != ERROR
-                                        {
-                                            draw();
-                                        }
-                                        RestoreDC(self.dc, saved);
-                                    }
-                                }
-                            }
-                        } else {
-                            draw();
-                        }
+                        self.draw_folded(r, clip, draw);
                     }
                 }
                 Action::ToggleGroup(_) | Action::FocusAddress => {}

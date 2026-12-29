@@ -2596,16 +2596,19 @@ unsafe fn drop_tab(
             }
         }
         Some(TabDropTarget::Window(dest, target, strip_pos)) => {
+            // Capture release has already cleared the transient expanded snapshot.
+            // Hit-test the same strip the user saw at mouse-up.
+            let target = if dest == hwnd { view } else { target.as_ref() };
             let index = strip_pos.map_or(target.tab_order.len(), |p| {
                 if dest == hwnd {
-                    insertion_index(&target, id, p)
+                    insertion_index(target, id, p)
                 } else {
                     let pinned = view.tab_order.iter().any(|t| t.id == id && t.pinned);
-                    group_motion::destination(&target, p, pinned).0
+                    group_motion::destination(target, p, pinned).0
                 }
             });
             let source = view.tab_order.iter().find(|t| t.id == id);
-            let slot = strip_pos.and_then(|at| group_slot(&target, id, at, source?.pinned));
+            let slot = strip_pos.and_then(|at| group_slot(target, id, at, source?.pinned));
             if dest == hwnd && in_tab_strip(&view.layout, p) && slot.is_none() {
                 if let Some(other) = intent {
                     queue(Msg::GroupDrop(wid, id, other));
@@ -2741,7 +2744,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
     }
     // Release the RefCell before calling any APIs that can dispatch messages.
-    let current = state.view.borrow().clone();
+    let current = state
+        .drag_motion
+        .expanded()
+        .or_else(|| state.view.borrow().clone());
     let Some(view) = current else {
         return DefWindowProcW(hwnd, msg, wp, lp);
     };
@@ -2857,6 +2863,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_TIMER if wp == transitions::TIMER => state.transitions.tick(hwnd, layout),
         WM_TIMER if wp == group_motion::GAP_TIMER => state.group_motion.tick_gap(hwnd, &view),
         WM_TIMER if wp == group_motion::TIMER => state.group_motion.tick(hwnd, &view),
+        WM_TIMER if wp == drag_motion::PEEK_TIMER => state.drag_motion.peek_timer(hwnd, wid),
         WM_TIMER if wp == drag_motion::TIMER => state.drag_motion.tick(hwnd),
         WM_TIMER if wp == resize::TIMER => {
             // Let the resize loop reuse its layout unless another callback holds it.
@@ -2891,7 +2898,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             let focused = GetFocus() == state.edit;
             let now = state.transitions.time();
             let animation = if interim.is_none() {
-                state.group_motion.frame(&view)
+                state
+                    .group_motion
+                    .frame(&view, state.drag_motion.held_tab())
             } else {
                 None
             };
