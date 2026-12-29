@@ -585,9 +585,40 @@ impl DragMotion {
             .tab_order
             .iter()
             .position(|t| t.in_workspace && t.group == Some(gid) && t.pinned == pinned)?;
+        // Keep the group identity through a handoff, not the old label's
+        // insertion index. The previous group folding can move the entire
+        // new group to the other side of the pointer before it moves again.
+        let mut index = first;
+        if view
+            .window
+            .groups
+            .iter()
+            .any(|g| g.id == gid && !g.collapsed)
+        {
+            let vertical = view.settings.vertical;
+            let pos = axis(at, vertical);
+            for (r, action) in &view.layout.hits {
+                let Action::Select(member) = *action else {
+                    continue;
+                };
+                let middle = if vertical {
+                    (r.top + r.bottom) / 2
+                } else {
+                    (r.left + r.right) / 2
+                };
+                if member == id || pos < middle {
+                    continue;
+                }
+                if let Some(i) = view.tab_order.iter().position(|t| {
+                    t.id == member && t.in_workspace && t.group == Some(gid) && t.pinned == pinned
+                }) {
+                    index = index.max(i + 1);
+                }
+            }
+        }
         Some((
             gid,
-            first - usize::from(view.tab_order[..first].iter().any(|t| t.id == id)),
+            index - usize::from(view.tab_order[..index].iter().any(|t| t.id == id)),
         ))
     }
 
@@ -1012,10 +1043,12 @@ mod tests {
             let wid = session.new_window(String::new());
             let dragged = session.window(wid).unwrap().active;
             let a = session.new_tab(wid, String::new(), false);
+            let extra = session.new_tab(wid, String::new(), false);
             let b = session.new_tab(wid, String::new(), false);
             let first = session
                 .create_group(a, "Travel".into(), "#5998F6".into())
                 .unwrap();
+            session.set_group(extra, Some(first));
             let second = session
                 .create_group(b, "Work".into(), "#F59667".into())
                 .unwrap();
@@ -1055,7 +1088,13 @@ mod tests {
                 .iter_mut()
                 .for_each(|g| g.collapsed = g.id == first);
             let to = snapshot(w);
-            assert_eq!(motion.label_slot(&to, dragged, at), Some((second, 1)));
+            // Folding two tabs moves the chip past the stationary pointer.
+            // The untouched pointer now lies beyond the revealed member.
+            assert_eq!(
+                motion.label_slot(&to, dragged, at),
+                Some((second, 3)),
+                "vertical={vertical}"
+            );
             let moved = POINT {
                 x: at.x + 12,
                 y: at.y,
