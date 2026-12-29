@@ -34,7 +34,7 @@ pub use flyout::{finish, with_flyout};
 pub use modal::{ask, confirm, info, report};
 pub use picker::{
     choose, choose_with_description, choose_with_icons, choose_with_selection, pick,
-    pick_with_selection, ChoiceIcon,
+    pick_with_selection, search_tabs, ChoiceIcon,
 };
 
 const PATH_CAPACITY: usize = 32_768;

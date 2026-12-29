@@ -485,8 +485,11 @@ class TabsLive(TabFlows):
     def search(self):
         title = self.tab_name(1)
         self.invoke("Search tabs")
-        self.submit("Search tabs", "tAb fLoW 01 /tabflows/page/01")
-        result = self.choose_only_match("Open tabs", title)
+        dialog = self.dialog("Search tabs")
+        edit = self.native.find_child(dialog, None, "Edit", None)
+        value = ctypes.create_unicode_buffer("tAb fLoW 01 /tabflows/page/01")
+        require(edit and self.browser.send(edit, WM_SETTEXT, 0, value), "Could not filter tabs")
+        result = self.choose_only_match("Search tabs", title)
         self.active(1)
         self.wait("the selected tab to stop reporting Sleeping", lambda: not self.tab_description(title).startswith("Sleeping"))
         self.passed("Tab search", {"filtered_result": result, "selected_url": self.server.url(1)})

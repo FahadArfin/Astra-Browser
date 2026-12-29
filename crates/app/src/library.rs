@@ -899,45 +899,33 @@ fn history(hwnd: HWND, state: &mut State, wid: u64) -> Option<u64> {
 }
 
 fn search_tabs(hwnd: HWND, state: &mut State) -> Option<u64> {
-    let mut query = String::new();
-    loop {
-        query = ask(
-            hwnd,
-            "Search tabs",
-            "Name, address, or workspace. Leave blank to show all open tabs.",
-            &query,
-        )?;
-        let matches = state.session.search_tabs(query.trim());
-        if matches.is_empty() {
-            info(hwnd, "Search tabs", "No open tabs match your search.");
-            continue;
+    let mut labels = Vec::new();
+    let mut keys = Vec::new();
+    let mut ids = Vec::new();
+    for (index, window) in state.session.windows.iter().enumerate() {
+        for tab in &window.tabs {
+            let mut description = tab_label(tab);
+            if state.session.windows.len() > 1 {
+                description.push_str(&format!("  ·  Window {}", index + 1));
+            }
+            // Search the complete fields, even when a displayed label is shortened.
+            keys.push(
+                format!(
+                    "{}\n{}\n{}\n{}",
+                    tab.title, tab.url, tab.workspace, description
+                )
+                .to_lowercase(),
+            );
+            labels.push(description);
+            ids.push(tab.id);
         }
-        let window_ids: Vec<_> = state
-            .session
-            .windows
-            .iter()
-            .map(|window| window.id)
-            .collect();
-        let id = pick_paged_rows(
-            hwnd,
-            "Open tabs",
-            &[],
-            matches.len(),
-            |index| {
-                let (wid, tab) = matches[index];
-                let description = tab_label(tab);
-                if window_ids.len() > 1 {
-                    if let Some(index) = window_ids.iter().position(|id| *id == wid) {
-                        return format!("{description}  ·  Window {}", index + 1);
-                    }
-                }
-                description
-            },
-            |index| matches[index].1.id,
-        )?;
-        state.session.select(id);
-        return Some(id);
     }
+    let index = crate::frame::with_action_flyout(hwnd, Action::SearchTabs, || {
+        ui::dialog::search_tabs(hwnd, &labels, &keys)
+    })?;
+    let id = *ids.get(index)?;
+    state.session.select(id);
+    Some(id)
 }
 
 fn tab_label(tab: &Tab) -> String {

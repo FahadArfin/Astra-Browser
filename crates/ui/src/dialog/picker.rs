@@ -1,7 +1,9 @@
+mod tab_search;
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell};
 use std::mem::size_of;
 use std::ptr::null;
+pub use tab_search::search_tabs;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -175,6 +177,7 @@ fn show(
 
     let icons = &icons[..icons.len().min(labels.len())];
     let state = Picker {
+        tabs: None,
         labels,
         description,
         initial_selection: initial_selection.filter(|&index| index < labels.len()),
@@ -201,6 +204,7 @@ fn show(
 }
 
 struct Picker<'a> {
+    tabs: Option<tab_search::Search<'a>>,
     labels: &'a [String],
     description: &'a str,
     initial_selection: Option<usize>,
@@ -240,14 +244,29 @@ impl Picker<'_> {
                 self.description,
             );
         }
-        if self.labels.len() >= SEARCH_MIN_ITEMS {
+        if self.tabs.is_some() || self.labels.len() >= SEARCH_MIN_ITEMS {
             // A real label keeps the edit's accessible name and Alt+S mnemonic.
-            template.add(STATIC, LABEL, 0, 0, [8, 8, 220, 12], "&Search");
+            if self.tabs.is_some() {
+                template.add(
+                    STATIC,
+                    LABEL,
+                    windows_sys::Win32::System::SystemServices::SS_OWNERDRAW,
+                    0,
+                    [0, 0, 1, 1],
+                    "Search tabs",
+                );
+            } else {
+                template.add(STATIC, LABEL, 0, 0, [8, 8, 220, 12], "&Search");
+            }
             template.add(
                 EDIT,
                 SEARCH,
                 WS_TABSTOP | ES_AUTOHSCROLL as u32,
-                WS_EX_CLIENTEDGE,
+                if self.tabs.is_some() {
+                    0
+                } else {
+                    WS_EX_CLIENTEDGE
+                },
                 [8, 24, 220, 20],
                 "",
             );
@@ -257,7 +276,10 @@ impl Picker<'_> {
         template.add(
             LISTBOX,
             RESULTS,
-            WS_TABSTOP | WS_VSCROLL | WS_HSCROLL | list_style,
+            WS_TABSTOP
+                | WS_VSCROLL
+                | (if self.tabs.is_none() { WS_HSCROLL } else { 0 })
+                | list_style,
             0,
             [8, 48, 220, 20],
             "",
@@ -285,6 +307,10 @@ impl Picker<'_> {
     }
 
     unsafe fn layout(&self, dialog: HWND) {
+        if let Some(tabs) = &self.tabs {
+            tabs.layout(dialog);
+            return;
+        }
         let metrics = Layout::new(dialog);
         let list = item(dialog, RESULTS);
         let search = item(dialog, SEARCH);
@@ -363,7 +389,8 @@ impl Picker<'_> {
             control_text(search).to_lowercase()
         };
         let terms = query.split_whitespace();
-        let search_keys = terms.clone().next().map(|_| self.search_keys());
+        let empty = terms.clone().next().is_none();
+        let search_keys = (!empty && self.tabs.is_none()).then(|| self.search_keys());
         let previous = initial_selection.or_else(|| selected_source(list));
         let mut selected = 0;
         let mut count = 0;
@@ -374,6 +401,14 @@ impl Picker<'_> {
         SendMessageW(list, WM_SETREDRAW, 0, 0);
         SendMessageW(list, LB_RESETCONTENT, 0, 0);
         for (source, label) in self.labels.iter().enumerate() {
+            if let Some(tabs) = &self.tabs {
+                if empty && !tabs.show_all.get() {
+                    break;
+                }
+                if !terms.clone().all(|t| tabs.keys[source].contains(t)) {
+                    continue;
+                }
+            }
             if search_keys
                 .is_some_and(|keys| !terms.clone().all(|term| keys[source].contains(term)))
             {
@@ -401,6 +436,10 @@ impl Picker<'_> {
             SendMessageW(list, LB_SETCURSEL, selected, 0);
         }
         SendMessageW(list, WM_SETREDRAW, 1, 0);
+        if let Some(tabs) = &self.tabs {
+            tabs.results(dialog, count, empty && !tabs.show_all.get());
+            return;
+        }
         let status = item(dialog, STATUS);
         let message = if self.labels.is_empty() {
             "No items available."
@@ -432,6 +471,9 @@ impl Picker<'_> {
     }
 
     unsafe fn refresh_extent(&self, list: HWND) {
+        if self.tabs.is_some() {
+            return;
+        }
         let count = SendMessageW(list, LB_GETCOUNT, 0, 0).max(0) as usize;
         let visible = (0..count).filter_map(|row| {
             let source = SendMessageW(list, LB_GETITEMDATA, row, 0);
@@ -466,6 +508,10 @@ unsafe extern "system" fn dialog_proc(dialog: HWND, message: u32, wp: WPARAM, lp
         crate::controls::set_muted(item(dialog, STATUS));
         state.layout(dialog);
         state.update(dialog, state.initial_selection);
+        if state.tabs.is_some() {
+            SetFocus(search);
+            return 0;
+        }
         if state.initial_selection.is_some() && selected_source(list) == state.initial_selection {
             SetFocus(list);
             return 0;
@@ -485,7 +531,43 @@ unsafe extern "system" fn dialog_proc(dialog: HWND, message: u32, wp: WPARAM, lp
         }
         REFRESH_DPI_LAYOUT => {
             state.layout(dialog);
-            state.refresh_extent(item(dialog, RESULTS));
+            if state.tabs.is_some() {
+                state.update(dialog, None);
+            } else {
+                state.refresh_extent(item(dialog, RESULTS));
+            }
+            1
+        }
+        WM_TIMER if wp == tab_search::TIMER && state.tabs.is_some() => {
+            if let Some(tabs) = &state.tabs {
+                tabs.tick(dialog);
+            }
+            1
+        }
+        tab_search::SHOW_ALL if state.tabs.is_some() => {
+            if let Some(tabs) = &state.tabs {
+                tabs.show_all.set(true);
+            }
+            state.update(dialog, None);
+            1
+        }
+        WM_DRAWITEM
+            if state.tabs.is_some()
+                && lp != 0
+                && (*(lp as *const DRAWITEMSTRUCT)).hwndItem == item(dialog, LABEL) =>
+        {
+            let draw = &*(lp as *const DRAWITEMSTRUCT);
+            let theme = Theme::for_window(dialog);
+            let previous = SetDCBrushColor(draw.hDC, theme.surface);
+            FillRect(draw.hDC, &draw.rcItem, GetStockObject(DC_BRUSH));
+            SetDCBrushColor(draw.hDC, previous);
+            GlyphPainter::new().draw(
+                draw.hDC,
+                "\u{e721}",
+                draw.rcItem,
+                scale(window_dpi(dialog), 16),
+                theme.muted,
+            );
             1
         }
         WM_DRAWITEM if wp == usize::from(RESULTS) && lp != 0 => {
@@ -500,7 +582,12 @@ unsafe extern "system" fn dialog_proc(dialog: HWND, message: u32, wp: WPARAM, lp
             let id = (wp & 0xffff) as u16;
             let notification = ((wp >> 16) & 0xffff) as u32;
             match (id, notification) {
-                (SEARCH, EN_CHANGE) => state.update(dialog, None),
+                (SEARCH, EN_CHANGE) => {
+                    if let Some(tabs) = &state.tabs {
+                        tabs.show_all.set(false);
+                    }
+                    state.update(dialog, None)
+                }
                 (RESULTS, LBN_DBLCLK) => accept(dialog),
                 (id, _) if i32::from(id) == IDOK => accept(dialog),
                 (id, _) if i32::from(id) == IDCANCEL => {
@@ -635,7 +722,12 @@ unsafe fn draw_row(dialog: HWND, state: &Picker<'_>, draw: &DRAWITEMSTRUCT) {
         if rtl {
             format |= DT_RTLREADING;
         }
-        let width = advance(dc, full);
+        let width = if state.tabs.is_some() {
+            format |= windows_sys::Win32::Graphics::Gdi::DT_END_ELLIPSIS;
+            0
+        } else {
+            advance(dc, full)
+        };
         if leading_right {
             format |= DT_RIGHT;
             rect.left = rect.left.min(rect.right - width);
@@ -646,7 +738,7 @@ unsafe fn draw_row(dialog: HWND, state: &Picker<'_>, draw: &DRAWITEMSTRUCT) {
         let split = full
             .windows(supporting_text.len())
             .position(|part| part == supporting_text);
-        if let Some(at) = split.filter(|_| muted && !rtl) {
+        if let Some(at) = split.filter(|_| muted && !rtl && state.tabs.is_none()) {
             DrawTextW(dc, full.as_ptr(), at as i32, &mut rect, format);
             rect.left += advance(dc, &full[..at]);
             SetTextColor(dc, theme.muted);
@@ -732,7 +824,9 @@ unsafe extern "system" fn search_proc(
             return DefSubclassProc(search, message, wp, lp) | DLGC_WANTMESSAGE as LRESULT;
         }
         WM_KEYDOWN if wp == usize::from(VK_RETURN) => {
-            request_accept(search);
+            if !tab_search::expand_empty(search, list as HWND) {
+                request_accept(search);
+            }
             return 0;
         }
         WM_CHAR if wp == usize::from(VK_RETURN) => return 0,
@@ -742,6 +836,9 @@ unsafe extern "system" fn search_proc(
         }
         WM_KEYDOWN if wp == usize::from(VK_UP) || wp == usize::from(VK_DOWN) => {
             let list = list as HWND;
+            if tab_search::expand_empty(search, list) {
+                return 0;
+            }
             let current = SendMessageW(list, LB_GETCURSEL, 0, 0);
             let count = SendMessageW(list, LB_GETCOUNT, 0, 0);
             if count > 0 {

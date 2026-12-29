@@ -34,7 +34,7 @@ use crate::icons::GlyphPainter;
 use crate::theme::Theme;
 
 const CLOSE: u16 = 0x7ef0;
-const HEADING: u16 = 0x7ef1;
+pub(super) const HEADING: u16 = 0x7ef1;
 const HEADER_HEIGHT: u16 = 20;
 const HEADER_INSET: i32 = 16;
 const CLOSE_INSET: i32 = 8;
@@ -365,6 +365,10 @@ unsafe fn with_state<T>(dialog: HWND, f: impl FnOnce(&Flyout) -> T) -> Option<T>
     }
     // show() keeps the state alive until the subclass is removed in WM_NCDESTROY.
     (reference as *const Flyout).as_ref().map(f)
+}
+
+pub(super) unsafe fn closing(dialog: HWND) -> bool {
+    with_state(dialog, |flyout| flyout.motion.closing()).unwrap_or(false)
 }
 
 pub(super) unsafe fn anchor(dialog: HWND) -> Option<RECT> {
