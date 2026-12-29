@@ -144,7 +144,7 @@ local function draw()
     end
     rect(16,bar-thick,endx,bar+thick,thick,red)
     if vod then dot(endx,bar,(hover or dragging) and 8 or 6,red) end
-    local live_hover=not vod and fps==0 and ((y>=bar-14 and y<=bar+10) or (x>=118 and x<=322 and math.abs(y-row)<21))
+    local live_hover=not vod and fps==0 and ((y>=bar-14 and y<=bar+10) or (x>=(width>=530 and 202 or 118) and x<=(width>=530 and 292 or 208) and math.abs(y-row)<21))
     if (hover or dragging or live_hover) and not menu then
         local margin=math.max(65,149/scale)
         local px=math.min(width-margin,math.max(margin,x))
@@ -171,17 +171,6 @@ local function draw()
         for _,i in ipairs({28,38}) do rect(i,row-9,i+6,row+9,2,white) end
     end
     local vx=88
-    if vod and width>=660 then
-        pill(66,156)
-        for _,dir in ipairs({-1,1}) do
-            local cx=111+dir*22
-            button(cx,dir<0 and 'Back 10 seconds' or 'Forward 10 seconds',function()
-                mp.commandv('seek',dir*10,'relative')
-            end)
-            label(cx,row,dir<0 and '−10' or '+10',17)
-        end
-        vx=186
-    end
     local muted=mp.get_property_bool('mute')
     local vol=get('volume',0)
     local slider=width>=530
@@ -363,6 +352,34 @@ end)
 mp.add_forced_key_binding('MBTN_LEFT_DBL','astra-full',function()
     local _,y=pointer()
     if y<height-80 and not menu then mp.commandv('cycle','fullscreen') end
+end)
+-- Coalesce wheel ticks and hold repeats into one short volume ramp.
+local volume_target, volume_timer
+volume_timer=mp.add_periodic_timer(1/60,function()
+    local current=get('volume',0)
+    local delta=volume_target-current
+    if math.abs(delta)<.13 then
+        mp.set_property_number('volume',volume_target)
+        volume_timer:kill()
+        volume_target=nil
+    else
+        mp.set_property_number('volume',current+delta*.37)
+    end
+    draw()
+end)
+volume_timer:kill()
+mp.register_script_message('astra-volume',function(amount)
+    activity=mp.get_time()
+    volume_target=math.max(0,math.min(100,(volume_target or get('volume',0))+tonumber(amount)))
+    mp.set_property_bool('mute',false)
+    volume_timer:resume()
+    draw()
+end)
+mp.register_script_message('astra-seek',function(amount)
+    if mp.get_property('media-title')=='Twitch' or not mp.get_property_bool('seekable') then return end
+    activity=mp.get_time()
+    mp.commandv('seek',tonumber(amount),'relative+exact')
+    draw()
 end)
 mp.register_script_message('astra-catalog',function(list,rate)
     heights={}

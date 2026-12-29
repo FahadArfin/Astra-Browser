@@ -20,7 +20,7 @@ Astra is an **unsigned evaluation build** for Windows x64. It uses [Microsoft Ed
 
 - **Organize your tabs.** Drag to reorder, pull a tab out to make a window, or drop it at the edge of a page to split the view. Right-click a tab to name and color a group.
 - **Keep a stream visible.** Float a playing video over another tab. On a supported YouTube or Twitch page, press **Ctrl+Shift+K** to switch between the site and its lightweight player.
-- **Play directly in a tab.** In builds from 0.1.25, choose **… → Page → Play in native player** to open a public YouTube video or live Twitch channel with embedded mpv. From 0.1.26, enable automatic playback in **Settings → System and performance → Video playback**. Version 0.1.29 adds a quality menu, hover thumbnails and controls that fade during playback. [Set up the optional tools](USER_GUIDE.md#native-player).
+- **Play directly in a tab.** In builds from 0.1.25, choose **… → Page → Play in native player** to open a public YouTube video or live Twitch channel with embedded mpv. From 0.1.26, enable automatic playback in **Settings → System and performance → Video playback**. Use the wheel or Up and Down to change volume. Hold Left or Right to seek through a video. [Set up the optional tools](USER_GUIDE.md#native-player).
 - **Reclaim memory.** Open **Settings → System and performance** to change when inactive tabs sleep and choose sites to keep awake.
 - **Personalize Astra.** Enter `astra://settings` to preview colors and landscapes or switch to vertical tabs.
 

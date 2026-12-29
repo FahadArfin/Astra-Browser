@@ -399,6 +399,7 @@ struct App {
     dirty: bool,
     modifiers: [bool; 3],
     native_players: Vec<native_player::Session>,
+    player_hold: std::cell::Cell<Option<native_player::Hold>>,
     native_attempts: HashMap<u64, native_player::Source>,
     video_handoff: Option<unload::Handoff>,
     last_sweep: Instant,
@@ -516,6 +517,7 @@ impl App {
             dirty: true,
             modifiers: [false; 3],
             native_players: Vec::new(),
+            player_hold: std::cell::Cell::new(None),
             native_attempts: HashMap::new(),
             video_handoff: None,
             last_sweep: Instant::now(),
@@ -801,7 +803,8 @@ impl App {
                         actions::check_automatic_updates(&self.profile.dir);
                     }
                 }
-            } else if !segments::dialog_message(&m)
+            } else if !self.player_input_message(&m)
+                && !segments::dialog_message(&m)
                 && !self.keyboard(&m)
                 && !self.settings_dialog_message(&m)
             {

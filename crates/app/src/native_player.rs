@@ -214,7 +214,134 @@ impl Drop for Session {
     }
 }
 
+pub(super) struct Hold {
+    timer: usize,
+    tab: u64,
+    key: u16,
+    next: std::time::Instant,
+}
+impl Drop for Hold {
+    fn drop(&mut self) {
+        unsafe {
+            KillTimer(std::ptr::null_mut(), self.timer);
+        }
+    }
+}
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, GetFocus, VK_DOWN, VK_LEFT, VK_RIGHT, VK_UP, VK_XBUTTON1, VK_XBUTTON2,
+};
+fn step(player: &Session, key: u16, repeat: bool) {
+    player.send(match key {
+        VK_UP if repeat => "script-message astra-volume 1",
+        VK_DOWN if repeat => "script-message astra-volume -1",
+        VK_UP => "script-message astra-volume 3",
+        VK_DOWN => "script-message astra-volume -3",
+        VK_LEFT | VK_XBUTTON1 => "script-message astra-seek -10",
+        VK_RIGHT | VK_XBUTTON2 => "script-message astra-seek 10",
+        _ => return,
+    });
+}
+impl Hold {
+    fn start(player: &Session, key: u16) -> Option<Self> {
+        step(player, key, false);
+        let timer = unsafe { SetTimer(std::ptr::null_mut(), 0, 40, None) };
+        (timer != 0).then(|| Self {
+            timer,
+            tab: player.tab,
+            key,
+            next: std::time::Instant::now() + std::time::Duration::from_millis(300),
+        })
+    }
+}
 impl App {
+    pub(super) fn player_input_message(&mut self, m: &MSG) -> bool {
+        if let Some(hold) = self.player_hold.get_mut() {
+            if m.message == WM_TIMER && m.hwnd.is_null() && m.wParam == hold.timer {
+                let player = self
+                    .native_players
+                    .iter()
+                    .find(|p| p.tab == hold.tab && !p.pending);
+                if let Some(p) = player.filter(|p| unsafe {
+                    let parent = GetParent(p.handle());
+                    GetForegroundWindow() == parent
+                        && GetFocus() == parent
+                        && IsWindowVisible(p.handle()) != 0
+                        && GetAsyncKeyState(hold.key as i32) < 0
+                }) {
+                    let now = std::time::Instant::now();
+                    if now >= hold.next {
+                        step(p, hold.key, true);
+                        let delay = if matches!(hold.key, VK_UP | VK_DOWN) {
+                            40
+                        } else {
+                            250
+                        };
+                        hold.next = now + std::time::Duration::from_millis(delay);
+                    }
+                } else {
+                    self.player_hold.set(None);
+                }
+                return true;
+            }
+            if (m.message == WM_KEYUP && m.wParam as u16 == hold.key)
+                || (m.message == WM_XBUTTONUP && matches!(hold.key, VK_XBUTTON1 | VK_XBUTTON2))
+            {
+                self.player_hold.set(None);
+                return true;
+            }
+        }
+        if self.native_players.is_empty()
+            || !matches!(
+                m.message,
+                WM_MOUSEWHEEL | WM_MOUSEHWHEEL | WM_XBUTTONDOWN | WM_XBUTTONDBLCLK | WM_XBUTTONUP
+            )
+        {
+            return false;
+        }
+        let wheel = matches!(m.message, WM_MOUSEWHEEL | WM_MOUSEHWHEEL);
+        let target = if wheel {
+            unsafe {
+                WindowFromPoint(POINT {
+                    x: m.lParam as i16 as i32,
+                    y: (m.lParam >> 16) as i16 as i32,
+                })
+            }
+        } else {
+            m.hwnd
+        };
+        let Some(player) = self
+            .native_players
+            .iter()
+            .find(|p| !p.pending && p.handle() == target)
+        else {
+            return false;
+        };
+        let delta = (m.wParam >> 16) as i16;
+        if wheel {
+            if delta != 0 {
+                let key = match (m.message, delta > 0) {
+                    (WM_MOUSEWHEEL, true) => VK_UP,
+                    (WM_MOUSEWHEEL, false) => VK_DOWN,
+                    (_, true) => VK_RIGHT,
+                    (_, false) => VK_LEFT,
+                };
+                for _ in 0..(delta.unsigned_abs() / 120).clamp(1, 8) {
+                    step(player, key, false);
+                }
+            }
+        } else if m.message != WM_XBUTTONUP {
+            unsafe {
+                SetFocus(GetParent(target));
+            }
+            let key = if delta as u16 == XBUTTON1 {
+                VK_XBUTTON1
+            } else {
+                VK_XBUTTON2
+            };
+            self.player_hold.set(Hold::start(player, key));
+        }
+        true
+    }
     pub(super) fn native_key(&self, wid: u64, key: u16, repeat: bool) -> bool {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
         let Some(w) = self.state.session.window(wid) else {
@@ -228,11 +355,12 @@ impl App {
             return false;
         };
         match key {
+            VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN => {
+                if !repeat {
+                    self.player_hold.set(Hold::start(player, key));
+                }
+            }
             VK_SPACE | 0x4b if !repeat => player.send("cycle pause"),
-            VK_LEFT => player.send("seek -5"),
-            VK_RIGHT => player.send("seek 5"),
-            VK_UP => player.send("add volume 5"),
-            VK_DOWN => player.send("add volume -5"),
             0x46 if !repeat => crate::queue(crate::Msg::Act(wid, model::Action::Fullscreen)),
             0x4d if !repeat => crate::queue(crate::Msg::Act(wid, model::Action::Mute)),
             _ => return false,
