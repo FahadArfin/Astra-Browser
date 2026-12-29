@@ -4,11 +4,7 @@ mod gpu_text;
 mod resident;
 pub use resident::ChromeSurface;
 
-use super::{
-    home, icons,
-    layout::{group_chip_width, group_title},
-    px, rect, Layout, TabMotion,
-};
+use super::{home, icons, layout::group_title, px, rect, Layout, TabMotion};
 use model::{Action, Group, Settings, Tab, Window};
 use std::{
     cell::{Cell, OnceCell, RefCell},
@@ -1247,18 +1243,7 @@ impl<'a> Canvas<'a> {
             self.label(r, initial, Face::Small, ink, true);
             return;
         }
-        let mut text = inset(r, self.d(5), 0);
-        if width >= self.d(56).max(group_chip_width(group, self.dpi)) {
-            let arrow = if group.collapsed {
-                "\u{e76c}"
-            } else {
-                "\u{e70d}"
-            };
-            let right = text.right + self.d(3);
-            text.right -= self.d(13);
-            self.glyph(rect(text.right, r.top, right, r.bottom), arrow, ink, true);
-        }
-        self.label(text, title, Face::Small, ink, false);
+        self.label(inset(r, self.d(5), 0), title, Face::Small, ink, true);
     }
 
     fn tab(&self, r: RECT, tab: &Tab, state: &ChromeState<'_>, horizontal: bool, style: TabStyle) {
