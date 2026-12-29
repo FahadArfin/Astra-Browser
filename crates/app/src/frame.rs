@@ -800,6 +800,28 @@ pub(crate) fn action_anchor(hwnd: HWND, action: Action) -> Option<RECT> {
 
 pub(crate) fn with_action_flyout<T>(hwnd: HWND, action: Action, show: impl FnOnce() -> T) -> T {
     match action_anchor(hwnd, action) {
+        Some(anchor)
+            if matches!(
+                action,
+                Action::Bookmarks | Action::Extensions | Action::Downloads
+            ) =>
+        {
+            if let Some(host) = host(hwnd) {
+                let layout = host.view.borrow().as_ref().map(|v| Rc::clone(&v.layout));
+                if let Some(layout) = layout {
+                    let (first, second) =
+                        child_bounds(hwnd, &layout, unsafe { GetDpiForWindow(hwnd) }, false);
+                    let mut edge = POINT {
+                        x: second.unwrap_or(first).right,
+                        y: layout.toolbar_bottom(),
+                    };
+                    if unsafe { ClientToScreen(hwnd, &mut edge) } != 0 {
+                        return ui::dialog::with_toolbar_panel(hwnd, anchor, edge, show);
+                    }
+                }
+            }
+            ui::dialog::with_flyout(hwnd, anchor, show)
+        }
         Some(anchor) => ui::dialog::with_flyout(hwnd, anchor, show),
         None => show(),
     }

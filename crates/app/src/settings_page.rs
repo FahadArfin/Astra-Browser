@@ -90,7 +90,7 @@ impl App {
             if id != active {
                 page.opener = Some(active);
             }
-            if section == settings::StartAt::Extensions || existing.is_none() {
+            if section != settings::StartAt::Appearance || existing.is_none() {
                 page.panel.select(section);
             }
             page.panel.focus();

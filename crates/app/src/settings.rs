@@ -195,6 +195,7 @@ impl Page {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StartAt {
+    Downloads,
     Appearance,
     Extensions,
 }

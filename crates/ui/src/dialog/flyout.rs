@@ -33,6 +33,9 @@ use super::{wide, DialogDpiContext, Template};
 use crate::icons::GlyphPainter;
 use crate::theme::Theme;
 
+pub(super) const FOLDER: u16 = 0x7ef2;
+pub(super) const SEARCH: u16 = 0x7ef3;
+pub(super) const MORE: u16 = 0x7ef4;
 const CLOSE: u16 = 0x7ef0;
 pub(super) const HEADING: u16 = 0x7ef1;
 const HEADER_HEIGHT: u16 = 20;
@@ -45,9 +48,10 @@ const CHECK_ACTIVATION: u32 = WM_APP + 70;
 const SUBCLASS: usize = 0;
 
 #[derive(Clone, Copy)]
-struct Anchor {
+pub(super) struct Anchor {
+    trigger: Option<RECT>,
     owner: HWND,
-    bounds: RECT,
+    pub(super) bounds: RECT,
 }
 
 thread_local! {
@@ -68,19 +72,35 @@ pub fn with_flyout<T>(owner: HWND, anchor: RECT, f: impl FnOnce() -> T) -> T {
     let _scope = AnchorScope(ANCHOR.replace(Some(Anchor {
         owner,
         bounds: anchor,
+        trigger: None,
     })));
     f()
 }
 
-pub(super) fn take_anchor(owner: HWND) -> Option<RECT> {
+pub fn with_toolbar_panel<T>(owner: HWND, trigger: RECT, edge: POINT, f: impl FnOnce() -> T) -> T {
+    let bounds = RECT {
+        left: edge.x - 1,
+        right: edge.x,
+        top: trigger.top,
+        bottom: edge.y,
+    };
+    let _scope = AnchorScope(ANCHOR.replace(Some(Anchor {
+        owner,
+        bounds,
+        trigger: Some(trigger),
+    })));
+    f()
+}
+pub(super) fn take_anchor(owner: HWND) -> Option<Anchor> {
     ANCHOR.with(|slot| {
         let anchor = slot.get().filter(|anchor| anchor.owner == owner)?;
         slot.set(None);
-        Some(anchor.bounds)
+        Some(anchor)
     })
 }
 
 struct Flyout {
+    trigger: Option<RECT>,
     anchor: RECT,
     callback: DLGPROC,
     data: LPARAM,
@@ -121,7 +141,7 @@ pub unsafe fn finish(dialog: HWND, result: isize) {
 pub(super) unsafe fn show(
     mut template: Template,
     owner: HWND,
-    anchor: RECT,
+    placement: Anchor,
     callback: DLGPROC,
     data: LPARAM,
 ) -> isize {
@@ -133,7 +153,8 @@ pub(super) unsafe fn show(
     let size = prepare_template(&mut template, animate);
     let aligned = template.aligned();
     let flyout = Flyout {
-        anchor,
+        trigger: placement.trigger,
+        anchor: placement.bounds,
         callback,
         data,
         size,
@@ -165,6 +186,16 @@ pub(super) unsafe fn show(
         SetFocus(GetNextDlgTabItem(dialog, null_mut(), 0));
     }
 
+    if flyout.trigger.is_some()
+        && SendMessageW(owner, WM_QUERYUISTATE, 0, 0) as u32 & UISF_HIDEFOCUS != 0
+    {
+        SendMessageW(
+            dialog,
+            WM_CHANGEUISTATE,
+            (UIS_SET | (UISF_HIDEFOCUS << 16)) as usize,
+            0,
+        );
+    }
     flyout.motion.reveal(dialog);
     let deferred = run(&flyout, owner).or_else(|| {
         // Commands open their destination immediately. Dismissals may fade
@@ -263,7 +294,8 @@ unsafe fn run(flyout: &Flyout, owner: HWND) -> Option<MSG> {
             break;
         }
         if !inside && is_press(message.message) {
-            let toggle = belongs_to(owner, message.hwnd) && anchor_press(&message, &flyout.anchor);
+            let toggle = belongs_to(owner, message.hwnd)
+                && anchor_press(&message, &flyout.trigger.unwrap_or(flyout.anchor));
             return (!toggle).then_some(message);
         }
         if message.hwnd == owner && message.message == WM_CLOSE {
@@ -368,6 +400,16 @@ unsafe fn with_state<T>(dialog: HWND, f: impl FnOnce(&Flyout) -> T) -> Option<T>
     (reference as *const Flyout).as_ref().map(f)
 }
 
+pub(super) fn standard(owner: HWND, bounds: RECT) -> Anchor {
+    Anchor {
+        owner,
+        bounds,
+        trigger: None,
+    }
+}
+pub(super) unsafe fn toolbar(dialog: HWND) -> bool {
+    with_state(dialog, |f| f.trigger.is_some()).unwrap_or(false)
+}
 pub(super) unsafe fn closing(dialog: HWND) -> bool {
     with_state(dialog, |flyout| flyout.motion.closing()).unwrap_or(false)
 }
@@ -384,6 +426,18 @@ unsafe extern "system" fn dialog_proc(dialog: HWND, message: u32, wp: WPARAM, lp
             return 0;
         }
         flyout.dialog.set(dialog);
+        if flyout.trigger.is_some() {
+            let mut theme = Theme::for_window(dialog);
+            if !theme.high {
+                theme.surface = if theme.dark { 0x292929 } else { 0xffffff };
+                theme.edge = if theme.dark { 0x404040 } else { 0xe2e2e2 };
+                theme.hover = if theme.dark { 0x3b3b3b } else { 0xebebeb };
+                theme.selected = theme.hover;
+                theme.selected_text = theme.text;
+                theme.muted = if theme.dark { 0xdadada } else { 0x505050 };
+                theme.register(dialog);
+            }
+        }
         let mut bounds = flyout.size;
         MapDialogRect(dialog, &mut bounds);
         SetWindowTextW(item(dialog, HEADING), wide(&control_text(dialog)).as_ptr());
@@ -499,6 +553,9 @@ unsafe extern "system" fn window_proc(
         }
         WM_NCDESTROY => {
             flyout.motion.stop(dialog);
+            if flyout.trigger.is_some() {
+                Theme::forget(dialog);
+            }
             let result = DefSubclassProc(dialog, message, wp, lp);
             RemoveWindowSubclass(dialog, Some(window_proc), id);
             flyout.dialog.set(null_mut());
@@ -529,7 +586,14 @@ unsafe fn set_corners(dialog: HWND, flyout: &Flyout) {
         SetWindowRgn(dialog, null_mut(), 1);
         return;
     }
-    let diameter = scale(dpi, RADIUS * 2);
+    let diameter = scale(
+        dpi,
+        if flyout.trigger.is_some() {
+            14
+        } else {
+            RADIUS * 2
+        },
+    );
     let region = CreateRoundRectRgn(
         0,
         0,
@@ -558,9 +622,11 @@ unsafe extern "system" fn close_paint_proc(
     match message {
         WM_NOTIFY if lp != 0 => {
             let notice = &*(lp as *const NMHDR);
-            if notice.code == NM_CUSTOMDRAW && notice.idFrom == usize::from(CLOSE) {
+            if notice.code == NM_CUSTOMDRAW
+                && matches!(notice.idFrom as u16, CLOSE | FOLDER | SEARCH | MORE)
+            {
                 let draw = &*(lp as *const NMCUSTOMDRAW);
-                if draw.dwDrawStage == CDDS_PREPAINT && paint_close(dialog, draw) {
+                if draw.dwDrawStage == CDDS_PREPAINT && paint_header_button(dialog, draw) {
                     return CDRF_SKIPDEFAULT as LRESULT;
                 }
             }
@@ -573,7 +639,7 @@ unsafe extern "system" fn close_paint_proc(
     DefSubclassProc(dialog, message, wp, lp)
 }
 
-unsafe fn paint_close(dialog: HWND, draw: &NMCUSTOMDRAW) -> bool {
+unsafe fn paint_header_button(dialog: HWND, draw: &NMCUSTOMDRAW) -> bool {
     let dc = draw.hdc;
     if dc.is_null() {
         return false;
@@ -621,13 +687,25 @@ unsafe fn paint_close(dialog: HWND, draw: &NMCUSTOMDRAW) -> bool {
     } else {
         theme.muted
     };
-    if !GlyphPainter::new().draw(dc, "\u{e8bb}", rect, scale(dpi, 14), ink) {
+    let (glyph, fallback) = match draw.hdr.idFrom as u16 {
+        FOLDER => ("\u{e8b7}", "Folder"),
+        SEARCH => ("\u{e721}", "Find"),
+        MORE => ("\u{e712}", "..."),
+        _ => ("\u{e8bb}", "×"),
+    };
+    if !GlyphPainter::new().draw(
+        dc,
+        glyph,
+        rect,
+        scale(dpi, if toolbar(dialog) { 16 } else { 14 }),
+        ink,
+    ) {
         SetTextColor(dc, ink);
         SetBkMode(dc, TRANSPARENT as i32);
         DrawTextW(
             dc,
-            windows_sys::w!("×"),
-            1,
+            wide(fallback).as_ptr(),
+            -1,
             &mut rect,
             DT_CENTER | DT_SINGLELINE | DT_VCENTER,
         );
@@ -662,6 +740,9 @@ unsafe fn apply_heading_font(dialog: HWND, flyout: &Flyout) {
         return;
     }
     face.lfWeight = FW_SEMIBOLD as i32;
+    if toolbar(dialog) {
+        face.lfHeight = -scale(window_dpi(dialog), 16);
+    }
     let font = CreateFontIndirectW(&face);
     if !font.is_null() {
         SendMessageW(heading, WM_SETFONT, font as WPARAM, 1);
@@ -673,6 +754,9 @@ unsafe fn apply_heading_font(dialog: HWND, flyout: &Flyout) {
 }
 
 pub(super) unsafe fn header_height(dialog: HWND) -> i32 {
+    if toolbar(dialog) {
+        return scale(window_dpi(dialog), 50);
+    }
     let mut bounds = RECT {
         bottom: i32::from(HEADER_HEIGHT),
         ..Default::default()
@@ -696,12 +780,27 @@ unsafe fn layout_header(dialog: HWND) {
     let pad = scale(dpi, HEADER_INSET);
     let gap = scale(dpi, CLOSE_GAP);
     let button_size = scale(dpi, CLOSE_SIZE);
-    let button_left = client.right - scale(dpi, CLOSE_INSET) - button_size;
+    let button_left =
+        client.right - scale(dpi, if toolbar(dialog) { 4 } else { CLOSE_INSET }) - button_size;
+    let mut title_right = button_left;
+    for id in [MORE, SEARCH, FOLDER] {
+        let button = item(dialog, id);
+        if !button.is_null() {
+            title_right -= scale(dpi, 36);
+            place(
+                button,
+                title_right,
+                (header - button_size) / 2,
+                button_size,
+                button_size,
+            );
+        }
+    }
     place(
         item(dialog, HEADING),
         pad,
         1,
-        button_left - pad - gap,
+        title_right - pad - gap,
         header - 2,
     );
     place(
@@ -732,6 +831,11 @@ unsafe fn paint_separator(dialog: HWND) {
         bottom: header,
     };
     FillRect(dc, &separator, brush);
+    if toolbar(dialog) && !theme.high {
+        SetDCBrushColor(dc, old);
+        ReleaseDC(dialog, dc);
+        return;
+    }
     let diameter = if theme.high {
         0
     } else {
@@ -793,8 +897,11 @@ pub(super) unsafe fn place_dialog(
     height: i32,
     flags: u32,
 ) {
-    let margin = scale(dpi, 8);
-    let gap = scale(dpi, 4);
+    let (margin, gap) = if toolbar(dialog) {
+        (0, 0)
+    } else {
+        (scale(dpi, 8), scale(dpi, 4))
+    };
     with_state(dialog, |flyout| flyout.motion.settle(dialog));
     let (above, below) = vertical_space(anchor, work, dpi);
     let width = width.clamp(1, (work.right - work.left - margin * 2).max(1));

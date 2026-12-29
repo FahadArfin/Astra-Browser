@@ -24,13 +24,15 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+mod downloads;
 mod flyout;
+pub use downloads::{download_panel, DownloadAction};
 mod modal;
 mod recovery;
 pub use recovery::restore_tabs;
 mod picker;
 
-pub use flyout::{finish, with_flyout};
+pub use flyout::{finish, with_flyout, with_toolbar_panel};
 pub use modal::{ask, confirm, info, report};
 pub use picker::{
     choose, choose_with_description, choose_with_icons, choose_with_selection, pick,
@@ -73,6 +75,40 @@ fn file_dialog(
     initial: &str,
     overwrite_prompt: bool,
 ) -> Option<PathBuf> {
+    file_dialog_in(
+        hwnd,
+        title,
+        filter,
+        extension,
+        initial,
+        overwrite_prompt,
+        None,
+    )
+}
+
+pub fn find_file(hwnd: HWND, title: &str, folder: &[u16]) -> Option<PathBuf> {
+    let mut dir = folder.to_vec();
+    dir.push(0);
+    file_dialog_in(
+        hwnd,
+        title,
+        "All files (*.*)\0*.*\0\0",
+        None,
+        "",
+        false,
+        Some(&dir),
+    )
+}
+
+fn file_dialog_in(
+    hwnd: HWND,
+    title: &str,
+    filter: &str,
+    extension: Option<&str>,
+    initial: &str,
+    overwrite_prompt: bool,
+    dir: Option<&[u16]>,
+) -> Option<PathBuf> {
     let title = wide(title);
     let filter: Vec<u16> = filter.encode_utf16().collect();
     let extension = extension.map(wide);
@@ -84,6 +120,7 @@ fn file_dialog(
         lStructSize: size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: hwnd,
         lpstrFilter: filter.as_ptr(),
+        lpstrInitialDir: dir.map_or(null(), |s| s.as_ptr()),
         nFilterIndex: 1,
         lpstrFile: path.as_mut_ptr(),
         nMaxFile: path.len() as u32,
@@ -263,7 +300,7 @@ impl Template {
         callback: DLGPROC,
         data: LPARAM,
     ) -> isize {
-        flyout::show(self, owner, anchor, callback, data)
+        flyout::show(self, owner, flyout::standard(owner, anchor), callback, data)
     }
 
     /// Consumes the current [`with_flyout`] anchor for `owner`, if one was supplied.
@@ -279,7 +316,7 @@ impl Template {
         data: LPARAM,
     ) -> isize {
         match flyout::take_anchor(owner) {
-            Some(anchor) => self.show_flyout(owner, anchor, callback, data),
+            Some(anchor) => flyout::show(self, owner, anchor, callback, data),
             None => self.show_custom(owner, callback, data),
         }
     }

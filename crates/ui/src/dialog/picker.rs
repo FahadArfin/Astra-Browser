@@ -196,7 +196,7 @@ fn show(
     let result = unsafe {
         let data = (&raw const state) as LPARAM;
         match anchor {
-            Some(anchor) => template.show_flyout(owner, anchor, Some(dialog_proc), data),
+            Some(anchor) => flyout::show(template, owner, anchor, Some(dialog_proc), data),
             None => template.show_custom(owner, Some(dialog_proc), data),
         }
     };
@@ -330,7 +330,11 @@ impl Picker<'_> {
         };
         let width_hint =
             (extent + scrollbar_width).max(text_width(list, self.description)) + pad * 2;
-        let width = metrics.width(272, 570, width_hint);
+        let width = if flyout::toolbar(dialog) {
+            metrics.width(280, 360, metrics.px(360))
+        } else {
+            metrics.width(272, 570, width_hint)
+        };
         let inner = (width - pad * 2).max(1);
 
         let mut top = metrics.content_top() + metrics.px(12);

@@ -265,11 +265,13 @@ class ToolbarProbe(Review):
         x, y, width, height = bounds
         anchor_left, anchor_top, anchor_width, anchor_height = anchor
         work_left, work_top, work_right, work_bottom = self.work_area()
-        gap, margin = self.title.px(4), self.title.px(8)
-        # The three toolbar buttons occupy the right half of the frame.
-        aligned = anchor_left + anchor_width - width
+        # All three panels share the page edge and toolbar baseline regardless of button.
+        owner_x, owner_y, owner_width, _ = self.api.bounds(self.frame)
+        margin = self.title.px(8)
+        require(width == self.title.px(360), f"{name} has unexpected panel width {width}")
+        aligned = owner_x + owner_width - self.title.px(4) - width
         expected_x = max(work_left + margin, min(work_right - margin - width, aligned))
-        expected_y = anchor_top + anchor_height + gap
+        expected_y = owner_y + self.title.px(40) + self.title.px(46)
         result.update(expected_origin=(expected_x, expected_y), gap_below_anchor=y - anchor_top - anchor_height,
                       right_edge_delta=x + width - anchor_left - anchor_width)
         require((x, y) == (expected_x, expected_y),

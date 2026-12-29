@@ -31,7 +31,10 @@ impl App {
             .into_iter()
             .chain(tabs.filter(|tab| tab.id != selected))
             .map(|tab| tab.id);
-        self.open_downloads_for(window, hwnd, selected, ordered, true)
+        if self.open_downloads_for(window, hwnd, selected, ordered, true)? {
+            self.open_settings(wid, settings::StartAt::Downloads)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn review_closing_downloads(
@@ -160,7 +163,7 @@ impl App {
         selected: u64,
         tabs: impl Iterator<Item = u64> + Clone,
         anchored: bool,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let mut applied_action = false;
         loop {
             let mut choices = Vec::new();
@@ -180,7 +183,7 @@ impl App {
             }
             if choices.is_empty() {
                 if applied_action {
-                    return Ok(());
+                    return Ok(false);
                 }
                 break;
             }
@@ -197,7 +200,7 @@ impl App {
                 show()
             };
             let (index, cancel) = match choice {
-                None => return Ok(()),
+                None => return Ok(false),
                 Some(0) => break,
                 Some(1) => continue,
                 Some(2) => {
@@ -255,7 +258,7 @@ impl App {
                     .find(|live| live.shown)
             });
         if panel_view.is_some_and(|live| tools::downloads(&live.view.core).is_ok()) {
-            return Ok(());
+            return Ok(false);
         }
         let show = || {
             surface::show(

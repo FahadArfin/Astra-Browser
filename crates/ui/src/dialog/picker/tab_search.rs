@@ -31,15 +31,17 @@ fn show(owner: HWND, labels: &[String], keys: &[String]) -> Option<usize> {
     };
     let template = state.template("Search tabs");
     let result = unsafe {
-        let anchor = flyout::take_anchor(owner).unwrap_or_else(|| {
-            // A keyboard invocation can arrive while the toolbar is hidden.
-            let mut r = RECT::default();
-            GetWindowRect(owner, &mut r);
-            r.left = r.right - 32;
-            r.right -= 16;
-            r.bottom = r.top + 8;
-            r
-        });
+        let anchor = flyout::take_anchor(owner)
+            .map(|a| a.bounds)
+            .unwrap_or_else(|| {
+                // A keyboard invocation can arrive while the toolbar is hidden.
+                let mut r = RECT::default();
+                GetWindowRect(owner, &mut r);
+                r.left = r.right - 32;
+                r.right -= 16;
+                r.bottom = r.top + 8;
+                r
+            });
         template.show_flyout(
             owner,
             anchor,

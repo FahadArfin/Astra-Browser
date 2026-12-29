@@ -172,6 +172,7 @@ impl Panel {
             return;
         }
         let (page, focus) = match start {
+            StartAt::Downloads => (Page::Downloads, DOWNLOAD_FOLDER),
             StartAt::Appearance => (Page::Appearance, navigation::SEARCH_EDIT),
             StartAt::Extensions => (Page::Extensions, EXTENSIONS),
         };
