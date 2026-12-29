@@ -40,6 +40,8 @@ impl Tab {
             && navigation::allowed(&self.url)
     }
 }
+pub const AUTO_GROUP_COLOR: &str = "#5998F6";
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Group {

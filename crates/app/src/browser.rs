@@ -1816,8 +1816,8 @@ impl App {
                     (target, id)
                 };
                 let name = String::new();
-                let Some(group) =
-                    existing.or_else(|| session.create_group(anchor, name, "#5998F6".into()))
+                let Some(group) = existing
+                    .or_else(|| session.create_group(anchor, name, model::AUTO_GROUP_COLOR.into()))
                 else {
                     return Ok(());
                 };

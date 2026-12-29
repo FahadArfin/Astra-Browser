@@ -14,6 +14,7 @@ pub(super) const PEEK_TIMER: usize = 0xa52e;
 const PEEK_MS: u32 = 400;
 const RETRACT_MS: u32 = 320;
 const FRAME_MS: u32 = 12;
+const HINT_DELAY: Duration = Duration::from_millis(75);
 const HOLD: Duration = Duration::from_millis(250);
 // Once a target is acquired, a small retreat should not restart the dwell.
 const ENTER_PERCENT: i32 = 18;
@@ -42,6 +43,7 @@ struct Preview {
     limit: i32,
     plus_edge: i32,
     candidate: Option<(u64, Instant, i32)>,
+    group_hint: Option<(u64, Slide)>,
     group_slop: i32,
     group: Option<u64>,
     can_group: bool,
@@ -262,6 +264,7 @@ impl Preview {
             limit,
             plus_edge,
             candidate: None,
+            group_hint: None,
             group_slop: super::pixels(22, view.geometry.2),
             group: None,
             can_group: !vertical && !pinned,
@@ -383,11 +386,46 @@ impl Preview {
                 changed |= self.group.take().is_some();
             }
         }
+        if let Some((target, fade)) = &mut self.group_hint {
+            if self.candidate.map(|c| c.0) != Some(*target)
+                || (self.group.is_none() && fade.to == 100)
+            {
+                changed |= fade.retarget(0, animate, now);
+            }
+        }
         changed
     }
 
+    fn advance_group(&mut self, now: Instant, animate: bool) {
+        let Some((target, since, _)) = self.candidate else {
+            return;
+        };
+        let elapsed = now.duration_since(since);
+        if elapsed >= HOLD {
+            self.group = Some(target);
+        } else if !animate || elapsed < HINT_DELAY {
+            return;
+        }
+        let level = if self.group.is_some() { 100 } else { 62 };
+        if let Some((id, fade)) = &mut self.group_hint {
+            if *id == target {
+                fade.retarget(level, animate, now);
+                return;
+            }
+        }
+        self.group_hint = Some((
+            target,
+            Slide {
+                from: if animate { 0 } else { level },
+                to: level,
+                started: now,
+            },
+        ));
+    }
+
     fn active(&self, now: Instant) -> bool {
-        (self.candidate.is_some() && self.group.is_none())
+        self.group_hint.is_some_and(|(_, fade)| fade.active(now))
+            || (self.candidate.is_some() && self.group.is_none())
             || self
                 .runs
                 .iter()
@@ -697,10 +735,8 @@ impl DragMotion {
             .as_mut()
             .map_or((None, false), |p| {
                 let now = Instant::now();
-                if let Some((target, since, _)) = p.candidate {
-                    if now.duration_since(since) >= HOLD {
-                        p.group = Some(target);
-                    }
+                if p.candidate.is_some() {
+                    p.advance_group(now, motion::animations_enabled());
                 }
                 (Some(p.bounds), p.active(now))
             });
@@ -763,7 +799,10 @@ impl DragMotion {
             dragged,
             offsets,
             plus_shift,
-            group_target: p.group,
+            group_preview: p.group_hint.and_then(|(id, fade)| {
+                let level = fade.value(now) as u32;
+                (level > 0).then_some((id, level, p.group == Some(id)))
+            }),
             runs: p
                 .runs
                 .iter()
@@ -777,6 +816,41 @@ impl DragMotion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tint_precedes_group_commit_and_fades_when_tabs_separate() {
+        let mut session = model::Session::default();
+        let wid = session.new_window(String::new());
+        let dragged = session.window(wid).unwrap().active;
+        let peer = session.new_tab(wid, String::new(), false);
+        let view = Snapshot::new(
+            session.window(wid).unwrap(),
+            &model::Settings::default(),
+            (1280, 800, 96, false),
+            None,
+        );
+        let start = POINT { x: 60, y: 20 };
+        let now = Instant::now();
+        for animate in [true, false] {
+            let mut p = Preview::new(&view, dragged, start, None, now).unwrap();
+            p.candidate = Some((peer, now, 50));
+            p.advance_group(now, animate);
+            assert!(p.group_hint.is_none());
+            p.advance_group(now + HINT_DELAY, animate);
+            assert_eq!(p.group_hint.is_some(), animate);
+            assert!(p.group.is_none());
+            let ready = now + HOLD;
+            p.advance_group(ready, animate);
+            assert_eq!(p.group, Some(peer));
+            let end = ready + SLIDE;
+            assert_eq!(p.group_hint.unwrap().1.value(end), 100);
+            p.update(start, 0, None, animate, end);
+            assert!(p.group.is_none());
+            let fade = p.group_hint.unwrap().1;
+            assert_eq!(fade.active(end), animate);
+            assert_eq!(fade.value(end + SLIDE), 0);
+        }
+    }
 
     #[test]
     fn small_overlap_and_hand_motion_keep_group_dwell_but_a_pass_does_not() {

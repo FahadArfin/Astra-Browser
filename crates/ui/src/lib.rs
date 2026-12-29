@@ -20,7 +20,8 @@ pub use layout::{layout, Layout};
 pub struct TabMotion {
     pub dragged: u64,
     pub plus_shift: i32,
-    pub group_target: Option<u64>,
+    /// Target, tint intensity (0–100), and whether release will group.
+    pub group_preview: Option<(u64, u32, bool)>,
     pub rail: Option<(u64, u32)>,
     pub runs: Vec<(u64, i32, i32)>,
     pub offsets: Vec<(u64, i32)>,
