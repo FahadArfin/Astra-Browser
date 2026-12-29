@@ -14,7 +14,7 @@ impl Source {
 
         // Send only the canonical address to the native player. The shared
         // focused route also rejects credentials and unsupported options.
-        let website = player::focused_address(input)?;
+        let website = player::focused_address(input).or_else(|| selected_video(input))?;
         if website.starts_with("https://www.youtube.com/watch?v=") {
             return Some(Self::Youtube(website));
         }
@@ -32,6 +32,42 @@ impl Source {
     }
 }
 
+// YouTube adds playlist and attribution parameters to ordinary watch links.
+// Pass only the selected public video ID to yt-dlp, never the playlist or tracking data.
+fn selected_video(input: &str) -> Option<String> {
+    if input.len() > 8192 || input.contains('\\') {
+        return None;
+    }
+    let url = model::navigation::storable_url(input)?;
+    if url.fragment().is_some() || url.path() != "/watch" {
+        return None;
+    }
+    let target = player::from_site(input)?;
+    if !matches!(target, player::Target::YouTube(_)) {
+        return None;
+    }
+    for (key, _) in url.query_pairs() {
+        if !matches!(
+            key.as_ref(),
+            "v" | "list"
+                | "index"
+                | "start_radio"
+                | "pp"
+                | "si"
+                | "feature"
+                | "themeRefresh"
+                | "ab_channel"
+                | "utm_source"
+                | "utm_medium"
+                | "utm_campaign"
+                | "utm_content"
+        ) {
+            return None;
+        }
+    }
+    Some(target.website())
+}
+
 #[cfg(test)]
 mod tests {
     use super::Source;
@@ -42,6 +78,7 @@ mod tests {
         for input in [
             "https://www.youtube.com/watch?v=8aGhZQkoFbQ",
             "https://www.youtube.com/watch?v=8aGhZQkoFbQ&themeRefresh=1",
+            "https://www.youtube.com/watch?v=8aGhZQkoFbQ&list=RD123&index=2&start_radio=1&pp=test",
             "youtu.be/8aGhZQkoFbQ?si=shared",
             "https://m.youtube.com/shorts/8aGhZQkoFbQ/",
             "https://www.youtube.com/live/8aGhZQkoFbQ",
@@ -78,7 +115,8 @@ mod tests {
             "https://www.twitch.tv/example/clip/clip-slug",
             "https://www.youtube.com/@example",
             "https://www.youtube.com/watch?v=8aGhZQkoFbQ&v=8aGhZQkoFbQ",
-            "https://www.youtube.com/watch?v=8aGhZQkoFbQ&list=playlist",
+            "https://www.youtube.com/watch?v=8aGhZQkoFbQ&list=playlist&t=23",
+            "https://www.youtube.com/watch?v=8aGhZQkoFbQ&list=playlist&token=private",
             "https://youtu.be/8aGhZQkoFbQ#fragment",
         ] {
             assert_eq!(Source::parse(input), None, "{input:?}");

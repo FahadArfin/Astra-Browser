@@ -56,8 +56,20 @@ pub(super) fn play(
     let request = load_request(source, urls)?;
     let (server, mut client) =
         private_pipe().map_err(|_| "Could not create the native player connection.")?;
-    let mut child = Command::new(&tools.mpv)
-        .args(player_args(source))
+    let controls = Controls::create().ok();
+    let mut command = Command::new(&tools.mpv);
+    command.args(player_args(source));
+    if let Some(script) = &controls {
+        let mut arg = std::ffi::OsString::from("--script=");
+        arg.push(&script.path);
+        command.arg("--osc=no").arg(arg);
+    } else {
+        command.args([
+            "--osc=yes",
+            "--script-opts=osc-layout=bottombar,osc-visibility=always",
+        ]);
+    }
+    let mut child = command
         .arg(format!("--wid={}", control.hwnd as u32))
         .arg(if control.muted {
             "--mute=yes"
@@ -119,8 +131,7 @@ fn player_args(source: &Source) -> impl Iterator<Item = &'static str> {
         "--terminal=no",
         "--input-ipc-client=fd://0",
         "--idle=once",
-        "--osc=yes",
-        "--script-opts=osc-layout=bottombar,osc-hidetimeout=1800",
+        "--input-cursor=yes",
         "--keep-open=yes",
         "--no-window-dragging",
         "--vo=gpu-next",
@@ -155,7 +166,38 @@ fn load_request(source: &Source, urls: &[String]) -> Result<Vec<u8>, String> {
     Ok(request)
 }
 
-fn private_pipe() -> io::Result<(OwnedHandle, File)> {
+// Hold the file read-shared only while mpv runs so another process cannot
+// replace the embedded script between creation and the player's first read.
+struct Controls {
+    path: std::path::PathBuf,
+    file: Option<File>,
+}
+impl Controls {
+    fn create() -> io::Result<Self> {
+        let path = std::env::temp_dir().join(format!("astra-{:032x}.lua", random_id()?));
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .share_mode(1)
+            .open(&path)?;
+        if let Err(error) = file.write_all(include_bytes!("controls.lua")) {
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            return Err(error);
+        }
+        Ok(Self {
+            path,
+            file: Some(file),
+        })
+    }
+}
+impl Drop for Controls {
+    fn drop(&mut self) {
+        drop(self.file.take());
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+fn random_id() -> io::Result<u128> {
     let mut random = 0_u128;
     // SAFETY: BCrypt writes exactly the specified number of bytes to random.
     let status = unsafe {
@@ -169,6 +211,10 @@ fn private_pipe() -> io::Result<(OwnedHandle, File)> {
     if status != 0 {
         return Err(io::Error::other("Could not generate an IPC pipe name"));
     }
+    Ok(random)
+}
+fn private_pipe() -> io::Result<(OwnedHandle, File)> {
+    let random = random_id()?;
     let name = format!(r"\\.\pipe\AstraNativePlayer-{random:032x}");
     let wide_name: Vec<_> = name.encode_utf16().chain([0]).collect();
     // SAFETY: name is NUL-terminated. The default security descriptor is sufficient

@@ -317,7 +317,9 @@ impl App {
         };
         if !pending {
             let t = self.state.session.tab_mut(tab).unwrap();
-            t.url = page.clone();
+            if !automatic {
+                t.url = page.clone();
+            }
             t.title = match source {
                 Source::Youtube(_) => "YouTube · Native player",
                 Source::Twitch(_) => "Twitch · Native player",

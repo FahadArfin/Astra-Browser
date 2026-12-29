@@ -255,7 +255,13 @@ impl App {
         let target = model::player::local(&source)
             .map(|video| video.website())
             .or_else(|| model::player::focused_website(&source))
-            .ok_or("Use a direct public YouTube or Twitch link without a playlist or timestamp.")?;
+            .or_else(|| {
+                native.as_ref().map(|s| match s {
+                    crate::native_player::Source::Youtube(page)
+                    | crate::native_player::Source::Twitch(page) => page.clone(),
+                })
+            })
+            .ok_or("Use a direct public YouTube or Twitch link without a timestamp.")?;
         let Some(live) = self.live.get(&id) else {
             return Ok(());
         };
