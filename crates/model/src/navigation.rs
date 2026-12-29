@@ -391,6 +391,23 @@ impl Suggestion<'_> {
     }
 }
 
+pub fn typed_destination(input: &str, settings: &crate::Settings) -> Option<(String, String)> {
+    let target = address_bar_target(input, settings).ok()?;
+    let (title, url) = destination_row(input, settings, target);
+    Some((title, url.into()))
+}
+
+fn destination_row(input: &str, settings: &crate::Settings, target: Destination) -> (String, Url) {
+    let (title, url) = match target {
+        Destination::Search(url) => (
+            format!("Search {} · {}", provider(&settings.search).0, label(input)),
+            url,
+        ),
+        Destination::Address(url) => (format!("Go to · {}", label(url.as_str())), url),
+    };
+    (title, url)
+}
+
 /// Rank locally without sending keystrokes to providers. Limit the working
 /// set as well as the result so common prefixes don't copy an entire history.
 pub fn suggestions<'a>(input: &str, state: &'a State) -> Vec<(String, String)> {
@@ -519,17 +536,7 @@ pub fn suggestions<'a>(input: &str, state: &'a State) -> Vec<(String, String)> {
     }
     let mut results: Vec<_> = best.into_iter().map(Suggestion::into_row).collect();
     if let Some(target) = fallback {
-        let (title, url) = match target {
-            Destination::Search(url) => (
-                format!(
-                    "Search {} · {}",
-                    provider(&state.settings.search).0,
-                    label(input)
-                ),
-                url,
-            ),
-            Destination::Address(url) => (format!("Go to · {}", label(url.as_str())), url),
-        };
+        let (title, url) = destination_row(input, &state.settings, target);
         results.push((title, url.into()));
     }
     results

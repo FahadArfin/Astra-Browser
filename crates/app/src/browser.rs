@@ -2021,7 +2021,7 @@ impl App {
                                 f.hwnd,
                                 f.edit,
                                 wid,
-                                navigation::suggestions(&value, &self.state),
+                                crate::site_search::rows(&value, &self.state, f.search_site()),
                             );
                         }
                     }

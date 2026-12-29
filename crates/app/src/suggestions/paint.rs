@@ -58,6 +58,7 @@ impl<'a> DisplayRow<'a> {
             "History" => (Icon::History, url),
             "Open tab" => (Icon::Tab, url),
             "Bookmark" => (Icon::Bookmark, url),
+            name if name.starts_with("Tab to search ") => (Icon::Address, ""),
             "Go to" => (Icon::Address, ""),
             name if name.starts_with("Search ") => (Icon::Search, search_host(url)),
             _ => {

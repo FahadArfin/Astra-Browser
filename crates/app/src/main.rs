@@ -36,6 +36,7 @@ mod runtime_restart;
 mod settings;
 mod settings_page;
 mod signin;
+mod site_search;
 mod site_ui;
 mod sleep;
 mod streaming;
@@ -695,6 +696,39 @@ impl App {
                 && vk == u32::from(VK_ESCAPE)
                 && !(ctrl || shift || alt));
         if local_navigation
+            && msg.hwnd == f.edit
+            && !ctrl
+            && !alt
+            && !shift
+            && !f.address_is_composing()
+        {
+            if let Some(site) = f.search_site() {
+                match vk as u16 {
+                    VK_ESCAPE | VK_BACK if vk as u16 == VK_ESCAPE || f.text().is_empty() => {
+                        self.popup.hide();
+                        f.set_search_site(None, site.domain());
+                        return true;
+                    }
+                    VK_RETURN => {
+                        if msg.lParam & (1 << 30) == 0 {
+                            if let Some(url) = site.query(&f.text()) {
+                                self.popup.hide();
+                                queue(Msg::Go(wid, url));
+                            }
+                        }
+                        return true;
+                    }
+                    _ => {}
+                }
+            } else if vk as u16 == VK_TAB && msg.lParam & (1 << 30) == 0 {
+                if let Some(site) = site_search::Site::detect(&f.text()) {
+                    self.popup.hide();
+                    f.set_search_site(Some(site), "");
+                    return true;
+                }
+            }
+        }
+        if local_navigation
             && !ctrl
             && !alt
             && vk != u32::from(VK_F6)
@@ -710,6 +744,21 @@ impl App {
             }
         }
         if local_navigation && msg.hwnd == f.edit {
+            if ctrl
+                && !shift
+                && !alt
+                && vk == u32::from(VK_DOWN)
+                && f.search_site().is_none()
+                && !f.address_is_composing()
+            {
+                self.popup.show(
+                    f.hwnd,
+                    f.edit,
+                    wid,
+                    navigation::suggestions(&f.text(), &self.state),
+                );
+                return true;
+            }
             if ctrl && !alt && !shift && vk == 0x41 {
                 f.focus_address();
                 return true;

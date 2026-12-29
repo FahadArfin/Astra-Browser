@@ -727,6 +727,7 @@ struct Host {
     empty: Cell<bool>,
     notice: Cell<HWND>,
     show_on_activation: Cell<bool>,
+    site: Cell<Option<crate::site_search::Site>>,
     writing: Cell<bool>,
     address: Cell<Address>,
     address_paint: Cell<ui::AddressPaintStats>,
@@ -734,6 +735,25 @@ struct Host {
 }
 
 impl Host {
+    unsafe fn site_margin(&self, dpi: u32) {
+        let margin = self.site.get().map_or(0, |site| {
+            pixels(
+                if site == crate::site_search::Site::Google {
+                    106
+                } else {
+                    116
+                },
+                dpi,
+            )
+        });
+        SendMessageW(
+            self.edit,
+            EM_SETMARGINS,
+            (EC_LEFTMARGIN | EC_RIGHTMARGIN) as WPARAM,
+            margin as LPARAM,
+        );
+        InvalidateRect(self.edit, null(), 1);
+    }
     unsafe fn scale_edit(&self, dpi: u32) {
         if dpi == 0 || self.edit_font.get().0 == dpi {
             return;
@@ -758,12 +778,7 @@ impl Host {
             return;
         }
         SendMessageW(self.edit, WM_SETFONT, font as WPARAM, 1);
-        SendMessageW(
-            self.edit,
-            EM_SETMARGINS,
-            (EC_LEFTMARGIN | EC_RIGHTMARGIN) as WPARAM,
-            0,
-        );
+        self.site_margin(dpi);
         let (_, old_font) = self.edit_font.replace((dpi, font));
         if !old_font.is_null() {
             DeleteObject(old_font);
@@ -1164,6 +1179,7 @@ impl Frame {
                 empty: Cell::new(true),
                 notice: Cell::new(null_mut()),
                 show_on_activation: Cell::default(),
+                site: Cell::default(),
                 writing: Cell::default(),
                 address: Cell::default(),
                 address_paint: Cell::default(),
@@ -1578,7 +1594,26 @@ impl Frame {
         String::from_utf16_lossy(&window_text(self.edit))
     }
 
+    pub fn search_site(&self) -> Option<crate::site_search::Site> {
+        self.host.site.get()
+    }
+
+    pub fn set_search_site(&self, site: Option<crate::site_search::Site>, text: &str) {
+        self.set_text(text);
+        self.host.site.set(site);
+        self.host.address.set(Address::Typing);
+        unsafe {
+            self.host.site_margin(GetDpiForWindow(self.edit));
+            SendMessageW(self.edit, EM_SETSEL, 0, -1);
+        }
+    }
+
     pub fn set_text(&self, text: &str) {
+        if self.host.site.take().is_some() {
+            unsafe {
+                self.host.site_margin(GetDpiForWindow(self.edit));
+            }
+        }
         let was_writing = self.host.writing.replace(true);
         unsafe { SetWindowTextW(self.edit, wide(text).as_ptr()) };
         self.host.writing.set(was_writing);
@@ -1795,6 +1830,26 @@ unsafe extern "system" fn edit_proc(
         return keyboard::unicode_char(hwnd, wp, lp);
     }
     let result = DefSubclassProc(hwnd, msg, wp, lp);
+    if msg == WM_CHAR
+        && wp < 128
+        && (wp as u8).is_ascii_alphanumeric()
+        && GetWindowTextLengthW(hwnd) <= 16
+    {
+        if let Some(state) = host(GetParent(hwnd)).filter(|s| {
+            s.site.get().is_none() && !s.input_method.get().active() && !s.writing.get()
+        }) {
+            let text = window_text(hwnd);
+            let n = text.len();
+            if SendMessageW(hwnd, EM_GETSEL, 0, 0) as usize == (n | n << 16) {
+                if let Some(suffix) = crate::site_search::suffix(&String::from_utf16_lossy(&text)) {
+                    state.writing.set(true);
+                    SendMessageW(hwnd, EM_REPLACESEL, 1, wide(suffix).as_ptr() as LPARAM);
+                    SendMessageW(hwnd, EM_SETSEL, n, -1);
+                    state.writing.set(false);
+                }
+            }
+        }
+    }
     if matches!(msg, WM_SETFOCUS | WM_KILLFOCUS) {
         InvalidateRect(hwnd, null(), 0);
     }
@@ -1802,12 +1857,13 @@ unsafe extern "system" fn edit_proc(
         return result;
     }
     let filled = GetWindowTextLengthW(hwnd) != 0;
-    if filled && (GetFocus() == hwnd || ui::high_contrast()) {
-        return result;
-    }
     let Some(state) = host(GetParent(hwnd)) else {
         return result;
     };
+    let site = state.site.get();
+    if site.is_none() && filled && (GetFocus() == hwnd || ui::high_contrast()) {
+        return result;
+    }
     if state.input_method.get().active() {
         return result;
     }
@@ -1833,7 +1889,17 @@ unsafe extern "system" fn edit_proc(
         SetTextColor(dc, hint);
         SetBkMode(dc, TRANSPARENT as i32);
         SelectObject(dc, SendMessageW(hwnd, WM_GETFONT, 0, 0) as HFONT);
-        if filled {
+        if let Some(site) = site {
+            r.right = (SendMessageW(hwnd, EM_GETMARGINS, 0, 0) as i32 & 0xffff)
+                - pixels(4, GetDpiForWindow(hwnd));
+            let label = wide(&format!("Search {}  |", site.name()));
+            ui::text::label(
+                dc,
+                &label[..label.len() - 1],
+                &mut r,
+                DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+            );
+        } else if filled {
             // Native editing retains the caret, selection, scrolling and IME.
             // Keep long or scrolled URLs on that path to preserve visible origin.
             if GetWindowTextLengthW(hwnd) <= 2048

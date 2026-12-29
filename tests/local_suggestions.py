@@ -132,6 +132,11 @@ class Omnibox:
         self.browser.key(self.edit, VK_ESCAPE)
         self.smoke.wait("Escape to hide the native dropdown", lambda: not self.popup())
 
+    def recall(self):
+        self.dismiss()
+        self.browser.key(self.edit, VK_DOWN, VK_CONTROL)
+        self.smoke.wait("explicit local suggestions", self.popup)
+
     def choose_first(self):
         self.browser.key(self.edit, VK_DOWN)
         self.browser.key(self.edit, VK_RETURN)
@@ -179,6 +184,7 @@ def run(smoke, evidence):
         ("Astra Fixture Two", "two", "browsing history title"),
     ):
         bounds = omnibox.show(query)
+        omnibox.recall()
         before = smoke.server.beacons(page)
         omnibox.choose_first()
         smoke.page(frame, page, before)
@@ -198,6 +204,7 @@ def run(smoke, evidence):
 
     query = RECENT_QUERY.removesuffix(" fixture")
     bounds = omnibox.show(query)
+    omnibox.recall()
     omnibox.choose_first()
     smoke.wait(
         "the complete recent query to be submitted to the configured provider",
@@ -207,6 +214,31 @@ def run(smoke, evidence):
         {"query": query, "popup_bounds": bounds, "address": browser.state(frame)[1]}
     )
     smoke.passed("Selecting a recent search recalled its complete query through Bing")
+
+    for domain, expected in (
+        ("google.com", "https://www.google.com/search?q=astra+test"),
+        ("youtube.com", "https://www.youtube.com/results?search_query=astra+test"),
+    ):
+        browser.key(frame, ord("T"), VK_CONTROL)
+        smoke.blank_tab(frame)
+        smoke.wait("new tab address focus", omnibox.focused)
+        for ch in domain[:4]:
+            browser.post(omnibox.edit, 0x102, ord(ch), 1)  # WM_CHAR
+        smoke.wait("selected domain completion", lambda: browser.state(frame)[1] == domain)
+        browser.key(omnibox.edit, 9)
+        smoke.wait("empty scoped edit", lambda: omnibox.focused() and not browser.state(frame)[1])
+        browser.key(omnibox.edit, VK_ESCAPE)
+        smoke.wait("restore domain", lambda: browser.state(frame)[1] == domain)
+        browser.key(omnibox.edit, 9)
+        smoke.wait("Tab without popup", lambda: omnibox.focused() and not browser.state(frame)[1])
+        for ch in "astra test":
+            browser.post(omnibox.edit, 0x102, ord(ch), 1)
+        smoke.wait("query", lambda: browser.state(frame)[1] == "astra test" and omnibox.popup())
+        if not omnibox.focused() or not browser.send(omnibox.edit, 0xD4, 0, ctypes.c_int()) & 0xffff:
+            raise SmokeFailure("Site search lost its address field or label margin")
+        browser.key(omnibox.edit, VK_RETURN)
+        smoke.wait("site search submission", lambda: browser.state(frame)[1] == expected)
+        smoke.passed(f"{domain} completion, Tab, Escape and search URL")
 
 
 def main():

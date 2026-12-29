@@ -56,7 +56,7 @@ foreach ($case in 'reload_stop','scroll_restore','session_layout','feed_render',
 | Check | Scope |
 | --- | --- |
 | `reload_stop` | Uses the toolbar to cancel a held response, then reloads the same URL and verifies a fresh document load. |
-| `local_suggestions` | Checks open-tab ranking, history and recalled local searches through the owned dropdown and a loopback proxy. |
+| `local_suggestions` | Checks Google and YouTube Tab search, domain completion, explicit Ctrl+Down open-tab ranking, history and recalled local searches through the owned dropdown and a loopback proxy. |
 | `streaming_workspace` | Pairs a player with an earlier companion, restarts and verifies the selected panes, request counts and restored IDs. |
 | `paired_volume` | Changes the background tab’s media volume and reads both muted media elements back. |
 | `find_page` | Reads the native Find field and invokes Next and Previous using Windows UI Automation, checking the document viewport each time. This requires the English control names. |
