@@ -305,7 +305,7 @@ unsafe fn font(points: i32, weight: i32, dpi: u32) -> HFONT {
         1,
         0,
         0,
-        0,
+        windows_sys::Win32::Graphics::Gdi::ANTIALIASED_QUALITY.into(),
         0,
         w!("Segoe UI"),
     )

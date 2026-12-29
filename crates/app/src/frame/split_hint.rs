@@ -293,7 +293,7 @@ unsafe fn paint_label(dc: HDC, badge: RECT, hint: Hint, theme: Theme) {
         DEFAULT_CHARSET.into(),
         0,
         0,
-        CLEARTYPE_QUALITY.into(),
+        ANTIALIASED_QUALITY.into(),
         DEFAULT_PITCH.into(),
         w!("Segoe UI"),
     );

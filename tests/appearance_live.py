@@ -362,8 +362,8 @@ def reference_address_advances(native, height, family):
         raise win_error("CreateCompatibleDC for address font reference")
     font = previous = None
     try:
-        # Normal weight, DEFAULT_CHARSET and CLEARTYPE_QUALITY in physical pixels.
-        font = create_font(-height, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, family)
+        # Normal weight, DEFAULT_CHARSET and ANTIALIASED_QUALITY in physical pixels.
+        font = create_font(-height, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 4, 0, family)
         if not font:
             raise win_error(f"CreateFontW({family})")
         previous = native.select_object(dc, font)

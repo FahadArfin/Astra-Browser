@@ -103,6 +103,7 @@ impl Fonts {
             font.lfFaceName[..face.len()].copy_from_slice(&face);
         }
         font.lfWidth = 0;
+        font.lfQuality = ANTIALIASED_QUALITY;
         let dpi = GetDpiForWindow(hwnd);
         Self(
             [

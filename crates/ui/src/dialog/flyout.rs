@@ -740,6 +740,7 @@ unsafe fn apply_heading_font(dialog: HWND, flyout: &Flyout) {
         return;
     }
     face.lfWeight = FW_SEMIBOLD as i32;
+    face.lfQuality = windows_sys::Win32::Graphics::Gdi::ANTIALIASED_QUALITY;
     if toolbar(dialog) {
         face.lfHeight = -scale(window_dpi(dialog), 16);
     }

@@ -770,6 +770,7 @@ fn address_stats_distinguish_hardware_updates_and_gdi_paths() {
     assert!(report.contains("Direct2D hardware 1 · GDI 1 · GDI fallback 2 · failed 1"));
 }
 
+#[derive(Clone, Copy)]
 enum Face {
     Body,
     Strong,
@@ -809,7 +810,13 @@ impl PaintResources {
                 DEFAULT_CHARSET.into(),
                 0,
                 0,
-                CLEARTYPE_QUALITY.into(),
+                // One coverage value per pixel prevents RGB fringes on tab text.
+                if matches!(face, Face::Icon | Face::Mini) {
+                    CLEARTYPE_QUALITY
+                } else {
+                    ANTIALIASED_QUALITY
+                }
+                .into(),
                 DEFAULT_PITCH.into(),
                 family,
             )

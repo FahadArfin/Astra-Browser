@@ -55,6 +55,7 @@ unsafe fn arrange(hwnd: HWND) {
     ] {
         let mut face = LOGFONTW {
             lfHeight: -d(size),
+            lfQuality: windows_sys::Win32::Graphics::Gdi::ANTIALIASED_QUALITY,
             lfWeight: if id == QUESTION {
                 FW_SEMIBOLD as i32
             } else {

@@ -510,7 +510,7 @@ unsafe fn create_font(height: i32, face: PCWSTR) -> HFONT {
         u32::from(DEFAULT_CHARSET),
         0,
         0,
-        u32::from(CLEARTYPE_QUALITY),
+        u32::from(ANTIALIASED_QUALITY),
         0,
         face,
     )

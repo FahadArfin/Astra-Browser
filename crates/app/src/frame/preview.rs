@@ -472,7 +472,7 @@ unsafe fn font(height: i32, weight: i32) -> HFONT {
         DEFAULT_CHARSET.into(),
         0,
         0,
-        CLEARTYPE_QUALITY.into(),
+        ANTIALIASED_QUALITY.into(),
         DEFAULT_PITCH.into(),
         w!("Segoe UI"),
     )

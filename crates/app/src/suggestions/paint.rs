@@ -324,7 +324,7 @@ unsafe fn font(height: i32, weight: FONT_WEIGHT) -> HFONT {
         DEFAULT_CHARSET as u32,
         OUT_DEFAULT_PRECIS as u32,
         CLIP_DEFAULT_PRECIS as u32,
-        CLEARTYPE_NATURAL_QUALITY,
+        ANTIALIASED_QUALITY.into(),
         DEFAULT_PITCH as u32,
         w!("Segoe UI"),
     )

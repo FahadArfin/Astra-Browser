@@ -57,6 +57,7 @@ pub unsafe fn install(dialog: HWND) {
         drop(Box::from_raw(reference));
         return;
     }
+    refresh_text_font(dialog);
     apply_theme(dialog, theme);
 }
 
@@ -115,7 +116,50 @@ impl Drop for Brush {
     }
 }
 
+// DS_SETFONT inherits the system's smoothing. Keep the dialog manager's
+// original font for layout and share one grayscale copy among its controls.
+struct TextFont(HFONT);
+impl Drop for TextFont {
+    fn drop(&mut self) {
+        unsafe {
+            DeleteObject(self.0);
+        }
+    }
+}
+
+unsafe fn refresh_text_font(dialog: HWND) {
+    let source = SendMessageW(dialog, WM_GETFONT, 0, 0) as HFONT;
+    let mut face = LOGFONTW::default();
+    if source.is_null()
+        || GetObjectW(source, size_of::<LOGFONTW>() as i32, (&raw mut face).cast()) == 0
+    {
+        return;
+    }
+    face.lfQuality = ANTIALIASED_QUALITY;
+    let font = CreateFontIndirectW(&face);
+    if font.is_null() {
+        return;
+    }
+    let font = TextFont(font);
+    let Some(state) = dialog_state(dialog) else {
+        return;
+    };
+    let handle = font.0;
+    let old = (*state).text_font.replace(font);
+    // Only update direct children using the template font. Settings and
+    // headings install their own sizes and weights.
+    let mut child = GetWindow(dialog, GW_CHILD);
+    while !child.is_null() {
+        let current = SendMessageW(child, WM_GETFONT, 0, 0) as HFONT;
+        if current == source || old.as_ref().is_some_and(|f| f.0 == current) {
+            SendMessageW(child, WM_SETFONT, handle as WPARAM, 1);
+        }
+        child = GetWindow(child, GW_HWNDNEXT);
+    }
+}
+
 struct DialogColors {
+    text_font: Option<TextFont>,
     theme: Theme,
     surface: Brush,
     field: Brush,
@@ -126,6 +170,7 @@ impl DialogColors {
     fn new(theme: Theme, switches: bool) -> Option<Self> {
         Some(Self {
             theme,
+            text_font: None,
             surface: Brush::new(theme.surface)?,
             field: Brush::new(theme.field)?,
             switches,
@@ -232,13 +277,19 @@ unsafe extern "system" fn dialog_proc(
             drop(Box::from_raw(state));
             return result;
         }
+        WM_DPICHANGED => {
+            let result = DefSubclassProc(hwnd, msg, wp, lp);
+            refresh_text_font(hwnd);
+            return result;
+        }
         WM_THEMECHANGED | WM_SYSCOLORCHANGE | WM_SETTINGCHANGE => {
             let result = DefSubclassProc(hwnd, msg, wp, lp);
             let Some(state) = dialog_state(hwnd) else {
                 return result;
             };
             let theme = Theme::for_window(hwnd);
-            if let Some(colors) = DialogColors::new(theme, (*state).switches) {
+            if let Some(mut colors) = DialogColors::new(theme, (*state).switches) {
+                colors.text_font = (*state).text_font.take();
                 *state = colors;
                 apply_theme(hwnd, theme);
             }

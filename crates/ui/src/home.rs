@@ -611,7 +611,7 @@ impl Font {
                 DEFAULT_CHARSET.into(),
                 OUT_DEFAULT_PRECIS.into(),
                 CLIP_DEFAULT_PRECIS.into(),
-                CLEARTYPE_QUALITY.into(),
+                ANTIALIASED_QUALITY.into(),
                 DEFAULT_PITCH.into(),
                 windows_sys::w!("Segoe UI"),
             )
