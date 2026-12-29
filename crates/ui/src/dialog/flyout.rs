@@ -165,6 +165,7 @@ pub(super) unsafe fn show(
         SetFocus(GetNextDlgTabItem(dialog, null_mut(), 0));
     }
 
+    flyout.motion.reveal(dialog);
     let deferred = run(&flyout, owner).or_else(|| {
         // Commands open their destination immediately. Dismissals may fade
         // until the next input arrives, without delaying outside clicks.
@@ -405,7 +406,7 @@ unsafe extern "system" fn dialog_proc(dialog: HWND, message: u32, wp: WPARAM, lp
         crate::controls::install(dialog);
         SetWindowSubclass(dialog, Some(close_paint_proc), SUBCLASS, 0);
         set_corners(dialog, flyout);
-        flyout.motion.reveal(dialog, flyout.anchor);
+        flyout.motion.prime(dialog);
         return result;
     }
     if let Some(callback) = with_state(dialog, |flyout| flyout.callback).flatten() {

@@ -221,12 +221,10 @@ class ToolbarProbe(Review):
         first = samples[0]
         if self.animates:
             opacities = [sample["opacity"] for sample in samples]
-            tops = [sample["bounds"][1] for sample in samples]
-            travel = final["bounds"][1] - tops[0]
-            require(36 <= first["opacity"] < 255 and opacities == sorted(opacities),
+            require(len(set(opacities)) >= 4 and first["opacity"] < 128 and opacities == sorted(opacities),
                     f"{name} did not visibly fade in to full opacity")
-            require(0 < travel <= self.title.px(5) + 2 and tops == sorted(tops),
-                    f"{name} did not start within a short vertical slide of its final position")
+            require(all(sample["bounds"] == final["bounds"] for sample in samples),
+                    f"{name} shifted position during the fade")
         else:
             require(len(samples) == 1, f"{name} moved before settling with animation effects suppressed")
         return final["bounds"]
