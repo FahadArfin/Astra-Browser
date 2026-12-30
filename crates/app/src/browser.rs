@@ -2,6 +2,13 @@ use super::*;
 use windows::core::{Interface, HSTRING};
 use windows::Win32::Foundation::{HWND as Parent, RECT as Bounds};
 
+pub(super) struct PendingSignIn {
+    opener: u64,
+    generation: u64,
+    url: String,
+    popup: engine::security::GooglePopup,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Demand {
     Visible,
@@ -411,6 +418,15 @@ impl App {
         if !native_home_visible || self.state.settings.new_tab_background == "plain" {
             ui::home::release_wallpaper();
         }
+        self.signins.retain(|id, p| {
+            locations.contains_key(id)
+                && locations.contains_key(&p.opener)
+                && s.tab(*id).is_some_and(|t| !t.failed && t.url == p.url)
+                && self
+                    .live
+                    .get(&p.opener)
+                    .is_some_and(|l| l.generation == p.generation)
+        });
         for c in &mut self.creating.0 {
             if !locations.contains_key(&c.id) {
                 c.demand = Demand::Retired;
@@ -950,7 +966,8 @@ impl App {
             | CaptureRequested(id)
             | Loading(id, _)
             | Complete(id, _)
-            | Popup(id, _)
+            | Popup(id, ..)
+            | PopupClosed(id, _)
             | Notice(id, _)
             | NotificationPermission(id, _)
             | Action(id, _)
@@ -1054,6 +1071,7 @@ impl App {
                 let origin = navigation::origin(&t.url);
                 let should_mute = t.muted || self.state.settings.muted_sites.contains(&origin);
                 let mut muted = false;
+                let signin = self.signins.remove(&id);
                 let result = view
                     .update_preferences(&self.state.settings)
                     .map_err(|_| "Could not activate this tab’s content filters.")
@@ -1067,6 +1085,10 @@ impl App {
                         // Apply restored mute before the page can start playing.
                         // Synchronization retries if the controller rejects it here.
                         muted = should_mute && apply_view_mute(&view, true);
+                        if let Some(p)=signin {
+                            return p.popup.attach(&view.core,id,p.opener,page_events(token,id))
+                              .map_err(|_|"Could not connect Google sign-in. Retry from the original site.");
+                        }
                         view.core
                             .Navigate(&HSTRING::from(&t.url))
                             .map_err(|_| "Could not open this address.")
@@ -1172,10 +1194,34 @@ impl App {
                 self.notification_permission(id, request);
                 return Ok(());
             }
-            Popup(id, url) => {
+            PopupClosed(id, opener) => {
+                if let Some(wid) = session.window_for_tab(id) {
+                    if session.window(wid).is_some_and(|w| w.active == id)
+                        && session.window_for_tab(opener) == Some(wid)
+                    {
+                        session.select(opener);
+                    }
+                    return self.request_close(wid, Operation::Tab(id));
+                }
+            }
+            Popup(id, url, popup) => {
                 if navigation::allowed(&url) {
                     if let Some(wid) = session.window_for_tab(id) {
-                        session.new_tab(wid, url, !self.auto_float.presenting(id));
+                        let child = session.new_tab(wid, url, !self.auto_float.presenting(id));
+                        if let Some(popup) = popup {
+                            if let Some(tab) = session.tab(child) {
+                                self.signins.insert(
+                                    child,
+                                    PendingSignIn {
+                                        opener: id,
+                                        generation: token,
+                                        url: tab.url.clone(),
+                                        popup,
+                                    },
+                                );
+                                self.eager.push_back(child);
+                            }
+                        }
                         self.dirty = true;
                     }
                 }

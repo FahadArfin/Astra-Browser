@@ -41,6 +41,59 @@ impl NavigationBlock {
     }
 }
 
+// Only a permitted Google identity popup needs an opener relationship.
+// Ordinary links continue to open independently.
+fn google_identity(url: &str) -> bool {
+    navigation::origin(url) == "https://accounts.google.com"
+}
+
+pub struct GooglePopup {
+    args: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2NewWindowRequestedEventArgs,
+    deferral: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Deferral,
+}
+
+impl GooglePopup {
+    pub fn attach(
+        self,
+        core: &ICoreWebView2,
+        child: u64,
+        opener: u64,
+        send: SendEvent,
+    ) -> Result<()> {
+        // Both controllers belong to the same STA, environment and profile.
+        // Let WebView2 perform the original navigation, including POST data.
+        unsafe {
+            let mut token = 0;
+            core.add_WindowCloseRequested(
+                &webview2_com::WindowCloseRequestedEventHandler::create(Box::new(
+                    move |sender, _| {
+                        if let Some(view) = sender {
+                            let mut raw = PWSTR::null();
+                            let read = view.Source(&mut raw);
+                            let url = take_pwstr(raw);
+                            if read.is_ok() && google_identity(&url) {
+                                send(Event::PopupClosed(child, opener));
+                            }
+                        }
+                        Ok(())
+                    },
+                )),
+                &mut token,
+            )?;
+            self.args.SetNewWindow(core)
+        }
+    }
+}
+
+// Rejected, canceled and stale requests must also release the opener.
+impl Drop for GooglePopup {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.deferral.Complete();
+        }
+    }
+}
+
 fn popup_allowed(url: &str, block_popups: bool, user_initiated: bool) -> bool {
     (!block_popups || user_initiated) && allowed(url)
 }
@@ -550,7 +603,15 @@ pub(super) fn install(
                     )
                 });
                 if permitted {
-                    send(Event::Popup(id, url));
+                    let popup = if google_identity(&url) {
+                        Some(GooglePopup {
+                            deferral: args.GetDeferral()?,
+                            args,
+                        })
+                    } else {
+                        None
+                    };
+                    send(Event::Popup(id, url, popup));
                 } else if last_block
                     .get()
                     .is_none_or(|at| at.elapsed().as_secs() >= 1)
@@ -700,6 +761,20 @@ mod tests {
         assert!(
             connection_status(source, Some(&broken)).contains("Certificate or connection error")
         );
+    }
+
+    #[test]
+    fn google_popup_scope_is_exact() {
+        assert!(google_identity("https://accounts.google.com/gsi/select"));
+        for url in [
+            "http://accounts.google.com/",
+            "https://accounts.google.com.example.org/",
+            "https://accounts.google.com:444/",
+            "https://accounts.google.com@evil.example/",
+            "https://www.google.com/",
+        ] {
+            assert!(!google_identity(url));
+        }
     }
 
     #[test]

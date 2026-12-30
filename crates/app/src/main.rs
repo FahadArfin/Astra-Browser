@@ -388,6 +388,7 @@ struct App {
     transport: Option<transport::Session>,
     live: HashMap<u64, Live>,
     creating: browser::Creations,
+    signins: HashMap<u64, browser::PendingSignIn>,
     eager: VecDeque<u64>,
     serial: u64,
     env: Option<Environment>,
@@ -508,6 +509,7 @@ impl App {
         let mut app = Self {
             live: HashMap::new(),
             creating: Default::default(),
+            signins: Default::default(),
             eager,
             serial: 0,
             env: None,
