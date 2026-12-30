@@ -91,17 +91,24 @@ def ceremony(protocol, url, report):
           "This WebView2 runtime does not expose the fixture's WebAuthn JSON APIs")
     report["secure_context"] = True
 
-    def page_credential(options, create=False, cancel=False):
+    def page_credential(options, create=False, cancel=False, conditional=False):
         method = "create" if create else "get"
         parse = "parseCreationOptionsFromJSON" if create else "parseRequestOptionsFromJSON"
-        public_key = json.dumps(dict(options)["publicKey"])
+        public_options = dict(options)["publicKey"]
+        if conditional:
+            # Exercise the optional PRF input used by some conditional flows.
+            # Never export an extension result or credential to the report.
+            from fido2.utils import websafe_encode
+            public_options["extensions"] = {"prf": {"eval": {"first": websafe_encode(token_bytes(32))}}}
+        public_key = json.dumps(public_options)
         signal = "AbortSignal.abort()" if cancel else "AbortSignal.timeout(3000)"
+        mediation = "mediation: 'conditional'," if conditional else ""
         raw = evaluate(f"""(async () => {{
             if (!({page_guard})) return null;
             const publicKey = PublicKeyCredential.{parse}({public_key});
             try {{
                 const credential = await navigator.credentials.{method}({{
-                    publicKey, signal: {signal}
+                    {mediation} publicKey, signal: {signal}
                 }});
                 return {{credential: credential?.toJSON()}};
             }} catch (error) {{
@@ -190,6 +197,24 @@ def ceremony(protocol, url, report):
         check(outcome in ('AbortError', 'unsupported'), "Passkey autofill did not cancel cleanly")
         report["conditional_autofill"] = 'cancelled' if outcome == 'AbortError' else 'unsupported'
 
+        if outcome == 'AbortError':
+            report["phase"] = "conditional_sign_in"
+            check(evaluate("""(() => {
+                const field = document.createElement('input');
+                field.id = 'identifierId';
+                field.autocomplete = 'username webauthn';
+                document.body.append(field);
+                field.focus();
+                return field.autocomplete === 'username webauthn';
+            })()""") is True, "Passkey autofill hint was removed")
+            conditional_options, conditional_state = server.authenticate_begin(
+                user_verification="required")
+            selected = AuthenticationResponse.from_dict(
+                page_credential(conditional_options, conditional=True))
+            check(selected.response.user_handle == user.id, "Autofill returned a different test user")
+            server.authenticate_complete(conditional_state, [credential], selected)
+            report["conditional_assertion_verified"] = True
+
         report["phase"] = "assertion"
         # Omit an allowlist so the authenticator must discover the test identity.
         options, state = server.authenticate_begin(user_verification="required")
@@ -232,6 +257,8 @@ def run(browser, desktop, report):
             url = fixtures.add(uuid4().hex, 0, "blank").replace("127.0.0.1", "localhost", 1)
             port = debug_port()
             argv, env = browser_command(browser, profile, [url], "fresh", port)
+            if browser.name == "Edge":
+                argv.insert(1, "--headless=new")
             report["phase"] = "debug_connection"
             with Job(Windows(), argv, env, desktop=desktop) as job:
                 protocol = None
@@ -242,9 +269,16 @@ def run(browser, desktop, report):
                 finally:
                     try:
                         if protocol:
-                            protocol.close()
+                            try:
+                                if browser.name == "Edge":
+                                    protocol.rpc("Browser.close")
+                            finally:
+                                protocol.close()
                     finally:
-                        report["graceful_shutdown"] = job.graceful_exit(browser.name, 5)
+                        report["graceful_shutdown"] = (
+                            bool(wait_for(lambda: not job.pids(), 3, 0.05))
+                            if browser.name == "Edge" else job.graceful_exit(browser.name, 5)
+                        )
     except CeremonyFailure as error:
         report["failure"] = str(error)
     except (HTTPException, KeyError, OSError, RuntimeError, TypeError, ValueError, WebSocketException) as error:
@@ -260,11 +294,15 @@ def run(browser, desktop, report):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", required=True, type=Path)
+    parser.add_argument("--headless-edge", action="store_true",
+                        help="Run a reference check using a disposable headless msedge.exe")
     parser.add_argument("--out", required=True, type=Path, help="New report directory")
     args = parser.parse_args()
     executable = args.exe.resolve()
-    if sys.platform != "win32" or executable.name.lower() != "astra.exe" or not executable.is_file():
-        parser.error("Provide an Astra executable on Windows")
+    name = "Edge" if args.headless_edge else "Astra"
+    expected = "msedge.exe" if args.headless_edge else "astra.exe"
+    if sys.platform != "win32" or executable.name.lower() != expected or not executable.is_file():
+        parser.error(f"Provide an existing {expected} on Windows")
     try:
         from fido2.server import reject_cross_origin  # noqa: F401
         from websockets.sync.client import connect  # noqa: F401
@@ -274,7 +312,12 @@ def main():
     with executable.open("rb") as file:
         report = {"sha256": file_digest(file, "sha256").hexdigest(), "phase": "isolated_desktop"}
     try:
-        run_on_desktop(lambda desktop: run(Browser("Astra", executable, ""), desktop, report))
+        browser = Browser(name, executable, "")
+        report["browser"] = name
+        if args.headless_edge:
+            run(browser, None, report)
+        else:
+            run_on_desktop(lambda desktop: run(browser, desktop, report))
     except OSError as error:
         report["error_type"] = type(error).__name__
     report["passed"] = (

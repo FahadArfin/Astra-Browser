@@ -46,21 +46,11 @@ static BINDING_PARAMS: LazyLock<HSTRING> = LazyLock::new(|| {
     HSTRING::from(serde_json::json!({ "name": BINDING, "executionContextName": WORLD }).to_string())
 });
 
-// Share the existing isolated world. A second world would allocate another
-// JavaScript context in every frame even when the page is unrelated.
-fn script_params(source: &str) -> HSTRING {
+static SCRIPT_PARAMS: LazyLock<HSTRING> = LazyLock::new(|| {
     HSTRING::from(
-        serde_json::json!({ "source": source, "worldName": WORLD, "runImmediately": true })
+        serde_json::json!({ "source": LISTENER, "worldName": WORLD, "runImmediately": true })
             .to_string(),
     )
-}
-
-static SCRIPT_PARAMS: LazyLock<HSTRING> = LazyLock::new(|| script_params(LISTENER));
-static EMAIL_FIRST_PARAMS: LazyLock<HSTRING> = LazyLock::new(|| {
-    script_params(&format!(
-        "{LISTENER};\n{}",
-        include_str!("google_email_first.js")
-    ))
 });
 
 #[derive(Deserialize)]
@@ -85,11 +75,6 @@ pub(super) fn install(
     // Only the isolated world gets the binding. The page cannot call it, and
     // dispatchEvent cannot produce an isTrusted auxclick. Host objects and
     // WebView2 web messaging remain disabled.
-    let script = if profile.current.borrow().google_email_first {
-        &*EMAIL_FIRST_PARAMS
-    } else {
-        &*SCRIPT_PARAMS
-    };
     let document = Rc::downgrade(document);
     let received =
         DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |sender, args| {
@@ -161,7 +146,11 @@ pub(super) fn install(
         // The WebView2 Page agent can accept the registration without
         // installing the script on subsequent documents until enabled.
         core.CallDevToolsProtocolMethod(w!("Page.enable"), w!("{}"), &done)?;
-        core.CallDevToolsProtocolMethod(w!("Page.addScriptToEvaluateOnNewDocument"), script, &done)
+        core.CallDevToolsProtocolMethod(
+            w!("Page.addScriptToEvaluateOnNewDocument"),
+            &*SCRIPT_PARAMS,
+            &done,
+        )
     }
 }
 

@@ -558,7 +558,7 @@ impl State {
                 update_availability(hwnd, initial_extensions);
                 self.changed(hwnd, id);
             }
-            (MICA | COLLAPSED | COMPACT | AUTO_FLOAT_VIDEO | RESTORE | PREDICTIONS | GOOGLE_EMAIL_FIRST | HTTPS_ONLY
+            (MICA | COLLAPSED | COMPACT | AUTO_FLOAT_VIDEO | RESTORE | PREDICTIONS | HTTPS_ONLY
                 | GPU_STRIP | TAB_PREVIEWS | AUTO_NATIVE | RELEASE_SLEEPERS | POPUPS | BLOCK_KNOWN_TRACKERS, BN_CLICKED)
             | (PAGE_THEME | BACKGROUND | SEARCH | MODE | TRACKING, CBN_SELCHANGE)
             | (DEFAULT_ZOOM | HOME | SLEEP | MEMORY | EXCLUSIONS | BLOCKED_HOSTS

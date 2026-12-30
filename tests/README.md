@@ -27,7 +27,10 @@ For an additional WebAuthn test, install the optional test packages
 `fido2==2.3.0` and `websockets>=15,<17` in a test environment and select
 `passkey_ceremony_live`. This uses a virtual platform authenticator on localhost.
 It checks registration, cancellation of conditional autofill where supported,
-a subsequent discoverable sign-in, and rejection of a stale challenge.
+a conditional sign-in with an optional PRF input, an explicit sign-in and stale challenge rejection.
+For a headless reference, use the same test with a disposable Edge profile. This does not test physical Windows Hello.
+
+    python -B tests/passkey_ceremony_live.py --headless-edge --exe "C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe" --out out/edge-passkeys
 
 These checks do not sign in to third-party accounts, authorize payments or perform
 a Windows Hello ceremony. Physical file drops, driver resets, high-refresh presentation,
