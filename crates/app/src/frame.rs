@@ -2,6 +2,9 @@
 //! any Win32/COM call. It uses frame snapshots and queues app commands.
 //! The native sizing loop can adjust the two published pane bounds directly.
 mod accessibility;
+pub(crate) mod bookmark_bar;
+mod bookmark_drag;
+mod bookmark_folder;
 mod caption;
 mod drag_motion;
 pub(crate) use group_motion::{DragGrip, DragOrigin, Payload};
@@ -9,10 +12,13 @@ mod drop_links;
 mod floating;
 mod group_motion;
 pub(crate) mod keyboard;
+mod load_progress;
 pub(crate) mod motion;
 mod pacing;
 mod preview;
 mod resize;
+mod restore_preview;
+pub(crate) mod side_panel;
 mod split_hint;
 mod transitions;
 mod wheel;
@@ -37,6 +43,7 @@ use windows_sys::{
         },
         Graphics::{Dwm::*, Gdi::*},
         System::LibraryLoader::GetModuleHandleW,
+        System::SystemServices::{MK_CONTROL, MK_SHIFT},
         UI::{
             Controls::*,
             HiDpi::*,
@@ -47,7 +54,7 @@ use windows_sys::{
     },
 };
 
-const CLASS: PCWSTR = w!("AstraBrowserFrame");
+pub(super) const CLASS: PCWSTR = w!("AstraBrowserFrame");
 const NOTICE_CLASS: PCWSTR = w!("AstraFullscreenNotice");
 const NO_REORDER: u32 = SWP_NOZORDER | SWP_NOACTIVATE;
 // Keep the outer window narrow enough for Windows 11 Snap zones.
@@ -70,7 +77,7 @@ fn label_chars(text: &str) -> impl Iterator<Item = char> + '_ {
     })
 }
 
-fn label(text: &str) -> String {
+pub(super) fn label(text: &str) -> String {
     label_chars(text).collect()
 }
 
@@ -185,7 +192,15 @@ pub fn register() -> Result<(), String> {
             lpszClassName: NOTICE_CLASS,
             ..Default::default()
         };
-        for definition in [class, notice, preview::class(), split_hint::class()] {
+        for definition in [
+            class,
+            notice,
+            preview::class(),
+            restore_preview::class(),
+            split_hint::class(),
+            side_panel::class(),
+            bookmark_folder::class(),
+        ] {
             if RegisterClassExW(&definition) == 0 {
                 let err = io::Error::last_os_error();
                 if err.raw_os_error() != Some(ERROR_CLASS_ALREADY_EXISTS as i32) {
@@ -197,7 +212,7 @@ pub fn register() -> Result<(), String> {
     Ok(())
 }
 
-fn monitor_info(monitor: HMONITOR) -> Option<MONITORINFO> {
+pub(super) fn monitor_info(monitor: HMONITOR) -> Option<MONITORINFO> {
     let mut info = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
         ..Default::default()
@@ -309,6 +324,7 @@ fn initial_bounds(saved: Option<[i32; 4]>, size: Option<(i32, i32)>, floating: b
 struct Snapshot {
     window: Rc<Window>,
     settings: Rc<Settings>,
+    bookmarks: Rc<bookmark_bar::Projection>,
     // Project only the mute state of displayed tabs into native callbacks.
     site_muted_tabs: HashSet<u64>,
     // Store full-list order for drag and layout invalidation. Only displayed
@@ -318,6 +334,7 @@ struct Snapshot {
     // The active tab can still have a partner beyond a paginated strip.
     overflow_peer: bool,
     private: bool,
+    side_panel: bool,
     geometry: (i32, i32, u32, bool),
     layout: Rc<ui::Layout>,
 }
@@ -350,7 +367,16 @@ impl Snapshot {
         geometry: (i32, i32, u32, bool),
         previous: Option<&Self>,
     ) -> Self {
-        Self::for_profile(window, settings, geometry, false, previous)
+        let bookmarks = previous.map_or_else(Rc::default, |view| Rc::clone(&view.bookmarks));
+        Self::for_profile(
+            window,
+            settings,
+            geometry,
+            false,
+            window.side_panel.is_some(),
+            previous,
+            bookmarks,
+        )
     }
 
     fn for_profile(
@@ -358,7 +384,9 @@ impl Snapshot {
         settings: &Settings,
         geometry: (i32, i32, u32, bool),
         private: bool,
+        side_panel: bool,
         previous: Option<&Self>,
+        bookmarks: Rc<bookmark_bar::Projection>,
     ) -> Self {
         let (width, height, dpi, fullscreen) = geometry;
         let chrome_settings = previous
@@ -373,6 +401,7 @@ impl Snapshot {
                         vertical: settings.vertical,
                         collapsed: settings.collapsed,
                         compact: settings.compact,
+                        bookmark_bar: settings.bookmark_bar,
                         mica: settings.mica,
                         gpu_strip: settings.gpu_strip,
                         tab_previews: settings.tab_previews,
@@ -402,19 +431,25 @@ impl Snapshot {
         let (layout, displayed_indices) = if let Some(prev) = same_order.filter(|prev| {
             prev.geometry == geometry
                 && prev.private == private
+                && prev.side_panel == side_panel
                 && Rc::ptr_eq(&prev.settings, &chrome_settings)
+                && Rc::ptr_eq(&prev.bookmarks, &bookmarks)
                 && prev.same_layout_inputs(window)
         }) {
             (prev.layout.clone(), prev.displayed_indices.clone())
         } else {
-            let layout = ui::layout_with_privacy(
+            let layout = ui::layout_with_tools(
                 width,
                 height,
                 dpi,
                 window,
                 &chrome_settings,
                 fullscreen,
-                private,
+                ui::LayoutTools {
+                    private,
+                    bookmarks: Rc::clone(&bookmarks.buttons),
+                    side_panel,
+                },
             );
             let mut displayed: HashSet<_> = layout
                 .hits
@@ -481,6 +516,7 @@ impl Snapshot {
         Self {
             window: chrome_window,
             settings: chrome_settings,
+            bookmarks,
             overflow_peer: displayed_indices.len() < window.tabs.len()
                 && window
                     .visible_tabs()
@@ -489,6 +525,7 @@ impl Snapshot {
             tab_order,
             displayed_indices,
             private,
+            side_panel,
             geometry,
             layout,
         }
@@ -516,6 +553,7 @@ impl Snapshot {
             && self.settings.vertical == settings.vertical
             && self.settings.collapsed == settings.collapsed
             && self.settings.compact == settings.compact
+            && self.settings.bookmark_bar == settings.bookmark_bar
             && self.settings.mica == settings.mica
             && self.settings.gpu_strip == settings.gpu_strip
             && self.settings.tab_previews == settings.tab_previews
@@ -582,6 +620,7 @@ impl Snapshot {
             && self.settings.vertical == other.settings.vertical
             && self.settings.collapsed == other.settings.collapsed
             && self.settings.shortcuts == other.settings.shortcuts
+            && Rc::ptr_eq(&self.bookmarks, &other.bookmarks)
             && self.window.split.is_some() == other.window.split.is_some()
             && self.window.groups == other.window.groups
             && self.layout.hits.len() == other.layout.hits.len()
@@ -688,11 +727,20 @@ fn same_rect(a: RECT, b: RECT) -> bool {
 }
 
 #[derive(Clone, Copy)]
+pub(crate) enum TabSelectionGesture {
+    Toggle,
+    Range { additive: bool },
+}
+
+#[derive(Clone, Copy)]
 struct Press {
     action: Action,
     start: POINT,
     grip: DragGrip,
     dragging: bool,
+    selection: Option<TabSelectionGesture>,
+    // A moving close button owns its original press area until release.
+    close_bounds: Option<RECT>,
 }
 
 #[derive(Clone, Copy)]
@@ -729,18 +777,24 @@ impl Address {
 struct Host {
     edit: HWND,
     content_panel: Cell<HWND>,
+    side_panel: side_panel::Panel,
     edit_font: Cell<(u32, HFONT)>,
     private: bool,
     floating: floating::Sizing,
     view: RefCell<Option<Rc<Snapshot>>>,
+    bookmarks: RefCell<Rc<bookmark_bar::Projection>>,
     hover: Cell<Option<Action>>,
     clock: pacing::Clock,
     transitions: transitions::Transitions,
     caption_hover: Cell<u32>,
     caption_pressed: Cell<u32>,
     preview: preview::Preview,
+    bookmark_flyouts: bookmark_folder::DragFlyouts,
+    restore_preview: restore_preview::RestorePreview,
     keyboard: keyboard::Navigation,
     press: Cell<Option<Press>>,
+    bookmark_drag: bookmark_drag::Drag,
+    selected_tabs: RefCell<Rc<HashSet<u64>>>,
     drag_motion: drag_motion::DragMotion,
     group_motion: group_motion::GroupMotion,
     middle_press: Cell<Option<Action>>,
@@ -756,6 +810,7 @@ struct Host {
     site: Cell<Option<crate::site_search::Site>>,
     writing: Cell<bool>,
     address: Cell<Address>,
+    load_progress: load_progress::LoadProgress,
     address_paint: Cell<ui::AddressPaintStats>,
     strip: ui::ChromeSurface,
 }
@@ -959,6 +1014,77 @@ pub struct Frame {
 }
 
 impl Frame {
+    pub(super) fn select_tabs(&self, window: &Window, tab: u64, gesture: TabSelectionGesture) {
+        let visible: Vec<_> = window.visible_tabs().map(|tab| tab.id).collect();
+        let Some(target) = visible.iter().position(|&id| id == tab) else {
+            return;
+        };
+        let previous = self.host.selected_tabs.borrow().clone();
+        let mut next = previous.as_ref().clone();
+        match gesture {
+            TabSelectionGesture::Toggle => {
+                if next.is_empty() && visible.contains(&window.active) {
+                    next.insert(window.active);
+                }
+                if !next.remove(&tab) {
+                    next.insert(tab);
+                }
+            }
+            TabSelectionGesture::Range { additive } => {
+                let anchor = visible
+                    .iter()
+                    .position(|&id| id == window.active)
+                    .unwrap_or(target);
+                if !additive {
+                    next.clear();
+                }
+                next.extend(&visible[anchor.min(target)..=anchor.max(target)]);
+            }
+        }
+        if next.len() == 1 && next.contains(&window.active) {
+            next.clear();
+        }
+        self.replace_tab_selection(&previous, next);
+    }
+
+    pub(super) fn selected_tabs(&self, window: &Window, target: u64) -> Vec<u64> {
+        let selected = self.host.selected_tabs.borrow();
+        if !selected.contains(&target) {
+            return Vec::new();
+        }
+        window
+            .visible_tabs()
+            .filter_map(|tab| selected.contains(&tab.id).then_some(tab.id))
+            .collect()
+    }
+
+    pub(super) fn clear_tab_selection(&self) -> bool {
+        let previous = self.host.selected_tabs.borrow().clone();
+        self.replace_tab_selection(&previous, HashSet::new())
+    }
+
+    fn replace_tab_selection(&self, previous: &HashSet<u64>, next: HashSet<u64>) -> bool {
+        if previous == &next {
+            return false;
+        }
+        let next = Rc::new(next);
+        self.host.selected_tabs.replace(next.clone());
+        let view = self.host.view.borrow().clone();
+        if let Some(view) = view {
+            unsafe {
+                self.host.preview.cancel(self.hwnd);
+                for &(bounds, action) in &view.layout.hits {
+                    if let Action::Select(id) = action {
+                        if previous.contains(&id) != next.contains(&id) {
+                            InvalidateRect(self.hwnd, &bounds, 0);
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
     pub(super) fn set_content_panel(&self, panel: HWND) {
         self.host.content_panel.set(panel);
     }
@@ -1192,15 +1318,21 @@ impl Frame {
                 private,
                 floating: floating::Sizing::new(floating),
                 view: RefCell::default(),
+                bookmarks: RefCell::default(),
                 content_panel: Cell::default(),
+                side_panel: Default::default(),
                 hover: Cell::default(),
                 clock: Default::default(),
                 transitions: transitions::Transitions::default(),
                 caption_hover: Cell::default(),
                 caption_pressed: Cell::default(),
                 preview: preview::Preview::default(),
+                bookmark_flyouts: Default::default(),
+                restore_preview: restore_preview::RestorePreview::default(),
                 keyboard: keyboard::Navigation::default(),
                 press: Cell::default(),
+                bookmark_drag: Default::default(),
+                selected_tabs: RefCell::default(),
                 drag_motion: Default::default(),
                 group_motion: Default::default(),
                 middle_press: Cell::default(),
@@ -1216,6 +1348,7 @@ impl Frame {
                 site: Cell::default(),
                 writing: Cell::default(),
                 address: Cell::default(),
+                load_progress: Default::default(),
                 address_paint: Cell::default(),
                 strip: Default::default(),
             });
@@ -1258,6 +1391,7 @@ impl Frame {
         let previewed = self.host.resize.clear_preview();
         let old = self.host.view.borrow().clone();
         let prev = old.as_deref();
+        let bookmarks = self.host.bookmarks.borrow().clone();
         unsafe {
             let shortcuts_changed = prev.is_some_and(|v| v.settings.shortcuts != s.shortcuts);
             if shortcuts_changed {
@@ -1267,6 +1401,11 @@ impl Frame {
             GetClientRect(self.hwnd, &mut client);
             let dpi = GetDpiForWindow(self.hwnd);
             let geometry = (client.right, client.bottom, dpi, self.fullscreen);
+            let side_panel = !self.host.private
+                && !self.host.floating.enabled.get()
+                && w.side_panel.is_some_and(|section| {
+                    self.host.side_panel.prepare(self.hwnd, section).is_ok()
+                });
             let focused = GetFocus() == self.edit;
             let before = prev.and_then(|v| v.window.active_tab());
             let after = w.active_tab();
@@ -1302,10 +1441,15 @@ impl Frame {
                     && !reactivated
                     && !previewed
                     && v.geometry == geometry
+                    && v.side_panel == side_panel
                     && v.matches_settings(s)
+                    && Rc::ptr_eq(&v.bookmarks, &bookmarks)
                     && v.matches_window(w)
                     && v.matches_site_mutes(s)
                 {
+                    self.host
+                        .side_panel
+                        .place(self.hwnd, v.layout.side_panel, dpi);
                     return child_bounds(self.hwnd, &v.layout, dpi, self.fullscreen);
                 }
             }
@@ -1314,7 +1458,9 @@ impl Frame {
                 s,
                 geometry,
                 self.host.private,
+                side_panel,
                 prev,
+                bookmarks,
             ));
             if view.settings.tab_previews {
                 self.host.preview.reconcile(self.hwnd, prev, &view);
@@ -1322,6 +1468,23 @@ impl Frame {
                 self.host.preview.cancel(self.hwnd);
             }
             let unchanged_layout = prev.filter(|old| Rc::ptr_eq(&view.layout, &old.layout));
+            if let Some(old) = prev.filter(|_| unchanged_layout.is_none()) {
+                if old.window.active != w.active || old.window.workspace != w.workspace {
+                    self.clear_tab_selection();
+                } else {
+                    let previous = self.host.selected_tabs.borrow().clone();
+                    if !previous.is_empty() {
+                        let mut next: HashSet<_> = w
+                            .visible_tabs()
+                            .filter_map(|tab| previous.contains(&tab.id).then_some(tab.id))
+                            .collect();
+                        if next.len() == 1 && next.contains(&w.active) {
+                            next.clear();
+                        }
+                        self.replace_tab_selection(&previous, next);
+                    }
+                }
+            }
             let old_focus = if unchanged_layout.is_none() {
                 self.host.keyboard.focused_target(self.hwnd)
             } else {
@@ -1358,6 +1521,7 @@ impl Frame {
                 );
             }
             self.host.view.replace(Some(view.clone()));
+            self.host.load_progress.changed(self.hwnd, prev, &view);
             let caption_height = view.layout.controls[0].0.bottom;
             if theme_changed
                 || prev.is_none_or(|old| {
@@ -1382,6 +1546,9 @@ impl Frame {
                 self.show_notice(&view);
             }
             let r = view.layout.address;
+            self.host
+                .side_panel
+                .place(self.hwnd, view.layout.side_panel, dpi);
             if previewed
                 || prev.is_none_or(|old| {
                     old.geometry.3 != self.fullscreen || !same_rect(old.layout.address, r)
@@ -1428,6 +1595,57 @@ impl Frame {
         }
     }
 
+    pub(super) fn selected_tab_changed(&self, id: u64) -> bool {
+        self.host
+            .view
+            .borrow()
+            .as_ref()
+            .is_some_and(|view| view.window.active != id)
+    }
+
+    pub(super) fn update_restore_preview(
+        &self,
+        window: &Window,
+        bounds: RECT,
+        previews_enabled: bool,
+        start: bool,
+    ) {
+        self.host.restore_preview.update(
+            self.hwnd,
+            window,
+            bounds,
+            previews_enabled && !self.host.private && !self.fullscreen,
+            start,
+        );
+    }
+
+    pub(super) fn showing_restore_preview(&self, id: u64) -> bool {
+        self.host.restore_preview.showing(id)
+    }
+
+    pub(super) fn clear_restore_preview(&self, id: Option<u64>) -> bool {
+        self.host.restore_preview.clear(id)
+    }
+
+    pub(super) fn retire_missing_restore_preview(&self) -> bool {
+        self.host.restore_preview.retire_if_missing()
+    }
+
+    pub(super) fn keep_first_restore_source(&self, id: u64, url: &str, new_document: bool) -> bool {
+        self.host
+            .restore_preview
+            .keeps_first_source(id, url, new_document)
+    }
+
+    pub(super) fn watch_restored_navigation(
+        &self,
+        window: u64,
+        id: u64,
+        view: &engine::View,
+    ) -> bool {
+        self.host.restore_preview.watch(window, id, view)
+    }
+
     pub(super) fn refresh_system_appearance(&self) {
         if !self.host.refresh_theme.replace(false) {
             return;
@@ -1446,6 +1664,7 @@ impl Frame {
     unsafe fn apply_theme(&self, settings: &Settings) {
         let theme = ui::theme::Theme::from_settings(settings, self.host.private);
         theme.register(self.hwnd);
+        self.host.side_panel.refresh_theme();
         let dark = i32::from(theme.dark);
         DwmSetWindowAttribute(
             self.hwnd,
@@ -1513,7 +1732,10 @@ impl Frame {
 
     pub fn keyboard(&self, key: u16, shift: bool, repeated: bool) -> keyboard::Result {
         if key == VK_ESCAPE && self.host.press.get().is_some_and(|press| press.dragging) {
-            unsafe { cancel_tab_drag(self.hwnd, &self.host) };
+            unsafe { cancel_drag(self.hwnd, &self.host) };
+            return keyboard::Result::Handled;
+        }
+        if key == VK_ESCAPE && !self.fullscreen && self.clear_tab_selection() {
             return keyboard::Result::Handled;
         }
         let Some(view) = self.host.view.borrow().clone() else {
@@ -1803,14 +2025,17 @@ impl Frame {
 
 impl Drop for Frame {
     fn drop(&mut self) {
+        bookmark_folder::end_drag(self.hwnd);
         ui::theme::Theme::forget(self.hwnd);
         HOSTS.with(|hosts| hosts.borrow_mut().remove(&self.hwnd));
         unsafe {
             // Retire timers, drag state and borrowed pane handles before
             // releasing COM objects, which may dispatch nested messages.
             self.host.clock.shutdown();
+            self.host.load_progress.stop(self.hwnd);
             clear_tab_drop_marker(self.hwnd);
             self.host.preview.cancel(self.hwnd);
+            self.host.restore_preview.clear(None);
             self.host.dismiss_notice();
             self.host.strip.release();
             self.host.resize.shutdown(self.hwnd);
@@ -2233,6 +2458,9 @@ fn control_label(action: Action, view: &Snapshot) -> Option<&str> {
         Action::Stop => "Stop loading",
         Action::Home => "Home",
         Action::Bookmarks => "Bookmarks",
+        Action::BookmarkBarItem(index) => &view.bookmarks.buttons.get(index)?.title,
+        Action::BookmarkBarOverflow if view.bookmarks.buttons.is_empty() => "Manage bookmarks",
+        Action::BookmarkBarOverflow => "More bookmarks",
         Action::Import => "Import from Chrome or Edge",
         Action::Bookmark => "Bookmark this page",
         Action::Menu => "Astra menu",
@@ -2723,9 +2951,10 @@ unsafe fn clear_tab_drop_marker(hwnd: HWND) {
     }
 }
 
-unsafe fn cancel_tab_drag(hwnd: HWND, state: &Host) {
+unsafe fn cancel_drag(hwnd: HWND, state: &Host) {
     group_motion::cancel(hwnd, state);
     state.press.set(None);
+    state.bookmark_drag.clear(hwnd);
     clear_tab_drop_marker(hwnd);
     if GetCapture() == hwnd {
         ReleaseCapture();
@@ -3006,7 +3235,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK)
         && state.press.get().is_some_and(|press| press.dragging)
     {
-        cancel_tab_drag(hwnd, &state);
+        cancel_drag(hwnd, &state);
         return 0;
     }
     // Release the RefCell before calling any APIs that can dispatch messages.
@@ -3072,6 +3301,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         accessibility::focus_changed(hwnd, &view, None);
     }
     let resize = || state.resize.request(wid, false);
+    if (msg == WM_ENTERSIZEMOVE || (msg == WM_SIZE && wp == SIZE_MINIMIZED as usize))
+        && state.restore_preview.clear(None)
+    {
+        queue(Msg::RestorePreview(wid));
+    }
     if matches!(
         msg,
         WM_ACTIVATE
@@ -3107,10 +3341,29 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         // Require a fresh pointer move before a relocated maximize button can show Snap.
         caption::highlight(hwnd, &state, layout, 0);
     }
+    let presented_tabs = if interim.is_none()
+        && matches!(
+            msg,
+            WM_NCHITTEST
+                | WM_MOUSEMOVE
+                | WM_SETCURSOR
+                | WM_LBUTTONDOWN
+                | WM_LBUTTONDBLCLK
+                | WM_LBUTTONUP
+                | WM_CONTEXTMENU
+                | WM_MBUTTONDOWN
+                | WM_MBUTTONDBLCLK
+                | WM_MBUTTONUP
+        ) {
+        state.transitions.presented_tabs()
+    } else {
+        None
+    };
+    let pointer_layout = presented_tabs.as_ref().unwrap_or(layout);
     match msg {
         drop_links::CONFIRM => drop_links::confirm(hwnd, &state, wid),
         WM_NCHITTEST => {
-            return caption::hit(hwnd, layout, dpi, view.geometry.3, p) as LRESULT;
+            return caption::hit(hwnd, pointer_layout, dpi, view.geometry.3, p) as LRESULT;
         }
         WM_NCMOUSEMOVE => {
             hover(hwnd, &state, &view, None);
@@ -3132,6 +3385,16 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             caption::highlight(hwnd, &state, layout, 0);
             return caption::nonclient_pointer(hwnd, msg, wp, lp);
         }
+        WM_NCLBUTTONDBLCLK if wp as u32 == HTCAPTION => {
+            // Keep the empty strip draggable by handling only the double-click.
+            let mut at = p;
+            if ScreenToClient(hwnd, &mut at) != 0 && layout.empty_tab_strip_at(at.x, at.y) {
+                state.preview.cancel(hwnd);
+                queue(Msg::Act(wid, Action::NewTab));
+                return 0;
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
         WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if caption::button(wp as u32) && !view.geometry.3 => {
             caption::press(hwnd, &state, layout, wp as u32);
         }
@@ -3140,6 +3403,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             caption::release(hwnd, &state, layout, hit);
         }
         WM_TIMER if wp == preview::HOVER_TIMER => state.preview.show(hwnd, &state, &view),
+        WM_TIMER if wp == preview::WARM_TIMER => state.preview.prepare(hwnd, &state, &view),
+        WM_TIMER if wp == load_progress::TIMER => state.load_progress.tick(hwnd, layout, dpi),
         _ if msg == pacing::MESSAGE || (msg == WM_TIMER && wp == pacing::FALLBACK_TIMER) => {
             let advance = |source| match source {
                 transitions::TIMER => state.transitions.tick(hwnd, layout),
@@ -3167,6 +3432,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             return 0;
         }
         WM_TIMER if wp == drag_motion::PEEK_TIMER => state.drag_motion.peek_timer(hwnd, wid),
+        WM_TIMER if wp == bookmark_folder::TIMER => state.bookmark_flyouts.timer(hwnd, dpi),
         WM_TIMER if wp == resize::TIMER => {
             // Let the resize loop reuse its layout unless another callback holds it.
             drop(interim);
@@ -3208,7 +3474,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     state
                         .transitions
                         .tab_frame(&view, now)
-                        .map(|l| (Rc::new(l), view.window.clone()))
+                        .map(|l| (l, view.window.clone()))
                 })
             } else {
                 None
@@ -3216,6 +3482,12 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             let (paint_layout, window) = animation
                 .as_ref()
                 .map_or((layout, &view.window), |(l, w)| (l, w));
+            let selected_tabs = state.selected_tabs.borrow().clone();
+            let load_progress = state
+                .view
+                .borrow()
+                .as_deref()
+                .and_then(|published| state.load_progress.position(published));
             ui::paint(
                 hwnd,
                 paint_layout,
@@ -3223,6 +3495,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 window,
                 &view.settings,
                 &view.site_muted_tabs,
+                &selected_tabs,
                 hover,
                 |action| {
                     state.transitions.hover_level(
@@ -3248,9 +3521,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 TAB_DROP_MARKER
                     .with(Cell::get)
                     .filter(|m| m.destination == hwnd)
-                    .map(|m| m.rect),
+                    .map(|m| m.rect)
+                    .or_else(|| state.bookmark_drag.marker()),
                 state.drag_motion.offsets().as_ref(),
                 state.transitions.selection(now),
+                load_progress,
                 &state.address_paint,
                 &state.strip,
             );
@@ -3302,8 +3577,18 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             resize();
         }
         WM_MOVE => state.resize.request(wid, true),
+        WM_WINDOWPOSCHANGED if lp != 0 => {
+            let flags = (*(lp as *const WINDOWPOS)).flags;
+            if flags & SWP_HIDEWINDOW != 0 {
+                state.load_progress.stop(hwnd);
+            } else if flags & SWP_SHOWWINDOW != 0 {
+                state.load_progress.resume(hwnd, &view);
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
         WM_SIZE => {
             if wp == SIZE_MINIMIZED as usize {
+                state.load_progress.stop(hwnd);
                 resize();
                 state.strip.release();
                 // A minimize can interrupt a modal drag before WM_EXITSIZEMOVE.
@@ -3311,6 +3596,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 state.transitions.clear(hwnd, layout);
                 state.resize.end(hwnd, wid);
             } else {
+                state.load_progress.resume(hwnd, &view);
                 drop(interim);
                 state.resize.size(hwnd, state.edit, &view);
             }
@@ -3356,6 +3642,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 state.resize.request(wid, true);
             }
             state.transitions.invalidate_preferences(hwnd, layout);
+            state.load_progress.preferences_changed(hwnd, &view);
             // Theme and system color changes should keep the open suggestions and
             // their keyboard selection. A DWM change still needs a resize sync.
             if !state.refresh_theme.replace(true) {
@@ -3373,6 +3660,29 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_MOUSEMOVE => {
             caption::highlight(hwnd, &state, layout, 0);
             match state.press.get() {
+                Some(
+                    mut press @ Press {
+                        action: Action::BookmarkBarItem(_),
+                        start,
+                        ..
+                    },
+                ) if press.dragging
+                    || (p.x - start.x).abs() >= GetSystemMetricsForDpi(SM_CXDRAG, dpi)
+                    || (p.y - start.y).abs() >= GetSystemMetricsForDpi(SM_CYDRAG, dpi) =>
+                {
+                    if GetCapture() == hwnd && wp & 1 != 0 {
+                        if !press.dragging {
+                            press.dragging = true;
+                            state.press.set(Some(press));
+                            state.preview.cancel(hwnd);
+                            SetFocus(hwnd);
+                        }
+                        if GetCapture() == hwnd {
+                            hover(hwnd, &state, &view, None);
+                            state.bookmark_drag.feedback(hwnd, &view, layout, p);
+                        }
+                    }
+                }
                 Some(
                     mut press @ Press {
                         action: Action::ToggleGroup(_),
@@ -3396,6 +3706,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 Some(
                     mut press @ Press {
                         action: Action::Select(id),
+                        selection: None,
                         start,
                         ..
                     },
@@ -3427,7 +3738,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     }
                 }
                 _ => {
-                    hover(hwnd, &state, &view, layout.hit(p.x, p.y));
+                    hover(hwnd, &state, &view, pointer_layout.hit(p.x, p.y));
                 }
             }
         }
@@ -3439,7 +3750,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             let mut cursor = POINT::default();
             GetCursorPos(&mut cursor);
             ScreenToClient(hwnd, &mut cursor);
-            let icon = match layout.hit(cursor.x, cursor.y) {
+            let icon = match pointer_layout.hit(cursor.x, cursor.y) {
                 Some(Action::FocusAddress) => IDC_IBEAM,
                 Some(_) => IDC_HAND,
                 None => IDC_ARROW,
@@ -3448,18 +3759,41 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             return 1;
         }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
-            let clicked = layout.hit(p.x, p.y);
+            let clicked = pointer_layout.hit(p.x, p.y);
             if !matches!(clicked, Some(Action::FocusAddress | Action::Menu))
                 && GetFocus() == state.edit
             {
                 SetFocus(hwnd);
             }
             if let Some(action) = clicked {
+                if let Action::BookmarkBarItem(index) = action {
+                    state.bookmark_drag.press(&view, index);
+                }
+                let selection = match action {
+                    Action::Select(_) if in_tab_strip(layout, p) => {
+                        let ctrl = wp & MK_CONTROL as WPARAM != 0;
+                        let shift = wp & MK_SHIFT as WPARAM != 0;
+                        if shift {
+                            Some(TabSelectionGesture::Range { additive: ctrl })
+                        } else {
+                            ctrl.then_some(TabSelectionGesture::Toggle)
+                        }
+                    }
+                    _ => None,
+                };
                 state.press.set(Some(Press {
                     action,
                     start: p,
-                    grip: DragGrip::capture(layout, dpi, action, p),
+                    grip: DragGrip::capture(pointer_layout, dpi, action, p),
                     dragging: false,
+                    selection,
+                    close_bounds: match action {
+                        Action::Close(_) if presented_tabs.is_some() => pointer_layout
+                            .hits
+                            .iter()
+                            .find_map(|&(bounds, target)| (target == action).then_some(bounds)),
+                        _ => None,
+                    },
                 }));
                 SetCapture(hwnd);
             }
@@ -3472,6 +3806,23 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             let Some(press) = state.press.take() else {
                 return 0;
             };
+            if let Action::BookmarkBarItem(index) = press.action {
+                if GetCapture() == hwnd {
+                    if press.dragging {
+                        state.bookmark_drag.release(hwnd, &view, layout, wid, p);
+                        SetCursor(LoadCursorW(null_mut(), IDC_ARROW));
+                    } else if layout.hit(p.x, p.y) == Some(press.action)
+                        && state.bookmark_drag.same_item(&view, index)
+                    {
+                        queue(Msg::Act(wid, press.action));
+                    }
+                }
+                state.bookmark_drag.clear(hwnd);
+                if GetCapture() == hwnd {
+                    ReleaseCapture();
+                }
+                return 0;
+            }
             state.group_motion.commit_snap();
             let live = state.group_motion.flying();
             if press.dragging
@@ -3504,13 +3855,25 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     }
                     drop_tab(hwnd, &state, &view, press, p, intent, label);
                 }
-            } else if layout.hit(p.x, p.y) == Some(press.action) {
-                queue(Msg::Act(wid, press.action));
+            } else if pointer_layout.hit(p.x, p.y) == Some(press.action)
+                || matches!(press.action, Action::Close(id) if layout.has_strip_tab(id))
+                    && press
+                        .close_bounds
+                        .is_some_and(|bounds| PtInRect(&bounds, p) != 0)
+            {
+                if let (Action::Select(tab), Some(gesture)) = (press.action, press.selection) {
+                    if in_tab_strip(layout, p) {
+                        queue(Msg::SelectTabs(wid, tab, gesture));
+                    }
+                } else {
+                    queue(Msg::Act(wid, press.action));
+                }
             }
         }
         WM_CAPTURECHANGED | WM_CANCELMODE => {
             group_motion::cancel(hwnd, &state);
             state.press.set(None);
+            state.bookmark_drag.clear(hwnd);
             state.middle_press.set(None);
             clear_tab_drop_marker(hwnd);
             caption::cancel(hwnd, &state, layout);
@@ -3528,14 +3891,18 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 {
                     return DefWindowProcW(hwnd, msg, wp, lp);
                 }
-                match layout.hit(at.x, at.y) {
+                if PtInRect(&pointer_layout.bookmark_bar, at) != 0 {
+                    queue(Msg::At(wid, Action::BookmarkBarMenu, at.x, at.y));
+                    return 0;
+                }
+                match pointer_layout.hit(at.x, at.y) {
                     Some(Action::Back) => queue(Msg::NavigationHistory(wid, true)),
                     Some(Action::Forward) => queue(Msg::NavigationHistory(wid, false)),
                     Some(Action::ToggleGroup(id)) => {
                         queue(Msg::At(wid, Action::EditGroup(id), at.x, at.y));
                     }
                     _ => {
-                        if let Some(id) = tab_at(layout, at) {
+                        if let Some(id) = tab_at(pointer_layout, at) {
                             queue(Msg::At(wid, Action::TabMenu(id), at.x, at.y));
                         } else {
                             return DefWindowProcW(hwnd, msg, wp, lp);
@@ -3546,7 +3913,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         WM_MBUTTONDOWN | WM_MBUTTONDBLCLK => {
             if GetCapture().is_null() {
-                if let Some(action) = middle_action(layout, p) {
+                if let Some(action) = middle_action(pointer_layout, p) {
                     // Only a press that begins on an eligible chrome target owns its release.
                     SetCapture(hwnd);
                     if GetCapture() == hwnd {
@@ -3558,7 +3925,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_MBUTTONUP => {
             if let Some(action) = state.middle_press.take() {
                 if GetCapture() == hwnd {
-                    let matches_press = middle_action(layout, p) == Some(action);
+                    let matches_press = middle_action(pointer_layout, p) == Some(action);
                     ReleaseCapture();
                     if matches_press {
                         queue(Msg::Act(wid, action));

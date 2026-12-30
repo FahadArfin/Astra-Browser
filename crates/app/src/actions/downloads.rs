@@ -11,12 +11,27 @@ const TITLE: &str = "Downloads";
 const MAX_CHOICES: usize = 64;
 
 impl App {
-    pub(super) fn open_downloads(
+    pub(crate) fn open_downloads(
         &mut self,
         wid: u64,
         hwnd: HWND,
         selected: u64,
     ) -> Result<(), String> {
+        if !self.profile.private {
+            let files = downloads::recent_files();
+            if !files.is_empty() {
+                let outcome = crate::frame::with_action_flyout(hwnd, Action::Downloads, || {
+                    surface::show(hwnd, false, false, false, &files)
+                })?;
+                match outcome {
+                    surface::Outcome::Closed => return Ok(()),
+                    surface::Outcome::Settings => {
+                        return self.open_settings(wid, settings::StartAt::Downloads);
+                    }
+                    surface::Outcome::Review => {}
+                }
+            }
+        }
         if crate::frame::with_action_flyout(hwnd, Action::Downloads, || {
             recovery::show(self, wid, hwnd)
         })? {
@@ -266,12 +281,14 @@ impl App {
                 self.profile.private,
                 window.tabs.iter().any(|tab| downloads::active(tab.id)),
                 panel_view.is_some(),
+                &[],
             )
         };
-        if anchored {
+        let outcome = if anchored {
             crate::frame::with_action_flyout(hwnd, Action::Downloads, show)
         } else {
             show()
-        }
+        }?;
+        Ok(matches!(outcome, surface::Outcome::Settings))
     }
 }

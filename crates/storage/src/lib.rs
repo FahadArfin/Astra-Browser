@@ -3,7 +3,7 @@ mod privacy;
 mod rows;
 
 use database::{Database, Published};
-pub use database::{DownloadSource, MAX_DOWNLOAD_SOURCES};
+pub use database::{DownloadSource, ReadingItem, MAX_DOWNLOAD_SOURCES};
 use model::State;
 use rows::Snapshot;
 use std::fs::{self, OpenOptions};
@@ -24,6 +24,10 @@ enum Command {
     ReadDownloadSources(Reply<Vec<DownloadSource>>),
     SaveDownloadSources(Vec<DownloadSource>, Reply<()>),
     ClearDownloadSources(Reply<()>),
+    ReadReadingList(Reply<Vec<ReadingItem>>),
+    SaveReadingItem(String, String, Reply<bool>),
+    MarkReadingItem(String, bool, Reply<()>),
+    RemoveReadingItem(String, Reply<()>),
     Close(Reply<()>),
 }
 
@@ -168,6 +172,23 @@ impl Store {
         self.request(Command::ClearDownloadSources)
     }
 
+    pub fn reading_list(&self) -> Result<Vec<ReadingItem>, String> {
+        self.request(Command::ReadReadingList)
+    }
+
+    /// Adds an unread page. Returns false if the address is already saved.
+    pub fn save_reading_item(&self, url: &str, title: &str) -> Result<bool, String> {
+        self.request(|reply| Command::SaveReadingItem(url.to_owned(), title.to_owned(), reply))
+    }
+
+    pub fn mark_reading_item(&self, url: &str, read: bool) -> Result<(), String> {
+        self.request(|reply| Command::MarkReadingItem(url.to_owned(), read, reply))
+    }
+
+    pub fn remove_reading_item(&self, url: &str) -> Result<(), String> {
+        self.request(|reply| Command::RemoveReadingItem(url.to_owned(), reply))
+    }
+
     /// Drains saves, marks a clean exit, and releases the profile lock on success.
     /// A failed close leaves the worker available to retry outstanding writes.
     pub fn close(&self) -> Result<(), String> {
@@ -283,6 +304,18 @@ fn run(mut database: Database, receiver: mpsc::Receiver<Command>, errors: &Mutex
             }
             Command::ClearDownloadSources(reply) => {
                 let _ = reply.send(database.clear_download_sources());
+            }
+            Command::ReadReadingList(reply) => {
+                let _ = reply.send(database.reading_list());
+            }
+            Command::SaveReadingItem(url, title, reply) => {
+                let _ = reply.send(database.save_reading_item(&url, &title));
+            }
+            Command::MarkReadingItem(url, read, reply) => {
+                let _ = reply.send(database.mark_reading_item(&url, read));
+            }
+            Command::RemoveReadingItem(url, reply) => {
+                let _ = reply.send(database.remove_reading_item(&url));
             }
             Command::Close(reply) => {
                 let outcome = commit(&mut database, &mut pending)

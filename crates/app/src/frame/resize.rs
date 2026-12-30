@@ -282,7 +282,10 @@ impl Resize {
     // Native new-tab pages do, as do the hit targets in a vertical tab strip.
     // Only mutate an unshared preview, never the published frame snapshot.
     fn stretch_web_panes(&self, view: &Snapshot, height: i32) -> Option<Rc<ui::Layout>> {
-        if view.settings.vertical || view.window.active_tab().is_none_or(|t| t.url.is_empty()) {
+        if view.side_panel
+            || view.settings.vertical
+            || view.window.active_tab().is_none_or(|t| t.url.is_empty())
+        {
             return None;
         }
         let mut preview = self.layout.borrow_mut();
@@ -386,14 +389,18 @@ impl Resize {
             client.top = previous_geometry.1;
             layout
         } else {
-            let layout = Rc::new(ui::layout_with_privacy(
+            let layout = Rc::new(ui::layout_with_tools(
                 client.right,
                 client.bottom,
                 dpi,
                 &view.window,
                 &view.settings,
                 view.geometry.3,
-                view.private,
+                ui::LayoutTools {
+                    private: view.private,
+                    bookmarks: Rc::clone(&view.bookmarks.buttons),
+                    side_panel: view.side_panel,
+                },
             ));
             let previous = self.layout.replace(Some((layout.clone(), dpi)));
             let old = previous.as_ref().map_or(&view.layout, |(layout, _)| layout);
@@ -419,6 +426,9 @@ impl Resize {
         // borrow or RefCell guard may cross a reentrant window callback.
         let mut resized_pixels = 0_u64;
         let (first, second) = child_bounds(hwnd, &layout, dpi, view.geometry.3);
+        if let Some(state) = host(hwnd) {
+            state.side_panel.place(hwnd, layout.side_panel, dpi);
+        }
         if let Some(child) = host(hwnd)
             .map(|state| state.content_panel.get())
             .filter(|child| !child.is_null() && GetParent(*child) == hwnd)

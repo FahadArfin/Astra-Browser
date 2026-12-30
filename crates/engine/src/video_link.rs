@@ -9,6 +9,10 @@ use windows::core::{w, Interface, Result, BOOL, PCWSTR, PWSTR};
 
 pub enum Command {
     CopyClean(String),
+    CopyHighlight(String),
+    SearchSelection(String),
+    CopyImageUrl(String),
+    ReverseImageSearch(String),
     OpenClassicReddit(String),
     OpenVideo(String),
     EstimatedDislikes(youtube::VideoId),
@@ -69,8 +73,7 @@ pub fn register(
             placement: current.link_menu_placement.get(),
         };
         if stamp.is_current() {
-            let _ =
-                append_link_commands(&core, &args, stamp, allow_video, classic_reddit, &callback);
+            let _ = append_commands(&core, &args, stamp, allow_video, classic_reddit, &callback);
         }
         Ok(())
     }));
@@ -79,7 +82,7 @@ pub fn register(
     let _ = unsafe { core.add_ContextMenuRequested(&handler, &mut token) };
 }
 
-fn append_link_commands(
+fn append_commands(
     core: &ICoreWebView2,
     args: &ICoreWebView2ContextMenuRequestedEventArgs,
     stamp: MenuStamp,
@@ -95,18 +98,22 @@ fn append_link_commands(
             return Ok(());
         }
         let target = args.ContextMenuTarget()?;
-        let mut has_link = BOOL::default();
-        target.HasLinkUri(&mut has_link)?;
-        if !has_link.as_bool() {
-            return Ok(());
-        }
-        let mut raw = PWSTR::null();
-        let link = target.LinkUri(&mut raw);
-        let uri = take_pwstr(raw);
-        link?;
-        // Signed and sensitive URLs retain WebView2's ordinary copy command.
-        let clean = navigation::clean(&uri);
-        if clean.is_empty() {
+        let link = (read_flag(|value| target.HasLinkUri(value)) == Some(true))
+            .then(|| read_text(|value| target.LinkUri(value)))
+            .flatten();
+        let selection = (read_flag(|value| target.HasSelection(value)) == Some(true)
+            && read_flag(|value| target.IsEditable(value)) == Some(false))
+        .then(|| read_text(|value| target.SelectionText(value)))
+        .flatten()
+        .filter(|text| !text.trim().is_empty());
+        let mut kind = COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND::default();
+        let image = (target.Kind(&mut kind).is_ok()
+            && kind == COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_IMAGE
+            && read_flag(|value| target.HasSourceUri(value)) == Some(true))
+        .then(|| read_text(|value| target.SourceUri(value)))
+        .flatten()
+        .filter(|source| navigation::web_url(source).is_some());
+        if link.is_none() && selection.is_none() && image.is_none() {
             return Ok(());
         }
 
@@ -116,92 +123,153 @@ fn append_link_commands(
             .Environment()?
             .cast::<ICoreWebView2Environment9>()?;
 
-        let index = after_copy_link(&menu)?;
-        if let Some(video) = youtube::video_id(&uri) {
-            let _ = insert_command(
+        let insert = |index, label, action| {
+            insert_command(&menu, &env, index, label, action, stamp.clone(), callback)
+        };
+        if let Some(uri) = link.as_deref() {
+            let _ = append_link_commands(&menu, uri, allow_video, classic_reddit, &insert);
+        }
+        if let Some(selection) = selection {
+            let (index, _) = after_native_item(&menu, &["copy"], &[])?;
+            let (_, has_highlight) = after_native_item(
                 &menu,
-                &env,
+                &["copyLinkToHighlight", "copyLinkToHighlightedText"],
+                &["Copy link to highlight", "Copy link to highlighted text"],
+            )?;
+            if !has_highlight
+                && read_flag(|value| target.IsRequestedForMainFrame(value)) == Some(true)
+            {
+                if let Some(url) = read_text(|value| target.PageUri(value))
+                    .and_then(|page| navigation::text_fragment(&page, &selection))
+                {
+                    let _ = insert(
+                        index,
+                        w!("Copy link to highlighted text"),
+                        Command::CopyHighlight(url),
+                    );
+                }
+            }
+            let _ = insert(
                 index,
-                w!("Estimated YouTube dislikes…"),
-                Command::EstimatedDislikes(video),
-                stamp.clone(),
-                callback,
+                w!("Search selected text"),
+                Command::SearchSelection(selection),
             );
         }
-        if let Some(website) = allow_video.then(|| player::focused_website(&uri)).flatten() {
-            let _ = insert_command(
+        if let Some(uri) = image {
+            let (index, has_copy_image_url) = after_native_item(
                 &menu,
-                &env,
-                index,
-                w!("Open video in WebRust2…"),
-                Command::OpenVideo(website),
-                stamp.clone(),
-                callback,
-            );
+                &["copyImageLink", "copyImageAddress", "copyImageUrl"],
+                &["Copy image link", "Copy image address", "Copy image URL"],
+            )?;
+            let index = if has_copy_image_url {
+                index
+            } else {
+                after_native_item(&menu, &["copyImage"], &[])?.0
+            };
+            if crate::image_search::is_public_image_url(&uri) {
+                let _ = insert(
+                    index,
+                    w!("Search image with TinEye…"),
+                    Command::ReverseImageSearch(uri.clone()),
+                );
+            }
+            if !has_copy_image_url {
+                let _ = insert(index, w!("Copy image URL"), Command::CopyImageUrl(uri));
+            }
         }
-        if let Some(url) = classic_reddit(&uri) {
-            let _ = insert_command(
-                &menu,
-                &env,
-                index,
-                w!("Open link in Old Reddit"),
-                Command::OpenClassicReddit(url),
-                stamp.clone(),
-                callback,
-            );
-        }
-        insert_command(
-            &menu,
-            &env,
-            index,
-            w!("Copy clean link"),
-            Command::CopyClean(clean),
-            stamp,
-            callback,
-        )
+        Ok(())
     }
 }
 
-unsafe fn after_copy_link(menu: &ICoreWebView2ContextMenuItemCollection) -> Result<u32> {
+fn read_flag(read: impl FnOnce(&mut BOOL) -> Result<()>) -> Option<bool> {
+    let mut raw = BOOL::default();
+    read(&mut raw).ok()?;
+    Some(raw.as_bool())
+}
+
+fn read_text(read: impl FnOnce(&mut PWSTR) -> Result<()>) -> Option<String> {
+    let mut raw = PWSTR::null();
+    let result = read(&mut raw);
+    let text = take_pwstr(raw);
+    result.ok().map(|()| text)
+}
+
+fn append_link_commands(
+    menu: &ICoreWebView2ContextMenuItemCollection,
+    uri: &str,
+    allow_video: bool,
+    classic_reddit: fn(&str) -> Option<String>,
+    insert: &impl Fn(u32, PCWSTR, Command) -> Result<()>,
+) -> Result<()> {
+    // Signed and sensitive URLs retain WebView2's ordinary copy command.
+    let clean = navigation::clean(uri);
+    if clean.is_empty() {
+        return Ok(());
+    }
+    let (index, _) = unsafe {
+        after_native_item(
+            menu,
+            &[
+                "copyLink",
+                "copyLinkAddress",
+                "copyLinkLocation",
+                "copyLinkToClipboard",
+                "copyLinkUrl",
+            ],
+            &["Copy link", "Copy link address"],
+        )?
+    };
+    if let Some(video) = youtube::video_id(uri) {
+        let _ = insert(
+            index,
+            w!("Estimated YouTube dislikes…"),
+            Command::EstimatedDislikes(video),
+        );
+    }
+    if let Some(website) = allow_video.then(|| player::focused_website(uri)).flatten() {
+        let _ = insert(
+            index,
+            w!("Open video in WebRust2…"),
+            Command::OpenVideo(website),
+        );
+    }
+    if let Some(url) = classic_reddit(uri) {
+        let _ = insert(
+            index,
+            w!("Open link in Old Reddit"),
+            Command::OpenClassicReddit(url),
+        );
+    }
+    insert(index, w!("Copy clean link"), Command::CopyClean(clean))
+}
+
+unsafe fn after_native_item(
+    menu: &ICoreWebView2ContextMenuItemCollection,
+    names: &[&str],
+    labels: &[&str],
+) -> Result<(u32, bool)> {
     let mut count = 0;
     menu.Count(&mut count)?;
     for index in 0..count {
         let Ok(item) = menu.GetValueAtIndex(index) else {
             continue;
         };
-        let mut raw = PWSTR::null();
-        let status = item.Name(&mut raw);
-        let name = take_pwstr(raw);
-        // Item names are invariant. Some Evergreen builds use a different
-        // name for Copy link. The native label can still identify it on
-        // English desktops. It is only a position hint, never an action ID.
-        if status.is_ok()
-            && matches!(
-                name.as_str(),
-                "copyLink"
-                    | "copyLinkAddress"
-                    | "copyLinkLocation"
-                    | "copyLinkToClipboard"
-                    | "copyLinkUrl"
-            )
-        {
-            return Ok(index + 1);
+        let Some(name) = read_text(|value| item.Name(value)) else {
+            continue;
+        };
+        if names.contains(&name.as_str()) {
+            return Ok((index + 1, true));
         }
-        if status.is_ok() && !matches!(name.as_str(), "extension" | "custom") {
-            let mut raw = PWSTR::null();
-            let status = item.Label(&mut raw);
-            let label = take_pwstr(raw);
-            if status.is_ok()
-                && matches!(
-                    label.replace('&', "").trim(),
-                    "Copy link" | "Copy link address"
-                )
-            {
-                return Ok(index + 1);
-            }
+        // Names are invariant. A native English label covers runtime variants.
+        if !labels.is_empty()
+            && !matches!(name.as_str(), "extension" | "custom")
+            && read_text(|value| item.Label(value))
+                .is_some_and(|label| labels.contains(&label.replace('&', "").trim()))
+        {
+            return Ok((index + 1, true));
         }
     }
-    Ok(count)
+    Ok((count, false))
 }
 
 fn insert_command(

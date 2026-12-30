@@ -31,7 +31,9 @@ pub(super) enum Operation {
     Tab(u64),
     Neighbors(u64, bool),
     Duplicates(Vec<u64>),
+    Selected(Vec<u64>),
     Group(u64),
+    SaveGroupAndClose(u64),
     Window,
     Exit,
     RestartForUpdate,
@@ -47,7 +49,7 @@ impl Operation {
         match self {
             Self::Exit | Self::RestartForUpdate => true,
             Self::Window => window.id == wid,
-            Self::Tab(_) | Self::Group(_) => {
+            Self::Tab(_) | Self::Group(_) | Self::SaveGroupAndClose(_) | Self::Selected(_) => {
                 window.id == wid && count > 0 && window.tabs.len() == count
             }
             _ => false,
@@ -224,7 +226,12 @@ impl App {
                     add(id);
                 }
             }
-            Operation::Group(gid) => {
+            Operation::Selected(ids) => {
+                for id in s.visible_selection(wid, ids) {
+                    add(id);
+                }
+            }
+            Operation::Group(gid) | Operation::SaveGroupAndClose(gid) => {
                 if let Some(window) = s.window(wid) {
                     for id in window.group_tabs(*gid).map(|tab| tab.id) {
                         add(id);
@@ -500,16 +507,35 @@ impl App {
             }
             Operation::Tab(_)
             | Operation::Group(_)
+            | Operation::SaveGroupAndClose(_)
             | Operation::Neighbors(..)
-            | Operation::Duplicates(_) => {
+            | Operation::Duplicates(_)
+            | Operation::Selected(_) => {
                 let previous = if closes_app {
                     self.apply_exit_scrolls(&p);
                     Some(self.state.session.clone())
                 } else {
                     None
                 };
-                if let Operation::Group(group) = p.op {
+                if let Operation::Group(group) | Operation::SaveGroupAndClose(group) = p.op {
+                    if matches!(p.op, Operation::SaveGroupAndClose(_)) {
+                        if self.profile.private {
+                            return Ok(());
+                        }
+                        if !self.state.session.save_group(wid, group) {
+                            tab_commands::saved_group_unavailable(hwnd);
+                            return Ok(());
+                        }
+                    }
                     self.state.session.close_group(wid, group);
+                } else if matches!(p.op, Operation::Selected(_)) {
+                    if let Some(w) = self.state.session.window_mut(wid) {
+                        if affected.len() == w.tabs.len() {
+                            let bounds = self.frames.get(&wid).and_then(|frame| frame.bounds());
+                            w.bounds = bounds.or(w.bounds);
+                        }
+                    }
+                    self.state.session.close_tabs(wid, &affected);
                 } else {
                     for &id in affected.iter().rev() {
                         if self.state.session.window_for_tab(id) == Some(wid) {
@@ -539,6 +565,7 @@ impl App {
                     self.creating.clear();
                     self.eager.clear();
                     self.state = next;
+                    self.refresh_bookmark_bar();
                 }
             }
         }

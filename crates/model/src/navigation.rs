@@ -1,12 +1,15 @@
-//! Omnibox, web navigation and persisted URL policy. Only explicit omnibox
-//! input may become a search. Never resolve an imported or restored URL.
+//! Omnibox, web navigation and persisted URL policy. Search requires explicit
+//! user input. Never resolve an imported or restored URL.
 
 use crate::{State, Tab};
 use std::borrow::Cow;
+use std::fmt::Write;
 use url::Url;
 
 pub mod credentials;
 pub use credentials::storable_url;
+mod public_host;
+pub use public_host::is_public_host;
 
 const PROVIDERS: &[(&str, &str)] = &[
     ("Google", "https://www.google.com/search"),
@@ -22,6 +25,24 @@ fn provider(name: &str) -> (&'static str, &'static str) {
         .copied()
         .find(|(key, _)| name.trim().eq_ignore_ascii_case(key))
         .unwrap_or(PROVIDERS[0])
+}
+
+fn search_url(text: &str, search: &str) -> Url {
+    let mut url = Url::parse(provider(search).1).expect("constant search URL");
+    url.query_pairs_mut().append_pair("q", text);
+    url
+}
+
+/// Search text explicitly selected from a page, even if it resembles a URL.
+pub fn search_selection(text: &str, search: &str) -> Result<String, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err("Select text to search for.".into());
+    }
+    if credentials::sensitive_title(text) {
+        return Err("Remove credentials before searching.".into());
+    }
+    Ok(search_url(text, search).into())
 }
 
 fn unsafe_char(c: char) -> bool {
@@ -76,6 +97,17 @@ pub fn origin(url: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Installed site windows start at a trustworthy origin without retaining a page URL.
+pub fn site_app_origin(raw: &str) -> Option<String> {
+    let url = web_url(raw)?;
+    let loopback = match url.host()? {
+        url::Host::Domain(host) => host == "localhost",
+        url::Host::Ipv4(host) => host.is_loopback(),
+        url::Host::Ipv6(host) => host.is_loopback(),
+    };
+    (url.scheme() == "https" || loopback).then(|| url.origin().ascii_serialization())
+}
+
 enum Destination {
     Address(Url),
     Search(Url),
@@ -96,11 +128,7 @@ fn destination(input: &str, search: &str) -> Result<Destination, String> {
             return address(text);
         }
     }
-    let query = || {
-        let mut url = Url::parse(provider(search).1).expect("constant search URL");
-        url.query_pairs_mut().append_pair("q", text);
-        Ok(Destination::Search(url))
-    };
+    let query = || Ok(Destination::Search(search_url(text, search)));
     if let Some(rest) = text.strip_prefix("//") {
         return address(&format!("https://{rest}"));
     }
@@ -252,6 +280,54 @@ pub fn clean(url: &str) -> String {
         parsed.set_query(query.as_deref());
     }
     parsed.into()
+}
+
+/// Link to the selected text while preserving the page's ordinary anchor.
+pub fn text_fragment(url: &str, selection: &str) -> Option<String> {
+    let mut url = storable_url(url)?;
+    let selection = selection.trim();
+    let mut lines = selection.split(['\r', '\n', '\u{2028}', '\u{2029}']);
+    let start = lines.next()?;
+    let end = lines.next_back();
+    let anchor = url.fragment().unwrap_or_default();
+    let anchor = anchor
+        .split_once(":~:")
+        .map_or(anchor, |(anchor, _)| anchor);
+    let mut fragment = format!("{anchor}:~:text=");
+    append_fragment_text(&mut fragment, start)?;
+    // Each term must match within a single block. A range can span blocks.
+    if let Some(end) = end {
+        fragment.push(',');
+        append_fragment_text(&mut fragment, end)?;
+    }
+    url.set_fragment(Some(&fragment));
+    Some(url.into())
+}
+
+fn append_fragment_text(fragment: &mut String, text: &str) -> Option<()> {
+    let text = text.trim();
+    if text.is_empty()
+        || text.len() > 1024
+        || text
+            .chars()
+            .any(|ch| ch.is_control() && !ch.is_whitespace())
+    {
+        return None;
+    }
+    for (index, word) in text.split_whitespace().enumerate() {
+        if index != 0 {
+            fragment.push_str("%20");
+        }
+        for byte in word.bytes() {
+            // A literal dash, comma or ampersand can alter directive syntax.
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'~') {
+                fragment.push(char::from(byte));
+            } else {
+                write!(fragment, "%{byte:02X}").expect("writing to a String succeeds");
+            }
+        }
+    }
+    Some(())
 }
 
 const MAX_LABEL_CHARS: usize = 512;
@@ -569,6 +645,25 @@ fn sanitize_tab(tab: &mut Tab) -> bool {
     tab.url.is_empty() || canonicalize(&mut tab.url)
 }
 
+pub(crate) fn sanitize_saved_group(group: &mut crate::SavedGroup) -> bool {
+    sanitize_label(&mut group.name);
+    sanitize_label(&mut group.color);
+    let (mut read, mut kept, mut active) = (0, 0, 0);
+    group.tabs.retain_mut(|tab| {
+        let valid = sanitize_tab(tab);
+        if valid {
+            if read == group.active {
+                active = kept;
+            }
+            kept += 1;
+        }
+        read += 1;
+        valid
+    });
+    group.active = active;
+    group.source_group != 0 && !group.tabs.is_empty()
+}
+
 /// Validate all restore paths, including stacks that are only read on undo.
 pub fn sanitize(state: &mut State) {
     let settings = &mut state.settings;
@@ -633,6 +728,7 @@ pub fn sanitize(state: &mut State) {
     }
     session.closed_windows.retain(|w| !w.tabs.is_empty());
     session.closed.retain_mut(sanitize_tab);
+    session.saved_groups.retain_mut(sanitize_saved_group);
     session.normalize();
 }
 
@@ -840,6 +936,48 @@ mod tests {
             assert_eq!(value, text);
             assert!(parsed.fragment().is_none());
         }
+    }
+
+    #[test]
+    fn selection_search_treats_web_addresses_and_multiline_selections_as_queries() {
+        for selection in ["https://example.org/page?a=b&x=y#part", "café + tea\n你好"] {
+            let parsed = Url::parse(&search_selection(selection, "Brave").unwrap()).unwrap();
+            assert_eq!(parsed.host_str(), Some("search.brave.com"));
+            assert_eq!(parsed.query_pairs().count(), 1);
+            let (key, value) = parsed.query_pairs().next().unwrap();
+            assert_eq!(key, "q");
+            assert_eq!(value, selection);
+            assert!(parsed.fragment().is_none());
+        }
+        assert!(search_selection(" \n ", "Brave").is_err());
+        assert!(search_selection("https://user:secret@example.org", "Brave").is_err());
+    }
+
+    #[test]
+    fn highlighted_text_links_preserve_page_identity_and_escape_directive_syntax() {
+        assert_eq!(
+            text_fragment(
+                "https://example.org/page?mode=a%2Fb#intro:~:text=old",
+                "  café-tea, \tA&B #50%  ",
+            )
+            .as_deref(),
+            Some("https://example.org/page?mode=a%2Fb#intro:~:text=caf%C3%A9%2Dtea%2C%20A%26B%20%2350%25")
+        );
+        assert_eq!(
+            text_fragment(
+                "https://example.org/",
+                "A first block\r\n\r\nThe last block"
+            )
+            .as_deref(),
+            Some("https://example.org/#:~:text=A%20first%20block,The%20last%20block")
+        );
+    }
+
+    #[test]
+    fn highlighted_text_links_require_shareable_pages_and_nonempty_text() {
+        assert!(text_fragment("https://example.org/", " \r\n ").is_none());
+        assert!(text_fragment("https://example.org/?token=secret", "quote").is_none());
+        assert!(text_fragment("file:///example.html", "quote").is_none());
     }
 
     #[test]

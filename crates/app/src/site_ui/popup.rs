@@ -48,9 +48,11 @@ pub(super) enum SiteAction {
     Back,
     Connection,
     Permissions,
+    Settings,
     CookiesAndData,
     Certificate,
     More,
+    History,
     Cookies,
     Storage,
     Address,
@@ -67,9 +69,11 @@ impl SiteAction {
             Self::Back => ("Back", 0xe72b),
             Self::Connection => ("Connection details", 0xe946),
             Self::Permissions => ("Site permissions", 0xe713),
+            Self::Settings => ("Site settings", 0xe713),
             Self::CookiesAndData => ("Cookies and site data", 0xe8b7),
             Self::Certificate => ("View server certificate", 0xe7c3),
             Self::More => ("More", 0xe712),
+            Self::History => ("Site history", 0xe81c),
             Self::Cookies => ("Review cookies", 0xe8a5),
             Self::Storage => ("Site storage", 0xe8b7),
             Self::Address => ("Site address", 0xe71b),
@@ -83,43 +87,58 @@ impl SiteAction {
     }
 }
 
+pub(super) struct AvailableActions {
+    pub certificate_error: bool,
+    pub compatibility_mode: Option<bool>,
+    pub settings: bool,
+    pub history: bool,
+}
+
 pub(super) fn show(
     owner: HWND,
     anchor: RECT,
     page: Page,
     origin: &str,
     address: Option<&url::Url>,
-    has_certificate_error: bool,
-    compatibility_mode: Option<bool>,
+    available: AvailableActions,
 ) -> Option<SiteAction> {
     use SiteAction::*;
 
     let (status, https) = match address.map(url::Url::scheme) {
         Some("https") => ("HTTPS address · Security details unverified", true),
         Some("http") => ("HTTP · Connection is unencrypted", false),
-        _ if has_certificate_error => ("A certificate request was blocked in this tab.", false),
+        _ if available.certificate_error => {
+            ("A certificate request was blocked in this tab.", false)
+        }
         _ => ("No HTTP or HTTPS site connection", false),
     };
     let (title, mut actions) = match page {
         Page::Overview if address.is_none() => ("Site information", Vec::new()),
         Page::Overview => {
-            let mut actions = vec![Connection, Permissions, CookiesAndData];
+            let mut actions = vec![Connection, Permissions];
+            if available.settings {
+                actions.push(Settings);
+            }
+            actions.push(CookiesAndData);
             if https {
                 actions.push(Certificate);
             }
-            if let Some(enabled) = compatibility_mode {
+            if let Some(enabled) = available.compatibility_mode {
                 actions.push(CompatibilityMode(enabled));
             }
             actions.push(More);
             ("Site information", actions)
         }
         Page::CookiesAndData => ("Cookies and site data", vec![Back, Cookies, Storage]),
-        Page::More => (
-            "More site information",
-            vec![Back, Address, Passkeys, Credentials, SmartScreen],
-        ),
+        Page::More => {
+            let mut actions = vec![Back, Address, Passkeys, Credentials, SmartScreen];
+            if available.history {
+                actions.insert(1, History);
+            }
+            ("More site information", actions)
+        }
     };
-    if has_certificate_error && (address.is_none() || matches!(page, Page::More)) {
+    if available.certificate_error && (address.is_none() || matches!(page, Page::More)) {
         actions.push(CertificateError);
     }
 

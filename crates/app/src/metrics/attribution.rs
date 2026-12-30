@@ -3,7 +3,7 @@
 use super::{processes, Process, Row};
 use std::{
     cell::Cell,
-    collections::{hash_map::Entry, BTreeMap, HashMap},
+    collections::{hash_map::Entry, BTreeMap, HashMap, HashSet},
     num::NonZeroU32,
     rc::Rc,
     time::{Duration, Instant},
@@ -100,6 +100,7 @@ impl PreviewReading {
 pub(crate) fn preview_memory(
     env: &ICoreWebView2Environment,
     frame: u32,
+    notify: impl FnOnce() + 'static,
 ) -> Option<Rc<PreviewReading>> {
     let runtime = env.cast::<ICoreWebView2Environment13>().ok()?;
     let before: HashMap<_, _> = processes(Some(env))
@@ -123,23 +124,23 @@ pub(crate) fn preview_memory(
                     if at.elapsed() > Duration::from_secs(4) {
                         return None;
                     }
-                    let mut summary = summarize(collect(status.ok().and(infos)?, false)?, false)?;
-                    let usage = summary.remove(&frame)?;
-                    let after = usage
-                        .pids
-                        .iter()
-                        .filter_map(|&pid| {
+                    let (pids, shared) =
+                        preview_renderers(collect(status.ok().and(infos)?, false)?, frame)?;
+                    let bytes = working_set(
+                        pids,
+                        shared,
+                        |pid| reading.before.get(&pid).copied(),
+                        |pid| {
                             let process = Process::open(pid)?;
                             let start = process.times()?.start;
-                            let bytes = process
-                                .counters()
+                            let bytes = (!shared)
+                                .then(|| process.counters())
+                                .flatten()
                                 .map(|sample| sample.WorkingSetSize as u64);
-                            Some((pid, Counter { start, bytes }))
-                        })
-                        .collect::<Counters>();
-                    let bytes =
-                        working_set(&usage, |pid| reading.before.get(&pid).copied(), &after)?;
-                    Some(if usage.shared {
+                            Some(Counter { start, bytes })
+                        },
+                    )?;
+                    Some(if shared {
                         PreviewMemory::Shared
                     } else {
                         bytes.map_or(PreviewMemory::Unavailable, PreviewMemory::WorkingSet)
@@ -148,11 +149,31 @@ pub(crate) fn preview_memory(
                 reading
                     .result
                     .set(Some(memory.unwrap_or(PreviewMemory::Unavailable)));
+                notify();
             }
             Ok(())
         }));
     unsafe { runtime.GetProcessExtendedInfos(&handler).ok()? };
     Some(reading)
+}
+
+fn preview_renderers(frames: Frames, target: u32) -> Option<(HashSet<u32>, bool)> {
+    if frames.get(&target)?.parent.is_some() {
+        return None;
+    }
+    // One card needs only its unique renderer PIDs. Resolve all roots first
+    // so an invalid or omitted ancestry cannot conceal renderer sharing.
+    let mut renderers = HashSet::new();
+    for (&id, frame) in &frames {
+        if frame.resolve(id, &frames, 128)?.0 == target {
+            renderers.insert(frame.pid);
+        }
+    }
+    let shared = frames.iter().any(|(&id, frame)| {
+        let root = frame.root.get().map_or(id, NonZeroU32::get);
+        root != target && renderers.contains(&frame.pid)
+    });
+    Some((renderers, shared))
 }
 
 impl Sampler {
@@ -204,7 +225,7 @@ impl Sampler {
                         .ok()
                         .and(infos)
                         .and_then(|infos| collect(infos, true))
-                        .and_then(|frames| summarize(frames, true));
+                        .and_then(summarize);
                     result.set(Some(summary.unwrap_or_default()));
                 }
                 Ok(())
@@ -454,7 +475,7 @@ fn collect(
     Some(frames)
 }
 
-fn summarize(frames: Frames, inspect_placements: bool) -> Option<Summary> {
+fn summarize(frames: Frames) -> Option<Summary> {
     // Resolve cross-process children by ID. Count every root, including
     // WebViews absent from the dialog, when determining whether a PID is shared.
     // Keep the counts on each distinct (PID, root) pair. The PID order also
@@ -463,7 +484,7 @@ fn summarize(frames: Frames, inspect_placements: bool) -> Option<Summary> {
     for (&id, frame) in &frames {
         let (root, _) = frame.resolve(id, &frames, 128)?;
         let placement = owners.entry((frame.pid, root)).or_default();
-        if let Some(parent) = frame.parent.filter(|_| inspect_placements) {
+        if let Some(parent) = frame.parent {
             match frame.cross_site {
                 Some(true) if frames.get(&parent.get())?.pid != frame.pid => {
                     placement.separate += 1;
@@ -502,9 +523,10 @@ fn summarize(frames: Frames, inspect_placements: bool) -> Option<Summary> {
 fn account(mut summary: Summary, before: &Counters, after: &Counters) -> Summary {
     summary.retain(|_, usage| {
         let Some(total) = working_set(
-            usage,
+            usage.pids.iter().copied(),
+            usage.shared,
             |pid| before.get(&pid).map(|prior| prior.start),
-            after,
+            |pid| after.get(&pid).copied(),
         ) else {
             return false;
         };
@@ -515,15 +537,16 @@ fn account(mut summary: Summary, before: &Counters, after: &Counters) -> Summary
 }
 
 fn working_set(
-    usage: &Usage,
+    pids: impl IntoIterator<Item = u32>,
+    shared: bool,
     before: impl Fn(u32) -> Option<u64>,
-    after: &Counters,
+    after: impl Fn(u32) -> Option<Counter>,
 ) -> Option<Option<u64>> {
-    let mut total = (!usage.shared).then_some(0u64);
-    for &pid in &usage.pids {
+    let mut total = (!shared).then_some(0u64);
+    for pid in pids {
         // Verify every PID even when shared or unreadable. A recycled child
         // invalidates both the RAM and the placement observations.
-        let sample = after.get(&pid)?;
+        let sample = after(pid)?;
         if before(pid) != Some(sample.start) {
             return None;
         }
@@ -534,7 +557,7 @@ fn working_set(
 
 #[cfg(test)]
 fn attribute(frames: &Frames, before: &Counters, after: &Counters) -> Option<Summary> {
-    Some(account(summarize(frames.clone(), true)?, before, after))
+    Some(account(summarize(frames.clone())?, before, after))
 }
 
 #[cfg(test)]
@@ -558,6 +581,26 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn preview_resolves_target_pids_and_detects_sharing_through_other_frames() {
+        let mut frames = Frames::from([
+            (1, frame(10, None)),
+            (2, frame(20, Some(1))),
+            (3, frame(20, Some(2))),
+            (4, frame(30, None)),
+        ]);
+        let target = HashSet::from([10, 20]);
+        assert_eq!(
+            preview_renderers(frames.clone(), 1),
+            Some((target.clone(), false))
+        );
+        frames.insert(5, frame(20, Some(4)));
+        assert_eq!(preview_renderers(frames.clone(), 1), Some((target, true)));
+        assert!(preview_renderers(frames.clone(), 2).is_none());
+        frames.remove(&4);
+        assert!(preview_renderers(frames, 1).is_none());
     }
 
     #[test]

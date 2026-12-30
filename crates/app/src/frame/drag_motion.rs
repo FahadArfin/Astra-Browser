@@ -607,7 +607,9 @@ impl super::Frame {
                 settings,
                 old.geometry,
                 old.private,
+                old.side_panel,
                 Some(&old),
+                Rc::clone(&old.bookmarks),
             ));
             window.groups[index].collapsed = true;
             if !next

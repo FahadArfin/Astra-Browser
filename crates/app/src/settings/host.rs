@@ -527,6 +527,7 @@ impl State {
             (PROFILE_MANAGE, BN_CLICKED) => queue(Msg::Act(self.wid.get(), Action::Profiles)),
             (PROFILE_IMPORT, BN_CLICKED) => queue(Msg::Act(self.wid.get(), Action::Import)),
             (PASSWORD_MANAGE, BN_CLICKED) => queue(Msg::Act(self.wid.get(), Action::PasswordManagers)),
+            (ADDRESS_AUTOFILL_MANAGE, BN_CLICKED) => queue(Msg::Act(self.wid.get(), Action::AddressAutofill)),
             (DOWNLOAD_MANAGE, BN_CLICKED) => queue(Msg::Act(self.wid.get(), Action::Downloads)),
             (DOWNLOAD_FOLDER, BN_CLICKED) => {
                 if !crate::actions::downloads::surface::open_windows_downloads() {

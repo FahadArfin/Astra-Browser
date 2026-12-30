@@ -3,12 +3,15 @@
 //! No pointer received from an OS message is interpreted as an application event.
 mod actions;
 mod auto_float;
+mod bookmark_bar_order;
+mod bookmark_folders;
 mod browser;
 mod cli_info;
 mod closing;
 mod color_swatch;
 mod dislikes;
 mod emotes;
+mod encrypted_sync;
 mod filter_import;
 mod hash;
 mod multi_import;
@@ -20,6 +23,7 @@ mod spelling;
 use closing::Operation;
 mod extension_ui;
 mod frame;
+mod gaming;
 mod import_adapter;
 mod library;
 mod media_keys;
@@ -36,6 +40,7 @@ mod runtime_restart;
 mod settings;
 mod settings_page;
 mod signin;
+mod site_apps;
 mod site_search;
 mod site_ui;
 mod sleep;
@@ -90,6 +95,7 @@ struct Args {
     media_session: bool,
     memory_saver: bool,
     size: Option<(i32, i32)>,
+    site_app: Option<String>,
     urls: Vec<String>,
 }
 impl Args {
@@ -128,6 +134,13 @@ impl Args {
                 "--lean-streaming" => a.lean = true,
                 "--compact-js" => a.compact_js = true,
                 "--memory-saver" => a.memory_saver = true,
+                "--site-app" if a.site_app.is_none() => {
+                    let url = args.next().ok_or("Expected a website app address.")?;
+                    a.site_app = url.to_str().and_then(navigation::site_app_origin);
+                    if a.site_app.is_none() {
+                        return Err("Website apps require HTTPS or a loopback address.".into());
+                    }
+                }
                 "--size" => {
                     let size = args.next().ok_or("Expected width x height")?;
                     let (x, y) = size
@@ -151,6 +164,28 @@ impl Args {
                     );
                 }
             }
+        }
+        if a.site_app.is_some() {
+            if native
+                || a.private
+                || a.open_settings
+                || a.player
+                || a.media_session
+                || a.no_first
+                || a.no_restore
+                || a.no_address_menu_clipboard
+                || a.lean
+                || a.lazy
+                || a.compact_js
+                || a.memory_saver
+                || a.size.is_some()
+                || !a.urls.is_empty()
+            {
+                return Err(
+                    "Use --site-app with one website and optional profile settings.".into(),
+                );
+            }
+            return Ok(a);
         }
         if native {
             if a.private || a.open_settings || a.media_session || a.player || a.urls.len() != 1 {
@@ -210,13 +245,16 @@ enum Msg {
     Engine(u64, Event),
     SystemResumed(Instant),
     Resize(u64),
+    RestorePreview(u64),
     RefreshAppearance(u64),
     Close(u64),
     Act(u64, Action),
+    SelectTabs(u64, u64, frame::TabSelectionGesture),
     EditSites(u64),
     ToggleAds(u64),
     ExtensionSettings(u64),
     TabWheel(u64, i32),
+    TabVolume(u64, u64, String, i8),
     AccessibilitySelect(u64, u64),
     MediaKey(u64, media::Command),
     MediaKeyReady(media_keys::Request),
@@ -229,6 +267,7 @@ enum Msg {
     At(u64, Action, i32, i32),
     NavigationHistory(u64, bool),
     NavigationHistoryReady(navigation_history::Reply),
+    SiteHistory(u64, String),
     GroupDrop(u64, u64, u64),
     MoveGroup(u64, u64, Action, bool),
     TransferGroup(u64, u64, u64, usize),
@@ -260,7 +299,10 @@ enum Msg {
     Go(u64, String),
     CopyCleanAddress(u64, String),
     DroppedLink(u64, String),
+    SearchDroppedText(u64, String),
     BookmarkDroppedLink(u64, String),
+    SidePanel(u64, frame::side_panel::Command),
+    BookmarkBarMove(u64, model::BookmarkBarKey, bookmark_bar_order::Destination),
     LinkMenu(
         u64,
         u64,
@@ -268,6 +310,7 @@ enum Msg {
         engine::video_link::Command,
     ),
     AutoFloat(auto_float::Check, bool),
+    PageTranslation(translation::page::Probe, Option<String>),
     UnloadChecked(Box<unload::Check>, bool, Option<i32>),
     NoticeDismiss(u64),
     NoticePermissionChecked(u64, bool),
@@ -281,6 +324,12 @@ enum Msg {
         tab: u64,
         origin: String,
         enabled: bool,
+        document: engine::DocumentStamp,
+    },
+    SetSiteSetting {
+        tab: u64,
+        origin: String,
+        setting: site_ui::SiteSetting,
         document: engine::DocumentStamp,
     },
     Cleared(u64, bool),
@@ -363,6 +412,7 @@ struct Capture {
     timer: usize,
     started: Instant,
     lease: Rc<ICoreWebView2>,
+    restore: Option<(Box<str>, engine::DocumentStamp)>,
 }
 
 impl Drop for Capture {
@@ -395,6 +445,7 @@ struct Live {
     manual_low: bool,
     probe: Option<sleep::Pending>,
     restore_scroll: bool,
+    focus_after_restore: bool,
     zoom: f64,
     muted: bool,
 }
@@ -408,6 +459,7 @@ struct App {
     serial: u64,
     env: Option<Environment>,
     profile_tool: Option<profile_tools::Request>,
+    encrypted_sync: Option<encrypted_sync::Pending>,
     password_saving_revoked: bool,
     general_autofill_revoked: bool,
     initializing: bool,
@@ -420,7 +472,9 @@ struct App {
     settings_tabs: HashMap<u64, settings_page::Tab>,
     navigation_history: navigation_history::Pending,
     frames: HashMap<u64, Frame>,
+    bookmark_bar: std::rc::Rc<frame::bookmark_bar::Projection>,
     state: State,
+    bookmark_undo: library::BookmarkUndo,
     store: Option<Store>,
     profile: profiles::Profile,
     size: Option<(i32, i32)>,
@@ -440,6 +494,7 @@ struct App {
     native_attempts: HashMap<u64, native_player::Attempt>,
     video_handoff: Option<unload::Handoff>,
     last_sweep: Instant,
+    gaming_active: bool,
     pressure: model::lifecycle::Pressure,
     trend: metrics::trend::Trend,
     auto_float: auto_float::AutoFloat,
@@ -471,7 +526,9 @@ impl App {
         extension_ui::pins::sanitize(&mut state.settings);
         let first = state.settings.first_run && fresh;
         if a.no_restore || !state.settings.restore {
-            state.session = Default::default();
+            state.session.windows.clear();
+            state.session.closed.clear();
+            state.session.closed_windows.clear();
         }
         if unclean && !state.session.windows.is_empty() {
             recovery::restore(&mut state.session, !a.no_first)?;
@@ -533,6 +590,7 @@ impl App {
             serial: 0,
             env: None,
             profile_tool: None,
+            encrypted_sync: None,
             password_saving_revoked: false,
             general_autofill_revoked: false,
             initializing: false,
@@ -545,7 +603,9 @@ impl App {
             settings_tabs: HashMap::new(),
             navigation_history: Default::default(),
             frames: HashMap::new(),
+            bookmark_bar: Default::default(),
             state,
+            bookmark_undo: Default::default(),
             store,
             profile,
             size: a.size,
@@ -565,6 +625,7 @@ impl App {
             native_attempts: HashMap::new(),
             video_handoff: None,
             last_sweep: Instant::now(),
+            gaming_active: false,
             pressure: Default::default(),
             trend: Default::default(),
             auto_float: Default::default(),
@@ -575,8 +636,8 @@ impl App {
             last_notice: None,
         };
         // Honor Windows pressure even before the first periodic sweep.
-        let load = metrics::system_pressure_percent();
-        app.pressure = model::lifecycle::Pressure::from_usage(&app.state.settings, 0, load);
+        let system = metrics::system_memory();
+        app.pressure = model::lifecycle::Pressure::from_usage(&app.state.settings, 0, system);
         // Publish paused background tabs in the first native frame snapshot.
         // App::sync will still reconcile visible panes and explicit loads.
         for window in &mut app.state.session.windows {
@@ -592,6 +653,7 @@ impl App {
             }
         }
         app.cache_policy();
+        app.refresh_bookmark_bar();
         // Show secondary frames without activating them, then show the primary
         // window, the chosen recovery window or the command-line URL window.
         for window in app
@@ -670,6 +732,7 @@ impl App {
         let Some((&wid, f)) = self.frames.iter().find(|(id, f)| {
             msg.hwnd == f.hwnd
                 || msg.hwnd == f.edit
+                || f.contains_side_panel(msg.hwnd)
                 || native_tab.is_some_and(|tab| tab.wid == **id)
         }) else {
             return false;
@@ -702,11 +765,16 @@ impl App {
             }
             return true;
         }
-        if let Some(tab) = native_tab {
+        let side_panel = f.contains_side_panel(msg.hwnd);
+        if side_panel || native_tab.is_some() {
             // Let the child handle editing, mnemonics, and arrows. Browser
             // accelerators (including Ctrl+W and Ctrl+Tab) still work here.
             if action == Some(Action::Find) {
-                tab.panel.focus_search();
+                if side_panel {
+                    f.focus_side_panel_search();
+                } else if let Some(tab) = native_tab {
+                    tab.panel.focus_search();
+                }
                 return true;
             }
             if !(ctrl || alt || matches!(vk as u16, VK_F5 | VK_F6 | VK_F11 | VK_F12))
@@ -853,6 +921,11 @@ impl App {
                 self.poll_gpu_report();
             } else if m.message == WM_TIMER
                 && m.hwnd.is_null()
+                && self.reclaim.waiting_for_sample(m.wParam)
+            {
+                self.finish_reclaim_sample();
+            } else if m.message == WM_TIMER
+                && m.hwnd.is_null()
                 && self
                     .capture_pending
                     .as_ref()
@@ -866,6 +939,8 @@ impl App {
                     self.hide_capture();
                 }
             } else if m.message == WM_TIMER && m.hwnd.is_null() && m.wParam == timer {
+                self.gaming_active =
+                    self.state.settings.gaming_mode && gaming::foreign_fullscreen_is_foreground();
                 self.pump_notices();
                 self.poll_native();
                 self.auto_native(true);
@@ -874,6 +949,7 @@ impl App {
                 self.expire_auto_float()?;
                 self.navigation_history.retire_stale_watch();
                 self.poll_dislike_lookup();
+                self.poll_encrypted_sync();
                 self.poll_gpu_report();
                 if self.capture_pending.as_ref().is_some_and(|c| {
                     c.started.elapsed().as_millis() >= if c.timer == 0 { 2200 } else { 250 }
@@ -881,10 +957,21 @@ impl App {
                     self.stop_capture();
                 }
                 ui::previews::expire_idle();
+                self.retire_missing_restore_previews();
                 for frame in self.frames.values() {
-                    frame.refresh_preview(self.env.as_ref().map(|env| &env.raw), |id| {
-                        self.live.get(&id).map(|live| &live.view.core)
-                    });
+                    frame.refresh_side_panel(
+                        &self.state.history,
+                        &self.state.bookmarks,
+                        self.store.as_ref(),
+                        true,
+                    );
+                }
+                if !self.gaming_active {
+                    for frame in self.frames.values() {
+                        frame.refresh_preview(self.env.as_ref().map(|env| &env.raw), |id| {
+                            self.live.get(&id).map(|live| &live.view.core)
+                        });
+                    }
                 }
                 self.pump_video_handoff();
                 self.pump_reclaim();
@@ -909,13 +996,14 @@ impl App {
                 if self.last_sweep.elapsed().as_secs() >= 15 {
                     self.last_sweep = Instant::now();
                     self.sweep();
-                    if !self.profile.private && self.closing.is_none() {
+                    if !self.gaming_active && !self.profile.private && self.closing.is_none() {
                         actions::check_automatic_updates(&self.profile.dir);
                     }
                 }
             } else if !self.player_input_message(&m)
                 && !segments::dialog_message(&m)
                 && !self.keyboard(&m)
+                && !self.side_panel_dialog_message(&m)
                 && !self.settings_dialog_message(&m)
             {
                 unsafe {
@@ -1018,9 +1106,14 @@ fn main() {
                 // No profile, WebView2 environment, or session restore on this path.
                 return webrust2::direct().map(|()| None);
             };
-            frame::register()?;
+            if args.site_app.is_none() {
+                frame::register()?;
+            }
             let mut profile = profiles::open(args.root.clone(), &args.profile, args.private)?;
             profile.require_unelevated = args.require_unelevated;
+            if let Some(origin) = args.site_app.as_deref() {
+                return site_apps::run(&profile, origin).map(|()| None);
+            }
             if profile.private {
                 private_profile = Some(profile.clone());
             }

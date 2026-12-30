@@ -16,6 +16,7 @@ use std::{
 use windows_sys::Win32::{Foundation::RECT, Graphics::Gdi::*};
 
 const MAX_INPUT: usize = 256 * 1024;
+pub const MAX_RESTORE_ADDRESS: usize = 2048;
 const WIDTH: usize = 320;
 const HEIGHT: usize = 192;
 // The engine's reduced 200 x 120 BGR image has a DWORD-aligned row stride.
@@ -32,6 +33,9 @@ const UNSEEN_LIMIT: Duration = Duration::from_secs(90);
 const REDUCED_UNSEEN_LIMIT: Duration = Duration::from_secs(30);
 const IDLE_LIMIT: Duration = Duration::from_secs(10 * 60);
 const REDUCED_IDLE_LIMIT: Duration = Duration::from_secs(2 * 60);
+// Span the default 15-minute sleep delay, subject to the same eviction and
+// byte budget as hover cards. Navigation and privacy can revoke it sooner.
+const RESTORE_IDLE_LIMIT: Duration = Duration::from_secs(20 * 60);
 const DECODER_IDLE_LIMIT: Duration = Duration::from_secs(2);
 pub const DEFAULT_BUDGET: usize = 2 * 1024 * 1024;
 
@@ -55,37 +59,50 @@ fn stride(width: usize) -> usize {
 
 struct Job {
     id: u64,
+    restore_url: Option<Box<str>>,
     png: Vec<u8>,
     output_bytes: usize,
 }
 
 impl Job {
     fn bytes(&self) -> usize {
-        self.png.capacity() + self.output_bytes
+        self.png.capacity() + self.output_bytes + address_bytes(self.restore_url.as_deref())
     }
 }
 
 struct Running {
     id: u64,
+    restore_url: Option<Box<str>>,
     bytes: usize,
     cancelled: Arc<AtomicBool>,
 }
 
 struct Cached {
     id: u64,
+    restore_url: Option<Box<str>>,
+    revision: u64,
     image: Image,
     cached_at: Instant,
     last_used: Instant,
 }
 
 impl Cached {
+    fn bytes(&self) -> usize {
+        self.image.bytes() + address_bytes(self.restore_url.as_deref())
+    }
+
     fn unseen(&self) -> bool {
         self.last_used == self.cached_at
     }
 }
 
+fn address_bytes(address: Option<&str>) -> usize {
+    address.map_or(0, str::len)
+}
+
 struct State {
     budget: usize,
+    next_revision: u64,
     worker_active: bool,
     last_attempt: Option<Instant>,
     last_request: Option<Instant>,
@@ -98,6 +115,7 @@ impl State {
     const fn new() -> Self {
         Self {
             budget: DEFAULT_BUDGET,
+            next_revision: 0,
             worker_active: false,
             last_attempt: None,
             last_request: None,
@@ -126,7 +144,7 @@ impl State {
     }
 
     fn cached_bytes(&self) -> usize {
-        self.recent.iter().map(|entry| entry.image.bytes()).sum()
+        self.recent.iter().map(Cached::bytes).sum()
     }
 
     fn bytes(&self) -> usize {
@@ -144,7 +162,7 @@ impl State {
             .enumerate()
             .min_by_key(|(_, entry)| (!entry.unseen(), entry.last_used))
             .expect("eviction requires a cached image");
-        self.recent.remove(index).unwrap().image.bytes()
+        self.recent.remove(index).unwrap().bytes()
     }
 
     fn trim(&mut self, max_cached_bytes: usize) {
@@ -158,17 +176,17 @@ impl State {
     // cache. Keep a quarter of the payload budget available for unseen images,
     // allowing at least one standard thumbnail when the total budget permits.
     fn trim_unseen(&mut self) {
-        let limit = (self.budget / 4).max(stride(WIDTH) * HEIGHT);
+        let limit = (self.budget / 4).max(stride(WIDTH) * HEIGHT + MAX_RESTORE_ADDRESS);
         let mut unseen: usize = self
             .recent
             .iter()
             .filter(|entry| entry.unseen())
-            .map(|entry| entry.image.bytes())
+            .map(Cached::bytes)
             .sum();
         if unseen > limit {
             self.recent.retain(|entry| {
                 if unseen > limit && entry.unseen() {
-                    unseen -= entry.image.bytes();
+                    unseen -= entry.bytes();
                     return false;
                 }
                 true
@@ -185,7 +203,13 @@ impl State {
         // Most captures are never displayed. Reclaim those first during
         // long viewing sessions without shortening retention after a hover.
         self.recent.retain(|entry| {
-            let limit = if entry.unseen() { unseen } else { viewed };
+            let limit = if entry.restore_url.is_some() {
+                RESTORE_IDLE_LIMIT
+            } else if entry.unseen() {
+                unseen
+            } else {
+                viewed
+            };
             now.duration_since(entry.last_used) < limit
         });
         if self.recent.is_empty() {
@@ -206,7 +230,8 @@ impl State {
             return false;
         }
         let running = self.running.as_ref().map_or(0, |running| running.bytes);
-        let Some(available) = self.budget.checked_sub(running + job.output_bytes) else {
+        let reserved = running + job.output_bytes + address_bytes(job.restore_url.as_deref());
+        let Some(available) = self.budget.checked_sub(reserved) else {
             return false;
         };
         let input_limit = available.min(MAX_INPUT);
@@ -227,11 +252,12 @@ impl State {
     }
 
     fn start(&mut self) -> Option<(Job, Arc<AtomicBool>)> {
-        let job = self.pending.take()?;
+        let mut job = self.pending.take()?;
         let cancelled = Arc::new(AtomicBool::new(false));
         self.running = Some(Running {
             id: job.id,
             bytes: job.bytes(),
+            restore_url: job.restore_url.take(),
             cancelled: Arc::clone(&cancelled),
         });
         Some((job, cancelled))
@@ -268,10 +294,12 @@ impl State {
                 // speculative bitmaps resident until the next idle sweep.
                 // Discard those before evicting cards the user has opened.
                 if max_bytes < DEFAULT_BUDGET {
-                    // At elevated pressure also release large cards that
-                    // were viewed before entering the reduced capture mode.
+                    // Prefer reduced cards under pressure. A navigation-
+                    // matched image can share the trimmed budget until its
+                    // tab is selected or the cache evicts it.
                     self.recent.retain(|entry| {
-                        (max_bytes > DEFAULT_BUDGET / 4 && !entry.unseen())
+                        entry.restore_url.is_some()
+                            || (max_bytes > DEFAULT_BUDGET / 4 && !entry.unseen())
                             || (entry.image.width <= 200 && entry.image.height <= 120)
                     });
                 }
@@ -290,9 +318,10 @@ impl State {
 
     fn finish(&mut self, image: Option<Image>) {
         let job = self.running.take().expect("worker started a preview job");
-        if let Some(image) = image
-            .filter(|image| !job.cancelled.load(Ordering::Relaxed) && image.bytes() <= job.bytes)
-        {
+        let metadata = address_bytes(job.restore_url.as_deref());
+        if let Some(image) = image.filter(|image| {
+            !job.cancelled.load(Ordering::Relaxed) && image.bytes() + metadata <= job.bytes
+        }) {
             self.recent.retain(|entry| entry.id != job.id);
             if self.recent.len() == LIMIT {
                 self.evict_one();
@@ -300,16 +329,24 @@ impl State {
             let now = Instant::now();
             self.recent.push_back(Cached {
                 id: job.id,
+                restore_url: job.restore_url,
+                revision: self.next_revision,
                 image,
                 cached_at: now,
                 last_used: now,
             });
+            self.next_revision = self.next_revision.wrapping_add(1);
             self.trim_unseen();
         }
     }
 
     fn get(&self, id: u64) -> Option<&Cached> {
         self.recent.iter().rev().find(|entry| entry.id == id)
+    }
+
+    fn can_restore(&self, id: u64, url: &str) -> bool {
+        self.get(id)
+            .is_some_and(|entry| entry.restore_url.as_deref() == Some(url))
     }
 
     fn is_fresh(&self, id: u64, now: Instant) -> bool {
@@ -426,9 +463,19 @@ pub fn recent(id: u64) -> bool {
         .is_ok_and(|state| state.is_fresh(id, Instant::now()))
 }
 
+/// Whether a device-local thumbnail still has its exact source in the cache.
+/// On lock contention, defer pruning until the next tick or paint.
+pub fn retains_revision(id: u64, revision: u64) -> bool {
+    STATE.try_lock().map_or(true, |state| {
+        state
+            .get(id)
+            .is_some_and(|entry| entry.revision == revision)
+    })
+}
+
 /// Submit a non-private capture. Drop excess work instead of blocking the UI.
 /// Private windows must never submit their bytes.
-pub fn set(id: u64, bytes: Vec<u8>) {
+pub fn set(id: u64, bytes: Vec<u8>, restore_url: Option<Box<str>>) {
     if bytes.len() > MAX_INPUT {
         return;
     }
@@ -445,6 +492,7 @@ pub fn set(id: u64, bytes: Vec<u8>) {
     }
     if state.enqueue(Job {
         id,
+        restore_url: restore_url.filter(|url| url.len() <= MAX_RESTORE_ADDRESS),
         png: bytes,
         output_bytes,
     }) {
@@ -461,6 +509,15 @@ pub fn set(id: u64, bytes: Vec<u8>) {
             }
         }
     }
+}
+
+/// Only a decoded entry captured for this exact address can be restored.
+pub fn restore_available(id: u64, url: &str) -> bool {
+    let Ok(mut state) = STATE.try_lock() else {
+        return false;
+    };
+    state.expire_idle(Instant::now());
+    state.can_restore(id, url)
 }
 
 /// Revoke cached, queued and in-flight previews on navigation or close.
@@ -519,6 +576,19 @@ pub fn request(id: u64) -> bool {
     if state.budget != 0 {
         state.last_request = Some(now);
     }
+    state.get(id).is_some()
+}
+
+/// Check for a decoded thumbnail without extending its life or enabling captures.
+/// Predictive preparation is skipped under every reduced preview budget.
+pub fn can_warm(id: u64) -> bool {
+    let Ok(mut state) = STATE.try_lock() else {
+        return false;
+    };
+    if state.budget < DEFAULT_BUDGET {
+        return false;
+    }
+    state.expire_idle(Instant::now());
     state.get(id).is_some()
 }
 
@@ -679,17 +749,28 @@ fn decode(bytes: &[u8], cancelled: &AtomicBool) -> Option<Image> {
     })
 }
 
-/// Read a cached preview with its aspect-fitted destination. The callback
-/// returns a value when it uses the bitmap successfully.
+/// Read a cached preview with its capture revision and aspect-fitted destination.
+/// The callback returns a value when it uses the bitmap successfully.
 pub fn with_cached_bitmap<T>(
     id: u64,
     rect: RECT,
-    use_bitmap: impl FnOnce(usize, usize, &[u8], RECT) -> Option<T>,
+    use_bitmap: impl FnOnce(u64, usize, usize, &[u8], RECT) -> Option<T>,
+) -> Option<T> {
+    use_cached_bitmap(id, None, rect, use_bitmap)
+}
+
+fn use_cached_bitmap<T>(
+    id: u64,
+    restore_url: Option<&str>,
+    rect: RECT,
+    use_bitmap: impl FnOnce(u64, usize, usize, &[u8], RECT) -> Option<T>,
 ) -> Option<T> {
     // Borrow pixels only for the callback so revocation releases the allocation.
     let mut state = STATE.try_lock().ok()?;
     state.expire_idle(Instant::now());
-    let entry = state.recent.iter_mut().rev().find(|entry| entry.id == id)?;
+    let entry = state.recent.iter_mut().rev().find(|entry| {
+        entry.id == id && restore_url.is_none_or(|url| entry.restore_url.as_deref() == Some(url))
+    })?;
     let image = &entry.image;
     let w = rect.right.saturating_sub(rect.left);
     let h = rect.bottom.saturating_sub(rect.top);
@@ -706,7 +787,13 @@ pub fn with_cached_bitmap<T>(
         right: left + dw,
         bottom: top + dh,
     };
-    let result = use_bitmap(image.width, image.height, &image.pixels, bounds)?;
+    let result = use_bitmap(
+        entry.revision,
+        image.width,
+        image.height,
+        &image.pixels,
+        bounds,
+    )?;
     // A hover extends retention, never the capture reuse window.
     entry.last_used = Instant::now();
     Some(result)
@@ -719,7 +806,20 @@ pub fn with_cached_bitmap<T>(
 /// The caller must hold a valid DC on its owning thread, and must only request
 /// previews for non-private tabs.
 pub unsafe fn draw(dc: HDC, id: u64, rect: RECT) -> bool {
-    with_cached_bitmap(id, rect, |width, height, pixels, bounds| {
+    draw_bitmap(dc, id, None, rect)
+}
+
+/// Paint only a cached image for the requested address.
+///
+/// # Safety
+/// The caller must hold a valid DC on its owning thread, and must only request
+/// previews for non-private tabs.
+pub unsafe fn draw_restore(dc: HDC, id: u64, url: &str, rect: RECT) -> bool {
+    draw_bitmap(dc, id, Some(url), rect)
+}
+
+unsafe fn draw_bitmap(dc: HDC, id: u64, restore_url: Option<&str>, rect: RECT) -> bool {
+    use_cached_bitmap(id, restore_url, rect, |_, width, height, pixels, bounds| {
         let info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -793,6 +893,7 @@ mod tests {
     fn job(id: u64, png_bytes: usize, width: usize) -> Job {
         Job {
             id,
+            restore_url: None,
             png: vec![0; png_bytes],
             output_bytes: stride(width),
         }
@@ -887,6 +988,7 @@ mod tests {
         state.set_budget(budget);
         assert!(state.enqueue(Job {
             id: 1,
+            restore_url: None,
             output_bytes: png_output_bytes(&bytes).unwrap(),
             png: bytes,
         }));
@@ -907,6 +1009,7 @@ mod tests {
         let full = stride(WIDTH) * HEIGHT;
         let capture = || Job {
             id: 1,
+            restore_url: None,
             png: vec![0; 16],
             output_bytes: full,
         };
@@ -931,6 +1034,7 @@ mod tests {
         assert!(state.should_capture(1));
         assert!(state.enqueue(Job {
             id: 1,
+            restore_url: None,
             png: vec![0; 16],
             output_bytes: REDUCED_BITMAP_BYTES,
         }));
@@ -980,6 +1084,28 @@ mod tests {
         state.set_budget(DEFAULT_BUDGET / 2);
         state.expire_idle(now + REDUCED_IDLE_LIMIT);
         assert_eq!(state.recent.capacity(), 0);
+        assert_eq!(state.bytes(), 0);
+    }
+
+    #[test]
+    fn restore_matches_the_exact_address_and_expires_within_its_budget() {
+        let mut state = State::new();
+        let url = "https://example.org/article";
+        let mut capture = job(1, 8, 1);
+        capture.restore_url = Some(url.into());
+        assert!(state.enqueue(capture));
+        assert_eq!(state.bytes(), 8 + stride(1) + url.len());
+        assert!(!state.can_restore(1, url));
+        state.start().unwrap();
+        state.finish(Some(image(1)));
+        let cached_at = state.get(1).unwrap().cached_at;
+        state.expire_idle(cached_at + UNSEEN_LIMIT);
+        assert_eq!(state.bytes(), stride(1) + url.len());
+        assert!(state.can_restore(1, url));
+        assert!(!state.can_restore(2, url));
+        assert!(!state.can_restore(1, "https://example.org/article#different"));
+        state.expire_idle(cached_at + RESTORE_IDLE_LIMIT);
+        assert!(!state.can_restore(1, url));
         assert_eq!(state.bytes(), 0);
     }
 
@@ -1084,9 +1210,11 @@ mod tests {
     fn retains_only_the_latest_twenty_distinct_captures() {
         let mut state = State::new();
         for id in (0..20).chain([0, 20]) {
+            let previous = state.get(id).map(|entry| entry.revision);
             assert!(state.enqueue(job(id, 8, 1)));
             state.start().unwrap();
             state.finish(Some(image(1)));
+            assert_ne!(Some(state.get(id).unwrap().revision), previous);
         }
         assert_eq!(state.recent.len(), 20);
         assert!(state.get(0).is_some());
@@ -1097,7 +1225,7 @@ mod tests {
     #[test]
     fn worker_hands_pixels_to_gdi() {
         let id = u64::MAX;
-        set(id, png(159, 90, [255, 0, 0, 255]));
+        set(id, png(159, 90, [255, 0, 0, 255]), None);
         let start = Instant::now();
         while STATE.lock().unwrap().get(id).is_none() {
             assert!(start.elapsed() < Duration::from_secs(4));

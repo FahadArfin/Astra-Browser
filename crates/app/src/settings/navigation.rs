@@ -117,7 +117,7 @@ static INDEX: &[Entry] = {
     use Page::*;
     &[
         Entry::category(Profiles, "users people account import migration"),
-        Entry::category(Passwords, "password vault credential login address autofill"),
+        Entry::category(Passwords, "password vault credential login address autofill payment methods card"),
         Entry::category(Privacy, "protection permissions safety"),
         Entry::category(Appearance, "look personalization design display"),
         Entry::category(Startup, "launch start homepage address navigation"),
@@ -131,6 +131,7 @@ static INDEX: &[Entry] = {
         Entry::setting(Profiles, "Profile manager", PROFILE_MANAGE, "add create switch user profiles account"),
         Entry::setting(Profiles, "Import browser data", PROFILE_IMPORT, "bookmarks favorites passwords history migrate transfer"),
         Entry::setting(Passwords, "Password managers", PASSWORD_MANAGE, "credentials autofill login vault"),
+        Entry::setting(Passwords, "Manage address autofill", super::ADDRESS_AUTOFILL_MANAGE, "contact information email phone form data clear saved addresses"),
         Entry::setting(Appearance, "Browser theme", THEME, "dark light system colors mode"),
         Entry::setting(Appearance, "Choose home shortcuts", super::EDIT_SITES, "new tab quick links icons apps favorites"),
         Entry::setting(Appearance, "New tab background", BACKGROUND, "wallpaper image alpine night dawn solid color gradient"),
@@ -139,6 +140,7 @@ static INDEX: &[Entry] = {
         Entry::setting(Appearance, "Show tabs vertically", VERTICAL, "vertical tabs sidebar"),
         Entry::setting(Appearance, "Collapse vertical tab sidebar", COLLAPSED, "collapsed split rail"),
         Entry::setting(Appearance, "Use compact controls", COMPACT, "density spacing toolbar"),
+        Entry::setting(Appearance, "Bookmarks bar", super::BOOKMARK_BAR, "favorites show hide always new tab toolbar"),
         Entry::setting(Appearance, "Float playing videos", AUTO_FLOAT_VIDEO, "picture in picture pip switching tabs"),
         Entry::setting(Appearance, "Default page zoom", DEFAULT_ZOOM, "text size scale magnify"),
         Entry::setting(Appearance, "Website appearance", PAGE_THEME, "web page dark light theme color scheme dark mode"),

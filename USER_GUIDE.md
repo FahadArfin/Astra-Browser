@@ -1,4 +1,4 @@
-# Astra Browser 0.1.80 user guide
+# Astra Browser 0.1.81 user guide
 
 Astra is a local Windows x64 browser built in Rust. Its frame, address field, tabs, start page, menus, preferences, import wizard and task manager use Win32. Microsoft Edge WebView2 Evergreen renders websites. A new empty window starts without a web renderer.
 
@@ -6,11 +6,25 @@ Astra is a local Windows x64 browser built in Rust. Its frame, address field, ta
 
 [Download the latest Windows release](https://github.com/FahadArfin/Astra-Browser/releases/latest) · [Privacy and security](SECURITY.md) · [Limitations](KNOWN_LIMITATIONS.md)
 
-This guide covers Astra 0.1.80. Check the version on the release page before following the WebRust2 setup steps.
+This guide covers Astra 0.1.81. Check the version on the release page before following the WebRust2 setup steps.
 
 ![Astra 0.1.23 on Windows with the Alpine night new tab page](https://raw.githubusercontent.com/FahadArfin/Astra-Browser/main/assets/new-tab.png)
 
 [How Astra uses RAM and VRAM, including YouTube and Twitch measurements](https://github.com/FahadArfin/Astra-Browser/blob/main/docs/RAM-AND-VIDEO.md)
+
+## Everyday browsing in 0.1.81
+
+**Returning to a tab.** With tab previews enabled, Astra can show a labeled picture of an unloaded page for up to 1.5 seconds while the site reloads. Wait for the live page before interacting. The image has to match the tab and address. Private windows, sensitive pages and evicted entries use the ordinary reload path. Memory pressure can clear the cache.
+
+**Working with several tabs.** Ctrl+click to mark tabs and Shift+click for a range. Right-click a marked tab to group, move, bookmark or close the selection. Escape clears it. Double-click an empty stretch of the horizontal tab strip to open another tab. In the group editor, choose **Save and close group** to set a group aside. Reopen it from **Tabs and workspaces → Saved tab groups**. Choose **Organize tabs by site** to review suggested groups.
+
+**Finding things again.** Press Ctrl+Shift+B to toggle the bookmarks bar. Choose **View → Bookmarks bar** to show it only on new tabs. Drag items to reorder them and pause over a folder to open it. The Bookmarks menu also has a reading list and a session-only undo for recent deletions. Recent completed downloads support copying their paths, revealing them in Explorer and dragging files into other apps.
+
+**Site controls.** Open **Site information → Site settings** for page zoom, autoplay, notifications, popups and fullscreen preferences. Use **Site history** to search visits to one origin. For supported players, scroll over the tab speaker to adjust volume. Automatic native playback can return to the website after a startup failure.
+
+**Page tools.** Use the Page menu to create a local QR code, request translation of an eligible public page or save a website shortcut. Website shortcuts open the site root in a separate window with its own site data. Cross-site logins may require an ordinary tab. Right-click selected text to search or copy a link to the passage.
+
+**Moving to another device.** Use **Encrypted sync** in a regular window to save a passphrase-protected file in a folder you share between devices. On the other device, open the file from the same menu and review the additions. Transfer includes bookmarks, folders and open web addresses, with an optional appearance change. This is a manual transfer. It excludes browsing history, credentials and login sessions. Keep the passphrase separately.
 
 ## Set up Astra
 
@@ -40,7 +54,7 @@ Reuse the same configuration to start a fresh session with the same Astra build.
 
 **Experimental, for public test videos only.** WebRust2 MSE runs official YouTube and Twitch embeds in a separate player built with Servo and GStreamer. The standard launch uses the current Windows user token with process and image controls. Avoid private URLs, sign-ins and credentials. Your URL appears in process arguments.
 
-1. Locate the Astra 0.1.80 installation or extract its portable ZIP into a fresh writable folder on a local drive. This version requires WebRust2 MSE 0.1.8. If you upgraded an existing installation, close Astra and the Servo player, then move the old `WebRust2\mse` folder out of that installation for rollback. The MSE installer requires that target folder to be absent.
+1. Locate the Astra 0.1.81 installation or extract its portable ZIP into a fresh writable folder on a local drive. This version requires WebRust2 MSE 0.1.8. If you upgraded an existing installation, close Astra and the Servo player, then move the old `WebRust2\mse` folder out of that installation for rollback. The MSE installer requires that target folder to be absent.
 2. Verify the MSE ZIP before extracting it. Use the installer from x64 PowerShell 7.3 or later. Pass `-AstraDirectory` with the folder containing astra.exe. The installer checks the required GStreamer packages and puts the private runtime under `WebRust2\mse`. [MSE 0.1.8 download and checksum](https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.8) · [Verification and setup](https://github.com/FahadArfin/WebRust2/blob/mse-v0.1.8/mse/package/INSTALL.md)
 3. From the folder containing astra.exe, run one of these commands.
 
@@ -161,6 +175,10 @@ Turn on **Tools → Lean streaming** and reload a YouTube watch page or Twitch c
 
 Lean streaming also defers extra launch URLs until you select them, lowers the native preview budget and allows quiet hidden pages to request lower memory after 15 seconds. Activity checks, sleep delays and exclusions still apply. **Tools → Free memory now** checks for idle tabs it can unload. Disable Lean streaming and reload to restore artwork. The launch option `--lean-streaming` turns it on for the selected profile. Use `--lazy` for a single launch with deferred background URLs only.
 
+## Gaming mode
+
+Turn on **Tools → Gaming mode** to reduce Astra's background work while another app is in the foreground and covers its monitor in fullscreen. Astra postpones tab preview refreshes and automatic update checks and starts fewer automatic tab sleep checks at a time. Playback, calls, transfers and session saves keep running. Normal scheduling returns when the fullscreen app loses focus. The setting is off by default.
+
 ## New in 0.1.23
 
 - Open **Settings** from the menu, type `astra://settings` in the address bar or start Astra with `--settings`. Settings stays in a browser tab. Search all 12 sections from the top of the page. Narrow windows replace the sidebar with a category picker. Save and Reset appear when you have pending edits.
@@ -234,7 +252,7 @@ Use Windows 11 x64 with the [WebView2 Evergreen Runtime](https://developer.micro
 
 - Run **astra.exe** to use regular storage in `%LOCALAPPDATA%\Astra`. A first-run dialog offers import or a fresh start.
 - For portable use, extract the entire ZIP to a writable directory and open **Launch Astra Portable.cmd**. This launcher keeps the data root in the adjacent `profile` folder. Opening the EXE directly uses regular local storage. Keep portable profiles private. Website sessions protected by Windows may not transfer between computers.
-- For a per-user installation, run **Astra-Browser-0.1.80-win-x64-Setup.exe**. Remove Astra from Windows **Settings → Apps → Installed apps**. The uninstaller leaves browsing data intact. Setup does not change the default browser.
+- For a per-user installation, run **Astra-Browser-0.1.81-win-x64-Setup.exe**. Remove Astra from Windows **Settings → Apps → Installed apps**. The uninstaller leaves browsing data intact. Setup does not change the default browser.
 
 For an isolated trial from a PowerShell prompt in the extracted folder, run
 
@@ -274,13 +292,18 @@ Restored tabs carry page addresses. Existing sign-ins stay in their original bro
 ## Browse
 
 - Right-click the address field to check the spelling of a search using Windows dictionaries.
+- Open **Page → Reader mode** to read selectable article text from a supported page. Choose a **Text size** and **Font**, then close Reader to return to the original page.
 - **Page → Print to PDF** creates a new file. Pick a different name if the destination already exists.
 - Under **Settings → Appearance**, set a separate light or dark preference for websites. Each site chooses how to honor it.
 - **Settings → Privacy and security** includes an optional tracker preset and exceptions. **Settings → Content filters** can import a limited subset of local domain-blocking rules after review.
 - **Settings → Start, home and search** can require HTTPS for public top-level navigations. **Site information** shows origin details, storage estimates, site permissions and cookie scope.
 - **About Astra** distinguishes the app version from WebView2. Restart to adopt an available runtime update. Updating Astra itself still requires a new package.
 
-Tabs and window controls share the top row. Drop one HTTPS link on the tab strip and confirm the displayed origin to open a new tab. In a regular window, drop an HTTPS link on the toolbar's Bookmarks button or address-bar star to review its address, give it a name, and choose a bookmark folder. File drops are excluded. Drag the empty space beside the tabs to move the window, or double-click it to maximize or restore. With vertical tabs, use the gap between the menu and the window controls. Press F11 for fullscreen.
+Tabs and window controls share the top row. Drop one HTTPS link on the tab strip and confirm the displayed origin to open a new tab. In a regular window, drop an HTTPS link on the toolbar's Bookmarks button or address-bar star to review its address, give it a name, and choose a bookmark folder. File drops are excluded. Drag the empty space beside the horizontal tabs to move the window, or double-click it to open a new tab. With vertical tabs, drag the gap between the menu and the window controls to move the window, or double-click it to maximize or restore. Press F11 for fullscreen.
+
+Press **Ctrl+Shift+B** to show or hide the bookmarks bar in a regular window. Choose **Always**, **Only on new tabs**, or **Hidden** under **Settings → Appearance → Bookmarks bar**, or from **… → View → Bookmarks bar**. Select a bookmark to open it, a folder to browse its contents, or the chevron at the right edge to see bookmarks that did not fit.
+
+Choose **Site information → Site settings → Page fullscreen → Keep browser controls visible** to keep fullscreen videos and other fullscreen web content inside the tab. **Fill the monitor** restores the usual behavior for this site. The choice applies the next time the site enters fullscreen. Press Esc to exit the site's fullscreen mode.
 
 | Task | Control |
 | --- | --- |
@@ -311,6 +334,8 @@ Tabs and window controls share the top row. Drop one HTTPS link on the tab strip
 | Clear browsing data from a new tab | Ctrl+Shift+Delete |
 | View shortcuts and customize them | F1 and **… → Settings** |
 
+Choose **… → Side panel** in a regular window to browse History, Bookmarks, Downloads or the Reading list beside the page. Use **Search** to filter entries and **Manage** for the full library controls. Downloads shows files completed in the current Astra session. The panel reopens with its window when you restore a session. It hides temporarily in fullscreen or when the window is too narrow.
+
 If a web app uses the same shortcut as Astra, open **Settings → Shortcuts** and change the browser command’s binding or enter **Disabled**. On supported WebView2 runtimes, the old key combination then reaches the focused page unless another Astra command uses it.
 
 **Settings → Content filters** accepts up to 256 hosts, one per line. Domain rules also cover subdomains. IP addresses match exactly. Save and reload to block matching scripts, images and other page resources. Remove all rules to turn filtering off. Navigation remains available. Current runtimes support dedicated, shared and service worker requests. Older runtimes have narrower coverage.
@@ -328,6 +353,8 @@ Open Google Meet or Microsoft Teams in its own tab. Under **Site information →
 For a website you trust, open **Site information → Site permissions → Notifications** to review or change its permission. Non-persistent notifications can appear as an eight-second native banner in the browser. **Open** returns to the originating tab and reports the click to the site. **Dismiss** closes the banner. Private browsing suppresses banners. While a regular window is inactive or minimized, Astra can flash its taskbar button and defer up to eight notices for up to a minute. The originating page must remain open and permitted.
 
 Use **Details → Find renderer** in Task Manager to select the largest measured renderer for the selected tab. Task Manager lets you sort the tab list by column, including **Hidden for** and **Playback**. Live audio indicators update while the dialog is open. The selected and foreground tabs can also report quiet playback. Use **Playback** or **DevTools** to inspect a live tab. Task Manager can identify WebView2 network services and dedicated extension renderers when Windows exposes their roles. Allow a refresh for CPU, GPU and process details. Task Manager's TCP column counts established IPv4 and IPv6 connections per process. The details show rates only where Windows supplies continuous counters. The **Renderer PID(s)** and **Renderer RAM** columns join active frames to the same process sample. RAM here means working set, including shared pages. A process serving multiple tabs shows **Shared**. A dash means the association or sample is unavailable. Inspect a process for UDP endpoint counts. The heading shows private commit, peak and the recent 15-minute change when enough samples exist. It flags sustained growth at a steady tab count when the process history meets the warning thresholds. Memory history stays in RAM for at most one hour. A warning is a reason to investigate.
+
+Choose **Task Manager → Details → Investigate resources → Background tabs by renderer usage** to find the highest sampled renderer RAM and CPU readings among tabs that were hidden when Task Manager opened. Select a reading to locate its tab row. Both rankings require exclusive renderer mappings. Shared renderer readings stay on their process rows. **Sample coverage and attribution** shows how many tabs had readings.
 
 Right-click a tab to pin, group, mute, suspend, move or duplicate it. Drag between Astra windows in the same profile. **… → View** controls vertical tabs, split view, compact mode and always-on-top. Use the streaming workspace in **Tabs and workspaces** to choose a player and a second page. Moving an existing tab retains its live controller. **Tools → Float tab above other windows** keeps a page visible in a resizable browser window. The website's own picture-in-picture API depends on its player and user-activation rules.
 
@@ -354,6 +381,8 @@ For lower system RAM use, turn off **Settings → System and performance → Use
 **Free memory now** releases the live WebView for eligible background articles. Right-click a background tab and choose **Show preview** to inspect its cached image without opening the page. A down arrow means the page will reload on selection. A moon means the existing page is suspended. The command keeps selected tabs, split panes, pinned tabs, pages with navigation history and **Keep awake** tabs. It skips detected media, forms, downloads and other activity. A quiet page with scripts may get a [lower WebView2 memory target](https://learn.microsoft.com/en-us/microsoft-edge/webview2/reference/winrt/microsoft_web_webview2_core/corewebview2?view=webview2-winrt-1.0.3351.48#memoryusagetargetlevel) while its scripts continue. Selecting it restores the normal target.
 
 A crescent on a tab indicates a sleeping or unloaded page. Hover over it for details. Sleeping pages resume in place. Under elevated pressure, Astra protects up to three recently used suspended pages for five minutes past the sleep deadline. Fully unloaded pages reopen on selection using the browser cache where the site allows it. Astra tries to restore your scroll position. Manual unloading and critical pressure can still release those pages.
+
+If a page fails to connect, select the warning icon beside the address to open **Site information**. Confirmed connection failures show troubleshooting steps for lost connectivity, name lookup, timeouts, unreachable sites and interrupted connections.
 
 If a page breaks, choose **Site information → Compatibility mode** and confirm the reload. For this exact site (including protocol and port), Astra pauses automatic sleep and automatic native playback. Page requests skip optional Astra ad, tracker and artwork filters. Explicit blocks, worker filters and browser security settings still apply. Use the same switch to turn it off.
 

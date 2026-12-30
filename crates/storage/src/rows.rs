@@ -1,5 +1,7 @@
 use crate::privacy;
-use model::{ClosedGroupLocation, Group, Link, Settings, State, Tab, Window};
+use model::{
+    BookmarkBarKey, ClosedGroupLocation, Group, Link, SavedGroup, Settings, State, Tab, Window,
+};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -25,6 +27,9 @@ const CLOSED_WINDOW_GROUPS: i64 = 9;
 const BOOKMARKS: i64 = 10;
 const HISTORY: i64 = 11;
 const BOOKMARK_FOLDERS: i64 = 12;
+pub(crate) const BOOKMARK_BAR_ORDER: i64 = 13;
+pub(crate) const SAVED_GROUPS: i64 = 14;
+pub(crate) const SAVED_GROUP_TABS: i64 = 15;
 
 // Keep a single committed, typed snapshot instead of a tree of JSON strings. A queued
 // snapshot is complete even if an earlier save is coalesced, fails or commits meanwhile.
@@ -64,6 +69,7 @@ pub(crate) struct Snapshot {
     history: LinkPages,
     inventory: Arc<Vec<String>>,
     bookmark_folders: Pages<String>,
+    bookmark_bar_order: Pages<BookmarkBarKey>,
 }
 
 #[derive(Serialize)]
@@ -72,6 +78,23 @@ struct SessionSnapshot {
     windows: Vec<WindowSnapshot>,
     closed_windows: Vec<WindowSnapshot>,
     closed: TabPages,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    saved_groups: Vec<SavedGroupSnapshot>,
+}
+
+#[derive(Serialize)]
+struct SavedGroupSnapshot {
+    #[serde(flatten)]
+    header: SavedGroupHeader,
+    tabs: TabPages,
+}
+
+#[derive(Serialize, Deserialize, PartialEq)]
+struct SavedGroupHeader {
+    source_group: u64,
+    name: String,
+    color: String,
+    active: usize,
 }
 
 #[derive(Serialize)]
@@ -91,6 +114,8 @@ struct WindowHeader {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     streaming_pair: Option<[u64; 2]>,
     bounds: Option<[i32; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    side_panel: Option<model::SidePanelSection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     closed_order: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -118,6 +143,23 @@ impl Snapshot {
                     &mut old_by_id,
                 ),
                 closed: TabPages::capture(&session.closed, previous.map(|s| &s.session.closed)),
+                saved_groups: session
+                    .saved_groups
+                    .iter()
+                    .enumerate()
+                    .map(|(index, group)| {
+                        let old = previous.and_then(|s| s.session.saved_groups.get(index));
+                        SavedGroupSnapshot {
+                            header: SavedGroupHeader {
+                                source_group: group.source_group,
+                                name: group.name.clone(),
+                                color: group.color.clone(),
+                                active: group.active,
+                            },
+                            tabs: TabPages::capture(&group.tabs, old.map(|old| &old.tabs)),
+                        }
+                    })
+                    .collect(),
             },
             bookmarks: LinkPages::capture(&state.bookmarks, previous.map(|s| &s.bookmarks)),
             history: LinkPages::capture(&state.history, previous.map(|s| &s.history)),
@@ -128,6 +170,10 @@ impl Snapshot {
             bookmark_folders: Pages::capture(
                 &state.bookmark_folders,
                 previous.map(|s| &s.bookmark_folders),
+            ),
+            bookmark_bar_order: Pages::capture(
+                &state.bookmark_bar_order,
+                previous.map(|s| &s.bookmark_bar_order),
             ),
         }
     }
@@ -141,8 +187,29 @@ impl Snapshot {
         }
         self.bookmarks.redact();
         self.history.redact();
+        // The order uses URL identity. Drop a key when its URL must be redacted.
+        if self
+            .bookmark_bar_order
+            .0
+            .iter()
+            .flat_map(|page| page.iter())
+            .any(|key| !privacy::safe_bookmark_bar_key(key))
+        {
+            let safe: Vec<_> = self
+                .bookmark_bar_order
+                .0
+                .iter()
+                .flat_map(|page| page.iter())
+                .filter(|key| privacy::safe_bookmark_bar_key(key))
+                .cloned()
+                .collect();
+            self.bookmark_bar_order = Pages::capture(&safe, Some(&self.bookmark_bar_order));
+        }
         let mut scratch = Tab::default();
         self.session.closed.redact(&mut scratch);
+        for group in &mut self.session.saved_groups {
+            group.tabs.redact(&mut scratch);
+        }
         for window in self
             .session
             .windows
@@ -209,6 +276,35 @@ impl Snapshot {
             &self.bookmark_folders,
             old.map(|s| &s.bookmark_folders),
         )?;
+        changes.pages(
+            BOOKMARK_BAR_ORDER,
+            0,
+            &self.bookmark_bar_order,
+            old.map(|s| &s.bookmark_bar_order),
+        )?;
+        let old_groups = old.map_or(&[][..], |s| s.session.saved_groups.as_slice());
+        for (index, group) in self.session.saved_groups.iter().enumerate() {
+            let position = index as i64;
+            let previous = old_groups.get(index);
+            changes.item(
+                (SAVED_GROUPS, 0, position),
+                &group.header,
+                previous.map(|old| &old.header),
+            )?;
+            changes.tabs(
+                SAVED_GROUP_TABS,
+                position,
+                &group.tabs,
+                previous.map(|old| &old.tabs),
+            )?;
+        }
+        let remaining = self.session.saved_groups.len();
+        if old_groups.len() > remaining {
+            changes.write((SAVED_GROUPS, 0, remaining as i64), None)?;
+            for index in remaining..old_groups.len() {
+                changes.write((SAVED_GROUP_TABS, index as i64, 0), None)?;
+            }
+        }
         Ok(changes.changed)
     }
 }
@@ -249,6 +345,7 @@ fn capture_windows<'a>(
                     split: window.split,
                     streaming_pair: window.streaming_pair,
                     bounds: window.bounds,
+                    side_panel: window.side_panel,
                     closed_order: window.closed_order,
                     closed_group: window.closed_group,
                 },
@@ -428,6 +525,31 @@ impl Decoder {
             BOOKMARK_FOLDERS if owner == 0 => {
                 push(&mut state.bookmark_folders, position, parse(payload)?)?
             }
+            SAVED_GROUPS if owner == 0 => {
+                let header: SavedGroupHeader = parse(payload)?;
+                push(
+                    &mut state.session.saved_groups,
+                    position,
+                    SavedGroup {
+                        source_group: header.source_group,
+                        name: header.name,
+                        color: header.color,
+                        active: header.active,
+                        tabs: Vec::new(),
+                    },
+                )?;
+            }
+            SAVED_GROUP_TABS => {
+                let group = state
+                    .session
+                    .saved_groups
+                    .get_mut(owner as usize)
+                    .ok_or("Missing saved group for tab record")?;
+                push(&mut group.tabs, position, parse(payload)?)?;
+            }
+            BOOKMARK_BAR_ORDER if owner == 0 => {
+                push(&mut state.bookmark_bar_order, position, parse(payload)?)?
+            }
             _ => return Err("Unrecognized session record".into()),
         }
         Ok(())
@@ -454,6 +576,7 @@ fn push_window(windows: &mut Vec<Window>, position: i64, payload: &str) -> Resul
         split: header.split,
         streaming_pair: header.streaming_pair,
         bounds: header.bounds,
+        side_panel: header.side_panel,
         closed_order: header.closed_order,
         closed_group: header.closed_group,
         tabs: Vec::new(),

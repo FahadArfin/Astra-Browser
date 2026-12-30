@@ -100,17 +100,25 @@ pub fn dark(s: &Settings) -> bool {
     resolve_dark(s, high_contrast())
 }
 
+pub fn system_dark() -> bool {
+    resolve_system_dark(high_contrast())
+}
+
 fn resolve_dark(s: &Settings, high: bool) -> bool {
+    if !high && s.theme.eq_ignore_ascii_case("dark") {
+        return true;
+    }
+    if !high && s.theme.eq_ignore_ascii_case("light") {
+        return false;
+    }
+    resolve_system_dark(high)
+}
+
+fn resolve_system_dark(high: bool) -> bool {
     if high {
         let color = unsafe { GetSysColor(COLOR_WINDOW) };
         return ((color & 255) * 299 + ((color >> 8) & 255) * 587 + ((color >> 16) & 255) * 114)
             < 128000;
-    }
-    if s.theme.eq_ignore_ascii_case("dark") {
-        return true;
-    }
-    if s.theme.eq_ignore_ascii_case("light") {
-        return false;
     }
     let mut enabled = 1u32;
     let mut n = 4;
@@ -279,7 +287,7 @@ pub fn site_tooltip(tab: Option<&Tab>) -> String {
         SiteCue::Unknown => {
             return "Cannot identify this site. Avoid entering sensitive information.".into();
         }
-        SiteCue::Failed => "Page failed to load. Connection details may be unavailable.",
+        SiteCue::Failed => "Page failed to load. Open Site information for details.",
         SiteCue::Http => "HTTP is unencrypted. Avoid entering passwords or payment details.",
         SiteCue::CheckHost => CHECK_HOST,
         SiteCue::Https => "HTTPS address. Open site information to check the connection.",
@@ -371,10 +379,12 @@ struct ChromeState<'a> {
     window: &'a Window,
     toolbar_extensions: &'a [model::ToolbarExtension],
     site_muted_tabs: &'a HashSet<u64>,
+    selected_tabs: &'a HashSet<u64>,
     hover: Option<Action>,
     hover_level: &'a dyn Fn(Action) -> u32,
     private: bool,
     focus_level: u32,
+    load_progress: Option<u32>,
 }
 
 impl ChromeState<'_> {
@@ -895,11 +905,60 @@ impl<'a> Canvas<'a> {
     }
 
     unsafe fn favicon(&self, id: u64, r: RECT, side: i32, bg: u32) -> bool {
+        icons::get(id).is_some_and(|icon| self.favicon_image(&icon, r, side, bg))
+    }
+
+    unsafe fn favicon_image(
+        &self,
+        icon: &std::sync::Arc<icons::Icon>,
+        r: RECT,
+        side: i32,
+        bg: u32,
+    ) -> bool {
         if let Some(gpu) = self.gpu {
-            gpu.icons.borrow_mut().favicon(gpu.ctx, id, r, side, bg)
+            gpu.icons.borrow_mut().favicon(gpu.ctx, icon, r, side)
         } else {
-            icons::draw(self.dc, id, r, side, bg)
+            icons::draw_image(self.dc, icon, r, side, bg)
         }
+    }
+
+    fn bookmark_button(
+        &self,
+        bounds: RECT,
+        label: &str,
+        glyph: &str,
+        origin: Option<&str>,
+        hover: u32,
+    ) {
+        let p = self.colors;
+        let background = blend(p.surface, p.hover, hover);
+        if hover != 0 {
+            self.rounded(bounds, self.d(5), background);
+        }
+        let icon_bounds = rect(
+            bounds.left + self.d(7),
+            bounds.top,
+            bounds.left + self.d(23),
+            bounds.bottom,
+        );
+        let cached = origin.and_then(icons::bookmark).is_some_and(|icon| unsafe {
+            self.favicon_image(&icon, icon_bounds, self.d(16), background)
+        });
+        if !cached {
+            self.glyph(icon_bounds, glyph, blend(p.sub, p.hover_text, hover), false);
+        }
+        self.label(
+            rect(
+                bounds.left + self.d(29),
+                bounds.top,
+                bounds.right - self.d(5),
+                bounds.bottom,
+            ),
+            label,
+            Face::Small,
+            blend(p.ink, p.hover_text, hover),
+            false,
+        );
     }
     fn focus_ring(&self, bounds: RECT) {
         let p = self.colors;
@@ -1156,7 +1215,12 @@ impl<'a> Canvas<'a> {
                 blend(p.surface, p.accent, 8 + lift + 6 * hot / 100)
             }
         } else {
-            let base = if !p.high && Some(id) == w.split {
+            let base = if state.selected_tabs.contains(&id) {
+                if p.high {
+                    return p.hover;
+                }
+                blend(p.tray, p.accent, if p.dark { 28 } else { 18 })
+            } else if !p.high && Some(id) == w.split {
                 blend(p.tray, p.accent, 5)
             } else {
                 p.tray
@@ -1218,6 +1282,7 @@ impl<'a> Canvas<'a> {
         let d = |n| self.d(n);
         let (w, hover_level) = (state.window, state.hover_level);
         let active = tab.id == w.active;
+        let selected = state.selected_tabs.contains(&tab.id);
         let split = Some(tab.id) == w.split;
         let lifted = style == TabStyle::Lifted;
         let hot_level =
@@ -1249,11 +1314,11 @@ impl<'a> Canvas<'a> {
             let strength = if p.dark { 18 } else { 14 };
             blend(base, color, level.min(100) * strength / 100)
         });
-        let highlighted = p.high && (active || lifted || hot_level != 0);
+        let highlighted = p.high && (active || selected || lifted || hot_level != 0);
         let fg = if highlighted {
             p.hover_text
         } else {
-            let ink = if active || split || lifted {
+            let ink = if active || selected || split || lifted {
                 p.ink
             } else {
                 // A saturated preview can reduce contrast for an inactive title.
@@ -1291,8 +1356,31 @@ impl<'a> Canvas<'a> {
             let inset_width = d(if lifted { 2 } else { 1 });
             self.rounded(r, 8, edge);
             self.rounded(inset(r, inset_width, inset_width), 7, bg);
-        } else if hot_level != 0 || active || style == TabStyle::Sliding || tint.is_some() {
+        } else if hot_level != 0
+            || active
+            || selected
+            || style == TabStyle::Sliding
+            || tint.is_some()
+        {
             self.rounded(r, 8, bg);
+        }
+        if selected {
+            let rail = if horizontal {
+                rect(
+                    r.left + d(9),
+                    r.bottom - d(3),
+                    r.right - d(9),
+                    r.bottom - d(1),
+                )
+            } else {
+                rect(
+                    r.right - d(4),
+                    r.top + d(7),
+                    r.right - d(2),
+                    r.bottom - d(7),
+                )
+            };
+            self.rounded(rail, 1, if p.high { p.hover_text } else { p.accent });
         }
         if let Some((color, level)) = feedback.filter(|_| {
             (lifted && group_tint.is_some()) || hint.is_some_and(|hint| !p.high || hint.ready)
@@ -1318,6 +1406,7 @@ impl<'a> Canvas<'a> {
         if tab.group.is_none()
             && horizontal
             && !active
+            && !selected
             && !split
             && !lifted
             && hot_level == 0
@@ -1351,7 +1440,9 @@ impl<'a> Canvas<'a> {
         } else {
             "\u{e774}"
         };
-        let audio = if tab.muted || state.site_muted_tabs.contains(&tab.id) {
+        let site_muted = state.site_muted_tabs.contains(&tab.id);
+        let speaker = crate::tab_speaker_bounds(r, self.dpi, tab, site_muted);
+        let audio = if tab.muted || site_muted {
             Some("\u{e74f}")
         } else if tab.audio {
             Some("\u{e767}")
@@ -1386,7 +1477,7 @@ impl<'a> Canvas<'a> {
         };
         if compact {
             let width = r.right - r.left;
-            if hot_level != 0 && width >= d(24) {
+            if speaker.is_none() && hot_level != 0 && width >= d(24) {
                 if width >= d(40) {
                     let slot = rect(r.left, r.top, r.right - d(21), r.bottom);
                     if dormant {
@@ -1409,7 +1500,9 @@ impl<'a> Canvas<'a> {
                     true,
                 );
             }
-            if dormant {
+            if let Some(speaker) = speaker {
+                self.glyph(speaker, "\u{e767}", cue_ink, true);
+            } else if dormant {
                 dormant_icon(primary);
             } else if attention || settings {
                 self.glyph(primary, status, status_color, false);
@@ -1433,13 +1526,9 @@ impl<'a> Canvas<'a> {
             return;
         }
         if let Some(audio) = audio {
-            self.glyph(
-                rect(right - d(20), r.top, right, r.bottom),
-                audio,
-                cue_ink,
-                true,
-            );
-            right -= d(20);
+            let bounds = speaker.unwrap_or_else(|| rect(right - d(20), r.top, right, r.bottom));
+            self.glyph(bounds, audio, cue_ink, true);
+            right = bounds.left;
         }
         let available = right - left;
         if available >= d(54) || ((settings || pending || tab.pinned) && available >= d(28)) {
@@ -1983,7 +2072,21 @@ impl<'a> Canvas<'a> {
         }
         // The toolbar is opaque. Cover only the surrounding tray so a
         // direct repaint never clears the toolbar to a different color.
-        self.fill_outside(dirty, bar, p.tray);
+        let chrome_background = rect(
+            bar.left,
+            bar.top,
+            bar.right,
+            bar.bottom.max(l.bookmark_bar.bottom),
+        );
+        self.fill_outside(dirty, chrome_background, p.tray);
+        if overlaps(l.bookmark_bar, dirty) {
+            self.fill(l.bookmark_bar, p.surface);
+            let row = l.bookmark_bar;
+            self.fill(
+                rect(row.left, row.bottom - self.d(1), row.right, row.bottom),
+                p.edge,
+            );
+        }
         // A direct paint retains the window's exact update region. Avoid
         // finding tabs, parsing addresses and drawing icons in the gap
         // between two independently invalidated controls.
@@ -2006,6 +2109,27 @@ impl<'a> Canvas<'a> {
                     }
                 }
             }
+        }
+        if let Some((track, progress)) = l
+            .load_progress_bounds(self.dpi)
+            .filter(|r| visible(*r))
+            .zip(state.load_progress)
+        {
+            let width = track.right - track.left;
+            let segment = width / 4;
+            let progress = if p.high { 500 } else { progress.min(1_000) };
+            let left = track.left + ((width - segment) as i64 * i64::from(progress) / 1_000) as i32;
+            if !p.high {
+                self.fill(track, blend(p.surface, p.accent, 18));
+            }
+            self.fill(
+                rect(left, track.top, left + segment, track.bottom),
+                if p.high {
+                    p.ink
+                } else {
+                    blend(p.surface, p.accent, 78)
+                },
+            );
         }
         if bar.left > 0 {
             self.fill(
@@ -2077,6 +2201,16 @@ impl<'a> Canvas<'a> {
         let paint_groups = || paint_layer(false);
         let moving = tab_motion
             .is_some_and(|motion| self.moving_tabs(l, state, motion, &visible, &paint_groups));
+        if let Some((motion, tab)) = l
+            .tab_lifecycle
+            .as_ref()
+            .filter(|motion| !moving && visible(motion.bounds))
+            .and_then(|motion| motion.closed.as_deref().map(|tab| (motion, tab)))
+        {
+            self.draw_folded(motion.bounds, Some(motion.clip), || {
+                self.tab(motion.bounds, tab, state, bar.left == 0, TabStyle::Static);
+            });
+        }
         // Hit precedence is the reverse of draw order.
         for (index, &(r, a)) in l.hits[..l.chrome_count].iter().enumerate().rev() {
             if let Some((_, _, cover)) = l.raised_group.filter(|(_, count, _)| index + 1 == *count)
@@ -2105,6 +2239,31 @@ impl<'a> Canvas<'a> {
                 continue;
             }
             match a {
+                Action::BookmarkBarItem(index) => {
+                    let button = &l.bookmark_buttons[index];
+                    let glyph = if button.origin.is_some() {
+                        "\u{e774}"
+                    } else {
+                        "\u{e8b7}"
+                    };
+                    self.bookmark_button(
+                        r,
+                        &button.title,
+                        glyph,
+                        button.origin.as_deref(),
+                        hover_level(a),
+                    );
+                }
+                Action::BookmarkBarOverflow if l.bookmark_buttons.is_empty() => {
+                    self.bookmark_button(r, "Manage bookmarks", "\u{e728}", None, hover_level(a));
+                }
+                Action::BookmarkBarOverflow => {
+                    let level = hover_level(a);
+                    if level != 0 {
+                        self.rounded(r, self.d(5), blend(p.surface, p.hover, level));
+                    }
+                    self.glyph(r, "\u{e76c}", blend(p.ink, p.hover_text, level), true);
+                }
                 Action::Select(id) | Action::Close(id) => {
                     if !moving {
                         let lifecycle = l.tab_lifecycle.as_ref().filter(|tab| tab.id == id);
@@ -2116,14 +2275,9 @@ impl<'a> Canvas<'a> {
                                     .then_some(bounds)
                             })
                         });
-                        let draw = || {
-                            if let Some(tab) = lifecycle.and_then(|tab| tab.closed.as_deref()) {
-                                self.tab(r, tab, state, bar.left == 0, TabStyle::Static);
-                            } else {
-                                self.tab_control(r, a, state, bar.left == 0, TabStyle::Static);
-                            }
-                        };
-                        self.draw_folded(r, clip, draw);
+                        self.draw_folded(r, clip, || {
+                            self.tab_control(r, a, state, bar.left == 0, TabStyle::Static);
+                        });
                     }
                 }
                 Action::ToggleGroup(_) | Action::FocusAddress => {}
@@ -2328,6 +2482,7 @@ unsafe fn present_region(
 
 /// Draw only the invalidated portion. The edit control and WebView2 child
 /// windows are clipped by the host's WS_CLIPCHILDREN window style.
+/// The optional loading indicator position is in thousandths of its travel.
 ///
 /// # Safety
 /// `hwnd` must be the live window receiving WM_PAINT on its owning UI thread.
@@ -2340,6 +2495,7 @@ pub unsafe fn paint(
     w: &Window,
     s: &Settings,
     site_muted_tabs: &HashSet<u64>,
+    selected_tabs: &HashSet<u64>,
     hover: Option<Action>,
     hover_level: impl Fn(Action) -> u32,
     private: bool,
@@ -2353,6 +2509,7 @@ pub unsafe fn paint(
     tab_drop_marker: Option<RECT>,
     tab_motion: Option<&TabMotion>,
     selection: Option<(u64, u32)>,
+    load_progress: Option<u32>,
     address_stats: &Cell<AddressPaintStats>,
     strip: &ChromeSurface,
 ) {
@@ -2448,6 +2605,7 @@ pub unsafe fn paint(
                 })
             }),
             selection: selection.filter(|_| !p.high && !s.vertical && tab_motion.is_none()),
+            selected_tabs,
             active_left: l.hits[..l.chrome_count]
                 .iter()
                 .find_map(|(r, a)| (*a == Action::Select(w.active)).then_some(r.left)),
@@ -2458,8 +2616,14 @@ pub unsafe fn paint(
             hover_level: &hover_level,
             private,
             focus_level,
+            load_progress,
         };
-        let band = rect(0, 0, l.toolbar.right, l.toolbar.bottom);
+        let band = rect(
+            0,
+            0,
+            l.toolbar.right,
+            l.toolbar.bottom.max(l.bookmark_bar.bottom),
+        );
         let eligible = s.gpu_strip
             && l.chrome_count != 0
             && !p.high
@@ -2691,10 +2855,12 @@ fn toolbar_and_caption_buttons_fade_between_resting_and_hovered_fill() {
                     group_tints: [None; 2],
                     grouping: None,
                     selection: None,
+                    load_progress: None,
                     active_left: None,
                     window: &window,
                     toolbar_extensions: &[],
                     site_muted_tabs: &muted,
+                    selected_tabs: &HashSet::new(),
                     hover: (amount == 100).then_some(Action::Menu),
                     hover_level: &|_| amount,
                     private: false,
@@ -2823,10 +2989,12 @@ fn contrast_chrome_paints_windows_system_colors() {
                 group_tints: [None; 2],
                 grouping: None,
                 selection: None,
+                load_progress: None,
                 active_left: None,
                 window: &window,
                 toolbar_extensions: &[],
                 site_muted_tabs: &HashSet::new(),
+                selected_tabs: &HashSet::new(),
                 hover: None,
                 hover_level: &|_| 0,
                 private: true,

@@ -1,13 +1,24 @@
 use crate::{home, px, rect};
 use model::{Action, Group, Settings, Tab, Window};
 use std::collections::{HashMap, VecDeque};
+use std::rc::Rc;
 use windows_sys::Win32::{
     Foundation::RECT,
     UI::WindowsAndMessaging::{HTCAPTION, HTCLIENT, HTCLOSE, HTMAXBUTTON, HTMINBUTTON},
 };
 
+mod bookmark_bar;
 mod groups;
 mod tab_lifecycle;
+
+pub use bookmark_bar::BookmarkButton;
+
+#[derive(Default)]
+pub struct LayoutTools {
+    pub private: bool,
+    pub bookmarks: Rc<[BookmarkButton]>,
+    pub side_panel: bool,
+}
 
 #[derive(Default, Clone)]
 pub struct Layout {
@@ -15,8 +26,11 @@ pub struct Layout {
     pub(crate) fold_clip: Option<(u64, RECT)>,
     pub(crate) tab_lifecycle: Option<tab_lifecycle::Paint>,
     pub address: RECT,
+    pub bookmark_bar: RECT,
+    pub(crate) bookmark_buttons: Rc<[BookmarkButton]>,
     pub content: RECT,
     pub second: Option<RECT>,
+    pub side_panel: Option<RECT>,
     pub hits: Vec<(RECT, Action)>,
     /// Windows non-client hit codes share their bounds with the painted buttons.
     pub controls: [(RECT, u32); 3],
@@ -51,6 +65,36 @@ pub(crate) fn group_title(group: &Group) -> &str {
 pub(crate) fn group_chip_width(group: &Group, dpi: u32) -> i32 {
     let characters = group_title(group).chars().take(18).count() as i32;
     px((24 + 7 * characters).max(44), dpi)
+}
+
+/// The playing speaker keeps its own slot when hover reveals the close button.
+pub fn tab_speaker_bounds(r: RECT, dpi: u32, tab: &Tab, site_muted: bool) -> Option<RECT> {
+    if !tab.audio
+        || tab.muted
+        || site_muted
+        || tab.loading
+        || tab.failed
+        || tab.sleeping
+        || tab.discarded
+        || tab.url == model::SETTINGS_URL
+    {
+        return None;
+    }
+    let d = |n| px(n, dpi);
+    let width = r.right - r.left;
+    if width < d(24) {
+        return Some(r);
+    }
+    if width < d(88) {
+        return Some(rect(
+            r.left,
+            r.top,
+            r.right - d(22).min((width - 1) / 2),
+            r.bottom,
+        ));
+    }
+    let right = r.right - d(32);
+    Some(rect(right - d(20), r.top, right, r.bottom))
 }
 
 #[derive(Clone, Copy)]
@@ -130,6 +174,16 @@ impl Layout {
         self.toolbar.bottom
     }
 
+    /// The painted activity strip fits in the gap below the address field.
+    pub fn load_progress_bounds(&self, dpi: u32) -> Option<RECT> {
+        let d = |n| px(n, dpi).max(1);
+        let left = self.omnibox.left + d(8);
+        let right = self.omnibox.right - d(8);
+        let top = self.omnibox.bottom + d(1);
+        let bottom = (top + d(2)).min(self.toolbar.bottom - d(1));
+        (right - left >= d(24) && top < bottom).then(|| rect(left, top, right, bottom))
+    }
+
     /// Tabs eligible for this strip that do not fit in its current layout.
     pub fn hidden_tab_count(&self) -> usize {
         self.hidden
@@ -147,10 +201,23 @@ impl Layout {
         if let Some((_, code)) = self.controls.iter().find(|(r, _)| inside(r)) {
             return *code;
         }
-        if inside(&self.drag) && self.hit(x, y).is_none() {
+        let departing_tab = self
+            .tab_lifecycle
+            .as_ref()
+            .is_some_and(|tab| tab.closed.is_some() && inside(&tab.bounds));
+        if inside(&self.drag) && self.hit(x, y).is_none() && !departing_tab {
             return HTCAPTION;
         }
         HTCLIENT
+    }
+
+    pub fn empty_tab_strip_at(&self, x: i32, y: i32) -> bool {
+        let gap = self.caption_backdrop;
+        // Only the horizontal layout places the toolbar below the tab strip.
+        self.toolbar.top > 0
+            && (gap.left..gap.right).contains(&x)
+            && (gap.top..gap.bottom).contains(&y)
+            && self.frame_hit(x, y) == HTCAPTION
     }
 
     fn add(&mut self, r: RECT, action: Action) {
@@ -458,6 +525,29 @@ pub fn layout_with_privacy(
     fullscreen: bool,
     private: bool,
 ) -> Layout {
+    layout_with_tools(
+        width,
+        height,
+        dpi,
+        w,
+        s,
+        fullscreen,
+        LayoutTools {
+            private,
+            ..LayoutTools::default()
+        },
+    )
+}
+
+pub fn layout_with_tools(
+    width: i32,
+    height: i32,
+    dpi: u32,
+    w: &Window,
+    s: &Settings,
+    fullscreen: bool,
+    tools: LayoutTools,
+) -> Layout {
     let d = |n| px(n, dpi);
     let mut l = Layout::default();
     let active = w.active_tab();
@@ -520,26 +610,40 @@ pub fn layout_with_privacy(
         } else {
             l.horizontal(w, s, dpi, controls_left - d(4));
         }
-        l.navigation(active, s, dpi, private);
+        l.navigation(active, s, dpi, tools.private);
+        if !tools.private && bookmark_bar::visible(s.bookmark_bar, active) {
+            l.place_bookmark_bar(height, dpi, s.compact, tools.bookmarks);
+        }
     }
     l.chrome_count = l.hits.len();
     l.content = rect(
         l.toolbar.left.min(width),
-        l.toolbar.bottom.min(height),
+        l.toolbar.bottom.max(l.bookmark_bar.bottom).min(height),
         width,
         height,
     );
-    if let Some(tab) = second.filter(|_| width - l.content.left > d(16)) {
-        let mid = (width + l.content.left - split_gap) / 2;
+    let mut page_right = width;
+    if tools.side_panel && !tools.private && !fullscreen && height - l.content.top >= d(215) {
+        let min_page = d(if second.is_some() { 490 } else { 230 });
+        let dock_width = (width - l.content.left - min_page - split_gap).min(d(310));
+        if dock_width >= d(244) {
+            let dock_left = width - dock_width;
+            l.side_panel = Some(rect(dock_left, l.content.top, width, height));
+            page_right = dock_left - split_gap;
+            l.content.right = page_right;
+        }
+    }
+    if let Some(tab) = second.filter(|_| page_right - l.content.left > d(16)) {
+        let mid = (page_right + l.content.left - split_gap) / 2;
         l.content.right = mid;
         let top = l.content.top;
         l.content.top = (top + d(if s.compact { 24 } else { 28 })).min(height);
         let left = rect(l.content.left, top, mid, l.content.top);
-        let right = rect(mid + split_gap, top, width, l.content.top);
+        let right = rect(mid + split_gap, top, page_right, l.content.top);
         l.headers = Some([left, right]);
         l.add(left, Action::Select(w.active));
         l.add(right, Action::Select(tab.id));
-        let pane = rect(mid + split_gap, l.content.top, width, height);
+        let pane = rect(mid + split_gap, l.content.top, page_right, height);
         l.second = Some(pane);
         if tab.url.is_empty() {
             let x = (pane.left + pane.right) / 2;

@@ -6,6 +6,7 @@ use super::{
     adapter, gpu_engine_label, instance_pid, players, processes, GpuMap, GpuMemory, GpuQuery,
     GpuUsage, Process,
 };
+use model::lifecycle::SystemMemory;
 use std::{
     collections::{BTreeMap, HashMap},
     mem::size_of,
@@ -40,7 +41,7 @@ impl Drop for WorkerSlot {
 pub(crate) struct Snapshot {
     pub gpu: Option<Receiver<(String, String)>>,
     pub commit_mib: u64,
-    pub system_load: u32,
+    pub system_memory: SystemMemory,
     pub resident: String,
 }
 
@@ -121,7 +122,7 @@ pub(crate) fn sample(env: Option<&ICoreWebView2Environment>, hwnd: HWND) -> Snap
     Snapshot {
         gpu: start_worker(pids, window_output),
         commit_mib: commit / 1048576,
-        system_load: super::system_memory_load(),
+        system_memory: super::system_memory(),
         resident: resident.describe(count),
     }
 }

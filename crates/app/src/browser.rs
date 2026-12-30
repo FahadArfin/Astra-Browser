@@ -290,6 +290,23 @@ impl App {
         self.capture_pending = None;
     }
 
+    fn restore_frame(&self, id: u64) -> Option<&Frame> {
+        self.state
+            .session
+            .window_for_tab(id)
+            .and_then(|wid| self.frames.get(&wid))
+    }
+
+    pub(super) fn revoke_restore_preview(&self, wid: u64, id: u64) {
+        if self
+            .frames
+            .get(&wid)
+            .is_some_and(|f| f.clear_restore_preview(Some(id)))
+        {
+            queue(Msg::RestorePreview(wid));
+        }
+    }
+
     pub(super) fn sync(&mut self) -> Result<(), String> {
         self.retire_settings_pages();
         self.native_players.retain(|p| {
@@ -366,7 +383,34 @@ impl App {
                     t.discarded = false;
                 }
             }
+            let start_restore = frame.selected_tab_changed(w.active)
+                && !self.live.contains_key(&w.active)
+                && !self.creating.reserved(w.active)
+                && !eager.contains(&w.active)
+                && !self.signins.contains_key(&w.active)
+                && !self
+                    .native_players
+                    .iter()
+                    .any(|player| player.tab == w.active);
+            let restoring = start_restore || frame.showing_restore_preview(w.active);
+            let allowed = !restoring
+                || !self.state.settings.https_only
+                || w.active_tab()
+                    .is_some_and(|tab| navigation::allowed_in_https_only(&tab.url));
+            frame.set_bookmark_bar(&self.bookmark_bar);
             let (r, second) = frame.sync(w, &self.state.settings);
+            frame.refresh_side_panel(
+                &self.state.history,
+                &self.state.bookmarks,
+                self.store.as_ref(),
+                false,
+            );
+            frame.update_restore_preview(
+                w,
+                r,
+                self.state.settings.tab_previews && !minimized && !self.engine_failed && allowed,
+                start_restore,
+            );
             native_home_visible |= !minimized && w.active_tab().is_none_or(|t| t.url.is_empty());
             frame.set_content_panel(null_mut());
             for (ti, t) in w.tabs.iter_mut().enumerate() {
@@ -516,7 +560,8 @@ impl App {
                         continue;
                     }
                     l.bounds = Some(coords);
-                    if !l.shown {
+                    let frame = &self.frames[&w.id];
+                    if !l.shown && !frame.showing_restore_preview(id) {
                         // A hidden controller misses host move and display
                         // notifications. Refresh its output before showing it
                         // even when its client bounds have not changed.
@@ -524,6 +569,15 @@ impl App {
                         l.shown = l.view.controller.SetIsVisible(true).is_ok();
                         if l.shown {
                             l.view.observe_activity();
+                            if std::mem::take(&mut l.focus_after_restore)
+                                && w.active == id
+                                && frame.can_focus_new_content()
+                            {
+                                let _ = l
+                                    .view
+                                    .controller
+                                    .MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+                            }
                         } else {
                             detached.push(id);
                         }
@@ -593,6 +647,12 @@ impl App {
                                 timer,
                                 started: Instant::now(),
                                 lease: Rc::new(l.view.core.clone()),
+                                restore: (t.url.len() <= ui::previews::MAX_RESTORE_ADDRESS
+                                    && navigation::storable_url(&t.url).is_some()
+                                    && !navigation::credentials::sensitive_title(&t.title))
+                                .then(|| l.view.document_stamp_for_source(&t.url))
+                                .flatten()
+                                .map(|stamp| (t.url.as_str().into(), stamp)),
                             };
                             let lease = Rc::downgrade(&pending.lease);
                             self.capture_pending = Some(pending);
@@ -750,7 +810,12 @@ impl App {
                 .filter(|_| w.active_tab().is_some_and(|t| t.url == model::SETTINGS_URL))
             {
                 tab.panel.focus();
-            } else if let Some(l) = self.live.get(&w.active) {
+            } else if let Some(l) = self.live.get(&w.active).filter(|_| {
+                !self
+                    .frames
+                    .get(&wid)
+                    .is_some_and(|frame| frame.showing_restore_preview(w.active))
+            }) {
                 unsafe {
                     let _ = l
                         .view
@@ -765,12 +830,6 @@ impl App {
         }
     }
     pub(super) fn go(&mut self, wid: u64, input: &str) -> Result<(), String> {
-        if let Some(w) = self.state.session.window(wid) {
-            self.native_attempts.remove(&w.active);
-        }
-        self.go_inner(wid, input)
-    }
-    pub(super) fn go_inner(&mut self, wid: u64, input: &str) -> Result<(), String> {
         let Some(w) = self.state.session.window(wid) else {
             return Ok(());
         };
@@ -782,6 +841,14 @@ impl App {
         if !navigation::allowed(&url) {
             return Err("Only HTTP and HTTPS pages can be opened here.".into());
         }
+        if self
+            .native_attempts
+            .get(&id)
+            .is_some_and(|attempt| !attempt.matches_url(&url))
+        {
+            self.native_attempts.remove(&id);
+        }
+        self.revoke_restore_preview(wid, id);
         self.popup.hide();
         self.native_players.retain(|p| p.tab != id);
         if self.state.session.tab(id).is_none() {
@@ -830,6 +897,49 @@ impl App {
             .find_map(|(wi, w)| w.tabs.iter().position(|t| t.id == id).map(|ti| (wi, ti)))
     }
 
+    fn adjust_tab_volume(&self, wid: u64, id: u64, source: &str, percent: i8) {
+        let Some(tab) = self
+            .state
+            .session
+            .window(wid)
+            .and_then(|window| window.visible_tabs().find(|tab| tab.id == id))
+        else {
+            return;
+        };
+        if tab.url != source
+            || !tab.audio
+            || tab.muted
+            || tab.loading
+            || tab.sleeping
+            || tab.discarded
+            || tab.failed
+            || self
+                .state
+                .settings
+                .muted_sites
+                .contains(&navigation::origin(source))
+        {
+            return;
+        }
+        if let Some(player) = self
+            .native_players
+            .iter()
+            .find(|p| p.tab == id && !p.pending)
+        {
+            player.adjust_tab_volume(percent);
+        } else if let Some(live) = self.live.get(&id) {
+            if !live.muted
+                && live.suspended_at.is_none()
+                && live
+                    .view
+                    .committed_document_source()
+                    .is_some_and(|(current, document)| current == source && document.is_current())
+            {
+                media::adjust_playing_volume(&live.view.core, source, percent);
+            }
+        }
+    }
+
     fn sync_page_chrome(&mut self, wi: usize, ti: usize) -> Result<(), String> {
         let window = &self.state.session.windows[wi];
         let tab = &window.tabs[ti];
@@ -853,6 +963,7 @@ impl App {
         let Some((wi, ti)) = self.page_location(id) else {
             return Ok(());
         };
+        let wid = self.state.session.windows[wi].id;
         // Consume only adjacent updates from this controller. Never hold the
         // queue borrow across a WebView call, or cross a document boundary.
         let adjacent = std::iter::from_fn(|| {
@@ -878,6 +989,7 @@ impl App {
         });
         let mut changed = false;
         let mut invalidated = false;
+        let mut preview_revoked = false;
         // Bound work per dispatch so an active feed still yields to input.
         for event in std::iter::once(first).chain(adjacent).take(8) {
             match event {
@@ -891,7 +1003,14 @@ impl App {
                 Event::Source {
                     url, new_document, ..
                 } => {
-                    if !invalidated {
+                    let first_restore_source = self.frames.get(&wid).is_some_and(|frame| {
+                        frame.keep_first_restore_source(id, &url, new_document)
+                    });
+                    if !invalidated && !first_restore_source {
+                        preview_revoked |= self
+                            .frames
+                            .get(&wid)
+                            .is_some_and(|frame| frame.clear_restore_preview(Some(id)));
                         if self.capture_pending.as_ref().is_some_and(|c| c.id == id) {
                             self.stop_capture();
                         }
@@ -959,6 +1078,10 @@ impl App {
                 _ => unreachable!(),
             }
         }
+        if preview_revoked {
+            self.dirty |= changed;
+            return self.sync();
+        }
         if changed {
             self.dirty = true;
             return self.sync_page_chrome(wi, ti);
@@ -1016,7 +1139,29 @@ impl App {
             }
             // Invalidate both the compositor lease and any queued decoder job
             // before processing navigation, including same-URL reloads.
-            if matches!(&event, Loading(_, true) | Failed(_) | Audio(_, true)) {
+            let first_restore_load = matches!(&event, Loading(_, true))
+                && self.live[&id].navigation_count == 0
+                && self
+                    .restore_frame(id)
+                    .is_some_and(|f| f.showing_restore_preview(id));
+            if !first_restore_load
+                && matches!(
+                    &event,
+                    Loading(..) | Complete(..) | Failed(_) | Audio(_, true)
+                )
+            {
+                let revoked = self
+                    .restore_frame(id)
+                    .is_some_and(|frame| frame.clear_restore_preview(Some(id)));
+                if revoked && matches!(&event, Audio(_, true)) {
+                    if let Some(wid) = self.state.session.window_for_tab(id) {
+                        queue(Msg::RestorePreview(wid));
+                    }
+                }
+            }
+            if !first_restore_load
+                && matches!(&event, Loading(_, true) | Failed(_) | Audio(_, true))
+            {
                 if self.capture_pending.as_ref().is_some_and(|c| c.id == id) {
                     self.stop_capture();
                 }
@@ -1115,6 +1260,10 @@ impl App {
                 let sign_in = signin
                     .as_ref()
                     .map(|p| (p.opener, p.generation, Instant::now()));
+                let focus_after_restore =
+                    self.frames[&wid].watch_restored_navigation(wid, id, &view);
+                // Resolve appearance for the accepted controller before its first navigation.
+                let _ = view.update_page_theme(page_theme::prefers_dark(&self.state.settings));
                 let result = view
                     .update_preferences(&self.state.settings)
                     .map_err(|_| "Could not activate this tab’s content filters.")
@@ -1167,6 +1316,7 @@ impl App {
                         manual_low: false,
                         probe: None,
                         restore_scroll,
+                        focus_after_restore,
                         zoom: 1.,
                         muted,
                     },
@@ -1192,6 +1342,19 @@ impl App {
             Source { id, .. } | Title(id, _) => return self.page_metadata(token, id, event),
             Icon(id, bytes) => {
                 ui::icons::set(id, bytes);
+                if !self.profile.private && ui::icons::contains(id) {
+                    let origin = self
+                        .live
+                        .get(&id)
+                        .map(|live| live.origin.as_str())
+                        .unwrap_or("");
+                    if self.bookmark_bar.has_origin(origin) {
+                        ui::icons::remember_bookmark(id, origin.to_owned());
+                        for frame in self.frames.values() {
+                            frame.redraw_bookmark_icons(origin);
+                        }
+                    }
+                }
                 if let Some(frame) = session.window_for_tab(id).and_then(|w| self.frames.get(&w)) {
                     frame.redraw_tab(id);
                 }
@@ -1246,7 +1409,11 @@ impl App {
                     }
                     if !self.profile.private {
                         library::visit(&mut self.state, id);
+                        for frame in self.frames.values() {
+                            frame.invalidate_side_panel(model::SidePanelSection::History);
+                        }
                     }
+                    self.check_page_translation_offer(id);
                 }
                 self.dirty = true;
             }
@@ -1364,12 +1531,30 @@ impl App {
                             .tabs
                             .iter()
                             .any(|tab| tab.id == id && tab.workspace == window.workspace);
-                    let shown_in_frame = unsafe { IsIconic(frame.hwnd) } == 0
-                        && self
-                            .live
-                            .get(&id)
-                            .is_some_and(|live| live.shown && live.parent == frame.hwnd);
-                    if shown_in_frame && (window.active == id || secondary) {
+                    let Some(live) = self
+                        .live
+                        .get(&id)
+                        .filter(|live| live.shown && live.parent == frame.hwnd)
+                    else {
+                        return Ok(());
+                    };
+                    if unsafe { IsIconic(frame.hwnd) } == 0
+                        && (window.active == id || secondary)
+                        && live.view.has_fullscreen_element()
+                    {
+                        let windowed_sites = &self.state.settings.windowed_fullscreen_sites;
+                        if !windowed_sites.is_empty()
+                            && live
+                                .view
+                                .committed_document_source()
+                                .is_some_and(|(source, _)| {
+                                    windowed_sites.contains(&navigation::origin(&source))
+                                })
+                        {
+                            // WebView2 has already accepted HTML fullscreen. Keep its
+                            // element within the page viewport and leave chrome visible.
+                            return Ok(());
+                        }
                         frame.page_fullscreen_changed(id, true);
                         if secondary && frame.fullscreen {
                             // The full-window viewport follows the selected pane.
@@ -1434,21 +1619,36 @@ impl App {
                 {
                     return Ok(());
                 }
+                let restore = self
+                    .capture_pending
+                    .as_mut()
+                    .and_then(|capture| capture.restore.take());
                 self.stop_capture();
                 if let Some(bytes) = bytes.filter(|_| {
                     !self.profile.private
                         && self.state.settings.tab_previews
                         && ui::previews::can_capture()
+                        && restore.as_ref().is_none_or(|(url, stamp)| {
+                            stamp.is_current()
+                                && self
+                                    .state
+                                    .session
+                                    .tab(id)
+                                    .is_some_and(|tab| tab.url == url.as_ref())
+                        })
                         && self
                             .live
                             .get(&id)
                             .is_some_and(|l| l.epoch == epoch && !l.shown)
                 }) {
-                    ui::previews::set(id, bytes);
+                    ui::previews::set(id, bytes, restore.map(|(url, _)| url));
                 }
                 return Ok(());
             }
             Msg::AutoFloat(check, playing) => return self.finish_auto_float(check, playing),
+            Msg::PageTranslation(probe, language) => {
+                return self.finish_page_translation(probe, language);
+            }
             Msg::NoticeDismiss(serial) => {
                 self.dismiss_notice(serial);
                 return Ok(());
@@ -1476,6 +1676,15 @@ impl App {
             }
             Msg::Engine(token, e) => return self.engine(token, e),
             Msg::Go(wid, url) => return self.go(wid, &url),
+            Msg::SiteHistory(wid, origin) => {
+                if let Some(frame) = self.frames.get(&wid).filter(|_| !self.profile.private) {
+                    self.dirty = true;
+                    let hwnd = frame.hwnd;
+                    if library::history(hwnd, &mut self.state, wid, Some(&origin)).is_some() {
+                        unsafe { SetForegroundWindow(hwnd) };
+                    }
+                }
+            }
             Msg::CopyCleanAddress(wid, url) => {
                 if self
                     .frames
@@ -1515,7 +1724,9 @@ impl App {
                         .any(|tab| tab.id == id && tab.workspace == window.workspace);
                 let visible_tab = window.active == id || secondary;
                 match command {
-                    engine::video_link::Command::CopyClean(url) => {
+                    engine::video_link::Command::CopyClean(url)
+                    | engine::video_link::Command::CopyImageUrl(url)
+                    | engine::video_link::Command::CopyHighlight(url) => {
                         if visible_tab && !platform::copy(frame.hwnd, &url) {
                             return Err("The clipboard is unavailable.".into());
                         }
@@ -1545,8 +1756,42 @@ impl App {
                             return self.handle(Msg::DroppedLink(wid, url));
                         }
                     }
+                    engine::video_link::Command::ReverseImageSearch(url) => {
+                        if visible_tab {
+                            let Some(image) = engine::image_search::PublicImage::parse(&url) else {
+                                return Ok(());
+                            };
+                            let prompt = format!(
+                                "Send this image URL to TinEye (tineye.com) and open the results in a new tab?\n\n{}",
+                                image.as_str()
+                            );
+                            if dialog::confirm(frame.hwnd, "Search image with TinEye", &prompt)
+                                && valid()
+                            {
+                                return self
+                                    .handle(Msg::DroppedLink(wid, image.tineye_destination()));
+                            }
+                        }
+                    }
+                    engine::video_link::Command::SearchSelection(text) => {
+                        if visible_tab {
+                            let url =
+                                navigation::search_selection(&text, &self.state.settings.search)?;
+                            return self.handle(Msg::DroppedLink(wid, url));
+                        }
+                    }
                 }
                 return Ok(());
+            }
+            Msg::SearchDroppedText(wid, text) => {
+                if self.closing.is_some() || self.state.session.window(wid).is_none() {
+                    return Ok(());
+                }
+                let Ok(url) = navigation::search_selection(&text, &self.state.settings.search)
+                else {
+                    return Ok(());
+                };
+                return self.handle(Msg::DroppedLink(wid, url));
             }
             Msg::DroppedLink(wid, url) => {
                 if self.state.session.window(wid).is_none()
@@ -1564,6 +1809,7 @@ impl App {
                 self.focus_view(wid);
                 return Ok(());
             }
+            Msg::SidePanel(wid, command) => return self.side_panel_command(wid, command),
             Msg::BookmarkDroppedLink(wid, url) => {
                 if self.profile.private
                     || self.closing.is_some()
@@ -1577,6 +1823,20 @@ impl App {
                 self.popup.hide();
                 if library::bookmark_dropped_link(frame.hwnd, &mut self.state, &url) {
                     self.dirty = true;
+                    self.refresh_bookmark_bar();
+                    self.sync()?;
+                }
+                return Ok(());
+            }
+            Msg::BookmarkBarMove(wid, source, destination) => {
+                if !self.profile.private
+                    && self.closing.is_none()
+                    && self.frames.contains_key(&wid)
+                    && crate::bookmark_bar_order::apply(&mut self.state, source, destination)
+                {
+                    self.dirty = true;
+                    self.refresh_bookmark_bar();
+                    return self.sync();
                 }
                 return Ok(());
             }
@@ -1584,6 +1844,7 @@ impl App {
                 if let Some(frame) = self.frames.get(&wid) {
                     frame.refresh_system_appearance();
                     self.popup.refresh_theme();
+                    self.refresh_system_page_theme();
                 }
                 return Ok(());
             }
@@ -1614,6 +1875,11 @@ impl App {
                     return Ok(());
                 }
             }
+            Msg::RestorePreview(wid) => {
+                if !self.frames.contains_key(&wid) {
+                    return Ok(());
+                }
+            }
             Msg::Close(wid) => {
                 if self.return_auto_float(wid)? {
                     return Ok(());
@@ -1627,6 +1893,14 @@ impl App {
             Msg::NavigationHistory(wid, back) => self.request_navigation_history(wid, back),
             Msg::NavigationHistoryReady(reply) => self.show_navigation_history(reply),
             Msg::Act(wid, a) => return self.action(wid, a, None, None),
+            Msg::SelectTabs(wid, tab, gesture) => {
+                if let (Some(frame), Some(window)) =
+                    (self.frames.get(&wid), self.state.session.window(wid))
+                {
+                    self.popup.hide();
+                    frame.select_tabs(window, tab, gesture);
+                }
+            }
             Msg::EditSites(wid) => {
                 if let Some(frame) = self.frames.get(&wid) {
                     if let Some(sites) =
@@ -1684,6 +1958,10 @@ impl App {
                 if let Some(tab) = destination {
                     return self.action(wid, Action::Select(tab), None, None);
                 }
+                return Ok(());
+            }
+            Msg::TabVolume(wid, id, source, percent) => {
+                self.adjust_tab_volume(wid, id, &source, percent);
                 return Ok(());
             }
             Msg::AccessibilitySelect(wid, tab) => return self.select_accessible_tab(wid, tab),
@@ -2274,10 +2552,19 @@ impl App {
                 enabled,
                 document,
             } => self.apply_site_compatibility(tab, &origin, enabled, &document)?,
+            Msg::SetSiteSetting {
+                tab,
+                origin,
+                setting,
+                document,
+            } => self.apply_site_setting(tab, &origin, setting, &document)?,
             Msg::Cleared(wid, ok) => {
+                // A bookmark could have been deleted while WebView2 was clearing data.
+                self.bookmark_undo.clear();
                 if !ok {
                     return Err("WebView2 could not clear all selected data.".into());
                 }
+                engine::downloads::clear_recent_files();
                 if let Some(store) = &self.store {
                     store.clear_download_sources()?;
                 }

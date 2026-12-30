@@ -128,6 +128,11 @@ const SHORTCUTS: &[Shortcut] = &[
     shortcut!(Downloads, "Downloads", "Ctrl+J"),
     shortcut!(Bookmark, "Bookmark current page", "Ctrl+D"),
     shortcut!(Bookmarks, "Bookmarks", "Ctrl+Shift+O", "BrowserFavorites"),
+    shortcut!(
+        ToggleBookmarkBar,
+        "Show or hide bookmarks bar",
+        "Ctrl+Shift+B"
+    ),
     shortcut!(ZoomIn, "Zoom in", "Ctrl+Plus"),
     shortcut!(ZoomOut, "Zoom out", "Ctrl+Minus"),
     shortcut!(ZoomReset, "Reset zoom", "Ctrl+0"),

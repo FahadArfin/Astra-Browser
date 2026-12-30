@@ -3,20 +3,33 @@ use model::{navigation, Action, Link, Session, State, Tab};
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
+use storage::Store;
 use ui::dialog::{ask, choose_with_icons, confirm, info, pick, ChoiceIcon};
 use windows_sys::Win32::Foundation::HWND;
+
+mod bookmark_undo;
+mod reading_list;
+pub(super) use bookmark_undo::BookmarkUndo;
+pub(super) use reading_list::{save_current_to_reading_list, show_reading_list};
 
 const PAGE_SIZE: usize = 60;
 const MAX_HISTORY: usize = 100_000;
 type FolderPath = Vec<String>;
 type PickerCommand<T> = (&'static str, T, ChoiceIcon);
 
-pub fn show(hwnd: HWND, state: &mut State, wid: u64, action: Action) -> Option<u64> {
+pub fn show(
+    hwnd: HWND,
+    state: &mut State,
+    bookmark_undo: &mut BookmarkUndo,
+    wid: u64,
+    action: Action,
+    store: Option<&Store>,
+) -> Option<u64> {
     match action {
-        Action::Bookmark => return bookmark_current(hwnd, state, wid),
+        Action::Bookmark => return bookmark_current(hwnd, state, bookmark_undo, wid),
         Action::BookmarkGroup => bookmark_group(hwnd, state, wid),
-        Action::Bookmarks => return bookmarks(hwnd, state, wid),
-        Action::History => return history(hwnd, state, wid),
+        Action::Bookmarks => return bookmarks(hwnd, state, bookmark_undo, wid, store),
+        Action::History => return history(hwnd, state, wid, None),
         Action::SearchTabs => return search_tabs(hwnd, state),
         _ => {}
     }
@@ -82,7 +95,7 @@ fn label(text: &str, limit: usize) -> String {
     text
 }
 
-fn title_or_url(title: &str, url: &str) -> String {
+pub(super) fn title_or_url(title: &str, url: &str) -> String {
     let title = label(title.trim(), 100);
     match (title.is_empty(), url.is_empty() || title == url) {
         (true, true) => String::from("New tab"),
@@ -274,7 +287,12 @@ fn choose_folder(hwnd: HWND, state: &State, selected: &str) -> Option<String> {
     }
 }
 
-fn bookmark_current(hwnd: HWND, state: &mut State, wid: u64) -> Option<u64> {
+fn bookmark_current(
+    hwnd: HWND,
+    state: &mut State,
+    bookmark_undo: &mut BookmarkUndo,
+    wid: u64,
+) -> Option<u64> {
     let tab = state
         .session
         .window(wid)
@@ -288,7 +306,7 @@ fn bookmark_current(hwnd: HWND, state: &mut State, wid: u64) -> Option<u64> {
         return None;
     };
     if let Some(index) = state.bookmarks.iter().position(|entry| entry.url == url) {
-        return edit_existing_bookmark(hwnd, state, wid, index);
+        return edit_existing_bookmark(hwnd, state, bookmark_undo, wid, index);
     }
     let bookmark = Link {
         url,
@@ -332,14 +350,8 @@ fn bookmark_group(hwnd: HWND, state: &mut State, wid: u64) {
         );
         return;
     };
-    let mut seen = HashSet::new();
-    let pages: Vec<_> = window
-        .tabs
-        .iter()
-        .filter(|tab| tab.group == Some(group.id))
-        .filter_map(|tab| web_url(&tab.url).map(|url| (url, label(tab.title.trim(), 512))))
-        .filter(|(url, _)| seen.insert(url.clone()))
-        .collect();
+    let pages = bookmarkable_pages(window.group_tabs(group.id));
+    let name = group.name.clone();
     if pages.is_empty() {
         info(
             hwnd,
@@ -348,7 +360,41 @@ fn bookmark_group(hwnd: HWND, state: &mut State, wid: u64) {
         );
         return;
     }
-    let Some(folder) = prompt_name(hwnd, "Bookmark tab group", &group.name) else {
+    save_bookmark_pages(hwnd, state, "Bookmark tab group", &name, pages);
+}
+
+pub(super) fn bookmark_selected(hwnd: HWND, state: &mut State, wid: u64, selected: &[u64]) {
+    let Some(window) = state.session.window(wid) else {
+        return;
+    };
+    let ids: HashSet<_> = selected.iter().copied().collect();
+    let pages = bookmarkable_pages(window.visible_tabs().filter(|tab| ids.contains(&tab.id)));
+    if !pages.is_empty() {
+        save_bookmark_pages(
+            hwnd,
+            state,
+            "Bookmark selected tabs",
+            "Selected tabs",
+            pages,
+        );
+    }
+}
+
+fn bookmarkable_pages<'a>(tabs: impl Iterator<Item = &'a model::Tab>) -> Vec<(String, String)> {
+    let mut seen = HashSet::new();
+    tabs.filter_map(|tab| web_url(&tab.url).map(|url| (url, label(tab.title.trim(), 512))))
+        .filter(|(url, _)| seen.insert(url.clone()))
+        .collect()
+}
+
+fn save_bookmark_pages(
+    hwnd: HWND,
+    state: &mut State,
+    title: &str,
+    suggested_folder: &str,
+    pages: Vec<(String, String)>,
+) {
+    let Some(folder) = prompt_name(hwnd, title, suggested_folder) else {
         return;
     };
     let folder = bookmark_folder_path(&[folder]);
@@ -375,15 +421,11 @@ fn bookmark_group(hwnd: HWND, state: &mut State, wid: u64) {
     if count == 0 {
         info(
             hwnd,
-            "Bookmark tab group",
+            title,
             "These pages are already in the selected folder.",
         );
     } else {
-        info(
-            hwnd,
-            "Bookmark tab group",
-            &format!("{count} new bookmarks saved."),
-        );
+        info(hwnd, title, &format!("{count} new bookmarks saved."));
     }
 }
 
@@ -451,16 +493,24 @@ fn edit_bookmark(
 enum BookmarkChoice {
     Add,
     NewFolder,
+    ReadingList,
     Search,
     Parent,
     OpenAll,
     RenameFolder,
     DeleteFolder,
+    UndoDeletion,
     Folder(FolderPath),
     Link(usize),
 }
 
-fn bookmarks(hwnd: HWND, state: &mut State, wid: u64) -> Option<u64> {
+fn bookmarks(
+    hwnd: HWND,
+    state: &mut State,
+    bookmark_undo: &mut BookmarkUndo,
+    wid: u64,
+    store: Option<&Store>,
+) -> Option<u64> {
     use BookmarkChoice::*;
     let mut folder = FolderPath::new();
     let mut query = String::new();
@@ -472,8 +522,14 @@ fn bookmarks(hwnd: HWND, state: &mut State, wid: u64) -> Option<u64> {
             ("Add bookmark…", Add, ChoiceIcon::Add),
             ("New folder…", NewFolder, ChoiceIcon::Folder),
         ];
+        if store.is_some() && folder.is_empty() && !searching {
+            commands.push(("Reading list", ReadingList, ChoiceIcon::Page));
+        }
         if !state.bookmarks.is_empty() {
             commands.push(("Search bookmarks…", Search, ChoiceIcon::Search));
+        }
+        if !bookmark_undo.is_empty() {
+            commands.push(("Undo last deletion", UndoDeletion, ChoiceIcon::Back));
         }
         if searching {
             let back = if folder.is_empty() {
@@ -569,6 +625,11 @@ fn bookmarks(hwnd: HWND, state: &mut State, wid: u64) -> Option<u64> {
                     true,
                 );
             }
+            ReadingList => match show_reading_list(hwnd, state, wid, store) {
+                Ok(Some(tab)) => return Some(tab),
+                Ok(None) => {}
+                Err(error) => info(hwnd, "Reading list", &error),
+            },
             NewFolder => {
                 if let Some(name) = prompt_name(hwnd, "New bookmark folder", "") {
                     let mut path = folder.clone();
@@ -607,7 +668,7 @@ fn bookmarks(hwnd: HWND, state: &mut State, wid: u64) -> Option<u64> {
                 page = 0;
             }
             Link(index) => {
-                if let Some(id) = edit_existing_bookmark(hwnd, state, wid, index) {
+                if let Some(id) = edit_existing_bookmark(hwnd, state, bookmark_undo, wid, index) {
                     return Some(id);
                 }
             }
@@ -627,15 +688,16 @@ fn bookmarks(hwnd: HWND, state: &mut State, wid: u64) -> Option<u64> {
                     "Delete bookmark folder",
                     "Delete this folder and its bookmarks and subfolders?",
                 ) {
-                    state
-                        .bookmarks
-                        .retain(|link| !inside(&link.folder, &folder_key));
-                    state
-                        .bookmark_folders
-                        .retain(|path| !inside(path, &folder_key));
+                    if !bookmark_undo.delete_folder(state, &folder_key) {
+                        report_undo_limit(hwnd);
+                    }
                     folder.pop();
                     page = 0;
                 }
+            }
+            UndoDeletion => {
+                bookmark_undo.restore(state);
+                page = 0;
             }
         }
     }
@@ -728,7 +790,13 @@ enum BookmarkCommand {
     Delete,
 }
 
-fn edit_existing_bookmark(hwnd: HWND, state: &mut State, wid: u64, index: usize) -> Option<u64> {
+fn edit_existing_bookmark(
+    hwnd: HWND,
+    state: &mut State,
+    bookmark_undo: &mut BookmarkUndo,
+    wid: u64,
+    index: usize,
+) -> Option<u64> {
     use BookmarkCommand::*;
     let bookmark = state.bookmarks[index].clone();
     let label = title_or_url(&bookmark.title, &bookmark.url);
@@ -747,12 +815,22 @@ fn edit_existing_bookmark(hwnd: HWND, state: &mut State, wid: u64, index: usize)
             None
         }
         Delete => {
-            if confirm(hwnd, "Delete bookmark", &format!("Delete {label}?")) {
-                state.bookmarks.remove(index);
+            if confirm(hwnd, "Delete bookmark", &format!("Delete {label}?"))
+                && !bookmark_undo.delete_bookmark(state, index)
+            {
+                report_undo_limit(hwnd);
             }
             None
         }
     }
+}
+
+fn report_undo_limit(hwnd: HWND) {
+    info(
+        hwnd,
+        "Bookmark undo limit",
+        "This deletion exceeded the space available for bookmark undo. The undo history was cleared.",
+    );
 }
 
 fn matching_links(links: &[Link], mut matches: impl FnMut(&Link) -> bool) -> Vec<usize> {
@@ -820,43 +898,74 @@ enum HistoryCommand {
     Remove,
 }
 
-fn history(hwnd: HWND, state: &mut State, wid: u64) -> Option<u64> {
+fn history_entries(history: &[Link], query: &str, origin: Option<&str>) -> Vec<usize> {
+    let normalized = query.to_lowercase();
+    let mut matches_query = query_matcher(&normalized);
+    let mut entries = matching_links(history, |entry| {
+        matches_query(entry)
+            && origin.is_none_or(|origin| {
+                navigation::web_url(&entry.url)
+                    .is_some_and(|url| &url[..url::Position::BeforePath] == origin)
+            })
+    });
+    entries.sort_unstable_by_key(|&index| Reverse((history[index].timestamp, index)));
+    entries
+}
+
+pub(super) fn history(
+    hwnd: HWND,
+    state: &mut State,
+    wid: u64,
+    origin: Option<&str>,
+) -> Option<u64> {
     use HistoryChoice::*;
     const RECENT_TITLE: &str = "Recently visited pages";
 
     let mut query = String::new();
     let mut page = 0;
     loop {
-        let mut entries: Vec<_> = if query.is_empty() {
-            (0..state.history.len()).collect()
-        } else {
-            let normalized = query.to_lowercase();
-            matching_links(&state.history, query_matcher(&normalized))
-        };
-        entries.sort_unstable_by_key(|&index| Reverse((state.history[index].timestamp, index)));
+        let entries = history_entries(&state.history, &query, origin);
         let mut commands = Vec::new();
-        if !state.history.is_empty() {
-            commands.push(("Search history…", Search, ChoiceIcon::Search));
-        }
-        let title = if query.is_empty() {
-            RECENT_TITLE.to_owned()
+        let (title, description) = if let Some(origin) = origin {
+            let mut description = origin.to_owned();
+            if !query.is_empty() {
+                commands.push(("Show site visits", Recent, ChoiceIcon::Back));
+                description.push_str(&format!("\nResults for {}", label(&query, 80)));
+            }
+            commands.push(("Search site history…", Search, ChoiceIcon::Search));
+            if entries.is_empty() {
+                description.push_str(if query.is_empty() {
+                    "\nNo browsing history for this site."
+                } else {
+                    "\nNo pages on this site match your search."
+                });
+            }
+            (String::from("Site history"), description)
         } else {
-            commands.insert(0, ("Show recent visits", Recent, ChoiceIcon::Back));
-            format!("History results for {}", label(&query, 80))
-        };
-        commands.push(("Recently closed…", Closed, ChoiceIcon::Reload));
-        if !state.history.is_empty() {
-            commands.push(("Clear browsing history…", Clear, ChoiceIcon::Warning));
-        }
-        let description = if state.history.is_empty() {
-            "No browsing history yet."
-        } else if entries.is_empty() {
-            "No pages match your search."
-        } else {
-            ""
+            let title = if query.is_empty() {
+                RECENT_TITLE.to_owned()
+            } else {
+                commands.push(("Show recent visits", Recent, ChoiceIcon::Back));
+                format!("History results for {}", label(&query, 80))
+            };
+            if !state.history.is_empty() {
+                commands.push(("Search history…", Search, ChoiceIcon::Search));
+            }
+            commands.push(("Recently closed…", Closed, ChoiceIcon::Reload));
+            if !state.history.is_empty() {
+                commands.push(("Clear browsing history…", Clear, ChoiceIcon::Warning));
+            }
+            let description = if state.history.is_empty() {
+                "No browsing history yet."
+            } else if entries.is_empty() {
+                "No pages match your search."
+            } else {
+                ""
+            };
+            (title, description.to_owned())
         };
         match pick_paged_rows_from(
-            |labels, icons| choose_with_icons(hwnd, &title, description, labels, None, icons),
+            |labels, icons| choose_with_icons(hwnd, &title, &description, labels, None, icons),
             &commands,
             entries.len(),
             &mut page,
@@ -867,7 +976,12 @@ fn history(hwnd: HWND, state: &mut State, wid: u64) -> Option<u64> {
             |index| Link(entries[index]),
         )? {
             Search => {
-                if let Some(text) = ask(hwnd, "Search history", "Page name or address", &query) {
+                let title = if origin.is_some() {
+                    "Search site history"
+                } else {
+                    "Search history"
+                };
+                if let Some(text) = ask(hwnd, title, "Page name or address", &query) {
                     let next_query = text.trim();
                     if next_query != query {
                         query = next_query.to_owned();
@@ -1360,5 +1474,35 @@ mod tests {
         assert!(matches(&unicode));
         assert!(!matches(&ascii));
         assert!(!query_matcher("οσ")(&unicode));
+    }
+
+    #[test]
+    fn site_history_search_keeps_exact_origin_and_visit_order() {
+        let entries = [
+            ("https://SITE.test:443/guide", "Release notes", 1),
+            ("https://site.test/archive", "Release notes", 4),
+            ("https://site.test/release", "Documentation", 3),
+            ("https://site.test/status", "Status", 2),
+            ("http://site.test/release", "Release notes", 5),
+            ("https://site.test:8443/release", "Release notes", 6),
+            ("https://sub.site.test/release", "Release notes", 7),
+            ("https://site.test.example/release", "Release notes", 8),
+            ("https://user@site.test/release", "Release notes", 9),
+        ]
+        .map(|(url, title, timestamp)| Link {
+            url: url.into(),
+            title: title.into(),
+            timestamp,
+            ..Default::default()
+        });
+        let origin = Some("https://site.test");
+
+        assert_eq!(history_entries(&entries, "", origin), vec![1, 2, 3, 0]);
+        assert_eq!(history_entries(&entries, "Release", origin), vec![1, 2, 0]);
+        assert!(history_entries(&entries, "missing", origin).is_empty());
+        assert_eq!(
+            history_entries(&entries, "release", None),
+            vec![8, 7, 6, 5, 4, 1, 2, 0]
+        );
     }
 }

@@ -431,6 +431,22 @@ pub fn open(root: Option<PathBuf>, name: &str, private: bool) -> Result<Profile,
 }
 
 impl Profile {
+    pub(super) fn site_app_engine(&self, origin: &str) -> Result<PathBuf, String> {
+        if self.private || !self.dir.ancestors().skip(1).all(directory) || !owned_profile(&self.dir)
+        {
+            return Err("Website apps require a regular Astra profile.".into());
+        }
+        let digest = crate::hash::sha256(origin.as_bytes()).map_err(io_error)?;
+        let base = self.dir.join("site-apps");
+        let key: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        let app = base.join(key);
+        let engine = app.join(ENGINE);
+        for folder in [&base, &app, &engine] {
+            ensure_directory(folder)?;
+        }
+        Ok(engine)
+    }
+
     fn owns_autofill_preferences(&self) -> bool {
         // The profile may have moved since it was opened. Refuse to follow
         // redirected directories when reading or changing consent.

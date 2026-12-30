@@ -67,8 +67,17 @@ impl App {
             self.stop_capture();
         }
         previews::set_budget(preview);
+        self.retire_missing_restore_previews();
         icons::set_budget(icon);
         self.prune_favicon_uploads();
+    }
+
+    pub(super) fn retire_missing_restore_previews(&self) {
+        for (&window, frame) in &self.frames {
+            if frame.retire_missing_restore_preview() {
+                queue(Msg::RestorePreview(window));
+            }
+        }
     }
 
     pub(super) fn prune_favicon_uploads(&self) {
@@ -92,10 +101,19 @@ impl App {
         let metrics::gpu_snapshot::Snapshot {
             gpu,
             commit_mib: mb,
-            system_load: load,
+            system_memory: system,
             resident,
         } = metrics::gpu_snapshot::sample(self.env.as_ref().map(|e| &e.raw), hwnd);
-        let status = Pressure::from_usage(&self.state.settings, mb, load);
+        let status = Pressure::from_usage(&self.state.settings, mb, system);
+        let ram = if system.physical_total_bytes == 0 {
+            "system RAM reading unavailable".into()
+        } else {
+            format!(
+                "system RAM in use {}% · {} MiB available",
+                system.physical_used_percent,
+                system.physical_available_bytes / (1024 * 1024),
+            )
+        };
         let suspended = self
             .live
             .values()
@@ -133,8 +151,8 @@ impl App {
             Some(false) => "Off",
         };
         let summary=format!(
-            "{resident}\nCompact JavaScript    {compact}\nLean streaming    {lean} · {skipped} artwork requests skipped across loaded tabs\nBrowser private commit    {mb} MiB · system RAM in use {load}%\nPressure    {status:?} · {suspended} suspended · {unloaded} unloaded\n{}\n{}\n{}\n\n{address_paint}",
-            cache("Previews",previews::stats()),cache("Icons",icons::stats()),self.reclaim.summary()
+            "{resident}\nCompact JavaScript    {compact}\nLean streaming    {lean} · {skipped} artwork requests skipped across loaded tabs\nBrowser private commit    {mb} MiB · {ram}\nPressure    {status:?} · {suspended} suspended · {unloaded} unloaded\n{}\n{}\n\n{address_paint}",
+            cache("Previews",previews::stats()),cache("Icons",icons::stats())
         );
         let codecs = Rc::new(Cell::new(None));
         let document = self
@@ -206,7 +224,8 @@ impl App {
             return;
         };
         let hwnd = r.hwnd;
-        let text=format!("{gpu}\n{}\n\n{caps}\n\nUse Playback statistics (Ctrl+Shift+U) to check the current decoder. Task Manager (Shift+Esc) shows GPU memory by process.\n\nGraphics adapter (DXGI)\n{}",r.summary,adapters);
+        let savings = self.reclaim.summary();
+        let text=format!("{gpu}\n{}\n\n{savings}\n\n{caps}\n\nUse Playback statistics (Ctrl+Shift+U) to check the current decoder. Task Manager (Shift+Esc) shows GPU memory by process.\n\nGraphics adapter (DXGI)\n{}",r.summary,adapters);
         queue(Msg::Exec(Box::new(move || {
             if unsafe { IsWindow(hwnd) } != 0 {
                 ui::dialog::report(hwnd, "GPU and memory", &text);

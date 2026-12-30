@@ -7,6 +7,7 @@ use std::rc::Rc;
 #[derive(Clone)]
 pub(crate) struct Paint {
     pub(crate) id: u64,
+    pub(crate) bounds: RECT,
     pub(crate) clip: RECT,
     pub(crate) closed: Option<Rc<Tab>>,
 }
@@ -117,9 +118,10 @@ impl Layout {
         out
     }
 
-    fn set_tab_lifecycle(&mut self, id: u64, mut clip: RECT, closed: Option<Rc<Tab>>) {
+    fn set_tab_lifecycle(&mut self, id: u64, bounds: RECT, closed: Option<Rc<Tab>>) {
         // Mask the animated axis so the tab's glyphs and curved foot cannot
         // cover a neighbor. Preserve the ordinary cross-axis extent.
+        let mut clip = bounds;
         if self.toolbar.left > 0 {
             clip.left = 0;
             clip.right = self.toolbar.left;
@@ -127,7 +129,12 @@ impl Layout {
             clip.top = 0;
             clip.bottom = self.toolbar.bottom;
         }
-        self.tab_lifecycle = Some(Paint { id, clip, closed });
+        self.tab_lifecycle = Some(Paint {
+            id,
+            bounds,
+            clip,
+            closed,
+        });
     }
 
     /// Paint-only insertion grows the new slot while neighbors reflow.
@@ -147,9 +154,6 @@ impl Layout {
         let edge = previous.tab_boundary(self, start, vertical);
         let bounds = tween(start, collapsed(start, edge, vertical), progress);
         let mut out = self.tween_lifecycle_strip(previous, progress);
-        out.hits
-            .insert(out.chrome_count, (bounds, Action::Select(id)));
-        out.chrome_count += 1;
         out.set_tab_lifecycle(id, bounds, Some(tab.clone()));
         Some(out)
     }
@@ -186,8 +190,11 @@ mod tests {
             let open = new.tab_opening(&old, 2, 0.5).unwrap();
             let close = old.tab_closing(&new, &Rc::new(tab(2)), 0.5).unwrap();
             let (start, end) = slot(&new, 2);
-            for frame in [&open, &close] {
-                let (left, right) = slot(frame, 2);
+            let departure = close.tab_lifecycle.as_ref().unwrap();
+            for (frame, (left, right)) in [
+                (&open, slot(&open, 2)),
+                (&close, axis(departure.bounds, vertical)),
+            ] {
                 assert!(right - left > 0 && right - left < end - start);
                 assert!(slot(frame, 1).1 <= left && right <= slot(frame, 3).0);
                 let midpoint = (slot(&old, 3).0 + slot(&new, 3).0) / 2;
@@ -196,17 +203,24 @@ mod tests {
                 assert_eq!(frame.toolbar.top, new.toolbar.top);
             }
             assert!(open.tab_lifecycle.as_ref().unwrap().closed.is_none());
+            assert_eq!(departure.closed.as_ref().unwrap().id, 2);
+            let x = (departure.bounds.left + departure.bounds.right) / 2;
+            let y = (departure.bounds.top + departure.bounds.bottom) / 2;
+            assert!(!close.has_strip_tab(2));
+            assert_eq!(close.hit(x, y), None);
+            assert_eq!(close.frame_hit(x, y), HTCLIENT);
+            let button = close.strip_action(Action::Close(3)).unwrap();
             assert_eq!(
-                close
-                    .tab_lifecycle
-                    .as_ref()
-                    .unwrap()
-                    .closed
-                    .as_ref()
-                    .unwrap()
-                    .id,
-                2
+                close.hit((button.left + button.right) / 2, button.top),
+                Some(Action::Close(3)),
             );
+            if !vertical {
+                let width = |layout| {
+                    let (left, right) = slot(layout, 3);
+                    right - left
+                };
+                assert!(width(&new) < width(&close) && width(&close) < width(&old));
+            }
             assert!(!old.has_strip_tab(2));
         }
     }

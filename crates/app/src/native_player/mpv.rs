@@ -95,6 +95,7 @@ pub(super) fn play(
                 launch,
                 &control,
                 &mut playback,
+                controls.is_some(),
             )
         });
     if !matches!(child.try_wait(), Ok(Some(_))) {
@@ -153,6 +154,7 @@ fn player_args(source: &Source) -> impl Iterator<Item = &'static str> {
         "--swapchain-depth=1",
         "--cache-pause-wait=0.5",
         "--audio-buffer=0.1",
+        "--volume-max=100",
         "--load-stats-overlay=no",
         "--load-console=no",
         "--load-select=no",
@@ -330,6 +332,9 @@ impl<'a> Playback<'a> {
         for (id, name) in [
             (3, "user-data/astra-quality"),
             (4, "user-data/astra-preview"),
+            (5, "core-idle"),
+            (6, "audio-out-params"),
+            (7, "mute"),
         ] {
             writeln!(
                 client,
@@ -403,12 +408,16 @@ fn monitor(
     mut launch: Option<SyncSender<PlayerWindow>>,
     control: &super::Control,
     playback: &mut Playback,
+    custom_controls: bool,
 ) -> Result<(), String> {
     let deadline = Instant::now() + IPC_START_TIMEOUT;
     let mut reply = Vec::new();
     let mut playing = false;
     // The initial value reflects the embedded window, not a user request.
     let mut fullscreen = None;
+    let mut idle = true;
+    let mut has_audio = false;
+    let mut muted = true;
     let mut buffer = [0_u8; 4096];
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -419,7 +428,16 @@ fn monitor(
         }
         playback.preview_ready(client)?;
         while let Ok(command) = control.commands.try_recv() {
-            let line = json!({"command":command.split_ascii_whitespace().collect::<Vec<_>>()});
+            let args = match command {
+                super::Command::Text(text) => {
+                    json!(text.split_ascii_whitespace().collect::<Vec<_>>())
+                }
+                super::Command::TabVolume(percent) if custom_controls => {
+                    json!(["script-message", "astra-volume", percent.to_string(), "tab"])
+                }
+                super::Command::TabVolume(percent) => json!(["add", "volume", percent]),
+            };
+            let line = json!({"command":args});
             writeln!(client, "{line}").map_err(|_| IPC_ERROR)?;
         }
         match read_pending(client, &mut buffer) {
@@ -431,6 +449,17 @@ fn monitor(
                     if let Ok(message) = message {
                         if message["event"] == "property-change" {
                             playback.property(&message, client)?;
+                            match message["name"].as_str() {
+                                Some("core-idle") => {
+                                    idle = message["data"].as_bool().unwrap_or(true)
+                                }
+                                Some("audio-out-params") => has_audio = message["data"].is_object(),
+                                Some("mute") => muted = message["data"].as_bool().unwrap_or(true),
+                                _ => {}
+                            }
+                            control
+                                .audio
+                                .store(!idle && has_audio && !muted, Ordering::Relaxed);
                         }
                         if message["event"] == "playback-restart" {
                             playback.previous = None;
@@ -466,6 +495,7 @@ fn monitor(
                         }
                         // Only offer to release the source tab after actual playback starts.
                         if !playing && message["event"] == "playback-restart" {
+                            control.playing.store(true, Ordering::Relaxed);
                             if let (Some(tx), Some(window)) =
                                 (launch.take(), PlayerWindow::native(child))
                             {

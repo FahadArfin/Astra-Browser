@@ -29,12 +29,14 @@ impl Axis {
 #[derive(Default)]
 pub(super) struct Wheel {
     axes: Cell<[Axis; 2]>,
+    volume: Cell<Option<(u64, Axis)>>,
     hover_routing: Cell<Option<bool>>,
 }
 
 impl Wheel {
     pub(super) fn reset(&self) {
         self.axes.set(Default::default());
+        self.volume.set(None);
     }
 
     pub(super) fn invalidate_routing(&self) {
@@ -64,6 +66,18 @@ impl Wheel {
         let steps =
             axes[usize::from(horizontal)].steps(if horizontal { delta } else { -delta }, time);
         self.axes.set(axes);
+        steps
+    }
+
+    fn volume_steps(&self, tab: u64, wp: WPARAM, time: u32) -> i32 {
+        self.axes.set(Default::default());
+        let mut axis = self
+            .volume
+            .get()
+            .filter(|&(previous, _)| previous == tab)
+            .map_or_else(Axis::default, |(_, axis)| axis);
+        let steps = axis.steps((wp >> 16) as i16 as i32, time);
+        self.volume.set(Some((tab, axis)));
         steps
     }
 }
@@ -160,7 +174,40 @@ pub(super) unsafe fn handle(
         state.wheel.reset();
         return false;
     }
-    let steps = state.wheel.steps(msg, wp, GetMessageTime() as u32);
+    let time = GetMessageTime() as u32;
+    let tab = (msg == WM_MOUSEWHEEL)
+        .then(|| {
+            let (r, id) = layout.hits.iter().find_map(|&(r, action)| match action {
+                Action::Select(id) if inside(r) => Some((r, id)),
+                _ => None,
+            })?;
+            let tab = view.window.tabs.iter().find(|tab| tab.id == id)?;
+            let speaker = ui::tab_speaker_bounds(
+                r,
+                view.geometry.2,
+                tab,
+                view.site_muted_tabs.contains(&id),
+            )?;
+            inside(speaker).then_some(tab)
+        })
+        .flatten();
+    if let Some(tab) = tab {
+        let steps = state.wheel.volume_steps(tab.id, wp, time);
+        if steps != 0 {
+            let percent = (steps.clamp(-20, 20) * 5) as i8;
+            queue(Msg::TabVolume(
+                view.window.id,
+                tab.id,
+                tab.url.clone(),
+                percent,
+            ));
+        }
+        return true;
+    }
+    if msg == WM_MOUSEWHEEL {
+        state.wheel.volume.set(None);
+    }
+    let steps = state.wheel.steps(msg, wp, time);
     if steps != 0 && view.tab_order.len() >= 2 {
         // Resolve the signed detents after earlier wheel commands have applied.
         // Native callbacks can share a snapshot while a nested pump is active.
@@ -186,6 +233,16 @@ mod tests {
         assert_eq!(wheel.steps(WM_MOUSEWHEEL, packet(-60), 4), 1);
         assert_eq!(wheel.steps(WM_MOUSEHWHEEL, packet(60), 5), 1);
         assert_eq!(wheel.steps(WM_MOUSEHWHEEL, packet(-120), 6), -1);
+    }
+
+    #[test]
+    fn speaker_residuals_follow_the_hovered_tab_and_keep_tab_cycling_separate() {
+        let wheel = Wheel::default();
+        assert_eq!(wheel.steps(WM_MOUSEWHEEL, packet(60), 1), 0);
+        assert_eq!(wheel.volume_steps(1, packet(60), 2), 0);
+        assert_eq!(wheel.volume_steps(2, packet(60), 3), 0);
+        assert_eq!(wheel.volume_steps(2, packet(60), 4), 1);
+        assert_eq!(wheel.steps(WM_MOUSEWHEEL, packet(60), 5), 0);
     }
 
     #[test]

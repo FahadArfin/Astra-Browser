@@ -7,8 +7,10 @@ pub(crate) mod interface_traffic;
 mod isolation;
 mod network;
 pub(crate) mod players;
+pub(super) mod reclaim;
 mod roles;
 pub mod trend;
+use model::lifecycle::SystemMemory;
 use std::{
     collections::{BTreeMap, HashMap},
     mem::size_of,
@@ -116,30 +118,37 @@ impl Listing {
 }
 
 fn processes(env: Option<&ICoreWebView2Environment>) -> BTreeMap<u32, Listing> {
+    process_listing(env).0
+}
+
+fn process_listing(env: Option<&ICoreWebView2Environment>) -> (BTreeMap<u32, Listing>, bool) {
     let mut result = BTreeMap::from([(
         std::process::id(),
         Listing::new("Browser UI", "Astra native host"),
     )]);
     players::extend(&mut result);
     let Some(runtime) = env.and_then(|e| e.cast::<ICoreWebView2Environment8>().ok()) else {
-        return result;
+        return (result, env.is_none());
     };
     // Keep COM enumeration on the owning UI apartment. Processes may exit
     // between enumeration and querying individual counters.
     unsafe {
         let Ok(infos) = runtime.GetProcessInfos() else {
-            return result;
+            return (result, false);
         };
         let mut count = 0;
         if infos.Count(&mut count).is_err() {
-            return result;
+            return (result, false);
         }
+        let mut complete = true;
         for index in 0..count {
             let Ok(info) = infos.GetValueAtIndex(index) else {
+                complete = false;
                 continue;
             };
             let mut pid = 0;
             if info.ProcessId(&mut pid).is_err() || pid <= 0 {
+                complete = false;
                 continue;
             }
             let mut kind = COREWEBVIEW2_PROCESS_KIND(-1);
@@ -152,8 +161,8 @@ fn processes(env: Option<&ICoreWebView2Environment>) -> BTreeMap<u32, Listing> {
                 .entry(pid as u32)
                 .or_insert_with(|| Listing::new(description.0, description.1));
         }
+        (result, complete)
     }
-    result
 }
 
 struct Process(HANDLE);
@@ -225,42 +234,47 @@ impl Process {
     }
 }
 
-/// Total readable private commit in MiB and the strongest system memory signal in %.
-pub fn memory(env: Option<&ICoreWebView2Environment>) -> (u64, u32) {
+/// Total readable private commit in MiB and current Windows memory counters.
+pub fn memory(env: Option<&ICoreWebView2Environment>) -> (u64, SystemMemory) {
     let total = processes(env)
         .into_iter()
         .filter_map(|(pid, listing)| listing.open(pid)?.committed_bytes())
         .fold(0u64, u64::saturating_add);
-    (total / (1024 * 1024), system_pressure_percent())
+    (total / (1024 * 1024), system_memory())
 }
 
 /// System commit can approach its limit while physical RAM is still available.
-pub(super) fn system_pressure_percent() -> u32 {
-    let physical = system_memory_load();
+pub(super) fn system_memory() -> SystemMemory {
+    let mut system = physical_memory();
     let bytes = size_of::<PERFORMANCE_INFORMATION>() as u32;
     let mut info = PERFORMANCE_INFORMATION {
         cb: bytes,
         ..Default::default()
     };
     if unsafe { K32GetPerformanceInfo(&mut info, bytes) } == 0 || info.CommitLimit == 0 {
-        return physical;
+        return system;
     }
     // Both counters use pages. Compare the ratio directly and clamp before
     // conversion in case the limit moves during sampling.
     let commit = info.CommitTotal.min(info.CommitLimit) as u128;
-    let commit_percent = (commit * 100 / info.CommitLimit as u128) as u32;
-    physical.max(commit_percent)
+    system.commit_used_percent = (commit * 100 / info.CommitLimit as u128) as u32;
+    system
 }
 
-fn system_memory_load() -> u32 {
+fn physical_memory() -> SystemMemory {
     let mut status = MEMORYSTATUSEX {
         dwLength: size_of::<MEMORYSTATUSEX>() as u32,
         ..Default::default()
     };
     if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 {
-        status.dwMemoryLoad
+        SystemMemory {
+            physical_used_percent: status.dwMemoryLoad,
+            physical_total_bytes: status.ullTotalPhys,
+            physical_available_bytes: status.ullAvailPhys,
+            ..Default::default()
+        }
     } else {
-        0
+        SystemMemory::default()
     }
 }
 
@@ -816,7 +830,9 @@ mod tests {
         assert!(snapshot[0].committed_bytes > 0);
         assert!(snapshot[0].working_set_bytes > 0);
         assert_eq!(snapshot[0].cpu, None);
-        assert!(memory(None).1 <= 100);
+        let (_, system) = memory(None);
+        assert!(system.physical_used_percent <= 100 && system.commit_used_percent <= 100);
+        assert!(system.physical_available_bytes <= system.physical_total_bytes);
         assert!(sampler.rows(None)[0]
             .cpu
             .is_some_and(|cpu| (0.0..=100.0).contains(&cpu)));

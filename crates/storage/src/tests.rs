@@ -93,6 +93,41 @@ fn fixture() -> State {
 }
 
 #[test]
+fn profile_upgrade_keeps_library_order_saved_groups_and_sidebar_independent() {
+    let directory = Directory::new();
+    let (store, _, _) = Store::open(&directory.0).unwrap();
+    let mut state = fixture();
+    store.save(state.clone()).unwrap();
+    store.close().unwrap();
+    let (store, original, _) = Store::open(&directory.0).unwrap();
+    assert_eq!(state, original);
+    state.settings.bookmark_bar = model::BookmarkBarMode::NewTabOnly;
+    state.bookmark_bar_order = vec![
+        model::BookmarkBarKey::Folder("Empty Folder".into()),
+        model::BookmarkBarKey::Folder("Research".into()),
+    ];
+    state.session.windows[0].side_panel = Some(model::SidePanelSection::ReadingList);
+    state.session.saved_groups.push(model::SavedGroup {
+        source_group: 50,
+        name: "Reading".into(),
+        color: "blue".into(),
+        active: 0,
+        tabs: vec![state.session.windows[0].tabs[0].clone()],
+    });
+    store.save(state.clone()).unwrap();
+    store.close().unwrap();
+    let (store, restored, _) = Store::open(&directory.0).unwrap();
+    assert_eq!(state, restored);
+    state.session.saved_groups.clear();
+    state.bookmark_bar_order.reverse();
+    store.save(state.clone()).unwrap();
+    store.close().unwrap();
+    let (store, after_delete, _) = Store::open(&directory.0).unwrap();
+    assert_eq!(state, after_delete);
+    store.close().unwrap();
+}
+
+#[test]
 fn save_and_restore_preserves_recent_close_order_and_group_location() {
     let directory = Directory::new();
     let (store, _, _) = Store::open(&directory.0).unwrap();

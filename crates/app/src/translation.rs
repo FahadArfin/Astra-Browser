@@ -1,5 +1,6 @@
 //! Selection review stays in the native dialog. Only an explicit Translate
 //! command can start a request. Never put text into a navigation or history.
+pub(super) mod page;
 mod provider;
 
 use super::{queue, Msg};

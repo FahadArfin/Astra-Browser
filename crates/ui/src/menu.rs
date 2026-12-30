@@ -1,7 +1,7 @@
 //! Native popup menus for the browser chrome. Positions are client pixels.
 
 use crate::layout::group_title;
-use model::{navigation, shortcuts, Action, RedditCommand, Settings, Tab, Window};
+use model::{navigation, shortcuts, Action, BookmarkBarMode, RedditCommand, Settings, Tab, Window};
 use std::ptr;
 use windows_sys::Win32::Foundation::{HWND, POINT};
 use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
@@ -250,6 +250,34 @@ pub fn can_split(window: &Window, tab: u64) -> bool {
 }
 
 /// Open the toolbar menu with its right edge aligned to the button.
+fn bookmark_bar_choices(menu: &mut Menu<'_, Action>, settings: &Settings) {
+    use BookmarkBarMode::{Always, Hidden, NewTabOnly};
+    menu.item("Show or hide bookmarks bar", Action::ToggleBookmarkBar);
+    menu.separator();
+    for (label, mode) in [
+        ("&Always", Always),
+        ("Only on &new tabs", NewTabOnly),
+        ("&Hidden", Hidden),
+    ] {
+        menu.toggle(
+            label,
+            Action::SetBookmarkBar(mode),
+            settings.bookmark_bar == mode,
+        );
+    }
+}
+
+pub fn bookmark_bar(hwnd: HWND, anchor: (i32, i32), settings: &Settings) -> Option<Action> {
+    show(
+        hwnd,
+        anchor,
+        Placement::AtPoint(TPM_LEFTALIGN),
+        |action| shortcuts::display(action, settings),
+        glyphs::action,
+        |menu| bookmark_bar_choices(menu, settings),
+    )
+}
+
 #[allow(clippy::not_unsafe_ptr_arg_deref)] // HWND is an opaque window handle queried by USER32.
 pub fn main_menu(
     hwnd: HWND,
@@ -298,10 +326,12 @@ pub fn main_menu(
             menu.when("&Bookmarks", Bookmarks, !private);
             menu.when("&History", History, !private);
             menu.item("&Downloads", Downloads);
+            menu.toggle_when("Side panel", SidePanel, w.side_panel.is_some(), !private);
             menu.submenu("&Tabs and workspaces", |tabs| {
                 tabs.item("&Search tabs…", SearchTabs);
                 if !private {
                     tabs.item("Recently &closed…", RecentlyClosed);
+                    tabs.item("Sa&ved tab groups…", SavedGroups);
                 }
                 tabs.when("&Reopen last closed tab, group or window", Reopen, !private);
                 tabs.when("Reopen closed &window", ReopenWindow, !private);
@@ -312,7 +342,7 @@ pub fn main_menu(
                 tabs.when("Remove tab from gr&oup", Ungroup, grouped);
                 tabs.when("&Bookmark tab group", BookmarkGroup, grouped && !private);
                 tabs.separator();
-                tabs.item("&Organize tabs", Organize);
+                tabs.item("&Organize tabs by site…", Organize);
                 tabs.item("Find &duplicate tabs…", Duplicates);
             });
             menu.separator();
@@ -336,6 +366,9 @@ pub fn main_menu(
                     s.vertical,
                 );
                 view.toggle("&Compact mode", Compact, s.compact);
+                if !private {
+                    view.submenu("Bookmarks &bar", |bar| bookmark_bar_choices(bar, s));
+                }
                 view.toggle("Always on &top", Topmost, topmost);
             });
             menu.submenu("&Page", |page| {
@@ -344,12 +377,21 @@ pub fn main_menu(
                 page.when("Print to &PDF…", PrintToPdf, web_page);
                 page.when("&Save page as…", SavePage, web_page);
                 page.item("Paste and &go", PasteGo);
-                page.when(
-                    "Copy &clean link",
-                    CopyClean,
-                    active.is_some_and(|tab| navigation::storable_url(&tab.url).is_some()),
-                );
+                let shareable =
+                    active.is_some_and(|tab| navigation::storable_url(&tab.url).is_some());
+                page.when("Copy &clean link", CopyClean, shareable);
+                page.when("Share with &QR code…", ShareQr, shareable);
                 page.when("Open in &default browser", External, web_page);
+                page.when(
+                    "Install website as app…",
+                    InstallSiteApp,
+                    !private
+                        && active.is_some_and(|tab| {
+                            !tab.loading
+                                && !tab.failed
+                                && navigation::site_app_origin(&tab.url).is_some()
+                        }),
+                );
                 page.when("Play in &native player…", NativePlayer, !private);
                 page.when("&Bookmark this page", Bookmark, web_page && !private);
                 page.when("&Site information", SiteInfo, web_page);
@@ -360,6 +402,13 @@ pub fn main_menu(
                     web_page,
                 );
                 page.when("R&eader mode", Reader, web_page);
+                page.when("Translate page…", TranslatePage, web_page && !private);
+                page.toggle_when(
+                    "Offer translation on foreign-language pages",
+                    TogglePageTranslationOffers,
+                    s.offer_page_translation,
+                    !private,
+                );
                 page.when("Website appearance…", PageAppearance, web_page);
                 page.when("Capture screensh&ot…", Screenshot, web_page);
                 if !reddit_commands.is_empty() {
@@ -432,6 +481,7 @@ pub fn main_menu(
                 tools.separator();
                 tools.item("&GPU and memory…", GpuMemory);
                 tools.item("Free memory now", FreeMemory);
+                tools.toggle("Gaming m&ode", GamingMode, s.gaming_mode);
                 tools.toggle("Lean streaming", LeanStreaming, s.lean_streaming);
                 tools.toggle(
                     "Compact JavaScript (experimental)",
@@ -453,6 +503,9 @@ pub fn main_menu(
             menu.when("Pro&files…", Profiles, !private);
             menu.when("Sign in to open sites…", SignIn, !private);
             menu.when("&Import browser data…", Import, !private);
+            if !private {
+                menu.item("Encrypted s&ync…", EncryptedSync);
+            }
             menu.item("&Settings", Settings);
             menu.item("H&elp", Help);
             menu.item(
@@ -465,6 +518,94 @@ pub fn main_menu(
             );
             menu.separator();
             menu.item("E&xit", Exit);
+        },
+    )
+}
+
+#[derive(Clone, Copy)]
+pub enum SelectionCommand {
+    Close,
+    NewGroup,
+    AddToGroup(u64),
+    Ungroup,
+    MoveWorkspace,
+    MoveWindow,
+    Bookmark,
+}
+
+/// Open bulk commands when the clicked tab is part of an explicit selection.
+pub fn tab_selection_menu(
+    hwnd: HWND,
+    point: (i32, i32),
+    window: &Window,
+    selected: &[u64],
+    private: bool,
+) -> Option<SelectionCommand> {
+    use SelectionCommand::*;
+
+    let ids: std::collections::HashSet<_> = selected.iter().copied().collect();
+    let selected_tabs: Vec<_> = window
+        .visible_tabs()
+        .filter(|tab| ids.contains(&tab.id))
+        .collect();
+    let common_group = selected_tabs
+        .first()
+        .and_then(|tab| tab.group)
+        .filter(|&id| selected_tabs.iter().all(|tab| tab.group == Some(id)));
+    let noun = if selected.len() == 1 { "tab" } else { "tabs" };
+    show(
+        hwnd,
+        point,
+        Placement::AtPoint(TPM_LEFTALIGN),
+        |_| None,
+        |command| {
+            glyphs::action(match command {
+                Close => Action::CloseTab,
+                NewGroup => Action::NewGroup,
+                AddToGroup(_) => Action::Group,
+                Ungroup => Action::Ungroup,
+                MoveWorkspace => Action::Workspace,
+                MoveWindow => Action::Detach,
+                Bookmark => Action::Bookmark,
+            })
+        },
+        |menu| {
+            menu.item(&format!("&Close {} selected {noun}", selected.len()), Close);
+            menu.separator();
+            menu.submenu("Move selected tabs to &group", |group| {
+                group.item("&New group…", NewGroup);
+                let mut destinations = window
+                    .groups
+                    .iter()
+                    .filter(|destination| common_group != Some(destination.id))
+                    .peekable();
+                if destinations.peek().is_some() {
+                    group.separator();
+                }
+                for destination in destinations {
+                    group.command(
+                        &literal_label(group_title(destination)),
+                        AddToGroup(destination.id),
+                        MF_STRING,
+                        Some(glyphs::group_dot(&destination.color)),
+                    );
+                }
+            });
+            if selected_tabs.iter().any(|tab| tab.group.is_some()) {
+                menu.item("Remove selected tabs from gro&up", Ungroup);
+            }
+            menu.item("Move selected tabs to &workspace…", MoveWorkspace);
+            menu.when(
+                "Move selected tabs to &new window",
+                MoveWindow,
+                selected.len() < window.tabs.len(),
+            );
+            if !private {
+                let bookmarkable = selected_tabs
+                    .iter()
+                    .any(|tab| navigation::storable_url(tab.url.trim()).is_some());
+                menu.when("&Bookmark selected tabs…", Bookmark, bookmarkable);
+            }
         },
     )
 }

@@ -1,4 +1,4 @@
-//! Profile password controls and a confirmed handoff to Windows Credential Manager.
+//! Profile password and form autofill controls and handoff to Windows Credential Manager.
 use super::{confirm, info, pick, Site};
 use engine::extensions::{browser_autofill, BrowserAutofill};
 use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2;
@@ -13,6 +13,8 @@ use windows_sys::Win32::Foundation::HWND;
 
 pub(super) const TITLE: &str = "Password storage and Windows Credential Manager";
 const PROFILE_TITLE: &str = "Passwords and autofill";
+const ADDRESS_AUTOFILL_TITLE: &str = "Address autofill";
+const PAYMENT_AUTOFILL_UNAVAILABLE: &str = "Payment card autofill is unavailable in WebView2.";
 pub(crate) const STATUS_TITLE: &str = "Built-in password and autofill status";
 const REMOVE_TITLE: &str = "Remove saved WebView2 passwords";
 const REMOVE_AUTOFILL_TITLE: &str = "Remove saved WebView2 form data";
@@ -138,15 +140,8 @@ pub(crate) fn show_profile(
                 }
             }
             Some(6) => {
-                let confirmed = profile.is_some_and(|profile| {
-                    confirm(
-                        hwnd,
-                        REMOVE_AUTOFILL_TITLE,
-                        &remove_autofill_prompt(profile.name),
-                    )
-                });
-                if confirmed {
-                    return Some(PasswordManagerAction::ClearSavedAutofill);
+                if let Some(action) = confirm_autofill_removal(hwnd, profile?.name) {
+                    return Some(action);
                 }
             }
             Some(index @ (5 | 7)) => {
@@ -159,18 +154,58 @@ pub(crate) fn show_profile(
                         profile.general_autofill,
                     )
                 };
-                let enable = !state.current && !state.saved;
-                if confirm(
-                    hwnd,
-                    preference.title(),
-                    &preference.prompt(profile.name, enable),
-                ) {
-                    return Some(PasswordManagerAction::SetAutofill(preference, enable));
+                if let Some(action) = confirm_preference(hwnd, profile.name, preference, state) {
+                    return Some(action);
                 }
             }
             _ => return None,
         }
     }
+}
+
+pub(crate) fn show_address_autofill(
+    hwnd: HWND,
+    profile: ProfileOptions<'_>,
+) -> Option<PasswordManagerAction> {
+    let preference = AutofillPreference::GeneralAutofill;
+    let actions = [
+        preference.action(profile.general_autofill),
+        format!("{REMOVE_AUTOFILL_TITLE}…"),
+    ];
+    loop {
+        let action = match pick(hwnd, ADDRESS_AUTOFILL_TITLE, &actions) {
+            Some(0) => confirm_preference(hwnd, profile.name, preference, profile.general_autofill),
+            Some(1) => confirm_autofill_removal(hwnd, profile.name),
+            _ => return None,
+        };
+        if action.is_some() {
+            return action;
+        }
+    }
+}
+
+fn confirm_preference(
+    hwnd: HWND,
+    profile_name: &str,
+    preference: AutofillPreference,
+    state: PreferenceState,
+) -> Option<PasswordManagerAction> {
+    let enable = !state.current && !state.saved;
+    confirm(
+        hwnd,
+        preference.title(),
+        &preference.prompt(profile_name, enable),
+    )
+    .then_some(PasswordManagerAction::SetAutofill(preference, enable))
+}
+
+fn confirm_autofill_removal(hwnd: HWND, profile_name: &str) -> Option<PasswordManagerAction> {
+    confirm(
+        hwnd,
+        REMOVE_AUTOFILL_TITLE,
+        &remove_autofill_prompt(profile_name),
+    )
+    .then_some(PasswordManagerAction::ClearSavedAutofill)
 }
 
 fn saving_prompt(profile_name: &str, enabled: bool) -> String {
@@ -194,7 +229,7 @@ fn autofill_prompt(profile_name: &str, enabled: bool) -> String {
             "Turn on WebView2 general autofill for the Astra profile {profile_name}? This applies \
              to every website in this profile. WebView2 can save names, street and email addresses, \
              phone numbers, and other form entries, and offer them when you fill out forms. \
-             Password saving has its own setting."
+             Password saving has its own setting. {PAYMENT_AUTOFILL_UNAVAILABLE}"
         )
     } else {
         format!(
@@ -247,7 +282,8 @@ fn profile_report(state: Option<BrowserAutofill>) -> String {
     let profile = profile_status(state);
     format!(
         "{profile}\n\n{EXISTING_PASSWORDS} Select {REMOVE_TITLE} in {PROFILE_TITLE} to clear \
-         those entries. Use {REMOVE_AUTOFILL_TITLE} to clear general form entries.\n\n\
+         those entries. Use {REMOVE_AUTOFILL_TITLE} to clear general form entries, including \
+         saved addresses and contact details. {PAYMENT_AUTOFILL_UNAVAILABLE}\n\n\
          Astra has no built-in password vault. A trusted extension may provide its \
          own vault and website autofill, depending on WebView2 compatibility.\n\nWindows Credential \
          Manager stores entries for your Windows account across apps and profiles. Its entries \
@@ -360,7 +396,9 @@ mod tests {
         assert!(enable
             .starts_with("Turn on WebView2 general autofill for the Astra profile Work Profile?"));
         assert!(enable.contains("every website in this profile"));
+        assert!(enable.contains("street and email addresses"));
         assert!(enable.contains("Password saving has its own setting"));
+        assert!(enable.contains("Payment card autofill is unavailable in WebView2."));
 
         let disable = autofill_prompt("Work Profile", false);
         assert!(disable.contains("stops saving and suggesting general form entries"));

@@ -2,6 +2,7 @@
 mod astra_updates;
 pub(crate) mod downloads;
 mod media_controls;
+mod share_qr;
 pub(crate) use astra_updates::{check_automatic_updates, command as update_check_command};
 pub(crate) use media_controls::MediaControlsReady;
 
@@ -238,6 +239,39 @@ fn document_note(hwnd: HWND, title: &'static str, msg: String, document: engine:
     })));
 }
 
+fn open_reader(hwnd: HWND, view: &engine::View) -> Result<(), String> {
+    let Some((_, document)) = view.committed_document_source() else {
+        note(
+            hwnd,
+            "Reader",
+            "Wait for the page to load, then try Reader again.".into(),
+        );
+        return Ok(());
+    };
+    let controller = view.controller.clone();
+    check(tools::reader(&view.core, move |text| {
+        // Present only after the script callback returns and while its original view is visible.
+        queue(Msg::Exec(Box::new(move || {
+            if !document.is_current() || unsafe { IsWindow(hwnd) } == 0 {
+                return;
+            }
+            let mut visible = windows::core::BOOL::default();
+            if unsafe { controller.IsVisible(&mut visible) }.is_err() || !visible.as_bool() {
+                return;
+            }
+            if let Some(text) = text {
+                dialog::reader(hwnd, &text);
+            } else {
+                dialog::info(
+                    hwnd,
+                    "Reader",
+                    "Reader view could not find a readable article on this page.",
+                );
+            }
+        })));
+    }))
+}
+
 fn playback_statistics(hwnd: HWND, view: &engine::View, document: engine::DocumentStamp) {
     let active = view.core.clone();
     let controller = view.controller.clone();
@@ -306,7 +340,6 @@ impl App {
             || previous.release_sleepers != next.release_sleepers
             || previous.compatibility_sites != next.compatibility_sites;
         if self.state.settings.auto_native_player != next.auto_native_player {
-            self.native_attempts.clear();
             self.native_players.retain(|p| !(p.pending && p.automatic));
         }
         self.state.settings = next;
@@ -342,6 +375,49 @@ impl App {
         } else if let Some(next) = follow {
             queue(Msg::Act(wid, next));
         }
+    }
+
+    pub(super) fn apply_site_setting(
+        &mut self,
+        tab: u64,
+        origin: &str,
+        setting: site_ui::SiteSetting,
+        document: &engine::DocumentStamp,
+    ) -> Result<(), String> {
+        if self.closing.is_some() || self.state.session.tab(tab).is_none() {
+            return Ok(());
+        }
+        let current = !origin.is_empty()
+            && !origin.contains('*')
+            && self.live.get(&tab).is_some_and(|live| {
+                live.view
+                    .committed_document_source()
+                    .is_some_and(|(url, _)| {
+                        navigation::origin(&url) == origin && document.is_current()
+                    })
+            });
+        if !current {
+            return Err("The site changed. Open Site information again.".into());
+        }
+        if !setting.is_valid() {
+            return Err("This site setting is unavailable. Open Site information again.".into());
+        }
+        let Some(previous) = setting.replace(&mut self.state.settings, origin) else {
+            return Ok(());
+        };
+        let was_dirty = self.dirty;
+        self.dirty = true;
+        if let Err(error) = self.save() {
+            let _ = previous.replace(&mut self.state.settings, origin);
+            self.dirty = was_dirty;
+            return Err(error);
+        }
+        if matches!(setting, site_ui::SiteSetting::PopupException(_)) {
+            if let Some(environment) = &self.env {
+                environment.refresh_preferences(self.profile.private, &self.state.settings);
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn apply_site_compatibility(
@@ -464,6 +540,12 @@ impl App {
             .map(|t| t.url.clone())
             .unwrap_or_default();
         let private = self.profile.private;
+        if matches!(
+            a,
+            Action::Back | Action::Forward | Action::Stop | Action::Reload | Action::HardReload
+        ) {
+            self.revoke_restore_preview(wid, id);
+        }
         let (x, y) = point.unwrap_or_else(|| {
             let mut r = RECT::default();
             unsafe {
@@ -477,18 +559,30 @@ impl App {
             && matches!(
                 a,
                 Import
+                    | EncryptedSync
                     | Bookmark
                     | BookmarkGroup
                     | Bookmarks
+                    | ToggleBookmarkBar
+                    | SetBookmarkBar(_)
+                    | BookmarkBarItem(_)
+                    | BookmarkBarOverflow
+                    | BookmarkBarMenu
                     | History
+                    | SidePanel
                     | RecentlyClosed
+                    | SavedGroups
                     | Extensions
                     | PinnedExtension(_)
                     | OpenExtensionAction
                     | OpenPasswordManagerExtension
                     | PasswordManagers
+                    | AddressAutofill
+                    | InstallSiteApp
                     | Profiles
                     | Translate
+                    | TranslatePage
+                    | TogglePageTranslationOffers
                     | SignIn
                     | WebRust2Mse
                     | WebRust2MseSandboxed
@@ -502,16 +596,26 @@ impl App {
             );
             return Ok(());
         }
-        if matches!(a, Group | NewGroup | AddToGroup(_) | EditGroup(_)) {
-            let outcome = tab_commands::group_action(hwnd, &mut self.state.session, wid, id, a);
+        if matches!(
+            a,
+            Group | NewGroup | AddToGroup(_) | EditGroup(_) | SavedGroups
+        ) {
+            let outcome =
+                tab_commands::group_action(hwnd, &mut self.state.session, wid, id, a, private);
             if let tab_commands::GroupOutcome::Close(group) = outcome {
                 return self.request_close(wid, Operation::Group(group));
+            }
+            if let tab_commands::GroupOutcome::SaveAndClose(group) = outcome {
+                return self.request_close(wid, Operation::SaveGroupAndClose(group));
             }
             self.dirty = true;
             self.sync()?;
             if let tab_commands::GroupOutcome::Focus(target) = outcome {
                 if let Some(frame) = self.frames.get(&target) {
                     unsafe {
+                        if IsIconic(frame.hwnd) != 0 {
+                            ShowWindow(frame.hwnd, SW_RESTORE);
+                        }
                         SetForegroundWindow(frame.hwnd);
                     }
                     if self
@@ -555,6 +659,15 @@ impl App {
         }
         if let TabMenu(tab) = a {
             if let Some(t) = w.tabs.iter().find(|t| t.id == tab) {
+                let selected = f.selected_tabs(w, tab);
+                if !selected.is_empty() {
+                    if let Some(command) = f.track_chrome_menu(|| {
+                        ui::menu::tab_selection_menu(hwnd, (x, y), w, &selected, private)
+                    }) {
+                        return self.tab_selection_action(wid, hwnd, tab, &selected, command);
+                    }
+                    return Ok(());
+                }
                 let preview = !private
                     && self.state.settings.tab_previews
                     && !t.url.is_empty()
@@ -596,6 +709,9 @@ impl App {
                 | Mute
                 | MuteSite
         ) {
+            if matches!(a, NextTab | PrevTab | SelectIndex(_) | Select(_)) {
+                f.clear_tab_selection();
+            }
             tab_commands::run(hwnd, &mut self.state, wid, id, a);
             if matches!(a, KeepAwake | Pin) {
                 if let (Some(live), Some(tab)) =
@@ -754,6 +870,20 @@ impl App {
                     return Err("The clipboard is unavailable.".into());
                 }
             }
+            ShareQr => return share_qr::show(hwnd, &url),
+            InstallSiteApp => {
+                let active_document = self
+                    .live
+                    .get(&id)
+                    .and_then(|live| live.view.committed_document_source());
+                let Some((source, stamp)) = active_document else {
+                    return Err("Wait for the website to load before installing it.".into());
+                };
+                let origin = navigation::site_app_origin(&source)
+                    .filter(|origin| navigation::site_app_origin(&url).as_ref() == Some(origin))
+                    .ok_or("This page cannot be installed as a website app.")?;
+                return crate::site_apps::install(hwnd, &self.profile, &origin, &stamp);
+            }
             External => {
                 if !url.is_empty()
                     && (!private
@@ -778,6 +908,56 @@ impl App {
                 }
                 return self.request_close(wid, Operation::Home(id));
             }
+            ToggleBookmarkBar => {
+                use model::BookmarkBarMode::{Always, Hidden, NewTabOnly};
+                self.state.settings.bookmark_bar = match self.state.settings.bookmark_bar {
+                    Always => Hidden,
+                    NewTabOnly if w.active_tab().is_none_or(|tab| tab.url.is_empty()) => Hidden,
+                    Hidden | NewTabOnly => Always,
+                };
+            }
+            SetBookmarkBar(mode) => self.state.settings.bookmark_bar = mode,
+            BookmarkBarMenu => {
+                if let Some(action) = ui::menu::bookmark_bar(hwnd, (x, y), &self.state.settings) {
+                    return self.action(wid, action, target, point);
+                }
+            }
+            BookmarkBarItem(_) | BookmarkBarOverflow => {
+                use frame::bookmark_bar::{self, Item};
+                let Some(anchor) = frame::action_anchor(hwnd, a) else {
+                    return Ok(());
+                };
+                let selected = match a {
+                    BookmarkBarItem(index) => match bookmark_bar::item_at(hwnd, index, &self.state)
+                    {
+                        Some(Item::Link(index)) => Some(index),
+                        Some(Item::Folder(path)) => crate::bookmark_folders::show_bookmark_folder(
+                            hwnd,
+                            &self.state,
+                            &path,
+                            anchor,
+                        ),
+                        None => None,
+                    },
+                    _ => {
+                        let items = bookmark_bar::overflow(hwnd);
+                        if items.is_empty() {
+                            return self.action(wid, Bookmarks, target, point);
+                        }
+                        crate::bookmark_folders::show_bookmark_overflow(
+                            hwnd,
+                            &self.state,
+                            &items,
+                            anchor,
+                        )
+                    }
+                };
+                if let Some(link) = selected.and_then(|index| self.state.bookmarks.get(index)) {
+                    let url = link.url.clone();
+                    return self.go(wid, &url);
+                }
+            }
+            SidePanel => return self.toggle_side_panel(wid),
             Bookmark | Bookmarks | BookmarkGroup | History | SearchTabs | Duplicates => {
                 let selected = if a == Duplicates {
                     match library::duplicates(hwnd, &self.state.session, wid) {
@@ -788,8 +968,25 @@ impl App {
                         None => None,
                     }
                 } else {
-                    library::show(hwnd, &mut self.state, wid, a)
+                    library::show(
+                        hwnd,
+                        &mut self.state,
+                        &mut self.bookmark_undo,
+                        wid,
+                        a,
+                        self.store.as_ref(),
+                    )
                 };
+                if matches!(a, Bookmark | Bookmarks | BookmarkGroup) {
+                    self.refresh_bookmark_bar();
+                }
+                for frame in self.frames.values() {
+                    if matches!(a, Bookmark | Bookmarks | BookmarkGroup) {
+                        frame.invalidate_side_panel(model::SidePanelSection::ReadingList);
+                    } else if a == History {
+                        frame.invalidate_side_panel(model::SidePanelSection::History);
+                    }
+                }
                 if let Some(tab) = selected {
                     self.state.session.select(tab);
                     if let Some(dest) = self
@@ -825,6 +1022,7 @@ impl App {
                 }
             }
             Import => self.import(wid, hwnd, false)?,
+            EncryptedSync => return self.open_encrypted_sync(wid, hwnd),
             Settings => return self.open_settings(wid, settings::StartAt::Appearance),
             SiteInfo | Find if url == model::SETTINGS_URL => {
                 if let Some(tab) = self.settings_tabs.get(&id) {
@@ -860,6 +1058,8 @@ impl App {
                 } else if unsafe { GetFocus() } == f.edit {
                     f.set_text(&url);
                     self.focus_view(wid);
+                } else if f.clear_tab_selection() {
+                    return Ok(());
                 } else if let Some(l) = self.live.get(&id) {
                     let _ = tools::stop_find(&l.view.core);
                     if self.state.session.tab(id).is_some_and(|t| t.loading) {
@@ -1033,6 +1233,11 @@ impl App {
                 }
                 self.cache_policy();
             }
+            GamingMode => {
+                self.state.settings.gaming_mode = !self.state.settings.gaming_mode;
+                self.gaming_active = false;
+                self.dirty = true;
+            }
             FreeMemory => self.free_memory(),
             GpuMemory => self.gpu_memory(hwnd, id),
             TaskManager => {
@@ -1140,6 +1345,12 @@ impl App {
                 }
             }
             Translate => translation::open(hwnd, self.live.get(&id).map(|l| &l.view.core)),
+            TranslatePage => self.request_page_translation(wid, id, false),
+            TogglePageTranslationOffers => {
+                self.state.settings.offer_page_translation =
+                    !self.state.settings.offer_page_translation;
+                self.check_page_translation_offer(id);
+            }
             ClearData => return self.request_profile_tool(wid, Tool::ClearData),
             Extensions => {
                 return self.request_profile_tool(wid, Tool::Extensions(EntryPoint::Toolbar(wid)))
@@ -1166,7 +1377,7 @@ impl App {
                 return self
                     .request_profile_tool(wid, Tool::Extensions(EntryPoint::ActionPicker(scope)));
             }
-            PasswordManagers => {
+            PasswordManagers | AddressAutofill => {
                 use site_ui::{PasswordManagerAction, PreferenceState, ProfileOptions};
 
                 let core = self.live.get(&id).map(|live| &live.view.core);
@@ -1191,7 +1402,12 @@ impl App {
                         },
                     }
                 });
-                match site_ui::show_password_managers(hwnd, core, profile) {
+                let action = if a == AddressAutofill {
+                    profile.and_then(|profile| site_ui::show_address_autofill(hwnd, profile))
+                } else {
+                    site_ui::show_password_managers(hwnd, core, profile)
+                };
+                match action {
                     Some(PasswordManagerAction::ViewStatus) => {
                         return self.request_profile_tool(wid, Tool::PasswordStatus);
                     }
@@ -1247,9 +1463,6 @@ impl App {
                     }
                     return Ok(());
                 };
-                if matches!(a, Reload | HardReload) {
-                    self.native_attempts.remove(&id);
-                }
                 if matches!(a, Back | Forward | Stop | Reload | HardReload) {
                     l.view.cancel_network_retry();
                 }
@@ -1361,7 +1574,7 @@ impl App {
                             }
                         });
                     }
-                    Reader => check(tools::reader(c, move |text| note(hwnd, "Reader", text)))?,
+                    Reader => open_reader(hwnd, &l.view)?,
                     Screenshot => {
                         if let Some(path) = dialog::save_png(hwnd) {
                             check(tools::screenshot(c, &path, move |ok| {
@@ -1376,34 +1589,60 @@ impl App {
                         }
                     }
                     SiteInfo => {
+                        if let Some(failure) = l
+                            .view
+                            .connection_failure()
+                            .filter(|_| engine::security::last_certificate_error(c).is_none())
+                        {
+                            site_ui::show_connection_failure(hwnd, failure);
+                            return Ok(());
+                        }
                         let origin = navigation::origin(&url);
                         let blocked = l
                             .view
                             .screen_share_control_available()
                             .then(|| self.state.settings.blocked_screen_share.contains(&origin));
-                        let compatibility = l
-                            .view
-                            .committed_document_source()
-                            .filter(|(source, _)| {
-                                !origin.is_empty()
-                                    && !origin.contains('*')
-                                    && navigation::origin(source) == origin
-                            })
-                            .map(|(_, document)| {
-                                let origin = origin.clone();
-                                site_ui::Compatibility {
-                                    enabled: self.state.settings.compatibility_mode(&url),
-                                    document,
-                                    set_enabled: Rc::new(move |enabled, document| {
-                                        queue(Msg::SetCompatibilityMode {
-                                            tab: id,
-                                            origin: origin.clone(),
-                                            enabled,
-                                            document,
-                                        })
-                                    }),
-                                }
-                            });
+                        let committed = l.view.committed_document_source().filter(|(source, _)| {
+                            !origin.is_empty()
+                                && !origin.contains('*')
+                                && navigation::origin(source) == origin
+                        });
+                        let settings = committed.as_ref().map(|(_, document)| {
+                            let settings_origin = origin.clone();
+                            site_ui::SiteSettings::new(
+                                &self.state.settings,
+                                &origin,
+                                document.clone(),
+                                Rc::new(move |setting, document| {
+                                    queue(Msg::SetSiteSetting {
+                                        tab: id,
+                                        origin: settings_origin.clone(),
+                                        setting,
+                                        document,
+                                    })
+                                }),
+                            )
+                        });
+                        let compatibility = committed.map(|(_, document)| {
+                            let origin = origin.clone();
+                            site_ui::Compatibility {
+                                enabled: self.state.settings.compatibility_mode(&url),
+                                document,
+                                set_enabled: Rc::new(move |enabled, document| {
+                                    queue(Msg::SetCompatibilityMode {
+                                        tab: id,
+                                        origin: origin.clone(),
+                                        enabled,
+                                        document,
+                                    })
+                                }),
+                            }
+                        });
+                        let open_history: Option<Rc<dyn Fn(String)>> = if private {
+                            None
+                        } else {
+                            Some(Rc::new(move |origin| queue(Msg::SiteHistory(wid, origin))))
+                        };
                         site_ui::show(
                             hwnd,
                             c,
@@ -1416,6 +1655,8 @@ impl App {
                                     queue(Msg::ScreenShare(origin.clone(), block))
                                 }),
                                 compatibility,
+                                settings,
+                                open_history,
                             },
                         );
                     }
@@ -1425,6 +1666,71 @@ impl App {
         }
         self.sync()
     }
+
+    fn tab_selection_action(
+        &mut self,
+        wid: u64,
+        hwnd: HWND,
+        clicked: u64,
+        selected: &[u64],
+        command: ui::menu::SelectionCommand,
+    ) -> Result<(), String> {
+        use ui::menu::SelectionCommand;
+
+        let session = &mut self.state.session;
+        if session.visible_selection(wid, selected).as_slice() != selected {
+            return Ok(());
+        }
+        let destination = match command {
+            SelectionCommand::Close => {
+                return self.request_close(wid, Operation::Selected(selected.to_vec()));
+            }
+            SelectionCommand::NewGroup => {
+                tab_commands::new_selection_group(hwnd, session, wid, clicked, selected);
+                None
+            }
+            SelectionCommand::AddToGroup(group) => {
+                if session.set_group_for_tabs(wid, selected, Some(group)) > 0 {
+                    session.suggest_group_name(wid, group);
+                }
+                None
+            }
+            SelectionCommand::Ungroup => {
+                session.set_group_for_tabs(wid, selected, None);
+                None
+            }
+            SelectionCommand::MoveWorkspace => {
+                tab_commands::move_selection_to_workspace(hwnd, session, wid, selected);
+                None
+            }
+            SelectionCommand::MoveWindow => session.detach_tabs(wid, selected),
+            SelectionCommand::Bookmark => {
+                if !self.profile.private {
+                    library::bookmark_selected(hwnd, &mut self.state, wid, selected);
+                }
+                None
+            }
+        };
+        self.sync()?;
+        if let Some(dest) = destination {
+            if let Some(frame) = self.frames.get(&dest) {
+                unsafe { SetForegroundWindow(frame.hwnd) };
+                if self
+                    .state
+                    .session
+                    .window(dest)
+                    .and_then(|window| window.active_tab())
+                    .is_some_and(|tab| tab.url.is_empty())
+                {
+                    frame.focus_address();
+                } else {
+                    self.focus_view(dest);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn import(&mut self, wid: u64, hwnd: HWND, from_setup: bool) -> Result<(), String> {
         let Some(store) = &self.store else {
             return Ok(());
@@ -1483,6 +1789,7 @@ impl App {
                 if next != self.state {
                     store.commit_import(&self.state, &next)?;
                     self.state = next;
+                    self.refresh_bookmark_bar();
                 }
                 if wizard::report(hwnd, &report, signin::has_sites(&self.state)) {
                     return self.action(wid, SignIn, None, None);

@@ -4,13 +4,15 @@ mod cookies;
 mod credentials;
 mod passkeys;
 mod popup;
+mod preferences;
 
 pub(crate) use credentials::{
-    report_saved_autofill_cleanup, report_saved_password_cleanup,
+    report_saved_autofill_cleanup, report_saved_password_cleanup, show_address_autofill,
     show_profile as show_password_managers, status_report as password_status_report,
     AutofillPreference, PasswordManagerAction, PreferenceState, ProfileOptions,
     STATUS_TITLE as PASSWORD_STATUS_TITLE,
 };
+pub(crate) use preferences::{SiteSetting, SiteSettings};
 
 use std::rc::Rc;
 
@@ -19,7 +21,7 @@ use engine::{
     tools, DocumentStamp,
 };
 use model::{navigation, Action};
-use ui::dialog::{confirm, info, pick, report};
+use ui::dialog::{confirm, info, pick, pick_with_selection, report};
 use webview2_com::{take_pwstr, Microsoft::Web::WebView2::Win32::ICoreWebView2};
 use windows::core::PWSTR;
 use windows_sys::Win32::{
@@ -32,6 +34,39 @@ type Post = Rc<dyn Fn(Box<dyn FnOnce()>)>;
 
 const CERTIFICATE_ERROR_TITLE: &str = "Most recent blocked certificate request";
 const COMPATIBILITY_TITLE: &str = "Compatibility mode";
+
+pub(crate) fn show_connection_failure(hwnd: HWND, failure: engine::ConnectionFailure) {
+    use engine::ConnectionFailure;
+
+    let (title, guidance) = match failure {
+        ConnectionFailure::Disconnected => (
+            "Internet connection lost",
+            "Check Wi-Fi, Ethernet and airplane mode in Windows Settings → Network & internet. \
+             If you joined a public network, check whether it requires you to sign in.",
+        ),
+        ConnectionFailure::NameNotResolved => (
+            "Website address could not be resolved",
+            "Check the spelling in the address bar and open another website. If several addresses \
+             fail, check your network connection and DNS settings.",
+        ),
+        ConnectionFailure::TimedOut => (
+            "Connection timed out",
+            "Open another website to check whether the delay affects your connection. If only this \
+             site is affected, give it a few minutes before opening it again.",
+        ),
+        ConnectionFailure::Unreachable => (
+            "Website could not be reached",
+            "Check the address and open another website. If this is an internal site, connect to the \
+             network or VPN you normally use to reach it.",
+        ),
+        ConnectionFailure::Interrupted => (
+            "Connection was interrupted",
+            "Check whether your Wi-Fi or VPN connection just changed. If the page was submitting a \
+             form or payment, check whether it went through before submitting it again.",
+        ),
+    };
+    info(hwnd, title, guidance);
+}
 
 fn site_address_details(source: &str) -> Option<String> {
     // Use the same strict origin policy as permissions and storage.
@@ -172,6 +207,13 @@ fn permission_label(kind: &str) -> &str {
     }
 }
 
+fn permission_default(kind: &str) -> &'static str {
+    match kind {
+        "Autoplay" => "Default",
+        _ => "Ask",
+    }
+}
+
 fn permission_status(states: Option<&[(String, String)]>, kind: &str) -> &'static str {
     let Some(states) = states else {
         return "Status unavailable";
@@ -181,7 +223,7 @@ fn permission_status(states: Option<&[(String, String)]>, kind: &str) -> &'stati
         .find(|(key, _)| key.eq_ignore_ascii_case(kind))
         .map(|(_, value)| value.as_str())
     {
-        None => "Ask",
+        None => permission_default(kind),
         Some("Deny") => "Block",
         Some("Allow") => "Allow",
         Some(_) => "Status unavailable",
@@ -213,6 +255,8 @@ pub(crate) struct SitePreferences {
     pub share_blocked: Option<bool>,
     pub set_share_blocked: Rc<dyn Fn(bool)>,
     pub compatibility: Option<Compatibility>,
+    pub settings: Option<SiteSettings>,
+    pub open_history: Option<Rc<dyn Fn(String)>>,
 }
 
 #[derive(Clone)]
@@ -225,6 +269,8 @@ struct Site {
     document: Option<DocumentStamp>,
     set_share_blocked: Rc<dyn Fn(bool)>,
     compatibility: Option<Compatibility>,
+    settings: Option<SiteSettings>,
+    open_history: Option<Rc<dyn Fn(String)>>,
 }
 
 impl Site {
@@ -267,7 +313,7 @@ impl Site {
     }
 
     fn menu(self) {
-        use popup::{Page, SiteAction};
+        use popup::{AvailableActions, Page, SiteAction};
 
         let mut page = Page::Overview;
         let address =
@@ -291,8 +337,12 @@ impl Site {
                 page,
                 &self.origin,
                 address.as_ref(),
-                has_certificate_error,
-                self.compatibility.as_ref().map(|mode| mode.enabled),
+                AvailableActions {
+                    certificate_error: has_certificate_error,
+                    compatibility_mode: self.compatibility.as_ref().map(|mode| mode.enabled),
+                    settings: self.settings.is_some(),
+                    history: self.open_history.is_some(),
+                },
             ) else {
                 return;
             };
@@ -309,9 +359,16 @@ impl Site {
                 SiteAction::Back => Page::Overview,
                 SiteAction::CookiesAndData => Page::CookiesAndData,
                 SiteAction::More => Page::More,
+                SiteAction::History => {
+                    if let Some(open) = self.open_history {
+                        open(self.origin);
+                    }
+                    return;
+                }
                 SiteAction::Connection => return self.connection(false),
                 SiteAction::Certificate => return self.connection(true),
                 SiteAction::Permissions => return self.permissions(),
+                SiteAction::Settings => return self.site_settings(),
                 SiteAction::Cookies => return cookies::show(self),
                 SiteAction::Storage => return self.storage(),
                 SiteAction::Passkeys => return passkeys::show(self),
@@ -409,8 +466,6 @@ impl Site {
     }
 
     fn choose_permission(self, states: Option<Vec<(String, String)>>) {
-        const CHOICES: [&str; 3] = ["Ask", "Block", "Allow"];
-
         if self.checked_source().is_none() {
             return;
         }
@@ -462,7 +517,7 @@ impl Site {
                 && self.checked_source().is_some()
             {
                 (self.set_share_blocked)(true);
-                self.apply_permissions(KINDS, "Block", 0);
+                self.apply_permissions(KINDS, "Block", 0, None);
             }
             return;
         }
@@ -477,7 +532,7 @@ impl Site {
                 && confirm(self.hwnd, "Reset call permissions", &prompt)
                 && self.checked_source().is_some()
             {
-                self.apply_permissions(CALL_DEVICES, "Ask", 0);
+                self.apply_permissions(CALL_DEVICES, "Ask", 0, None);
             }
             return;
         }
@@ -504,21 +559,48 @@ impl Site {
         let Some(kinds) = KINDS.get(index..=index) else {
             return;
         };
-        let choices = CHOICES.map(|choice| format!("{choice} · {}", self.origin));
+        self.choose_permission_value(kinds, states.as_deref(), None);
+    }
+
+    fn choose_permission_value(
+        self,
+        kinds: &'static [&'static str],
+        states: Option<&[(String, String)]>,
+        document: Option<DocumentStamp>,
+    ) {
+        let values = [permission_default(kinds[0]), "Block", "Allow"];
+        let labels = values.map(|value| {
+            let label = if value == "Default" {
+                "Use browser default"
+            } else {
+                value
+            };
+            format!("{label} · {}", self.origin)
+        });
         let title = format!("{} permission", permission_label(kinds[0]));
-        let Some(&choice) = pick(self.hwnd, &title, &choices).and_then(|index| CHOICES.get(index))
+        let current = permission_status(states, kinds[0]);
+        let selected = values.iter().position(|&value| value == current);
+        let Some(&choice) = pick_with_selection(self.hwnd, &title, &labels, selected)
+            .and_then(|index| values.get(index))
         else {
             return;
         };
-        self.apply_permissions(kinds, choice, 0);
+        self.apply_permissions(kinds, choice, 0, document);
     }
 
-    fn apply_permissions(self, kinds: &'static [&'static str], choice: &'static str, next: usize) {
+    fn apply_permissions(
+        self,
+        kinds: &'static [&'static str],
+        choice: &'static str,
+        next: usize,
+        document: Option<DocumentStamp>,
+    ) {
         let app = self.clone();
         if let Some(kind) = kinds.get(next) {
             if self
                 .source()
                 .is_none_or(|source| navigation::origin(&source) != self.origin)
+                || document.as_ref().is_some_and(|stamp| !stamp.is_current())
             {
                 let message = format!(
                     "{}\n\nThe site changed. Astra stopped applying settings. \
@@ -531,7 +613,7 @@ impl Site {
             // Continue through independent failures, then report each setting
             // from the profile. A successful dispatch alone proves no change.
             privacy::permission(&self.core, &self.origin, kind, choice, move |_| {
-                app.defer(move |site| site.apply_permissions(kinds, choice, next + 1));
+                app.defer(move |site| site.apply_permissions(kinds, choice, next + 1, document));
             });
             return;
         }
@@ -800,6 +882,8 @@ pub(crate) fn show(
         document,
         set_share_blocked: preferences.set_share_blocked,
         compatibility: preferences.compatibility,
+        settings: preferences.settings,
+        open_history: preferences.open_history,
     };
     site.defer(Site::menu);
 }

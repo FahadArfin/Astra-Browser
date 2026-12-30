@@ -1,9 +1,12 @@
-use super::{select_row, Manager, Row, SendMessageW, SetFocus, TabRow, HWND, LVM_ENSUREVISIBLE};
-use std::{cell::RefCell, fmt::Write};
+use super::{
+    select_row, Manager, Row, SendMessageW, SetFocus, TabRow, Usage, HWND, LVM_ENSUREVISIBLE,
+};
+use std::{cell::RefCell, collections::HashMap, fmt::Write};
 
 const LEADERS_PER_METRIC: usize = 3;
 const MAX_RENDERER_LINKS: usize = 5;
 const MAX_MAPPED_TABS: usize = 12;
+const BACKGROUND_TITLE: &str = "Background tabs by renderer usage";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ProcessKey {
@@ -23,6 +26,7 @@ impl ProcessKey {
 #[derive(Clone, Copy)]
 enum Target {
     Coverage,
+    BackgroundTabs,
     Process(ProcessKey),
     Tab(u64),
     MappedTabs(ProcessKey),
@@ -32,6 +36,7 @@ pub(super) struct Investigation {
     labels: Vec<String>,
     targets: Vec<Target>,
     coverage: String,
+    background: BackgroundTabs,
 }
 
 impl Investigation {
@@ -61,7 +66,7 @@ const PROCESS_METRICS: [ProcessMetric; 5] = [
     ProcessMetric {
         label: "CPU",
         cpu: true,
-        value: |row| row.cpu.filter(|value| value.is_finite() && *value >= 0.0),
+        value: sampled_cpu,
     },
     ProcessMetric {
         label: "Dedicated GPU memory",
@@ -105,6 +110,97 @@ fn record_leader(leaders: &mut Vec<Leader>, value: f64, id: u64, index: usize) {
     }
 }
 
+#[derive(Default)]
+struct BackgroundTabs {
+    labels: Vec<String>,
+    ids: Vec<u64>,
+}
+
+impl BackgroundTabs {
+    fn rank(tabs: &[TabRow<'_>], processes: &[Row], coverage: &mut String) -> Self {
+        let mut ranking = Self::default();
+        let mut hidden = tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, tab)| tab.hidden)
+            .peekable();
+        if hidden.peek().is_none() {
+            coverage.push_str("No loaded tabs were hidden when Task Manager opened.\r\n\r\n");
+            return ranking;
+        }
+        let cpu_by_pid: HashMap<_, _> = processes
+            .iter()
+            .filter(|row| row.role == "Renderer" && row.started_at.is_some())
+            .filter_map(|row| Some((row.pid, sampled_cpu(row)?)))
+            .collect();
+        let mut memory = Vec::with_capacity(LEADERS_PER_METRIC);
+        let mut cpu = Vec::with_capacity(LEADERS_PER_METRIC);
+        let mut total = 0;
+        let mut shared = 0;
+        let mut measured_memory = 0;
+        let mut measured_cpu = 0;
+        for (index, tab) in hidden {
+            total += 1;
+            if tab.usage.shared {
+                shared += 1;
+                continue;
+            }
+            if let Some(bytes) = tab.usage.working_set_bytes {
+                measured_memory += 1;
+                record_leader(&mut memory, bytes as f64, tab.id, index);
+            }
+            if let Some(percent) = renderer_cpu(&tab.usage, &cpu_by_pid) {
+                measured_cpu += 1;
+                record_leader(&mut cpu, percent, tab.id, index);
+            }
+        }
+        for (label, leaders, reading) in [
+            ("Renderer RAM", memory, mib as fn(f64) -> String),
+            ("Renderer CPU", cpu, |percent| {
+                if percent < 0.1 {
+                    "<0.1%".into()
+                } else {
+                    format!("{percent:.1}%")
+                }
+            }),
+        ] {
+            for leader in leaders {
+                ranking.labels.push(format!(
+                    "{label} · {} · {}",
+                    reading(leader.value),
+                    tab_label(&tabs[leader.index]),
+                ));
+                ranking.ids.push(leader.id);
+            }
+        }
+        let _ = write!(
+            coverage,
+            "Background tabs · {total} hidden when Task Manager opened · {shared} share a renderer\r\n\
+             Renderer RAM · {measured_memory} measured · {} unavailable\r\n\
+             Renderer CPU · {measured_cpu} measured · {} unavailable\r\n\r\n\
+             Background rankings use the latest readings for renderers mapped exclusively to a listed hidden tab. \
+             CPU covers the whole mapped renderer processes over the sample interval. Each tab's CPU entry requires a reading for every mapped renderer.\r\n\r\n",
+            total - shared - measured_memory,
+            total - shared - measured_cpu,
+        );
+        ranking
+    }
+}
+
+fn sampled_cpu(row: &Row) -> Option<f64> {
+    row.cpu.filter(|value| value.is_finite() && *value >= 0.0)
+}
+
+fn renderer_cpu(usage: &Usage, cpu_by_pid: &HashMap<u32, f64>) -> Option<f64> {
+    if usage.shared || usage.pids.is_empty() {
+        return None;
+    }
+    usage
+        .pids
+        .iter()
+        .try_fold(0.0, |total, pid| Some(total + cpu_by_pid.get(pid)?))
+}
+
 impl Manager<'_> {
     pub(super) fn resource_investigation(&self) -> Investigation {
         let mut investigation = Investigation {
@@ -115,8 +211,10 @@ impl Manager<'_> {
                 self.processes.len(),
                 self.tabs.len(),
             ),
+            background: BackgroundTabs::default(),
         };
         investigation.push("Sample coverage and attribution".into(), Target::Coverage);
+        investigation.push(BACKGROUND_TITLE.into(), Target::BackgroundTabs);
 
         let mut renderer_links = Vec::with_capacity(MAX_RENDERER_LINKS);
         let mut leaders = Vec::with_capacity(LEADERS_PER_METRIC);
@@ -200,8 +298,10 @@ impl Manager<'_> {
              Private commit describes committed virtual memory. Private working set describes resident private RAM. \
              GPU rankings use measured process allocations. Lower-bound readings appear in the process list. Memory counters can overlap.\r\n\r\n\
              Tab renderer RAM includes the working set of renderers mapped exclusively to that tab. \
-             Shared renderer RAM is reported on its process row. Choose a renderer link to find listed tabs using it."
+             Shared renderer RAM is reported on its process row. Choose a renderer link to find listed tabs using it.\r\n\r\n"
         );
+        investigation.background =
+            BackgroundTabs::rank(&self.tabs, &self.processes, &mut investigation.coverage);
         if let Some(trend) = &self.trend {
             let _ = write!(
                 investigation.coverage,
@@ -269,21 +369,41 @@ pub(super) unsafe fn show(
     else {
         return;
     };
-    match target {
+    let target = match target {
         Target::Coverage => {
-            ui::dialog::report(dialog, "Resource sample coverage", &investigation.coverage)
+            ui::dialog::report(dialog, "Resource sample coverage", &investigation.coverage);
+            return;
         }
-        Target::MappedTabs(key) => show_mapped_tabs(dialog, state, key),
-        target => {
-            let focused = state.borrow().focus_ranked_row(target);
-            if !focused {
+        Target::BackgroundTabs => {
+            if investigation.background.labels.is_empty() {
                 ui::dialog::info(
                     dialog,
-                    "Investigate resources",
-                    "The selected row has left the current sample. Reopen Investigate resources to see the latest rankings.",
+                    BACKGROUND_TITLE,
+                    "This sample has no positive renderer readings for tabs that were hidden when Task Manager opened. See Sample coverage and attribution for details.",
                 );
+                return;
             }
+            let Some(id) =
+                ui::dialog::pick(dialog, BACKGROUND_TITLE, &investigation.background.labels)
+                    .and_then(|index| investigation.background.ids.get(index).copied())
+            else {
+                return;
+            };
+            Target::Tab(id)
         }
+        Target::MappedTabs(key) => {
+            show_mapped_tabs(dialog, state, key);
+            return;
+        }
+        target => target,
+    };
+    let focused = state.borrow().focus_ranked_row(target);
+    if !focused {
+        ui::dialog::info(
+            dialog,
+            "Investigate resources",
+            "The selected row has left the current sample. Reopen Investigate resources to see the latest rankings.",
+        );
     }
 }
 
@@ -339,5 +459,29 @@ unsafe fn show_mapped_tabs(dialog: HWND, state: &RefCell<Manager<'_>>, key: Proc
             "Investigate resources",
             "The tab's renderer mapping changed or became unavailable. Reopen Investigate resources to see the latest rankings.",
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renderer_cpu_requires_complete_exclusive_mappings() {
+        let readings = HashMap::from([(10, 0.25), (20, 0.5), (30, 0.0)]);
+        let mut usage = Usage {
+            pids: vec![10, 20],
+            ..Usage::default()
+        };
+        assert_eq!(renderer_cpu(&usage, &readings), Some(0.75));
+        usage.shared = true;
+        assert_eq!(renderer_cpu(&usage, &readings), None);
+        usage.shared = false;
+        usage.pids.push(40);
+        assert_eq!(renderer_cpu(&usage, &readings), None);
+        usage.pids.clear();
+        assert_eq!(renderer_cpu(&usage, &readings), None);
+        usage.pids.push(30);
+        assert_eq!(renderer_cpu(&usage, &readings), Some(0.0));
     }
 }

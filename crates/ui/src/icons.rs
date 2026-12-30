@@ -5,7 +5,7 @@ mod glyphs;
 pub(crate) use glyphs::{glyph_bounds, release_glyph_cache, Glyph, GlyphPainter};
 use png::{ColorType, Decoder, Limits, Transformations};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     io::Cursor,
     mem::{size_of, size_of_val},
     ptr::null_mut,
@@ -28,9 +28,15 @@ pub(crate) struct Icon {
     pixels: Box<[[u8; 4]]>,
 }
 
+#[derive(PartialEq, Eq)]
+enum Key {
+    Tab(u64),
+    Bookmark(String),
+}
+
 struct Cache {
-    entries: VecDeque<(u64, Arc<Icon>)>,
-    // The key owns the shared pixels. The value counts cached tab entries,
+    entries: VecDeque<(Key, Arc<Icon>)>,
+    // The key owns the shared pixels. The value counts cached entries,
     // independent of any reference held by a paint in progress.
     references: HashMap<Arc<Icon>, usize>,
     unique_bytes: usize,
@@ -63,26 +69,38 @@ impl Cache {
             Arc::new(icon)
         };
 
+        self.replace(Key::Tab(id), shared);
+    }
+
+    fn replace(&mut self, key: Key, shared: Arc<Icon>) {
         // Count the new entry first so a replacement can reuse its own pixels.
         let references = self.references.entry(Arc::clone(&shared)).or_default();
         if *references == 0 {
             self.unique_bytes += shared.byte_len();
         }
         *references += 1;
-        self.clear(id);
-        self.entries.push_back((id, shared));
+        self.remove(&key);
+        self.entries.push_back((key, shared));
         self.enforce_limits();
     }
 
     fn clear(&mut self, id: u64) {
-        if let Some(i) = self.entries.iter().position(|(key, _)| *key == id) {
+        self.remove(&Key::Tab(id));
+    }
+
+    fn remove(&mut self, target: &Key) {
+        if let Some(i) = self.entries.iter().position(|(key, _)| key == target) {
             let (_, icon) = self.entries.remove(i).unwrap();
             self.release(icon);
         }
     }
 
     fn get(&mut self, id: u64) -> Option<Arc<Icon>> {
-        let i = self.entries.iter().rposition(|(key, _)| *key == id)?;
+        self.find(|key| *key == Key::Tab(id))
+    }
+
+    fn find(&mut self, matches: impl Fn(&Key) -> bool) -> Option<Arc<Icon>> {
+        let i = self.entries.iter().rposition(|(key, _)| matches(key))?;
         let entry = self.entries.remove(i)?;
         let icon = Arc::clone(&entry.1);
         self.entries.push_back(entry);
@@ -244,7 +262,7 @@ pub fn set(id: u64, bytes: Vec<u8>) {
 
 /// Check for a cached favicon without changing its eviction order.
 pub fn contains(id: u64) -> bool {
-    cache().entries.iter().any(|(key, _)| *key == id)
+    cache().entries.iter().any(|(key, _)| *key == Key::Tab(id))
 }
 
 /// Remove a tab's cached image on navigation or close.
@@ -263,13 +281,41 @@ pub fn clear_all() {
     cache().clear_all();
 }
 
-/// Return the number of cached tabs and the bytes used by their unique pixels.
+/// Return the number of cache entries and the bytes used by their unique pixels.
 pub fn stats() -> (usize, usize) {
     cache().stats()
 }
 
 pub(crate) fn get(id: u64) -> Option<Arc<Icon>> {
     cache().get(id)
+}
+
+/// Share the page's existing icon with a saved origin within the same cache budget.
+pub fn remember_bookmark(id: u64, origin: String) {
+    let mut cache = cache();
+    if let Some(icon) = cache.get(id) {
+        cache.replace(Key::Bookmark(origin), icon);
+    }
+}
+
+/// Discard cached origin entries that no longer appear on the bookmarks bar.
+pub fn retain_bookmark_origins(origins: &HashSet<String>) {
+    let mut cache = cache();
+    let removed: Vec<_> = cache
+        .entries
+        .iter()
+        .filter_map(|(key, _)| match key {
+            Key::Bookmark(origin) if !origins.contains(origin) => Some(origin.clone()),
+            _ => None,
+        })
+        .collect();
+    for origin in removed {
+        cache.remove(&Key::Bookmark(origin));
+    }
+}
+
+pub(crate) fn bookmark(origin: &str) -> Option<Arc<Icon>> {
+    cache().find(|key| matches!(key, Key::Bookmark(value) if value == origin))
 }
 
 impl Icon {
@@ -342,7 +388,13 @@ pub(crate) unsafe fn site_icon(
         .is_some_and(|i| draw_image(dc, i, bounds, side, background))
 }
 
-unsafe fn draw_image(dc: HDC, icon: &Icon, bounds: RECT, side: i32, background: u32) -> bool {
+pub(crate) unsafe fn draw_image(
+    dc: HDC,
+    icon: &Icon,
+    bounds: RECT,
+    side: i32,
+    background: u32,
+) -> bool {
     let (w, h) = (icon.width as i32, icon.height as i32);
     let Some(destination) = icon.destination(bounds, side) else {
         return false;

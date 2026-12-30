@@ -494,13 +494,26 @@ class TabsLive(TabFlows):
         self.passed("Tab search", {"filtered_result": result, "selected_url": self.server.url(1)})
 
     def group(self):
-        self.menu("t", "o")  # &Tabs and workspaces → &Organize tabs
+        self.menu("t", "o")  # &Tabs and workspaces → &Organize tabs by site
+        suggestions = self.dialog("Suggested tab groups")
+        require(not self.rows(5), "Opening the suggestions created a group before approval")
+        self.browser.post(suggestions, WM_CLOSE)
+        self.wait("the canceled suggestions to close", lambda: not self.window("#32770", title="Suggested tab groups"))
+        require(not self.rows(5), "Canceling the suggestions created a group")
+
+        self.menu("t", "o")
+        self.choose_only_match("Suggested tab groups", f"{GROUP}  ·  2 tabs")
+        review = self.dialog("Create tab group?")
+        text = self.dialog_text(review)
+        for page in (1, 2):
+            require(self.server.url(page) in text, f"The review omitted page {page}")
+        self.browser.post(review, WM_COMMAND, 1)  # IDOK
 
         def saved_group(collapsed):
             groups = [group for _, group in self.rows(5)]
             return groups[0] if len(groups) == 1 and groups[0]["collapsed"] == collapsed else None
 
-        group = self.wait("one automatic tab group", lambda: saved_group(False))
+        group = self.wait("one approved tab group", lambda: saved_group(False))
         require(group["name"] == GROUP, f"Unexpected group {group}")
         members = [tab["url"] for _, tab in self.rows(4) if tab["group"] == group["id"]]
         require(members == [self.server.url(page) for page in (1, 2)], f"Wrong group membership {members}")

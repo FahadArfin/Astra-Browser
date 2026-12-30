@@ -1,5 +1,5 @@
 use crate::navigation::credentials::redact_archived_tab;
-use crate::{ClosedGroupLocation, Group, Session, Tab, Window};
+use crate::{ClosedGroupLocation, Group, SavedGroup, Session, Tab, Window};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use url::Url;
 
@@ -7,6 +7,12 @@ const CLOSED_BUDGET: ArchiveSize = ArchiveSize {
     tabs: 1_024,
     bytes: 8 * 1024 * 1024,
 };
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SiteGroupSuggestion {
+    pub host: String,
+    pub tabs: Vec<u64>,
+}
 
 impl Tab {
     fn has_restorable_destination(&self) -> bool {
@@ -317,6 +323,103 @@ impl Session {
             .chain(&self.closed_windows)
             .flat_map(window_ids)
             .chain(self.closed.iter().map(|tab| tab.id))
+            .chain(self.saved_groups.iter().map(|group| group.source_group))
+    }
+
+    pub fn save_group(&mut self, wid: u64, gid: u64) -> bool {
+        let Some(window) = self.window(wid) else {
+            return false;
+        };
+        let Some(group) = window.groups.iter().find(|group| group.id == gid) else {
+            return false;
+        };
+        let mut saved = SavedGroup {
+            source_group: gid,
+            name: group.name.clone(),
+            color: group.color.clone(),
+            ..SavedGroup::default()
+        };
+        for tab in window
+            .group_tabs(gid)
+            .filter(|tab| tab.has_restorable_destination())
+        {
+            if tab.id == window.active {
+                saved.active = saved.tabs.len();
+            }
+            let mut tab = tab.clone();
+            tab.id = 0;
+            tab.group = None;
+            tab.workspace = String::new();
+            reset_runtime(&mut tab);
+            redact_archived_tab(&mut tab);
+            saved.tabs.push(tab);
+        }
+        if !crate::navigation::sanitize_saved_group(&mut saved) {
+            return false;
+        }
+        if let Some(previous) = self
+            .saved_groups
+            .iter_mut()
+            .find(|group| group.source_group == gid)
+        {
+            *previous = saved;
+        } else {
+            self.saved_groups.push(saved);
+        }
+        true
+    }
+
+    /// Select an open saved group, or restore a fresh copy into this workspace.
+    pub fn reopen_saved_group(&mut self, wid: u64, index: usize) -> Option<u64> {
+        self.window(wid)?;
+        let saved = self.saved_groups.get(index)?;
+        let source = saved.source_group;
+        if let Some((destination, tab)) = self.windows.iter().find_map(|window| {
+            let tab = window
+                .group_tabs(source)
+                .find(|tab| tab.id == window.active)
+                .or_else(|| window.group_tabs(source).next())?;
+            Some((window.id, tab.id))
+        }) {
+            self.select(tab);
+            return Some(destination);
+        }
+        if saved.tabs.is_empty() {
+            return None;
+        }
+        let ids = self.alloc_many(saved.tabs.len() + 1);
+        let gid = ids[0];
+        let saved = &mut self.saved_groups[index];
+        saved.source_group = gid;
+        let active = ids[1..].get(saved.active).copied().unwrap_or(ids[1]);
+        let group = Group {
+            id: gid,
+            name: saved.name.clone(),
+            color: saved.color.clone(),
+            auto_name: Some(false),
+            collapsed: false,
+        };
+        let mut tabs = saved.tabs.clone();
+        let window = self.window_mut(wid).expect("window exists");
+        for (tab, &id) in tabs.iter_mut().zip(&ids[1..]) {
+            tab.id = id;
+            tab.group = Some(gid);
+            tab.workspace.clone_from(&window.workspace);
+            reset_runtime(tab);
+        }
+        let pinned_boundary = window.tabs.partition_point(|tab| tab.pinned);
+        let mut pinned = Vec::new();
+        for tab in tabs {
+            if tab.pinned {
+                pinned.push(tab);
+            } else {
+                window.tabs.push(tab);
+            }
+        }
+        window.tabs.splice(pinned_boundary..pinned_boundary, pinned);
+        window.groups.push(group);
+        window.select_tab(active);
+        Some(wid)
     }
 
     pub fn new_window(&mut self, url: String) -> u64 {
@@ -354,6 +457,19 @@ impl Session {
 
     pub fn window_mut(&mut self, wid: u64) -> Option<&mut Window> {
         self.windows.iter_mut().find(|window| window.id == wid)
+    }
+
+    /// Resolve a strip selection against the current workspace and group visibility.
+    pub fn visible_selection(&self, wid: u64, ids: &[u64]) -> Vec<u64> {
+        let Some(window) = self.window(wid) else {
+            return Vec::new();
+        };
+        let ids: HashSet<_> = ids.iter().copied().collect();
+        window
+            .visible_tabs()
+            .filter(|tab| ids.contains(&tab.id))
+            .map(|tab| tab.id)
+            .collect()
     }
 
     pub fn tab(&self, id: u64) -> Option<&Tab> {
@@ -735,14 +851,43 @@ impl Session {
         self.close_neighbors(id, false);
     }
 
+    /// Close explicit selections, including selected pins, in strip order.
+    pub fn close_tabs(&mut self, wid: u64, ids: &[u64]) -> usize {
+        let selected: HashSet<_> = self.visible_selection(wid, ids).into_iter().collect();
+        if selected.is_empty() {
+            return 0;
+        }
+        let index = self
+            .windows
+            .iter()
+            .position(|window| window.id == wid)
+            .expect("selected window exists");
+        if selected.len() == self.windows[index].tabs.len() {
+            self.close_window(wid);
+        } else {
+            let window = &mut self.windows[index];
+            window.streaming_pair = window
+                .streaming_pair
+                .filter(|pair| pair.iter().all(|id| !selected.contains(id)));
+            self.close_matching(index, |_, tab| selected.contains(&tab.id));
+        }
+        selected.len()
+    }
+
     fn close_neighbors(&mut self, id: u64, right_only: bool) {
         let Some((window_index, tab_index)) = self.tab_location(id) else {
             return;
         };
+        let workspace = self.windows[window_index].tabs[tab_index].workspace.clone();
+        let start = if right_only { tab_index + 1 } else { 0 };
+        self.close_matching(window_index, |index, tab| {
+            index >= start && tab.id != id && !tab.pinned && tab.workspace == workspace
+        });
+    }
+
+    fn close_matching(&mut self, window_index: usize, matches: impl Fn(usize, &Tab) -> bool) {
         let closed_order = self.next_closed_order();
         let window = &mut self.windows[window_index];
-        let workspace = window.tabs[tab_index].workspace.clone();
-        let start = if right_only { tab_index + 1 } else { 0 };
         let archived = self.closed.len();
         let no_windows = self.closed_windows.is_empty();
         let mut remaining = CLOSED_BUDGET;
@@ -750,7 +895,7 @@ impl Session {
         let mut index = 0;
         let mut selection = None;
         window.tabs.retain_mut(|tab| {
-            let close = index >= start && tab.id != id && !tab.pinned && tab.workspace == workspace;
+            let close = matches(index, tab);
             index += 1;
             if !close {
                 kept += 1;
@@ -888,6 +1033,79 @@ impl Session {
         Some(wid)
     }
 
+    /// Move selected live tabs into one window, keeping their pin lanes and group metadata.
+    pub fn detach_tabs(&mut self, wid: u64, ids: &[u64]) -> Option<u64> {
+        let selected: HashSet<_> = self.visible_selection(wid, ids).into_iter().collect();
+        let source = self.window(wid)?;
+        if selected.is_empty() || selected.len() == source.tabs.len() {
+            return None;
+        }
+        let used_groups: HashSet<_> = source
+            .tabs
+            .iter()
+            .filter(|tab| selected.contains(&tab.id))
+            .filter_map(|tab| tab.group)
+            .collect();
+        let mut groups: Vec<_> = source
+            .groups
+            .iter()
+            .filter(|group| used_groups.contains(&group.id))
+            .cloned()
+            .collect();
+        let mut ids = self.alloc_many(groups.len() + 1).into_iter();
+        let dest = ids.next().expect("allocated window ID");
+        let group_map: HashMap<_, _> = groups
+            .iter_mut()
+            .zip(ids)
+            .map(|(group, id)| (std::mem::replace(&mut group.id, id), id))
+            .collect();
+
+        let source = self.window_mut(wid).expect("source window exists");
+        let active = source.active;
+        let split = source
+            .split
+            .filter(|id| selected.contains(&active) && selected.contains(id));
+        let streaming_pair = source
+            .streaming_pair
+            .filter(|pair| pair.iter().all(|id| selected.contains(id)));
+        source.streaming_pair = source
+            .streaming_pair
+            .filter(|pair| pair.iter().all(|id| !selected.contains(id)));
+        let workspace = source.workspace.clone();
+        let mut replacement = None;
+        let mut kept = 0;
+        let mut tabs = Vec::with_capacity(selected.len());
+        source.tabs.retain_mut(|tab| {
+            if !selected.contains(&tab.id) {
+                kept += 1;
+                return true;
+            }
+            if tab.id == active {
+                replacement = Some(kept);
+            }
+            tab.group = tab.group.and_then(|id| group_map.get(&id).copied());
+            tabs.push(std::mem::take(tab));
+            false
+        });
+        if let Some(index) = replacement {
+            source.select_neighbor(index);
+        }
+        source.validate_split();
+        shrink_sparse(&mut source.tabs);
+
+        self.windows.push(Window {
+            id: dest,
+            active: replacement.map_or(tabs[0].id, |_| active),
+            workspace,
+            tabs,
+            groups,
+            split,
+            streaming_pair,
+            ..Window::default()
+        });
+        Some(dest)
+    }
+
     pub fn create_group(&mut self, id: u64, name: String, color: String) -> Option<u64> {
         let (window, _) = self.tab_location(id)?;
         let gid = self.alloc();
@@ -901,6 +1119,52 @@ impl Session {
         });
         self.set_group(id, Some(gid));
         Some(gid)
+    }
+
+    pub fn create_group_for_tabs(
+        &mut self,
+        wid: u64,
+        ids: &[u64],
+        name: String,
+        color: String,
+    ) -> Option<u64> {
+        let selected = self.visible_selection(wid, ids);
+        let (&first, rest) = selected.split_first()?;
+        let group = self.create_group(first, name, color)?;
+        for &id in rest {
+            self.set_group(id, Some(group));
+        }
+        Some(group)
+    }
+
+    pub fn set_group_for_tabs(&mut self, wid: u64, ids: &[u64], group: Option<u64>) -> usize {
+        let Some(window) = self.window(wid) else {
+            return 0;
+        };
+        if group.is_some_and(|gid| !window.groups.iter().any(|group| group.id == gid)) {
+            return 0;
+        }
+        let selected: HashSet<_> = ids.iter().copied().collect();
+        let mut changed: Vec<_> = window
+            .visible_tabs()
+            .filter(|tab| selected.contains(&tab.id) && tab.group != group)
+            .map(|tab| tab.id)
+            .collect();
+        // Removing members appends them after their old group, so apply last first.
+        if group.is_none() {
+            changed.reverse();
+        }
+        let expand = changed.contains(&window.active)
+            || window.split.is_some_and(|id| changed.contains(&id));
+        if expand {
+            if let Some(group) = group.and_then(|gid| self.group_mut(wid, gid)) {
+                group.collapsed = false;
+            }
+        }
+        for &id in &changed {
+            self.set_group(id, group);
+        }
+        changed.len()
     }
 
     pub fn set_group(&mut self, id: u64, group: Option<u64>) {
@@ -1325,6 +1589,34 @@ impl Session {
         }
     }
 
+    pub fn move_tabs_to_workspace(&mut self, wid: u64, ids: &[u64], workspace: String) -> usize {
+        let Some(window) = self.window(wid) else {
+            return 0;
+        };
+        if window.workspace == workspace {
+            return 0;
+        }
+        let selected = self.visible_selection(wid, ids);
+        if selected.is_empty() {
+            return 0;
+        }
+        let moved_active = selected.contains(&window.active);
+        let split = window
+            .split
+            .filter(|id| selected.contains(id) == moved_active);
+        let streaming_pair = window
+            .streaming_pair
+            .filter(|pair| pair.iter().all(|id| !selected.contains(id)));
+        for &id in &selected {
+            self.move_to_workspace(id, workspace.clone());
+        }
+        let window = self.window_mut(wid).expect("source window exists");
+        window.split = split;
+        window.streaming_pair = streaming_pair;
+        window.validate_split();
+        selected.len()
+    }
+
     pub fn toggle_split(&mut self, wid: u64, id: u64) {
         let Some(window) = self.window_mut(wid) else {
             return;
@@ -1400,18 +1692,13 @@ impl Session {
         by_url.into_values().filter(|tabs| tabs.len() > 1).collect()
     }
 
-    /// Group unpinned, ungrouped HTTP(S) tabs in this workspace by hostname.
-    /// Returns the number of groups added.
-    pub fn organize(&mut self, wid: u64) -> usize {
-        const COLORS: [&str; 6] = [
-            "#395BD9", "#168577", "#8B54C1", "#BC6A25", "#C04F76", "#477B35",
-        ];
-        let Some(window_index) = self.windows.iter().position(|window| window.id == wid) else {
-            return 0;
+    /// Suggest groups of unpinned, ungrouped HTTP(S) tabs by hostname in this workspace.
+    pub fn suggest_site_groups(&self, wid: u64) -> Vec<SiteGroupSuggestion> {
+        let Some(window) = self.window(wid) else {
+            return Vec::new();
         };
-        let window = &self.windows[window_index];
-        let mut by_host: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-        for (index, tab) in window.tabs.iter().enumerate() {
+        let mut by_host: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+        for tab in &window.tabs {
             if tab.pinned || tab.group.is_some() || tab.workspace != window.workspace {
                 continue;
             }
@@ -1420,16 +1707,40 @@ impl Session {
                     .host_str()
                     .filter(|_| matches!(url.scheme(), "http" | "https"))
                 {
-                    by_host.entry(host.to_owned()).or_default().push(index);
+                    by_host.entry(host.to_owned()).or_default().push(tab.id);
                 }
             }
         }
-        by_host.retain(|_, indexes| indexes.len() > 1);
-        let added = by_host.len();
+        by_host
+            .into_iter()
+            .filter(|(_, tabs)| tabs.len() > 1)
+            .map(|(host, tabs)| SiteGroupSuggestion { host, tabs })
+            .collect()
+    }
+
+    /// Apply approved suggestions whose membership still matches the current workspace.
+    /// Returns the number of groups added.
+    pub fn apply_site_groups(&mut self, wid: u64, approved: &[SiteGroupSuggestion]) -> usize {
+        const COLORS: [&str; 6] = [
+            "#395BD9", "#168577", "#8B54C1", "#BC6A25", "#C04F76", "#477B35",
+        ];
+        let Some(window_index) = self.windows.iter().position(|window| window.id == wid) else {
+            return 0;
+        };
+        let approved: HashMap<_, _> = approved
+            .iter()
+            .map(|suggestion| (suggestion.host.as_str(), suggestion.tabs.as_slice()))
+            .collect();
+        let suggestions: Vec<_> = self
+            .suggest_site_groups(wid)
+            .into_iter()
+            .filter(|item| approved.get(item.host.as_str()) == Some(&item.tabs.as_slice()))
+            .collect();
+        let added = suggestions.len();
         if added == 0 {
             return 0;
         }
-        let mut order: HashMap<_, _> = window
+        let mut order: HashMap<_, _> = self.windows[window_index]
             .tabs
             .iter()
             .enumerate()
@@ -1437,24 +1748,29 @@ impl Session {
             .collect();
         let ids = self.alloc_many(added);
         let window = &mut self.windows[window_index];
-        for ((host, indexes), id) in by_host.into_iter().zip(ids) {
+        for (suggestion, id) in suggestions.into_iter().zip(ids) {
             let color = COLORS[window.groups.len() % COLORS.len()].into();
             window.groups.push(Group {
                 id,
                 auto_name: Some(false),
-                name: host,
+                name: suggestion.host,
                 color,
                 collapsed: false,
             });
-            let first = indexes[0];
-            for index in indexes {
-                let tab = &mut window.tabs[index];
-                tab.group = Some(id);
-                order.insert(tab.id, first);
+            let first = order[&suggestion.tabs[0]];
+            for tab in suggestion.tabs {
+                window.tabs[order[&tab]].group = Some(id);
+                order.insert(tab, first);
             }
         }
         window.tabs.sort_by_key(|tab| order[&tab.id]);
         added
+    }
+
+    /// Apply every current suggestion without an interactive review.
+    pub fn organize(&mut self, wid: u64) -> usize {
+        let suggestions = self.suggest_site_groups(wid);
+        self.apply_site_groups(wid, &suggestions)
     }
 
     pub fn normalize(&mut self) {
@@ -1850,6 +2166,52 @@ mod tests {
         let restored = recovered.window(window).unwrap();
         assert_eq!(tab_ids(restored), [opener]);
         assert_eq!(restored.active, opener);
+    }
+
+    #[test]
+    fn saved_group_reopens_in_current_workspace_after_recent_history_is_gone() {
+        let mut session = Session::default();
+        let source = session.new_window(String::new());
+        let first = session.new_tab(source, "https://first.test/".into(), false);
+        let second = session.new_tab(
+            source,
+            "https://second.test/?access_token=secret".into(),
+            true,
+        );
+        session.toggle_pin(first);
+        let group = session
+            .create_group(first, "Research".into(), "#168577".into())
+            .unwrap();
+        session.set_group(second, Some(group));
+
+        assert!(session.save_group(source, group));
+        assert_eq!(session.saved_groups[0].tabs[1].url, "https://second.test/");
+        assert_eq!(session.reopen_saved_group(source, 0), Some(source));
+        assert_eq!(session.window(source).unwrap().group_tabs(group).count(), 2);
+        session.close_group(source, group);
+        session.closed.clear();
+        session.closed_windows.clear();
+
+        let destination = session.new_window(String::new());
+        session.set_workspace(destination, "Projects".into());
+        assert_eq!(
+            session.reopen_saved_group(destination, 0),
+            Some(destination)
+        );
+        let restored = session.window(destination).unwrap();
+        let new_group = &restored.groups[0];
+        assert_ne!(new_group.id, group);
+        assert_eq!(
+            (new_group.name.as_str(), new_group.color.as_str()),
+            ("Research", "#168577")
+        );
+        let tabs: Vec<_> = restored.group_tabs(new_group.id).collect();
+        assert_eq!(tabs.len(), 2);
+        assert!(tabs[0].pinned);
+        assert!(tabs.iter().all(|tab| tab.workspace == "Projects"));
+        assert_ne!(tabs[0].id, first);
+        assert_ne!(tabs[1].id, second);
+        assert_eq!(restored.active, tabs[1].id);
     }
 
     #[test]
@@ -2384,6 +2746,166 @@ mod tests {
     }
 
     #[test]
+    fn close_selected_tabs_checks_visibility_and_keeps_strip_order_for_reopen() {
+        let mut session = Session::default();
+        let wid = session.new_window("https://pin.test/".into());
+        let pinned = session.window(wid).unwrap().active;
+        session.toggle_pin(pinned);
+        let keep = session.new_tab(wid, "https://keep.test/".into(), false);
+        let selected = session.new_tab(wid, "https://selected.test/".into(), false);
+        let workspace = session.new_tab(wid, "https://workspace.test/".into(), false);
+        session.move_to_workspace(workspace, "Work".into());
+        let collapsed = session.new_tab(wid, "https://collapsed.test/".into(), false);
+        let group = session
+            .create_group(collapsed, "Collapsed".into(), "#395BD9".into())
+            .unwrap();
+        session.toggle_group(wid, group);
+        session.toggle_split(wid, keep);
+        session.window_mut(wid).unwrap().streaming_pair = Some([pinned, keep]);
+        let other = session.new_window("https://other.test/".into());
+        let foreign = session.window(other).unwrap().active;
+        let ids = [selected, pinned, workspace, collapsed, pinned, foreign, 0];
+
+        assert_eq!(session.visible_selection(wid, &ids), [pinned, selected]);
+        assert_eq!(session.close_tabs(wid, &ids), 2);
+        let source = session.window(wid).unwrap();
+        assert_eq!(tab_ids(source), [keep, workspace, collapsed]);
+        assert_eq!(source.active, keep);
+        assert_eq!(source.split, None);
+        assert_eq!(source.streaming_pair, None);
+        assert!(session.tab(foreign).is_some());
+        assert_eq!(session.reopen(wid), Some(pinned));
+        assert_eq!(session.reopen(wid), Some(selected));
+    }
+
+    #[test]
+    fn closing_all_selected_tabs_restores_the_window_as_one_entry() {
+        let mut session = Session::default();
+        let wid = session.new_window("https://first.test/".into());
+        let first = session.window(wid).unwrap().active;
+        let second = session.new_tab(wid, "https://second.test/".into(), true);
+        let group = session.create_group_for_tabs(
+            wid,
+            &[second, first],
+            "Reading".into(),
+            "#395BD9".into(),
+        );
+
+        assert_eq!(session.close_tabs(wid, &[second, first]), 2);
+        assert!(session.window(wid).is_none());
+        assert!(session.closed.is_empty());
+        assert_eq!(session.reopen_window(), Some(wid));
+        let reopened = session.window(wid).unwrap();
+        assert_eq!(tab_ids(reopened), [first, second]);
+        assert_eq!(reopened.active, second);
+        assert_eq!(session.tab(second).unwrap().group, group);
+    }
+
+    #[test]
+    fn group_selected_tabs_preserves_pins_order_and_active_tab() {
+        let mut session = Session::default();
+        let wid = session.new_window("https://pin.test/".into());
+        let pinned = session.window(wid).unwrap().active;
+        session.toggle_pin(pinned);
+        let first = session.new_tab(wid, "https://first.test/".into(), true);
+        let keep = session.new_tab(wid, "https://keep.test/".into(), false);
+        let second = session.new_tab(wid, "https://second.test/".into(), false);
+        let hidden = session.new_tab(wid, "https://hidden.test/".into(), false);
+        session.move_to_workspace(hidden, "Work".into());
+
+        let group = session
+            .create_group_for_tabs(
+                wid,
+                &[second, pinned, hidden, first, first],
+                "Reading".into(),
+                "#395BD9".into(),
+            )
+            .unwrap();
+        let window = session.window(wid).unwrap();
+        assert_eq!(tab_ids(window), [pinned, first, second, keep, hidden]);
+        assert_eq!(window.active, first);
+        assert_eq!(window.group_tabs(group).count(), 3);
+        assert!(window.tabs[0].pinned);
+        assert_eq!(
+            session.set_group_for_tabs(wid, &[first, keep], Some(group)),
+            1
+        );
+        assert_eq!(session.set_group_for_tabs(wid, &[keep, hidden], None), 1);
+        assert_eq!(session.tab(hidden).unwrap().group, None);
+        assert_eq!(session.tab(keep).unwrap().group, None);
+    }
+
+    #[test]
+    fn move_selected_tabs_follows_the_active_tab_and_keeps_a_complete_split() {
+        let mut session = Session::default();
+        let wid = session.new_window("https://first.test/".into());
+        let first = session.window(wid).unwrap().active;
+        let keep = session.new_tab(wid, "https://keep.test/".into(), false);
+        let second = session.new_tab(wid, "https://second.test/".into(), false);
+        let group = session.create_group(second, "Reading".into(), "#395BD9".into());
+        session.set_group(first, group);
+        session.toggle_split(wid, second);
+
+        assert_eq!(
+            session.move_tabs_to_workspace(wid, &[second, first], "Work".into()),
+            2
+        );
+        let window = session.window(wid).unwrap();
+        assert_eq!(window.workspace, "Work");
+        assert_eq!(window.active, first);
+        assert_eq!(window.split, Some(second));
+        assert_eq!(session.tab(first).unwrap().group, group);
+        assert_eq!(session.tab(second).unwrap().group, group);
+        assert_eq!(session.tab(keep).unwrap().workspace, "");
+
+        assert_eq!(
+            session.move_tabs_to_workspace(wid, &[second], "Reading".into()),
+            1
+        );
+        assert_eq!(session.window(wid).unwrap().split, None);
+        assert_eq!(session.window(wid).unwrap().active, first);
+    }
+
+    #[test]
+    fn detach_selected_tabs_preserves_live_state_and_copies_partial_groups() {
+        let mut session = Session::default();
+        let wid = session.new_window("https://pin.test/".into());
+        let pinned = session.window(wid).unwrap().active;
+        session.toggle_pin(pinned);
+        let sibling = session.new_tab(wid, "https://sibling.test/".into(), false);
+        let peer = session.new_tab(wid, "https://peer.test/".into(), false);
+        let group = session
+            .create_group(sibling, "Shared".into(), "#395BD9".into())
+            .unwrap();
+        session.set_group(pinned, Some(group));
+        session.set_group(peer, Some(group));
+        session.toggle_split(wid, peer);
+        session.window_mut(wid).unwrap().streaming_pair = Some([pinned, peer]);
+        session.tab_mut(peer).unwrap().scroll = 80;
+
+        assert_eq!(session.detach_tabs(wid, &[pinned, sibling, peer]), None);
+        let moved = session.detach_tabs(wid, &[peer, pinned, pinned]).unwrap();
+        let source = session.window(wid).unwrap();
+        assert_eq!(tab_ids(source), [sibling]);
+        assert_eq!(source.active, sibling);
+        assert_eq!(source.split, None);
+        assert_eq!(source.streaming_pair, None);
+        assert_eq!(session.tab(sibling).unwrap().group, Some(group));
+
+        let target = session.window(moved).unwrap();
+        assert_eq!(tab_ids(target), [pinned, peer]);
+        assert_eq!(target.active, pinned);
+        assert_eq!(target.split, Some(peer));
+        assert_eq!(target.streaming_pair, Some([pinned, peer]));
+        assert_ne!(target.groups[0].id, group);
+        assert_eq!(target.groups[0].name, "Shared");
+        assert_eq!(session.tab(peer).unwrap().group, Some(target.groups[0].id));
+        assert_eq!(session.tab(peer).unwrap().scroll, 80);
+        assert!(session.closed.is_empty());
+        assert!(session.closed_windows.is_empty());
+    }
+
+    #[test]
     fn organize_and_search_include_local_data_without_merging_distinct_fragments() {
         let mut session = Session::default();
         let wid = session.new_window("https://browser.test/article#first".into());
@@ -2404,6 +2926,33 @@ mod tests {
             session.tab(second).unwrap().group
         );
         assert_eq!(session.search_tabs("GUIDE browser.test")[0].1.id, second);
+    }
+
+    #[test]
+    fn site_group_review_applies_only_the_approved_membership() {
+        let mut session = Session::default();
+        let wid = session.new_window("https://alpha.test/first".into());
+        let alpha_first = session.window(wid).unwrap().active;
+        let beta_first = session.new_tab(wid, "https://beta.test/first".into(), false);
+        let alpha_second = session.new_tab(wid, "http://alpha.test/second".into(), false);
+        let beta_second = session.new_tab(wid, "https://beta.test/second".into(), false);
+
+        let before = session.clone();
+        let suggestions = session.suggest_site_groups(wid);
+        assert_eq!(session, before);
+        assert_eq!(suggestions[0].host, "alpha.test");
+        assert_eq!(suggestions[0].tabs, [alpha_first, alpha_second]);
+        assert_eq!(suggestions[1].tabs, [beta_first, beta_second]);
+
+        let beta_new = session.new_tab(wid, "https://beta.test/new".into(), false);
+        assert_eq!(session.apply_site_groups(wid, &suggestions[..1]), 1);
+        assert_eq!(session.apply_site_groups(wid, &suggestions[1..]), 0);
+        for id in [beta_first, beta_second, beta_new] {
+            assert_eq!(session.tab(id).unwrap().group, None);
+        }
+        let remaining = session.suggest_site_groups(wid);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].tabs, [beta_first, beta_second, beta_new]);
     }
 
     #[test]

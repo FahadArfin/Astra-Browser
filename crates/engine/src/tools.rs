@@ -513,41 +513,41 @@ fn format_utc(unix_seconds: f64) -> Option<String> {
 }
 
 /// Extracts rendered text from a semantic article or main element without modifying the page.
-pub fn reader(core: &ICoreWebView2, cb: impl FnOnce(String) + 'static) -> Result<()> {
+pub fn reader(core: &ICoreWebView2, cb: impl FnOnce(Option<String>) + 'static) -> Result<()> {
     const SCRIPT: PCWSTR = w!(r#"(() => {
+        const limit = 50000;
+        const excluded = 'aside, nav, footer, [role=complementary], [role=navigation], [aria-hidden=true], [inert]';
         const visibleText = selector => {
+            let best = '';
             for (const element of document.querySelectorAll(selector)) {
-                if (!element.getClientRects().length || getComputedStyle(element).visibility !== 'visible') {
+                if (element.closest(excluded) || !element.getClientRects().length ||
+                    getComputedStyle(element).visibility !== 'visible') {
                     continue;
                 }
                 const text = element.innerText?.trim();
-                if (text) return text;
+                if (text?.length > best.length) best = text;
+                if (best.length >= limit) break;
             }
-            return '';
+            return best;
         };
-        const text = visibleText('article') || visibleText('main, [role=main]');
+        const text = visibleText('article, [role=article]') || visibleText('main, [role=main]');
         if (!text) return null;
         const title = document.title.trim().slice(0, 512).toWellFormed();
-        const limit = 50000;
         const preview = text.length > limit ? text.slice(0, limit) + '\n\n[Excerpt]' : text;
         const safePreview = preview.toWellFormed();
         return title ? title + '\n\n' + safePreview : safePreview;
     })()"#);
-    let source = current_source(core)?;
-    let active_view = core.clone();
     let completed = ExecuteScriptCompletedHandler::create(Box::new(move |status, json| {
-        let text = if current_source(&active_view).ok().as_deref() != Some(source.as_str()) {
-            "The page changed while opening Reader view.".to_owned()
-        } else {
-            status
-                .ok()
-                .and_then(|()| serde_json::from_str::<String>(&json).ok())
-                .filter(|text| !text.trim().is_empty())
-                .map(|text| text.chars().filter(|&c| c != '\0').take(51_000).collect())
-                .unwrap_or_else(|| {
-                    "Reader view could not find a readable article on this page.".to_owned()
-                })
-        };
+        let text = status
+            .ok()
+            .and_then(|()| serde_json::from_str::<String>(&json).ok())
+            .map(|text| {
+                text.chars()
+                    .filter(|&c| c != '\0')
+                    .take(51_000)
+                    .collect::<String>()
+            })
+            .filter(|text| !text.trim().is_empty());
         cb(text);
         Ok(())
     }));

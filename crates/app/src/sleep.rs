@@ -10,16 +10,19 @@ use model::{
 };
 use std::{
     collections::{HashMap, VecDeque},
+    ptr::null_mut,
     rc::Rc,
     time::{Duration, Instant},
 };
 use ui::dialog;
+use windows_sys::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
 
 const MAX_PROBE_AGE: Duration = Duration::from_secs(5);
 const RECHECK_DELAY: Duration = Duration::from_secs(120);
 const PUMP_SLICE: Duration = Duration::from_millis(3);
 const WARM_TAB_LIMIT: usize = 3;
 const WARM_GRACE: Duration = Duration::from_secs(5 * 60);
+const RECLAIM_SETTLE_MS: u32 = 750;
 
 #[derive(Default)]
 pub(super) struct Reclaim {
@@ -32,9 +35,21 @@ pub(super) struct Reclaim {
     automatic_released: usize,
     checked: usize,
     softened: usize,
+    suspended: usize,
     released: usize,
     pressure_since: Option<Instant>,
     running: bool,
+    before: Option<metrics::reclaim::ResidentRam>,
+    after: Option<metrics::reclaim::ResidentRam>,
+    settle: Option<ReclaimSettle>,
+}
+
+struct ReclaimSettle(usize);
+
+impl Drop for ReclaimSettle {
+    fn drop(&mut self) {
+        unsafe { KillTimer(null_mut(), self.0) };
+    }
 }
 
 struct Candidate {
@@ -116,21 +131,30 @@ impl Reclaim {
         self.can_discard(sleeper)
     }
 
+    pub(super) fn waiting_for_sample(&self, timer: usize) -> bool {
+        self.settle.as_ref().is_some_and(|settle| settle.0 == timer)
+    }
+
     pub(super) fn summary(&self) -> String {
+        let Some(before) = self.before.as_ref() else {
+            return "Memory savings\nFree memory now (Ctrl+Shift+F8) measures RAM before and after cleaning up eligible background pages and caches.".into();
+        };
         if self.running {
-            format!(
-                "Free memory in progress    {} unloaded · {} queued",
+            return format!(
+                "Memory savings\nFree memory in progress    {} unloaded · {} suspended · {} queued",
                 self.released,
+                self.suspended,
                 self.queue.len()
-            )
-        } else if self.checked != 0 {
-            format!(
-                "Last memory cleanup    {} unloaded · {} low memory · {} considered",
-                self.released, self.softened, self.checked
-            )
-        } else {
-            "Free memory now (Ctrl+Shift+F8) unloads eligible background pages.".into()
+            );
         }
+        let ram = self.after.as_ref().map_or_else(
+            || "Waiting for the RAM sample after cleanup.".into(),
+            |after| before.compare(after),
+        );
+        format!(
+            "Memory savings\nLast memory cleanup    {} considered · {} unloaded · {} suspended · {} given a low-memory target\n{ram}",
+            self.checked, self.released, self.suspended, self.softened
+        )
     }
 }
 
@@ -408,8 +432,14 @@ impl App {
         if self.closing.is_some() || self.reclaim.running {
             return;
         }
+        self.reclaim.settle = None;
+        self.reclaim.before = Some(metrics::reclaim::sample(
+            self.env.as_ref().map(|env| &env.raw),
+        ));
+        self.reclaim.after = None;
         self.stop_capture();
         ui::previews::clear_all();
+        self.retire_missing_restore_previews();
         ui::icons::clear_all();
         self.prune_favicon_uploads();
         ui::release_paint_cache();
@@ -432,6 +462,7 @@ impl App {
         self.reclaim.sleepers = VecDeque::new();
         self.reclaim.softened = 0;
         self.reclaim.checked = 0;
+        self.reclaim.suspended = 0;
         self.reclaim.released = 0;
         self.reclaim.running = true;
         self.pump_reclaim();
@@ -451,9 +482,16 @@ impl App {
             self.reclaim.automatic = VecDeque::new();
             self.reclaim.sleepers = VecDeque::new();
             self.reclaim.running = false;
+            self.reclaim.before = None;
             return;
         }
         let manual = self.reclaim.running;
+        let allow_sleepers =
+            !self.gaming_active || self.reclaim.discard_pressure == Pressure::Critical;
+        if !manual && !allow_sleepers && self.reclaim.automatic.is_empty() {
+            return;
+        }
+        let capacity = if self.gaming_active && !manual { 1 } else { 4 };
         let mut active = 0;
         let mut bulk = 0;
         for p in self.live.values().filter_map(|l| l.probe.as_ref()) {
@@ -468,10 +506,10 @@ impl App {
         // items to keep other window messages responsive.
         let started = Instant::now();
         for _ in 0..48 {
-            if active >= 4 || started.elapsed() >= PUMP_SLICE {
+            if active >= capacity || started.elapsed() >= PUMP_SLICE {
                 break;
             }
-            let sleeper = !manual && !self.reclaim.sleepers.is_empty();
+            let sleeper = !manual && allow_sleepers && !self.reclaim.sleepers.is_empty();
             let Some(c) = (if manual {
                 pop_candidate(&mut self.reclaim.queue)
             } else if sleeper {
@@ -513,7 +551,26 @@ impl App {
         }
         if manual && self.reclaim.queue.is_empty() && bulk == 0 {
             self.reclaim.running = false;
+            // WebView2 can release working sets after its suspend and close calls return.
+            // Only a manual cleanup arms this timer.
+            let timer = unsafe { SetTimer(null_mut(), 0, RECLAIM_SETTLE_MS, None) };
+            if timer == 0 {
+                self.finish_reclaim_sample();
+            } else {
+                self.reclaim.settle = Some(ReclaimSettle(timer));
+            }
         }
+    }
+
+    pub(super) fn finish_reclaim_sample(&mut self) {
+        self.reclaim.settle = None;
+        if self.closing.is_some() {
+            self.reclaim.before = None;
+            return;
+        }
+        self.reclaim.after = Some(metrics::reclaim::sample(
+            self.env.as_ref().map(|env| &env.raw),
+        ));
     }
 
     pub(super) fn sweep(&mut self) {
@@ -523,10 +580,13 @@ impl App {
         if self.live.capacity() > live_capacity.saturating_mul(4) {
             self.live.shrink_to(live_capacity.saturating_mul(2));
         }
-        let (mb, load) = metrics::memory(self.env.as_ref().map(|env| &env.raw));
-        let pressure = Pressure::from_usage(&self.state.settings, mb, load);
-        if pressure != self.pressure {
-            self.pressure = pressure;
+        let (mb, system) = metrics::memory(self.env.as_ref().map(|env| &env.raw));
+        let pressure = Pressure::from_usage(&self.state.settings, mb, system);
+        let stable = self
+            .pressure
+            .with_recovery_margin(&self.state.settings, mb, system);
+        if stable != self.pressure {
+            self.pressure = stable;
             self.cache_policy();
         }
         let settings = &self.state.settings;
@@ -893,6 +953,12 @@ impl App {
             return;
         }
         let target = pending.target(tab, settings, self.pressure);
+        // A retained low-memory hint cannot authorize controller release.
+        let target = if !manual && target == State::Discarded {
+            pending.target(tab, settings, self.reclaim.discard_pressure)
+        } else {
+            target
+        };
         match target {
             State::Discarded
                 if !manual
@@ -1004,12 +1070,12 @@ impl App {
                     // Sample only after all other release gates pass. The
                     // shared cap also covers concurrently completed probes.
                     let settings = &self.state.settings;
-                    let (mb, load) = if settings.memory_mb == 0 {
-                        (0, metrics::system_pressure_percent())
+                    let (mb, system) = if settings.memory_mb == 0 {
+                        (0, metrics::system_memory())
                     } else {
                         metrics::memory(self.env.as_ref().map(|env| &env.raw))
                     };
-                    let measured = Pressure::from_usage(settings, mb, load);
+                    let measured = Pressure::from_usage(settings, mb, system);
                     self.reclaim.confirm_pressure(measured, p.release)
                         && !(p.release && self.reclaim.keeps_warm(id))
                 });
@@ -1026,12 +1092,13 @@ impl App {
                 if discard {
                     self.live.remove(&id);
                     self.reclaim.recent_checks.remove(&id);
-                    ui::previews::clear(id);
                     if p.bulk() {
                         self.reclaim.released += 1;
                     } else {
                         self.reclaim.automatic_released += 1;
                     }
+                } else if p.bulk() {
+                    self.reclaim.suspended += 1;
                 }
                 return;
             }

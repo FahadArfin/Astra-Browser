@@ -452,6 +452,7 @@ pub(super) fn layout() -> Template {
     form.checkbox(VERTICAL, "Show tabs &vertically", 0);
     form.checkbox(COLLAPSED, "Start with vertical tabs collapsed", 18);
     form.checkbox(COMPACT, "Use compact controls", 0);
+    form.combo(super::BOOKMARK_BAR, "&Bookmarks bar");
     form.checkbox(AUTO_FLOAT_VIDEO, "Float playing videos on tab switch", 0);
     form.checkbox(MICA, "Use &Mica when available", 0);
     form.group("Web pages");
@@ -550,9 +551,11 @@ pub(super) fn layout() -> Template {
         super::PASSWORD_MANAGE,
         "Open passwords and autofill controls",
     );
-    form.note(
-        "Manage password saving and form autofill for this profile, or open a password manager.",
-    );
+    form.group("Addresses and contact info");
+    form.action(super::ADDRESS_AUTOFILL_MANAGE, "Manage address autofill");
+    form.note("Choose whether WebView2 saves and fills contact details and other form entries. You can clear all saved form entries for this profile.");
+    form.group("Payment methods");
+    form.note("Payment card autofill is unavailable in WebView2.");
 
     form.page(Page::Downloads);
     form.card();

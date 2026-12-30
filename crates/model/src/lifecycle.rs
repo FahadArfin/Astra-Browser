@@ -35,6 +35,26 @@ pub enum Pressure {
     Critical,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SystemMemory {
+    pub physical_used_percent: u32,
+    pub commit_used_percent: u32,
+    pub physical_total_bytes: u64,
+    pub physical_available_bytes: u64,
+}
+
+impl SystemMemory {
+    fn reaches(self, percent: u32, reserve_mib: u64, divisor: u64) -> bool {
+        // Scale the absolute reserve down on low-memory systems.
+        let low_headroom = self.physical_total_bytes > 0
+            && self.physical_available_bytes
+                <= (reserve_mib * 1024 * 1024).min(self.physical_total_bytes / divisor);
+        low_headroom
+            || (percent..=100).contains(&self.physical_used_percent)
+            || (percent..=100).contains(&self.commit_used_percent)
+    }
+}
+
 impl Pressure {
     /// Maximum automatic controller releases per maintenance sweep. A critical
     /// sample allows a small burst, with pressure rechecked before each close.
@@ -49,22 +69,36 @@ impl Pressure {
 
     /// Browser memory is the total across unique processes, in the same units
     /// as the configured target. A zero target disables only that signal.
-    /// Unavailable measurements may be passed as zero.
-    pub fn from_usage(settings: &Settings, browser_mb: u64, system_used_percent: u32) -> Self {
+    pub fn from_usage(settings: &Settings, browser_mb: u64, system: SystemMemory) -> Self {
+        Self::Normal.with_recovery_margin(settings, browser_mb, system)
+    }
+
+    /// Give cache budgets and low-memory hints room to recover without toggling
+    /// at a boundary. Use a fresh `from_usage` result to authorize unloading.
+    pub fn with_recovery_margin(
+        self,
+        settings: &Settings,
+        browser_mb: u64,
+        system: SystemMemory,
+    ) -> Self {
         let target = u64::from(settings.memory_mb);
-        let system = match system_used_percent {
-            95..=100 => Self::Critical,
-            85..=94 => Self::Elevated,
-            _ => Self::Normal,
-        };
-        let browser = if target == 0 || browser_mb < target {
-            Self::Normal
-        } else if browser_mb >= target + target.div_ceil(4) {
+        let browser_reaches = |threshold| target != 0 && browser_mb >= threshold;
+        let critical = target + target.div_ceil(4);
+        if system.reaches(95, 512, 8)
+            || browser_reaches(critical)
+            || (self == Self::Critical
+                && (system.reaches(92, 768, 6) || browser_reaches(critical - target / 10)))
+        {
             Self::Critical
-        } else {
+        } else if system.reaches(85, 1024, 4)
+            || browser_reaches(target)
+            || (self >= Self::Elevated
+                && (system.reaches(81, 1536, 3) || browser_reaches(target - target / 10)))
+        {
             Self::Elevated
-        };
-        system.max(browser)
+        } else {
+            Self::Normal
+        }
     }
 }
 
@@ -434,13 +468,81 @@ mod tests {
             (u64::MAX, 0, Pressure::Critical),
             (0, 101, Pressure::Normal),
         ] {
-            assert_eq!(Pressure::from_usage(&settings, mb, percent), expected);
+            let system = SystemMemory {
+                physical_used_percent: percent,
+                ..SystemMemory::default()
+            };
+            assert_eq!(Pressure::from_usage(&settings, mb, system), expected);
         }
         settings.memory_mb = 0;
         assert_eq!(
-            Pressure::from_usage(&settings, u64::MAX, 0),
+            Pressure::from_usage(&settings, u64::MAX, SystemMemory::default()),
             Pressure::Normal
         );
-        assert_eq!(Pressure::from_usage(&settings, 0, 100), Pressure::Critical);
+        let committed = SystemMemory {
+            commit_used_percent: 100,
+            ..SystemMemory::default()
+        };
+        assert_eq!(
+            Pressure::from_usage(&settings, 0, committed),
+            Pressure::Critical
+        );
+    }
+
+    #[test]
+    fn physical_headroom_detects_pressure_before_small_systems_cross_percent_thresholds() {
+        let settings = Settings {
+            memory_mb: 0,
+            ..Settings::default()
+        };
+        let memory = |available_mib: u64| SystemMemory {
+            physical_used_percent: ((4096 - available_mib) * 100 / 4096) as u32,
+            physical_total_bytes: 4096 * 1024 * 1024,
+            physical_available_bytes: available_mib * 1024 * 1024,
+            ..SystemMemory::default()
+        };
+        for (available_mib, expected) in [
+            (1025, Pressure::Normal),
+            (1024, Pressure::Elevated),
+            (513, Pressure::Elevated),
+            (512, Pressure::Critical),
+        ] {
+            assert_eq!(
+                Pressure::from_usage(&settings, 0, memory(available_mib)),
+                expected
+            );
+        }
+        assert_eq!(
+            Pressure::Critical.with_recovery_margin(&settings, 0, memory(640)),
+            Pressure::Critical
+        );
+        assert_eq!(
+            Pressure::Critical.with_recovery_margin(&settings, 0, memory(900)),
+            Pressure::Elevated
+        );
+        assert_eq!(
+            Pressure::Elevated.with_recovery_margin(&settings, 0, memory(1600)),
+            Pressure::Normal
+        );
+    }
+
+    #[test]
+    fn browser_recovery_margin_retains_only_reversible_pressure_policy() {
+        let settings = Settings {
+            memory_mb: 1000,
+            ..Settings::default()
+        };
+        let system = SystemMemory::default();
+        let mut stable = Pressure::Critical;
+        for (browser_mib, fresh, expected) in [
+            (1150, Pressure::Elevated, Pressure::Critical),
+            (1149, Pressure::Elevated, Pressure::Elevated),
+            (900, Pressure::Normal, Pressure::Elevated),
+            (899, Pressure::Normal, Pressure::Normal),
+        ] {
+            stable = stable.with_recovery_margin(&settings, browser_mib, system);
+            assert_eq!(stable, expected);
+            assert_eq!(Pressure::from_usage(&settings, browser_mib, system), fresh);
+        }
     }
 }

@@ -4,7 +4,7 @@ use std::{
     ffi::{OsStr, OsString},
     io,
     os::windows::{
-        ffi::{OsStrExt, OsStringExt},
+        ffi::OsStrExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
         process::ExitStatusExt,
     },
@@ -418,34 +418,9 @@ fn command_line(command: &Command) -> io::Result<Vec<u16>> {
     line.push("\"");
     for argument in command.get_args() {
         line.push(" ");
-        line.push(quote_argument(argument));
+        line.push(crate::platform::quote_windows_argument(argument));
     }
     wide_z(&line)
-}
-
-fn quote_argument(argument: &OsStr) -> OsString {
-    const QUOTE: u16 = b'"' as u16;
-    const SLASH: u16 = b'\\' as u16;
-    let mut result = vec![QUOTE];
-    let mut slashes = 0;
-    for unit in argument.encode_wide() {
-        if unit == SLASH {
-            slashes += 1;
-            continue;
-        }
-        // Escape embedded quotes and the backslashes bordering them.
-        let repeats = if unit == QUOTE {
-            slashes * 2 + 1
-        } else {
-            slashes
-        };
-        result.extend(std::iter::repeat_n(SLASH, repeats));
-        result.push(unit);
-        slashes = 0;
-    }
-    result.extend(std::iter::repeat_n(SLASH, slashes * 2));
-    result.push(QUOTE);
-    OsString::from_wide(&result)
 }
 
 fn environment_block(command: &Command) -> io::Result<Vec<u16>> {

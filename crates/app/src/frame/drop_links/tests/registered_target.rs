@@ -203,11 +203,9 @@ fn registered_drop_target_posts_only_one_confirmation_until_the_owner_closes() {
         assert_eq!(effect, DROPEFFECT_COPY);
         assert_eq!(requests.borrow().as_slice(), [url_format, url_format]);
         assert!(take_confirmation_message(other.hwnd));
-        let (destination, pending) = take(other.hwnd).unwrap();
-        assert_eq!(destination, Destination::TabStrip);
         assert_eq!(
-            pending.as_str(),
-            "https://xn--bcher-kva.example:444/path?q=1"
+            take(other.hwnd),
+            tab_link("https://xn--bcher-kva.example:444/path?q=1")
         );
         assert!(!take_confirmation_message(other.hwnd));
     }
@@ -244,9 +242,13 @@ fn registered_drop_target_routes_bookmarks_and_rejects_private_and_signin_links(
             target.Drop(&data, keys, bookmark, &mut effect).unwrap();
             assert_eq!(effect, DROPEFFECT_COPY);
             assert!(take_confirmation_message(regular.hwnd));
-            let (destination, pending) = take(regular.hwnd).unwrap();
-            assert_eq!(destination, Destination::Bookmark);
-            assert_eq!(pending.as_str(), url);
+            assert_eq!(
+                take(regular.hwnd),
+                Some(PendingDrop::Link(
+                    Destination::Bookmark,
+                    Url::parse(url).unwrap()
+                ))
+            );
         }
 
         let target = registered(&regular);

@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use engine::DocumentStamp;
-use model::PageTheme;
+use model::{PageTheme, Settings};
 use ui::dialog;
 use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2;
 use webview2_com::{
@@ -23,6 +23,15 @@ pub(super) const OPTIONS: &[(&str, PageTheme)] = &[
 ];
 
 const TITLE: &str = "Page and site appearance";
+
+pub(super) fn prefers_dark(settings: &Settings) -> bool {
+    match settings.page_theme {
+        PageTheme::MatchBrowser => ui::dark(settings),
+        PageTheme::System => ui::system_dark(),
+        PageTheme::Light => false,
+        PageTheme::Dark => true,
+    }
+}
 
 fn same_site(origin: &str, url: &str) -> bool {
     !origin.is_empty() && model::navigation::origin(url) == origin
@@ -386,20 +395,31 @@ impl App {
     }
 
     pub(super) fn update_page_theme(&self, hwnd: HWND) {
-        let settings = &self.state.settings;
-        if let Some(environment) = &self.env {
-            environment.refresh_preferences(self.profile.private, settings);
+        if self.sync_page_theme().is_err() {
+            dialog::info(
+                hwnd,
+                "Website appearance",
+                "WebView2 could not apply this appearance preference. Astra will retry when it opens another page view.",
+            );
         }
+    }
+
+    pub(super) fn refresh_system_page_theme(&self) {
+        if matches!(
+            self.state.settings.page_theme,
+            PageTheme::MatchBrowser | PageTheme::System
+        ) {
+            let _ = self.sync_page_theme();
+        }
+    }
+
+    fn sync_page_theme(&self) -> windows::core::Result<()> {
         // All live controllers in this process share one WebView2 profile.
         if let Some(live) = self.live.values().next() {
-            if live.view.update_page_theme(settings).is_err() {
-                dialog::info(
-                    hwnd,
-                    "Website appearance",
-                    "WebView2 could not apply this appearance preference. Astra will retry when it opens another page view.",
-                );
-            }
+            live.view
+                .update_page_theme(prefers_dark(&self.state.settings))?;
         }
+        Ok(())
     }
 }
 

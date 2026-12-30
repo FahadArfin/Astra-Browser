@@ -171,9 +171,9 @@ pub(super) fn capability(
         let _ = write!(text, "\r\n    D3D12 probe attempted {age} s ago");
         return text;
     }
-    // Match the critical physical RAM threshold in Pressure::from_usage.
+    // Keep probing inexpensive when the host is short on physical RAM.
     // Leave live DXGI counters and D3D11 overlay diagnostics available.
-    if super::super::system_memory_load() >= 95 {
+    if super::super::physical_memory().physical_used_percent >= 95 {
         return "Direct3D 12 • probe deferred due to critical system memory pressure".into();
     }
     // Reuse the host's existing node-0 samples. A zero budget with zero

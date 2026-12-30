@@ -182,8 +182,8 @@ impl App {
                 .iter()
                 .any(|p| p.tab == id && p.pending && p.automatic && p.started <= issued)
             {
-                if let Some(attempt) = self.native_attempts.get_mut(&id) {
-                    attempt.retry_at = None;
+                if let Some(url) = self.state.session.tab(id).map(|tab| tab.url.clone()) {
+                    self.stop_native_retry(id, &url);
                 }
                 return Ok(());
             }
@@ -243,7 +243,9 @@ impl App {
         }
         self.eager.retain(|tab| *tab != id);
         self.live.remove(&id);
-        ui::previews::clear(id);
+        if player.is_some() {
+            ui::previews::clear(id);
+        }
         self.dirty = true;
         self.sync()?;
         if active == id && player.is_none() {
@@ -388,7 +390,6 @@ impl App {
         };
         if self.closing.is_some()
             || (handoff.automatic && !self.state.settings.auto_native_player_for(&handoff.source))
-            || check.issued.elapsed() > HANDOFF_WAIT
             || check.epoch != live.epoch
             || live.suspended_at.is_some()
             || !check.stamp.is_current()
@@ -401,14 +402,25 @@ impl App {
         {
             return false;
         }
-        if check.player.is_none() {
+        let disconnected = if check.player.is_none() {
             match handoff.launch.try_recv() {
-                Ok(player) => check.player = Some(player),
-                Err(TryRecvError::Disconnected) => return false,
-                Err(TryRecvError::Empty) => {}
+                Ok(player) => {
+                    check.player = Some(player);
+                    false
+                }
+                Err(TryRecvError::Disconnected) => true,
+                Err(TryRecvError::Empty) => false,
             }
-        }
-        if check.player.as_ref().is_some_and(|host| !host.running()) {
+        } else {
+            false
+        };
+        if disconnected
+            || check.issued.elapsed() > HANDOFF_WAIT
+            || check.player.as_ref().is_some_and(|host| !host.running())
+        {
+            if handoff.automatic {
+                self.stop_native_retry(check.id, &handoff.source);
+            }
             return false;
         }
         if !check

@@ -607,6 +607,7 @@ pub(super) fn install(
     private: bool,
     profile: Rc<crate::ProfilePreferences>,
     page: Rc<Navigation>,
+    site_app_origin: Option<String>,
     send: SendEvent,
 ) -> Result<()> {
     use webview2_com::{
@@ -621,6 +622,7 @@ pub(super) fn install(
     let external_prompt = Rc::new(Cell::new(None::<Instant>));
     let navigation_prompt = external_prompt.clone();
     let popup_page = page.clone();
+    let site_app = site_app_origin.is_some();
 
     // SAFETY: All calls and callbacks run on the controller's UI apartment.
     // The callbacks retain no controller and only enqueue native UI events.
@@ -629,6 +631,9 @@ pub(super) fn install(
         let options = reputation::settings(&core)?;
         options.SetAreHostObjectsAllowed(false)?;
         options.SetIsWebMessageEnabled(false)?;
+        if site_app {
+            options.SetAreDevToolsEnabled(false)?;
+        }
         // Check the controller's native bridge settings before accepting it.
         let mut host_objects = BOOL::from(true);
         let mut web_messages = BOOL::from(true);
@@ -702,6 +707,7 @@ pub(super) fn install(
         )?;
         // Bound notice dispatch even when the app queue drains between requests.
         let last_unsafe_block = Cell::new(None::<std::time::Instant>);
+        let last_outside_app = Cell::new(None::<Instant>);
         core.add_NavigationStarting(
             &NavigationStartingEventHandler::create(Box::new(move |sender, args| {
                 args.ok_or_else(|| windows::core::Error::from(E_POINTER))
@@ -709,6 +715,27 @@ pub(super) fn install(
                         let mut uri = PWSTR::null();
                         let read = args.Uri(&mut uri);
                         let url = take_pwstr(uri);
+                        if let Some(origin) = &site_app_origin {
+                            if read.is_err() || navigation::origin(&url) != *origin {
+                                args.SetCancel(true)?;
+                                let mut canceled = BOOL::default();
+                                args.Cancel(&mut canceled)?;
+                                if !canceled.as_bool() {
+                                    return Err(windows::Win32::Foundation::E_ACCESSDENIED.into());
+                                }
+                                if last_outside_app
+                                    .get()
+                                    .is_none_or(|at| at.elapsed().as_secs() >= 1)
+                                {
+                                    last_outside_app.set(Some(Instant::now()));
+                                    navigation(Event::Status(
+                                        id,
+                                        "This app stays on its original website.".into(),
+                                    ));
+                                }
+                                return Ok(());
+                            }
+                        }
                         if read.is_ok() {
                             let checkout = page.checkout_start.borrow_mut().check(&url);
                             match checkout {
@@ -825,6 +852,9 @@ pub(super) fn install(
                         }
                         send(Event::Failed(id));
                     })?;
+                if site_app {
+                    return Ok(());
+                }
                 let mut gesture = BOOL::default();
                 args.IsUserInitiated(&mut gesture)?;
                 let mut uri = PWSTR::null();

@@ -34,6 +34,7 @@ Playback options
   --memory-saver               Enable compact JavaScript for --webrust2-player.
 
 Standalone commands
+  --site-app URL               Open a website in an Astra app window.
   --webrust2 URL               Start the optional Servo browser.
   --webrust2-mse URL            Start the optional Servo MSE host.
   --webrust2-mse-sandboxed URL  Start the optional AppContainer host.

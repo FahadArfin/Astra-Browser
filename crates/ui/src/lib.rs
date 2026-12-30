@@ -14,7 +14,10 @@ pub mod text;
 pub mod theme;
 pub mod vector;
 
-pub use layout::{layout, layout_with_privacy, Layout};
+pub use layout::{
+    layout, layout_with_privacy, layout_with_tools, tab_speaker_bounds, BookmarkButton, Layout,
+    LayoutTools,
+};
 
 /// Tab offsets are transient physical pixels along the visible strip.
 /// The immutable hit layout remains the reference for drop positions.
@@ -30,7 +33,7 @@ pub struct TabMotion {
     pub offsets: Vec<(u64, i32)>,
 }
 pub use paint::{
-    address_colors, dark, high_contrast, paint, release_paint_cache, site_tooltip,
+    address_colors, dark, high_contrast, paint, release_paint_cache, site_tooltip, system_dark,
     AddressPaintStats, ChromeSurface, TabDormancy,
 };
 

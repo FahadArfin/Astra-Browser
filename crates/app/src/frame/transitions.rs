@@ -46,9 +46,11 @@ enum TabChange {
 
 struct TabSlide {
     from: Rc<ui::Layout>,
+    presented: Option<Rc<ui::Layout>>,
     change: TabChange,
     damage: RECT,
     started: Instant,
+    finished: bool,
 }
 
 impl TabSlide {
@@ -174,8 +176,27 @@ impl Transitions {
         self.running.get().then(Instant::now)
     }
 
-    pub(super) fn tab_frame(&self, view: &Snapshot, now: Option<Instant>) -> Option<ui::Layout> {
-        self.tabs.borrow().as_ref()?.frame(&view.layout, now?)
+    pub(super) fn presented_tabs(&self) -> Option<Rc<ui::Layout>> {
+        self.tabs.borrow().as_ref()?.presented.clone()
+    }
+
+    pub(super) fn tab_frame(
+        &self,
+        view: &Snapshot,
+        now: Option<Instant>,
+    ) -> Option<Rc<ui::Layout>> {
+        let mut tabs = self.tabs.borrow_mut();
+        let slide = tabs.as_mut()?;
+        if slide.finished {
+            tabs.take();
+            return None;
+        }
+        let Some(frame) = slide.frame(&view.layout, now?) else {
+            tabs.take();
+            return None;
+        };
+        slide.presented = Some(Rc::new(frame));
+        slide.presented.clone()
     }
 
     pub(super) unsafe fn tabs_changed(
@@ -209,23 +230,29 @@ impl Transitions {
         let from = self
             .tabs
             .take()
-            .and_then(|prior| prior.frame(&prev.layout, now))
+            .and_then(|prior| prior.presented)
             .map_or_else(
                 || prev.layout.clone(),
                 |mut layout| {
-                    layout.forget_tab_lifecycle_paint();
-                    Rc::new(layout)
+                    Rc::make_mut(&mut layout).forget_tab_lifecycle_paint();
+                    layout
                 },
             );
         let closing_selected =
             matches!(&change, TabChange::Close(tab) if tab.id == prev.window.active);
         let damage = next.layout.tab_strip_damage(next.geometry.2);
-        self.tabs.replace(Some(TabSlide {
+        let mut slide = TabSlide {
             from,
+            presented: None,
             change,
             damage,
             started: now,
-        }));
+            finished: false,
+        };
+        // The first frame keeps visible controls at their previous positions
+        // while immediately removing the departed tab from pointer input.
+        slide.presented = slide.frame(&next.layout, now).map(Rc::new);
+        self.tabs.replace(Some(slide));
         if closing_selected && !next.settings.vertical {
             self.switched(hwnd, &next.layout, prev.window.active, next.window.active);
         } else {
@@ -403,7 +430,11 @@ impl Transitions {
         let active = self.selected.get().is_some()
             || self.hover.get().iter().any(Option::is_some)
             || self.focus.get().is_some()
-            || self.tabs.borrow().is_some();
+            || self
+                .tabs
+                .borrow()
+                .as_ref()
+                .is_some_and(|slide| !slide.finished);
         if active && !self.running.get() {
             if super::start_animation(hwnd, TIMER) {
                 self.running.set(true);
@@ -447,17 +478,16 @@ impl Transitions {
                 self.focus.set(None);
             }
         }
-        let tab_step = self.tabs.borrow().as_ref().map(|slide| {
-            (
-                slide.damage,
-                now.saturating_duration_since(slide.started) >= TAB_DURATION,
-            )
-        });
-        if let Some((damage, done)) = tab_step {
-            InvalidateRect(hwnd, &damage, 0);
-            if done {
-                self.tabs.take();
+        let tab_damage = self.tabs.borrow_mut().as_mut().and_then(|slide| {
+            if slide.finished {
+                return None;
             }
+            // Keep the last painted geometry available until the final paint.
+            slide.finished = now.saturating_duration_since(slide.started) >= TAB_DURATION;
+            Some(slide.damage)
+        });
+        if let Some(damage) = tab_damage {
+            InvalidateRect(hwnd, &damage, 0);
         }
         self.schedule(hwnd, layout);
     }

@@ -6,7 +6,8 @@ pub use recovery::{has_retry_source, retry_source_url};
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::btree_map::Entry;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -19,6 +20,29 @@ use windows::{
     core::{Error, Interface, Result, BOOL},
     Win32::Foundation::{E_ACCESSDENIED, E_POINTER},
 };
+
+const MAX_RECENT_FILES: usize = 8;
+
+thread_local! {
+    // Astra runs each profile in its own process. WebView2 reports completions on its UI thread.
+    static RECENT_FILES: RefCell<VecDeque<PathBuf>> = const { RefCell::new(VecDeque::new()) };
+}
+
+pub fn recent_files() -> Vec<PathBuf> {
+    RECENT_FILES.with_borrow(|files| files.iter().cloned().collect())
+}
+
+pub fn clear_recent_files() {
+    RECENT_FILES.with_borrow_mut(VecDeque::clear);
+}
+
+fn remember_completed_file(path: PathBuf) {
+    RECENT_FILES.with_borrow_mut(|files| {
+        files.retain(|entry| entry != &path);
+        files.push_front(path);
+        files.truncate(MAX_RECENT_FILES);
+    });
+}
 
 // Count guards separately across admission and controller lifetimes.
 // The tree releases storage as tabs leave, even after a large burst of downloads.
@@ -211,7 +235,7 @@ pub(crate) fn install(
                 .as_ref()
                 .filter(|_| !private && mode.allows_controls())
                 .and_then(|sender| recovery::source_at_start(sender, &download));
-            Observer::new(download, id, send.clone(), mode, source)
+            Observer::new(download, id, send.clone(), mode, source, !private)
         });
         if let Some(operation) = transfers.track(admission, observer) {
             transfers.observe(&operation);
@@ -433,6 +457,7 @@ struct Observer {
     mode: ObservationMode,
     retry_source: Option<url::Url>,
     retry_blocked: Cell<bool>,
+    record_completion: Cell<bool>,
 }
 
 impl Observer {
@@ -442,6 +467,7 @@ impl Observer {
         send: crate::SendEvent,
         mode: ObservationMode,
         retry_source: Option<url::Url>,
+        regular_profile: bool,
     ) -> Self {
         Self {
             download,
@@ -452,6 +478,7 @@ impl Observer {
             mode,
             retry_source,
             retry_blocked: Cell::new(false),
+            record_completion: Cell::new(regular_profile && mode.allows_controls()),
         }
     }
 }
@@ -532,7 +559,14 @@ impl Observer {
             return Ok(match state {
                 // The foreground wait refreshes this state when no event arrives.
                 COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS => Observation::InProgress,
-                COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED => Observation::Finished,
+                COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED => {
+                    if self.record_completion.replace(false) && !self.retry_blocked.get() {
+                        if let Some(path) = continuity::result_path(&self.download) {
+                            remember_completed_file(path);
+                        }
+                    }
+                    Observation::Finished
+                }
                 _ => Observation::NeedsReview,
             });
         }

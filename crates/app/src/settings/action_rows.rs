@@ -19,7 +19,22 @@ use windows_sys::Win32::{
     },
 };
 
-const IDS: [u32; 12] = [143, 144, 145, 800, 801, 802, 803, 804, 805, 806, 807, 808];
+const ADDRESS_AUTOFILL: u32 = super::ADDRESS_AUTOFILL_MANAGE as u32;
+const IDS: [u32; 13] = [
+    143,
+    144,
+    145,
+    800,
+    801,
+    802,
+    803,
+    804,
+    805,
+    806,
+    807,
+    808,
+    ADDRESS_AUTOFILL,
+];
 
 pub(super) unsafe fn install(dialog: HWND) {
     for id in IDS {
@@ -356,6 +371,14 @@ impl Outline {
                 self.oval((1, 1), (16, 16));
                 self.line([(6, 6), (7, 4), (9, 4), (10, 5), (10, 7), (8, 9), (8, 10)]);
                 self.line([(8, 12), (8, 13)]);
+            }
+            ADDRESS_AUTOFILL => {
+                // Contact card
+                self.line([(1, 3), (15, 3), (15, 13), (1, 13), (1, 3)]);
+                self.oval((4, 5), (8, 9));
+                self.line([(3, 11), (5, 9), (7, 9), (9, 11)]);
+                self.line([(10, 6), (13, 6)]);
+                self.line([(10, 9), (13, 9)]);
             }
             _ => {}
         }

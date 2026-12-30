@@ -129,7 +129,7 @@ class EngineLive(TaskActions):
         control = self.native.find_child(chooser, None, "ListBox", None)
         lifecycle.require(control, "Resource investigation picker is missing its list")
         count = self.browser.send(control, LB_GETCOUNT, 0, ctypes.c_int())
-        lifecycle.require(0 < count <= 24, f"Unexpected investigation choice count: {count}")
+        lifecycle.require(0 < count <= 25, f"Unexpected investigation choice count: {count}")
         labels = []
         for index in range(count):
             label = ctypes.create_unicode_buffer(256)
@@ -153,6 +153,10 @@ class EngineLive(TaskActions):
         lifecycle.require(
             labels.count(coverage_label) == 1, "Missing resource sample coverage choice"
         )
+        lifecycle.require(
+            labels.count("Background tabs by renderer usage") == 1,
+            "Missing background tab ranking choice",
+        )
         self.choose_investigation(chooser, control, labels.index(coverage_label))
         caption = "Resource sample coverage"
         coverage = self.wait(caption, lambda: self.dialog(caption))
@@ -164,6 +168,7 @@ class EngineLive(TaskActions):
         lifecycle.require(
             re.search(r"[1-9]\d* listed processes · 3 listed tabs", body.value)
             and re.search(r"Private commit · [1-9]\d* processes measured", body.value)
+            and "Background tabs · 2 hidden when Task Manager opened" in body.value
             and "Shared renderer RAM is reported on its process row" in body.value,
             f"Incomplete resource coverage report: {body.value!r}",
         )

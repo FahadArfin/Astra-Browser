@@ -368,10 +368,14 @@ volume_timer=mp.add_periodic_timer(1/60,function()
     draw()
 end)
 volume_timer:kill()
-mp.register_script_message('astra-volume',function(amount)
+mp.register_script_message('astra-volume',function(amount,origin)
+    local from_tab=origin=='tab'
+    if from_tab and (mp.get_property_bool('mute',true) or mp.get_property_bool('core-idle',true)) then return end
     activity=mp.get_time()
-    volume_target=math.max(0,math.min(100,(volume_target or get('volume',0))+tonumber(amount)))
-    mp.set_property_bool('mute',false)
+    local current=volume_target or get('volume',0)
+    local floor=from_tab and math.min(current,1) or 0
+    volume_target=math.max(floor,math.min(100,current+tonumber(amount)))
+    if not from_tab then mp.set_property_bool('mute',false) end
     volume_timer:resume()
     draw()
 end)

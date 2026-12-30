@@ -1,7 +1,10 @@
 //! Present the native preview straight to a hardware window target.
 use super::{Label, Picture};
 use model::{Settings, Window};
-use std::cell::RefCell;
+use std::{
+    cell::RefCell,
+    rc::{Rc, Weak},
+};
 use windows::{
     core::w,
     Win32::{
@@ -20,6 +23,7 @@ use windows_sys::Win32::{
 
 // Bound the BGRA surface to 2 MiB of pixels. Direct2D and DWM may buffer it.
 const MAX_PIXELS: i64 = 512 * 1024;
+const MAX_THUMBNAIL_BYTES: usize = 240 * 1024;
 
 pub(super) fn eligible(settings: &Settings, window: &Window) -> bool {
     settings.mode.eq_ignore_ascii_case("Performance")
@@ -56,7 +60,31 @@ enum SurfaceState {
 }
 
 impl Painter {
-    pub(super) unsafe fn paint(&self, hwnd: HWND, picture: &Picture) -> PaintResult {
+    pub(super) fn reset(&self) {
+        if let Ok(mut slot) = self.0.try_borrow_mut() {
+            *slot = SurfaceState::Cold;
+        }
+    }
+
+    pub(super) fn prune_thumbnail(&self) -> bool {
+        let Ok(mut slot) = self.0.try_borrow_mut() else {
+            return false;
+        };
+        let SurfaceState::Ready(surface) = &mut *slot else {
+            return false;
+        };
+        if surface
+            .thumbnail
+            .as_ref()
+            .is_some_and(|image| !ui::previews::retains_revision(image.tab, image.revision))
+        {
+            surface.thumbnail = None;
+            return true;
+        }
+        false
+    }
+
+    pub(super) unsafe fn paint(&self, hwnd: HWND, picture: &Rc<Picture>) -> PaintResult {
         let Ok(mut slot) = self.0.try_borrow_mut() else {
             return PaintResult::Gdi;
         };
@@ -71,7 +99,7 @@ impl Painter {
             if matches!(*slot, SurfaceState::Cold) {
                 *slot = SurfaceState::Ready(Surface::new(hwnd, size, picture)?);
             }
-            let SurfaceState::Ready(surface) = &*slot else {
+            let SurfaceState::Ready(surface) = &mut *slot else {
                 return None;
             };
             surface.paint(size, picture)
@@ -153,8 +181,16 @@ impl Text {
 
 struct Surface {
     brush: ID2D1SolidColorBrush,
+    thumbnail: Option<Thumbnail>,
     target: ID2D1HwndRenderTarget,
+    picture: Weak<Picture>,
     labels: Vec<Text>,
+}
+
+struct Thumbnail {
+    tab: u64,
+    revision: u64,
+    bitmap: ID2D1Bitmap,
 }
 
 const PIXEL_FORMAT: D2D1_PIXEL_FORMAT = D2D1_PIXEL_FORMAT {
@@ -163,13 +199,17 @@ const PIXEL_FORMAT: D2D1_PIXEL_FORMAT = D2D1_PIXEL_FORMAT {
 };
 
 impl Surface {
-    unsafe fn new(hwnd: HWND, size: D2D_SIZE_U, picture: &Picture) -> Option<Self> {
+    unsafe fn labels(picture: &Picture) -> Option<Vec<Text>> {
         let write: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
-        let labels = picture
+        picture
             .labels
             .iter()
             .map(|label| Text::new(&write, label))
-            .collect::<Option<Vec<_>>>()?;
+            .collect()
+    }
+
+    unsafe fn new(hwnd: HWND, size: D2D_SIZE_U, picture: &Rc<Picture>) -> Option<Self> {
+        let labels = Self::labels(picture)?;
         let factory: ID2D1Factory = ui::vector::factory()?;
         let target = factory
             .CreateHwndRenderTarget(
@@ -193,27 +233,55 @@ impl Surface {
             .ok()?;
         Some(Self {
             brush,
+            thumbnail: None,
             target,
+            picture: Rc::downgrade(picture),
             labels,
         })
     }
 
-    unsafe fn paint(&self, size: D2D_SIZE_U, picture: &Picture) -> Option<bool> {
-        let target = &self.target;
-        if target.GetPixelSize() != size {
-            target.Resize(&size).ok()?;
+    unsafe fn paint(&mut self, size: D2D_SIZE_U, picture: &Rc<Picture>) -> Option<bool> {
+        if !std::ptr::eq(self.picture.as_ptr(), Rc::as_ptr(picture)) {
+            self.labels = Self::labels(picture)?;
+            self.brush.SetColor(&color(picture.ink));
+            self.picture = Rc::downgrade(picture);
+        }
+        if self.target.GetPixelSize() != size {
+            self.target.Resize(&size).ok()?;
         }
         let mut upload_failed = false;
-        let thumbnail = picture.thumbnail.and_then(|(id, bounds)| {
-            ui::previews::with_cached_bitmap(id, bounds, |width, height, source, destination| {
-                let bitmap = self.upload(width, height, source);
-                upload_failed = bitmap.is_none();
-                bitmap.map(|bitmap| (bitmap, rect(destination)))
-            })
+        let destination = picture.thumbnail.and_then(|(tab, bounds)| {
+            ui::previews::with_cached_bitmap(
+                tab,
+                bounds,
+                |revision, width, height, source, destination| {
+                    if self
+                        .thumbnail
+                        .as_ref()
+                        .is_none_or(|image| image.tab != tab || image.revision != revision)
+                    {
+                        // One texture per popup. Keep the sole CPU source in
+                        // the shared GDI cache and release the upload on change.
+                        self.thumbnail = None;
+                        self.thumbnail =
+                            self.upload(width, height, source).map(|bitmap| Thumbnail {
+                                tab,
+                                revision,
+                                bitmap,
+                            });
+                    }
+                    upload_failed = self.thumbnail.is_none();
+                    (!upload_failed).then(|| rect(destination))
+                },
+            )
         });
         if upload_failed {
             return None;
         }
+        if destination.is_none() {
+            self.thumbnail = None;
+        }
+        let target = &self.target;
         // EndDraw presents the entire bounded HWND target. Render the whole
         // card so resize and expose messages cannot leave stale back buffers.
         target.BeginDraw();
@@ -228,9 +296,9 @@ impl Surface {
                 DWRITE_MEASURING_MODE_GDI_NATURAL,
             );
         }
-        if let Some((ref bitmap, ref destination)) = thumbnail {
+        if let Some((image, destination)) = self.thumbnail.as_ref().zip(destination.as_ref()) {
             target.DrawBitmap(
-                bitmap,
+                &image.bitmap,
                 Some(destination),
                 1.0,
                 D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
@@ -238,7 +306,7 @@ impl Surface {
             );
         }
         target.EndDraw(None, None).ok()?;
-        Some(thumbnail.is_some())
+        Some(destination.is_some())
     }
 
     unsafe fn upload(&self, width: usize, height: usize, source: &[u8]) -> Option<ID2D1Bitmap> {
@@ -262,12 +330,16 @@ impl Surface {
 }
 
 fn expand_bgr(width: usize, height: usize, source: &[u8]) -> Option<Vec<u8>> {
+    let bytes = width.checked_mul(height)?.checked_mul(4)?;
+    if bytes == 0 || bytes > MAX_THUMBNAIL_BYTES {
+        return None;
+    }
     let pitch = (width * 3).next_multiple_of(4);
-    if pitch == 0 || source.len() != pitch * height {
+    if source.len() != pitch * height {
         return None;
     }
     let mut result = Vec::new();
-    result.try_reserve_exact(width * height * 4).ok()?;
+    result.try_reserve_exact(bytes).ok()?;
     for row in source.chunks_exact(pitch) {
         for bgr in row[..width * 3].as_chunks::<3>().0 {
             result.extend_from_slice(&[bgr[0], bgr[1], bgr[2], 255]);
@@ -315,5 +387,6 @@ mod tests {
             Some([1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255].as_slice())
         );
         assert!(expand_bgr(2, 2, &bgr[..15]).is_none());
+        assert!(expand_bgr(320, 193, &vec![0; 320 * 193 * 3]).is_none());
     }
 }

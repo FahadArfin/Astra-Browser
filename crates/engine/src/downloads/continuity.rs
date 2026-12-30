@@ -436,7 +436,7 @@ fn interrupted_command(
     })
 }
 
-fn result_path(download: &ICoreWebView2DownloadOperation) -> Option<PathBuf> {
+pub(super) fn result_path(download: &ICoreWebView2DownloadOperation) -> Option<PathBuf> {
     let mut raw = PWSTR::null();
     let result = unsafe { download.ResultFilePath(&mut raw) };
     let owned = CoTaskMemPWSTR::from(raw);

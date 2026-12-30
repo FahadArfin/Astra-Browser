@@ -7,6 +7,10 @@ pub(crate) enum Source {
 }
 
 impl Source {
+    pub(super) fn matches_url(&self, url: &str) -> bool {
+        Self::parse(url).as_ref() == Some(self)
+    }
+
     pub(crate) fn parse(input: &str) -> Option<Self> {
         if input.contains(char::is_control) {
             return None;

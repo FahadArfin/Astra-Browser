@@ -434,18 +434,20 @@ pub(crate) const PRIMARY_PLAYER: &str = r#"
             || video.closest('ytd-watch-flexy')?.getAttribute('video-id') !== ids[0]) return null;
         return video;
     }
-    function primaryPlayer(selector) {
-        if (document.pictureInPictureElement) return document.pictureInPictureElement;
+    function primaryPlayer(selector, eligible) {
+        const pip = document.pictureInPictureElement;
+        if (pip && (!eligible || eligible(pip))) return pip;
         const fullscreen = document.fullscreenElement;
         // A loaded watch player can answer without enumerating recommendations
         // or forcing a geometry read for each preview.
         const watch = youtubeWatchPlayer();
-        if (watch?.matches(selector) && (!fullscreen || fullscreen.contains(watch))) return watch;
+        if (watch?.matches(selector) && (!fullscreen || fullscreen.contains(watch))
+            && (!eligible || eligible(watch))) return watch;
         let best = null;
         let bestRank = 0;
         let bestArea = 0;
         for (const m of document.querySelectorAll(selector)) {
-            if (!(m instanceof HTMLMediaElement)) continue;
+            if (!(m instanceof HTMLMediaElement) || (eligible && !eligible(m))) continue;
             if (!(m.readyState || m.currentSrc || m.srcObject || m.getAttribute('src')
                 || m.querySelector('source[src]'))) continue;
             const active = isPlaying(m);
@@ -1543,6 +1545,32 @@ pub fn command(core: &ICoreWebView2, cmd: Command) {
     if !script.is_empty() {
         let _ = crate::player_frame::command(core, &HSTRING::from(script), None);
     }
+}
+
+/// Change only the current document's playing, unmuted primary media element.
+pub fn adjust_playing_volume(core: &ICoreWebView2, expected_url: &str, percent: i8) {
+    let guard = if model::player::local(expected_url).is_some() {
+        // The player-frame dispatcher checks the exact shell and embed URLs.
+        String::new()
+    } else {
+        let url = serde_json::Value::from(expected_url);
+        format!("if (location.href !== {url}) return;")
+    };
+    let percent = percent.clamp(-100, 100);
+    let script = HSTRING::from(format!(
+        "(() => {{
+            {guard}
+            {PRIMARY_PLAYER}
+            const media = primaryPlayer('video,audio',
+                player => isPlaying(player) && !player.muted && player.volume > 0);
+            if (!media) return;
+            const current = media.volume;
+            // Leave a reversible floor while the speaker depends on native audibility.
+            const floor = Math.min(current, 0.01);
+            media.volume = Math.max(floor, Math.min(1, current + ({percent} / 100)));
+        }})()"
+    ));
+    let _ = crate::player_frame::command(core, &script, Some(expected_url));
 }
 
 /// An unhandled native media key applies only to the selected document.

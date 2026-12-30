@@ -218,6 +218,7 @@ unsafe fn is_dead_key(msg: &MSG) -> bool {
 enum Region {
     Tabs,
     Toolbar,
+    Bookmarks,
     Panes,
     Page,
 }
@@ -263,6 +264,11 @@ pub(super) fn layout_controls(
             Region::Tabs
         } else if bounds.top >= layout.content.top {
             Region::Page
+        } else if matches!(
+            action,
+            Action::BookmarkBarItem(_) | Action::BookmarkBarOverflow
+        ) {
+            Region::Bookmarks
         } else if matches!(action, Action::Select(_)) {
             Region::Panes
         } else {
@@ -489,6 +495,11 @@ impl Navigation {
             Action::Back => queue(Msg::NavigationHistory(wid, true)),
             Action::Forward => queue(Msg::NavigationHistory(wid, false)),
             Action::ToggleGroup(id) => queue(Msg::Act(wid, Action::EditGroup(id))),
+            Action::BookmarkBarItem(_) | Action::BookmarkBarOverflow => {
+                if let Some(r) = self.focus_rect(hwnd, layout, view.settings.vertical) {
+                    queue(Msg::At(wid, Action::BookmarkBarMenu, r.left, r.bottom));
+                }
+            }
             Action::Select(id) | Action::Close(id) if target.region == Region::Tabs => {
                 if let Some(r) = self.focus_rect(hwnd, layout, view.settings.vertical) {
                     queue(Msg::At(wid, Action::TabMenu(id), r.left, r.bottom));

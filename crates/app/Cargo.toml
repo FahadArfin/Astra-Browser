@@ -1,9 +1,10 @@
 [package]
 name = "astra"
-version = "0.1.80"
+version = "0.1.81"
 edition = "2021"
 
 [dependencies]
+age = "0.11"
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 url.workspace = true
@@ -17,7 +18,9 @@ ui = {path="../ui"}
 storage = {path="../storage"}
 migration = {path="../migration"}
 image = { version = "=0.25.10", default-features = false, features = ["jpeg", "webp"] }
+qrcode = { version = "0.14.1", default-features = false }
 zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+tempfile = "3"
 
 [dev-dependencies]
 windows-sys = { workspace = true, features = ["Win32_System_StationsAndDesktops"] }

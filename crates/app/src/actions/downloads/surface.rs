@@ -1,18 +1,32 @@
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::UI::Shell::{
-    FOLDERID_Downloads, SHGetKnownFolderIDList, SHOpenFolderAndSelectItems, KF_FLAG_DEFAULT,
+    FOLDERID_Downloads, ILCreateFromPathW, SHGetKnownFolderIDList, SHOpenFolderAndSelectItems,
+    KF_FLAG_DEFAULT,
 };
 
 use super::TITLE;
 
 use std::{
     os::windows::ffi::OsStrExt,
+    path::{Path, PathBuf},
     ptr::{null, null_mut},
 };
 use ui::dialog::DownloadAction;
 use windows_sys::Win32::Foundation::HWND;
 
-pub(super) fn show(hwnd: HWND, private: bool, pending: bool, failed: bool) -> Result<bool, String> {
+pub(super) enum Outcome {
+    Closed,
+    Settings,
+    Review,
+}
+
+pub(super) fn show(
+    hwnd: HWND,
+    private: bool,
+    pending: bool,
+    failed: bool,
+    files: &[PathBuf],
+) -> Result<Outcome, String> {
     let message = if pending {
         "Open the download's source tab to check its progress and available actions."
     } else if failed {
@@ -20,7 +34,7 @@ pub(super) fn show(hwnd: HWND, private: bool, pending: bool, failed: bool) -> Re
     } else {
         "When you download files from the web, they'll show up here."
     };
-    let Some(mut action) = ui::dialog::download_panel(hwnd, message, private) else {
+    let Some(mut action) = ui::dialog::download_panel(hwnd, message, private, files) else {
         if private {
             ui::dialog::info(hwnd, TITLE, message);
         } else if ui::dialog::choose_with_description(
@@ -33,15 +47,20 @@ pub(super) fn show(hwnd: HWND, private: bool, pending: bool, failed: bool) -> Re
         {
             return Err("Windows could not open the Downloads folder.".into());
         }
-        return Ok(false);
+        return Ok(Outcome::Closed);
     };
     if private {
-        return Ok(false);
+        return Ok(Outcome::Closed);
     }
     if matches!(action, DownloadAction::More) {
-        let Some(r) = crate::frame::action_anchor(hwnd, model::Action::Downloads) else {
-            return Ok(false);
-        };
+        let r = crate::frame::action_anchor(hwnd, model::Action::Downloads).unwrap_or_else(|| {
+            let mut bounds = windows_sys::Win32::Foundation::RECT::default();
+            unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut bounds)
+            };
+            bounds.bottom = bounds.top;
+            bounds
+        });
         let mut pt = windows_sys::Win32::Foundation::POINT {
             x: r.right,
             y: r.bottom,
@@ -62,8 +81,8 @@ pub(super) fn show(hwnd: HWND, private: bool, pending: bool, failed: bool) -> Re
         ) {
             Some(0) => DownloadAction::Folder,
             Some(1) => DownloadAction::Search,
-            Some(2) => return Ok(true),
-            _ => return Ok(false),
+            Some(2) => return Ok(Outcome::Settings),
+            _ => return Ok(Outcome::Closed),
         };
     }
     match action {
@@ -71,15 +90,33 @@ pub(super) fn show(hwnd: HWND, private: bool, pending: bool, failed: bool) -> Re
             return Err("Windows could not open the Downloads folder.".into())
         }
         DownloadAction::Search => search_folder(hwnd)?,
+        DownloadAction::Review => return Ok(Outcome::Review),
+        DownloadAction::CopyPath(index) => {
+            let file = present_file(files, index)?;
+            if !crate::platform::copy_os(hwnd, file.as_os_str()) {
+                return Err("The clipboard is unavailable.".into());
+            }
+        }
+        DownloadAction::Reveal(index) if !reveal_file(present_file(files, index)?) => {
+            return Err("Windows could not show the selected file.".into());
+        }
         _ => {}
     }
-    Ok(false)
+    Ok(Outcome::Closed)
+}
+
+fn present_file(files: &[PathBuf], index: usize) -> Result<&Path, String> {
+    files
+        .get(index)
+        .filter(|file| file.is_file())
+        .map(PathBuf::as_path)
+        .ok_or_else(|| "This downloaded file is no longer available at its original path.".into())
 }
 
 // Let Explorer search the actual known folder without enumerating it on startup.
 // Reveal the selected file in Explorer, never execute it.
 fn search_folder(hwnd: HWND) -> Result<(), String> {
-    use windows_sys::Win32::UI::Shell::{ILCreateFromPathW, SHGetKnownFolderPath};
+    use windows_sys::Win32::UI::Shell::SHGetKnownFolderPath;
     let mut dir = null_mut();
     let result = unsafe {
         SHGetKnownFolderPath(
@@ -98,18 +135,27 @@ fn search_folder(hwnd: HWND) -> Result<(), String> {
     else {
         return Ok(());
     };
+    if reveal_file(&file) {
+        Ok(())
+    } else {
+        Err("Windows could not show the selected file.".into())
+    }
+}
+
+pub(crate) fn reveal_file(file: &Path) -> bool {
+    if !file.is_absolute() || !file.is_file() {
+        return false;
+    }
     let wide: Vec<u16> = file.as_os_str().encode_wide().chain([0]).collect();
     unsafe {
         let id = ILCreateFromPathW(wide.as_ptr());
-        if !id.is_null() {
-            let result = SHOpenFolderAndSelectItems(id, 0, null(), 0);
-            CoTaskMemFree(id.cast());
-            if result >= 0 {
-                return Ok(());
-            }
+        if id.is_null() {
+            return false;
         }
+        let result = SHOpenFolderAndSelectItems(id, 0, null(), 0);
+        CoTaskMemFree(id.cast());
+        result >= 0
     }
-    Err("Windows could not show the selected file.".into())
 }
 
 pub(crate) fn open_windows_downloads() -> bool {

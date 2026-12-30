@@ -82,18 +82,19 @@ impl App {
         if self.profile_tool.is_some() {
             return Err("Astra is opening a profile tool. Try again in a moment.".into());
         }
-        if matches!(tool, Tool::ClearData)
-            && !dialog::confirm(
+        if matches!(tool, Tool::ClearData) {
+            if !dialog::confirm(
                 hwnd,
                 "Clear browsing data",
                 concat!(
                     "Clear this profile's history, cookies, website storage, cache, download history, ",
-                    "recently closed tabs and recovery backups?\n\n",
+                    "recently closed tabs, bookmark undo history and recovery backups?\n\n",
                     "This signs you out of websites. Bookmarks and open tabs remain."
                 ),
-            )
-        {
-            return Ok(());
+            ) {
+                return Ok(());
+            }
+            self.bookmark_undo.clear();
         }
         if let Tool::SetAutofill(preference, false) = tool {
             if self.live.is_empty() {

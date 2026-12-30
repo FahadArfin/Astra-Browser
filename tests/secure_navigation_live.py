@@ -32,7 +32,7 @@ from wizard import BM_CLICK, BM_GETCHECK, WM_CHAR
 HOST = "secure-navigation.test"
 PAGE_TITLE = "Astra secure navigation control"
 CERTIFICATE_TITLE = "Most recent blocked certificate request"
-FAILED_CUE = "Page failed to load. Connection details may be unavailable."
+FAILED_CUE = "Page failed to load. Open Site information for details."
 UPGRADE_REQUEST = "/upgrade?marker=local"
 UPGRADE_ADDRESS = UPGRADE_REQUEST + "#retained"
 HTTPS_ONLY_CONTROL = 607

@@ -30,6 +30,7 @@ RECOVERY_QUESTION, RECOVERY_SUMMARY = 102, 103
 TDM_CLICK_BUTTON, START_FRESH = 0x0466, 101
 WM_CLOSE, IDNO = 0x0010, 7
 WM_COMMAND, IDOK = 0x0111, 1
+LB_SETCURSEL = 0x0186
 WAIT_TIMEOUT, CRASH_EXIT_CODE = 258, 125
 PAGES = (1, 2)
 WINDOW, TAB, GROUP = 3, 4, 5
@@ -117,7 +118,13 @@ def organize_tabs(job, frame):
     require(job.post_owned(root, WM_CHAR, ord("t"), 1), "Could not open Tabs and workspaces")
     submenu = wait(job, "the Tabs and workspaces menu",
                    lambda: owned_window(job, "#32768", exclude=root))
-    require(job.post_owned(submenu, WM_CHAR, ord("o"), 1), "Could not invoke Organize tabs")
+    require(job.post_owned(submenu, WM_CHAR, ord("o"), 1), "Could not invoke Organize tabs by site")
+    suggestions = wait(job, "site group suggestions", lambda: dialog(job, "Suggested tab groups"))
+    results = job.api.find_child(suggestions, None, "ListBox", None)
+    require(results and send(job, results, LB_SETCURSEL) == 0, "Could not select the suggested site")
+    require(job.post_owned(suggestions, WM_COMMAND, IDOK), "Could not review the suggested group")
+    review = wait(job, "the site group review", lambda: dialog(job, "Create tab group?"))
+    require(job.post_owned(review, WM_COMMAND, IDOK), "Could not create the suggested group")
 
 
 def read_session(database):

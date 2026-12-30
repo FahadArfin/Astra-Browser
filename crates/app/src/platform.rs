@@ -1,4 +1,6 @@
+use std::ffi::{OsStr, OsString};
 use std::mem::{size_of, size_of_val};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::ptr::{copy_nonoverlapping, null};
 use std::slice;
 
@@ -12,6 +14,31 @@ use windows_sys::Win32::System::Memory::{
 use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+pub(crate) fn quote_windows_argument(argument: &OsStr) -> OsString {
+    const QUOTE: u16 = b'"' as u16;
+    const SLASH: u16 = b'\\' as u16;
+    let mut result = vec![QUOTE];
+    let mut slashes = 0;
+    for unit in argument.encode_wide() {
+        if unit == SLASH {
+            slashes += 1;
+            continue;
+        }
+        // Escape embedded quotes and the backslashes bordering them.
+        let repeats = if unit == QUOTE {
+            slashes * 2 + 1
+        } else {
+            slashes
+        };
+        result.extend(std::iter::repeat_n(SLASH, repeats));
+        result.push(unit);
+        slashes = 0;
+    }
+    result.extend(std::iter::repeat_n(SLASH, slashes * 2));
+    result.push(QUOTE);
+    OsString::from_wide(&result)
+}
 
 struct Clipboard;
 
@@ -31,10 +58,18 @@ impl Drop for Clipboard {
 }
 
 pub fn copy(hwnd: HWND, value: &str) -> bool {
-    if hwnd.is_null() || value.contains('\0') {
+    copy_os(hwnd, OsStr::new(value))
+}
+
+pub fn copy_os(hwnd: HWND, value: &OsStr) -> bool {
+    if hwnd.is_null() {
         return false;
     }
-    let text: Vec<u16> = value.encode_utf16().chain([0]).collect();
+    let mut text: Vec<u16> = value.encode_wide().collect();
+    if text.contains(&0) {
+        return false;
+    }
+    text.push(0);
     // Prepare the block before replacing the existing clipboard contents.
     unsafe {
         let memory = GlobalAlloc(GMEM_MOVEABLE, size_of_val(text.as_slice()));

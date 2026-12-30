@@ -1,6 +1,6 @@
 use super::Engine;
 use model::{navigation, player};
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::Ipv4Addr;
 use url::{Host, Url};
 
 pub(super) fn approved_url(engine: Engine, raw: &str) -> Option<String> {
@@ -53,7 +53,7 @@ fn direct_media_url(url: &Url) -> Option<String> {
 fn mse_host(url: &Url, raw: &str) -> bool {
     let https = url.scheme() == "https";
     match url.host() {
-        Some(Host::Domain(domain)) => https && public_domain(domain),
+        Some(host @ Host::Domain(_)) => https && navigation::is_public_host(host),
         Some(Host::Ipv4(ip)) => {
             // WHATWG accepts abbreviated, octal and hexadecimal IPv4 addresses.
             // Require the conventional dotted decimal spelling at the launch boundary.
@@ -63,76 +63,18 @@ fn mse_host(url: &Url, raw: &str) -> bool {
                 .and_then(|host| host.parse::<Ipv4Addr>().ok());
             literal == Some(ip)
                 && if https {
-                    public_ipv4(ip)
+                    navigation::is_public_host(Host::Ipv4(ip))
                 } else {
                     ip.is_loopback()
                 }
         }
         Some(Host::Ipv6(ip)) => {
             if https {
-                public_ipv6(ip)
+                navigation::is_public_host(Host::Ipv6(ip))
             } else {
                 ip.is_loopback()
             }
         }
         None => false,
     }
-}
-
-fn public_domain(domain: &str) -> bool {
-    let domain = domain.strip_suffix('.').unwrap_or(domain);
-    let Some((_, suffix)) = domain.rsplit_once('.') else {
-        return false;
-    };
-    domain != player::HOST
-        && domain.len() <= 253
-        && !matches!(
-            suffix,
-            "arpa"
-                | "corp"
-                | "example"
-                | "home"
-                | "internal"
-                | "invalid"
-                | "lan"
-                | "local"
-                | "localdomain"
-                | "localhost"
-                | "onion"
-                | "test"
-        )
-        && domain.split('.').all(|label| {
-            !label.is_empty()
-                && label.len() <= 63
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-        })
-}
-
-fn public_ipv4(ip: Ipv4Addr) -> bool {
-    // Exclude private, local, reserved, multicast and documentation ranges.
-    !matches!(
-        ip.octets(),
-        [0 | 10 | 127 | 224..=255, ..]
-            | [100, 64..=127, ..]
-            | [169, 254, ..]
-            | [172, 16..=31, ..]
-            | [192, 168, ..]
-            | [192, 0, 0 | 2, _]
-            | [192, 88, 99, _]
-            | [198, 18 | 19, ..]
-            | [198, 51, 100, _]
-            | [203, 0, 113, _]
-    )
-}
-
-fn public_ipv6(ip: Ipv6Addr) -> bool {
-    matches!(ip.segments(), [0x2000..=0x3fff, ..])
-        && !matches!(
-            ip.segments(),
-            [0x2001, 0..=0x01ff | 0x0db8, ..] | [0x2002, ..] | [0x3fff, 0..=0x0fff, ..]
-        )
 }

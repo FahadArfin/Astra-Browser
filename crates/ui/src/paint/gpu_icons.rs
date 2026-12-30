@@ -96,18 +96,14 @@ impl Icons {
     pub(super) unsafe fn favicon(
         &mut self,
         ctx: &ID2D1DeviceContext,
-        id: u64,
+        icon: &Arc<Icon>,
         bounds: RECT,
         side: i32,
-        _background: u32,
     ) -> bool {
-        let Some(icon) = icons::get(id) else {
-            return false;
-        };
         let Some(destination) = icon.destination(bounds, side) else {
             return false;
         };
-        let source = FaviconSource(Arc::downgrade(&icon));
+        let source = FaviconSource(Arc::downgrade(icon));
         let (width, height, pixels) = icon.bgra();
         let pitch = width * 4;
         let Some(bitmap) = self.favicons.get_or_upload(source, pitch * height, || {

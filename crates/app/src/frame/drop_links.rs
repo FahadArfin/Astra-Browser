@@ -1,4 +1,6 @@
-//! Route one dropped HTTPS link to the native tab strip or bookmark controls.
+//! Route native payloads dropped on the tab strip or bookmark controls.
+mod image_url;
+
 use super::{host, in_tab_strip, queue, wide, Action, Host, Msg};
 use std::{
     cell::{Cell, RefCell},
@@ -40,7 +42,7 @@ pub(super) const CONFIRM: u32 = WM_APP + 73;
 const MAX_UNITS: usize = 4096;
 
 thread_local! {
-    static PENDING: RefCell<Option<(HWND, Destination, Url)>> = const { RefCell::new(None) };
+    static PENDING: RefCell<Option<(HWND, PendingDrop)>> = const { RefCell::new(None) };
     static CONFIRMING: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -48,6 +50,24 @@ thread_local! {
 enum Destination {
     TabStrip,
     Bookmark,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PendingDrop {
+    Link(Destination, Url),
+    Search(String),
+}
+
+#[derive(Clone, Copy, Default)]
+struct OfferedFormats {
+    link_or_text: Option<u16>,
+    html: bool,
+}
+
+impl OfferedFormats {
+    fn supports(self, destination: Destination) -> bool {
+        self.link_or_text.is_some() || (self.html && destination == Destination::TabStrip)
+    }
 }
 
 pub(super) struct Registration {
@@ -62,7 +82,8 @@ impl Registration {
             hwnd,
             format: RegisterClipboardFormatW(w!("UniformResourceLocatorW")) as u16,
             ansi_format: RegisterClipboardFormatW(w!("UniformResourceLocator")) as u16,
-            offered: Cell::new(false),
+            html_format: RegisterClipboardFormatW(w!("HTML Format")) as u16,
+            offered: Cell::new(OfferedFormats::default()),
         }
         .into();
         RegisterDragDrop(OleHwnd(hwnd), &target).ok()?;
@@ -83,16 +104,11 @@ impl Drop for Registration {
     }
 }
 
-fn take(hwnd: HWND) -> Option<(Destination, Url)> {
+fn take(hwnd: HWND) -> Option<PendingDrop> {
     PENDING.with(|pending| {
         let mut pending = pending.borrow_mut();
-        if pending
-            .as_ref()
-            .is_some_and(|(target, _, _)| *target == hwnd)
-        {
-            return pending
-                .take()
-                .map(|(_, destination, url)| (destination, url));
+        if pending.as_ref().is_some_and(|(target, _)| *target == hwnd) {
+            return pending.take().map(|(_, payload)| payload);
         }
         None
     })
@@ -103,15 +119,23 @@ fn discard(hwnd: HWND) {
 }
 
 pub(super) unsafe fn confirm(hwnd: HWND, state: &Rc<Host>, wid: u64) {
-    let Some((destination, url)) = take(hwnd) else {
-        return;
-    };
-    if destination == Destination::Bookmark {
-        if !state.private && host(hwnd).is_some_and(|current| Rc::ptr_eq(&current, state)) {
-            queue(Msg::BookmarkDroppedLink(wid, url.into()));
+    let same_frame = || host(hwnd).is_some_and(|current| Rc::ptr_eq(&current, state));
+    let url = match take(hwnd) {
+        Some(PendingDrop::Link(Destination::TabStrip, url)) => url,
+        Some(PendingDrop::Link(Destination::Bookmark, url)) => {
+            if !state.private && same_frame() {
+                queue(Msg::BookmarkDroppedLink(wid, url.into()));
+            }
+            return;
         }
-        return;
-    }
+        Some(PendingDrop::Search(text)) => {
+            if same_frame() {
+                queue(Msg::SearchDroppedText(wid, text));
+            }
+            return;
+        }
+        None => return,
+    };
     CONFIRMING.with(|active| active.set(true));
     let origin = url.origin().ascii_serialization();
     let prompt = wide(&format!("Open this dropped link in a new tab?\n\n{origin}"));
@@ -122,7 +146,7 @@ pub(super) unsafe fn confirm(hwnd: HWND, state: &Rc<Host>, wid: u64) {
         MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
     ) == IDYES;
     CONFIRMING.with(|active| active.set(false));
-    if accepted && host(hwnd).is_some_and(|current| Rc::ptr_eq(&current, state)) {
+    if accepted && same_frame() {
         queue(Msg::DroppedLink(wid, url.to_string()));
     }
 }
@@ -132,7 +156,8 @@ struct LinkTarget {
     hwnd: HWND,
     format: u16,
     ansi_format: u16,
-    offered: Cell<bool>,
+    html_format: u16,
+    offered: Cell<OfferedFormats>,
 }
 
 impl LinkTarget {
@@ -146,27 +171,70 @@ impl LinkTarget {
         }
     }
 
-    unsafe fn offered_format(&self, data: &IDataObject) -> Option<FORMATETC> {
+    unsafe fn offered_formats(&self, data: &IDataObject) -> OfferedFormats {
         if data.QueryGetData(&self.format(CF_HDROP)) == S_OK {
-            return None;
+            return OfferedFormats::default();
         }
-        [self.format, self.ansi_format, CF_UNICODETEXT]
+        let link_or_text = [self.format, self.ansi_format, CF_UNICODETEXT]
             .into_iter()
-            .filter(|&format| format != 0)
-            .map(|format| self.format(format))
-            .find(|format| data.QueryGetData(format) == S_OK)
+            .find(|&format| format != 0 && data.QueryGetData(&self.format(format)) == S_OK);
+        let html =
+            self.html_format != 0 && data.QueryGetData(&self.format(self.html_format)) == S_OK;
+        OfferedFormats { link_or_text, html }
     }
 
-    unsafe fn data_url(&self, data: &IDataObject) -> Option<Url> {
-        let format = self.offered_format(data)?;
-        let mut medium = data.GetData(&format).ok()?;
-        let url = if medium.tymed == TYMED_HGLOBAL.0 as u32 {
-            read_url(medium.u.hGlobal.0, format.cfFormat == self.ansi_format)
+    unsafe fn read_data(
+        &self,
+        data: &IDataObject,
+        format: u16,
+        read: impl FnOnce(HGLOBAL) -> Option<String>,
+    ) -> Option<String> {
+        let mut medium = data.GetData(&self.format(format)).ok()?;
+        let result = if medium.tymed == TYMED_HGLOBAL.0 as u32 {
+            read(medium.u.hGlobal.0)
         } else {
             None
         };
         ReleaseStgMedium(&mut medium);
-        url
+        result
+    }
+
+    unsafe fn data_payload(
+        &self,
+        data: &IDataObject,
+        destination: Destination,
+    ) -> Option<PendingDrop> {
+        let offered = self.offered_formats(data);
+        let image_src = (destination == Destination::TabStrip && offered.html)
+            .then(|| {
+                self.read_data(data, self.html_format, |handle| {
+                    image_url::read_image_src(handle)
+                })
+            })
+            .flatten();
+        if let Some(src) = image_src {
+            return https_url(&src)
+                .filter(|url| url.host().is_some_and(model::navigation::is_public_host))
+                .map(|url| PendingDrop::Link(destination, url));
+        }
+
+        let format = offered.link_or_text?;
+        let text = self.read_data(data, format, |handle| {
+            read_text(handle, format == self.ansi_format)
+        })?;
+        if let Some(url) = https_url(&text) {
+            if destination == Destination::Bookmark
+                && model::navigation::storable_url(url.as_str()).is_none()
+            {
+                return None;
+            }
+            return Some(PendingDrop::Link(destination, url));
+        }
+
+        if destination == Destination::TabStrip && format == CF_UNICODETEXT {
+            return search_text(&text).map(|text| PendingDrop::Search(text.to_owned()));
+        }
+        None
     }
 
     unsafe fn effect(
@@ -226,7 +294,9 @@ impl IDropTarget_Impl for LinkTarget_Impl {
     ) -> windows::core::Result<()> {
         self.offered.set(
             data.as_ref()
-                .is_some_and(|data| unsafe { self.offered_format(data).is_some() }),
+                .map_or_else(OfferedFormats::default, |data| unsafe {
+                    self.offered_formats(data)
+                }),
         );
         self.DragOver(MODIFIERKEYS_FLAGS(0), point, effect)
     }
@@ -239,8 +309,11 @@ impl IDropTarget_Impl for LinkTarget_Impl {
     ) -> windows::core::Result<()> {
         // OLE supplies a writable in/out effect for the duration of this call.
         if let Some(effect) = unsafe { effect.as_mut() } {
-            *effect = if self.offered.get() {
-                unsafe { self.effect(point, *effect) }.map_or(DROPEFFECT_NONE, |(_, effect)| effect)
+            let offered = self.offered.get();
+            *effect = if offered.supports(Destination::TabStrip) {
+                unsafe { self.effect(point, *effect) }
+                    .filter(|(destination, _)| offered.supports(*destination))
+                    .map_or(DROPEFFECT_NONE, |(_, effect)| effect)
             } else {
                 DROPEFFECT_NONE
             };
@@ -249,7 +322,7 @@ impl IDropTarget_Impl for LinkTarget_Impl {
     }
 
     fn DragLeave(&self) -> windows::core::Result<()> {
-        self.offered.set(false);
+        self.offered.set(OfferedFormats::default());
         Ok(())
     }
 
@@ -260,7 +333,7 @@ impl IDropTarget_Impl for LinkTarget_Impl {
         point: &POINTL,
         effect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
-        self.offered.set(false);
+        self.offered.set(OfferedFormats::default());
         let Some(effect) = (unsafe { effect.as_mut() }) else {
             return Ok(());
         };
@@ -271,16 +344,13 @@ impl IDropTarget_Impl for LinkTarget_Impl {
         let Some(data) = data.as_ref() else {
             return Ok(());
         };
-        let Some(url) = (unsafe { self.data_url(data) }) else {
+        let Some(payload) = (unsafe { self.data_payload(data, destination) }) else {
             return Ok(());
         };
-        if unsafe { self.effect(point, allowed) } != Some((destination, operation))
-            || (destination == Destination::Bookmark
-                && model::navigation::storable_url(url.as_str()).is_none())
-        {
+        if unsafe { self.effect(point, allowed) } != Some((destination, operation)) {
             return Ok(());
         }
-        PENDING.with(|pending| *pending.borrow_mut() = Some((self.hwnd, destination, url)));
+        PENDING.with(|pending| *pending.borrow_mut() = Some((self.hwnd, payload)));
         if unsafe { PostMessageW(self.hwnd, CONFIRM, 0, 0) } != 0 {
             *effect = operation;
         } else {
@@ -290,7 +360,7 @@ impl IDropTarget_Impl for LinkTarget_Impl {
     }
 }
 
-unsafe fn read_url(handle: HGLOBAL, ansi: bool) -> Option<Url> {
+unsafe fn read_text(handle: HGLOBAL, ansi: bool) -> Option<String> {
     let size = GlobalSize(handle);
     let valid_size = if ansi {
         (1..=MAX_UNITS + 1).contains(&size)
@@ -317,8 +387,11 @@ unsafe fn read_url(handle: HGLOBAL, ansi: bool) -> Option<Url> {
         None
     };
     GlobalUnlock(handle);
-    let string = string?;
-    let text = string.trim();
+    string
+}
+
+fn https_url(text: &str) -> Option<Url> {
+    let text = text.trim();
     if !text.get(..8).is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
         || text.chars().any(|ch| ch.is_control() || ch.is_whitespace() || ch == '\\'
             || matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
@@ -331,6 +404,21 @@ unsafe fn read_url(handle: HGLOBAL, ansi: bool) -> Option<Url> {
         && url.password().is_none()
         && url.as_str().len() <= MAX_UNITS * 2)
         .then_some(url)
+}
+
+fn search_text(text: &str) -> Option<&str> {
+    let text = text.trim();
+    let address_or_path = text.starts_with("\\\\")
+        || text.split_once(':').is_some_and(|(scheme, rest)| {
+            let scheme = scheme.to_ascii_lowercase();
+            matches!(scheme.as_str(), "http" | "https" | "file")
+                || (!rest.starts_with(char::is_whitespace)
+                    && matches!(scheme.as_str(), "javascript" | "data" | "blob"))
+                || (rest.starts_with("//") && !scheme.contains(char::is_whitespace))
+                || (scheme.len() == 1 && rest.starts_with(['/', '\\']))
+        });
+    (!text.is_empty() && !address_or_path && !model::navigation::credentials::sensitive_title(text))
+        .then_some(text)
 }
 
 fn decode_ansi(bytes: &[u8]) -> Option<String> {
@@ -396,7 +484,7 @@ mod tests {
         // or reading or writing the clipboard.
         unsafe {
             let handle = allocate_payload(units);
-            let result = read_url(handle, ansi);
+            let result = read_text(handle, ansi).and_then(|text| https_url(&text));
             assert!(GlobalFree(handle).is_null(), "GlobalFree failed");
             result
         }
@@ -413,6 +501,7 @@ mod tests {
     // Private fixture formats cannot collide with registered shell formats.
     const WIDE_URL: u16 = 0x0200;
     const ANSI_URL: u16 = 0x0201;
+    const HTML_IMAGE: u16 = 0x0202;
 
     #[implement(IDataObject)]
     struct DropFixture {
@@ -433,6 +522,16 @@ mod tests {
             let handle = if format.cfFormat == ANSI_URL {
                 let bytes: Vec<_> = text.bytes().chain([0]).collect();
                 allocate_payload(&bytes)
+            } else if format.cfFormat == HTML_IMAGE {
+                let prefix = "<html><!--StartFragment-->";
+                let header =
+                    "Version:0.9\r\nStartFragment:0000000000\r\nEndFragment:0000000000\r\n";
+                let start = header.len() + prefix.len();
+                let end = start + text.len();
+                let html = format!(
+                    "Version:0.9\r\nStartFragment:{start:010}\r\nEndFragment:{end:010}\r\n{prefix}{text}<!--EndFragment--></html>\0"
+                );
+                allocate_payload(html.as_bytes())
             } else {
                 allocate_payload(&utf16(text))
             };
@@ -498,7 +597,10 @@ mod tests {
         }
     }
 
-    fn drop_fixture(formats: Vec<(u16, Option<&'static str>)>) -> (Option<Url>, Vec<u16>) {
+    fn drop_fixture(
+        formats: Vec<(u16, Option<&'static str>)>,
+        destination: Destination,
+    ) -> (Option<PendingDrop>, Vec<u16>) {
         let requests = Rc::new(RefCell::new(Vec::new()));
         let data: IDataObject = DropFixture {
             formats,
@@ -509,12 +611,20 @@ mod tests {
             hwnd: ptr::null_mut(),
             format: WIDE_URL,
             ansi_format: ANSI_URL,
-            offered: Cell::new(false),
+            html_format: HTML_IMAGE,
+            offered: Cell::new(OfferedFormats::default()),
         };
-        let url = unsafe { target.data_url(&data) };
+        let payload = unsafe { target.data_payload(&data, destination) };
         drop(data);
         let requested = requests.take();
-        (url, requested)
+        (payload, requested)
+    }
+
+    fn tab_link(url: &str) -> Option<PendingDrop> {
+        Some(PendingDrop::Link(
+            Destination::TabStrip,
+            Url::parse(url).unwrap(),
+        ))
     }
 
     #[test]
@@ -522,31 +632,40 @@ mod tests {
         let native = "https://preferred.example/path";
         let ansi = "https://ansi.example/path";
         let text = "https://fallback.example/path";
-        let (url, requests) = drop_fixture(vec![
-            (CF_UNICODETEXT, Some(text)),
-            (ANSI_URL, Some(ansi)),
-            (WIDE_URL, Some(native)),
-        ]);
-        assert_eq!(url.unwrap().as_str(), native);
+        let (payload, requests) = drop_fixture(
+            vec![
+                (CF_UNICODETEXT, Some(text)),
+                (ANSI_URL, Some(ansi)),
+                (WIDE_URL, Some(native)),
+            ],
+            Destination::TabStrip,
+        );
+        assert_eq!(payload, tab_link(native));
         assert_eq!(requests, [WIDE_URL]);
-        let (url, requests) =
-            drop_fixture(vec![(CF_UNICODETEXT, Some(text)), (ANSI_URL, Some(ansi))]);
-        assert_eq!(url.unwrap().as_str(), ansi);
+        let (payload, requests) = drop_fixture(
+            vec![(CF_UNICODETEXT, Some(text)), (ANSI_URL, Some(ansi))],
+            Destination::TabStrip,
+        );
+        assert_eq!(payload, tab_link(ansi));
         assert_eq!(requests, [ANSI_URL]);
-        let (url, requests) = drop_fixture(vec![(CF_UNICODETEXT, Some(text))]);
-        assert_eq!(url.unwrap().as_str(), text);
+        let (payload, requests) =
+            drop_fixture(vec![(CF_UNICODETEXT, Some(text))], Destination::TabStrip);
+        assert_eq!(payload, tab_link(text));
         assert_eq!(requests, [CF_UNICODETEXT]);
     }
 
     #[test]
     fn ole_link_drop_rejects_file_offer_before_requesting_any_payload() {
-        let (url, requests) = drop_fixture(vec![
-            (WIDE_URL, Some("https://preferred.example/path")),
-            (ANSI_URL, Some("https://ansi.example/path")),
-            (CF_UNICODETEXT, Some("https://fallback.example/path")),
-            (CF_HDROP, None),
-        ]);
-        assert!(url.is_none());
+        let (payload, requests) = drop_fixture(
+            vec![
+                (WIDE_URL, Some("https://preferred.example/path")),
+                (ANSI_URL, Some("https://ansi.example/path")),
+                (CF_UNICODETEXT, Some("searchable words")),
+                (CF_HDROP, None),
+            ],
+            Destination::TabStrip,
+        );
+        assert!(payload.is_none());
         assert!(requests.is_empty());
     }
 
@@ -554,14 +673,86 @@ mod tests {
     fn ole_link_drop_rejects_unreadable_or_invalid_preferred_payload() {
         for format in [WIDE_URL, ANSI_URL] {
             for invalid in [None, Some("file:///C:/fake.txt")] {
-                let (url, requests) = drop_fixture(vec![
-                    (format, invalid),
-                    (CF_UNICODETEXT, Some("https://fallback.example/path")),
-                ]);
-                assert!(url.is_none());
+                let (payload, requests) = drop_fixture(
+                    vec![
+                        (format, invalid),
+                        (CF_UNICODETEXT, Some("searchable words")),
+                    ],
+                    Destination::TabStrip,
+                );
+                assert!(payload.is_none());
                 assert_eq!(requests, [format]);
             }
         }
+    }
+
+    #[test]
+    fn ole_text_drop_searches_selected_text_only_on_the_tab_strip() {
+        let text = "  Data: café & tea\r\nsecond line  ";
+        let formats = vec![(CF_UNICODETEXT, Some(text))];
+        let (payload, requests) = drop_fixture(formats.clone(), Destination::TabStrip);
+        assert_eq!(payload, Some(PendingDrop::Search(text.trim().into())));
+        assert_eq!(requests, [CF_UNICODETEXT]);
+        assert!(drop_fixture(formats, Destination::Bookmark).0.is_none());
+
+        for text in [
+            " \r\n ",
+            "file:///C:/drop.txt",
+            "C:\\local.txt",
+            "http://example.test/",
+            "access_token=fixture",
+        ] {
+            assert!(
+                drop_fixture(vec![(CF_UNICODETEXT, Some(text))], Destination::TabStrip)
+                    .0
+                    .is_none(),
+                "accepted {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ole_image_drop_prefers_the_public_image_on_the_tab_strip() {
+        let anchor = "https://example.org/article";
+        let source = "https://example.org/image.png?x=1&y=2";
+        let image = r#"<img src="https://example.org/image.png?x=1&amp;y=2">"#;
+        let formats = vec![(WIDE_URL, Some(anchor)), (HTML_IMAGE, Some(image))];
+        let (payload, requests) = drop_fixture(formats.clone(), Destination::TabStrip);
+        assert_eq!(payload, tab_link(source));
+        assert_eq!(requests, [HTML_IMAGE]);
+
+        let (payload, requests) = drop_fixture(formats, Destination::Bookmark);
+        assert_eq!(
+            payload,
+            Some(PendingDrop::Link(
+                Destination::Bookmark,
+                Url::parse(anchor).unwrap()
+            ))
+        );
+        assert_eq!(requests, [WIDE_URL]);
+
+        for image in [
+            r#"<img src="https://127.0.0.1/image.png">"#,
+            r#"<img src="file:///C:/image.png">"#,
+        ] {
+            let (payload, requests) = drop_fixture(
+                vec![(WIDE_URL, Some(anchor)), (HTML_IMAGE, Some(image))],
+                Destination::TabStrip,
+            );
+            assert!(payload.is_none());
+            assert_eq!(requests, [HTML_IMAGE]);
+        }
+
+        let (payload, requests) = drop_fixture(
+            vec![
+                (WIDE_URL, Some(anchor)),
+                (HTML_IMAGE, Some(image)),
+                (CF_HDROP, None),
+            ],
+            Destination::TabStrip,
+        );
+        assert!(payload.is_none());
+        assert!(requests.is_empty());
     }
 
     #[test]

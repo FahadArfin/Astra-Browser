@@ -15,6 +15,7 @@ use std::{
         Arc,
     },
     thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 use tools::Tools;
 use ui::dialog;
@@ -148,26 +149,33 @@ impl Drop for Host {
     }
 }
 
+pub(super) enum Command {
+    Text(&'static str),
+    TabVolume(i8),
+}
+
 pub(super) struct Control {
     pub hwnd: usize,
     pub muted: bool,
     pub fullscreen: Arc<AtomicBool>,
-    pub commands: mpsc::Receiver<&'static str>,
+    pub playing: Arc<AtomicBool>,
+    pub audio: Arc<AtomicBool>,
+    pub commands: mpsc::Receiver<Command>,
 }
+
+const AUTO_START_WAIT: Duration = Duration::from_secs(20);
+const PENDING_HANDOFF_WAIT: Duration = Duration::from_secs(24);
 
 // Bound retries per tab and canonical video. A manual return to the web
 // must survive the site's playlist and tracking-parameter rewrites.
 pub(super) struct Attempt {
     source: Source,
-    pub(super) retry_at: Option<std::time::Instant>,
+    retry_at: Option<Instant>,
 }
 
 impl Attempt {
-    fn manual_return(auto_native: bool, url: &str) -> Option<Self> {
-        if !auto_native {
-            return None;
-        }
-        Source::parse(url).map(Self::stay_on_web)
+    pub(super) fn matches_url(&self, url: &str) -> bool {
+        self.source.matches_url(url)
     }
 
     fn stay_on_web(source: Source) -> Self {
@@ -177,13 +185,13 @@ impl Attempt {
         }
     }
 
-    fn next(previous: Option<&Self>, source: Source, now: std::time::Instant) -> Option<Self> {
+    fn next(previous: Option<&Self>, source: Source, now: Instant) -> Option<Self> {
         if let Some(attempt) = previous.filter(|a| a.source == source) {
             return (now >= attempt.retry_at?).then(|| Self::stay_on_web(source));
         }
         Some(Self {
             source,
-            retry_at: Some(now + std::time::Duration::from_secs(5)),
+            retry_at: Some(now + Duration::from_secs(5)),
         })
     }
 }
@@ -196,7 +204,9 @@ pub(super) struct Session {
     pub(super) started: std::time::Instant,
     host: Host,
     fullscreen: Arc<AtomicBool>,
-    commands: mpsc::SyncSender<&'static str>,
+    playing: Arc<AtomicBool>,
+    audio: Arc<AtomicBool>,
+    commands: mpsc::SyncSender<Command>,
     muted: bool,
     source: Source,
     cancel: Arc<AtomicBool>,
@@ -209,7 +219,13 @@ impl Session {
     }
 
     fn send(&self, command: &'static str) {
-        let _ = self.commands.try_send(command);
+        let _ = self.commands.try_send(Command::Text(command));
+    }
+
+    pub(super) fn adjust_tab_volume(&self, percent: i8) {
+        if !self.muted && self.audio.load(Ordering::Relaxed) {
+            let _ = self.commands.try_send(Command::TabVolume(percent));
+        }
     }
 
     pub(super) fn present(&mut self, owner: u64, parent: HWND, rect: Option<RECT>, muted: bool) {
@@ -404,24 +420,35 @@ impl App {
 
     // An explicit return stays on the site for this video.
     fn go_website(&mut self, wid: u64, id: u64, url: &str) -> Result<(), String> {
-        if let Some(attempt) = Attempt::manual_return(self.state.settings.auto_native_player, url) {
-            self.native_attempts.insert(id, attempt);
+        if let Some(source) = Source::parse(url) {
+            self.native_attempts
+                .insert(id, Attempt::stay_on_web(source));
         }
-        self.go_inner(wid, url)
+        self.go(wid, url)
+    }
+
+    pub(super) fn stop_native_retry(&mut self, id: u64, url: &str) {
+        if let Some(attempt) = self
+            .native_attempts
+            .get_mut(&id)
+            .filter(|attempt| attempt.matches_url(url))
+        {
+            attempt.retry_at = None;
+        }
     }
 
     pub(super) fn auto_native(&mut self, live_page: bool) {
-        if !self.state.settings.auto_native_player || self.profile.private || self.closing.is_some()
-        {
-            return;
-        }
         if !live_page {
             self.native_attempts.retain(|id, attempt| {
                 self.state
                     .session
                     .tab(*id)
-                    .is_some_and(|t| Source::parse(&t.url).as_ref() == Some(&attempt.source))
+                    .is_some_and(|t| attempt.matches_url(&t.url))
             });
+        }
+        if !self.state.settings.auto_native_player || self.profile.private || self.closing.is_some()
+        {
+            return;
         }
         for index in 0..self.state.session.windows.len() {
             let w = &self.state.session.windows[index];
@@ -448,11 +475,9 @@ impl App {
             if !self.state.settings.auto_native_player_for(&t.url) {
                 continue;
             }
-            let Some(attempt) = Attempt::next(
-                self.native_attempts.get(&id),
-                source,
-                std::time::Instant::now(),
-            ) else {
+            let Some(attempt) =
+                Attempt::next(self.native_attempts.get(&id), source, Instant::now())
+            else {
                 continue;
             };
             if self
@@ -474,9 +499,15 @@ impl App {
             }
             let source = attempt.source.clone();
             self.native_attempts.insert(id, attempt);
-            if live_page {
-                let _ = self.handoff_video(wid, id, Some(source), true);
-            } else if self.start_native(wid, source, None, true).is_ok() {
+            let result = if live_page {
+                self.handoff_video(wid, id, Some(source.clone()), true)
+            } else {
+                self.start_native(wid, source.clone(), None, true)
+            };
+            if result.is_err() {
+                self.native_attempts
+                    .insert(id, Attempt::stay_on_web(source));
+            } else if !live_page {
                 self.eager.retain(|tab| *tab != id);
             }
         }
@@ -575,8 +606,12 @@ impl App {
         let host = Host::new(self.frames[&owner].hwnd)?;
         let (commands, receiver) = mpsc::sync_channel(16);
         let fullscreen = Arc::new(AtomicBool::new(false));
+        let playing = Arc::new(AtomicBool::new(false));
+        let audio = Arc::new(AtomicBool::new(false));
         let control = Control {
             fullscreen: fullscreen.clone(),
+            playing: playing.clone(),
+            audio: audio.clone(),
             hwnd: host.0 as usize,
             muted: pending || muted,
             commands: receiver,
@@ -609,12 +644,12 @@ impl App {
             let t = self.state.session.tab_mut(tab).unwrap();
             if !automatic {
                 t.url = page.clone();
+                t.title = match source {
+                    Source::Youtube(_) => "YouTube · Native player",
+                    Source::Twitch(_) => "Twitch · Native player",
+                }
+                .into();
             }
-            t.title = match source {
-                Source::Youtube(_) => "YouTube · Native player",
-                Source::Twitch(_) => "Twitch · Native player",
-            }
-            .into();
             t.loading = false;
             t.failed = false;
             self.dirty = true;
@@ -625,6 +660,8 @@ impl App {
             automatic,
             host,
             fullscreen,
+            playing,
+            audio,
             commands,
             started: std::time::Instant::now(),
             muted: pending || muted,
@@ -642,8 +679,39 @@ impl App {
 
     pub(super) fn poll_native(&mut self) {
         let mut changed = false;
+        let mut audio_changed = false;
         self.native_players.retain_mut(|p| {
-            if p.pending && p.started.elapsed().as_secs() >= 24 {
+            let finished = p.worker.as_ref().is_some_and(JoinHandle::is_finished);
+            let elapsed = p.started.elapsed();
+            let pending_timed_out = p.pending && elapsed >= PENDING_HANDOFF_WAIT;
+            if p.automatic {
+                let Some(tab) = self
+                    .state
+                    .session
+                    .tab_mut(p.tab)
+                    .filter(|t| p.source.matches_url(&t.url))
+                else {
+                    return false;
+                };
+                let starting = !p.playing.load(Ordering::Relaxed);
+                let canceled = (p.pending || starting)
+                    && !self.state.settings.auto_native_player_for(&tab.url);
+                let expired = pending_timed_out || (starting && elapsed >= AUTO_START_WAIT);
+                if finished || canceled || expired {
+                    if !canceled {
+                        self.native_attempts
+                            .insert(p.tab, Attempt::stay_on_web(p.source.clone()));
+                    }
+                    if !p.pending {
+                        tab.audio = false;
+                        tab.failed = false;
+                        tab.loading = false;
+                        changed = true;
+                    }
+                    return false;
+                }
+            }
+            if pending_timed_out {
                 return false;
             }
             if p.fullscreen.swap(false, Ordering::Relaxed)
@@ -656,7 +724,14 @@ impl App {
             {
                 crate::queue(crate::Msg::Act(p.owner, model::Action::Fullscreen));
             }
-            if !p.worker.as_ref().is_some_and(JoinHandle::is_finished) {
+            if !finished {
+                if !p.pending {
+                    if let Some(t) = self.state.session.tab_mut(p.tab) {
+                        let audio = p.audio.load(Ordering::Relaxed);
+                        audio_changed |= t.audio != audio;
+                        t.audio = audio;
+                    }
+                }
                 return true;
             }
             if !p.pending {
@@ -672,15 +747,6 @@ impl App {
                 let result = worker
                     .join()
                     .unwrap_or_else(|_| Err("The native player stopped unexpectedly.".into()));
-                if p.automatic && result.is_err() {
-                    if !p.pending {
-                        if let Some(t) = self.state.session.tab_mut(p.tab) {
-                            t.failed = false;
-                            t.title.clear();
-                        }
-                    }
-                    return false;
-                }
                 if let (Err(error), Some(frame), None) =
                     (result, self.frames.get(&p.owner), &self.closing)
                 {
@@ -697,6 +763,8 @@ impl App {
         });
         if changed {
             self.dirty = true;
+        }
+        if changed || audio_changed {
             let _ = self.sync();
         }
     }
@@ -708,7 +776,7 @@ mod auto_tests {
     use std::time::{Duration, Instant};
 
     #[test]
-    fn interrupted_radio_link_retries_once_and_manual_return_sticks() {
+    fn interrupted_radio_link_retries_once() {
         let video = Source::parse(
             "https://www.youtube.com/watch?v=aqz-KE-bpKQ&list=RDaqz-KE-bpKQ&start_radio=1",
         )
@@ -726,11 +794,18 @@ mod auto_tests {
             later + Duration::from_secs(60)
         )
         .is_none());
-        let manual_url = "https://www.youtube.com/watch?v=aqz-KE-bpKQ";
-        assert!(Attempt::manual_return(false, manual_url).is_none());
-        let manual = Attempt::manual_return(true, manual_url).unwrap();
-        assert!(Attempt::next(Some(&manual), canonical, later).is_none());
+    }
+
+    #[test]
+    fn falling_back_to_the_website_blocks_the_same_source_only() {
+        let url = "https://www.youtube.com/watch?v=aqz-KE-bpKQ";
+        let rewritten =
+            "https://www.youtube.com/watch?v=aqz-KE-bpKQ&list=RDaqz-KE-bpKQ&start_radio=1";
+        let fallback = Attempt::stay_on_web(Source::parse(url).unwrap());
+        let now = Instant::now() + Duration::from_secs(60);
+        assert!(fallback.matches_url(rewritten));
+        assert!(Attempt::next(Some(&fallback), Source::parse(rewritten).unwrap(), now).is_none());
         let channel = Source::parse("https://www.twitch.tv/eslcs").unwrap();
-        assert!(Attempt::next(Some(&manual), channel, now).is_some());
+        assert!(Attempt::next(Some(&fallback), channel, now).is_some());
     }
 }

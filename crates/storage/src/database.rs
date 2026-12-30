@@ -9,7 +9,9 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 mod download_sources;
+mod reading_list;
 pub use download_sources::{DownloadSource, MAX_DOWNLOAD_SOURCES};
+pub use reading_list::ReadingItem;
 
 pub(crate) type Published = Arc<Mutex<Weak<Snapshot>>>;
 
@@ -89,7 +91,7 @@ impl Database {
                 // import checkpoint. Restore into a fresh file only after the
                 // entire live database has been retained for manual recovery.
                 quarantine(directory)?;
-                let mut conn = connect(&live_path, LIVE_SCHEMA).map_err(OpenError::message)?;
+                let mut conn = connect_live(&live_path).map_err(OpenError::message)?;
                 let saved = repair(&mut conn, &backup)?;
                 restored = true;
                 (conn, Some(saved), backup)
@@ -264,11 +266,13 @@ impl Database {
 }
 
 fn read_live(path: &Path) -> Result<(Connection, Option<Arc<Snapshot>>, State), OpenError> {
-    let conn = connect(path, LIVE_SCHEMA)?;
+    let conn = connect_live(path)?;
     let mut decoder = rows::Decoder::default();
     {
         let mut statement = conn.prepare(
-            "SELECT kind, owner, position, payload FROM session_rows ORDER BY kind, owner, position",
+            "SELECT kind, owner, position, payload FROM session_rows
+             UNION ALL SELECT kind, owner, position, payload FROM session_feature_rows
+             ORDER BY kind, owner, position",
         )?;
         let mut records = statement.query([])?;
         while let Some(row) = records.next()? {
@@ -430,6 +434,22 @@ fn connect(path: &Path, initial_schema: &str) -> Result<Connection, OpenError> {
     Ok(conn)
 }
 
+fn connect_live(path: &Path) -> Result<Connection, OpenError> {
+    let conn = connect(path, LIVE_SCHEMA)?;
+    // Keep new records readable by this version while older versions keep
+    // using the original table with the same profile schema version.
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS session_feature_rows (
+            kind INTEGER NOT NULL,
+            owner INTEGER NOT NULL,
+            position INTEGER NOT NULL,
+            payload TEXT NOT NULL,
+            PRIMARY KEY (kind, owner, position)
+         ) WITHOUT ROWID;",
+    )?;
+    Ok(conn)
+}
+
 fn repair(conn: &mut Connection, state: &State) -> Result<Arc<Snapshot>, String> {
     let next = Arc::new(Snapshot::capture(state, None));
     let tx = conn.transaction().map_err(sql_message)?;
@@ -473,6 +493,26 @@ fn write_changes(
     // Serialize and write one changed row at a time. The transaction still rolls
     // back every write on error, even when a later row fails to serialize.
     next.changes(previous, |(kind, owner, position), payload| {
+        if matches!(
+            kind,
+            rows::BOOKMARK_BAR_ORDER | rows::SAVED_GROUPS | rows::SAVED_GROUP_TABS
+        ) {
+            return match payload {
+                Some(payload) => tx
+                    .prepare_cached(
+                        "INSERT INTO session_feature_rows (kind, owner, position, payload) VALUES (?1, ?2, ?3, ?4)
+                         ON CONFLICT(kind, owner, position) DO UPDATE SET payload = excluded.payload",
+                    )
+                    .and_then(|mut update| update.execute(params![kind, owner, position, payload])),
+                None => tx
+                    .prepare_cached(
+                        "DELETE FROM session_feature_rows WHERE kind = ?1 AND owner = ?2 AND position >= ?3",
+                    )
+                    .and_then(|mut delete| delete.execute(params![kind, owner, position])),
+            }
+            .map(drop)
+            .map_err(sql_message);
+        }
         match payload {
             Some(payload) => update.execute(params![kind, owner, position, payload]),
             None => delete.execute(params![kind, owner, position]),

@@ -647,6 +647,8 @@ impl super::Frame {
             start,
             grip,
             dragging: true,
+            selection: None,
+            close_bounds: None,
         }));
         if let Payload::Tab(id, _) = payload {
             self.host
@@ -708,6 +710,8 @@ impl super::Frame {
                     .unwrap_or_default(),
                 grip,
                 dragging: true,
+                selection: None,
+                close_bounds: None,
             };
             self.host.press.set(Some(press));
             self.host

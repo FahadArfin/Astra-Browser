@@ -5,6 +5,7 @@ from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes
 import hashlib
+from html import escape
 import json
 from pathlib import Path
 import shutil
@@ -27,8 +28,11 @@ from wizard import (
 
 TITLE = "Astra Reading Fixture"
 ARTICLE_HEADING = "The harbor survey"
-ARTICLE_TEXT = "Survey crews recorded two tide levels at the east pier."
-EXCLUDED = ("Navigation marker", "Hidden article marker", "Other main marker")
+ARTICLE_TEXT = "Survey crews recorded two tide levels at the east pier and tagged them <east>."
+EXCLUDED = ("Navigation marker", "Hidden article marker", "Other main marker", "Brief card")
+READER_SIZE = 102
+READER_FONT = 104
+WM_GETFONT = 0x0031
 PAGE_THEME = 118
 DEFAULT_SCREENSHOT_NAMES = {"screenshot", "screenshot.png"}
 PALETTES = {"light": ((236, 214, 99), (81, 167, 224)), "dark": ((34, 50, 70), (74, 38, 80))}
@@ -45,8 +49,9 @@ def fixture_html():
 html {{background: {stops('light')}; color: #15212b; forced-color-adjust: none}}
 @media (prefers-color-scheme: dark) {{html {{background: {stops('dark')}; color: #f7f9ff}}}}
 </style>
-<nav>{EXCLUDED[0]}</nav>
-<article><h1>{ARTICLE_HEADING}</h1><p>{ARTICLE_TEXT}</p><p hidden>{EXCLUDED[1]}</p></article>
+<nav><article><p>{(EXCLUDED[0] + ' ') * 10}</p></article></nav>
+<article><p>{EXCLUDED[3]}</p></article>
+<article><h1>{ARTICLE_HEADING}</h1><p>{escape(ARTICLE_TEXT)}</p><p hidden>{EXCLUDED[1]}</p></article>
 <main>{EXCLUDED[2]}</main>
 <script>
 const prefersDark = matchMedia('(prefers-color-scheme: dark)');
@@ -116,6 +121,18 @@ class ReadingBrowser(SettingsBrowser):
     def close_dialog(self, dialog):
         self.post(self.control(dialog, IDOK), BM_CLICK)
         self.wait("the dialog to close", lambda: not self.owns(dialog))
+
+    def select_reader_typography(self, reader, edit, control_id, initial, label):
+        combo = self.control(reader, control_id)
+        assert_equal(self.mode(combo), initial, "Initial Reader typography")
+        before = self.scalar(edit, WM_GETFONT)
+        if self.send(combo, CB_SELECTSTRING, CB_ERR, ctypes.create_unicode_buffer(label)) == CB_ERR:
+            raise SmokeFailure(f"Missing Reader typography option {label!r}")
+        assert_equal(self.mode(combo), label, "Selected Reader typography")
+        notify_combo_changed(self, reader, combo, control_id)
+        after = self.scalar(edit, WM_GETFONT)
+        if not before or not after or after == before:
+            raise SmokeFailure(f"Reader typography selection {label!r} did not change the font")
 
     def set_website_appearance(self, isolated, label):
         dialog = self.open_settings("Appearance")
@@ -276,13 +293,18 @@ def exercise(smoke, isolated, workspace, report):
     browser.page_command(frame, isolated, "e")  # Page → R&eader mode
     reader = browser.dialog("Reader")
     isolated.window_thread(browser, reader)
-    text = browser.edit_text(browser.control(reader, DETAIL_TEXT))
+    edit = browser.control(reader, DETAIL_TEXT)
+    text = browser.edit_text(edit)
     paragraphs = [line for line in text.splitlines() if line]
     assert_equal(paragraphs, [TITLE, ARTICLE_HEADING, ARTICLE_TEXT], "Reader text")
+    browser.select_reader_typography(reader, edit, READER_SIZE, "Medium", "Extra large")
+    browser.select_reader_typography(reader, edit, READER_FONT, "Serif", "Sans serif")
+    assert_equal(browser.edit_text(edit), text, "Reader text after adjusting typography")
     browser.close_dialog(reader)
     assert_equal(browser.state(frame), expected_page, "Page after closing Reader")
-    report["reader"] = {"paragraphs": paragraphs, "excluded_markers": list(EXCLUDED), "source_preserved": True}
-    print("PASS  Reader dialog extracted the visible article and preserved the source page", flush=True)
+    report["reader"] = {"paragraphs": paragraphs, "excluded_markers": list(EXCLUDED),
+                        "typography": ["Extra large", "Sans serif"], "source_preserved": True}
+    print("PASS  Reader extracted the article, adjusted its typography, and preserved the source page", flush=True)
 
     report["screenshot"] = capture_page(browser, isolated, frame, workspace, smoke.args.out, "light")
     print("PASS  Native Save screenshot produced a decoded PNG with the fixture colors", flush=True)

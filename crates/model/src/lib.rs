@@ -66,9 +66,21 @@ pub struct Window {
     pub streaming_pair: Option<[u64; 2]>,
     pub bounds: Option<[i32; 4]>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub side_panel: Option<SidePanelSection>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub closed_order: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub closed_group: Option<ClosedGroupLocation>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SidePanelSection {
+    #[default]
+    History,
+    Bookmarks,
+    Downloads,
+    ReadingList,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
@@ -83,7 +95,18 @@ pub struct Session {
     pub windows: Vec<Window>,
     pub closed: Vec<Tab>,
     pub closed_windows: Vec<Window>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub saved_groups: Vec<SavedGroup>,
     pub next_id: u64,
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct SavedGroup {
+    pub source_group: u64,
+    pub name: String,
+    pub color: String,
+    pub active: usize,
+    pub tabs: Vec<Tab>,
 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -92,6 +115,13 @@ pub struct Link {
     pub title: String,
     pub folder: String,
     pub timestamp: i64,
+}
+
+/// Stable identity of a bookmark bar item across native layout updates.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub enum BookmarkBarKey {
+    Link { folder: String, url: String },
+    Folder(String),
 }
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -109,6 +139,15 @@ pub struct ToolbarExtension {
     pub name: String,
 }
 
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum BookmarkBarMode {
+    Always,
+    #[default]
+    Hidden,
+    NewTabOnly,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Settings {
@@ -119,10 +158,12 @@ pub struct Settings {
     pub vertical: bool,
     pub collapsed: bool,
     pub compact: bool,
+    pub bookmark_bar: BookmarkBarMode,
     pub mica: bool,
     pub gpu_strip: bool,
     pub search: String,
     pub live_predictions: bool,
+    pub offer_page_translation: bool,
     pub https_only: bool,
     pub home: String,
     pub mode: String,
@@ -141,6 +182,9 @@ pub struct Settings {
     /// Exact HTTP(S) origins with compatibility mode enabled.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub compatibility_sites: BTreeSet<String>,
+    /// Exact HTTP(S) origins whose HTML fullscreen keeps the browser controls visible.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub windowed_fullscreen_sites: BTreeSet<String>,
     pub lean_streaming: bool,
     pub compact_javascript: bool,
     pub auto_float_video: bool,
@@ -149,6 +193,7 @@ pub struct Settings {
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub auto_native_player_exceptions: BTreeSet<String>,
     pub tab_previews: bool,
+    pub gaming_mode: bool,
     pub release_sleepers: bool,
     pub blocked_screen_share: BTreeSet<String>,
     pub blocked_hosts: Arc<[String]>,
@@ -225,10 +270,12 @@ impl Default for Settings {
             vertical: false,
             collapsed: false,
             compact: false,
+            bookmark_bar: BookmarkBarMode::default(),
             mica: true,
             gpu_strip: true,
             search: "Google".into(),
             live_predictions: false,
+            offer_page_translation: false,
             https_only: false,
             home: String::new(),
             mode: "Balanced".into(),
@@ -245,12 +292,14 @@ impl Default for Settings {
             tracker_exceptions: Vec::new(),
             tracker_site_exceptions: BTreeMap::new(),
             compatibility_sites: BTreeSet::new(),
+            windowed_fullscreen_sites: BTreeSet::new(),
             lean_streaming: false,
             compact_javascript: false,
             auto_float_video: false,
             auto_native_player: false,
             auto_native_player_exceptions: BTreeSet::new(),
             tab_previews: true,
+            gaming_mode: false,
             release_sleepers: false,
             blocked_screen_share: BTreeSet::new(),
             blocked_hosts: Arc::default(),
@@ -276,6 +325,8 @@ pub struct State {
     pub history: Vec<Link>,
     pub inventory: Vec<String>,
     pub bookmark_folders: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub bookmark_bar_order: Vec<BookmarkBarKey>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Action {
@@ -288,6 +339,8 @@ pub enum Action {
     FocusControls,
     FocusControlsBack,
     Translate,
+    TranslatePage,
+    TogglePageTranslationOffers,
     NewWindow,
     PrivateWindow,
     CloseWindow,
@@ -295,9 +348,15 @@ pub enum Action {
     FindNext,
     FindPrevious,
     History,
+    SidePanel,
     Downloads,
     Bookmark,
     Bookmarks,
+    ToggleBookmarkBar,
+    SetBookmarkBar(BookmarkBarMode),
+    BookmarkBarItem(usize),
+    BookmarkBarOverflow,
+    BookmarkBarMenu,
     ZoomIn,
     ZoomOut,
     ZoomReset,
@@ -317,6 +376,7 @@ pub enum Action {
     Fullscreen,
     DevTools,
     TaskManager,
+    GamingMode,
     LightweightPlayer,
     WebRust2,
     LeanStreaming,
@@ -333,7 +393,9 @@ pub enum Action {
     SignIn,
     Float,
     SavePage,
+    InstallSiteApp,
     CopyClean,
+    ShareQr,
     PasteGo,
     Reddit(RedditCommand),
     SiteInfo,
@@ -344,11 +406,13 @@ pub enum Action {
     CollapseSidebar,
     Compact,
     Import,
+    EncryptedSync,
     Extensions,
     PinnedExtension([u8; 32]),
     OpenExtensionAction,
     OpenPasswordManagerExtension,
     PasswordManagers,
+    AddressAutofill,
     ClearData,
     Split,
     Pin,
@@ -401,6 +465,7 @@ pub enum Action {
     NativePlayer,
     ToggleAutoNativeSite,
     RecentlyClosed,
+    SavedGroups,
 }
 
 /// A local native tab. This must never be passed to a web controller or

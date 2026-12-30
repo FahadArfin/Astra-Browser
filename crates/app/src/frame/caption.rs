@@ -1,6 +1,6 @@
 //! Share the first row with the native Windows frame. The window still has
 //! WS_CAPTION, a system menu and a resize frame. Windows owns dragging, Snap,
-//! double-click, the taskbar title and the standard window commands.
+//! the taskbar title and the standard window commands.
 use super::*;
 
 pub(super) unsafe fn suppress_native_paint(hwnd: HWND) {

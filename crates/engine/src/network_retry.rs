@@ -1,4 +1,4 @@
-//! A one-shot recovery for a failed address that Astra opened with Navigate.
+//! Diagnostics for network error pages and one-shot recovery of an Astra address.
 
 use std::time::{Duration, Instant};
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
@@ -7,6 +7,30 @@ const SETTLE: Duration = Duration::from_secs(2);
 const EXPIRES: Duration = Duration::from_secs(300);
 const RESUME_WINDOW: Duration = Duration::from_secs(30);
 const RESUME_EVENT_SKEW: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionFailure {
+    Disconnected,
+    NameNotResolved,
+    TimedOut,
+    Unreachable,
+    Interrupted,
+}
+
+impl ConnectionFailure {
+    pub(super) fn from_status(status: COREWEBVIEW2_WEB_ERROR_STATUS) -> Option<Self> {
+        match status {
+            COREWEBVIEW2_WEB_ERROR_STATUS_DISCONNECTED => Some(Self::Disconnected),
+            COREWEBVIEW2_WEB_ERROR_STATUS_HOST_NAME_NOT_RESOLVED => Some(Self::NameNotResolved),
+            COREWEBVIEW2_WEB_ERROR_STATUS_TIMEOUT => Some(Self::TimedOut),
+            COREWEBVIEW2_WEB_ERROR_STATUS_CANNOT_CONNECT
+            | COREWEBVIEW2_WEB_ERROR_STATUS_SERVER_UNREACHABLE => Some(Self::Unreachable),
+            COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED
+            | COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_RESET => Some(Self::Interrupted),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Retry {
@@ -82,23 +106,14 @@ impl Retry {
         else {
             return;
         };
-        let disconnected = match status {
-            Some(COREWEBVIEW2_WEB_ERROR_STATUS_DISCONNECTED) => true,
-            Some(
-                COREWEBVIEW2_WEB_ERROR_STATUS_CANNOT_CONNECT
-                | COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED
-                | COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_RESET
-                | COREWEBVIEW2_WEB_ERROR_STATUS_HOST_NAME_NOT_RESOLVED
-                | COREWEBVIEW2_WEB_ERROR_STATUS_SERVER_UNREACHABLE
-                | COREWEBVIEW2_WEB_ERROR_STATUS_TIMEOUT,
-            ) => false,
-            _ => return,
+        let Some(failure) = status.and_then(ConnectionFailure::from_status) else {
+            return;
         };
         self.failed = Some(Failure {
             url: attempt.url,
             revision,
             at: now,
-            disconnected,
+            disconnected: failure == ConnectionFailure::Disconnected,
         });
     }
 

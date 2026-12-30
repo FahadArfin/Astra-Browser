@@ -29,7 +29,7 @@ pub(super) const EDIT: u16 = 0x0081;
 pub(super) const STATIC: u16 = 0x0082;
 pub(super) const LISTBOX: u16 = 0x0083;
 
-const TEXT: u16 = 100;
+pub(super) const TEXT: u16 = 100;
 const GUTTER: i32 = 16;
 const FOOTER: i32 = 48;
 const FIELD_HEIGHT: i32 = 32;
@@ -37,12 +37,21 @@ const BUTTON_WIDTH: i32 = 84;
 const BUTTON_GAP: i32 = 8;
 
 pub fn ask(hwnd: HWND, title: &str, prompt: &str, initial: &str) -> Option<String> {
+    ask_field(hwnd, title, prompt, initial, false)
+}
+
+pub fn ask_secret(hwnd: HWND, title: &str, prompt: &str) -> Option<String> {
+    ask_field(hwnd, title, prompt, "", true)
+}
+
+fn ask_field(hwnd: HWND, title: &str, prompt: &str, initial: &str, secret: bool) -> Option<String> {
     let mut template = compact_template(title);
     template.add(STATIC, LABEL, SS_NOPREFIX, 0, [8, 8, 220, 12], prompt);
+    let style = if secret { ES_PASSWORD } else { 0 };
     template.add(
         EDIT,
         TEXT,
-        WS_TABSTOP | ES_AUTOHSCROLL as u32,
+        WS_TABSTOP | (ES_AUTOHSCROLL | style) as u32,
         WS_EX_CLIENTEDGE,
         [8, 24, 220, 20],
         "",
@@ -52,6 +61,7 @@ pub fn ask(hwnd: HWND, title: &str, prompt: &str, initial: &str) -> Option<Strin
     let state = Modal::Ask {
         prompt,
         initial,
+        secret,
         answer: &answer,
     };
     show(template, hwnd, &state);
@@ -101,6 +111,7 @@ enum Modal<'a> {
     Ask {
         prompt: &'a str,
         initial: &'a str,
+        secret: bool,
         answer: &'a OnceCell<String>,
     },
     Detail {
@@ -126,7 +137,12 @@ unsafe extern "system" fn dialog_proc(dialog: HWND, message: u32, wp: WPARAM, lp
             SetWindowLongPtrW(dialog, CONTEXT, lp);
             let state = &*(lp as *const Modal<'_>);
             let edit = item(dialog, TEXT);
-            SendMessageW(edit, EM_SETLIMITTEXT, 0, 0);
+            let limit = if matches!(state, Modal::Ask { secret: true, .. }) {
+                1024
+            } else {
+                0
+            };
+            SendMessageW(edit, EM_SETLIMITTEXT, limit, 0);
             match state {
                 Modal::Ask { initial, .. } => {
                     SetWindowTextW(edit, wide(initial).as_ptr());
@@ -160,8 +176,9 @@ unsafe extern "system" fn dialog_proc(dialog: HWND, message: u32, wp: WPARAM, lp
         }
         WM_COMMAND if (wp & 0xffff) as i32 == IDOK => {
             let state = GetWindowLongPtrW(dialog, CONTEXT) as *const Modal<'_>;
-            if let Some(Modal::Ask { answer, .. }) = state.as_ref() {
-                let _ = answer.set(control_text(item(dialog, TEXT)));
+            if let Some(Modal::Ask { answer, secret, .. }) = state.as_ref() {
+                let edit = item(dialog, TEXT);
+                let _ = answer.set(read_control_text(edit, *secret));
             }
             EndDialog(dialog, 1);
             1
@@ -173,6 +190,13 @@ unsafe extern "system" fn dialog_proc(dialog: HWND, message: u32, wp: WPARAM, lp
         WM_CLOSE => {
             EndDialog(dialog, 0);
             1
+        }
+        WM_DESTROY => {
+            let state = GetWindowLongPtrW(dialog, CONTEXT) as *const Modal<'_>;
+            if matches!(state.as_ref(), Some(Modal::Ask { secret: true, .. })) {
+                SetWindowTextW(item(dialog, TEXT), [0].as_ptr());
+            }
+            0
         }
         _ => 0,
     }
@@ -240,7 +264,7 @@ unsafe fn layout_modal(dialog: HWND, state: &Modal<'_>) {
     }
 }
 
-unsafe fn set_detail_text_rect(edit: HWND, pad: i32) -> Option<RECT> {
+pub(super) unsafe fn set_detail_text_rect(edit: HWND, pad: i32) -> Option<RECT> {
     let mut area = RECT::default();
     if GetClientRect(edit, &mut area) == 0 {
         return None;
@@ -515,7 +539,7 @@ pub(super) unsafe fn edit_margin(edit: HWND, width: i32) {
     );
 }
 
-unsafe extern "system" fn select_all_proc(
+pub(super) unsafe extern "system" fn select_all_proc(
     edit: HWND,
     message: u32,
     wp: WPARAM,
@@ -537,9 +561,20 @@ unsafe extern "system" fn select_all_proc(
 }
 
 pub(super) unsafe fn control_text(hwnd: HWND) -> String {
+    read_control_text(hwnd, false)
+}
+
+unsafe fn read_control_text(hwnd: HWND, secret: bool) -> String {
     let length = GetWindowTextLengthW(hwnd).max(0);
     let capacity = length.saturating_add(1);
     let mut units = vec![0u16; capacity as usize];
     let count = GetWindowTextW(hwnd, units.as_mut_ptr(), capacity).max(0) as usize;
-    String::from_utf16_lossy(&units[..count])
+    let text = String::from_utf16_lossy(&units[..count]);
+    if secret {
+        for unit in &mut units {
+            std::ptr::write_volatile(unit, 0);
+        }
+        SetWindowTextW(hwnd, [0].as_ptr());
+    }
+    text
 }

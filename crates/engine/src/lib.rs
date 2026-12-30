@@ -9,6 +9,7 @@ pub mod extensions;
 pub mod filter;
 pub mod gpu_capabilities;
 mod icons;
+pub mod image_search;
 pub mod image_zoom;
 mod launch_policy;
 pub mod media;
@@ -28,9 +29,10 @@ pub mod video_info;
 pub mod video_link;
 
 pub use launch_policy::{harden_browser_process, require_unelevated_browser_process};
+pub use network_retry::ConnectionFailure;
 pub use security::reputation::reputation_checks_required;
 
-use model::{shortcuts, Action, PageTheme, Settings};
+use model::{shortcuts, Action, Settings};
 use std::{
     cell::{Cell, RefCell},
     ops::Deref,
@@ -149,8 +151,6 @@ impl ProfilePreferences {
             || current.shortcuts != settings.shortcuts
             || current.block_popups != settings.block_popups
             || current.popup_exceptions != settings.popup_exceptions
-            || current.theme != settings.theme
-            || current.page_theme != settings.page_theme
             || current.tracking != settings.tracking
         {
             let host_rules = if hosts_changed {
@@ -169,8 +169,6 @@ impl ProfilePreferences {
                     shortcuts: settings.shortcuts.clone(),
                     block_popups: settings.block_popups,
                     popup_exceptions: settings.popup_exceptions.clone(),
-                    theme: settings.theme.clone(),
-                    page_theme: settings.page_theme,
                     tracking: settings.tracking.clone(),
                     ..Settings::default()
                 },
@@ -348,6 +346,26 @@ impl Environment {
         settings: &Settings,
         send: SendEvent,
     ) -> Result<()> {
+        self.create_scoped(hwnd, id, private, settings, None, send)
+    }
+
+    /// Create a normal website controller bound to one installed origin.
+    pub fn create_site_app(&self, hwnd: isize, origin: &str, send: SendEvent) -> Result<()> {
+        let scope = model::navigation::site_app_origin(origin)
+            .filter(|scope| scope == origin)
+            .ok_or(E_INVALIDARG)?;
+        self.create_scoped(hwnd, 1, false, &Settings::default(), Some(scope), send)
+    }
+
+    fn create_scoped(
+        &self,
+        hwnd: isize,
+        id: u64,
+        private: bool,
+        settings: &Settings,
+        site_app_origin: Option<String>,
+        send: SendEvent,
+    ) -> Result<()> {
         let preferences = self.preferences[usize::from(private)].clone();
         preferences.refresh(settings);
         let completed = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
@@ -365,6 +383,7 @@ impl Environment {
                             id,
                             private,
                             preferences,
+                            site_app_origin,
                             send.clone(),
                         )
                     });
@@ -390,26 +409,6 @@ impl Environment {
     }
 }
 
-fn set_page_theme(profile: &ICoreWebView2Profile, settings: &Settings) -> Result<()> {
-    let theme = match settings.page_theme {
-        PageTheme::MatchBrowser if settings.theme.eq_ignore_ascii_case("dark") => PageTheme::Dark,
-        PageTheme::MatchBrowser if settings.theme.eq_ignore_ascii_case("light") => PageTheme::Light,
-        theme => theme,
-    };
-    let preferred = match theme {
-        PageTheme::Dark => COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK,
-        PageTheme::Light => COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT,
-        PageTheme::MatchBrowser | PageTheme::System => COREWEBVIEW2_PREFERRED_COLOR_SCHEME_AUTO,
-    };
-    unsafe {
-        let mut current = COREWEBVIEW2_PREFERRED_COLOR_SCHEME::default();
-        if profile.PreferredColorScheme(&mut current).is_ok() && current == preferred {
-            return Ok(());
-        }
-        profile.SetPreferredColorScheme(preferred)
-    }
-}
-
 impl View {
     /// Open an address with a fresh GET eligible for limited connectivity recovery.
     pub fn navigate_address(&self, url: &str) -> Result<()> {
@@ -421,10 +420,52 @@ impl View {
         result
     }
 
+    /// Permit a cached restoration preview only for the first exact,
+    /// nonredirected navigation on this new controller.
+    pub fn watch_restored_navigation(
+        &self,
+        expected: Weak<String>,
+        visible: Weak<Cell<bool>>,
+        invalidate: impl Fn() + 'static,
+    ) -> Result<()> {
+        let started = Cell::new(false);
+        let handler = NavigationStartingEventHandler::create(Box::new(move |_, args| {
+            let Some(flag) = visible.upgrade().filter(|flag| flag.get()) else {
+                return Ok(());
+            };
+            let Some(expected) = expected.upgrade() else {
+                return Ok(());
+            };
+            let matches = !started.replace(true)
+                && args.is_some_and(|args| unsafe {
+                    let mut redirected = BOOL::default();
+                    let mut canceled = BOOL::default();
+                    args.IsRedirected(&mut redirected).is_ok()
+                        && !redirected.as_bool()
+                        && args.Cancel(&mut canceled).is_ok()
+                        && !canceled.as_bool()
+                        && read_page_text(|out| args.Uri(out), String::from_utf16_lossy)
+                            .is_ok_and(|url| url == expected.as_str())
+                });
+            if !matches {
+                flag.set(false);
+                invalidate();
+            }
+            Ok(())
+        }));
+        let mut token = 0;
+        unsafe { self.core.add_NavigationStarting(&handler, &mut token) }
+    }
+
     pub fn cancel_network_retry(&self) {
         self.navigation
             .network_retry
             .replace(network_retry::Retry::default());
+    }
+
+    /// Return a network diagnosis for the current top-level error document.
+    pub fn connection_failure(&self) -> Option<ConnectionFailure> {
+        self.navigation.connection_failure()
     }
 
     pub fn network_retry_ready(&self, now: Instant, resumed: Option<Instant>) -> bool {
@@ -501,6 +542,12 @@ impl View {
         document.is_current().then_some((source, document))
     }
 
+    /// Recheck the runtime's fullscreen state when applying a queued entry event.
+    pub fn has_fullscreen_element(&self) -> bool {
+        let mut active = BOOL::default();
+        unsafe { self.core.ContainsFullScreenElement(&mut active) }.is_ok() && active.as_bool()
+    }
+
     /// Bind a fresh stamp to a source already reflected in the shell.
     pub fn document_stamp_for_source(&self, expected: &str) -> Option<DocumentStamp> {
         let document = self.document_stamp()?;
@@ -528,10 +575,21 @@ impl View {
             || self.navigation.device_capture_requested.get()
     }
 
-    /// Update the system color preference for every view in this WebView2 profile.
-    pub fn update_page_theme(&self, settings: &Settings) -> Result<()> {
-        let profile = unsafe { self.core.cast::<ICoreWebView2_13>()?.Profile()? };
-        set_page_theme(&profile, settings)
+    /// Update the native color-scheme preference for every view in this profile.
+    pub fn update_page_theme(&self, dark: bool) -> Result<()> {
+        let preferred = if dark {
+            COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK
+        } else {
+            COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT
+        };
+        unsafe {
+            let profile = self.core.cast::<ICoreWebView2_13>()?.Profile()?;
+            let mut current = COREWEBVIEW2_PREFERRED_COLOR_SCHEME::default();
+            if profile.PreferredColorScheme(&mut current).is_ok() && current == preferred {
+                return Ok(());
+            }
+            profile.SetPreferredColorScheme(preferred)
+        }
     }
 
     /// Update this controller's registration independently of the other views.
@@ -555,6 +613,7 @@ impl View {
         id: u64,
         private: bool,
         preferences: Rc<ProfilePreferences>,
+        site_app_origin: Option<String>,
         send: SendEvent,
     ) -> Result<Self> {
         let core = unsafe {
@@ -585,8 +644,6 @@ impl View {
         };
         sleep_guard::install(&view.core);
         drafts::install(&view.core);
-        // Appearance is optional. A runtime failure here must not stop navigation.
-        let _ = set_page_theme(&profile, &settings);
         // Register policy first so our navigation listener sees cancellations.
         security::install(
             &view.core,
@@ -594,6 +651,7 @@ impl View {
             private,
             view.preferences.profile.clone(),
             view.navigation.clone(),
+            site_app_origin,
             send.clone(),
         )?;
         privacy::set_tracking(&view.core, &settings.tracking)?;
@@ -682,7 +740,7 @@ impl View {
                             args.SetCancel(true)?;
                             let mut nav = 0;
                             if args.NavigationId(&mut nav).is_ok() {
-                                started.finish(nav, false);
+                                started.finish(nav, false, None);
                             }
                             if started.pending.get().is_none() {
                                 loading(Event::Loading(id, false));
@@ -757,12 +815,15 @@ impl View {
                     let mut nav = 0;
                     args.NavigationId(&mut nav)?;
                     let mut error_page = BOOL::default();
-                    let observed = args.IsErrorPage(&mut error_page).is_ok();
-                    capture_navigation.content_loading(nav, observed && !error_page.as_bool());
+                    let error_page = args
+                        .IsErrorPage(&mut error_page)
+                        .is_ok()
+                        .then(|| error_page.as_bool());
+                    capture_navigation.content_loading(nav, error_page);
                     capture_navigation
                         .network_retry
                         .borrow_mut()
-                        .content_loading(nav, observed && error_page.as_bool());
+                        .content_loading(nav, error_page == Some(true));
                     Ok(())
                 })),
                 &mut token,
@@ -777,18 +838,19 @@ impl View {
                     }
                     let mut success = BOOL::default();
                     let status = args.IsSuccess(&mut success);
-                    if !pending.finish(nav, status.is_ok() && success.as_bool()) {
-                        return Ok(());
-                    }
                     let mut error = COREWEBVIEW2_WEB_ERROR_STATUS::default();
                     let error_status = (status.is_ok() && !success.as_bool())
                         .then(|| args.WebErrorStatus(&mut error));
+                    let observed_error = error_status
+                        .as_ref()
+                        .is_some_and(Result::is_ok)
+                        .then_some(error);
+                    if !pending.finish(nav, status.is_ok() && success.as_bool(), observed_error) {
+                        return Ok(());
+                    }
                     pending.network_retry.borrow_mut().complete(
                         nav,
-                        error_status
-                            .as_ref()
-                            .is_some_and(Result::is_ok)
-                            .then_some(error),
+                        observed_error,
                         pending.revision.get(),
                         Instant::now(),
                     );
@@ -1033,6 +1095,8 @@ struct Navigation {
     network_retry: RefCell<network_retry::Retry>,
     pending: Cell<Option<u64>>,
     committed_content: Cell<bool>,
+    error_document: Cell<bool>,
+    connection_failure: Cell<Option<(u64, ConnectionFailure)>>,
     revision: Cell<u64>,
     closed: Cell<bool>,
     display_share_requested: Cell<bool>,
@@ -1103,36 +1167,52 @@ impl Navigation {
 
     fn start(&self, id: u64, canceled: bool) -> Option<bool> {
         if canceled {
-            return self.finish(id, false).then_some(false);
+            return self.finish(id, false, None).then_some(false);
         }
         let changed = self.pending.replace(Some(id)) != Some(id);
         if changed {
             self.committed_content.set(false);
+            self.error_document.set(false);
             self.advance_revision();
             self.observe_activity();
         }
         changed.then_some(true)
     }
 
-    fn content_loading(&self, id: u64, committed: bool) {
+    fn content_loading(&self, id: u64, error_page: Option<bool>) {
         if self.pending.get() == Some(id) {
             self.display_share_requested.set(false);
             self.device_capture_requested.set(false);
-            self.committed_content.set(committed);
+            self.committed_content.set(error_page == Some(false));
+            self.error_document.set(error_page == Some(true));
         }
     }
 
-    fn finish(&self, id: u64, success: bool) -> bool {
+    fn finish(&self, id: u64, success: bool, error: Option<COREWEBVIEW2_WEB_ERROR_STATUS>) -> bool {
         if self.pending.get() != Some(id) {
             return false;
         }
         self.pending.set(None);
+        let error_document = self.error_document.replace(false);
+        let failure = if !success && error_document {
+            error.and_then(ConnectionFailure::from_status)
+        } else {
+            None
+        };
+        self.connection_failure
+            .set(failure.map(|failure| (self.revision.get(), failure)));
         if success {
             self.observe_activity();
         } else {
             self.committed_content.set(false);
         }
         true
+    }
+
+    fn connection_failure(&self) -> Option<ConnectionFailure> {
+        let (revision, failure) = self.connection_failure.get()?;
+        (!self.closed.get() && self.pending.get().is_none() && revision == self.revision.get())
+            .then_some(failure)
     }
 }
 
@@ -1229,14 +1309,12 @@ mod tests {
             .borrow()
             .compatibility_mode("https://site.example"));
 
-        settings.theme = "dark".into();
         settings.tracking = "strict".into();
         settings.block_popups = false;
         first.update(&settings, |_| Ok(())).unwrap();
         let late = ControllerPreferences::new(pending);
         let current = late.applied.borrow();
         assert!(Rc::ptr_eq(&current, &first.applied.borrow()));
-        assert_eq!(current.theme, "dark");
         assert_eq!(current.tracking, "strict");
         assert!(!current.block_popups);
     }
@@ -1308,20 +1386,20 @@ mod tests {
         let nav = Navigation::default();
         assert_eq!(nav.start(5, false), Some(true));
         assert_eq!(nav.start(6, false), Some(true));
-        assert!(!nav.finish(5, true));
-        assert!(nav.finish(6, true));
-        assert!(!nav.finish(6, true));
+        assert!(!nav.finish(5, true, None));
+        assert!(nav.finish(6, true, None));
+        assert!(!nav.finish(6, true, None));
     }
 
     #[test]
     fn redirects_and_policy_cancellations() {
         let nav = Navigation::default();
         assert_eq!(nav.start(1, true), None);
-        assert!(!nav.finish(1, true));
+        assert!(!nav.finish(1, true, None));
         assert_eq!(nav.start(2, false), Some(true));
         assert_eq!(nav.start(2, false), None);
         assert_eq!(nav.start(2, true), Some(false));
-        assert!(!nav.finish(2, true));
+        assert!(!nav.finish(2, true, None));
     }
 
     #[test]
@@ -1334,14 +1412,14 @@ mod tests {
         assert!(navigation.display_share_requested.get());
         assert_eq!(navigation.start(1, false), Some(true));
         assert_eq!(navigation.start(1, true), Some(false));
-        navigation.content_loading(1, true);
+        navigation.content_loading(1, Some(false));
         assert!(navigation.display_share_requested.get());
         assert!(!other_tab.display_share_requested.get());
 
         assert_eq!(navigation.start(2, false), Some(true));
-        navigation.content_loading(1, true);
+        navigation.content_loading(1, Some(false));
         assert!(navigation.display_share_requested.get());
-        navigation.content_loading(2, true);
+        navigation.content_loading(2, Some(false));
         assert!(!navigation.display_share_requested.get());
     }
 
@@ -1351,16 +1429,16 @@ mod tests {
         assert!(nav.stamp(true).is_none());
 
         nav.start(1, false);
-        nav.content_loading(0, true);
+        nav.content_loading(0, Some(false));
         assert!(nav.stamp(true).is_none());
-        nav.content_loading(1, false);
+        nav.content_loading(1, None);
         assert!(nav.stamp(true).is_none());
 
         nav.start(2, false);
-        nav.content_loading(2, true);
+        nav.content_loading(2, Some(false));
         let committed = nav.stamp(true).unwrap();
         assert!(nav.stamp(false).is_none());
-        assert!(nav.finish(2, true));
+        assert!(nav.finish(2, true, None));
         assert!(committed.is_current());
         assert!(nav.stamp(false).is_some());
 
@@ -1369,11 +1447,51 @@ mod tests {
         let history = nav.stamp(true).unwrap();
         nav.start(3, false);
         assert!(!history.is_current());
-        nav.content_loading(3, true);
+        nav.content_loading(3, Some(false));
         let interrupted = nav.stamp(true).unwrap();
-        assert!(nav.finish(3, false));
+        assert!(nav.finish(3, false, None));
         assert!(!interrupted.is_current());
         assert!(nav.stamp(true).is_none());
+    }
+
+    #[test]
+    fn connection_diagnostics_follow_the_confirmed_error_document() {
+        let nav = Navigation::default();
+        let offline = Some(COREWEBVIEW2_WEB_ERROR_STATUS_DISCONNECTED);
+        nav.start(1, false);
+        nav.content_loading(1, Some(true));
+        assert!(nav.finish(1, false, offline));
+        assert_eq!(
+            nav.connection_failure(),
+            Some(ConnectionFailure::Disconnected)
+        );
+
+        nav.start(2, false);
+        nav.content_loading(1, Some(true));
+        assert!(!nav.finish(1, false, offline));
+        assert!(nav.finish(2, false, offline));
+        assert_eq!(nav.connection_failure(), None);
+
+        nav.start(3, false);
+        nav.content_loading(3, Some(true));
+        assert!(nav.finish(3, false, offline));
+        nav.advance_revision();
+        assert_eq!(nav.connection_failure(), None);
+    }
+
+    #[test]
+    fn security_and_cancellation_errors_have_no_connection_diagnosis() {
+        let nav = Navigation::default();
+        for status in [
+            COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID,
+            COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED,
+            COREWEBVIEW2_WEB_ERROR_STATUS_REDIRECT_FAILED,
+        ] {
+            nav.start(1, false);
+            nav.content_loading(1, Some(true));
+            assert!(nav.finish(1, false, Some(status)));
+            assert_eq!(nav.connection_failure(), None);
+        }
     }
 
     #[test]

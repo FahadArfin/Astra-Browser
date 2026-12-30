@@ -6,11 +6,12 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, MAX_PATH, RECT};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, MAX_PATH, RECT, SYSTEMTIME};
 use windows_sys::Win32::System::Com::{
     CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, GetSaveFileNameW, OFN_DONTADDTORECENT, OFN_ENABLESIZING, OFN_EXPLORER,
     OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
@@ -25,16 +26,19 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+mod download_drag;
 mod downloads;
 mod flyout;
 pub use downloads::{download_panel, DownloadAction};
 mod modal;
+mod reader;
 mod recovery;
+pub use reader::reader;
 pub use recovery::restore_tabs;
 mod picker;
 
 pub use flyout::{finish, with_flyout, with_toolbar_panel};
-pub use modal::{ask, confirm, info, report};
+pub use modal::{ask, ask_secret, confirm, info, report};
 pub use picker::{
     choose, choose_with_description, choose_with_icons, choose_with_selection, pick,
     pick_with_selection, search_recently_closed, search_tabs, ChoiceIcon,
@@ -44,6 +48,36 @@ const PATH_CAPACITY: usize = 32_768;
 
 pub fn open(hwnd: HWND, title: &str) -> Option<PathBuf> {
     file_dialog(hwnd, title, "All files (*.*)\0*.*\0\0", None, "", false)
+}
+
+const SYNC_SNAPSHOT_FILTER: &str = "Astra encrypted snapshots (*.age)\0*.age\0\0";
+
+pub fn open_sync_snapshot(hwnd: HWND) -> Option<PathBuf> {
+    file_dialog(
+        hwnd,
+        "Choose an Astra encrypted snapshot",
+        SYNC_SNAPSHOT_FILTER,
+        None,
+        "",
+        false,
+    )
+}
+
+pub fn save_sync_snapshot(hwnd: HWND) -> Option<PathBuf> {
+    let mut local = SYSTEMTIME::default();
+    unsafe { GetLocalTime(&mut local) };
+    let filename = format!(
+        "Astra Sync {:04}-{:02}-{:02} {:02}{:02}{:02}.age",
+        local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute, local.wSecond
+    );
+    file_dialog(
+        hwnd,
+        "Save a new snapshot in your synced folder",
+        SYNC_SNAPSHOT_FILTER,
+        Some("age"),
+        &filename,
+        false,
+    )
 }
 
 pub fn open_extension_zip(hwnd: HWND) -> Option<PathBuf> {
@@ -94,6 +128,17 @@ pub fn save_pdf(hwnd: HWND) -> Option<PathBuf> {
         "PDF document (*.pdf)\0*.pdf\0\0",
         Some("pdf"),
         "page.pdf",
+        false,
+    )
+}
+
+pub fn save_site_app_shortcut(hwnd: HWND, filename: &str) -> Option<PathBuf> {
+    file_dialog(
+        hwnd,
+        "Save website app shortcut",
+        "Windows shortcut (*.lnk)\0*.lnk\0\0",
+        Some("lnk"),
+        filename,
         false,
     )
 }

@@ -29,6 +29,8 @@ const NEW_TAB: i32 = 120;
 const MOVE_WINDOW: i32 = 121;
 const UNGROUP: i32 = 122;
 const CLOSE_TABS: i32 = 123;
+const SAVE_GROUP: i32 = 124;
+const SAVE_AND_CLOSE: i32 = 125;
 const CONTEXT: i32 = (2 * size_of::<isize>()) as i32;
 const NAME_LIMIT: usize = 512;
 
@@ -84,6 +86,8 @@ pub(super) enum Action {
     MoveWindow,
     Ungroup,
     CloseTabs,
+    SaveGroup,
+    SaveAndClose,
 }
 
 pub(super) struct Selection {
@@ -98,10 +102,17 @@ struct Editor<'a> {
     swatches: Vec<Swatch<'a>>,
     initial: usize,
     create: bool,
+    saved: Option<bool>,
     result: OnceCell<Selection>,
 }
 
-pub(super) fn show(hwnd: HWND, name: &str, color: &str, create: bool) -> Option<Selection> {
+pub(super) fn show(
+    hwnd: HWND,
+    name: &str,
+    color: &str,
+    create: bool,
+    saved: Option<bool>,
+) -> Option<Selection> {
     let mut swatches = PALETTE.to_vec();
     let initial = match swatches
         .iter()
@@ -124,6 +135,7 @@ pub(super) fn show(hwnd: HWND, name: &str, color: &str, create: bool) -> Option<
         swatches,
         initial,
         create,
+        saved,
         result: OnceCell::new(),
     };
     // Both procedures borrow state only while the modal dialog is alive.
@@ -143,8 +155,14 @@ fn template(state: &Editor<'_>) -> Template {
     } else {
         "Edit tab group"
     };
-    let mut template =
-        Template::with_point_size(title, 162, if state.create { 82 } else { 126 }, 10);
+    let height = if state.create {
+        82
+    } else if state.saved.is_some() {
+        164
+    } else {
+        126
+    };
+    let mut template = Template::with_point_size(title, 162, height, 10);
     template.tab_dropdown(!state.create);
     template.add(
         EDIT,
@@ -184,13 +202,30 @@ fn template(state: &Editor<'_>) -> Template {
         );
     }
     if !state.create {
+        let save_label = state.saved.map(|saved| {
+            if saved {
+                "Update &saved group"
+            } else {
+                "&Save group"
+            }
+        });
+        let save_and_close_label = state.saved.map(|saved| {
+            if saved {
+                "Update and c&lose group"
+            } else {
+                "Sa&ve and close group"
+            }
+        });
         for (index, (id, label)) in [
-            (NEW_TAB, "New &tab in group"),
-            (MOVE_WINDOW, "&Move group to new window"),
-            (UNGROUP, "&Ungroup"),
-            (CLOSE_TABS, "Close &grouped tabs"),
+            (NEW_TAB, Some("New &tab in group")),
+            (MOVE_WINDOW, Some("&Move group to new window")),
+            (SAVE_GROUP, save_label),
+            (SAVE_AND_CLOSE, save_and_close_label),
+            (UNGROUP, Some("&Ungroup")),
+            (CLOSE_TABS, Some("Close &grouped tabs")),
         ]
         .into_iter()
+        .filter_map(|(id, label)| label.map(|label| (id, label)))
         .enumerate()
         {
             let group_start = if index == 0 { WS_GROUP } else { 0 };
@@ -280,6 +315,8 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 MOVE_WINDOW if !state.create => Action::MoveWindow,
                 UNGROUP if !state.create => Action::Ungroup,
                 CLOSE_TABS if !state.create => Action::CloseTabs,
+                SAVE_GROUP if state.saved.is_some() => Action::SaveGroup,
+                SAVE_AND_CLOSE if state.saved.is_some() => Action::SaveAndClose,
                 _ => return 0,
             };
             finish(hwnd, state, action);

@@ -11,7 +11,7 @@ import sys
 import tempfile
 
 from hosted_gestures import loopback_webview, verify_candidate
-from smoke import Smoke, SmokeFailure, bind, loopback_fixture, win_error
+from smoke import VK_CONTROL, Smoke, SmokeFailure, bind, loopback_fixture, win_error
 
 
 WM_NCHITTEST = 0x0084
@@ -168,8 +168,8 @@ class TitleBar:
         else:
             self.browser.post(self.frame, WM_NCLBUTTONUP, hit, packed_point(*point))
 
-    def double_click_gap(self):
-        point = self.caption_gap()[0]
+    def double_click_caption(self, point):
+        self.expect_hit("caption double-click", point, HTCAPTION)
         self.browser.post(
             self.frame, WM_NCLBUTTONDBLCLK, HTCAPTION, packed_point(*point)
         )
@@ -213,6 +213,11 @@ class TitleBar:
             "No contiguous draggable caption gap was found between the tabs and caption buttons"
         )
 
+    def caption_margin(self):
+        width = self.client_width()
+        end = width - self.caption_button_width(width) * len(BUTTON_HITS)
+        return self.screen_point(end - self.px(2), self.px(TAB_ROW_DIP // 2))
+
     def verify_address(self, edit):
         if self.browser.address(self.frame) != edit or not self.native.visible(edit):
             raise SmokeFailure("The original native address edit is hidden or missing")
@@ -237,9 +242,8 @@ class TitleBar:
 
     def tab_strip(self):
         # Fresh horizontal chrome has one tab at the maximum regular width.
-        # The two controls before it are the vertical layout and workspace.
         height = self.px(TAB_ROW_DIP) - self.px(2) - self.px(6)
-        first = self.px(6) + height + self.px(3) + height + self.px(8)
+        first = self.px(6)
         y = self.px(TAB_ROW_DIP // 2)
         self.client_click("new tab button", first + self.px(236) + height // 2, y)
         self.smoke.blank_tab(self.frame)
@@ -277,6 +281,14 @@ def run(smoke, report):
     smoke.blank_tab(frame)
     title.verify_address(edit)
     smoke.navigate(frame, "one")
+
+    title.double_click_caption(title.caption_gap()[0])
+    smoke.blank_tab(frame)
+    title.wait_restored(original)
+    smoke.browser.key(frame, ord("W"), VK_CONTROL)
+    smoke.page(frame, "one")
+    smoke.passed("Double-click the empty tab strip to open one new tab")
+
     title.tab_strip()
     smoke.screenshot(frame, "titlebar-restored.png", "one")
     smoke.passed("Native address navigation and client-area new-tab and tab clicks")
@@ -292,11 +304,11 @@ def run(smoke, report):
     title.wait_restored(original)
     smoke.passed("Maximize and restore through the nonclient caption button")
 
-    title.double_click_gap()
+    title.double_click_caption(title.caption_margin())
     smoke.wait("caption double-click to maximize", lambda: title.is_zoomed(frame))
-    title.double_click_gap()
+    title.double_click_caption(title.caption_margin())
     title.wait_restored(original)
-    smoke.passed("Double-click the empty tab strip to maximize and restore")
+    smoke.passed("Double-click caption space outside the tab strip to maximize and restore")
 
     title.caption_click("minimize", captured=True)
     smoke.wait(

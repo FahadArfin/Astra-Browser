@@ -11,7 +11,7 @@ pub(crate) use host::Panel;
 use crate::page_theme;
 use host::State;
 use layout::Placement;
-use model::{navigation as addresses, shortcuts, Settings};
+use model::{navigation as addresses, shortcuts, BookmarkBarMode, Settings};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem::size_of;
@@ -57,6 +57,7 @@ const JUMP_TABS: u16 = 811;
 const JUMP_HOME: u16 = 812;
 const JUMP_WALLPAPER: u16 = 813;
 const DEFAULT_ACCENT: u16 = 814;
+const ADDRESS_AUTOFILL_MANAGE: u16 = 815;
 const THEME_PREVIEW: u16 = 832;
 const PROFILE_IDENTITY: u16 = 833;
 const CATEGORY_COMBO: u16 = 716;
@@ -83,6 +84,7 @@ const COMPACT: u16 = 115;
 const AUTO_FLOAT_VIDEO: u16 = 116;
 const DEFAULT_ZOOM: u16 = 117;
 const PAGE_THEME: u16 = 118;
+const BOOKMARK_BAR: u16 = 124;
 const RESTORE: u16 = 120;
 const HOME: u16 = 121;
 const SEARCH: u16 = 122;
@@ -150,6 +152,11 @@ const TRACKING_LEVELS: &[(&str, &str)] = &[
     ("Balanced", "Balanced"),
     ("Strict", "Strict"),
     ("Off", "Off"),
+];
+const BOOKMARK_BAR_OPTIONS: &[(&str, BookmarkBarMode)] = &[
+    ("Always", BookmarkBarMode::Always),
+    ("Only on new tabs", BookmarkBarMode::NewTabOnly),
+    ("Hidden", BookmarkBarMode::Hidden),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -711,6 +718,7 @@ const LIVE_APPEARANCE: &[u16] = &[
     VERTICAL,
     COLLAPSED,
     COMPACT,
+    BOOKMARK_BAR,
     AUTO_FLOAT_VIDEO,
 ];
 
@@ -725,6 +733,7 @@ macro_rules! settings_fields {
             VERTICAL => vertical,
             COLLAPSED => collapsed,
             COMPACT => compact,
+            BOOKMARK_BAR => bookmark_bar,
             AUTO_FLOAT_VIDEO => auto_float_video,
             DEFAULT_ZOOM => default_zoom,
             RESTORE => restore,
@@ -807,6 +816,15 @@ unsafe fn initialize_controls(hwnd: HWND) {
             wide(label).as_ptr() as LPARAM,
         );
     }
+    for (label, _) in BOOKMARK_BAR_OPTIONS {
+        send(
+            hwnd,
+            BOOKMARK_BAR,
+            CB_ADDSTRING,
+            0,
+            wide(label).as_ptr() as LPARAM,
+        );
+    }
     for (id, limit) in [
         (DEFAULT_ZOOM, 32),
         (HOME, MAX_INPUT),
@@ -856,6 +874,13 @@ unsafe fn populate(
             .position(|(_, theme)| *theme == settings.page_theme)
             .unwrap_or(0);
         send(hwnd, PAGE_THEME, CB_SETCURSEL, index, 0);
+    }
+    if update(BOOKMARK_BAR) {
+        let index = BOOKMARK_BAR_OPTIONS
+            .iter()
+            .position(|(_, mode)| *mode == settings.bookmark_bar)
+            .unwrap_or(2);
+        send(hwnd, BOOKMARK_BAR, CB_SETCURSEL, index, 0);
     }
 
     for (id, value) in [
@@ -1000,6 +1025,12 @@ unsafe fn read_settings(
         settings.page_theme = page_theme::OPTIONS
             .get(index as usize)
             .map_or(settings.page_theme, |(_, theme)| *theme);
+    }
+    if fields.contains(&BOOKMARK_BAR) {
+        let index = send(hwnd, BOOKMARK_BAR, CB_GETCURSEL, 0, 0);
+        settings.bookmark_bar = BOOKMARK_BAR_OPTIONS
+            .get(index as usize)
+            .map_or(settings.bookmark_bar, |(_, mode)| *mode);
     }
     for (id, field, options, fallback) in [
         (THEME, &mut settings.theme, THEMES, 0),
