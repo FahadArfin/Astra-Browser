@@ -363,6 +363,17 @@ impl Session {
         let Some((window_index, tab_index)) = self.tab_location(id) else {
             return;
         };
+        // A temporary checkout child has no restorable destination until
+        // its first web navigation. Never let it displace a real Undo entry.
+        if self.windows[window_index].tabs[tab_index].url == "about:blank" {
+            if self.windows[window_index].tabs.len() == 1 {
+                self.windows.remove(window_index);
+                shrink_sparse(&mut self.windows);
+            } else {
+                self.windows[window_index].remove_tab(tab_index);
+            }
+            return;
+        }
         let closed_order = self.next_closed_order();
         if self.windows[window_index].tabs.len() == 1 {
             let mut window = self.windows.remove(window_index);
@@ -1738,6 +1749,20 @@ mod tests {
         assert_eq!(session.reopen(first), Some(tab));
         assert_eq!(session.reopen_window(), None);
         assert_eq!(session.window(first).unwrap().active, tab);
+    }
+
+    #[test]
+    fn transient_popup_does_not_replace_the_last_closed_tab() {
+        let mut session = Session::default();
+        let window = session.new_window("https://shop.test/checkout".into());
+        let opener = session.window(window).unwrap().active;
+        let previous = session.new_tab(window, "https://other.test".into(), true);
+        session.close_tab(previous);
+        let popup = session.new_tab(window, "about:blank".into(), true);
+        session.close_tab(popup);
+        assert_eq!(session.window(window).unwrap().active, opener);
+        assert_eq!(session.reopen_recent(window), Some(previous));
+        assert_eq!(session.reopen_recent(window), None);
     }
 
     #[test]

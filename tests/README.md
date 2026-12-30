@@ -9,7 +9,7 @@ Run this quick check on Windows with WebView2 and a fresh output path. The manua
 
 The runner uses separate non-input desktops and disposable profiles. It checks
 session cookies across restart, opener callbacks for sign-in and checkout,
-actual file selection and upload, middle-click tab closure and mouse side buttons.
+actual file selection and upload, middle-click links and tab closure, and mouse side buttons.
 Each check has its own timeout. A timeout or failure returns a nonzero exit.
 See summary.json for the binary hash and times, and the corresponding log for details.
 
@@ -22,6 +22,12 @@ path. Allow up to 60 seconds per case for multi-restart and graphics fixtures.
 | daily-tabs | Crash recovery, sleeping safeguards, history menus, mouse wheel |
 | daily-content | Extension lifecycle, print to PDF, floating video and automatic floating |
 | daily-display | Direct2D memory, monitor transitions and frame motion on supported hardware |
+
+For an additional WebAuthn test, install the optional test packages
+`fido2==2.3.0` and `websockets>=15,<17` in a test environment and select
+`passkey_ceremony_live`. This uses a virtual platform authenticator on localhost.
+It checks registration, cancellation of conditional autofill where supported,
+a subsequent discoverable sign-in, and rejection of a stale challenge.
 
 These checks do not sign in to third-party accounts, authorize payments or perform
 a Windows Hello ceremony. Physical file drops, driver resets, high-refresh presentation,

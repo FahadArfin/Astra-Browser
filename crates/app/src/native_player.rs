@@ -163,6 +163,13 @@ pub(super) struct Attempt {
 }
 
 impl Attempt {
+    fn manual_return(auto_native: bool, url: &str) -> Option<Self> {
+        if !auto_native {
+            return None;
+        }
+        Source::parse(url).map(Self::stay_on_web)
+    }
+
     fn stay_on_web(source: Source) -> Self {
         Self {
             source,
@@ -397,9 +404,8 @@ impl App {
 
     // An explicit return stays on the site for this video.
     fn go_website(&mut self, wid: u64, id: u64, url: &str) -> Result<(), String> {
-        if let Some(source) = Source::parse(url) {
-            self.native_attempts
-                .insert(id, Attempt::stay_on_web(source));
+        if let Some(attempt) = Attempt::manual_return(self.state.settings.auto_native_player, url) {
+            self.native_attempts.insert(id, attempt);
         }
         self.go_inner(wid, url)
     }
@@ -690,7 +696,9 @@ mod auto_tests {
             later + Duration::from_secs(60)
         )
         .is_none());
-        let manual = Attempt::stay_on_web(video);
+        let manual_url = "https://www.youtube.com/watch?v=aqz-KE-bpKQ";
+        assert!(Attempt::manual_return(false, manual_url).is_none());
+        let manual = Attempt::manual_return(true, manual_url).unwrap();
         assert!(Attempt::next(Some(&manual), canonical, later).is_none());
         let channel = Source::parse("https://www.twitch.tv/eslcs").unwrap();
         assert!(Attempt::next(Some(&manual), channel, now).is_some());

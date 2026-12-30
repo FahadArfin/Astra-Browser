@@ -966,6 +966,7 @@ impl App {
             | CaptureRequested(id)
             | Loading(id, _)
             | Complete(id, _)
+            | BackgroundLink(id, ..)
             | Popup(id, ..)
             | PopupClosed(id, _)
             | Notice(id, _)
@@ -1052,7 +1053,12 @@ impl App {
                     return self.sync();
                 };
                 let hwnd = self.frames[&wid].hwnd;
-                if t.url.is_empty() || !navigation::allowed(&t.url) {
+                if !navigation::allowed(&t.url)
+                    && !self
+                        .signins
+                        .get(&id)
+                        .is_some_and(|pending| pending.popup.starts_checkout_blank(&t.url))
+                {
                     t.failed = !t.url.is_empty();
                     t.loading = false;
                     drop(view);
@@ -1091,9 +1097,9 @@ impl App {
                         if let Some(p) = signin {
                             return p
                                 .popup
-                                .attach(&view.core, id, p.opener, page_events(token, id))
+                                .attach(&view, id, p.opener, page_events(token, id))
                                 .map_err(|_| {
-                                    "Could not connect sign-in. Retry from the original site."
+                                    "Could not connect the pop-up. Retry from the original site."
                                 });
                         }
                         view.core
@@ -1132,6 +1138,23 @@ impl App {
                         muted,
                     },
                 );
+                // Selection can precede asynchronous controller creation.
+                // Enter the page now that its surface is shown, provided
+                // focus is still available in this frame.
+                self.sync()?;
+                if self
+                    .state
+                    .session
+                    .window(wid)
+                    .is_some_and(|w| w.active == id)
+                    && self.live.get(&id).is_some_and(|live| {
+                        live.generation == token && live.shown && live.parent == hwnd
+                    })
+                    && self.frames[&wid].can_focus_new_content()
+                {
+                    self.focus_view(wid);
+                }
+                return Ok(());
             }
             Source { id, .. } | Title(id, _) => return self.page_metadata(token, id, event),
             Icon(id, bytes) => {
@@ -1202,6 +1225,18 @@ impl App {
                 self.notification_permission(id, request);
                 return Ok(());
             }
+            BackgroundLink(id, url, stamp) => {
+                if self.closing.is_none()
+                    && stamp.is_current()
+                    && self.live.get(&id).is_some_and(|live| live.shown)
+                {
+                    if let Some(wid) = session.window_for_tab(id) {
+                        let child = session.new_tab(wid, url, false);
+                        self.eager.push_back(child);
+                        self.dirty = true;
+                    }
+                }
+            }
             PopupClosed(id, opener) => {
                 if let Some(wid) = session.window_for_tab(id) {
                     let original = self.live.get(&id).and_then(|l| l.sign_in).is_some_and(
@@ -1223,7 +1258,11 @@ impl App {
                 }
             }
             Popup(id, url, popup) => {
-                if navigation::allowed(&url) {
+                if navigation::allowed(&url)
+                    || popup
+                        .as_ref()
+                        .is_some_and(|popup| popup.starts_checkout_blank(&url))
+                {
                     if let Some(wid) = session.window_for_tab(id) {
                         let child = session.new_tab(wid, url, !self.auto_float.presenting(id));
                         if let Some(popup) = popup {

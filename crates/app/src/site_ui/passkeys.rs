@@ -181,7 +181,7 @@ fn display(check: &Check, status: Status, autofill: Option<bool>) {
     };
     let windows = windows_authenticator_status();
     let autofill = match autofill {
-        Some(true) => "Passkey autofill\nAvailable on compatible sign-in forms.\n\n",
+        Some(true) => "Passkey autofill\nAvailable on compatible sign-in forms. If a saved suggestion fails, cancel and try the site’s passkey button or another sign-in method.\n\n",
         Some(false) => "Passkey autofill\nUnavailable on this page. You can still try the website's passkey sign-in option.\n\n",
         None => "",
     };

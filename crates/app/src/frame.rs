@@ -1568,6 +1568,27 @@ impl Frame {
         }
     }
 
+    pub(super) fn can_focus_new_content(&self) -> bool {
+        let mut foreground = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        unsafe {
+            // A controller can finish opening after the user has moved focus
+            // or a native dialog has become active.
+            GetForegroundWindow() == self.hwnd
+                && IsWindowEnabled(self.hwnd) != 0
+                && GetGUIThreadInfo(0, &mut foreground) != 0
+                && foreground.hwndActive == self.hwnd
+                && foreground.hwndCapture.is_null()
+                && foreground.flags
+                    & (GUI_INMENUMODE | GUI_INMOVESIZE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE)
+                    == 0
+                && (foreground.hwndFocus.is_null() || foreground.hwndFocus == self.hwnd)
+                && self.host.keyboard.focused_target(self.hwnd).is_none()
+        }
+    }
+
     pub fn focus_address(&self) {
         unsafe {
             SetFocus(self.edit);

@@ -170,7 +170,7 @@ PASSKEY_STATES = {
     ),
 }
 PASSKEY_AUTOFILL = {
-    True: "Available on compatible sign-in forms.",
+    True: "Available on compatible sign-in forms. If a saved suggestion fails, cancel and try the site’s passkey button or another sign-in method.",
     False: "Unavailable on this page. You can still try the website's passkey sign-in option.",
 }
 

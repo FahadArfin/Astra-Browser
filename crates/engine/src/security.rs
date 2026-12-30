@@ -2,7 +2,7 @@
 
 pub(super) mod reputation;
 
-use crate::{Event, SendEvent};
+use crate::{Event, Navigation, SendEvent, View};
 use model::{navigation, navigation::allowed, Settings};
 use serde_json::Value;
 use std::{cell::Cell, rc::Rc};
@@ -84,6 +84,48 @@ fn checkout_destination(url: &str, requester: Option<&str>) -> bool {
         )
 }
 
+const CHECKOUT_BLANK: &str = "about:blank";
+
+#[derive(Default)]
+pub(super) enum CheckoutStart {
+    #[default]
+    Normal,
+    Pending {
+        opener: u64,
+        origin: String,
+    },
+    Rejected,
+}
+
+enum CheckoutNavigation {
+    Normal,
+    InitialBlank,
+    Reject(Option<u64>),
+}
+
+impl CheckoutStart {
+    pub(super) fn allows_blank(&self, url: &str) -> bool {
+        url == CHECKOUT_BLANK && matches!(self, Self::Pending { .. })
+    }
+
+    fn check(&mut self, url: &str) -> CheckoutNavigation {
+        match self {
+            Self::Normal => CheckoutNavigation::Normal,
+            Self::Rejected => CheckoutNavigation::Reject(None),
+            Self::Pending { .. } if url == CHECKOUT_BLANK => CheckoutNavigation::InitialBlank,
+            Self::Pending { origin, .. } if checkout_destination(url, Some(origin)) => {
+                *self = Self::Normal;
+                CheckoutNavigation::Normal
+            }
+            Self::Pending { opener, .. } => {
+                let opener = *opener;
+                *self = Self::Rejected;
+                CheckoutNavigation::Reject(Some(opener))
+            }
+        }
+    }
+}
+
 fn close_allowed(url: &str, opener: &str, sign_in_origin: Option<&str>) -> bool {
     let origin = navigation::origin(url);
     !origin.is_empty()
@@ -95,25 +137,25 @@ fn close_allowed(url: &str, opener: &str, sign_in_origin: Option<&str>) -> bool 
 pub struct SignInPopup {
     opener_origin: String,
     sign_in_origin: Option<String>,
+    blank_checkout: bool,
     args: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2NewWindowRequestedEventArgs,
     deferral: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Deferral,
 }
 
 impl SignInPopup {
-    pub fn attach(
-        self,
-        core: &ICoreWebView2,
-        child: u64,
-        opener: u64,
-        send: SendEvent,
-    ) -> Result<()> {
+    pub fn starts_checkout_blank(&self, url: &str) -> bool {
+        self.blank_checkout && url == CHECKOUT_BLANK
+    }
+
+    pub fn attach(self, view: &View, child: u64, opener: u64, send: SendEvent) -> Result<()> {
         // Both controllers belong to the same STA, environment and profile.
         // Let WebView2 perform the original navigation, including POST data.
         unsafe {
             let mut token = 0;
             let opener_origin = self.opener_origin.clone();
             let sign_in_origin = self.sign_in_origin.clone();
-            core.add_WindowCloseRequested(
+            let navigation = view.navigation.clone();
+            view.core.add_WindowCloseRequested(
                 &webview2_com::WindowCloseRequestedEventHandler::create(Box::new(
                     move |sender, _| {
                         if let Some(view) = sender {
@@ -121,7 +163,8 @@ impl SignInPopup {
                             let read = view.Source(&mut raw);
                             let url = take_pwstr(raw);
                             if read.is_ok()
-                                && close_allowed(&url, &opener_origin, sign_in_origin.as_deref())
+                                && (close_allowed(&url, &opener_origin, sign_in_origin.as_deref())
+                                    || navigation.checkout_start.borrow().allows_blank(&url))
                             {
                                 send(Event::PopupClosed(child, opener));
                             }
@@ -131,7 +174,15 @@ impl SignInPopup {
                 )),
                 &mut token,
             )?;
-            self.args.SetNewWindow(core)
+            if self.blank_checkout {
+                view.navigation
+                    .checkout_start
+                    .replace(CheckoutStart::Pending {
+                        opener,
+                        origin: self.opener_origin.clone(),
+                    });
+            }
+            self.args.SetNewWindow(&view.core)
         }
     }
 }
@@ -149,12 +200,17 @@ fn popup_allowed(url: &str, block_popups: bool, user_initiated: bool) -> bool {
     (!block_popups || user_initiated) && allowed(url)
 }
 
+struct PopupRequester {
+    origin: String,
+    checkout_page: bool,
+}
+
 // A site's exception belongs only to its own top-level document. Never infer
 // the requester from the destination or from the embedding tab alone.
 fn popup_requester(
     sender: Option<&ICoreWebView2>,
     args: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2NewWindowRequestedEventArgs,
-) -> Option<String> {
+) -> Option<PopupRequester> {
     use webview2_com::Microsoft::Web::WebView2::Win32::{
         ICoreWebView2FrameInfo2, ICoreWebView2NewWindowRequestedEventArgs3,
         COREWEBVIEW2_FRAME_KIND, COREWEBVIEW2_FRAME_KIND_MAIN_FRAME,
@@ -185,7 +241,10 @@ fn popup_requester(
         let read = sender?.Source(&mut raw);
         let current = take_pwstr(raw);
         read.ok()?;
-        (origin == navigation::origin(&current)).then_some(origin)
+        (origin == navigation::origin(&current)).then(|| PopupRequester {
+            checkout_page: source == current && checkout_destination(&source, Some(&origin)),
+            origin,
+        })
     }
 }
 
@@ -200,6 +259,19 @@ fn popup_permitted(
         .is_some_and(|origin| !origin.is_empty() && settings.popup_exceptions.contains(origin));
     popup_allowed(url, settings.block_popups && !exempt, gesture)
         && (!https_only || navigation::allowed_in_https_only(url))
+}
+
+fn blank_checkout_permitted(
+    url: &str,
+    gesture: bool,
+    requester: Option<&PopupRequester>,
+    settings: &Settings,
+) -> bool {
+    matches!(url, "" | CHECKOUT_BLANK)
+        && requester.is_some_and(|requester| {
+            requester.checkout_page
+                && (gesture || settings.popup_exceptions.contains(&requester.origin))
+        })
 }
 
 thread_local! {
@@ -450,6 +522,7 @@ pub(super) fn install(
     id: u64,
     private: bool,
     profile: Rc<crate::ProfilePreferences>,
+    page: Rc<Navigation>,
     send: SendEvent,
 ) -> Result<()> {
     use webview2_com::{
@@ -544,6 +617,20 @@ pub(super) fn install(
                         let mut uri = PWSTR::null();
                         let read = args.Uri(&mut uri);
                         let url = take_pwstr(uri);
+                        if read.is_ok() {
+                            let checkout = page.checkout_start.borrow_mut().check(&url);
+                            match checkout {
+                                CheckoutNavigation::Normal => {}
+                                CheckoutNavigation::InitialBlank => return Ok(()),
+                                CheckoutNavigation::Reject(opener) => {
+                                    args.SetCancel(true)?;
+                                    if let Some(opener) = opener {
+                                        navigation(Event::PopupClosed(id, opener));
+                                    }
+                                    return Ok(());
+                                }
+                            }
+                        }
                         if read.is_err() || !allowed(&url) {
                             args.SetCancel(true)?;
                             if last_unsafe_block
@@ -630,14 +717,15 @@ pub(super) fn install(
                 args.IsUserInitiated(&mut gesture)?;
                 let mut uri = PWSTR::null();
                 let read = args.Uri(&mut uri);
-                let url = take_pwstr(uri);
+                let mut url = take_pwstr(uri);
                 read?;
                 let gesture = gesture.as_bool();
                 let check_origin = !gesture
                     && profile.current.try_borrow().is_ok_and(|settings| {
                         settings.block_popups && !settings.popup_exceptions.is_empty()
                     });
-                let requester = if check_origin {
+                let blank = matches!(url.as_str(), "" | CHECKOUT_BLANK);
+                let requester = if check_origin || blank {
                     popup_requester(sender.as_ref(), &args)
                 } else {
                     None
@@ -645,18 +733,27 @@ pub(super) fn install(
                 // A settings save or revocation also applies to open tabs.
                 // Neither COM calls nor dispatch hold a profile borrow.
                 let permitted = profile.current.try_borrow().is_ok_and(|settings| {
-                    popup_permitted(
-                        &url,
-                        gesture,
-                        requester.as_deref(),
-                        &settings,
-                        profile.https_only.get(),
-                    )
+                    if blank {
+                        blank_checkout_permitted(&url, gesture, requester.as_ref(), &settings)
+                    } else {
+                        popup_permitted(
+                            &url,
+                            gesture,
+                            requester
+                                .as_ref()
+                                .map(|requester| requester.origin.as_str()),
+                            &settings,
+                            profile.https_only.get(),
+                        )
+                    }
                 });
                 if permitted {
                     let requester = requester.or_else(|| popup_requester(sender.as_ref(), &args));
-                    let sign_in = sign_in_destination(&url, requester.as_deref());
-                    let popup = if sign_in || checkout_destination(&url, requester.as_deref()) {
+                    let requester = requester
+                        .as_ref()
+                        .map(|requester| requester.origin.as_str());
+                    let sign_in = sign_in_destination(&url, requester);
+                    let popup = if blank || sign_in || checkout_destination(&url, requester) {
                         let mut source = PWSTR::null();
                         let read = sender.as_ref().ok_or(E_POINTER)?.Source(&mut source);
                         let source = take_pwstr(source);
@@ -664,12 +761,16 @@ pub(super) fn install(
                         Some(SignInPopup {
                             opener_origin: navigation::origin(&source),
                             sign_in_origin: sign_in.then(|| navigation::origin(&url)),
+                            blank_checkout: blank,
                             deferral: args.GetDeferral()?,
                             args,
                         })
                     } else {
                         None
                     };
+                    if blank {
+                        CHECKOUT_BLANK.clone_into(&mut url);
+                    }
                     send(Event::Popup(id, url, popup));
                 } else if last_block
                     .get()
@@ -927,6 +1028,97 @@ mod tests {
             "https://accounts.google.com/return",
         ] {
             assert!(!close_allowed(url, site, None));
+        }
+    }
+
+    #[test]
+    fn blank_checkout_requires_a_top_level_checkout_and_popup_permission() {
+        let site = "https://shop.example";
+        let checkout = PopupRequester {
+            origin: site.into(),
+            checkout_page: true,
+        };
+        let ordinary = PopupRequester {
+            origin: site.into(),
+            checkout_page: false,
+        };
+        let mut settings = Settings::default();
+        assert!(!blank_checkout_permitted(
+            CHECKOUT_BLANK,
+            false,
+            Some(&checkout),
+            &settings
+        ));
+        assert!(blank_checkout_permitted(
+            CHECKOUT_BLANK,
+            true,
+            Some(&checkout),
+            &settings
+        ));
+        settings.popup_exceptions.insert(site.into());
+        assert!(blank_checkout_permitted(
+            "",
+            false,
+            Some(&checkout),
+            &settings
+        ));
+        assert!(!blank_checkout_permitted(
+            CHECKOUT_BLANK,
+            true,
+            Some(&ordinary),
+            &settings
+        ));
+        assert!(!blank_checkout_permitted(
+            CHECKOUT_BLANK,
+            true,
+            None,
+            &settings
+        ));
+        assert!(!blank_checkout_permitted(
+            "about:blank#fragment",
+            true,
+            Some(&checkout),
+            &settings
+        ));
+    }
+
+    #[test]
+    fn blank_checkout_checks_the_first_destination_then_resumes_normal_policy() {
+        let pending = || CheckoutStart::Pending {
+            opener: 22,
+            origin: "https://shop.example".into(),
+        };
+        let mut start = pending();
+        assert!(matches!(
+            start.check(CHECKOUT_BLANK),
+            CheckoutNavigation::InitialBlank
+        ));
+        assert!(matches!(
+            start.check("https://shop.example/payment/submit"),
+            CheckoutNavigation::Normal
+        ));
+        assert!(!start.allows_blank(CHECKOUT_BLANK));
+        assert!(matches!(
+            start.check("https://processor.example/redirect"),
+            CheckoutNavigation::Normal
+        ));
+
+        for rejected in [
+            "https://other.example/checkout",
+            "https://shop.example:444/checkout",
+            "http://shop.example/checkout",
+            "https://shop.example/ordinary",
+            "data:text/html,blocked",
+        ] {
+            let mut start = pending();
+            assert!(matches!(
+                start.check(rejected),
+                CheckoutNavigation::Reject(Some(22))
+            ));
+            assert!(matches!(
+                start.check("https://shop.example/payment/submit"),
+                CheckoutNavigation::Reject(None)
+            ));
         }
     }
 

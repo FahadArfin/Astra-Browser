@@ -1,6 +1,7 @@
 //! WebView2 lives on the shell's COM STA. Creation is asynchronous and all
 //! callbacks post to the same UI queue. Only visible tabs need a controller.
 
+mod background_link;
 pub mod downloads;
 pub mod eme;
 pub mod extensions;
@@ -76,6 +77,7 @@ pub enum Event {
     Complete(u64, bool),
     Audio(u64, bool),
     CaptureRequested(u64),
+    BackgroundLink(u64, String, DocumentStamp),
     Popup(u64, String, Option<security::SignInPopup>),
     PopupClosed(u64, u64),
     Notice(u64, notification::Notice),
@@ -529,10 +531,18 @@ impl View {
             id,
             private,
             view.preferences.profile.clone(),
+            view.navigation.clone(),
             send.clone(),
         )?;
         privacy::set_tracking(&view.core, &settings.tracking)?;
         downloads::install(&view.core, id, private, send.clone())?;
+        let _ = background_link::install(
+            &view.core,
+            id,
+            &view.navigation,
+            view.preferences.profile.clone(),
+            send.clone(),
+        );
         // WebView2 does not display a built-in notification permission prompt.
         // Offer our prompt only when the host can display the resulting notices.
         if notification::install(&view.core, id, send.clone()).is_ok() && !private {
@@ -597,9 +607,10 @@ impl View {
                     if policy.https_only.get() {
                         let destination =
                             read_page_text(|out| args.Uri(out), String::from_utf16_lossy);
-                        if !destination
-                            .is_ok_and(|url| model::navigation::allowed_in_https_only(&url))
-                        {
+                        if !destination.is_ok_and(|url| {
+                            model::navigation::allowed_in_https_only(&url)
+                                || started.checkout_start.borrow().allows_blank(&url)
+                        }) {
                             args.SetCancel(true)?;
                             let mut nav = 0;
                             if args.NavigationId(&mut nav).is_ok() {
@@ -914,6 +925,7 @@ fn key_binding(
 #[derive(Default)]
 struct Navigation {
     link_menu_placement: Cell<u64>,
+    checkout_start: RefCell<security::CheckoutStart>,
     pending: Cell<Option<u64>>,
     committed_content: Cell<bool>,
     revision: Cell<u64>,

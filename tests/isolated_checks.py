@@ -27,7 +27,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 SUITES = {
     "daily": ("login_persistence_live", "signin_popup_live", "upload_live",
-              "middle_click_live", "side_nav_live"),
+              "middle_click_live", "middle_link_live", "side_nav_live"),
     "daily-accounts": ("passkeys_live", "password_saving_live", "permissions_origin_live", "notifications"),
     "daily-tabs": ("recover_live", "reclaim_guards", "travel_history_live", "wheel_live"),
     "daily-content": ("extension_panel_live", "printing_live", "pip_live", "auto_float"),
@@ -50,6 +50,8 @@ CHECKS = {
     "login_persistence_live": [],
     "upload_live": ["--test-file-upload", "--timeout", "6"],
     "middle_click_live": [],
+    "middle_link_live": [],
+    "passkey_ceremony_live": [],
     "side_nav_live": [],
     "notifications": [],
     "local_suggestions": [],

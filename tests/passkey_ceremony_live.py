@@ -155,6 +155,41 @@ def ceremony(protocol, url, report):
               "The verified registration did not contain the returned credential")
         report["registration_verified"] = True
 
+        # Exercise the same transition as a sign-in form offering passkey
+        # autofill, then cancelling it in favor of its explicit sign-in button.
+        report["phase"] = "conditional_to_explicit"
+        pending, _ = server.authenticate_begin(user_verification="required")
+        request = json.dumps(dict(pending)["publicKey"])
+        call("WebAuthn.setAutomaticPresenceSimulation", {
+            "authenticatorId": authenticator, "enabled": False,
+        })
+        outcome = evaluate(f"""(async () => {{
+            if (!({page_guard})) return null;
+            if (!await PublicKeyCredential.isConditionalMediationAvailable?.()) return 'unsupported';
+            const field = document.createElement('input');
+            field.autocomplete = 'username webauthn';
+            document.body.append(field);
+            const controller = new AbortController();
+            try {{
+                const publicKey = PublicKeyCredential.parseRequestOptionsFromJSON({request});
+                const result = navigator.credentials.get({{
+                    publicKey, mediation: 'conditional', signal: controller.signal
+                }});
+                const timer = setTimeout(() => controller.abort(), 120);
+                try {{
+                    await result;
+                    return 'unexpected-selection';
+                }} finally {{ clearTimeout(timer); }}
+            }} catch (error) {{
+                return controller.signal.aborted ? error.name : 'early-failure';
+            }} finally {{ field.remove(); }}
+        }})()""")
+        call("WebAuthn.setAutomaticPresenceSimulation", {
+            "authenticatorId": authenticator, "enabled": True,
+        })
+        check(outcome in ('AbortError', 'unsupported'), "Passkey autofill did not cancel cleanly")
+        report["conditional_autofill"] = 'cancelled' if outcome == 'AbortError' else 'unsupported'
+
         report["phase"] = "assertion"
         # Omit an allowlist so the authenticator must discover the test identity.
         options, state = server.authenticate_begin(user_verification="required")
