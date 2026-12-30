@@ -76,7 +76,7 @@ pub enum Event {
     Complete(u64, bool),
     Audio(u64, bool),
     CaptureRequested(u64),
-    Popup(u64, String, Option<security::GooglePopup>),
+    Popup(u64, String, Option<security::SignInPopup>),
     PopupClosed(u64, u64),
     Notice(u64, notification::Notice),
     NotificationPermission(u64, notification::PermissionRequest),

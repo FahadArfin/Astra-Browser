@@ -6,7 +6,7 @@ pub(super) struct PendingSignIn {
     opener: u64,
     generation: u64,
     url: String,
-    popup: engine::security::GooglePopup,
+    popup: engine::security::SignInPopup,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1072,6 +1072,9 @@ impl App {
                 let should_mute = t.muted || self.state.settings.muted_sites.contains(&origin);
                 let mut muted = false;
                 let signin = self.signins.remove(&id);
+                let sign_in = signin
+                    .as_ref()
+                    .map(|p| (p.opener, p.generation, Instant::now()));
                 let result = view
                     .update_preferences(&self.state.settings)
                     .map_err(|_| "Could not activate this tab’s content filters.")
@@ -1085,9 +1088,13 @@ impl App {
                         // Apply restored mute before the page can start playing.
                         // Synchronization retries if the controller rejects it here.
                         muted = should_mute && apply_view_mute(&view, true);
-                        if let Some(p)=signin {
-                            return p.popup.attach(&view.core,id,p.opener,page_events(token,id))
-                              .map_err(|_|"Could not connect Google sign-in. Retry from the original site.");
+                        if let Some(p) = signin {
+                            return p
+                                .popup
+                                .attach(&view.core, id, p.opener, page_events(token, id))
+                                .map_err(|_| {
+                                    "Could not connect sign-in. Retry from the original site."
+                                });
                         }
                         view.core
                             .Navigate(&HSTRING::from(&t.url))
@@ -1103,6 +1110,7 @@ impl App {
                 self.live.insert(
                     id,
                     Live {
+                        sign_in,
                         view,
                         parent: hwnd,
                         hidden: None,
@@ -1196,7 +1204,17 @@ impl App {
             }
             PopupClosed(id, opener) => {
                 if let Some(wid) = session.window_for_tab(id) {
-                    if session.window(wid).is_some_and(|w| w.active == id)
+                    let original = self.live.get(&id).and_then(|l| l.sign_in).is_some_and(
+                        |(source, generation, _)| {
+                            source == opener
+                                && self
+                                    .live
+                                    .get(&source)
+                                    .is_some_and(|l| l.generation == generation)
+                        },
+                    );
+                    if original
+                        && session.window(wid).is_some_and(|w| w.active == id)
                         && session.window_for_tab(opener) == Some(wid)
                     {
                         session.select(opener);

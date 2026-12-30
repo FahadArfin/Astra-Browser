@@ -530,6 +530,21 @@ impl App {
                 .shrink_to(checked_capacity.saturating_mul(2));
         }
         let mut candidates = Vec::new();
+        // Keep a sign-in round trip alive while the user chooses an account
+        // or completes MFA. Closing either controller ends protection.
+        let mut signing_in = std::collections::HashSet::new();
+        for (&child, live) in &self.live {
+            if let Some((parent, generation, start)) = live.sign_in {
+                if now.saturating_duration_since(start) < Duration::from_secs(300)
+                    && self
+                        .live
+                        .get(&parent)
+                        .is_some_and(|l| l.generation == generation)
+                {
+                    signing_in.extend([parent, child]);
+                }
+            }
+        }
         // Walk the session once instead of scanning its tabs for each view.
         for tab in self.state.session.windows.iter().flat_map(|w| &w.tabs) {
             let id = tab.id;
@@ -552,6 +567,7 @@ impl App {
             }
             let Some(hidden) = live.hidden else { continue };
             if live.shown
+                || signing_in.contains(&id)
                 || live.inspecting
                 || live.view.capture_blocks_reclaim()
                 || !background(&self.state.session, id)

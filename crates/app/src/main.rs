@@ -364,6 +364,8 @@ impl Drop for Capture {
 }
 
 struct Live {
+    // Opener id and controller generation. Never persisted across restores.
+    sign_in: Option<(u64, u64, Instant)>,
     view: View,
     parent: HWND,
     hidden: Option<Instant>,

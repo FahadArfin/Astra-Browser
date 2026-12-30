@@ -41,18 +41,50 @@ impl NavigationBlock {
     }
 }
 
-// Only a permitted Google identity popup needs an opener relationship.
-// Ordinary links continue to open independently.
-fn google_identity(url: &str) -> bool {
-    navigation::origin(url) == "https://accounts.google.com"
+// The normal popup/gesture policy runs first. Avoid giving ordinary
+// destinations an opener just because a URL contains a login keyword.
+fn identity_provider(origin: &str, path: &str) -> bool {
+    match origin {
+        "https://accounts.google.com"
+        | "https://login.microsoftonline.com"
+        | "https://login.live.com"
+        | "https://appleid.apple.com"
+        | "https://account.apple.com" => true,
+        "https://github.com" => matches!(path, "/login/oauth/authorize" | "/login"),
+        "https://www.facebook.com" => path == "/dialog/oauth" || path.ends_with("/dialog/oauth"),
+        "https://discord.com" | "https://id.twitch.tv" => path == "/oauth2/authorize",
+        _ => false,
+    }
 }
 
-pub struct GooglePopup {
+fn sign_in_destination(url: &str, requester: Option<&str>) -> bool {
+    let Some(parsed) = navigation::web_url(url) else {
+        return false;
+    };
+    let origin = parsed.origin().ascii_serialization();
+    let path = parsed.path().trim_end_matches('/');
+    identity_provider(&origin, path)
+        || (requester == Some(origin.as_str())
+            && navigation::allowed_in_https_only(url)
+            && matches!(
+                path.split('/').nth(1),
+                Some("login" | "signin" | "sign-in" | "oauth" | "oauth2" | "auth" | "sso")
+            ))
+}
+
+fn close_allowed(url: &str, opener: &str, initial: &str) -> bool {
+    let origin = navigation::origin(url);
+    !origin.is_empty() && (origin == initial || origin == opener || sign_in_destination(url, None))
+}
+
+pub struct SignInPopup {
+    opener_origin: String,
+    initial_origin: String,
     args: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2NewWindowRequestedEventArgs,
     deferral: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Deferral,
 }
 
-impl GooglePopup {
+impl SignInPopup {
     pub fn attach(
         self,
         core: &ICoreWebView2,
@@ -64,6 +96,8 @@ impl GooglePopup {
         // Let WebView2 perform the original navigation, including POST data.
         unsafe {
             let mut token = 0;
+            let opener_origin = self.opener_origin.clone();
+            let initial_origin = self.initial_origin.clone();
             core.add_WindowCloseRequested(
                 &webview2_com::WindowCloseRequestedEventHandler::create(Box::new(
                     move |sender, _| {
@@ -71,7 +105,8 @@ impl GooglePopup {
                             let mut raw = PWSTR::null();
                             let read = view.Source(&mut raw);
                             let url = take_pwstr(raw);
-                            if read.is_ok() && google_identity(&url) {
+                            if read.is_ok() && close_allowed(&url, &opener_origin, &initial_origin)
+                            {
                                 send(Event::PopupClosed(child, opener));
                             }
                         }
@@ -86,7 +121,7 @@ impl GooglePopup {
 }
 
 // Rejected, canceled and stale requests must also release the opener.
-impl Drop for GooglePopup {
+impl Drop for SignInPopup {
     fn drop(&mut self) {
         unsafe {
             let _ = self.deferral.Complete();
@@ -603,8 +638,15 @@ pub(super) fn install(
                     )
                 });
                 if permitted {
-                    let popup = if google_identity(&url) {
-                        Some(GooglePopup {
+                    let requester = requester.or_else(|| popup_requester(sender.as_ref(), &args));
+                    let popup = if sign_in_destination(&url, requester.as_deref()) {
+                        let mut source = PWSTR::null();
+                        let read = sender.as_ref().ok_or(E_POINTER)?.Source(&mut source);
+                        let source = take_pwstr(source);
+                        read?;
+                        Some(SignInPopup {
+                            opener_origin: navigation::origin(&source),
+                            initial_origin: navigation::origin(&url),
                             deferral: args.GetDeferral()?,
                             args,
                         })
@@ -765,7 +807,10 @@ mod tests {
 
     #[test]
     fn google_popup_scope_is_exact() {
-        assert!(google_identity("https://accounts.google.com/gsi/select"));
+        assert!(sign_in_destination(
+            "https://accounts.google.com/gsi/select",
+            None
+        ));
         for url in [
             "http://accounts.google.com/",
             "https://accounts.google.com.example.org/",
@@ -773,8 +818,47 @@ mod tests {
             "https://accounts.google.com@evil.example/",
             "https://www.google.com/",
         ] {
-            assert!(!google_identity(url));
+            assert!(!sign_in_destination(url, None));
         }
+    }
+
+    #[test]
+    fn login_popups_keep_only_expected_relationships() {
+        for url in [
+            "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
+            "https://appleid.apple.com/auth/authorize",
+            "https://github.com/login/oauth/authorize?client_id=a",
+            "https://discord.com/oauth2/authorize",
+            "https://id.twitch.tv/oauth2/authorize",
+            "https://www.facebook.com/v21.0/dialog/oauth",
+        ] {
+            assert!(sign_in_destination(url, None));
+        }
+        let site = "https://example.org";
+        assert!(sign_in_destination(
+            "https://example.org/auth/google",
+            Some(site)
+        ));
+        for url in [
+            "https://example.org/authors",
+            "https://example.org/news?next=/login",
+            "https://github.com/repo",
+            "https://login.live.com.evil.example/",
+            "https://other.org/login",
+            "about:blank",
+        ] {
+            assert!(!sign_in_destination(url, Some(site)));
+        }
+        assert!(close_allowed(
+            "https://example.org/callback",
+            site,
+            "https://login.live.com"
+        ));
+        assert!(!close_allowed(
+            "https://other.org/callback",
+            site,
+            "https://login.live.com"
+        ));
     }
 
     #[test]

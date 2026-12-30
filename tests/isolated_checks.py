@@ -37,6 +37,7 @@ CHECKS = {
     "travel_history_live": [],
     "visual": [],
     "titlebar": [],
+    "signin_popup_live": [],
     "local_suggestions": [],
     "wizard": [],
     "pip_live": [],
