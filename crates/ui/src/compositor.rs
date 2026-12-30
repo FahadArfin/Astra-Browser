@@ -298,27 +298,6 @@ impl Compositor {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG};
-
-    #[test]
-    fn only_device_failure_codes_invalidate_the_shared_gpu_directly() {
-        for error in [
-            D2DERR_RECREATE_TARGET,
-            DXGI_ERROR_DEVICE_HUNG,
-            DXGI_ERROR_DEVICE_REMOVED,
-            DXGI_ERROR_DEVICE_RESET,
-            DXGI_ERROR_DRIVER_INTERNAL_ERROR,
-        ] {
-            assert!(is_device_loss(error));
-        }
-        assert!(!is_device_loss(E_FAIL));
-        assert!(!is_device_loss(E_INVALIDARG));
-    }
-}
-
 impl Drop for Compositor {
     fn drop(&mut self) {
         unsafe { self.detach() };
@@ -346,5 +325,26 @@ impl Drop for SurfaceUpdate<'_> {
                 let _ = self.surface.EndDraw();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG};
+
+    #[test]
+    fn only_device_failure_codes_invalidate_the_shared_gpu_directly() {
+        for error in [
+            D2DERR_RECREATE_TARGET,
+            DXGI_ERROR_DEVICE_HUNG,
+            DXGI_ERROR_DEVICE_REMOVED,
+            DXGI_ERROR_DEVICE_RESET,
+            DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+        ] {
+            assert!(is_device_loss(error));
+        }
+        assert!(!is_device_loss(E_FAIL));
+        assert!(!is_device_loss(E_INVALIDARG));
     }
 }

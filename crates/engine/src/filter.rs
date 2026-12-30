@@ -2,7 +2,7 @@
 //! sources, which include frames and dedicated workers. Each WebView2 profile
 //! also elects one live WebView to filter shared and service worker requests.
 
-use crate::{AppliedPreferences, PreferenceSnapshot};
+use crate::{AppliedPreferences, Navigation, PreferenceSnapshot, ProfilePreferences};
 use model::{navigation, Settings};
 use std::{
     cell::{Cell, RefCell},
@@ -316,6 +316,38 @@ fn document_url(uri: CoTaskMemPWSTR<'_>) -> Option<Url> {
     )
 }
 
+fn is_document_request(args: &ICoreWebView2WebResourceRequestedEventArgs) -> bool {
+    let mut kind = COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS::default();
+    args.cast::<ICoreWebView2WebResourceRequestedEventArgs2>()
+        .is_ok_and(|args| unsafe { args.RequestedSourceKind(&mut kind) }.is_ok())
+        && kind == COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_DOCUMENT
+}
+
+fn document_compatibility_mode(
+    view: Option<&ICoreWebView2>,
+    args: &ICoreWebView2WebResourceRequestedEventArgs,
+    navigation: &Rc<Navigation>,
+    policy: &ProfilePreferences,
+) -> bool {
+    let Some(view) = view else {
+        return false;
+    };
+    if policy.current.borrow().compatibility_sites.is_empty() {
+        return false;
+    }
+    // Shared and service workers can be routed through another site's view.
+    // Only grant the exception to document requests under a committed source.
+    let Some(document) = navigation.stamp(true) else {
+        return false;
+    };
+    if !is_document_request(args) {
+        return false;
+    }
+    let source = unsafe { crate::read_page_text(|out| view.Source(out), String::from_utf16_lossy) };
+    source
+        .is_ok_and(|url| document.is_current() && policy.current.borrow().compatibility_mode(&url))
+}
+
 /// Shared and service workers are routed through a profile owner and cannot
 /// inherit that view's exceptions. Confirm document attribution with a
 /// browser-provided request origin and the view's exact top-level origin.
@@ -326,15 +358,10 @@ fn document_has_tracker_exception(
     settings: &Settings,
     host: &str,
 ) -> Option<bool> {
+    if !is_document_request(args) {
+        return None;
+    }
     unsafe {
-        let mut kind = COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS::default();
-        args.cast::<ICoreWebView2WebResourceRequestedEventArgs2>()
-            .ok()?
-            .RequestedSourceKind(&mut kind)
-            .ok()?;
-        if kind != COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_DOCUMENT {
-            return None;
-        }
         let headers = request.Headers().ok()?;
         let mut raw = PWSTR::null();
         let read = headers.GetHeader(w!("Referer"), &mut raw);
@@ -450,23 +477,20 @@ fn player_artwork(page: &Url, image: &Url) -> bool {
     }
 }
 
+fn artwork_host(host: &str) -> bool {
+    matches!(
+        host,
+        "static-cdn.jtvnw.net"
+            | "i.ytimg.com"
+            | "i1.ytimg.com"
+            | "i2.ytimg.com"
+            | "i3.ytimg.com"
+            | "i4.ytimg.com"
+    )
+}
+
 unsafe fn skip_artwork(view: Option<&ICoreWebView2>, uri: &[u16]) -> bool {
     if uri.len() > 4096 {
-        return false;
-    }
-    let candidate = with_http_host(uri, |host, _| {
-        matches!(
-            host,
-            "static-cdn.jtvnw.net"
-                | "i.ytimg.com"
-                | "i1.ytimg.com"
-                | "i2.ytimg.com"
-                | "i3.ytimg.com"
-                | "i4.ytimg.com"
-        )
-    })
-    .unwrap_or(false);
-    if !candidate {
         return false;
     }
     let Some(view) = view else {
@@ -625,6 +649,11 @@ fn hand_off(remaining: Vec<Rc<Filter>>) {
     }
 }
 
+enum Block {
+    Host,
+    Artwork,
+}
+
 /// Register once before navigation. Always intercept HTTP documents because
 /// HTTPS-only can change while the controller is open. Subresource registrations
 /// remain opt-in. Controller close releases the handler.
@@ -633,7 +662,8 @@ pub(super) fn install(
     profile: &ICoreWebView2Profile,
     private: bool,
     settings: AppliedPreferences,
-    policy: Rc<crate::ProfilePreferences>,
+    policy: Rc<ProfilePreferences>,
+    navigation: Rc<Navigation>,
 ) -> Result<Rc<Filter>> {
     let (active, lean) = {
         let current = settings.try_borrow().map_err(|_| E_UNEXPECTED)?;
@@ -676,7 +706,7 @@ pub(super) fn install(
     let handler = WebResourceRequestedEventHandler::create(Box::new(move |sender, args| {
         let args = args.ok_or(E_POINTER)?;
         // WebView2 invokes the callback on the controller's UI apartment.
-        // Read source metadata only for preset matches with site exceptions.
+        // Read source metadata only for requests eligible for an optional rule.
         unsafe {
             let mut context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT::default();
             args.ResourceContext(&mut context)?;
@@ -702,8 +732,7 @@ pub(super) fn install(
             if !subresource(context) {
                 return Ok(());
             }
-            let artwork;
-            {
+            let block = {
                 let mut raw = PWSTR::null();
                 let request = args.Request()?;
                 let read = request.Uri(&mut raw);
@@ -716,46 +745,47 @@ pub(super) fn install(
                 }
                 // WebView2 returned a NUL-terminated buffer owned by the guard.
                 let uri = uri.as_wide();
-                let lean = context == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE
-                    && settings
-                        .try_borrow()
-                        .map_err(|_| E_UNEXPECTED)?
-                        .lean_streaming;
-                artwork = lean && skip_artwork(sender.as_ref(), uri);
-                if !artwork {
-                    let current = settings.try_borrow().map_err(|_| E_UNEXPECTED)?;
-                    if !enabled(&current) {
-                        return Ok(());
+                let current = settings.try_borrow().map_err(|_| E_UNEXPECTED)?;
+                with_http_host(uri, |host, domain| {
+                    if current.host_rules.blocks(host, domain) {
+                        return Some(Block::Host);
                     }
-                    let block = with_http_host(uri, |host, domain| {
-                        if (current.block_ads && domain && ad_host(host))
-                            || current.host_rules.blocks(host, domain)
-                        {
-                            return true;
-                        }
-                        if !current.block_known_trackers
-                            || !domain
-                            || !preset_tracker(host, &current.tracker_exceptions)
-                        {
-                            return false;
-                        }
-                        if current.tracker_site_exceptions.is_empty() {
-                            return true;
-                        }
-                        // Release the settings borrow before asking WebView2 for attribution.
-                        let snapshot = Rc::clone(&current);
-                        drop(current);
-                        !sender.as_ref().is_some_and(|view| {
+                    let ad = current.block_ads && domain && ad_host(host);
+                    let tracker = !ad
+                        && current.block_known_trackers
+                        && domain
+                        && preset_tracker(host, &current.tracker_exceptions);
+                    let artwork = current.lean_streaming
+                        && context == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE
+                        && artwork_host(host);
+                    if !(ad || tracker || artwork) {
+                        return None;
+                    }
+                    // Release the settings borrow before asking WebView2 for attribution.
+                    let snapshot = Rc::clone(&current);
+                    drop(current);
+                    if document_compatibility_mode(sender.as_ref(), &args, &navigation, &policy) {
+                        return None;
+                    }
+                    if artwork && skip_artwork(sender.as_ref(), uri) {
+                        return Some(Block::Artwork);
+                    }
+                    if ad {
+                        return Some(Block::Host);
+                    }
+                    let exempt = tracker
+                        && !snapshot.tracker_site_exceptions.is_empty()
+                        && sender.as_ref().is_some_and(|view| {
                             document_has_tracker_exception(view, &args, &request, &snapshot, host)
                                 .unwrap_or(false)
-                        })
-                    })
-                    .unwrap_or(false);
-                    if !block {
-                        return Ok(());
-                    }
-                }
-            }
+                        });
+                    (tracker && !exempt).then_some(Block::Host)
+                })
+                .flatten()
+            };
+            let Some(block) = block else {
+                return Ok(());
+            };
             let env = sender
                 .ok_or(E_POINTER)?
                 .cast::<ICoreWebView2_2>()?
@@ -767,7 +797,7 @@ pub(super) fn install(
                 w!("Cache-Control: no-store\r\nContent-Length: 0\r\n"),
             )?;
             args.SetResponse(&response)?;
-            if artwork {
+            if matches!(block, Block::Artwork) {
                 count.set(count.get().saturating_add(1));
             }
             Ok(())

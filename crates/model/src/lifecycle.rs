@@ -179,6 +179,7 @@ pub fn decide(
         || tab.loading
         || tab.failed
         || risk != Some(Risk::Clear)
+        || settings.compatibility_mode(&tab.url)
         || excluded_for_sleep(&tab.url, &settings.exclusions, false)
     {
         return State::ActiveBackground;
@@ -337,6 +338,7 @@ mod tests {
     fn local_protections_override_a_clear_probe() {
         let settings = Settings {
             exclusions: vec!["example.net".into()],
+            compatibility_sites: ["https://compat.example.org".into()].into(),
             ..Settings::default()
         };
         for tab in [
@@ -363,6 +365,10 @@ mod tests {
             },
             Tab {
                 url: "https://cdn.example.net".into(),
+                ..page()
+            },
+            Tab {
+                url: "https://compat.example.org/document".into(),
                 ..page()
             },
             Tab {

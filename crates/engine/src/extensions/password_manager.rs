@@ -333,11 +333,8 @@ fn append_shortcut_conflict(
         }
     } else if shortcut_settings.is_some() {
         match extension_conflict(key, defaults) {
-            Some((Action::PasteGo, _)) => {
+            Some((action, _)) if action != Action::Escape => {
                 out.push_str(" · released to WebView2 input where supported");
-            }
-            Some((action, label)) if action != Action::Escape => {
-                let _ = write!(out, " · Astra still reserves the former {label} shortcut");
             }
             _ if validate("Extensions", key) => {
                 out.push_str(" · no Astra shortcut conflict found");
@@ -460,7 +457,7 @@ mod tests {
     }
 
     #[test]
-    fn installed_review_distinguishes_active_released_and_reserved_shortcuts() {
+    fn installed_review_distinguishes_active_and_released_shortcuts() {
         let manifest: Manifest = serde_json::from_value(json!({
             "name": "Bitwarden fixture", "version": "1", "manifest_version": 3,
             "commands": {
@@ -480,7 +477,7 @@ mod tests {
         let mut review = String::new();
         append_review(&manifest, "Bitwarden fixture", Some(&settings), &mut review);
         assert!(review.contains("\"Ctrl+Shift+L\" · released to WebView2 input where supported"));
-        assert!(review.contains("\"F5\" · Astra still reserves the former Reload shortcut"));
+        assert!(review.contains("\"F5\" · released to WebView2 input where supported"));
         assert!(review.contains("\"Ctrl+Shift+K\" · Astra active shortcut for Paste and go"));
     }
 }

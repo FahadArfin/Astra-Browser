@@ -2,10 +2,10 @@
 
 pub(super) mod reputation;
 
-use crate::{Event, Navigation, SendEvent, View};
+use crate::{DocumentStamp, Event, Navigation, SendEvent, View};
 use model::{navigation, navigation::allowed, Settings};
 use serde_json::Value;
-use std::{cell::Cell, rc::Rc};
+use std::{cell::Cell, rc::Rc, time::Instant};
 use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_WEB_ERROR_STATUS;
 use webview2_com::{
     take_pwstr, ExecuteScriptCompletedHandler, LaunchingExternalUriSchemeEventHandler,
@@ -38,6 +38,94 @@ impl NavigationBlock {
             Self::UnsafeDestination => "Blocked unsafe navigation",
             Self::ExternalApp => "Blocked external app launch",
         }
+    }
+}
+
+pub struct ExternalAppRequest {
+    uri: String,
+    origin: String,
+    document: DocumentStamp,
+    created: Instant,
+}
+
+impl ExternalAppRequest {
+    pub fn uri(&self) -> &str {
+        &self.uri
+    }
+
+    pub fn origin(&self) -> &str {
+        &self.origin
+    }
+
+    pub fn is_current(&self) -> bool {
+        self.document.is_current()
+    }
+
+    pub fn is_recent(&self) -> bool {
+        self.created.elapsed().as_secs() < 3
+    }
+}
+
+fn external_app_uri(raw: &str) -> bool {
+    let Some((scheme, destination)) = raw.split_once(':') else {
+        return false;
+    };
+    if destination.is_empty()
+        || raw.len() > 2048
+        || raw.bytes().any(|byte| {
+            !(b'!'..=b'~').contains(&byte) || matches!(byte, b'"' | b'<' | b'>' | b'\\')
+        })
+        || ![
+            "mailto", "tel", "sms", "discord", "spotify", "zoommtg", "msteams", "slack",
+        ]
+        .iter()
+        .any(|allowed| scheme.eq_ignore_ascii_case(allowed))
+    {
+        return false;
+    }
+    // Reject invalid escapes and characters that could be interpreted as a
+    // control character or a quoting delimiter by a registered handler.
+    if raw.match_indices('%').any(|(index, _)| {
+        raw.get(index + 1..index + 3)
+            .and_then(|encoded| u8::from_str_radix(encoded, 16).ok())
+            .is_none_or(|byte| byte.is_ascii_control() || matches!(byte, b'"' | b'\\'))
+    }) {
+        return false;
+    }
+    url::Url::parse(raw).is_ok_and(|uri| uri.username().is_empty() && uri.password().is_none())
+}
+
+fn external_app_request(
+    sender: Option<&ICoreWebView2>,
+    page: &Rc<Navigation>,
+    uri: &str,
+) -> Option<ExternalAppRequest> {
+    let document = page.stamp(true)?;
+    let mut source = PWSTR::null();
+    let read = unsafe { sender?.Source(&mut source) };
+    let source = take_pwstr(source);
+    read.ok()?;
+    let origin = navigation::origin(&source);
+    if origin.is_empty() {
+        return None;
+    }
+    Some(ExternalAppRequest {
+        uri: uri.to_owned(),
+        origin,
+        document,
+        created: Instant::now(),
+    })
+}
+
+fn enqueue_external_prompt(
+    last: &Cell<Option<Instant>>,
+    send: &SendEvent,
+    id: u64,
+    request: ExternalAppRequest,
+) {
+    if last.get().is_none_or(|at| at.elapsed().as_secs() >= 1) {
+        last.set(Some(request.created));
+        send(Event::ExternalAppRequested(id, request));
     }
 }
 
@@ -421,7 +509,7 @@ fn https_status(state: Option<&Value>) -> &'static str {
 // Return only edit risk and the top-level scroll offset. Never pass field contents,
 // names or markup to native code.
 const CLOSE_CHECK: &str = r#"
-(() => {
+sampleScroll => {
     if (!document.documentElement || document.readyState === 'loading') return [true, null];
     const risk = (() => {
         const active = document.activeElement;
@@ -458,22 +546,8 @@ const CLOSE_CHECK: &str = r#"
         }
         return false;
     })();
-    let scroll = null;
-    try {
-        const root = document.scrollingElement;
-        // Keep the saved target while a feed is only partway through restoration.
-        if (root && !document[Symbol.for('astra.scrollRestore')]) {
-            const y = window.scrollY;
-            const available = Math.max(0, root.scrollHeight - root.clientHeight);
-            if (Number.isFinite(y) && y >= 0 && y <= 2147483647 && y <= available + 1) {
-                scroll = Math.round(Math.min(y, available));
-            }
-        }
-    } catch {
-        // A page can interfere with the scroll read. Preserve the edit check.
-    }
-    return [risk, scroll];
-})()
+    return [risk, sampleScroll()];
+}
 "#;
 
 fn close_check_result(json: &str) -> (bool, Option<i32>) {
@@ -493,7 +567,11 @@ fn close_check_result(json: &str) -> (bool, Option<i32>) {
 /// be missed. The caller must recheck tab/navigation identity before using
 /// the scroll sample. Queue UI work in `cb`, which can run immediately if
 /// dispatch fails.
-pub fn edits(core: &ICoreWebView2, cb: impl FnOnce(bool, Option<i32>) + 'static) {
+pub fn edits(
+    core: &ICoreWebView2,
+    capture_scroll: bool,
+    cb: impl FnOnce(bool, Option<i32>) + 'static,
+) {
     let pending = Rc::new(Cell::new(Some(cb)));
     let completion = pending.clone();
     let handler = ExecuteScriptCompletedHandler::create(Box::new(move |status, json| {
@@ -507,8 +585,14 @@ pub fn edits(core: &ICoreWebView2, cb: impl FnOnce(bool, Option<i32>) + 'static)
         }
         Ok(())
     }));
+    let sample = if capture_scroll {
+        crate::media::SCROLL_SAMPLE
+    } else {
+        "() => null"
+    };
+    let script = HSTRING::from(format!("({CLOSE_CHECK})({sample})"));
     // SAFETY: Dispatch on the controller's UI apartment. No nested message pump.
-    if unsafe { core.ExecuteScript(&HSTRING::from(CLOSE_CHECK), &handler) }.is_err() {
+    if unsafe { core.ExecuteScript(&script, &handler) }.is_err() {
         if let Some(cb) = pending.take() {
             cb(true, None);
         }
@@ -534,6 +618,9 @@ pub(super) fn install(
     let certificate_events = send.clone();
     let navigation = send.clone();
     let external = send.clone();
+    let external_prompt = Rc::new(Cell::new(None::<Instant>));
+    let navigation_prompt = external_prompt.clone();
+    let popup_page = page.clone();
 
     // SAFETY: All calls and callbacks run on the controller's UI apartment.
     // The callbacks retain no controller and only enqueue native UI events.
@@ -556,19 +643,24 @@ pub(super) fn install(
         options.SetIsBuiltInErrorPageEnabled(true)?;
         // Both preferences apply to the whole WebView2 profile.
         let password_saving = !private && profile.password_saving.get();
+        let general_autofill = !private && profile.general_autofill.get();
         if password_saving {
             crate::privacy::set_password_saving(&core.cast()?, true)?;
         } else {
             options.SetIsPasswordAutosaveEnabled(false)?;
         }
-        options.SetIsGeneralAutofillEnabled(false)?;
+        if general_autofill {
+            crate::privacy::set_general_autofill(&core.cast()?, true)?;
+        } else {
+            options.SetIsGeneralAutofillEnabled(false)?;
+        }
         // Fail closed before navigation, including in private controllers,
         // if a runtime or managed profile ignores either preference.
         let mut autosave = BOOL::from(true);
         let mut autofill = BOOL::from(true);
         options.IsPasswordAutosaveEnabled(&mut autosave)?;
         options.IsGeneralAutofillEnabled(&mut autofill)?;
-        if autosave.as_bool() != password_saving || autofill.as_bool() {
+        if autosave.as_bool() != password_saving || autofill.as_bool() != general_autofill {
             return Err(windows::Win32::Foundation::E_ACCESSDENIED.into());
         }
         let mut token = 0;
@@ -633,6 +725,26 @@ pub(super) fn install(
                         }
                         if read.is_err() || !allowed(&url) {
                             args.SetCancel(true)?;
+                            if read.is_ok() && external_app_uri(&url) {
+                                let mut gesture = BOOL::default();
+                                let mut redirected = BOOL::from(true);
+                                let direct_gesture = args.IsUserInitiated(&mut gesture).is_ok()
+                                    && gesture.as_bool()
+                                    && args.IsRedirected(&mut redirected).is_ok()
+                                    && !redirected.as_bool();
+                                let request = direct_gesture
+                                    .then(|| external_app_request(sender.as_ref(), &page, &url))
+                                    .flatten();
+                                if let Some(request) = request {
+                                    enqueue_external_prompt(
+                                        &navigation_prompt,
+                                        &navigation,
+                                        id,
+                                        request,
+                                    );
+                                    return Ok(());
+                                }
+                            }
                             if last_unsafe_block
                                 .get()
                                 .is_none_or(|at| at.elapsed().as_secs() >= 1)
@@ -720,6 +832,16 @@ pub(super) fn install(
                 let mut url = take_pwstr(uri);
                 read?;
                 let gesture = gesture.as_bool();
+                if gesture && external_app_uri(&url) {
+                    let request = popup_requester(sender.as_ref(), &args).and_then(|requester| {
+                        external_app_request(sender.as_ref(), &popup_page, &url)
+                            .filter(|request| request.origin == requester.origin)
+                    });
+                    if let Some(request) = request {
+                        enqueue_external_prompt(&external_prompt, &send, id, request);
+                        return Ok(());
+                    }
+                }
                 let check_origin = !gesture
                     && profile.current.try_borrow().is_ok_and(|settings| {
                         settings.block_popups && !settings.popup_exceptions.is_empty()
@@ -1192,5 +1314,46 @@ mod tests {
             assert!(!popup_allowed(url, false, true));
             assert!(!popup_allowed(url, false, false));
         }
+    }
+
+    #[test]
+    fn external_app_allowlist_accepts_supported_link_schemes() {
+        for uri in [
+            "MAILTO:contact@example.test?subject=Meeting%20notes",
+            "tel:+12025550123",
+            "sms:+12025550123",
+            "discord://-/channels/123/456",
+            "spotify:track:123",
+            "zoommtg://zoom.us/join?confno=123456789",
+            "msteams:https://teams.microsoft.com/l/meetup-join/abc",
+            "slack://open?team=T123456",
+        ] {
+            assert!(external_app_uri(uri), "{uri}");
+        }
+    }
+
+    #[test]
+    fn external_app_allowlist_rejects_ambiguous_or_unsafe_links() {
+        for uri in [
+            "mailto:",
+            " mailto:contact@example.test",
+            "mailto:contact@example.test?subject=%0Atext",
+            "mailto:contact@example.test?subject=%00text",
+            "mailto:contact@example.test?subject=%22text",
+            "mailto:contact@example.test?subject=%5ctext",
+            "mailto:contact@example.test?subject=%2Gtext",
+            "mailto:contact@example.test?subject=\"text\"",
+            "mailto:contact@example.test?subject=\u{202e}text",
+            "zoommtg://user:password@zoom.us/join",
+            "file:///C:/Windows/explorer.exe",
+            "javascript:alert(1)",
+            "ms-settings:privacy",
+            "ms-appinstaller:?source=https://example.test/sample.msix",
+            "unknown:link",
+            "https://example.test/",
+        ] {
+            assert!(!external_app_uri(uri), "{uri}");
+        }
+        assert!(!external_app_uri(&format!("mailto:{}", "a".repeat(2048))));
     }
 }

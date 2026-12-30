@@ -1,4 +1,4 @@
-"""Verify Astra's WebView2 password-saving preferences on a non-input desktop.
+"""Verify Astra's WebView2 password and general autofill controls on a non-input desktop.
 
     python -B tests/isolated_checks.py --exe target/release/astra.exe \
         --out out/password-saving --seconds 60 password_saving_live
@@ -29,7 +29,10 @@ from wizard import disposable_workspace
 
 
 TITLE = "WebView2 password saving"
+AUTOFILL_TITLE = "WebView2 general autofill"
+AUTOFILL_CLEAR_TITLE = "Remove saved WebView2 form data"
 PASSWORD_ON = "WebView2 password autosave is on. General autofill is off."
+BOTH_ON = "WebView2 password autosave and general autofill are both on for this profile."
 SAVING_RESULT = {
     True: "WebView2 password saving is on for this Astra profile.",
     False: ("WebView2 password saving is off for this Astra profile. "
@@ -51,17 +54,25 @@ class PasswordSavingRun(CredentialRun):
         require(self.scalar(prompt, DM_GETDEFID) == ((DC_HASDEFID << 16) | IDCANCEL),
                 "The password preference confirmation does not default to No")
 
-    def set_saving(self, *, enabled, accept):
+    def set_saving(self, *, enabled, accept, general_autofill=False):
         before = self.context()
         verb = "Turn on" if enabled else "Turn off"
+        title = AUTOFILL_TITLE if general_autofill else TITLE
         menu = self.open_password_tools()
-        action = f"{verb} WebView2 password saving…"
+        action = f"{verb} {title}…"
         self.select_row(menu, action)
-        prompt = self.dialog(TITLE)
+        prompt = self.dialog(title)
         text = self.detail(prompt)
-        require(text.startswith(f"{verb} WebView2 password saving for the Astra profile {self.profile_name}?"),
-                "The password-saving confirmation did not name the current Astra profile")
-        if enabled:
+        require(text.startswith(f"{verb} {title} for the Astra profile {self.profile_name}?"),
+                "The autofill confirmation did not name the current Astra profile")
+        if general_autofill and enabled:
+            require("every website in this profile" in text
+                    and "Password saving has its own setting" in text,
+                    "General autofill consent omitted the scope or separate password preference")
+        elif general_autofill:
+            require("stops saving and suggesting general form entries" in text,
+                    "The opt-out did not explain how general autofill changes")
+        elif enabled:
             require("every website in this profile" in text
                     and "offer to save passwords after sign-in" in text,
                     "The password-saving confirmation omitted the scope or save prompt")
@@ -72,16 +83,39 @@ class PasswordSavingRun(CredentialRun):
         self.browser.post(prompt, WM_COMMAND, IDOK if accept else IDCANCEL)
         self.wait("the password-saving confirmation to close", lambda: prompt not in self.windows())
         if accept:
-            result = self.dialog(TITLE)
-            require(self.detail(result) == SAVING_RESULT[enabled],
-                    "WebView2 did not confirm the requested password-saving state")
+            result = self.dialog(title)
+            expected = SAVING_RESULT[enabled]
+            if general_autofill:
+                state = "on" if enabled else "off"
+                expected = f"{title} is {state} for this Astra profile."
+            require(self.detail(result) == expected,
+                    "WebView2 did not confirm the requested autofill state")
             self.close_dialog(result)
         else:
             picker = self.dialog(PASSWORD_TOOLS)
             require(action in self.list_rows(picker)[1]
-                    and not any(self.title(hwnd) == TITLE for hwnd in self.windows()),
+                    and not any(self.title(hwnd) == title for hwnd in self.windows()),
                     "Declining changed the available action or produced a completion dialog")
             self.close_dialog(picker)
+        self.require_context(before)
+
+    def clear_general_autofill(self):
+        before = self.context()
+        self.select_row(self.open_password_tools(), f"{AUTOFILL_CLEAR_TITLE}…")
+        prompt = self.dialog(AUTOFILL_CLEAR_TITLE)
+        text = self.detail(prompt)
+        require(f"from the Astra profile {self.profile_name}" in text
+                and "cannot be undone" in text
+                and "stores saved passwords separately" in text,
+                "The general autofill removal prompt omitted the scope")
+        self.require_default_no(prompt)
+        self.browser.post(prompt, WM_COMMAND, IDOK)
+        self.wait("the autofill removal confirmation to close", lambda: prompt not in self.windows())
+        completed = self.dialog(AUTOFILL_CLEAR_TITLE)
+        require(self.detail(completed)
+                == "WebView2 reported that saved general autofill entries were cleared for this profile.",
+                "WebView2 did not confirm the form-data clear")
+        self.close_dialog(completed)
         self.require_context(before)
 
     def visit(self, page, *, private=False):
@@ -134,6 +168,11 @@ class PasswordSavingRun(CredentialRun):
             self.visit("two")
             self.read_current_view(PASSWORD_ON)
             checks["new_view"] = "A newly created WebView2 view reported saving on and general autofill off."
+            self.set_saving(enabled=True, accept=False, general_autofill=True)
+            self.read_current_view(PASSWORD_ON)
+            self.set_saving(enabled=True, accept=True, general_autofill=True)
+            self.read_current_view(BOTH_ON)
+            checks["autofill_enable"] = "General autofill only changed after separate opt-in."
 
         other = PasswordSavingRun(self.args, self.fixture, self.profile)
         other.profile_name = "Other Password Saving Fixture"
@@ -148,10 +187,15 @@ class PasswordSavingRun(CredentialRun):
         checks["private"] = "Private Tools disabled password preferences, and its WebView2 view reported off."
 
         with self.start(label="restarted-on"):
-            self.read_password_tools(PASSWORD_ON)
+            self.read_password_tools(BOTH_ON)
             self.visit("four")
+            self.read_current_view(BOTH_ON)
+            checks["restarted_on"] = "Both settings read back as on after relaunch."
+            self.clear_general_autofill()
+            self.read_current_view(BOTH_ON)
+            self.set_saving(enabled=False, accept=True, general_autofill=True)
             self.read_current_view(PASSWORD_ON)
-            checks["restarted_on"] = "Profile status and the new WebView2 view reported on after relaunch."
+            checks["autofill_clear_and_disable"] = "WebView2 confirmed targeted form-data clearing. Turning off general autofill preserved password saving."
             self.set_saving(enabled=False, accept=False)
             self.read_current_view(PASSWORD_ON)
             checks["decline_disable"] = "Declining to turn saving off preserved the existing opt-in."

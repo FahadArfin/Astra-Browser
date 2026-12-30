@@ -58,6 +58,7 @@ pub(super) enum SiteAction {
     Credentials,
     SmartScreen,
     CertificateError,
+    CompatibilityMode(bool),
 }
 
 impl SiteAction {
@@ -76,6 +77,8 @@ impl SiteAction {
             Self::Credentials => ("Passwords and credentials", 0xe72e),
             Self::SmartScreen => ("SmartScreen protection", 0xea18),
             Self::CertificateError => (CERTIFICATE_ERROR_TITLE, 0xe7ba),
+            Self::CompatibilityMode(true) => ("Compatibility mode · On", 0xe713),
+            Self::CompatibilityMode(false) => ("Compatibility mode · Off", 0xe713),
         }
     }
 }
@@ -87,6 +90,7 @@ pub(super) fn show(
     origin: &str,
     address: Option<&url::Url>,
     has_certificate_error: bool,
+    compatibility_mode: Option<bool>,
 ) -> Option<SiteAction> {
     use SiteAction::*;
 
@@ -102,6 +106,9 @@ pub(super) fn show(
             let mut actions = vec![Connection, Permissions, CookiesAndData];
             if https {
                 actions.push(Certificate);
+            }
+            if let Some(enabled) = compatibility_mode {
+                actions.push(CompatibilityMode(enabled));
             }
             actions.push(More);
             ("Site information", actions)

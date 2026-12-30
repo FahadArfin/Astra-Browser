@@ -1,4 +1,4 @@
-Astra Browser 0.1.79 for Windows x64
+Astra Browser 0.1.80 for Windows x64
 Unsigned local evaluation build. See KNOWN_LIMITATIONS.md before use.
 
 Astra uses the Microsoft Edge WebView2 Evergreen Runtime. If it is missing,
@@ -74,9 +74,12 @@ In the three-dot menu, select About Astra and updates.
 Choose Check for Astra updates to download a newer stable package now.
 Turn on automatic downloads checks GitHub shortly after launch and every
 six hours while Astra stays open. Private windows skip the check.
-When Update ready appears, choose Open downloaded update. Save work first.
-Astra compares the file with GitHub's SHA-256 digest. The download is
-unsigned. You decide when to start Setup or extract the portable ZIP.
+When Update ready appears, choose Review downloaded update to see the
+version and open the download folder. Astra checks the file against
+GitHub's SHA-256 digest. Verify the publisher independently before
+installation. Save your work and close Astra, then open Setup in File
+Explorer or extract the portable ZIP to a fresh folder. Reopen Astra
+after the manual upgrade.
 
 Windows Sandbox browsing
 
@@ -115,7 +118,7 @@ WebRust2 MSE is an experimental player for public test videos. The regular
 launch runs with your Windows user permissions. Use public links and keep
 accounts and confidential URLs out of either launch mode.
 
-Use WebRust2 MSE 0.1.8 with Astra 0.1.79. Verify the MSE ZIP before extracting
+Use WebRust2 MSE 0.1.8 with Astra 0.1.80. Verify the MSE ZIP before extracting
 it. In x64 PowerShell 7.3 or later, run its installer with -AstraDirectory
 set to the folder containing astra.exe on your local drive. If you upgraded
 an existing installation, close Astra and the Servo player, then move its

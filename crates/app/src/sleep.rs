@@ -18,12 +18,15 @@ use ui::dialog;
 const MAX_PROBE_AGE: Duration = Duration::from_secs(5);
 const RECHECK_DELAY: Duration = Duration::from_secs(120);
 const PUMP_SLICE: Duration = Duration::from_millis(3);
+const WARM_TAB_LIMIT: usize = 3;
+const WARM_GRACE: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Default)]
 pub(super) struct Reclaim {
     queue: VecDeque<Candidate>,
     automatic: VecDeque<Candidate>,
     sleepers: VecDeque<Candidate>,
+    warm_sleepers: [Option<u64>; WARM_TAB_LIMIT],
     recent_checks: HashMap<u64, RecentCheck>,
     discard_pressure: Pressure,
     automatic_released: usize,
@@ -83,6 +86,21 @@ fn needs_observation(
 }
 
 impl Reclaim {
+    fn remember_warm_sleepers(&mut self, sleepers: &[Candidate], now: Instant, timeout: Duration) {
+        self.warm_sleepers = [None; WARM_TAB_LIMIT];
+        let recent = sleepers
+            .iter()
+            .rev()
+            .take_while(|c| now.duration_since(c.hidden) < timeout + WARM_GRACE);
+        for (slot, candidate) in self.warm_sleepers.iter_mut().zip(recent) {
+            *slot = Some(candidate.id);
+        }
+    }
+
+    fn keeps_warm(&self, id: u64) -> bool {
+        self.discard_pressure == Pressure::Elevated && self.warm_sleepers.contains(&Some(id))
+    }
+
     fn can_discard(&self, sleeper: bool) -> bool {
         self.automatic_released < self.discard_pressure.discard_limit()
             && (sleeper || self.discard_pressure == Pressure::Critical)
@@ -258,14 +276,22 @@ impl Live {
     }
 }
 
-fn eligible(tab: &Tab, settings: &Settings, manual: bool, interactive: bool) -> bool {
-    !tab.sleeping && unprotected(tab, settings, manual, interactive)
+fn eligible(
+    tab: &Tab,
+    settings: &Settings,
+    manual: bool,
+    interactive: bool,
+    manual_low: bool,
+) -> bool {
+    !tab.sleeping
+        && (manual || manual_low || settings.sleep_minutes != 0)
+        && unprotected(tab, settings, manual, interactive)
 }
 
 // Bulk memory cleanup can bypass the timer, but it is never an explicit
 // request to disconnect a chat. Recheck that distinction on async completion.
 fn unprotected(tab: &Tab, settings: &Settings, manual: bool, interactive: bool) -> bool {
-    (manual || settings.sleep_minutes != 0)
+    (manual || !settings.compatibility_mode(&tab.url))
         && !tab.keep_awake
         && !tab.pinned
         && !tab.failed
@@ -334,7 +360,12 @@ impl App {
         let low_after = lifecycle::low_memory_after(settings, self.pressure);
         let sleep_after = (settings.sleep_minutes != 0)
             .then(|| Duration::from_secs(u64::from(settings.sleep_minutes) * 60));
+        self.reclaim.automatic = VecDeque::new();
+        self.reclaim.sleepers = VecDeque::new();
+        self.reclaim.warm_sleepers = [None; WARM_TAB_LIMIT];
         self.reclaim.recent_checks = HashMap::new();
+        self.reclaim.pressure_since = None;
+        self.reclaim.discard_pressure = Pressure::Normal;
         for tab in self
             .state
             .session
@@ -350,21 +381,25 @@ impl App {
             }
             let request = live.probe.as_ref();
             let interactive = live.suspended_manually || request.is_some_and(Pending::interactive);
-            let manual = interactive || live.manual_low || request.is_some_and(|p| p.manual);
-            let delay = if tab.sleeping || request.is_some_and(|p| p.suspending || p.release) {
-                sleep_after
-            } else {
-                low_after
-            };
+            let manual = interactive || request.is_some_and(|p| p.manual);
+            let delay = if tab.sleeping { sleep_after } else { low_after };
             let hidden = live.hidden;
             let too_early = !manual
+                && !live.manual_low
                 && delay.is_none_or(|delay| hidden.is_none_or(|start| start.elapsed() < delay));
-            if too_early
+            let cancel_automatic_suspend = request.is_some_and(|p| !p.manual && p.suspending);
+            if cancel_automatic_suspend
+                || too_early
+                || (!manual && settings.compatibility_mode(&tab.url))
                 || lifecycle::excluded_for_sleep(&tab.url, &settings.exclusions, interactive)
             {
                 live.cancel_sleep(tab);
                 // Re-evaluate at the new deadline for the existing hidden interval.
                 live.hidden = hidden;
+            } else {
+                // Retire queued script completions while preserving an explicit
+                // low-memory hint and any separately requested manual work.
+                drop(live.probe.take_if(|p| !p.manual));
             }
         }
     }
@@ -594,7 +629,7 @@ impl App {
                 continue;
             }
             if !hint_due(earliest, now.duration_since(hidden), live.manual_low)
-                || !eligible(tab, settings, live.manual_low, false)
+                || !eligible(tab, settings, false, false, live.manual_low)
             {
                 set_low(live, id, false);
                 continue;
@@ -621,6 +656,11 @@ impl App {
         }
         if !self.reclaim.running {
             sleepers.sort_unstable_by_key(|c| (c.hidden, c.id));
+            // Protect the most recently hidden sleepers for a short return
+            // window. Remember them at critical pressure too, since pressure
+            // can drop between the sweep and a release completion.
+            self.reclaim
+                .remember_warm_sleepers(&sleepers, now, sleep_after);
             self.reclaim.sleepers = sleepers.into();
             candidates.sort_unstable();
             self.reclaim.automatic = candidates
@@ -673,6 +713,7 @@ impl App {
             && !manual
             && (!tab.sleeping
                 || !self.reclaim.can_discard(true)
+                || self.reclaim.keeps_warm(id)
                 || hidden.elapsed()
                     < Duration::from_secs(u64::from(self.state.settings.sleep_minutes) * 60)
                 || !ready_for_release(
@@ -697,12 +738,7 @@ impl App {
         if self.closing.is_some()
             || live.inspecting
             || live.view.capture_blocks_reclaim()
-            || !unprotected(
-                tab,
-                &self.state.settings,
-                manual || live.manual_low,
-                interactive,
-            )
+            || !unprotected(tab, &self.state.settings, manual, interactive)
             || (!release && tab.sleeping)
             || (release && (!manual || tab.sleeping) && !reloadable(live, tab, tab.sleeping))
         {
@@ -773,7 +809,7 @@ impl App {
             queue(Msg::Probe(id, token, None, manual));
             return;
         }
-        media::probe_sleep(&live.view.core, move |snapshot| {
+        media::probe_sleep(&live.view.core, !self.profile.private, move |snapshot| {
             queue(Msg::Probe(id, token, snapshot, manual))
         });
     }
@@ -822,8 +858,9 @@ impl App {
                 && eligible(
                     tab,
                     settings,
-                    manual || live.manual_low,
+                    manual,
                     pending.interactive(),
+                    live.manual_low,
                 )
         }) else {
             set_low(live, id, false);
@@ -893,8 +930,8 @@ impl App {
                 if !pending.current(live.hidden, live.shown, tab) {
                     return;
                 }
-                if tab.scroll != snapshot.scroll {
-                    tab.scroll = snapshot.scroll;
+                if let Some(scroll) = snapshot.scroll.filter(|&scroll| tab.scroll != scroll) {
+                    tab.scroll = scroll;
                     self.dirty = true;
                 }
                 // Give the engine a chance to veto even critical pressure.
@@ -946,7 +983,7 @@ impl App {
             && pending.as_ref().is_some_and(|p| {
                 p.token == token
                     && p.current(live.hidden, live.shown, tab)
-                    && eligible(tab, &self.state.settings, p.manual, p.interactive())
+                    && eligible(tab, &self.state.settings, p.manual, p.interactive(), false)
                     && (p.manual
                         || p.hidden.elapsed()
                             >= Duration::from_secs(
@@ -974,6 +1011,7 @@ impl App {
                     };
                     let measured = Pressure::from_usage(settings, mb, load);
                     self.reclaim.confirm_pressure(measured, p.release)
+                        && !(p.release && self.reclaim.keeps_warm(id))
                 });
             // History and pressure reads can service native callbacks. A new
             // document, capture request or download now vetoes suspension.
@@ -1048,6 +1086,34 @@ mod tests {
         assert!(!reclaim.can_discard(true));
         reclaim.automatic_released = 1;
         assert!(!reclaim.confirm_pressure(Pressure::Elevated, true));
+    }
+
+    #[test]
+    fn warm_sleepers_are_recent_and_critical_pressure_can_release_them() {
+        let timeout = Duration::from_secs(60);
+        let now = Instant::now() + timeout + WARM_GRACE;
+        let sleepers: Vec<_> = (1..=5)
+            .map(|id| Candidate {
+                id,
+                epoch: id,
+                hidden: now - timeout - Duration::from_secs(60 * (6 - id)),
+            })
+            .collect();
+        let mut reclaim = Reclaim {
+            discard_pressure: Pressure::Elevated,
+            ..Default::default()
+        };
+        reclaim.remember_warm_sleepers(&sleepers, now, timeout);
+        assert_eq!(reclaim.warm_sleepers, [Some(5), Some(4), Some(3)]);
+        assert!(!reclaim.keeps_warm(2));
+        assert!(reclaim.keeps_warm(5));
+        reclaim.discard_pressure = Pressure::Critical;
+        assert!(!reclaim.keeps_warm(5));
+        assert!(reclaim.confirm_pressure(Pressure::Elevated, true));
+        assert!(reclaim.keeps_warm(5));
+
+        reclaim.remember_warm_sleepers(&sleepers, now + WARM_GRACE, timeout);
+        assert_eq!(reclaim.warm_sleepers, [None; WARM_TAB_LIMIT]);
     }
 
     #[test]
@@ -1268,16 +1334,21 @@ mod tests {
             url: "https://host.test/page".into(),
             ..Tab::default()
         };
-        assert!(!eligible(&tab, &settings, false, false));
-        assert!(eligible(&tab, &settings, true, true));
+        assert!(!eligible(&tab, &settings, false, false, false));
+        assert!(eligible(&tab, &settings, true, true, false));
         tab.keep_awake = true;
-        assert!(!eligible(&tab, &settings, true, true));
+        assert!(!eligible(&tab, &settings, true, true, false));
         tab.keep_awake = false;
         tab.audio = true;
         tab.muted = true;
-        assert!(!eligible(&tab, &settings, true, true));
+        assert!(!eligible(&tab, &settings, true, true, false));
         tab.audio = false;
+        settings
+            .compatibility_sites
+            .insert("https://host.test".into());
+        assert!(!eligible(&tab, &settings, false, false, true));
+        assert!(eligible(&tab, &settings, true, false, false));
         settings.exclusions.push("host.test".into());
-        assert!(!eligible(&tab, &settings, true, true));
+        assert!(!eligible(&tab, &settings, true, true, false));
     }
 }

@@ -1,7 +1,8 @@
-//! One per-profile slot. Checking a newer release never starts its installer.
+//! One per-profile download slot. Unauthenticated packages are review-only.
 use super::*;
 use std::{
     fs::{self, File, OpenOptions},
+    io::Read,
     os::windows::{
         ffi::OsStrExt,
         fs::{MetadataExt, OpenOptionsExt},
@@ -20,8 +21,8 @@ const MAX_BYTES: u64 = 64 * 1024 * 1024;
 const PREF: &str = ".astra-download-updates-v1";
 const IO_ERROR: &str =
     "Astra couldn't save the update. Check available space and profile permissions.";
-const INVALID: &str =
-    "The update didn't match the official release. No installer was started. Check again later.";
+const INVALID: &str = "The update didn't match the official release. Check again later.";
+const INTERNET_ZONE: &[u8] = b"[ZoneTransfer]\r\nZoneId=3\r\n";
 const INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 static LAST: Mutex<Option<Instant>> = Mutex::new(None);
 static READY: Mutex<Option<Ready>> = Mutex::new(None);
@@ -32,6 +33,10 @@ struct Ready {
     version: String,
     expected: String,
     portable: bool,
+}
+
+pub(in crate::actions) fn ready_version() -> Option<String> {
+    READY.lock().ok()?.as_ref().map(|item| item.version.clone())
 }
 
 pub(in crate::actions) fn automatic(dir: &Path) -> bool {
@@ -47,7 +52,17 @@ pub(in crate::actions) fn ready() -> bool {
 pub(in crate::actions) fn toggle(owner: HWND, dir: &Path) {
     let path = dir.join(PREF);
     let turn_on = !automatic(dir);
-    if turn_on && !dialog::confirm(owner,TITLE,"Check GitHub shortly after opening Astra and every six hours while it stays open?\n\nAstra downloads newer stable builds in the background. You'll decide when to install. Private windows don't check for updates.") {return}
+    if turn_on
+        && !dialog::confirm(
+            owner,
+            TITLE,
+            "Check GitHub shortly after opening Astra and every six hours while it stays open?\n\n\
+             Astra downloads newer stable builds in the background. Review downloaded packages \
+             in About. Private windows skip these checks.",
+        )
+    {
+        return;
+    }
     let result = if turn_on {
         File::create_new(path).map(drop)
     } else {
@@ -204,6 +219,23 @@ fn portable() -> bool {
     })
 }
 
+fn internet_zone(path: &Path) -> PathBuf {
+    let mut zone = path.as_os_str().to_owned();
+    zone.push(":Zone.Identifier");
+    PathBuf::from(zone)
+}
+
+fn has_internet_zone(path: &Path) -> bool {
+    let Ok(file) = File::open(internet_zone(path)) else {
+        return false;
+    };
+    let mut marker = Vec::new();
+    file.take(INTERNET_ZONE.len() as u64 + 1)
+        .read_to_end(&mut marker)
+        .is_ok()
+        && marker == INTERNET_ZONE
+}
+
 pub(super) fn prepare(
     dir: &Path,
     release: &ComparedRelease,
@@ -249,7 +281,7 @@ pub(super) fn prepare(
             Ok(())
         }
     };
-    if verified(&path, expected).is_err() {
+    if verified(&path, expected).is_err() || !has_internet_zone(&path) {
         let partial = root.join(format!("download-{}.part", std::process::id()));
         let mut file = File::create_new(&partial).map_err(|_| IO_ERROR)?;
         let result = (|| {
@@ -258,9 +290,10 @@ pub(super) fn prepare(
             result?;
             drop(verified(&partial, expected)?);
             // Keep Windows' normal internet-origin prompts on the downloaded file.
-            let mut zone = partial.as_os_str().to_owned();
-            zone.push(":Zone.Identifier");
-            fs::write(zone, b"[ZoneTransfer]\r\nZoneId=3\r\n").map_err(|_| IO_ERROR)?;
+            fs::write(internet_zone(&partial), INTERNET_ZONE).map_err(|_| IO_ERROR)?;
+            if !has_internet_zone(&partial) {
+                return Err(IO_ERROR);
+            }
             budget()?;
             if background && !automatic(dir) {
                 return Err("Automatic downloads were turned off.");
@@ -271,6 +304,10 @@ pub(super) fn prepare(
             let _ = fs::remove_file(&partial);
         }
         result?;
+    }
+    budget()?;
+    if background && !automatic(dir) {
+        return Err("Automatic downloads were turned off.");
     }
     *READY.lock().map_err(|_| IO_ERROR)? = Some(Ready {
         path,
@@ -285,41 +322,57 @@ pub(super) fn offer(hwnd: HWND) -> bool {
     let Some(item) = READY.lock().ok().and_then(|v| v.clone()) else {
         return false;
     };
-    let (action, hint) = if item.portable {
-        ("Open portable ZIP","Extract the ZIP into a fresh folder. Close Astra before moving your profile. The upgrade steps are in QUICKSTART.txt.")
+    let hint = if item.portable {
+        "After verifying the publisher, close Astra, extract the ZIP into a fresh folder, and follow the portable upgrade steps in QUICKSTART.txt."
     } else {
-        (
-            "Open Setup and close this session",
-            "Save your work first. Close other Astra windows before continuing in Setup.",
-        )
+        "After verifying the publisher, save your work and close all Astra windows. Run Setup from File Explorer, then reopen Astra to restore your session if enabled."
     };
-    let message=format!("The download matches the SHA-256 digest on GitHub. This check does not authenticate the publisher. Astra is an unsigned evaluation build.\n\n{hint}");
-    let heading = format!("Astra {} is ready", item.version);
+    let message = format!(
+        "The download passed GitHub's SHA-256 integrity check. Publisher verification and installation are manual.\n\n{hint}"
+    );
+    let heading = format!("Astra {} is ready for review", item.version);
+    const SHOW_DOWNLOAD: i32 = 100;
+    const LATER: i32 = 101;
+    const CLOSE_SESSION: i32 = 102;
     let choice = TaskPage {
         title: TITLE,
         instruction: &heading,
         content: &message,
-        buttons: &[(100, action), (101, "Later")],
-        default_button: Some(101),
+        buttons: &[
+            (SHOW_DOWNLOAD, "Show download folder"),
+            (CLOSE_SESSION, "Close this Astra session"),
+            (LATER, "Later"),
+        ],
+        default_button: Some(LATER),
         stack_actions: true,
         ..TaskPage::default()
     }
     .show(hwnd);
-    if choice != Some(100) {
-        return false;
+    match choice {
+        Some(SHOW_DOWNLOAD) => show_folder(hwnd, &item),
+        Some(CLOSE_SESSION) => return true,
+        _ => {}
     }
-    let Ok(_lock) = verified(&item.path, &item.expected) else {
+    false
+}
+
+fn show_folder(hwnd: HWND, item: &Ready) {
+    let checked = verified(&item.path, &item.expected);
+    if checked.is_err() || !has_internet_zone(&item.path) {
         if let Ok(mut held) = READY.lock() {
-            *held = None
+            let _ = held.take_if(|ready| ready.expected == item.expected);
         }
         dialog::info(hwnd, TITLE, INVALID);
-        return false;
+        return;
+    }
+    let Some(folder) = item.path.parent() else {
+        return;
     };
-    let target: Vec<u16> = item.path.as_os_str().encode_wide().chain([0]).collect();
+    let target: Vec<u16> = folder.as_os_str().encode_wide().chain([0]).collect();
     if unsafe {
         ShellExecuteW(
             hwnd,
-            w!("open"),
+            w!("explore"),
             target.as_ptr(),
             null(),
             null(),
@@ -330,11 +383,9 @@ pub(super) fn offer(hwnd: HWND) -> bool {
         dialog::info(
             hwnd,
             TITLE,
-            "Windows did not open the update. You can try again from About Astra.",
+            "Windows could not open the download folder. You can try again from About Astra.",
         );
-        return false;
     }
-    !item.portable
 }
 
 #[cfg(test)]
@@ -378,6 +429,7 @@ mod tests {
         prepare(&root, &release, &stop, true).unwrap();
         let ready = READY.lock().unwrap().take().unwrap();
         assert!(verified(&ready.path, &ready.expected).is_ok());
+        assert!(has_internet_zone(&ready.path));
         assert!(verified(&ready.path, &"0".repeat(64)).is_err());
         for (name, digest) in &release.packages {
             if name.ends_with("-Setup.exe") {

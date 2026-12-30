@@ -299,6 +299,18 @@ fn bookmark_current(hwnd: HWND, state: &mut State, wid: u64) -> Option<u64> {
     None
 }
 
+pub(super) fn bookmark_dropped_link(hwnd: HWND, state: &mut State, input: &str) -> bool {
+    let Some(url) = navigation::storable_url(input).filter(|url| url.scheme() == "https") else {
+        return false;
+    };
+    let bookmark = Link {
+        title: url.host_str().unwrap_or_default().to_owned(),
+        url: url.to_string(),
+        ..Default::default()
+    };
+    edit_bookmark(hwnd, state, None, bookmark, true)
+}
+
 fn bookmark_group(hwnd: HWND, state: &mut State, wid: u64) {
     let Some(window) = state.session.window(wid) else {
         return;
@@ -387,7 +399,7 @@ fn edit_bookmark(
     index: Option<usize>,
     mut link: Link,
     edit_url: bool,
-) {
+) -> bool {
     let dialog_title = if index.is_some() {
         "Edit bookmark"
     } else {
@@ -395,7 +407,7 @@ fn edit_bookmark(
     };
     if edit_url {
         let Some(input) = ask(hwnd, dialog_title, "Web address", &link.url) else {
-            return;
+            return false;
         };
         let Some(url) = web_url(&input) else {
             info(
@@ -403,16 +415,16 @@ fn edit_bookmark(
                 dialog_title,
                 "Enter an HTTP or HTTPS address without credentials or sign-in codes.",
             );
-            return;
+            return false;
         };
         link.url = url;
     }
     let Some(title) = ask(hwnd, dialog_title, "Name", &link.title) else {
-        return;
+        return false;
     };
     link.title = label(title.trim(), 512);
     let Some(folder) = choose_folder(hwnd, state, &link.folder) else {
-        return;
+        return false;
     };
     if state.bookmarks.iter().enumerate().any(|(existing, other)| {
         Some(existing) != index && other.folder == folder && other.url == link.url
@@ -422,7 +434,7 @@ fn edit_bookmark(
             dialog_title,
             "This address is already bookmarked in that folder.",
         );
-        return;
+        return false;
     }
     remember_folder(state, &folder);
     link.folder = folder;
@@ -432,6 +444,7 @@ fn edit_bookmark(
         link.timestamp = now();
         state.bookmarks.push(link);
     }
+    true
 }
 
 #[derive(Clone)]
@@ -544,16 +557,18 @@ fn bookmarks(hwnd: HWND, state: &mut State, wid: u64) -> Option<u64> {
                 }
             },
         )? {
-            Add => edit_bookmark(
-                hwnd,
-                state,
-                None,
-                model::Link {
-                    folder: folder_key,
-                    ..Default::default()
-                },
-                true,
-            ),
+            Add => {
+                edit_bookmark(
+                    hwnd,
+                    state,
+                    None,
+                    model::Link {
+                        folder: folder_key,
+                        ..Default::default()
+                    },
+                    true,
+                );
+            }
             NewFolder => {
                 if let Some(name) = prompt_name(hwnd, "New bookmark folder", "") {
                     let mut path = folder.clone();
@@ -794,6 +809,7 @@ fn open_link(state: &mut State, wid: u64, url: &str) -> Option<u64> {
 enum HistoryChoice {
     Search,
     Recent,
+    Closed,
     Clear,
     Link(usize),
 }
@@ -811,29 +827,36 @@ fn history(hwnd: HWND, state: &mut State, wid: u64) -> Option<u64> {
     let mut query = String::new();
     let mut page = 0;
     loop {
-        if state.history.is_empty() {
-            info(hwnd, RECENT_TITLE, "No browsing history yet.");
-            return None;
-        }
         let mut entries: Vec<_> = if query.is_empty() {
             (0..state.history.len()).collect()
         } else {
-            matching_links(&state.history, query_matcher(&query))
+            let normalized = query.to_lowercase();
+            matching_links(&state.history, query_matcher(&normalized))
         };
         entries.sort_unstable_by_key(|&index| Reverse((state.history[index].timestamp, index)));
-        let mut commands = vec![("Search history…", Search, ChoiceIcon::Search)];
+        let mut commands = Vec::new();
+        if !state.history.is_empty() {
+            commands.push(("Search history…", Search, ChoiceIcon::Search));
+        }
         let title = if query.is_empty() {
             RECENT_TITLE.to_owned()
         } else {
             commands.insert(0, ("Show recent visits", Recent, ChoiceIcon::Back));
             format!("History results for {}", label(&query, 80))
         };
-        commands.push(("Clear browsing history…", Clear, ChoiceIcon::Warning));
-        let description = entries.is_empty().then_some("No pages match your search.");
+        commands.push(("Recently closed…", Closed, ChoiceIcon::Reload));
+        if !state.history.is_empty() {
+            commands.push(("Clear browsing history…", Clear, ChoiceIcon::Warning));
+        }
+        let description = if state.history.is_empty() {
+            "No browsing history yet."
+        } else if entries.is_empty() {
+            "No pages match your search."
+        } else {
+            ""
+        };
         match pick_paged_rows_from(
-            |labels, icons| {
-                choose_with_icons(hwnd, &title, description.unwrap_or(""), labels, None, icons)
-            },
+            |labels, icons| choose_with_icons(hwnd, &title, description, labels, None, icons),
             &commands,
             entries.len(),
             &mut page,
@@ -845,9 +868,9 @@ fn history(hwnd: HWND, state: &mut State, wid: u64) -> Option<u64> {
         )? {
             Search => {
                 if let Some(text) = ask(hwnd, "Search history", "Page name or address", &query) {
-                    let next_query = text.trim().to_lowercase();
+                    let next_query = text.trim();
                     if next_query != query {
-                        query = next_query;
+                        query = next_query.to_owned();
                         page = 0;
                     }
                 }
@@ -855,6 +878,10 @@ fn history(hwnd: HWND, state: &mut State, wid: u64) -> Option<u64> {
             Recent => {
                 query.clear();
                 page = 0;
+            }
+            Closed => {
+                crate::queue(crate::Msg::Act(wid, Action::RecentlyClosed));
+                return None;
             }
             Clear => {
                 if confirm(
@@ -895,6 +922,121 @@ fn history(hwnd: HWND, state: &mut State, wid: u64) -> Option<u64> {
                 }
             }
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ClosedItem {
+    Tab(usize),
+    Window(usize),
+}
+
+pub(super) fn recently_closed(hwnd: HWND, session: &mut Session, wid: u64) -> Option<u64> {
+    if session.closed.is_empty() && session.closed_windows.is_empty() {
+        info(
+            hwnd,
+            "Recently closed",
+            "No closed tabs, groups or windows to restore.",
+        );
+        return None;
+    }
+
+    // Closing the final tab can archive both the tab and its window. Offer
+    // the window once in the picker so its placement and groups are kept.
+    let window_tabs: HashSet<_> = session
+        .closed_windows
+        .iter()
+        .filter(|window| window.tabs.len() == 1)
+        .map(|window| window.tabs[0].id)
+        .collect();
+    let mut items: Vec<_> = session
+        .closed
+        .iter()
+        .enumerate()
+        .filter(|(_, tab)| !window_tabs.contains(&tab.id))
+        .map(|(index, tab)| ((tab.closed_order, true, index), ClosedItem::Tab(index)))
+        .chain(
+            session
+                .closed_windows
+                .iter()
+                .enumerate()
+                .map(|(index, window)| {
+                    (
+                        (window.closed_order, false, index),
+                        ClosedItem::Window(index),
+                    )
+                }),
+        )
+        .collect();
+    items.sort_unstable_by_key(|(order, _)| Reverse(*order));
+
+    let mut labels = Vec::with_capacity(items.len());
+    let mut keys = Vec::with_capacity(items.len());
+    let mut icons = Vec::with_capacity(items.len());
+    for &(_, item) in &items {
+        let (description, mut key, icon) = match item {
+            ClosedItem::Tab(index) => {
+                let tab = &session.closed[index];
+                let mut key = String::from("tab");
+                add_tab_search_fields(&mut key, tab);
+                (format!("Tab · {}", tab_label(tab)), key, ChoiceIcon::Page)
+            }
+            ClosedItem::Window(index) => {
+                let window = &session.closed_windows[index];
+                let (kind, icon) = if window.closed_group.is_some() {
+                    ("Group", ChoiceIcon::Folder)
+                } else {
+                    ("Window", ChoiceIcon::Window)
+                };
+                let tab_count = window.tabs.len();
+                let unit = if tab_count == 1 { "tab" } else { "tabs" };
+                let active = window
+                    .tabs
+                    .iter()
+                    .find(|tab| tab.id == window.active)
+                    .or_else(|| window.tabs.first());
+                let summary = window
+                    .groups
+                    .first()
+                    .filter(|group| window.closed_group.is_some() && !group.name.trim().is_empty())
+                    .map(|group| label(&group.name, 100))
+                    .or_else(|| active.map(tab_label))
+                    .unwrap_or_else(|| "New tab".into());
+                let mut key = format!("{kind}\n{}", window.workspace);
+                for group in &window.groups {
+                    key.push('\n');
+                    key.push_str(&group.name);
+                }
+                for tab in &window.tabs {
+                    add_tab_search_fields(&mut key, tab);
+                }
+                (
+                    format!("{kind} · {tab_count} {unit} · {summary}"),
+                    key,
+                    icon,
+                )
+            }
+        };
+        key.push('\n');
+        key.push_str(&description);
+        labels.push(description);
+        keys.push(key.to_lowercase());
+        icons.push(icon);
+    }
+
+    let index = crate::frame::with_action_flyout(hwnd, Action::RecentlyClosed, || {
+        ui::dialog::search_recently_closed(hwnd, &labels, &keys, &icons)
+    })?;
+    match items.get(index)?.1 {
+        ClosedItem::Tab(index) => session.reopen_tab_at(wid, index).map(|_| wid),
+        ClosedItem::Window(index) => session.reopen_window_at(wid, index),
+    }
+}
+
+fn add_tab_search_fields(key: &mut String, tab: &Tab) {
+    for field in [&tab.title, &tab.url, &tab.workspace] {
+        key.push('\n');
+        key.push_str(field);
     }
 }
 

@@ -1,5 +1,5 @@
-//! Receive one HTTPS link on the native tab strip and ask before opening it.
-use super::{host, in_tab_strip, queue, wide, Host, Msg};
+//! Route one dropped HTTPS link to the native tab strip or bookmark controls.
+use super::{host, in_tab_strip, queue, wide, Action, Host, Msg};
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
@@ -40,8 +40,14 @@ pub(super) const CONFIRM: u32 = WM_APP + 73;
 const MAX_UNITS: usize = 4096;
 
 thread_local! {
-    static PENDING: RefCell<Option<(HWND, Url)>> = const { RefCell::new(None) };
+    static PENDING: RefCell<Option<(HWND, Destination, Url)>> = const { RefCell::new(None) };
     static CONFIRMING: Cell<bool> = const { Cell::new(false) };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Destination {
+    TabStrip,
+    Bookmark,
 }
 
 pub(super) struct Registration {
@@ -77,11 +83,16 @@ impl Drop for Registration {
     }
 }
 
-fn take(hwnd: HWND) -> Option<Url> {
+fn take(hwnd: HWND) -> Option<(Destination, Url)> {
     PENDING.with(|pending| {
         let mut pending = pending.borrow_mut();
-        if pending.as_ref().is_some_and(|(target, _)| *target == hwnd) {
-            return pending.take().map(|(_, url)| url);
+        if pending
+            .as_ref()
+            .is_some_and(|(target, _, _)| *target == hwnd)
+        {
+            return pending
+                .take()
+                .map(|(_, destination, url)| (destination, url));
         }
         None
     })
@@ -92,9 +103,15 @@ fn discard(hwnd: HWND) {
 }
 
 pub(super) unsafe fn confirm(hwnd: HWND, state: &Rc<Host>, wid: u64) {
-    let Some(url) = take(hwnd) else {
+    let Some((destination, url)) = take(hwnd) else {
         return;
     };
+    if destination == Destination::Bookmark {
+        if !state.private && host(hwnd).is_some_and(|current| Rc::ptr_eq(&current, state)) {
+            queue(Msg::BookmarkDroppedLink(wid, url.into()));
+        }
+        return;
+    }
     CONFIRMING.with(|active| active.set(true));
     let origin = url.origin().ascii_serialization();
     let prompt = wide(&format!("Open this dropped link in a new tab?\n\n{origin}"));
@@ -152,7 +169,11 @@ impl LinkTarget {
         url
     }
 
-    unsafe fn effect(&self, point: &POINTL, allowed: DROPEFFECT) -> DROPEFFECT {
+    unsafe fn effect(
+        &self,
+        point: &POINTL,
+        allowed: DROPEFFECT,
+    ) -> Option<(Destination, DROPEFFECT)> {
         let mut p = POINT {
             x: point.x,
             y: point.y,
@@ -161,25 +182,37 @@ impl LinkTarget {
             || PENDING.with(|pending| pending.borrow().is_some())
             || ScreenToClient(self.hwnd, &mut p) == 0
         {
-            return DROPEFFECT_NONE;
+            return None;
         }
-        let in_strip = host(self.hwnd).is_some_and(|target| {
-            target.view.borrow().as_ref().is_some_and(|view| {
-                !view.geometry.3
-                    && p.x < view.geometry.0
-                    && p.y < view.geometry.1
-                    && in_tab_strip(&view.layout, p)
-                    && !super::caption::button(view.layout.frame_hit(p.x, p.y))
-            })
-        });
-        if !in_strip {
-            return DROPEFFECT_NONE;
+        let target = host(self.hwnd)?;
+        let view = target.view.borrow();
+        let view = view.as_ref()?;
+        if view.geometry.3
+            || p.x >= view.geometry.0
+            || p.y >= view.geometry.1
+            || super::caption::button(view.layout.frame_hit(p.x, p.y))
+        {
+            return None;
         }
-        if allowed.0 & DROPEFFECT_LINK.0 != 0 {
+        let destination = if matches!(
+            view.layout.hit(p.x, p.y),
+            Some(Action::Bookmark | Action::Bookmarks)
+        ) {
+            if target.private {
+                return None;
+            }
+            Destination::Bookmark
+        } else if in_tab_strip(&view.layout, p) {
+            Destination::TabStrip
+        } else {
+            return None;
+        };
+        let effect = if allowed.0 & DROPEFFECT_LINK.0 != 0 {
             DROPEFFECT_LINK
         } else {
             DROPEFFECT(allowed.0 & DROPEFFECT_COPY.0)
-        }
+        };
+        (effect != DROPEFFECT_NONE).then_some((destination, effect))
     }
 }
 
@@ -207,7 +240,7 @@ impl IDropTarget_Impl for LinkTarget_Impl {
         // OLE supplies a writable in/out effect for the duration of this call.
         if let Some(effect) = unsafe { effect.as_mut() } {
             *effect = if self.offered.get() {
-                unsafe { self.effect(point, *effect) }
+                unsafe { self.effect(point, *effect) }.map_or(DROPEFFECT_NONE, |(_, effect)| effect)
             } else {
                 DROPEFFECT_NONE
             };
@@ -232,22 +265,26 @@ impl IDropTarget_Impl for LinkTarget_Impl {
             return Ok(());
         };
         let allowed = std::mem::replace(effect, DROPEFFECT_NONE);
-        let operation = unsafe { self.effect(point, allowed) };
-        if operation == DROPEFFECT_NONE {
+        let Some((destination, operation)) = (unsafe { self.effect(point, allowed) }) else {
             return Ok(());
-        }
+        };
         let Some(data) = data.as_ref() else {
             return Ok(());
         };
-        let url = unsafe { self.data_url(data) };
-        if let Some(url) = url.filter(|_| unsafe { self.effect(point, allowed) != DROPEFFECT_NONE })
+        let Some(url) = (unsafe { self.data_url(data) }) else {
+            return Ok(());
+        };
+        if unsafe { self.effect(point, allowed) } != Some((destination, operation))
+            || (destination == Destination::Bookmark
+                && model::navigation::storable_url(url.as_str()).is_none())
         {
-            PENDING.with(|pending| *pending.borrow_mut() = Some((self.hwnd, url)));
-            if unsafe { PostMessageW(self.hwnd, CONFIRM, 0, 0) } != 0 {
-                *effect = operation;
-            } else {
-                discard(self.hwnd);
-            }
+            return Ok(());
+        }
+        PENDING.with(|pending| *pending.borrow_mut() = Some((self.hwnd, destination, url)));
+        if unsafe { PostMessageW(self.hwnd, CONFIRM, 0, 0) } != 0 {
+            *effect = operation;
+        } else {
+            discard(self.hwnd);
         }
         Ok(())
     }

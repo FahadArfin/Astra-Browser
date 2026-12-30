@@ -13,7 +13,7 @@ use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 use super::{Source, Tools};
 
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(35);
-const POLL_INTERVAL: Duration = Duration::from_millis(25);
+const CANCEL_CHECK_INTERVAL: Duration = Duration::from_millis(25);
 const MAX_OUTPUT: usize = 2 * 1024 * 1024;
 
 const YOUTUBE_DOMAINS: &[&str] = &["googlevideo.com"];
@@ -231,6 +231,13 @@ fn catalog(source: &Source, output: &[u8]) -> Result<Streams, &'static str> {
                 .next_back()
                 .or_else(|| options.first_key_value())
                 .map(|(_, v)| v.clone())
+                .or_else(|| {
+                    // Streamlink can expose a channel without named resolutions.
+                    streams.get("best")?["url"]
+                        .as_str()
+                        .filter(|url| is_media_url(url, TWITCH_DOMAINS))
+                        .map(|url| vec![url.to_owned()])
+                })
                 .ok_or(UNAVAILABLE)?
         }
     };
@@ -265,40 +272,46 @@ fn read_resolver_output(
     thread::Builder::new()
         .name("astra-media-resolver-output".into())
         .spawn(move || {
-            let mut output = Vec::new();
-            let read = stdout
-                .take((MAX_OUTPUT + 1) as u64)
-                .read_to_end(&mut output)
-                .map(|_| output);
-            let _ = send.send(read);
+            let result = (|| {
+                let mut output = Vec::new();
+                stdout
+                    .take((MAX_OUTPUT + 1) as u64)
+                    .read_to_end(&mut output)
+                    .map_err(|_| INVALID_OUTPUT)?;
+                if output.len() > MAX_OUTPUT {
+                    return Err(INVALID_OUTPUT);
+                }
+                let status = child.wait().map_err(|_| UNAVAILABLE)?;
+                if !status.success() {
+                    return Err(UNAVAILABLE);
+                }
+                Ok(output)
+            })();
+            let _ = send.send(result);
         })
         .map_err(|_| START_FAILED)?;
 
+    // The worker wakes this thread as soon as the output and exit status are ready.
+    // The job stays here so cancellation or timeout can end a blocked worker's child.
     let deadline = Instant::now() + RESOLVE_TIMEOUT;
-    let mut output = None;
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Err(CANCELED);
         }
-        if Instant::now() >= deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             return Err(TIMED_OUT);
         }
-        if output.is_none() {
-            match receive.try_recv() {
-                Ok(Ok(bytes)) if bytes.len() <= MAX_OUTPUT => output = Some(bytes),
-                Err(mpsc::TryRecvError::Empty) => {}
-                _ => return Err(INVALID_OUTPUT),
+        match receive.recv_timeout(remaining.min(CANCEL_CHECK_INTERVAL)) {
+            Ok(result) => {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(CANCELED);
+                }
+                return result;
             }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(INVALID_OUTPUT),
         }
-        if let Some(status) = child.try_wait().map_err(|_| UNAVAILABLE)? {
-            if !status.success() {
-                return Err(UNAVAILABLE);
-            }
-            if let Some(bytes) = output {
-                return Ok(bytes);
-            }
-        }
-        thread::sleep(POLL_INTERVAL);
     }
 }
 
@@ -382,6 +395,18 @@ https://a.googlevideo.com/audio
         .unwrap();
         assert_eq!(streams.initial, ["https://edge.ttvnw.net/high"]);
         assert_eq!(streams.options.len(), 2);
+    }
+
+    #[test]
+    fn twitch_uses_a_trusted_best_url_when_no_resolution_is_listed() {
+        let source = Source::Twitch("https://www.twitch.tv/example".into());
+        let data = br#"{"streams":{"live":{"url":"https://edge.ttvnw.net/live"},"best":{"url":"https://edge.ttvnw.net/live"}}}"#;
+        let streams = catalog(&source, data).unwrap();
+        assert_eq!(streams.initial, ["https://edge.ttvnw.net/live"]);
+        assert!(streams.options.is_empty());
+
+        let untrusted = br#"{"streams":{"best":{"url":"https://evil.invalid/live"}}}"#;
+        assert_eq!(catalog(&source, untrusted).err(), Some(UNAVAILABLE));
     }
 
     #[test]

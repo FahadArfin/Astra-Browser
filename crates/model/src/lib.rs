@@ -103,6 +103,12 @@ pub enum PageTheme {
     Dark,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolbarExtension {
+    pub id: [u8; 32],
+    pub name: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Settings {
@@ -132,10 +138,16 @@ pub struct Settings {
     pub block_known_trackers: bool,
     pub tracker_exceptions: Vec<String>,
     pub tracker_site_exceptions: BTreeMap<String, BTreeSet<String>>,
+    /// Exact HTTP(S) origins with compatibility mode enabled.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub compatibility_sites: BTreeSet<String>,
     pub lean_streaming: bool,
     pub compact_javascript: bool,
     pub auto_float_video: bool,
     pub auto_native_player: bool,
+    /// Exact origins that keep automatic playback in the browser.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub auto_native_player_exceptions: BTreeSet<String>,
     pub tab_previews: bool,
     pub release_sleepers: bool,
     pub blocked_screen_share: BTreeSet<String>,
@@ -147,12 +159,25 @@ pub struct Settings {
     /// extension ID WebView2 returned. Never store local filesystem paths.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub extension_pages: BTreeMap<String, [Option<String>; 2]>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub extension_pins: Vec<String>,
+    /// Current WebView2 inventory filtered to available, reviewed pins.
+    #[serde(skip)]
+    pub toolbar_extensions: Arc<[ToolbarExtension]>,
     pub first_run: bool,
     pub profile_label: String,
     pub home_sites: u32,
     pub restore: bool,
 }
 impl Settings {
+    pub fn compatibility_mode(&self, url: &str) -> bool {
+        if self.compatibility_sites.is_empty() {
+            return false;
+        }
+        let origin = navigation::origin(url);
+        !origin.is_empty() && self.compatibility_sites.contains(&origin)
+    }
+
     pub fn page_zoom(&self, origin: &str) -> f64 {
         self.zoom
             .get(origin)
@@ -160,6 +185,16 @@ impl Settings {
             .unwrap_or(self.default_zoom)
             .clamp(0.25, 5.0)
     }
+
+    pub fn auto_native_player_for(&self, url: &str) -> bool {
+        self.auto_native_player
+            && !self.compatibility_mode(url)
+            && (self.auto_native_player_exceptions.is_empty()
+                || !self
+                    .auto_native_player_exceptions
+                    .contains(&navigation::origin(url)))
+    }
+
     pub fn adjust_zoom(&mut self, origin: String, action: Action) {
         if origin.is_empty() {
             return;
@@ -209,10 +244,12 @@ impl Default for Settings {
             block_known_trackers: false,
             tracker_exceptions: Vec::new(),
             tracker_site_exceptions: BTreeMap::new(),
+            compatibility_sites: BTreeSet::new(),
             lean_streaming: false,
             compact_javascript: false,
             auto_float_video: false,
             auto_native_player: false,
+            auto_native_player_exceptions: BTreeSet::new(),
             tab_previews: true,
             release_sleepers: false,
             blocked_screen_share: BTreeSet::new(),
@@ -221,6 +258,8 @@ impl Default for Settings {
             popup_exceptions: BTreeSet::new(),
             extensions: false,
             extension_pages: BTreeMap::new(),
+            extension_pins: Vec::new(),
+            toolbar_extensions: Arc::default(),
             first_run: true,
             profile_label: String::new(),
             home_sites: (1 << 11) - 1,
@@ -306,6 +345,7 @@ pub enum Action {
     Compact,
     Import,
     Extensions,
+    PinnedExtension([u8; 32]),
     OpenExtensionAction,
     OpenPasswordManagerExtension,
     PasswordManagers,
@@ -359,6 +399,8 @@ pub enum Action {
     AddToGroup(u64),
     EditGroup(u64),
     NativePlayer,
+    ToggleAutoNativeSite,
+    RecentlyClosed,
 }
 
 /// A local native tab. This must never be passed to a web controller or

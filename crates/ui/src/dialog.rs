@@ -4,7 +4,7 @@ use std::ffi::OsString;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
-use std::ptr::null;
+use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, MAX_PATH, RECT};
 use windows_sys::Win32::System::Com::{
@@ -19,8 +19,9 @@ use windows_sys::Win32::UI::HiDpi::{
     SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows_sys::Win32::UI::Shell::{
-    SHBrowseForFolderW, SHGetPathFromIDListEx, BIF_EDITBOX, BIF_NEWDIALOGSTYLE,
-    BIF_RETURNONLYFSDIRS, BROWSEINFOW, GPFIDL_DEFAULT,
+    FOLDERID_Downloads, SHBrowseForFolderW, SHGetKnownFolderPath, SHGetPathFromIDListEx,
+    BIF_EDITBOX, BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, GPFIDL_DEFAULT,
+    KF_FLAG_DEFAULT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -36,13 +37,43 @@ pub use flyout::{finish, with_flyout, with_toolbar_panel};
 pub use modal::{ask, confirm, info, report};
 pub use picker::{
     choose, choose_with_description, choose_with_icons, choose_with_selection, pick,
-    pick_with_selection, search_tabs, ChoiceIcon,
+    pick_with_selection, search_recently_closed, search_tabs, ChoiceIcon,
 };
 
 const PATH_CAPACITY: usize = 32_768;
 
 pub fn open(hwnd: HWND, title: &str) -> Option<PathBuf> {
     file_dialog(hwnd, title, "All files (*.*)\0*.*\0\0", None, "", false)
+}
+
+pub fn open_extension_zip(hwnd: HWND) -> Option<PathBuf> {
+    let mut downloads = null_mut();
+    let status = unsafe {
+        SHGetKnownFolderPath(
+            &FOLDERID_Downloads,
+            KF_FLAG_DEFAULT as u32,
+            null_mut(),
+            &mut downloads,
+        )
+    };
+    let folder = (status >= 0 && !downloads.is_null()).then(|| unsafe {
+        let path = windows::core::PWSTR::from_raw(downloads);
+        path.as_wide()
+            .iter()
+            .copied()
+            .chain([0])
+            .collect::<Vec<_>>()
+    });
+    unsafe { CoTaskMemFree(downloads.cast()) };
+    file_dialog_in(
+        hwnd,
+        "Choose a local extension ZIP",
+        "ZIP archives (*.zip)\0*.zip\0\0",
+        None,
+        "",
+        false,
+        folder.as_deref(),
+    )
 }
 
 pub fn save_png(hwnd: HWND) -> Option<PathBuf> {

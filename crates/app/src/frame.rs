@@ -26,6 +26,7 @@ use std::{
     mem::size_of,
     ptr::{null, null_mut, without_provenance},
     rc::Rc,
+    time::Instant,
 };
 use webview2_com::Microsoft::Web::WebView2::Win32::{ICoreWebView2, ICoreWebView2Environment};
 use windows_sys::{
@@ -316,6 +317,7 @@ struct Snapshot {
     displayed_indices: Rc<[usize]>,
     // The active tab can still have a partner beyond a paginated strip.
     overflow_peer: bool,
+    private: bool,
     geometry: (i32, i32, u32, bool),
     layout: Rc<ui::Layout>,
 }
@@ -341,10 +343,21 @@ impl TabPosition {
 }
 
 impl Snapshot {
+    #[cfg(test)]
     fn new(
         window: &Window,
         settings: &Settings,
         geometry: (i32, i32, u32, bool),
+        previous: Option<&Self>,
+    ) -> Self {
+        Self::for_profile(window, settings, geometry, false, previous)
+    }
+
+    fn for_profile(
+        window: &Window,
+        settings: &Settings,
+        geometry: (i32, i32, u32, bool),
+        private: bool,
         previous: Option<&Self>,
     ) -> Self {
         let (width, height, dpi, fullscreen) = geometry;
@@ -366,6 +379,7 @@ impl Snapshot {
                         mode: settings.mode.clone(),
                         lean_streaming: settings.lean_streaming,
                         shortcuts: settings.shortcuts.clone(),
+                        toolbar_extensions: settings.toolbar_extensions.clone(),
                         ..Settings::default()
                     })
                 },
@@ -387,12 +401,21 @@ impl Snapshot {
         );
         let (layout, displayed_indices) = if let Some(prev) = same_order.filter(|prev| {
             prev.geometry == geometry
+                && prev.private == private
                 && Rc::ptr_eq(&prev.settings, &chrome_settings)
                 && prev.same_layout_inputs(window)
         }) {
             (prev.layout.clone(), prev.displayed_indices.clone())
         } else {
-            let layout = ui::layout(width, height, dpi, window, &chrome_settings, fullscreen);
+            let layout = ui::layout_with_privacy(
+                width,
+                height,
+                dpi,
+                window,
+                &chrome_settings,
+                fullscreen,
+                private,
+            );
             let mut displayed: HashSet<_> = layout
                 .hits
                 .iter()
@@ -465,6 +488,7 @@ impl Snapshot {
             site_muted_tabs,
             tab_order,
             displayed_indices,
+            private,
             geometry,
             layout,
         }
@@ -498,6 +522,7 @@ impl Snapshot {
             && self.settings.mode == settings.mode
             && self.settings.lean_streaming == settings.lean_streaming
             && self.settings.shortcuts == settings.shortcuts
+            && self.settings.toolbar_extensions == settings.toolbar_extensions
     }
 
     fn matches_order(&self, window: &Window) -> bool {
@@ -1014,7 +1039,15 @@ impl Frame {
             let width = scale(width).min((work.right - work.left) * 9 / 10);
             let height = scale(height).min((work.bottom - work.top) * 9 / 10);
             let [_, _, width, height] = fit([x, y, width, height], work, dpi, false);
-            let layout = ui::layout(width, height, dpi, window, settings, false);
+            let layout = ui::layout_with_privacy(
+                width,
+                height,
+                dpi,
+                window,
+                settings,
+                false,
+                self.host.private,
+            );
             let anchor = grip.anchor(&layout, dpi, action)?;
             Some(fit(
                 [x - anchor.x, y - anchor.y, width, height],
@@ -1276,7 +1309,13 @@ impl Frame {
                     return child_bounds(self.hwnd, &v.layout, dpi, self.fullscreen);
                 }
             }
-            let view = Rc::new(Snapshot::new(w, s, geometry, prev));
+            let view = Rc::new(Snapshot::for_profile(
+                w,
+                s,
+                geometry,
+                self.host.private,
+                prev,
+            ));
             if view.settings.tab_previews {
                 self.host.preview.reconcile(self.hwnd, prev, &view);
             } else {
@@ -2185,7 +2224,7 @@ fn tooltip_text(action: Action, view: &Snapshot) -> Option<String> {
     })
 }
 
-fn control_label(action: Action, view: &Snapshot) -> Option<&'static str> {
+fn control_label(action: Action, view: &Snapshot) -> Option<&str> {
     Some(match action {
         Action::Close(_) => "Close tab",
         Action::Back => "Back",
@@ -2197,6 +2236,7 @@ fn control_label(action: Action, view: &Snapshot) -> Option<&'static str> {
         Action::Import => "Import from Chrome or Edge",
         Action::Bookmark => "Bookmark this page",
         Action::Menu => "Astra menu",
+        Action::Profiles => "Profiles",
         Action::Downloads => "Downloads",
         Action::Split => {
             if view.window.split.is_some() {
@@ -2206,6 +2246,14 @@ fn control_label(action: Action, view: &Snapshot) -> Option<&'static str> {
             }
         }
         Action::Extensions => "Extensions",
+        Action::PinnedExtension(id) => {
+            &view
+                .settings
+                .toolbar_extensions
+                .iter()
+                .find(|pin| pin.id == id)?
+                .name
+        }
         Action::Workspace => "Workspaces",
         Action::NewTab => "New tab",
         Action::SearchTabs => "Search tabs",
@@ -2937,6 +2985,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     let Some(state) = host(hwnd) else {
         return DefWindowProcW(hwnd, msg, wp, lp);
     };
+    // A queued paint can outlive the minimize message that released the strip.
+    if msg == WM_PAINT && IsIconic(hwnd) != 0 {
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
     if state.floating.enabled.get() {
         if matches!(msg, WM_ENTERSIZEMOVE | WM_EXITSIZEMOVE) {
             state.floating.reset();
@@ -3264,6 +3316,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
         }
         WM_POWERBROADCAST if wp as u32 == PBT_APMRESUMEAUTOMATIC => {
+            queue(Msg::SystemResumed(Instant::now()));
             // The compositor can resume on a different output configuration
             // while the native window keeps the same size and position.
             state.strip.release();

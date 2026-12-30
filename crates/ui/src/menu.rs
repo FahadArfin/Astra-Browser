@@ -300,6 +300,9 @@ pub fn main_menu(
             menu.item("&Downloads", Downloads);
             menu.submenu("&Tabs and workspaces", |tabs| {
                 tabs.item("&Search tabs…", SearchTabs);
+                if !private {
+                    tabs.item("Recently &closed…", RecentlyClosed);
+                }
                 tabs.when("&Reopen last closed tab, group or window", Reopen, !private);
                 tabs.when("Reopen closed &window", ReopenWindow, !private);
                 tabs.separator();
@@ -390,6 +393,14 @@ pub fn main_menu(
                 let address = active.map_or("", |t| t.url.as_str());
                 let player = model::player::local(address).is_some();
                 let supported_player = player || model::player::from_site(address).is_some();
+                if !private && model::player::supports_site(address) {
+                    tools.toggle_when(
+                        "Automatic native player for this site",
+                        ToggleAutoNativeSite,
+                        s.auto_native_player_for(address),
+                        s.auto_native_player && !s.compatibility_mode(address),
+                    );
+                }
                 tools.when(
                     if player {
                         "Return to full website"

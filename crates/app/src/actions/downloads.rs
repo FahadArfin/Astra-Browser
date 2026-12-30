@@ -189,7 +189,7 @@ impl App {
             }
             let mut labels = vec![
                 "Open WebView2 downloads and history".to_owned(),
-                "Refresh progress and available actions".to_owned(),
+                "Refresh progress and resume options".to_owned(),
                 "Cancel a download".to_owned(),
             ];
             labels.extend(choices.iter().map(|(_, choice)| choice.label()));

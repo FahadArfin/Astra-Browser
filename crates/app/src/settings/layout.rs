@@ -546,8 +546,13 @@ pub(super) fn layout() -> Template {
 
     form.page(Page::Passwords);
     form.group("Passwords");
-    form.action(super::PASSWORD_MANAGE, "Password managers and saving");
-    form.note("Choose how Astra handles passwords or open a password manager.");
+    form.action(
+        super::PASSWORD_MANAGE,
+        "Open passwords and autofill controls",
+    );
+    form.note(
+        "Manage password saving and form autofill for this profile, or open a password manager.",
+    );
 
     form.page(Page::Downloads);
     form.card();
@@ -569,7 +574,7 @@ pub(super) fn layout() -> Template {
     form.checkbox(EXTENSIONS, "Enable extensions", 0);
     form.note("Restart Astra after changing this setting. Only install extensions from folders you trust.");
     form.group("Get extensions");
-    form.note("Use the puzzle piece → Get extensions to find publisher downloads. Extract a Manifest V3 ZIP and keep its folder in place. Store installs are unavailable.");
+    form.note("Use the puzzle piece → Get extensions to find publisher downloads. Choose Install from ZIP to review a Manifest V3 package and keep its files inside this profile. Store installs are unavailable.");
     form.note("For built-in ad blocking, turn on Block ads in the puzzle-piece menu. No extension or restart required.");
 
     form.page(Page::About);

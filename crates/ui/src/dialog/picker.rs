@@ -3,7 +3,7 @@ use std::borrow::Cow;
 use std::cell::{Cell, OnceCell};
 use std::mem::size_of;
 use std::ptr::null;
-pub use tab_search::search_tabs;
+pub use tab_search::{search_recently_closed, search_tabs};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -53,6 +53,7 @@ pub enum ChoiceIcon {
     Forward,
     Bookmark,
     Page,
+    Window,
     Extension,
     Shield(bool),
     Installed(bool),
@@ -78,6 +79,7 @@ impl ChoiceIcon {
             Self::Forward => "\u{e72a}",
             Self::Bookmark => "\u{e734}",
             Self::Page => "\u{e7c3}",
+            Self::Window => "\u{e78b}",
             Self::Shield(_) => "\u{ea18}",
             Self::Extension | Self::Installed(_) => "\u{ea86}",
             Self::Settings => "\u{e713}",
@@ -249,14 +251,14 @@ impl Picker<'_> {
         }
         if self.tabs.is_some() || self.labels.len() >= SEARCH_MIN_ITEMS {
             // A real label keeps the edit's accessible name and Alt+S mnemonic.
-            if self.tabs.is_some() {
+            if let Some(search) = &self.tabs {
                 template.add(
                     STATIC,
                     LABEL,
                     windows_sys::Win32::System::SystemServices::SS_OWNERDRAW,
                     0,
                     [0, 0, 1, 1],
-                    "Search tabs",
+                    search.title,
                 );
             } else {
                 template.add(STATIC, LABEL, 0, 0, [8, 8, 220, 12], "&Search");
@@ -605,7 +607,7 @@ unsafe extern "system" fn dialog_proc(dialog: HWND, message: u32, wp: WPARAM, lp
             match (id, notification) {
                 (SEARCH, EN_CHANGE) => {
                     if let Some(tabs) = &state.tabs {
-                        tabs.show_all.set(false);
+                        tabs.reset_show_all();
                     }
                     state.update(dialog, None)
                 }

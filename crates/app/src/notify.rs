@@ -17,6 +17,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 #[cfg(test)]
@@ -143,22 +144,51 @@ pub(super) fn navigation_block(owner: HWND, reason: NavigationBlock) -> bool {
     true
 }
 
+pub(super) fn site_foreground(owner: HWND) -> bool {
+    unsafe {
+        GetForegroundWindow() == owner
+            && IsWindowVisible(owner) != 0
+            && IsIconic(owner) == 0
+            && IsWindowEnabled(owner) != 0
+    }
+}
+
+pub(super) fn site_banner_available(owner: HWND) -> bool {
+    site_foreground(owner)
+        && !DOWNLOAD_BANNER.get().is_some_and(|b| b.owner == owner)
+        && !NAVIGATION_BANNER.get().is_some_and(|b| b.owner == owner)
+}
+
+/// Request attention without restoring the owner or exposing site text.
+pub(super) fn request_site_attention(owner: HWND) -> bool {
+    unsafe {
+        if IsWindowVisible(owner) != 0
+            && IsWindowEnabled(owner) != 0
+            && (IsIconic(owner) != 0 || GetForegroundWindow() != owner)
+        {
+            FlashWindowEx(&FLASHWINFO {
+                cbSize: size_of::<FLASHWINFO>() as u32,
+                hwnd: owner,
+                dwFlags: FLASHW_TRAY,
+                uCount: 3,
+                dwTimeout: 0,
+            });
+            return true;
+        }
+    }
+    false
+}
+
 /// Shows a site notification aligned to the owning browser window on its UI thread.
 /// On successful creation, `finish` runs once when the banner is destroyed.
-pub fn show(
+pub(super) fn show(
     owner: HWND,
     origin: &str,
     title: &str,
     body: &str,
     finish: Box<dyn FnOnce(bool)>,
 ) -> Option<HWND> {
-    if DOWNLOAD_BANNER
-        .get()
-        .is_some_and(|banner| banner.owner == owner)
-        || NAVIGATION_BANNER
-            .get()
-            .is_some_and(|banner| banner.owner == owner)
-    {
+    if !site_banner_available(owner) {
         return None;
     }
     show_banner(
@@ -505,7 +535,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
             let banner = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Banner;
             if let Some(banner) = banner.as_ref() {
                 let (owner, dpi) = (banner.owner, banner.dpi);
-                if reposition(hwnd, owner, dpi).is_none() {
+                if (banner.finish.is_some() && !site_foreground(owner))
+                    || reposition(hwnd, owner, dpi).is_none()
+                {
                     DestroyWindow(hwnd);
                 }
             }

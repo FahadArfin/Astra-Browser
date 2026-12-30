@@ -1,23 +1,31 @@
-//! Release tabs and windows after reviewing pending transfers. Capture scroll
-//! positions as a best effort when saving the session on exit.
+//! Review unsaved edits and pending transfers before releasing tabs and windows.
+//! Capture scroll positions as a best effort when saving the session on exit.
 use super::*;
-use engine::downloads::CloseReview;
+use engine::{downloads::CloseReview, DocumentStamp};
 use storage::DownloadSource;
 use webview2_com::CallDevToolsProtocolMethodCompletedHandler;
 use windows::core::{w, HSTRING};
 
-const SCROLL_CAPTURE_MS: u32 = 180;
-const SCROLL_SCRIPT: &str = r#"
-(() => {
-    const root = document.scrollingElement;
-    // A feed may still be extending to reach its previously saved offset.
-    if (!root || document[Symbol.for('astra.scrollRestore')]) return null;
-    const y = window.scrollY;
-    const max = Math.max(0, root.scrollHeight - root.clientHeight);
-    return Number.isFinite(y) && y >= 0 && y <= 2147483647 && y <= max + 1
-        ? Math.round(Math.min(y, max))
-        : null;
-})()
+const CHECK_TIMEOUT_MS: u32 = 180;
+const CHECK_SCRIPT: &str = r#"
+sampleScroll => {
+    const marker = Symbol.for('astra.unsavedDraft');
+    const frames = [window];
+    let edited = false;
+    // Check the current document and reachable same-origin frames.
+    for (let index = 0; index < frames.length && !edited; index++) {
+        try {
+            const frame = frames[index];
+            edited = frame.document[marker] === true;
+            for (let child = 0; child < frame.length && frames.length < 128; child++) {
+                frames.push(frame[child]);
+            }
+        } catch {
+            // An inaccessible frame supplies no evidence of a draft.
+        }
+    }
+    return {edited, scroll: sampleScroll()};
+}
 "#;
 pub(super) enum Operation {
     Tab(u64),
@@ -66,13 +74,36 @@ fn downloads_allow_close(hwnd: HWND, reviewed: &CloseReview<'_>) -> bool {
     false
 }
 
-fn captured_scroll(body: &str) -> Option<i32> {
-    let response = serde_json::from_str::<serde_json::Value>(body).ok()?;
-    let offset = response.get("result")?.get("value")?.as_u64()?;
-    i32::try_from(offset).ok()
+fn captured_state(body: &str) -> (bool, Option<i32>) {
+    let Ok(response) = serde_json::from_str::<serde_json::Value>(body) else {
+        return (false, None);
+    };
+    let state = &response["result"]["value"];
+    let scroll = state["scroll"]
+        .as_u64()
+        .and_then(|offset| i32::try_from(offset).ok());
+    (state["edited"].as_bool() == Some(true), scroll)
 }
 
-unsafe extern "system" fn scroll_timeout(_: HWND, _: u32, timer: usize, _: u32) {
+fn check_args(capture_scroll: bool) -> HSTRING {
+    let sample = if capture_scroll {
+        engine::media::SCROLL_SAMPLE
+    } else {
+        "() => null"
+    };
+    HSTRING::from(
+        serde_json::json!({
+            "expression": format!("({CHECK_SCRIPT})({sample})"),
+            "userGesture": false,
+            "returnByValue": true,
+            "silent": true,
+            "allowUnsafeEvalBlockedByCSP": false
+        })
+        .to_string(),
+    )
+}
+
+unsafe extern "system" fn close_timeout(_: HWND, _: u32, timer: usize, _: u32) {
     // Model tab IDs are positive. Zero identifies the timer notification.
     queue(Msg::Checked(timer as u64, 0, false, None));
 }
@@ -85,6 +116,8 @@ pub(super) struct Closing {
     timer: usize,
     pending: HashSet<u64>,
     targets: Vec<(u64, Option<u64>)>,
+    documents: HashMap<u64, DocumentStamp>,
+    drafts: HashSet<u64>,
     scrolls: HashMap<u64, i32>,
 }
 impl Closing {
@@ -102,14 +135,32 @@ impl Closing {
             .eq(self.targets.iter().map(|&(id, _)| id))
     }
 
-    fn receive(&mut self, token: u64, id: u64, scroll: Option<i32>) -> bool {
+    fn receive(&mut self, token: u64, id: u64, edited: bool, scroll: Option<i32>) -> bool {
         if self.token != token || !self.pending.remove(&id) {
             return false;
         }
         if let Some(scroll) = scroll.filter(|&offset| offset >= 0) {
             self.scrolls.insert(id, scroll);
         }
+        if edited {
+            self.drafts.insert(id);
+        }
         self.pending.is_empty()
+    }
+
+    fn draft_count(&self, current: &[(u64, Option<u64>)]) -> usize {
+        self.targets
+            .iter()
+            .zip(current)
+            .filter(|&(original, live)| {
+                original == live
+                    && self.drafts.contains(&live.0)
+                    && self
+                        .documents
+                        .get(&live.0)
+                        .is_some_and(DocumentStamp::is_current)
+            })
+            .count()
     }
 
     fn scroll_for(&self, id: u64, epoch: Option<u64>, live_epoch: Option<u64>) -> Option<i32> {
@@ -200,59 +251,66 @@ impl App {
         let captures_scroll = !self.profile.private
             && self.state.settings.restore
             && op.closes_app(&self.state.session, wid, targets.len());
-        let mut pending = if captures_scroll {
-            targets
-                .iter()
-                .filter_map(|&(id, epoch)| {
-                    epoch?;
-                    let tab = self.state.session.tab(id)?;
-                    (!tab.sleeping && !tab.loading && !tab.failed && navigation::allowed(&tab.url))
-                        .then_some(id)
-                })
-                .collect()
+        let probes: Vec<_> = targets
+            .iter()
+            .filter_map(|&(id, _)| {
+                let tab = self.state.session.tab(id)?;
+                let live = self.live.get(&id)?;
+                if tab.sleeping || tab.failed {
+                    return None;
+                }
+                let (source, document) = live.view.committed_document_source()?;
+                navigation::allowed(&source).then_some((
+                    id,
+                    live,
+                    document,
+                    !tab.loading && tab.url == source,
+                ))
+            })
+            .collect();
+        let timer = if probes.is_empty() {
+            0
         } else {
-            HashSet::new()
+            unsafe { SetTimer(null_mut(), 0, CHECK_TIMEOUT_MS, Some(close_timeout)) }
         };
-        let mut timer = 0;
+        let mut pending = HashSet::new();
+        let mut documents = HashMap::new();
         self.serial += 1;
         let token = self.serial;
-        if !pending.is_empty() {
-            timer = unsafe { SetTimer(null_mut(), 0, SCROLL_CAPTURE_MS, Some(scroll_timeout)) };
-        }
         if timer != 0 {
-            let args = HSTRING::from(
-                serde_json::json!({
-                    "expression": SCROLL_SCRIPT,
-                    "userGesture": false,
-                    "returnByValue": true,
-                    "silent": true,
-                    "allowUnsafeEvalBlockedByCSP": false
-                })
-                .to_string(),
-            );
-            pending.retain(|&id| {
-                let Some(live) = self.live.get(&id) else {
-                    return false;
-                };
+            let draft_args = check_args(false);
+            let scroll_args = captures_scroll.then(|| check_args(true));
+            for (id, live, document, loaded) in probes {
+                let args = scroll_args
+                    .as_ref()
+                    .filter(|_| loaded)
+                    .unwrap_or(&draft_args);
+                let expected = document.clone();
                 let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
                     move |status, body| {
-                        let scroll = status.is_ok().then(|| captured_scroll(&body)).flatten();
-                        queue(Msg::Checked(token, id, false, scroll));
+                        let (edited, scroll) = if status.is_ok() && expected.is_current() {
+                            captured_state(&body)
+                        } else {
+                            (false, None)
+                        };
+                        queue(Msg::Checked(token, id, edited, scroll));
                         Ok(())
                     },
                 ));
-                // Read only the top-level scroll position without activating the document.
-                unsafe {
+                // Read the draft marker without activating the renderer.
+                if unsafe {
                     live.view.core.CallDevToolsProtocolMethod(
                         w!("Runtime.evaluate"),
-                        &args,
+                        args,
                         &handler,
                     )
                 }
                 .is_ok()
-            });
-        } else {
-            pending.clear();
+                {
+                    pending.insert(id);
+                    documents.insert(id, document);
+                }
+            }
         }
         let checked = pending.is_empty();
         self.closing = Some(Closing {
@@ -263,6 +321,8 @@ impl App {
             timer,
             pending,
             targets,
+            documents,
+            drafts: HashSet::new(),
             scrolls: HashMap::new(),
         });
         if checked {
@@ -274,7 +334,7 @@ impl App {
         &mut self,
         token: u64,
         id: u64,
-        _risk: bool,
+        edited: bool,
         scroll: Option<i32>,
     ) -> Result<(), String> {
         if id == 0 {
@@ -290,7 +350,7 @@ impl App {
         if self
             .closing
             .as_mut()
-            .is_some_and(|p| p.receive(token, id, scroll))
+            .is_some_and(|p| p.receive(token, id, edited, scroll))
         {
             self.finish_close()?
         }
@@ -300,7 +360,7 @@ impl App {
         if self
             .closing
             .as_ref()
-            .is_some_and(|p| p.started.elapsed().as_millis() >= u128::from(SCROLL_CAPTURE_MS))
+            .is_some_and(|p| p.started.elapsed().as_millis() >= u128::from(CHECK_TIMEOUT_MS))
         {
             self.finish_close()?;
         }
@@ -317,12 +377,27 @@ impl App {
         };
         let hwnd = f.hwnd;
         let current = self.affected(wid, &p.op);
-        // Exit scroll capture can overlap regular tab activity.
+        // Close checks can overlap regular tab activity.
         if !p.same_tabs(&current) {
             return Ok(());
         }
         let affected: Vec<_> = current.iter().map(|&(id, _)| id).collect();
         let closes_app = p.op.closes_app(&self.state.session, wid, affected.len());
+        let drafts = p.draft_count(&current);
+        if drafts > 0 {
+            let message = if drafts == 1 {
+                "One page has unsaved form edits. Closing it may discard those edits.".to_owned()
+            } else {
+                format!(
+                    "{drafts} pages have unsaved form edits. Closing them may discard those edits."
+                )
+            };
+            if !dialog::confirm(hwnd, "Close pages?", &format!("{message}\n\nClose anyway?"))
+                || p.draft_count(&current) != drafts
+            {
+                return Ok(());
+            }
+        }
         let can_save_sources = closes_app
             && matches!(
                 p.op,
@@ -456,7 +531,7 @@ impl App {
                     let mut next = store.rollback()?;
                     navigation::sanitize(&mut next);
                     ui::icons::clear_all();
-                    for id in self.live.keys() {
+                    for id in &affected {
                         ui::previews::clear(*id);
                     }
                     self.capture_pending = None;
@@ -471,6 +546,11 @@ impl App {
             // Unloaded tabs keep their favicon until close or return to Home.
             for id in affected {
                 ui::icons::clear(id);
+                if !self.live.contains_key(&id) {
+                    // Sync clears previews with live controllers. A renderer
+                    // failure may already have removed this tab's controller.
+                    ui::previews::clear(id);
+                }
             }
         }
         self.dirty = true;
@@ -580,6 +660,8 @@ mod tests {
             timer: 0,
             pending: HashSet::new(),
             targets,
+            documents: HashMap::new(),
+            drafts: HashSet::new(),
             scrolls: HashMap::new(),
         }
     }
@@ -624,14 +706,32 @@ mod tests {
     }
 
     #[test]
-    fn exit_scroll_capture_accepts_only_a_nonnegative_offset() {
-        assert_eq!(captured_scroll(r#"{"result":{"value":0}}"#), Some(0));
-        assert_eq!(captured_scroll(r#"{"result":{"value":975}}"#), Some(975));
-        assert_eq!(captured_scroll(r#"{"result":{"value":-1}}"#), None);
-        assert_eq!(captured_scroll(r#"{"result":{"value":2147483648}}"#), None);
-        assert_eq!(captured_scroll(r#"{"result":{"value":12.5}}"#), None);
-        assert_eq!(captured_scroll(r#"{"result":{"type":"object"}}"#), None);
-        assert_eq!(captured_scroll("null"), None);
+    fn close_capture_requires_a_positive_edit_signal_and_nonnegative_offset() {
+        assert_eq!(
+            captured_state(r#"{"result":{"value":{"edited":true,"scroll":0}}}"#),
+            (true, Some(0))
+        );
+        assert_eq!(
+            captured_state(r#"{"result":{"value":{"edited":false,"scroll":975}}}"#),
+            (false, Some(975))
+        );
+        assert_eq!(
+            captured_state(r#"{"result":{"value":{"edited":true,"scroll":-1}}}"#),
+            (true, None)
+        );
+        assert_eq!(
+            captured_state(r#"{"result":{"value":{"edited":"true","scroll":12.5}}}"#),
+            (false, None)
+        );
+        assert_eq!(
+            captured_state(r#"{"result":{"value":{"scroll":2147483648}}}"#),
+            (false, None)
+        );
+        assert_eq!(
+            captured_state(r#"{"result":{"type":"object"}}"#),
+            (false, None)
+        );
+        assert_eq!(captured_state("null"), (false, None));
     }
 
     #[test]
@@ -642,12 +742,13 @@ mod tests {
         );
         closing.pending = HashSet::from([5, 6]);
 
-        assert!(!closing.receive(20, 5, Some(800)));
-        assert!(!closing.receive(21, 7, Some(800)));
-        assert!(!closing.receive(21, 5, Some(0)));
-        assert!(!closing.receive(21, 5, Some(800)));
-        assert!(closing.receive(21, 6, Some(-1)));
+        assert!(!closing.receive(20, 5, true, Some(800)));
+        assert!(!closing.receive(21, 7, true, Some(800)));
+        assert!(!closing.receive(21, 5, false, Some(0)));
+        assert!(!closing.receive(21, 5, true, Some(800)));
+        assert!(closing.receive(21, 6, true, Some(-1)));
 
+        assert_eq!(closing.drafts, HashSet::from([6]));
         assert_eq!(closing.scroll_for(5, Some(14), Some(14)), Some(0));
         assert_eq!(closing.scroll_for(5, Some(14), Some(15)), None);
         assert_eq!(closing.scroll_for(5, Some(14), None), None);

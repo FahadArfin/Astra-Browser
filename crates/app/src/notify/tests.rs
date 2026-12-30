@@ -192,12 +192,16 @@ fn download_warning_lifecycle_on_disposable_desktop() {
 
     let opened = Rc::new(Cell::new(false));
     let outcome = Rc::clone(&opened);
-    let site = show(
+    // The disposable desktop has no foreground owner. Exercise the banner's
+    // Open callback directly without asking Windows to activate the fixture.
+    assert!(!site_banner_available(owner.0));
+    let site = show_banner(
         owner.0,
+        w!("Astra site notification"),
         "https://example.invalid",
         "Site notice",
         "",
-        Box::new(move |clicked| outcome.set(clicked)),
+        Some(Box::new(move |clicked| outcome.set(clicked))),
     )
     .expect("site notice after the download warning expired");
     unsafe {

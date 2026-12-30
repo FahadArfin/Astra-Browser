@@ -71,6 +71,11 @@ impl ChromeSurface {
         dirty: RECT,
         draw: impl FnOnce(&Gpu<'_>, RECT),
     ) -> bool {
+        // Body-only invalidations can arrive before the first chrome paint
+        // or after a surface release. Wait for actual strip damage to attach.
+        let Some(chrome_damage) = intersection(dirty, bounds) else {
+            return false;
+        };
         let size = (bounds.right as u32, bounds.bottom as u32);
         if self.retry.get().is_some_and(|t| Instant::now() < t) {
             return false;
@@ -81,14 +86,7 @@ impl ChromeSurface {
         let reusable = state
             .as_ref()
             .is_some_and(|s| s.size == size && !s.compositor.device_lost());
-        if reusable && !overlaps(bounds, dirty) {
-            return true;
-        }
-        let damage = if reusable {
-            intersection(dirty, bounds).unwrap_or(bounds)
-        } else {
-            bounds
-        };
+        let damage = if reusable { chrome_damage } else { bounds };
         let previously_presented = state.is_some();
         if !previously_presented {
             let Some(compositor) = Compositor::new(hwnd) else {
@@ -133,21 +131,6 @@ impl ChromeSurface {
             InvalidateRect(hwnd, &bounds, 0);
         }
         ok
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn established_device_loss_retries_once_before_cooling_down() {
-        let now = Instant::now();
-        let delayed = Some(now + RETRY_DELAY);
-        assert_eq!(retry_at(now, true, true), None);
-        assert_eq!(retry_at(now, false, true), delayed);
-        assert_eq!(retry_at(now, true, false), delayed);
-        assert_eq!(retry_at(now, false, false), delayed);
     }
 }
 
@@ -198,21 +181,34 @@ impl Gpu<'_> {
         };
         self.ctx.FillEllipse(&ellipse, self.ink(c));
     }
-    pub(super) unsafe fn polygon(&self, points: &[POINT], c: u32) -> Option<()> {
-        let factory = self.ctx.GetFactory().ok()?;
-        let path = factory.CreatePathGeometry().ok()?;
-        let sink = path.Open().ok()?;
-        let pt = |p: &POINT| Vector2 {
-            X: p.x as f32,
-            Y: p.y as f32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn content_only_damage_does_not_attach_a_strip() {
+        let surface = ChromeSurface::default();
+        let bounds = rect(0, 0, 800, 96);
+        let dirty = rect(0, 96, 800, 125);
+        let composed = unsafe {
+            surface.paint(null_mut(), bounds, dirty, |_, _| {
+                panic!("content damage cannot draw the tab strip")
+            })
         };
-        sink.BeginFigure(pt(points.first()?), D2D1_FIGURE_BEGIN_FILLED);
-        for p in &points[1..] {
-            sink.AddLine(pt(p));
-        }
-        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-        sink.Close().ok()?;
-        self.ctx.FillGeometry(&path, self.ink(c), None);
-        Some(())
+        assert!(!composed);
+        assert!(!surface.active());
+        assert_eq!(surface.retry.get(), None);
+    }
+
+    #[test]
+    fn established_device_loss_retries_once_before_cooling_down() {
+        let now = Instant::now();
+        let delayed = Some(now + RETRY_DELAY);
+        assert_eq!(retry_at(now, true, true), None);
+        assert_eq!(retry_at(now, false, true), delayed);
+        assert_eq!(retry_at(now, true, false), delayed);
+        assert_eq!(retry_at(now, false, false), delayed);
     }
 }

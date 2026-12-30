@@ -386,13 +386,14 @@ impl Resize {
             client.top = previous_geometry.1;
             layout
         } else {
-            let layout = Rc::new(ui::layout(
+            let layout = Rc::new(ui::layout_with_privacy(
                 client.right,
                 client.bottom,
                 dpi,
                 &view.window,
                 &view.settings,
                 view.geometry.3,
+                view.private,
             ));
             let previous = self.layout.replace(Some((layout.clone(), dpi)));
             let old = previous.as_ref().map_or(&view.layout, |(layout, _)| layout);

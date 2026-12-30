@@ -591,6 +591,9 @@ pub fn sanitize(state: &mut State) {
         .retain(|k, v| valid_origin(k) && (0.25..=5.0).contains(&*v));
     settings.blocked_screen_share.retain(|k| valid_origin(k));
     settings
+        .compatibility_sites
+        .retain(|k| valid_origin(k) && !k.contains('*'));
+    settings
         .popup_exceptions
         .retain(|k| valid_origin(k) && !k.contains('*'));
     settings.muted_sites.retain(|k| valid_origin(k));
@@ -676,6 +679,42 @@ mod tests {
         s.default_zoom = 7.0;
         super::sanitize(&mut state);
         assert_eq!(state.settings.default_zoom, 1.);
+    }
+
+    #[test]
+    fn compatibility_mode_round_trips_and_only_matches_the_exact_origin() {
+        let mut state = State::default();
+        state.settings.compatibility_sites = [
+            "https://xn--bcher-kva.example:8443",
+            "https://example.org",
+            "https://example.org/path",
+            "https://*.example.org",
+            "http://user:secret@example.org",
+            "",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        sanitize(&mut state);
+        assert_eq!(state.settings.compatibility_sites.len(), 2);
+        let serialized = serde_json::to_string(&state.settings).unwrap();
+        let settings: crate::Settings = serde_json::from_str(&serialized).unwrap();
+        assert!(settings.compatibility_mode("HTTPS://Bücher.example:8443/stream?test=1#chat"));
+        assert!(settings.compatibility_mode("https://EXAMPLE.org:443/other"));
+        for other in [
+            "http://example.org/",
+            "https://sub.example.org/",
+            "https://example.org./",
+            "https://user:secret@example.org/",
+            "https://bücher.example/",
+            "https://bücher.example:8444/",
+            "file:///private",
+            "",
+        ] {
+            assert!(!settings.compatibility_mode(other), "{other:?}");
+        }
+        let old: crate::Settings = serde_json::from_str(r#"{"theme":"dark"}"#).unwrap();
+        assert!(old.compatibility_sites.is_empty());
     }
 
     use super::*;

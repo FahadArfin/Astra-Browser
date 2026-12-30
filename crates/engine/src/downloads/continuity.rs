@@ -97,60 +97,20 @@ pub struct Control {
 
 impl Control {
     pub fn label(&self) -> String {
-        let action = match self.command {
-            Command::Pause => "Pause",
-            Command::ResumePaused => "Resume paused",
-            Command::ResumeInterrupted(COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_NO_SPACE) => {
-                "Resume · Destination drive out of space"
-            }
-            Command::ResumeInterrupted(
-                COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_ACCESS_DENIED,
-            ) => "Resume · Destination access denied",
-            Command::ResumeInterrupted(COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_NO_RANGE) => {
-                "Resume · Transfer may restart"
-            }
-            Command::ResumeInterrupted(
-                COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_TOO_SHORT
-                | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_CONTENT_LENGTH_MISMATCH,
-            ) => "Resume · Incomplete response",
-            Command::ResumeInterrupted(COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_FAILED) => {
-                "Resume · Could not save the file"
-            }
-            Command::ResumeInterrupted(
-                COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_DISCONNECTED,
-            ) => "Resume · Network disconnected",
-            Command::ResumeInterrupted(COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_TIMEOUT) => {
-                "Resume · Network timed out"
-            }
-            Command::ResumeInterrupted(_) => "Resume interrupted",
+        let (action, detail) = match self.command {
+            Command::Pause => ("Pause", None),
+            Command::ResumePaused => ("Resume paused", None),
+            Command::ResumeInterrupted(reason) => ("Resume interrupted", Some(reason)),
             Command::ReviewInterrupted(COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED) => {
-                "Paused · Resume unavailable"
+                ("Review paused", None)
             }
-            Command::ReviewInterrupted(COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_NO_SPACE) => {
-                "Interrupted · Destination drive out of space"
-            }
-            Command::ReviewInterrupted(
-                COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_ACCESS_DENIED,
-            ) => "Interrupted · Destination access denied",
-            Command::ReviewInterrupted(COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_FAILED) => {
-                "Interrupted · Could not save the file"
-            }
-            Command::ReviewInterrupted(
-                COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_HASH_MISMATCH,
-            ) => "Interrupted · File integrity check failed",
-            Command::ReviewInterrupted(
-                COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_DISCONNECTED,
-            ) => "Interrupted · Network disconnected",
-            Command::ReviewInterrupted(COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_TIMEOUT) => {
-                "Interrupted · Network timed out"
-            }
-            Command::ReviewInterrupted(_) => "Interrupted · Resume unavailable",
+            Command::ReviewInterrupted(reason) => ("Review interrupted", Some(reason)),
         };
-        self.describe(action)
+        self.describe(action, detail.map(interruption_detail))
     }
 
     pub fn cancel_label(&self) -> String {
-        self.describe("Cancel")
+        self.describe("Cancel", None)
     }
 
     pub fn cancel_confirmation(&self) -> String {
@@ -161,23 +121,32 @@ impl Control {
     }
 
     fn display_path(&self) -> String {
-        self.path
-            .to_string_lossy()
-            .chars()
-            .filter(|c| {
-                !c.is_control()
-                    && !matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-            })
-            .collect()
+        display_text(&self.path.to_string_lossy())
     }
 
-    fn describe(&self, action: &str) -> String {
+    fn describe(&self, action: &str, detail: Option<&str>) -> String {
         let path = self.display_path();
-        if let Some(progress) = self.progress {
-            format!("{action}  ·  {}  ·  {path}", progress.label())
-        } else {
-            format!("{action}  ·  {path}")
+        let file = self
+            .path
+            .file_name()
+            .map(|name| display_text(&name.to_string_lossy()))
+            .filter(|name| !name.is_empty());
+        // The picker truncates long rows. Keep the file name before progress
+        // and the Windows destination so the action is easy to identify.
+        let mut label = format!("{action}  ·  {}", file.as_deref().unwrap_or(&path));
+        if let Some(detail) = detail {
+            label.push_str("  ·  ");
+            label.push_str(detail);
         }
+        if let Some(progress) = self.progress {
+            label.push_str("  ·  ");
+            label.push_str(&progress.label());
+        }
+        if file.is_some() {
+            label.push_str("  ·  ");
+            label.push_str(&path);
+        }
+        label
     }
 
     pub fn resume_confirmation(&self) -> Option<String> {
@@ -218,12 +187,19 @@ impl Control {
                     "Check that the destination folder is available, then refresh Downloads to check whether WebView2 can resume.",
                 COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_HASH_MISMATCH =>
                     "The partial file failed WebView2's integrity check. WebView2 may restart the transfer. Refresh Downloads to check its status.",
+                COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_DISCONNECTED
+                | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_TIMEOUT
+                | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_FAILED =>
+                    "Check your internet connection, then refresh Downloads to see if the transfer can resume.",
+                COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_SERVER_DOWN
+                | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_FAILED =>
+                    "The server could not complete the transfer. Refresh Downloads later to see if it can resume.",
+                COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_NO_RANGE =>
+                    "The server did not accept resuming from the previous position. Refresh Downloads to see whether WebView2 can restart the transfer.",
                 _ => "WebView2 cannot resume this download right now. Refresh Downloads to check again.",
             });
         }
-        let result = if self.command == Command::Pause {
-            unsafe { transfer.download.Pause() }
-        } else {
+        if self.command != Command::Pause {
             if !crate::reputation_checks_required(core).unwrap_or(false) {
                 return Err("WebView2 could not confirm the reputation check setting.");
             }
@@ -231,10 +207,23 @@ impl Control {
                 return Err(STALE);
             }
             ensure_destination_available(&self.path)?;
-            unsafe { transfer.download.Resume() }
+        }
+        // The validation calls can dispatch WebView2 callbacks that finish
+        // the operation or retire its registration.
+        ensure_tracked(core, &owner, &transfer)?;
+        let (result, failure) = if self.command == Command::Pause {
+            (
+                unsafe { transfer.download.Pause() },
+                "WebView2 could not pause this download. Refresh Downloads to check its status.",
+            )
+        } else {
+            (
+                unsafe { transfer.download.Resume() },
+                "WebView2 could not resume this download. Refresh Downloads to check its status.",
+            )
         };
         owner.check(&transfer);
-        result.map_err(|_| "WebView2 could not carry out the selected download action.")
+        result.map_err(|_| failure)
     }
 
     pub fn cancel(&self, core: &ICoreWebView2) -> std::result::Result<(), &'static str> {
@@ -245,6 +234,7 @@ impl Control {
         if command(&transfer.download).ok().flatten().is_none() {
             return Err(STALE);
         }
+        ensure_tracked(core, &owner, &transfer)?;
         // The runtime owns partial files and their cleanup.
         let result = unsafe { transfer.download.Cancel() };
         owner.check(&transfer);
@@ -256,12 +246,10 @@ impl Control {
         owner: &Transfers<Observer>,
     ) -> std::result::Result<Rc<Observer>, &'static str> {
         let transfer = self.transfer.upgrade().ok_or(STALE)?;
-        let is_current = owner
-            .operations
-            .borrow()
-            .iter()
-            .any(|(entry, _)| Rc::ptr_eq(entry, &transfer));
-        if !is_current || !transfer.mode.allows_controls() || !self.matches_path(&transfer) {
+        if !tracks(owner, &transfer)
+            || !transfer.mode.allows_controls()
+            || !self.matches_path(&transfer)
+        {
             return Err(STALE);
         }
         Ok(transfer)
@@ -273,6 +261,59 @@ impl Control {
 
     fn matches_command(&self, transfer: &Observer) -> bool {
         command(&transfer.download).ok().flatten() == Some(self.command)
+    }
+}
+
+fn tracks(owner: &Transfers<Observer>, transfer: &Rc<Observer>) -> bool {
+    owner
+        .operations
+        .borrow()
+        .iter()
+        .any(|(entry, _)| Rc::ptr_eq(entry, transfer))
+}
+
+fn ensure_tracked(
+    core: &ICoreWebView2,
+    owner: &Rc<Transfers<Observer>>,
+    transfer: &Rc<Observer>,
+) -> std::result::Result<(), &'static str> {
+    let same_controller = transfer_owner(core).is_some_and(|current| Rc::ptr_eq(&current, owner));
+    if same_controller && tracks(owner, transfer) {
+        Ok(())
+    } else {
+        Err(STALE)
+    }
+}
+
+fn display_text(text: &str) -> String {
+    text.chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+        .collect()
+}
+
+fn interruption_detail(reason: COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON) -> &'static str {
+    match reason {
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_NO_SPACE => "Destination drive out of space",
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_ACCESS_DENIED => "Destination access denied",
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_FAILED
+        | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_TRANSIENT_ERROR => "Could not save the file",
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_HASH_MISMATCH => "File integrity check failed",
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_TOO_SHORT
+        | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_CONTENT_LENGTH_MISMATCH => {
+            "Incomplete response"
+        }
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_DISCONNECTED => "Network disconnected",
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_TIMEOUT => "Network timed out",
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_FAILED => "Network error",
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_SERVER_DOWN => "Server unavailable",
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_FAILED => "Server error",
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_NO_RANGE => {
+            "Server rejected partial transfer"
+        }
+        _ => "Download interrupted",
     }
 }
 
@@ -478,6 +519,9 @@ mod tests {
             ),
             ..control
         };
+        assert!(review
+            .label()
+            .starts_with("Review interrupted  ·  report.pdf  ·  Destination access denied"));
         assert!(review.resume_confirmation().is_none());
     }
 }

@@ -1,7 +1,11 @@
 use crate::{queue, App, Live, Msg};
 use engine::navigation_history::{Entry, Watch};
 use model::Action;
-use std::{mem::size_of_val, ptr, time::Instant};
+use std::{
+    mem::size_of_val,
+    ptr,
+    time::{Duration, Instant},
+};
 use ui::menu::{history_menu, HistoryChoice, HistoryRow};
 use windows_sys::Win32::{
     Foundation::{HWND, POINT},
@@ -13,10 +17,25 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::GetForegroundWindow,
 };
 
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+
 #[derive(Default)]
 pub(super) struct Pending {
     sequence: u64,
-    watch: Option<Watch>,
+    watch: Option<(Instant, Watch)>,
+}
+
+impl Pending {
+    pub(super) fn retire_stale_watch(&mut self) {
+        if self.watch.as_ref().is_some_and(|(started, watch)| {
+            started.elapsed() >= REQUEST_TIMEOUT || !watch.current()
+        }) {
+            // WebView2 may leave a callback in flight after a document closes.
+            // Release the COM handle and ignore any reply from that request.
+            self.sequence = self.sequence.wrapping_add(1);
+            self.watch = None;
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -85,11 +104,12 @@ impl App {
         }
         self.popup.hide();
 
-        self.navigation_history.watch =
-            visible_live(self, tab, hwnd).and_then(|live| Watch::start(&live.view));
+        self.navigation_history.watch = visible_live(self, tab, hwnd)
+            .and_then(|live| Watch::start(&live.view))
+            .map(|watch| (request.started, watch));
         let complete =
             move |entries| queue(Msg::NavigationHistoryReady(Reply { request, entries }));
-        if let Some(watch) = &self.navigation_history.watch {
+        if let Some((_, watch)) = &self.navigation_history.watch {
             if watch.read(back, complete).is_ok() {
                 return;
             }
@@ -102,8 +122,8 @@ impl App {
         if request.sequence != self.navigation_history.sequence {
             return;
         }
-        let watch = self.navigation_history.watch.take();
-        if request.started.elapsed().as_secs() >= 2
+        let watch = self.navigation_history.watch.take().map(|(_, watch)| watch);
+        if request.started.elapsed() >= REQUEST_TIMEOUT
             || !request.current(self)
             || watch.as_ref().is_some_and(|watch| !watch.current())
         {

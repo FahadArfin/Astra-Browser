@@ -1,30 +1,106 @@
-//! Keep at most one live banner. A click can only focus the exact original
-//! document. It cannot open a URL supplied by a notification.
+//! Keep at most one live banner. Deferred notices stay in memory and a click
+//! can only focus the exact original document.
 use super::{notify, queue, App, Msg};
 use crate::wizard::task_page::TaskPage;
 use engine::downloads::Warning;
 use engine::notification::{Notice, PermissionRequest};
-use engine::security::NavigationBlock;
+use engine::security::{ExternalAppRequest, NavigationBlock};
 use model::navigation;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::{
     Foundation::HWND,
     UI::Input::KeyboardAndMouse::IsWindowEnabled,
-    UI::WindowsAndMessaging::{
-        GetForegroundWindow, IsIconic, IsWindow, PostMessageW, SetForegroundWindow, WM_CLOSE,
-    },
+    UI::WindowsAndMessaging::{GetForegroundWindow, IsWindow, PostMessageW, WM_CLOSE},
 };
 
-pub(super) struct Banner {
+const QUEUE_LIMIT: usize = 8;
+const DEFER_FOR: Duration = Duration::from_secs(60);
+const CLICK_FOR: Duration = Duration::from_secs(8);
+const BANNER_INTERVAL: Duration = Duration::from_secs(2);
+
+struct Item {
     serial: u64,
     tab: u64,
     owner: HWND,
-    hwnd: HWND,
-    epoch: u64,
+    generation: u64,
+    deadline: Instant,
     notice: Notice,
 }
 
+pub(super) struct Banner {
+    item: Item,
+    hwnd: HWND,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Received,
+    Deferred,
+    Restoring,
+    Opening,
+}
+
+pub(super) struct Pending {
+    item: Item,
+    phase: Phase,
+    attention: bool,
+}
+
 impl App {
+    pub(super) fn confirm_external_app(&self, id: u64, request: ExternalAppRequest) {
+        let session = &self.state.session;
+        let Some(wid) = session.window_for_tab(id) else {
+            return;
+        };
+        let (Some(window), Some(live), Some(frame)) = (
+            session.window(wid),
+            self.live.get(&id),
+            self.frames.get(&wid),
+        ) else {
+            return;
+        };
+        let owner = frame.hwnd;
+        let current = || {
+            request.is_current()
+                && unsafe {
+                    IsWindow(owner) != 0
+                        && IsWindowEnabled(owner) != 0
+                        && GetForegroundWindow() == owner
+                }
+        };
+        if self.closing.is_some()
+            || !request.is_recent()
+            || (window.active != id && window.split != Some(id))
+            || !live.shown
+            || live.parent != owner
+            || live.origin != request.origin()
+            || frame.fullscreen
+            || !current()
+        {
+            return;
+        }
+        const CANCEL: i32 = 100;
+        const OPEN: i32 = 101;
+        let content = format!("From {}\n\n{}", request.origin(), request.uri());
+        let prompt = TaskPage {
+            title: "External app",
+            instruction: "Open this link in a desktop app?",
+            content: &content,
+            scroll_content: true,
+            footer: "Windows will use the app associated with this type of link.",
+            buttons: &[(CANCEL, "Cancel"), (OPEN, "Open app")],
+            default_button: Some(CANCEL),
+            hide_cancel: true,
+            ..Default::default()
+        };
+        if prompt.show(owner) == Some(OPEN)
+            && current()
+            && crate::platform::launch_external_app(&request).is_err()
+        {
+            ui::dialog::info(owner, "External app", "Windows could not open this link.");
+        }
+    }
+
     pub(super) fn notification_permission(&self, id: u64, request: PermissionRequest) {
         if self.profile.private || self.closing.is_some() || !request.is_current() {
             return;
@@ -59,8 +135,8 @@ impl App {
             return;
         };
         if self.closing.is_none() && notify::download_warning(live.parent, warning) {
-            if let Some(site) = self.banner.as_ref().filter(|b| b.owner == live.parent) {
-                self.dismiss_notice(site.serial);
+            if let Some(site) = self.banner.as_ref().filter(|b| b.item.owner == live.parent) {
+                close_banner(site);
             }
         }
     }
@@ -81,35 +157,36 @@ impl App {
         };
         let owner = frame.hwnd;
         if unsafe { IsWindowEnabled(owner) != 0 } && notify::navigation_block(owner, reason) {
-            if let Some(site) = self.banner.as_ref().filter(|b| b.owner == owner) {
-                self.dismiss_notice(site.serial);
+            if let Some(site) = self.banner.as_ref().filter(|b| b.item.owner == owner) {
+                close_banner(site);
             }
         }
     }
 
-    fn current_notice(&self, banner: &Banner) -> bool {
-        self.live.get(&banner.tab).is_some_and(|live| {
-            live.parent == banner.owner
-                && live.epoch == banner.epoch
-                && live.origin == banner.notice.origin
-        }) && self
-            .state
-            .session
-            .tab(banner.tab)
-            .is_some_and(|tab| !tab.failed && navigation::origin(&tab.url) == banner.notice.origin)
+    fn current_notice(&self, item: &Item) -> bool {
+        let session = &self.state.session;
+        self.closing.is_none()
+            && item.notice.is_current()
+            && self.live.get(&item.tab).is_some_and(|live| {
+                live.parent == item.owner
+                    && live.generation == item.generation
+                    && live.origin == item.notice.origin
+            })
+            && session
+                .window_for_tab(item.tab)
+                .and_then(|wid| self.frames.get(&wid))
+                .is_some_and(|frame| frame.hwnd == item.owner && !frame.fullscreen)
+            && session.tab(item.tab).is_some_and(|tab| {
+                !tab.failed && navigation::origin(&tab.url) == item.notice.origin
+            })
     }
 
     pub(super) fn site_notice(&mut self, id: u64, notice: Notice) {
-        // WebView2 decides permission. Display only messages belonging to the
-        // top-level origin. Do not show across profiles or in private mode.
-        if self.profile.private
-            || self.closing.is_some()
-            || self.banner.is_some()
-            || self
-                .last_notice
-                .is_some_and(|t| t.elapsed() < Duration::from_secs(2))
-            || notice.origin.is_empty()
-        {
+        if self.profile.private || self.closing.is_some() {
+            return;
+        }
+        self.retire_notices();
+        if self.pending_notices.len() >= QUEUE_LIMIT {
             return;
         }
         let Some(wid) = self.state.session.window_for_tab(id) else {
@@ -118,79 +195,196 @@ impl App {
         let (Some(live), Some(frame)) = (self.live.get(&id), self.frames.get(&wid)) else {
             return;
         };
-        let owner = frame.hwnd;
-        if live.origin != notice.origin
-            || frame.fullscreen
-            || unsafe { IsIconic(owner) != 0 || IsWindowEnabled(owner) == 0 }
+        self.serial += 1;
+        let serial = self.serial;
+        let item = Item {
+            serial,
+            tab: id,
+            owner: frame.hwnd,
+            generation: live.generation,
+            deadline: Instant::now() + DEFER_FOR,
+            notice,
+        };
+        if !self.current_notice(&item) {
+            return;
+        }
+        item.notice
+            .on_close(move || queue(Msg::NoticeDismiss(serial)));
+        self.check_notice_permission(&item);
+        self.pending_notices.push_back(Pending {
+            item,
+            phase: Phase::Received,
+            attention: false,
+        });
+    }
+
+    fn check_notice_permission(&self, item: &Item) {
+        let serial = item.serial;
+        let Some(live) = self.live.get(&item.tab) else {
+            queue(Msg::NoticePermissionChecked(serial, false));
+            return;
+        };
+        engine::privacy::permissions(&live.view.core, &item.notice.origin, move |states| {
+            let allowed = states.is_some_and(|states| {
+                states
+                    .iter()
+                    .any(|(kind, choice)| kind == "Notifications" && choice == "Allow")
+            });
+            queue(Msg::NoticePermissionChecked(serial, allowed));
+        });
+    }
+
+    fn can_show_notice(&self, owner: HWND) -> bool {
+        self.banner.is_none()
+            && self
+                .last_notice
+                .is_none_or(|time| time.elapsed() >= BANNER_INTERVAL)
+            && notify::site_banner_available(owner)
+    }
+
+    pub(super) fn pump_notices(&mut self) {
+        self.retire_notices();
+        if self
+            .pending_notices
+            .iter()
+            .any(|notice| notice.phase == Phase::Restoring)
         {
             return;
         }
-        self.serial += 1;
-        let serial = self.serial;
+        let Some(index) = self
+            .pending_notices
+            .iter()
+            .position(|p| p.phase == Phase::Deferred && self.can_show_notice(p.item.owner))
+        else {
+            return;
+        };
+        self.pending_notices[index].phase = Phase::Restoring;
+        self.check_notice_permission(&self.pending_notices[index].item);
+    }
+
+    pub(super) fn notice_permission_checked(
+        &mut self,
+        serial: u64,
+        allowed: bool,
+    ) -> Result<(), String> {
+        let Some(index) = self
+            .pending_notices
+            .iter()
+            .position(|p| p.item.serial == serial)
+        else {
+            return Ok(());
+        };
+        let pending = &self.pending_notices[index];
+        if !allowed
+            || pending.item.deadline <= Instant::now()
+            || !self.current_notice(&pending.item)
+        {
+            self.pending_notices.remove(index);
+            return Ok(());
+        }
+        let owner = pending.item.owner;
+        if pending.phase == Phase::Opening {
+            let item = self.pending_notices.remove(index).unwrap().item;
+            return self.open_notice(item);
+        }
+        if self.can_show_notice(owner) {
+            let item = self.pending_notices.remove(index).unwrap().item;
+            self.show_notice(item);
+        } else {
+            let attention_requested = self
+                .pending_notices
+                .iter()
+                .any(|p| p.attention && p.item.owner == owner);
+            let pending = &mut self.pending_notices[index];
+            pending.phase = Phase::Deferred;
+            if !attention_requested {
+                pending.attention = notify::request_site_attention(owner);
+            }
+        }
+        Ok(())
+    }
+
+    fn show_notice(&mut self, item: Item) {
+        let serial = item.serial;
         let Some(hwnd) = notify::show(
-            owner,
-            &notice.origin,
-            &notice.title,
-            &notice.body,
+            item.owner,
+            &item.notice.origin,
+            &item.notice.title,
+            &item.notice.body,
             Box::new(move |clicked| queue(Msg::NoticeDone(serial, clicked))),
         ) else {
             return;
         };
-        let banner = Banner {
-            serial,
-            tab: id,
-            owner,
-            hwnd,
-            epoch: live.epoch,
-            notice,
-        };
+        let banner = Banner { item, hwnd };
         self.last_notice = Some(Instant::now());
-        let shown = banner
-            .notice
-            .shown(move || queue(Msg::NoticeDismiss(serial)));
+        if !banner.item.notice.shown() {
+            close_banner(&banner);
+        }
         self.banner = Some(banner);
-        if !shown {
-            self.dismiss_notice(serial);
+    }
+
+    pub(super) fn dismiss_notice(&mut self, serial: u64) {
+        self.pending_notices.retain(|p| p.item.serial != serial);
+        if let Some(banner) = self.banner.as_ref().filter(|b| b.item.serial == serial) {
+            close_banner(banner);
         }
     }
 
-    pub(super) fn dismiss_notice(&self, serial: u64) {
-        if let Some(banner) = self.banner.as_ref().filter(|b| b.serial == serial) {
-            unsafe {
-                if IsWindow(banner.hwnd) != 0 {
-                    PostMessageW(banner.hwnd, WM_CLOSE, 0, 0);
-                }
-            }
-        }
-    }
-    pub(super) fn retire_notices(&self) {
+    pub(super) fn retire_notices(&mut self) {
+        let now = Instant::now();
+        let mut pending = std::mem::take(&mut self.pending_notices);
+        pending.retain(|p| p.item.deadline > now && self.current_notice(&p.item));
+        self.pending_notices = pending;
         if let Some(banner) = &self.banner {
-            if !self.current_notice(banner) {
-                self.dismiss_notice(banner.serial);
+            if !self.current_notice(&banner.item) {
+                close_banner(banner);
             }
         }
     }
-    pub(super) fn finish_notice(&mut self, serial: u64, clicked: bool) -> Result<(), String> {
-        if self.banner.as_ref().is_none_or(|b| b.serial != serial) {
+
+    pub(super) fn finish_notice(&mut self, serial: u64, clicked: bool) {
+        if self.banner.as_ref().is_none_or(|b| b.item.serial != serial) {
+            return;
+        }
+        let mut item = self.banner.take().unwrap().item;
+        if !clicked || !self.current_notice(&item) || !notify::site_foreground(item.owner) {
+            return;
+        }
+        // A deliberate click takes priority over an unseen notice.
+        if self.pending_notices.len() >= QUEUE_LIMIT {
+            self.pending_notices.pop_back();
+        }
+        item.deadline = Instant::now() + CLICK_FOR;
+        self.check_notice_permission(&item);
+        self.pending_notices.push_front(Pending {
+            item,
+            phase: Phase::Opening,
+            attention: false,
+        });
+    }
+
+    fn open_notice(&mut self, item: Item) -> Result<(), String> {
+        if !notify::site_foreground(item.owner) {
             return Ok(());
         }
-        let Some(banner) = self.banner.take() else {
-            return Ok(());
-        };
-        let activate = clicked && self.closing.is_none() && self.current_notice(&banner);
-        banner.notice.finish(activate);
-        if activate {
-            if let Some(wid) = self.state.session.window_for_tab(banner.tab) {
-                self.state.session.select(banner.tab);
-                self.dirty = true;
-                self.sync()?;
-                unsafe {
-                    SetForegroundWindow(banner.owner);
-                }
+        if let Some(wid) = self.state.session.window_for_tab(item.tab) {
+            item.notice.finish(true);
+            self.state.session.select(item.tab);
+            self.dirty = true;
+            self.sync()?;
+            if notify::site_foreground(item.owner) {
                 self.focus_view(wid);
             }
         }
         Ok(())
+    }
+}
+
+fn close_banner(banner: &Banner) {
+    unsafe {
+        if IsWindow(banner.hwnd) != 0 {
+            PostMessageW(banner.hwnd, WM_CLOSE, 0, 0);
+        }
     }
 }
 

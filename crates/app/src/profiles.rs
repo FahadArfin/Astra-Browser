@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const ROOT_MARKER: &str = ".astra-data-v1";
 const PROFILE_MARKER: &str = ".astra-profile-v1";
 const PASSWORD_SAVING_MARKER: &str = ".astra-webview2-password-saving-v1";
+const GENERAL_AUTOFILL_MARKER: &str = ".astra-webview2-general-autofill-v1";
 const ENGINE: &str = "WebView2";
 
 #[derive(Clone, Debug)]
@@ -430,7 +431,7 @@ pub fn open(root: Option<PathBuf>, name: &str, private: bool) -> Result<Profile,
 }
 
 impl Profile {
-    fn owns_password_saving_preference(&self) -> bool {
+    fn owns_autofill_preferences(&self) -> bool {
         // The profile may have moved since it was opened. Refuse to follow
         // redirected directories when reading or changing consent.
         !self.private && self.dir.ancestors().skip(1).all(directory) && owned_profile(&self.dir)
@@ -439,14 +440,26 @@ impl Profile {
     // Keep consent outside session backups and browser imports. The marker
     // carries no credential data, and private sessions do not consult it.
     pub(super) fn password_saving(&self) -> bool {
-        self.owns_password_saving_preference() && marked(&self.dir, PASSWORD_SAVING_MARKER)
+        self.owns_autofill_preferences() && marked(&self.dir, PASSWORD_SAVING_MARKER)
     }
 
     pub(super) fn set_password_saving(&self, enabled: bool) -> Result<(), String> {
-        if !self.owns_password_saving_preference() {
-            return Err("Password saving requires a regular Astra profile.".into());
+        self.set_autofill_marker(PASSWORD_SAVING_MARKER, "Password saving", enabled)
+    }
+
+    pub(super) fn general_autofill(&self) -> bool {
+        self.owns_autofill_preferences() && marked(&self.dir, GENERAL_AUTOFILL_MARKER)
+    }
+
+    pub(super) fn set_general_autofill(&self, enabled: bool) -> Result<(), String> {
+        self.set_autofill_marker(GENERAL_AUTOFILL_MARKER, "General autofill", enabled)
+    }
+
+    fn set_autofill_marker(&self, marker: &str, label: &str, enabled: bool) -> Result<(), String> {
+        if !self.owns_autofill_preferences() {
+            return Err(format!("{label} requires a regular Astra profile."));
         }
-        let path = self.dir.join(PASSWORD_SAVING_MARKER);
+        let path = self.dir.join(marker);
         match path.symlink_metadata() {
             Ok(metadata) if metadata.is_file() && !redirected(&metadata) && metadata.len() == 0 => {
                 if !enabled {
@@ -454,7 +467,10 @@ impl Profile {
                 }
             }
             Ok(_) => {
-                return Err("Astra could not verify the password saving preference file.".into())
+                return Err(format!(
+                    "Astra could not verify the {} preference file.",
+                    label.to_lowercase()
+                ));
             }
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 if enabled {
@@ -678,6 +694,28 @@ mod tests {
 
         reopened.set_password_saving(false).unwrap();
         assert!(!regular.password_saving());
+    }
+
+    #[test]
+    fn general_autofill_consent_is_profile_local_and_independent_of_password_saving() {
+        let temp = Scratch::new();
+        let regular = open(Some(temp.0.clone()), "Default", false).unwrap();
+        let other = open(Some(temp.0.clone()), "Other", false).unwrap();
+        let private = open(Some(temp.0.clone()), "Default", true).unwrap();
+
+        assert!(!regular.general_autofill());
+        regular.set_general_autofill(true).unwrap();
+        let reopened = open(Some(temp.0.clone()), "Default", false).unwrap();
+        assert!(reopened.general_autofill());
+        assert!(!reopened.password_saving());
+        assert!(!other.general_autofill());
+        assert!(!private.general_autofill());
+        assert!(private.set_general_autofill(true).is_err());
+
+        reopened.set_password_saving(true).unwrap();
+        reopened.set_general_autofill(false).unwrap();
+        assert!(!regular.general_autofill());
+        assert!(regular.password_saving());
     }
 
     #[test]

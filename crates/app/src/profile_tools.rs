@@ -2,19 +2,25 @@
 //! Consent and disabled-extension inventory do not require a controller.
 use super::*;
 use extension_ui::EntryPoint;
+use site_ui::AutofillPreference;
 
 #[derive(Clone, Copy)]
 pub(super) enum Tool {
     ClearData,
     PasswordStatus,
     ClearSavedPasswords,
-    SetPasswordSaving(bool),
+    ClearSavedAutofill,
+    SetAutofill(AutofillPreference, bool),
     Extensions(EntryPoint),
+    CheckExtensionPins,
 }
 
 impl Tool {
     fn clears_data(self) -> bool {
-        matches!(self, Self::ClearData | Self::ClearSavedPasswords)
+        matches!(
+            self,
+            Self::ClearData | Self::ClearSavedPasswords | Self::ClearSavedAutofill
+        )
     }
 }
 
@@ -35,7 +41,10 @@ impl App {
         if self.profile.private
             && matches!(
                 tool,
-                Tool::PasswordStatus | Tool::ClearSavedPasswords | Tool::SetPasswordSaving(_)
+                Tool::PasswordStatus
+                    | Tool::ClearSavedPasswords
+                    | Tool::ClearSavedAutofill
+                    | Tool::SetAutofill(..)
             )
         {
             return Err("Password tools are available in regular Astra profiles.".into());
@@ -86,19 +95,18 @@ impl App {
         {
             return Ok(());
         }
-        if matches!(tool, Tool::SetPasswordSaving(false)) && self.live.is_empty() {
-            // A completion can already be queued with the previous opt-in
-            // while the confirmation is open. Recreate those views under the
-            // new policy, even if saving the change for restart fails.
-            self.password_saving_revoked = true;
-            if let Some(environment) = &self.env {
-                environment.set_password_saving_preference(false);
-            }
-            self.creating.requeue_after_revocation(&mut self.eager);
-            if let Err(error) = self.profile.set_password_saving(false) {
-                dialog::info(hwnd, site_ui::PASSWORD_SAVING_TITLE, &format!(
-                    "Astra disabled new password saving for this session. The existing opt-in may take effect on restart. Restore access to the profile and retry.\n\n{error}"));
-                return Ok(());
+        if let Tool::SetAutofill(preference, false) = tool {
+            if self.live.is_empty() {
+                // A completion can already be queued with the previous opt-in
+                // while the confirmation is open. Recreate those views under the
+                // new policy, even if saving the change for restart fails.
+                self.update_autofill_policy(preference, false);
+                self.creating.requeue_after_revocation(&mut self.eager);
+                if let Err(error) = self.save_autofill_preference(preference, false) {
+                    dialog::info(hwnd, preference.title(), &format!(
+                        "Astra disabled this setting for this session. The existing opt-in may take effect on restart. Restore access to the profile and retry.\n\n{error}"));
+                    return Ok(());
+                }
             }
         }
         let request = Request {
@@ -170,22 +178,51 @@ impl App {
         self.run_profile_tool(request, core, Some(view))
     }
 
-    fn change_password_saving(
+    fn save_autofill_preference(
+        &self,
+        preference: AutofillPreference,
+        enabled: bool,
+    ) -> Result<(), String> {
+        match preference {
+            AutofillPreference::PasswordSaving => self.profile.set_password_saving(enabled),
+            AutofillPreference::GeneralAutofill => self.profile.set_general_autofill(enabled),
+        }
+    }
+
+    fn update_autofill_policy(&mut self, preference: AutofillPreference, enabled: bool) {
+        match preference {
+            AutofillPreference::PasswordSaving => {
+                self.password_saving_revoked = !enabled;
+                if let Some(environment) = &self.env {
+                    environment.set_password_saving_preference(enabled);
+                }
+            }
+            AutofillPreference::GeneralAutofill => {
+                self.general_autofill_revoked = !enabled;
+                if let Some(environment) = &self.env {
+                    environment.set_general_autofill_preference(enabled);
+                }
+            }
+        }
+    }
+
+    fn change_autofill(
         &mut self,
         hwnd: HWND,
         core: &ICoreWebView2,
+        preference: AutofillPreference,
         enabled: bool,
     ) -> Result<(), String> {
-        let Some(environment) = &self.env else {
+        if self.env.is_none() {
             return Ok(());
-        };
-        let title = site_ui::PASSWORD_SAVING_TITLE;
-        let preference_error = self.profile.set_password_saving(enabled).err();
+        }
+        let title = preference.title();
+        let preference_error = self.save_autofill_preference(preference, enabled).err();
         if let Some(error) = preference_error.as_deref().filter(|_| enabled) {
             dialog::info(hwnd, title, error);
             return Ok(());
         }
-        let report = |message| {
+        let report = |message: &str| {
             if let Some(error) = &preference_error {
                 dialog::info(
                     hwnd,
@@ -198,15 +235,22 @@ impl App {
                 dialog::info(hwnd, title, message);
             }
         };
-        self.password_saving_revoked = !enabled;
         // Apply a revocation for this run even when its marker cannot be removed.
         // Use the new policy for any controller that finishes creating while
         // the runtime is updating the preference shared by all current views.
-        environment.set_password_saving_preference(enabled);
-        let applied = engine::privacy::set_password_saving(core, enabled).is_ok();
+        self.update_autofill_policy(preference, enabled);
+        let applied = match preference {
+            AutofillPreference::PasswordSaving => {
+                engine::privacy::set_password_saving(core, enabled)
+            }
+            AutofillPreference::GeneralAutofill => {
+                engine::privacy::set_general_autofill(core, enabled)
+            }
+        }
+        .is_ok();
         if !enabled && !applied {
             // A controller created before the revocation may still have
-            // password saving on. Discard queued controllers as well as live
+            // the preference on. Discard queued controllers as well as live
             // ones so every replacement must verify the disabled setting.
             self.stop_capture();
             self.creating.clear();
@@ -218,23 +262,22 @@ impl App {
                     tab.failed = true;
                     tab.loading = false;
                     tab.audio = false;
-                    tab.title =
-                        "Password saving could not be turned off. Press F5 to retry.".into();
+                    tab.title = format!("{title} could not be turned off. Press F5 to retry.");
                 }
             }
             self.dirty = true;
             let synced = self.sync();
-            report(
-                "WebView2 could not confirm it turned off password saving, so Astra stopped the affected tabs. Reload a tab to retry with password saving off.",
-            );
+            report(&format!(
+                "Astra stopped the affected tabs because it could not verify that {title} was off. Reload a tab to retry."
+            ));
             return synced;
         }
-        let message = if !applied {
-            "Astra saved your preference, but WebView2 could not confirm the change. Close all windows for this profile and reopen Astra to retry."
-        } else if enabled {
-            "WebView2 password saving is on for this Astra profile."
-        } else {
-            "WebView2 password saving is off for this Astra profile. Previously saved passwords can still autofill until you remove them."
+        let message = match (applied, preference, enabled) {
+            (false, _, _) => "Astra saved your preference. Close all windows for this profile and reopen Astra to retry applying it.",
+            (true, AutofillPreference::PasswordSaving, true) => "WebView2 password saving is on for this Astra profile.",
+            (true, AutofillPreference::PasswordSaving, false) => "WebView2 password saving is off for this Astra profile. Previously saved passwords can still autofill until you remove them.",
+            (true, AutofillPreference::GeneralAutofill, true) => "WebView2 general autofill is on for this Astra profile.",
+            (true, AutofillPreference::GeneralAutofill, false) => "WebView2 general autofill is off for this Astra profile.",
         };
         report(message);
         Ok(())
@@ -256,8 +299,8 @@ impl App {
                 drop(temporary);
                 dialog::info(hwnd, site_ui::PASSWORD_STATUS_TITLE, &message);
             }
-            (Tool::SetPasswordSaving(enabled), Some(hwnd)) => {
-                return self.change_password_saving(hwnd, &core, enabled);
+            (Tool::SetAutofill(preference, enabled), Some(hwnd)) => {
+                return self.change_autofill(hwnd, &core, preference, enabled);
             }
             (Tool::ClearData, _) => {
                 engine::privacy::clear(&core, move |ok| {
@@ -274,6 +317,14 @@ impl App {
                         queue(Msg::Exec(Box::new(move || drop(view))));
                     }
                     queue(Msg::SavedPasswordsCleared(wid, ok));
+                });
+            }
+            (Tool::ClearSavedAutofill, _) => {
+                engine::privacy::clear_saved_autofill(&core, move |ok| {
+                    if let Some(view) = temporary {
+                        queue(Msg::Exec(Box::new(move || drop(view))));
+                    }
+                    queue(Msg::SavedAutofillCleared(wid, ok));
                 });
             }
             (Tool::Extensions(entry), Some(hwnd)) => {
@@ -308,6 +359,11 @@ impl App {
                     open_in_profile_tab(wid),
                     &self.state.settings,
                 );
+            }
+            (Tool::CheckExtensionPins, _) => {
+                extension_ui::pins::check_inventory(&core, &self.state.settings, move || {
+                    drop(temporary);
+                });
             }
             _ => {}
         }

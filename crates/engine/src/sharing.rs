@@ -121,10 +121,12 @@ pub(super) fn install(
                 let args = args.ok_or(E_POINTER)?;
                 // Recheck the document after COM reads in case of reentrancy.
                 // A failed metadata read must cancel before returning.
-                let document = super::DocumentStamp {
-                    navigation: Rc::downgrade(&navigation),
-                    revision: navigation.revision.get(),
-                    committed: false,
+                // A meeting can be usable while its subresources still load.
+                // During an in-flight navigation, wait for the new document
+                // to commit before validating the requesting frame.
+                let document = navigation.stamp(false).or_else(|| navigation.stamp(true));
+                let Some(document) = document else {
+                    return args.SetCancel(true);
                 };
                 let eligible = || document.is_current() && !super::View::screen_sharing_paused();
                 if !eligible()

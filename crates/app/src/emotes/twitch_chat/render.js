@@ -38,9 +38,11 @@ function (args) {
     let checked = new WeakMap();
     const limit = 160;
     let scheduled = 0;
+    let health = 0;
 
     function restore(source, original) {
-        original.pendingImages.abort();
+        original.imageListeners.abort();
+        for (const image of original.pendingImages) image.removeAttribute('src');
         original.output.remove();
         if (source.style.display === 'none') {
             source.style.setProperty('display', original.display, original.priority);
@@ -61,7 +63,9 @@ function (args) {
         const output = document.createElement('span');
         output.className = 'text-fragment';
         output.setAttribute(outputMarker, '');
-        const pendingImages = new AbortController();
+        const imageListeners = new AbortController();
+        const pendingImages = new Set();
+        const imageOptions = { once: true, signal: imageListeners.signal };
         let substituted = 0;
         for (const token of parts) {
             if (token === '') continue;
@@ -80,18 +84,21 @@ function (args) {
             image.referrerPolicy = 'no-referrer';
             if (provider === 'seventv') image.crossOrigin = 'anonymous';
             image.style.cssText = 'height:1.55em;width:auto;max-width:6em;object-fit:contain;vertical-align:middle';
+            pendingImages.add(image);
             image.addEventListener('load', () => {
+                pendingImages.delete(image);
                 if (!document.hidden && root.contains(output) && image.naturalWidth > 0) {
                     slot.replaceChildren(image);
                 }
-            }, { once: true, signal: pendingImages.signal });
+            }, imageOptions);
+            image.addEventListener('error', () => pendingImages.delete(image), imageOptions);
             image.src = imageUrl;
             output.append(slot);
         }
         if (substituted === 0) return;
         rendered.set(source, {
             text, output, display: source.style.display,
-            priority: source.style.getPropertyPriority('display'), pendingImages,
+            priority: source.style.getPropertyPriority('display'), imageListeners, pendingImages,
         });
         source.style.display = 'none';
         source.after(output);
@@ -123,7 +130,7 @@ function (args) {
     }
 
     const observer = new MutationObserver(records => {
-        if (scheduled) return;
+        if (document.hidden || scheduled) return;
         for (const { target } of records) {
             const element = target.nodeType === Node.ELEMENT_NODE ? target : target.parentElement;
             if (element?.closest(`[${outputMarker}]`)) continue;
@@ -136,6 +143,8 @@ function (args) {
         observer.disconnect();
         clearTimeout(scheduled);
         scheduled = 0;
+        clearInterval(health);
+        health = 0;
         for (const [source, original] of rendered) restore(source, original);
         checked = new WeakMap();
     }
@@ -146,21 +155,26 @@ function (args) {
             pause();
             return;
         }
+        if (!root.isConnected || !inChat()) {
+            stop();
+            return;
+        }
+        if (!health) {
+            health = setInterval(() => {
+                if (!root.isConnected || !inChat()) stop();
+            }, 1500);
+        }
         observer.observe(root, { childList: true, subtree: true, characterData: true });
         reconcile();
     }
 
     function stop() {
         pause();
-        clearInterval(health);
         document.removeEventListener('visibilitychange', visibilityChanged);
         window.removeEventListener('pagehide', stop);
         if (window[key]?.stop === stop) delete window[key];
     }
 
-    const health = setInterval(() => {
-        if (!root.isConnected || !inChat()) stop();
-    }, 1500);
     window.addEventListener('pagehide', stop, { once: true });
     document.addEventListener('visibilitychange', visibilityChanged);
     window[key] = { stop };

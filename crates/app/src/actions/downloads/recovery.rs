@@ -2,7 +2,7 @@ use super::*;
 use storage::{DownloadSource, MAX_DOWNLOAD_SOURCES};
 use windows_sys::Win32::Security::Cryptography::{BCryptHash, BCRYPT_SHA256_ALG_HANDLE};
 
-const HISTORY: &str = "Open live downloads and history";
+const HISTORY: &str = "Review live transfers and downloads history";
 const FORGET: &str = "Forget saved source pages";
 
 pub(super) struct Source {

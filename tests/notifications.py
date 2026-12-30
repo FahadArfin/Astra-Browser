@@ -2,7 +2,7 @@
 
     python -B tests/notifications.py --exe target/release/astra.exe --out out/notifications
 
-The page creates one silent notification after an explicit grant in a fresh
+The page creates silent notifications after an explicit grant in a fresh
 profile. Only the launched Astra process receives UI messages.
 """
 
@@ -15,11 +15,16 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 
 from features import FeatureRun, GW_OWNER, IDOK, LB_SETCURSEL, WM_COMMAND
 from msaa_live import ROLE_PUSH_BUTTON, client_for
 from site_information import BM_CLICK, SITE_INFORMATION, click_site_action, site_panel
-from smoke import SmokeFailure, WM_GETTEXT, bind, loopback_fixture
+from smoke import SmokeFailure, WM_CLOSE, WM_GETTEXT, bind, loopback_fixture
+
+WM_SYSCOMMAND = 0x0112
+SC_MINIMIZE = 0xF020
+SC_RESTORE = 0xF120
 
 
 PAGE = rb"""<!doctype html><meta charset="utf-8"><link rel="icon" href="data:,">
@@ -27,7 +32,8 @@ PAGE = rb"""<!doctype html><meta charset="utf-8"><link rel="icon" href="data:,">
 <h1>Notification fixture</h1>
 <script>
 const signal = key => fetch('/smoke/ready/' + key, {cache:'no-store', credentials:'omit'});
-try {
+const background = new URLSearchParams(location.search).has('background');
+function notify() { try {
     if (location.hostname !== '127.0.0.1' || Notification.permission !== 'granted')
         throw Error();
     // Native labels must discard directional formatting and preserve literal '&'.
@@ -36,8 +42,15 @@ try {
     });
     notice.onclick = () => signal('three');
     notice.onerror = () => signal('four');
+    if (background) notice.onshow = () => signal('one');
     signal('two');
-} catch { signal('four'); }
+} catch { signal('four'); } }
+if (background) {
+    document.addEventListener('visibilitychange', () => {
+        if (document.hidden && !window.notice) notify();
+    });
+    document.title = 'Background notification ready';
+} else { notify(); }
 </script>"""
 
 
@@ -74,6 +87,9 @@ class Notifications(FeatureRun):
             raise SmokeFailure("Page could not create its granted notification")
         if self.fixture.beacons("two") != 1:
             return None
+        return self.banner_window()
+
+    def banner_window(self):
         return next(
             (
                 hwnd
@@ -82,6 +98,57 @@ class Notifications(FeatureRun):
                 and self.title(hwnd) == "Astra site notification"
             ),
             None,
+        )
+
+    def verify_minimized(self, checks):
+        user = ctypes.WinDLL("user32")
+        is_iconic = bind(user, "IsIconic", w.BOOL, w.HWND)
+        foreground = bind(user, "GetForegroundWindow", w.HWND)
+        url = self.fixture.url("two") + "?background=1"
+        shown_before = self.fixture.beacons("one")
+        created_before = self.fixture.beacons("two")
+        self.browser.navigate(self.frame, url)
+        self.wait(
+            "background notification fixture",
+            lambda: self.browser.state(self.frame)
+            == ("Background notification ready — Astra", url),
+        )
+        self.browser.post(self.frame, WM_SYSCOMMAND, SC_MINIMIZE)
+        try:
+            self.wait("minimized Astra frame", lambda: is_iconic(self.frame))
+            self.wait(
+                "notification created while minimized",
+                lambda: self.fixture.beacons("two") > created_before,
+            )
+            until = time.monotonic() + 1.0
+
+            def stays_minimized():
+                if (
+                    not is_iconic(self.frame)
+                    or foreground() == self.frame
+                    or self.banner_window()
+                    or self.fixture.beacons("one") != shown_before
+                ):
+                    raise SmokeFailure(
+                        "A background notification was shown before the owner was restored"
+                    )
+                return time.monotonic() >= until
+
+            self.wait("notification deferred without foreground activation", stays_minimized)
+        finally:
+            self.browser.post(self.frame, WM_SYSCOMMAND, SC_RESTORE)
+        popup = self.wait("deferred banner after restore", self.banner_window)
+        if self.get_window(popup, GW_OWNER) != self.frame or is_iconic(self.frame):
+            raise SmokeFailure("The deferred banner was not shown in the restored owner")
+        self.browser.post(popup, WM_CLOSE)
+        self.wait("deferred banner dismissal", lambda: popup not in self.windows())
+        checks.append("The minimized owner displayed the deferred banner on restore")
+        self.fixture.html = b"<!doctype html><title>Notification fixture returned</title>"
+        self.browser.navigate(self.frame, self.fixture.url("two"))
+        self.wait(
+            "permission fixture returned",
+            lambda: self.browser.state(self.frame)
+            == ("Notification fixture returned — Astra", self.fixture.url("two")),
         )
 
     def verify_permission(self, fixture, page, expected):
@@ -161,6 +228,7 @@ class Notifications(FeatureRun):
             checks.append(
                 "Open dismissed the banner and delivered the page click event"
             )
+            self.verify_minimized(checks)
             # Read each setting back through WebView2. Never grant or request
             # hardware, location or clipboard access. No device is opened.
             for label in ("Camera", "Microphone", "Location", "Clipboard reads"):

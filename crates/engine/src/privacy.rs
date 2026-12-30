@@ -124,15 +124,40 @@ pub fn set_password_saving(core: &ICoreWebView2, enabled: bool) -> Result<()> {
     Ok(())
 }
 
+/// Change and verify general form storage and autofill for a regular profile.
+pub fn set_general_autofill(core: &ICoreWebView2, enabled: bool) -> Result<()> {
+    let profile = regular_profile(core)?.cast::<ICoreWebView2Profile6>()?;
+    let mut actual = BOOL::from(!enabled);
+    unsafe {
+        profile.SetIsGeneralAutofillEnabled(enabled)?;
+        profile.IsGeneralAutofillEnabled(&mut actual)?;
+    }
+    if actual.as_bool() != enabled {
+        return Err(E_ACCESSDENIED.into());
+    }
+    Ok(())
+}
+
 /// Ask WebView2 to remove its saved passwords from the supplied regular profile.
 /// The only result is whether WebView2 reported success.
 pub fn clear_saved_passwords(core: &ICoreWebView2, cb: impl FnOnce(bool) + 'static) {
+    clear_regular_form_data(core, COREWEBVIEW2_BROWSING_DATA_KINDS_PASSWORD_AUTOSAVE, cb);
+}
+
+/// Clear general autofill form data without reading values or touching saved passwords.
+pub fn clear_saved_autofill(core: &ICoreWebView2, cb: impl FnOnce(bool) + 'static) {
+    clear_regular_form_data(core, COREWEBVIEW2_BROWSING_DATA_KINDS_GENERAL_AUTOFILL, cb);
+}
+
+fn clear_regular_form_data(
+    core: &ICoreWebView2,
+    kind: COREWEBVIEW2_BROWSING_DATA_KINDS,
+    cb: impl FnOnce(bool) + 'static,
+) {
     change(cb, |done| {
         let profile = regular_profile(core)?.cast::<ICoreWebView2Profile2>()?;
         let handler = ClearBrowsingDataCompletedHandler::create(done);
-        unsafe {
-            profile.ClearBrowsingData(COREWEBVIEW2_BROWSING_DATA_KINDS_PASSWORD_AUTOSAVE, &handler)
-        }
+        unsafe { profile.ClearBrowsingData(kind, &handler) }
     });
 }
 

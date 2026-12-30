@@ -354,7 +354,7 @@ impl Layout {
         }
     }
 
-    fn navigation(&mut self, tab: Option<&Tab>, s: &Settings, dpi: u32) {
+    fn navigation(&mut self, tab: Option<&Tab>, s: &Settings, dpi: u32, private: bool) {
         let d = |n| px(n, dpi);
         let mut r = self.toolbar;
         if s.vertical {
@@ -386,14 +386,27 @@ impl Layout {
         }
         for (action, show) in [
             (Action::Menu, 120),
+            (Action::Profiles, 460),
             (Action::Downloads, 540),
             (Action::Bookmarks, 695),
             (Action::Extensions, 800),
         ] {
-            if width >= d(show) {
+            if width >= d(show) && (action != Action::Profiles || !private) {
                 self.add(rect(end - side, top, end, bottom), action);
                 end -= step;
             }
+        }
+        let pin_slots = if private {
+            0
+        } else {
+            ((end - x - d(250)).max(0) / step) as usize
+        };
+        for pin in s.toolbar_extensions.iter().take(pin_slots).rev() {
+            self.add(
+                rect(end - side, top, end, bottom),
+                Action::PinnedExtension(pin.id),
+            );
+            end -= step;
         }
         x += d(4);
         end -= d(4);
@@ -432,6 +445,18 @@ pub fn layout(
     w: &Window,
     s: &Settings,
     fullscreen: bool,
+) -> Layout {
+    layout_with_privacy(width, height, dpi, w, s, fullscreen, false)
+}
+
+pub fn layout_with_privacy(
+    width: i32,
+    height: i32,
+    dpi: u32,
+    w: &Window,
+    s: &Settings,
+    fullscreen: bool,
+    private: bool,
 ) -> Layout {
     let d = |n| px(n, dpi);
     let mut l = Layout::default();
@@ -495,7 +520,7 @@ pub fn layout(
         } else {
             l.horizontal(w, s, dpi, controls_left - d(4));
         }
-        l.navigation(active, s, dpi);
+        l.navigation(active, s, dpi, private);
     }
     l.chrome_count = l.hits.len();
     l.content = rect(
@@ -675,6 +700,44 @@ mod tests {
     }
 
     #[test]
+    fn profile_button_fits_next_to_menu_and_stays_out_of_private_windows() {
+        let w = window(1);
+        for dpi in [96, 120, 144, 192] {
+            for vertical in [false, true] {
+                for compact in [false, true] {
+                    let s = Settings {
+                        vertical,
+                        compact,
+                        ..Default::default()
+                    };
+                    let width = px(1120, dpi);
+                    let height = px(720, dpi);
+                    let regular = layout(width, height, dpi, &w, &s, false);
+                    hit_center(&regular, Action::Profiles);
+                    let bounds = |action| {
+                        regular
+                            .hits
+                            .iter()
+                            .find(|(_, hit)| *hit == action)
+                            .unwrap()
+                            .0
+                    };
+                    let button = bounds(Action::Profiles);
+                    assert!(regular.address.right < button.left);
+                    assert!(button.right < bounds(Action::Menu).left);
+                    for hidden in [
+                        layout(px(440, dpi), height, dpi, &w, &s, false),
+                        layout_with_privacy(width, height, dpi, &w, &s, false, true),
+                    ] {
+                        hit_center(&hidden, Action::Menu);
+                        assert!(hidden.hits.iter().all(|(_, a)| *a != Action::Profiles));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn split_panes_have_no_toolbar_button() {
         let mut w = window(2);
         for split in [None, Some(1)] {
@@ -695,6 +758,50 @@ mod tests {
                     hit_center(&l, action);
                 }
                 assert!(!l.hits.iter().any(|(_, action)| *action == Action::Split));
+            }
+        }
+    }
+
+    #[test]
+    fn extension_pins_fit_the_toolbar_and_stay_out_of_private_windows() {
+        let pins = (*b"abc").map(|letter| model::ToolbarExtension {
+            id: [letter; 32],
+            name: char::from(letter).to_string(),
+        });
+        let window = window(1);
+        for dpi in [96, 144, 192] {
+            for vertical in [false, true] {
+                let settings = Settings {
+                    vertical,
+                    toolbar_extensions: pins.to_vec().into(),
+                    ..Settings::default()
+                };
+                let wide = layout(px(1440, dpi), px(720, dpi), dpi, &window, &settings, false);
+                let mut right = wide.address.right;
+                for pin in &pins {
+                    let action = Action::PinnedExtension(pin.id);
+                    hit_center(&wide, action);
+                    let bounds = wide.hits.iter().find(|(_, a)| *a == action).unwrap().0;
+                    assert!(bounds.left >= right);
+                    right = bounds.right;
+                }
+                let narrow = layout(px(330, dpi), px(500, dpi), dpi, &window, &settings, false);
+                let private = layout_with_privacy(
+                    px(1440, dpi),
+                    px(720, dpi),
+                    dpi,
+                    &window,
+                    &settings,
+                    false,
+                    true,
+                );
+                for restricted in [narrow, private] {
+                    assert!(restricted.address.right - restricted.address.left >= px(50, dpi));
+                    assert!(!restricted
+                        .hits
+                        .iter()
+                        .any(|(_, action)| matches!(action, Action::PinnedExtension(_))));
+                }
             }
         }
     }

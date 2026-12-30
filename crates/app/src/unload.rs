@@ -70,7 +70,12 @@ impl App {
         if self.closing.is_some() || !self.can_unload_tab(w, id) {
             return Err("Wait for loading to finish, then remove pinning or Keep awake. To unload a split pane, close split view first.".into());
         }
-        let Some(stamp) = live.view.document_stamp() else {
+        let Some(stamp) = self
+            .state
+            .session
+            .tab(id)
+            .and_then(|tab| live.view.document_stamp_for_source(&tab.url))
+        else {
             return Err("Wait for navigation to finish before unloading.".into());
         };
         downloads::refresh(&live.view.core);
@@ -114,9 +119,13 @@ impl App {
             stamp,
             player: None,
         });
-        engine::security::edits(&live.view.core, move |risk, scroll| {
-            queue(Msg::UnloadChecked(check, risk, scroll));
-        });
+        engine::security::edits(
+            &live.view.core,
+            !self.profile.private,
+            move |risk, scroll| {
+                queue(Msg::UnloadChecked(check, risk, scroll));
+            },
+        );
         Ok(())
     }
 
@@ -204,6 +213,15 @@ impl App {
             else {
                 return Ok(());
             };
+            if session.automatic
+                && self
+                    .state
+                    .session
+                    .tab(id)
+                    .is_none_or(|tab| !self.state.settings.auto_native_player_for(&tab.url))
+            {
+                return Ok(());
+            }
             session.pending = false;
             if let Some(tab) = self.state.session.tab_mut(id) {
                 if let Some(target) = model::player::local(&tab.url) {
@@ -243,6 +261,7 @@ pub(super) struct Handoff {
     check: Box<Check>,
     launch: Receiver<PlayerWindow>,
     source: String,
+    automatic: bool,
 }
 
 impl App {
@@ -342,6 +361,7 @@ impl App {
             }),
             launch,
             source,
+            automatic,
         });
         Ok(())
     }
@@ -367,6 +387,7 @@ impl App {
             return false;
         };
         if self.closing.is_some()
+            || (handoff.automatic && !self.state.settings.auto_native_player_for(&handoff.source))
             || check.issued.elapsed() > HANDOFF_WAIT
             || check.epoch != live.epoch
             || live.suspended_at.is_some()
@@ -409,9 +430,13 @@ impl App {
         }
         let mut check = handoff.check;
         check.issued = Instant::now();
-        engine::security::edits(&live.view.core, move |risk, scroll| {
-            queue(Msg::UnloadChecked(check, risk, scroll));
-        });
+        engine::security::edits(
+            &live.view.core,
+            !self.profile.private,
+            move |risk, scroll| {
+                queue(Msg::UnloadChecked(check, risk, scroll));
+            },
+        );
         true
     }
 }

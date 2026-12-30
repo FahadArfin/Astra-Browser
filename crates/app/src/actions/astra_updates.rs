@@ -2,7 +2,7 @@
 mod staging;
 use serde::Deserialize;
 pub(crate) use staging::tick as check_automatic_updates;
-pub(super) use staging::{automatic, ready, toggle};
+pub(super) use staging::{automatic, ready, ready_version, toggle};
 use std::{
     cell::Cell,
     cmp::Ordering,
@@ -197,7 +197,7 @@ pub(super) fn check(owner: HWND, dir: &Path) -> bool {
     let status = TaskPage {
         title: TITLE,
         instruction: "Checking for updates",
-        content: "Astra will download a newer stable release from GitHub and verify the file before offering to open it.",
+        content: "Astra will download a newer stable release from GitHub and check its SHA-256 digest for review.",
         progress: Some(&|| progress.poll()),
         ..TaskPage::default()
     }.show(owner);
@@ -211,7 +211,16 @@ pub(super) fn check(owner: HWND, dir: &Path) -> bool {
         Some(Ok(release)) if release.order == Ordering::Greater => return staging::offer(owner),
         Some(Ok(release)) => {
             let [major, minor, patch] = release.version;
-            dialog::info(owner,TITLE,&format!("Astra {VERSION} is up to date.\\n\\nLatest stable release on GitHub    {major}.{minor}.{patch}"));
+            let status = if release.order == Ordering::Equal {
+                "matches"
+            } else {
+                "is newer than"
+            };
+            dialog::info(
+                owner,
+                TITLE,
+                &format!("Astra {VERSION} {status} the latest stable release on GitHub ({major}.{minor}.{patch})."),
+            );
         }
         Some(Err(message)) => dialog::info(owner, TITLE, message),
         None => {}

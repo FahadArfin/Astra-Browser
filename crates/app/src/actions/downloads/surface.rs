@@ -14,7 +14,7 @@ use windows_sys::Win32::Foundation::HWND;
 
 pub(super) fn show(hwnd: HWND, private: bool, pending: bool, failed: bool) -> Result<bool, String> {
     let message = if pending {
-        "A download is active. Open its web tab to check progress."
+        "Open the download's source tab to check its progress and available actions."
     } else if failed {
         "Downloads couldn't open. Try again from a web tab."
     } else {

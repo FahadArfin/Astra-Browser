@@ -175,6 +175,10 @@ impl Raster {
                     self.round_rect((x, y, x + 4.65, y + 4.65), 0.9);
                 }
             }
+            Profile => {
+                self.ring((8.0, 5.0), 2.65);
+                self.arc((8.0, 13.4), (5.5, 3.85), 180.0, 360.0);
+            }
             Shield => {
                 self.path(&[
                     (8., 1.6),

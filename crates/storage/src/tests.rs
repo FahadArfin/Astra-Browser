@@ -638,6 +638,7 @@ fn failed_delta_is_atomic_and_a_later_snapshot_can_revert_its_edits() {
     let mut rejected = original.clone();
     rejected.history.truncate(64);
     rejected.history[0].title = "rejected".into();
+    rejected.bookmarks.clear();
     rejected.session.windows[0].tabs[0].title = "rejected".into();
     store.save_ref(&rejected).unwrap();
     let failure = store.flush().unwrap_err();
@@ -651,6 +652,14 @@ fn failed_delta_is_atomic_and_a_later_snapshot_can_revert_its_edits() {
         )
         .unwrap();
     assert_eq!(count, 130);
+    let bookmarks: i64 = observer
+        .query_row(
+            "SELECT count(*) FROM session_rows WHERE kind=10",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(bookmarks, original.bookmarks.len() as i64);
     let old: String = observer
         .query_row(
             "SELECT payload FROM session_rows WHERE kind=4 AND owner=0 AND position=0",

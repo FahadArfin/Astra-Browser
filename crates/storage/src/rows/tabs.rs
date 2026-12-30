@@ -192,7 +192,7 @@ impl Serialize for TabPages {
     }
 }
 
-impl Changes {
+impl Changes<'_> {
     pub(super) fn tabs(
         &mut self,
         kind: i64,
@@ -215,7 +215,7 @@ impl Changes {
             }
         }
         if previous.is_some_and(|old| old.len() > tabs.len()) {
-            self.truncations.push((kind, owner, tabs.len() as i64));
+            self.write((kind, owner, tabs.len() as i64), None)?;
         }
         Ok(())
     }

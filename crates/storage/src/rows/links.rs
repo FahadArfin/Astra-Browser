@@ -204,7 +204,7 @@ impl Serialize for LinkPages {
     }
 }
 
-impl Changes {
+impl Changes<'_> {
     pub(super) fn links(
         &mut self,
         kind: i64,
@@ -226,7 +226,7 @@ impl Changes {
             }
         }
         if previous.is_some_and(|old| old.len() > links.len()) {
-            self.truncations.push((kind, 0, links.len() as i64));
+            self.write((kind, 0, links.len() as i64), None)?;
         }
         Ok(())
     }

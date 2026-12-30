@@ -657,7 +657,7 @@ class TabsLive(TabFlows):
         px = titlebar.px
         navigation_lanes = (
             ("Back", "Forward", "Reload", "Home"),
-            ("Extensions", "Bookmarks", "Downloads", "Astra menu"),
+            ("Extensions", "Bookmarks", "Downloads", "Profiles", "Astra menu"),
         )
         names = set(navigation_lanes[0] + navigation_lanes[1])
         tabs, group_chips, navigation = [], [], {}

@@ -104,3 +104,31 @@ pub fn open_external(hwnd: HWND, url: &str) -> bool {
             > 32
     }
 }
+
+pub fn launch_external_app(
+    request: &engine::security::ExternalAppRequest,
+) -> windows::core::Result<()> {
+    use windows::{
+        core::{Error, HSTRING},
+        Foundation::Uri,
+        System::Launcher,
+        Win32::{
+            Foundation::E_INVALIDARG,
+            System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_SINGLETHREADED},
+        },
+    };
+
+    // The browser already owns an STA. Balance this function's WinRT entry
+    // even if activation fails, and let the OS dispatch the typed URI.
+    unsafe { RoInitialize(RO_INIT_SINGLETHREADED)? };
+    let launch = (|| {
+        let exact = HSTRING::from(request.uri());
+        let uri = Uri::CreateUri(&exact)?;
+        if uri.RawUri()? != exact {
+            return Err(Error::from(E_INVALIDARG));
+        }
+        Launcher::LaunchUriAsync(&uri).map(|_| ())
+    })();
+    unsafe { RoUninitialize() };
+    launch
+}

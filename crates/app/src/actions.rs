@@ -94,15 +94,18 @@ fn about_astra(
     if !private {
         footer.push_str(
             "\n\nChoosing “Check for Astra updates” requests public release metadata from GitHub. \
-             Astra downloads newer stable versions and asks before opening them.",
+             Astra downloads newer stable packages for review and checks their SHA-256 digests.",
         );
-        let ready = astra_updates::ready();
+        let ready = astra_updates::ready_version();
+        if let Some(version) = &ready {
+            content.push_str(&format!("\n\nAstra {version} is ready for review."));
+        }
         buttons.insert(
             0,
             (
                 CHECK_ASTRA_RELEASE,
-                if ready {
-                    "Open downloaded update"
+                if ready.is_some() {
+                    "Review downloaded update"
                 } else {
                     "Check for Astra updates"
                 },
@@ -294,17 +297,21 @@ impl App {
     ) {
         let old_theme = self.state.settings.theme.clone();
         let old_page_theme = self.state.settings.page_theme;
-        let old_sleep_minutes = self.state.settings.sleep_minutes;
-        let old_exclusions = self.state.settings.exclusions.clone();
+        let previous = &self.state.settings;
+        let sleep_policy_changed = previous.sleep_minutes != next.sleep_minutes
+            || previous.exclusions != next.exclusions
+            || previous.mode != next.mode
+            || previous.memory_mb != next.memory_mb
+            || previous.lean_streaming != next.lean_streaming
+            || previous.release_sleepers != next.release_sleepers
+            || previous.compatibility_sites != next.compatibility_sites;
         if self.state.settings.auto_native_player != next.auto_native_player {
             self.native_attempts.clear();
             self.native_players.retain(|p| !(p.pending && p.automatic));
         }
         self.state.settings = next;
         self.dirty = true;
-        if self.state.settings.sleep_minutes != old_sleep_minutes
-            || self.state.settings.exclusions != old_exclusions
-        {
+        if sleep_policy_changed {
             self.apply_sleep_preferences();
         }
         self.cache_policy();
@@ -335,6 +342,83 @@ impl App {
         } else if let Some(next) = follow {
             queue(Msg::Act(wid, next));
         }
+    }
+
+    pub(super) fn apply_site_compatibility(
+        &mut self,
+        tab: u64,
+        origin: &str,
+        enabled: bool,
+        document: &engine::DocumentStamp,
+    ) -> Result<(), String> {
+        if self.closing.is_some()
+            || self.state.session.tab(tab).is_none()
+            || origin.is_empty()
+            || origin.contains('*')
+        {
+            return Ok(());
+        }
+        let Some(live) = self.live.get(&tab) else {
+            return Ok(());
+        };
+        let is_current = |view: &engine::View| {
+            view.committed_document_source()
+                .is_some_and(|(url, _)| navigation::origin(&url) == origin && document.is_current())
+        };
+        if !is_current(&live.view) {
+            return Err("The site changed. Open Site information again.".into());
+        }
+
+        let sites = &mut self.state.settings.compatibility_sites;
+        let changed = if enabled {
+            sites.insert(origin.to_owned())
+        } else {
+            sites.remove(origin)
+        };
+        if !changed {
+            return Ok(());
+        }
+        let was_dirty = self.dirty;
+        self.dirty = true;
+        if let Err(error) = self.save() {
+            let sites = &mut self.state.settings.compatibility_sites;
+            if enabled {
+                sites.remove(origin);
+            } else {
+                sites.insert(origin.to_owned());
+            }
+            self.dirty = was_dirty;
+            return Err(error);
+        }
+        let settings = &self.state.settings;
+        if let Some(environment) = &self.env {
+            environment.refresh_preferences(self.profile.private, settings);
+        }
+        let mut failed = false;
+        let mut current_failed = false;
+        for (&id, live) in &self.live {
+            if live.view.update_preferences(settings).is_err() {
+                failed = true;
+                current_failed |= id == tab;
+            }
+        }
+        self.apply_sleep_preferences();
+        if current_failed {
+            return Err("Reopen this tab to apply the saved compatibility setting. Its content filters could not update.".into());
+        }
+        let Some(live) = self.live.get(&tab).filter(|live| is_current(&live.view)) else {
+            return Err(
+                "Compatibility mode changed for the site. The tab changed before it could reload."
+                    .into(),
+            );
+        };
+        unsafe { live.view.core.Reload() }.map_err(|_| {
+            "Compatibility mode changed for the site. Reload the tab to use it.".to_owned()
+        })?;
+        if failed {
+            return Err("Other tabs could not update their content filters. Reopen affected tabs to apply the saved compatibility setting.".into());
+        }
+        Ok(())
     }
 
     pub(super) fn action(
@@ -397,7 +481,9 @@ impl App {
                     | BookmarkGroup
                     | Bookmarks
                     | History
+                    | RecentlyClosed
                     | Extensions
+                    | PinnedExtension(_)
                     | OpenExtensionAction
                     | OpenPasswordManagerExtension
                     | PasswordManagers
@@ -605,6 +691,23 @@ impl App {
             ReopenWindow => {
                 self.state.session.reopen_window();
             }
+            RecentlyClosed => {
+                let Some(dest) = library::recently_closed(hwnd, &mut self.state.session, wid)
+                else {
+                    return Ok(());
+                };
+                self.sync()?;
+                if let Some(frame) = self.frames.get(&dest) {
+                    unsafe {
+                        if IsIconic(frame.hwnd) != 0 {
+                            ShowWindow(frame.hwnd, SW_RESTORE);
+                        }
+                        SetForegroundWindow(frame.hwnd);
+                    }
+                    self.focus_view(dest);
+                }
+                return Ok(());
+            }
             CloseTab | Close(_) => {
                 let tab = if let Close(t) = a { t } else { id };
                 if self.return_auto_float_tab(wid, tab)? {
@@ -705,9 +808,10 @@ impl App {
                 let mut names = self.profile.list();
                 names.retain(|n| !n.eq_ignore_ascii_case(&self.profile.name));
                 names.insert(0, "Create a new profile…".into());
-                if let Some(i) =
-                    dialog::pick(hwnd, &format!("Profiles · {}", self.profile.name), &names)
-                {
+                let selected = frame::with_action_flyout(hwnd, Profiles, || {
+                    dialog::choose(hwnd, &format!("Profiles · {}", self.profile.name), &names)
+                });
+                if let Some(i) = selected {
                     if i == 0 {
                         if let Some(n) =
                             dialog::ask(hwnd, "New profile", "Choose a local profile name.", "")
@@ -866,6 +970,11 @@ impl App {
             NativePlayer => {
                 if !private && id == w.active {
                     return self.native_menu(wid, id, &url);
+                }
+            }
+            ToggleAutoNativeSite => {
+                if id == w.active {
+                    return self.toggle_auto_native_site(&url);
                 }
             }
             LightweightPlayer => {
@@ -1035,6 +1144,19 @@ impl App {
             Extensions => {
                 return self.request_profile_tool(wid, Tool::Extensions(EntryPoint::Toolbar(wid)))
             }
+            PinnedExtension(id) => {
+                if self.extensions
+                    && self
+                        .state
+                        .settings
+                        .toolbar_extensions
+                        .iter()
+                        .any(|pin| pin.id == id)
+                {
+                    return self
+                        .request_profile_tool(wid, Tool::Extensions(EntryPoint::Pinned(id)));
+                }
+            }
             OpenExtensionAction | OpenPasswordManagerExtension => {
                 let scope = if a == OpenPasswordManagerExtension {
                     ActionScope::PasswordManagers
@@ -1045,16 +1167,29 @@ impl App {
                     .request_profile_tool(wid, Tool::Extensions(EntryPoint::ActionPicker(scope)));
             }
             PasswordManagers => {
-                use site_ui::PasswordManagerAction;
+                use site_ui::{PasswordManagerAction, PreferenceState, ProfileOptions};
 
                 let core = self.live.get(&id).map(|live| &live.view.core);
                 let profile = (!self.profile.private).then(|| {
-                    let saved = self.profile.password_saving();
-                    let current = self.env.as_ref().map_or(
-                        saved && !self.password_saving_revoked,
-                        engine::Environment::password_saving_preference,
-                    );
-                    (self.profile.name.as_str(), current, saved)
+                    let passwords = self.profile.password_saving();
+                    let autofill = self.profile.general_autofill();
+                    ProfileOptions {
+                        name: &self.profile.name,
+                        password_saving: PreferenceState {
+                            current: self.env.as_ref().map_or(
+                                passwords && !self.password_saving_revoked,
+                                engine::Environment::password_saving_preference,
+                            ),
+                            saved: passwords,
+                        },
+                        general_autofill: PreferenceState {
+                            current: self.env.as_ref().map_or(
+                                autofill && !self.general_autofill_revoked,
+                                engine::Environment::general_autofill_preference,
+                            ),
+                            saved: autofill,
+                        },
+                    }
                 });
                 match site_ui::show_password_managers(hwnd, core, profile) {
                     Some(PasswordManagerAction::ViewStatus) => {
@@ -1075,8 +1210,12 @@ impl App {
                     Some(PasswordManagerAction::ClearSavedPasswords) => {
                         return self.request_profile_tool(wid, Tool::ClearSavedPasswords);
                     }
-                    Some(PasswordManagerAction::SetPasswordSaving(enabled)) => {
-                        return self.request_profile_tool(wid, Tool::SetPasswordSaving(enabled));
+                    Some(PasswordManagerAction::ClearSavedAutofill) => {
+                        return self.request_profile_tool(wid, Tool::ClearSavedAutofill);
+                    }
+                    Some(PasswordManagerAction::SetAutofill(preference, enabled)) => {
+                        return self
+                            .request_profile_tool(wid, Tool::SetAutofill(preference, enabled));
                     }
                     None => return Ok(()),
                 }
@@ -1110,6 +1249,9 @@ impl App {
                 };
                 if matches!(a, Reload | HardReload) {
                     self.native_attempts.remove(&id);
+                }
+                if matches!(a, Back | Forward | Stop | Reload | HardReload) {
+                    l.view.cancel_network_retry();
                 }
                 let c = &l.view.core;
                 match a {
@@ -1169,12 +1311,25 @@ impl App {
                         }
                     }
                     PrintToPdf => {
+                        let Some(document) = l.view.document_stamp() else {
+                            note(
+                                hwnd,
+                                "Print to PDF",
+                                "Wait for the page to finish loading.".into(),
+                            );
+                            return Ok(());
+                        };
                         let complete = move |result: Result<(), String>| {
                             if let Err(reason) = result {
                                 note(hwnd, "Print to PDF", reason);
                             }
                         };
-                        complete(tools::print_to_pdf(c, || dialog::save_pdf(hwnd), complete));
+                        complete(tools::print_to_pdf(
+                            c,
+                            document,
+                            || dialog::save_pdf(hwnd),
+                            complete,
+                        ));
                     }
                     SavePage => tools::save(c, move |result| {
                         if let Err(reason) = result {
@@ -1226,14 +1381,42 @@ impl App {
                             .view
                             .screen_share_control_available()
                             .then(|| self.state.settings.blocked_screen_share.contains(&origin));
+                        let compatibility = l
+                            .view
+                            .committed_document_source()
+                            .filter(|(source, _)| {
+                                !origin.is_empty()
+                                    && !origin.contains('*')
+                                    && navigation::origin(source) == origin
+                            })
+                            .map(|(_, document)| {
+                                let origin = origin.clone();
+                                site_ui::Compatibility {
+                                    enabled: self.state.settings.compatibility_mode(&url),
+                                    document,
+                                    set_enabled: Rc::new(move |enabled, document| {
+                                        queue(Msg::SetCompatibilityMode {
+                                            tab: id,
+                                            origin: origin.clone(),
+                                            enabled,
+                                            document,
+                                        })
+                                    }),
+                                }
+                            });
                         site_ui::show(
                             hwnd,
                             c,
                             &url,
                             post(),
-                            blocked,
                             l.view.document_stamp(),
-                            Rc::new(move |block| queue(Msg::ScreenShare(origin.clone(), block))),
+                            site_ui::SitePreferences {
+                                share_blocked: blocked,
+                                set_share_blocked: Rc::new(move |block| {
+                                    queue(Msg::ScreenShare(origin.clone(), block))
+                                }),
+                                compatibility,
+                            },
                         );
                     }
                     _ => {}

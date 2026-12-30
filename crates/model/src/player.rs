@@ -65,18 +65,42 @@ fn channel(value: &str) -> Option<Target> {
     Some(Target::Twitch(name))
 }
 
+enum Site {
+    YouTube,
+    YouTubeShortLink,
+    YouTubeEmbed,
+    Twitch,
+}
+
+fn site(url: &url::Url) -> Option<Site> {
+    if url.scheme() != "https" || url.port().is_some() {
+        return None;
+    }
+    Some(match url.host_str()? {
+        "www.youtube.com" | "m.youtube.com" | "youtube.com" => Site::YouTube,
+        "youtu.be" | "www.youtu.be" => Site::YouTubeShortLink,
+        "www.youtube-nocookie.com" => Site::YouTubeEmbed,
+        "www.twitch.tv" | "twitch.tv" | "m.twitch.tv" => Site::Twitch,
+        _ => return None,
+    })
+}
+
+pub fn supports_site(address: &str) -> bool {
+    crate::navigation::web_url(address)
+        .as_ref()
+        .and_then(site)
+        .is_some()
+}
+
 pub fn from_site(address: &str) -> Option<Target> {
     if address.len() > 8192 || address.contains('\\') {
         return None;
     }
     let url = crate::navigation::web_url(address)?;
-    if url.scheme() != "https" || url.port().is_some() {
-        return None;
-    }
     let path = url.path().strip_prefix('/')?;
     let path = path.strip_suffix('/').unwrap_or(path);
-    match url.host_str()? {
-        "www.youtube.com" | "m.youtube.com" | "youtube.com" if path == "watch" => {
+    match site(&url)? {
+        Site::YouTube if path == "watch" => {
             let mut ids = url.query_pairs().filter(|(key, _)| key == "v");
             let (_, id) = ids.next()?;
             if ids.next().is_some() {
@@ -84,18 +108,17 @@ pub fn from_site(address: &str) -> Option<Target> {
             }
             youtube(&id)
         }
-        "youtu.be" | "www.youtu.be" => youtube(path),
-        "www.youtube.com" | "m.youtube.com" | "youtube.com" => youtube(
+        Site::YouTube => youtube(
             path.strip_prefix("embed/")
                 .or_else(|| path.strip_prefix("live/"))
                 .or_else(|| path.strip_prefix("shorts/"))?,
         ),
-        "www.youtube-nocookie.com" => youtube(path.strip_prefix("embed/")?),
-        "www.twitch.tv" | "twitch.tv" | "m.twitch.tv" => match path.strip_prefix("videos/") {
+        Site::YouTubeShortLink => youtube(path),
+        Site::YouTubeEmbed => youtube(path.strip_prefix("embed/")?),
+        Site::Twitch => match path.strip_prefix("videos/") {
             Some(id) => vod(id),
             None => channel(path),
         },
-        _ => None,
     }
 }
 

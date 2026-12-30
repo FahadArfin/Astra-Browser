@@ -1,7 +1,7 @@
 //! Only query capability. WebView2 and Windows own registration and sign-in.
 
 use super::Site;
-use engine::DocumentStamp;
+use engine::{extensions, DocumentStamp};
 use serde_json::{json, Value};
 use std::mem::size_of_val;
 use std::ptr::{null, null_mut};
@@ -180,19 +180,30 @@ fn display(check: &Check, status: Status, autofill: Option<bool>) {
         Status::Failed => "Could not check WebAuthn availability in this page's WebView2 context.",
     };
     let windows = windows_authenticator_status();
+    let runtime = extensions::runtime_version(&site.core).unwrap_or_else(|| "unavailable".into());
     let autofill = match autofill {
-        Some(true) => "Passkey autofill\nAvailable on compatible sign-in forms. If a saved suggestion fails, cancel and try the site’s passkey button or another sign-in method.\n\n",
-        Some(false) => "Passkey autofill\nUnavailable on this page. You can still try the website's passkey sign-in option.\n\n",
-        None => "",
+        Some(true) => "Available on compatible sign-in forms.",
+        Some(false) => {
+            "The browser reports that passkey suggestions are unavailable in this context."
+        }
+        None if matches!(status, Status::Insecure | Status::Unsupported) => {
+            "This page cannot use passkey suggestions through WebAuthn."
+        }
+        None => "The browser could not confirm support for passkey suggestions.",
+    };
+    let retry = if site.origin == "https://accounts.google.com" {
+        "If a saved passkey suggestion fails, cancel the prompt, enter your email, and choose Next."
+    } else {
+        "If a saved passkey suggestion fails, cancel the prompt and try the site's passkey button or another sign-in option."
     };
     let offer_settings = settings_supported();
     if !check.ensure_current() {
         return;
     }
     let message = format!(
-        "{}\n\nBrowser capability\n{detail}\n\nWindows capability\n{windows}\n\n{autofill}\
-         Website sign-in\nCheck the website's sign-in options to see whether it accepts passkeys. \
-         This check does not look for saved passkeys.",
+        "{}\nWebView2 runtime · {runtime}\n\nBrowser capability\n{detail}\n\n\
+         Windows capability\n{windows}\n\nPasskey autofill\n{autofill}\n\n\
+         Website sign-in\n{retry} This check does not look for saved passkeys.",
         site.origin
     );
     if !offer_settings {
@@ -238,7 +249,7 @@ fn windows_authenticator_status() -> &'static str {
         let mut present = 0;
         match unsafe { available(&mut present) } {
             S_OK if present != 0 => "Windows reports an available built-in authenticator.",
-            S_OK => "Windows reports no available built-in authenticator.",
+            S_OK => "Windows reports no available built-in authenticator. To check Windows Hello setup, go to Windows Settings → Accounts → Sign-in options.",
             _ => "Windows could not check built-in authenticator availability.",
         }
     });

@@ -14,7 +14,7 @@ on:
         description: Check one area or run the Windows integration group
         type: choice
         default: configured
-        options: [configured, candidate, integration, interface, foreground, clipboard, edge, edge-native, edge-input, display, dpi, drop, ime, screen-reader, protocol, credentials, low-probe, package]
+        options: [configured, candidate, integration, interface, foreground, clipboard, rich-clipboard, edge, edge-native, edge-input, display, dpi, drop, ime, screen-reader, protocol, credentials, low-probe, package]
       verify_display:
         description: Verify high contrast, animation preferences and DPI in disposable sessions
         type: boolean
@@ -149,6 +149,13 @@ jobs:
           ASTRA_HOSTED_ENABLE_ANIMATION: ${{ matrix.scope == 'foreground' && inputs.verify_display && 'true' || 'false' }}
           PYTHONUTF8: '1'
         run: python -B tests/hosted_desktop.py
+      - name: Verify WebView2 rich text and PNG clipboard transfers
+        if: matrix.scope == 'rich-clipboard'
+        timeout-minutes: 2
+        env:
+          ASTRA_DESKTOP_SCOPE: rich-clipboard
+          PYTHONUTF8: '1'
+        run: python -B tests/hosted_rich_clipboard.py --exe candidate/astra.exe --out out/desktop/rich-clipboard
       - name: Verify contrast and reduced-motion rendering
         if: matrix.scope == 'display'
         timeout-minutes: 4

@@ -6,9 +6,10 @@ mod passkeys;
 mod popup;
 
 pub(crate) use credentials::{
-    report_saved_password_cleanup, show_profile as show_password_managers,
-    status_report as password_status_report, PasswordManagerAction,
-    SAVING_TITLE as PASSWORD_SAVING_TITLE, STATUS_TITLE as PASSWORD_STATUS_TITLE,
+    report_saved_autofill_cleanup, report_saved_password_cleanup,
+    show_profile as show_password_managers, status_report as password_status_report,
+    AutofillPreference, PasswordManagerAction, PreferenceState, ProfileOptions,
+    STATUS_TITLE as PASSWORD_STATUS_TITLE,
 };
 
 use std::rc::Rc;
@@ -30,6 +31,7 @@ use windows_sys::Win32::{
 type Post = Rc<dyn Fn(Box<dyn FnOnce()>)>;
 
 const CERTIFICATE_ERROR_TITLE: &str = "Most recent blocked certificate request";
+const COMPATIBILITY_TITLE: &str = "Compatibility mode";
 
 fn site_address_details(source: &str) -> Option<String> {
     // Use the same strict origin policy as permissions and storage.
@@ -161,6 +163,7 @@ const KINDS: &[&str] = &[
     "Notifications",
     "Clipboard",
 ];
+const CALL_DEVICES: &[&str] = &["Camera", "Microphone"];
 
 fn permission_label(kind: &str) -> &str {
     match kind {
@@ -200,6 +203,19 @@ fn permission_summary(kinds: &[&str], choice: &str, states: Option<&[(String, St
 }
 
 #[derive(Clone)]
+pub(crate) struct Compatibility {
+    pub enabled: bool,
+    pub document: DocumentStamp,
+    pub set_enabled: Rc<dyn Fn(bool, DocumentStamp)>,
+}
+
+pub(crate) struct SitePreferences {
+    pub share_blocked: Option<bool>,
+    pub set_share_blocked: Rc<dyn Fn(bool)>,
+    pub compatibility: Option<Compatibility>,
+}
+
+#[derive(Clone)]
 struct Site {
     hwnd: HWND,
     core: ICoreWebView2,
@@ -208,6 +224,7 @@ struct Site {
     share_blocked: Option<bool>,
     document: Option<DocumentStamp>,
     set_share_blocked: Rc<dyn Fn(bool)>,
+    compatibility: Option<Compatibility>,
 }
 
 impl Site {
@@ -275,6 +292,7 @@ impl Site {
                 &self.origin,
                 address.as_ref(),
                 has_certificate_error,
+                self.compatibility.as_ref().map(|mode| mode.enabled),
             ) else {
                 return;
             };
@@ -301,7 +319,36 @@ impl Site {
                 SiteAction::Address => return self.site_address(),
                 SiteAction::SmartScreen => return self.reputation(),
                 SiteAction::CertificateError => return self.show_certificate_error(),
+                SiteAction::CompatibilityMode(enabled) => return self.set_compatibility(!enabled),
             };
+        }
+    }
+
+    fn set_compatibility(&self, enabled: bool) {
+        let Some(mode) = &self.compatibility else {
+            return;
+        };
+        if !mode.document.is_current() {
+            return self.show_changed();
+        }
+        let prompt = if enabled {
+            format!(
+                "Turn on compatibility mode for {} and reload this tab?\n\n\
+                 Astra relaxes ad, tracker, and preview artwork filtering for page requests. \
+                 It also pauses automatic tab sleep and automatic opening in the native video player.",
+                self.origin
+            )
+        } else {
+            format!(
+                "Turn off compatibility mode for {} and reload this tab with your usual settings?",
+                self.origin
+            )
+        };
+        if confirm(self.hwnd, COMPATIBILITY_TITLE, &prompt) && self.checked_source().is_some() {
+            if !mode.document.is_current() {
+                return self.show_changed();
+            }
+            (mode.set_enabled)(enabled, mode.document.clone());
         }
     }
 
@@ -384,6 +431,18 @@ impl Site {
         if self.share_blocked.is_some() {
             rows.push("Block all listed permissions…".into());
         }
+        let reset_devices = CALL_DEVICES.iter().any(|kind| {
+            matches!(
+                permission_status(states.as_deref(), kind),
+                "Allow" | "Block"
+            )
+        });
+        let reset_index = rows.len();
+        if reset_devices {
+            rows.push("Reset camera and microphone to Ask…".into());
+        }
+        let help_index = rows.len();
+        rows.push("Troubleshoot calls and screen sharing".into());
         let title = format!("Site permissions · {}", self.origin);
         let Some(index) = pick(self.hwnd, &title, &rows) else {
             return;
@@ -404,6 +463,41 @@ impl Site {
             {
                 (self.set_share_blocked)(true);
                 self.apply_permissions(KINDS, "Block", 0);
+            }
+            return;
+        }
+        if reset_devices && index == reset_index {
+            let prompt = format!(
+                "Reset camera and microphone permissions for {} in this profile?\n\n\
+                 This clears saved choices so the site can ask again. Try the camera or \
+                 microphone again from the meeting’s pre-join screen.",
+                self.origin
+            );
+            if self.checked_source().is_some()
+                && confirm(self.hwnd, "Reset call permissions", &prompt)
+                && self.checked_source().is_some()
+            {
+                self.apply_permissions(CALL_DEVICES, "Ask", 0);
+            }
+            return;
+        }
+        if index == help_index {
+            if self.checked_source().is_some() {
+                info(
+                    self.hwnd,
+                    "Troubleshoot calls and screen sharing",
+                    &format!(
+                        "{}\n\nFor Google Meet, Microsoft Teams and other web calls, open the \
+                         meeting in its own tab. If Camera or Microphone is set to Block, \
+                         change it to Ask and retry from the meeting’s pre-join screen. Check \
+                         the selected device in the meeting and its access in Windows Settings \
+                         under Privacy & security. In Teams, also check App permissions if \
+                         the Teams app asks for device access.\n\nFor screen sharing, set Screen \
+                         sharing to Ask and resume requests if paused. Choose Share from the \
+                         meeting, then select what to share in the picker.",
+                        self.origin
+                    ),
+                );
             }
             return;
         }
@@ -444,7 +538,7 @@ impl Site {
         privacy::permissions(&self.core, &self.origin, move |states| {
             app.defer(move |site| {
                 let mut result = permission_summary(kinds, choice, states.as_deref());
-                if kinds.len() > 1 {
+                if kinds == KINDS {
                     result.push_str("\nScreen sharing · Block requested separately. Reopen Site permissions to check.");
                 }
                 info(
@@ -689,23 +783,23 @@ impl Site {
     }
 }
 
-pub fn show(
+pub(crate) fn show(
     hwnd: HWND,
     core: &ICoreWebView2,
     url: &str,
     post: Post,
-    share_blocked: Option<bool>,
     document: Option<DocumentStamp>,
-    set_share_blocked: Rc<dyn Fn(bool)>,
+    preferences: SitePreferences,
 ) {
     let site = Site {
         hwnd,
         core: core.clone(),
         origin: navigation::origin(url),
         post,
-        share_blocked,
+        share_blocked: preferences.share_blocked,
         document,
-        set_share_blocked,
+        set_share_blocked: preferences.set_share_blocked,
+        compatibility: preferences.compatibility,
     };
     site.defer(Site::menu);
 }

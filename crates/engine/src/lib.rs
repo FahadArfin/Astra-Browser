@@ -3,6 +3,7 @@
 
 mod background_link;
 pub mod downloads;
+mod drafts;
 pub mod eme;
 pub mod extensions;
 pub mod filter;
@@ -12,6 +13,7 @@ pub mod image_zoom;
 mod launch_policy;
 pub mod media;
 pub mod navigation_history;
+mod network_retry;
 pub mod notification;
 pub mod player;
 pub mod player_frame;
@@ -88,6 +90,7 @@ pub enum Event {
     Fullscreen(u64, bool),
     Status(u64, String),
     NavigationBlocked(u64, security::NavigationBlock),
+    ExternalAppRequested(u64, security::ExternalAppRequest),
     DownloadStarted(u64),
     DownloadWarning(u64, downloads::Warning),
 }
@@ -106,6 +109,7 @@ pub struct Environment {
 struct ProfilePreferences {
     https_only: Cell<bool>,
     password_saving: Cell<bool>,
+    general_autofill: Cell<bool>,
     current: RefCell<Rc<PreferenceSnapshot>>,
     sharing: Rc<RefCell<Settings>>,
 }
@@ -141,6 +145,7 @@ impl ProfilePreferences {
             || current.block_known_trackers != settings.block_known_trackers
             || current.tracker_exceptions != settings.tracker_exceptions
             || current.tracker_site_exceptions != settings.tracker_site_exceptions
+            || current.compatibility_sites != settings.compatibility_sites
             || current.shortcuts != settings.shortcuts
             || current.block_popups != settings.block_popups
             || current.popup_exceptions != settings.popup_exceptions
@@ -160,6 +165,7 @@ impl ProfilePreferences {
                     block_known_trackers: settings.block_known_trackers,
                     tracker_exceptions: settings.tracker_exceptions.clone(),
                     tracker_site_exceptions: settings.tracker_site_exceptions.clone(),
+                    compatibility_sites: settings.compatibility_sites.clone(),
                     shortcuts: settings.shortcuts.clone(),
                     block_popups: settings.block_popups,
                     popup_exceptions: settings.popup_exceptions.clone(),
@@ -317,6 +323,16 @@ impl Environment {
         self.preferences[0].password_saving.get()
     }
 
+    /// Use the regular profile's consent for future and pending controllers.
+    pub fn set_general_autofill_preference(&self, enabled: bool) {
+        self.preferences[0].general_autofill.set(enabled);
+    }
+
+    /// The current process policy for the regular profile.
+    pub fn general_autofill_preference(&self) -> bool {
+        self.preferences[0].general_autofill.get()
+    }
+
     /// Keep already pending controller creations current even without a live view.
     pub fn refresh_preferences(&self, private: bool, settings: &Settings) {
         self.preferences[usize::from(private)].refresh(settings);
@@ -336,15 +352,22 @@ impl Environment {
         preferences.refresh(settings);
         let completed = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
             move |result, controller| {
-                let result = result.and_then(|()| {
-                    View::configure(
-                        controller.ok_or(E_POINTER)?,
-                        id,
-                        private,
-                        preferences,
-                        send.clone(),
-                    )
-                });
+                let result = result
+                    .inspect_err(|_| {
+                        // No View will take ownership on a failed completion.
+                        if let Some(controller) = &controller {
+                            let _ = unsafe { controller.Close() };
+                        }
+                    })
+                    .and_then(|()| {
+                        View::configure(
+                            controller.ok_or(E_POINTER)?,
+                            id,
+                            private,
+                            preferences,
+                            send.clone(),
+                        )
+                    });
                 match result {
                     Ok(view) => send(Event::Created(id, view)),
                     Err(err) => send(Event::Error(
@@ -388,6 +411,44 @@ fn set_page_theme(profile: &ICoreWebView2Profile, settings: &Settings) -> Result
 }
 
 impl View {
+    /// Open an address with a fresh GET eligible for limited connectivity recovery.
+    pub fn navigate_address(&self, url: &str) -> Result<()> {
+        self.navigation.network_retry.borrow_mut().prepare(url);
+        let result = unsafe { self.core.Navigate(&HSTRING::from(url)) };
+        if result.is_err() {
+            self.cancel_network_retry();
+        }
+        result
+    }
+
+    pub fn cancel_network_retry(&self) {
+        self.navigation
+            .network_retry
+            .replace(network_retry::Retry::default());
+    }
+
+    pub fn network_retry_ready(&self, now: Instant, resumed: Option<Instant>) -> bool {
+        let navigation = &self.navigation;
+        !navigation.closed.get()
+            && navigation.pending.get().is_none()
+            && !navigation.committed_content.get()
+            && navigation
+                .network_retry
+                .borrow()
+                .ready(navigation.revision.get(), now, resumed)
+    }
+
+    /// Consume the ticket before entering WebView2. Always use a fresh GET.
+    pub fn retry_network_navigation(&self, now: Instant, resumed: Option<Instant>) {
+        if !self.network_retry_ready(now, resumed) {
+            return;
+        }
+        let url = self.navigation.network_retry.borrow_mut().take();
+        if let Some(url) = url {
+            let _ = unsafe { self.core.Navigate(&HSTRING::from(url)) };
+        }
+    }
+
     /// Provision an app-owned media page before the first explicit navigation.
     /// A normal tab can receive a player URL through the address bar or history.
     /// Never send such a URL to the network when registration fails.
@@ -523,6 +584,7 @@ impl View {
             privacy::checked_profile(&view.core, private)?
         };
         sleep_guard::install(&view.core);
+        drafts::install(&view.core);
         // Appearance is optional. A runtime failure here must not stop navigation.
         let _ = set_page_theme(&profile, &settings);
         // Register policy first so our navigation listener sees cancellations.
@@ -545,7 +607,9 @@ impl View {
         );
         // WebView2 does not display a built-in notification permission prompt.
         // Offer our prompt only when the host can display the resulting notices.
-        if notification::install(&view.core, id, send.clone()).is_ok() && !private {
+        if notification::install(&view.core, id, view.navigation.clone(), send.clone()).is_ok()
+            && !private
+        {
             let _ = notification::install_permission_prompt(
                 &view.core,
                 id,
@@ -580,6 +644,7 @@ impl View {
             private,
             view.preferences.applied.clone(),
             view.preferences.profile.clone(),
+            view.navigation.clone(),
         )?);
         view.accelerators(id, send)?;
         Ok(view)
@@ -611,6 +676,9 @@ impl View {
                             model::navigation::allowed_in_https_only(&url)
                                 || started.checkout_start.borrow().allows_blank(&url)
                         }) {
+                            started
+                                .network_retry
+                                .replace(network_retry::Retry::default());
                             args.SetCancel(true)?;
                             let mut nav = 0;
                             if args.NavigationId(&mut nav).is_ok() {
@@ -630,6 +698,26 @@ impl View {
                     let mut canceled = BOOL::default();
                     args.NavigationId(&mut nav)?;
                     args.Cancel(&mut canceled)?;
+                    let fresh_address = if !canceled.as_bool()
+                        && started.network_retry.borrow().awaiting_start()
+                    {
+                        let mut redirected = BOOL::default();
+                        let mut kind = COREWEBVIEW2_NAVIGATION_KIND::default();
+                        (args.IsRedirected(&mut redirected).is_ok()
+                            && !redirected.as_bool()
+                            && args
+                                .cast::<ICoreWebView2NavigationStartingEventArgs3>()
+                                .is_ok_and(|args| args.NavigationKind(&mut kind).is_ok())
+                            && kind == COREWEBVIEW2_NAVIGATION_KIND_NEW_DOCUMENT)
+                            .then(|| read_page_text(|out| args.Uri(out), String::from_utf16_lossy))
+                            .and_then(Result::ok)
+                    } else {
+                        None
+                    };
+                    started
+                        .network_retry
+                        .borrow_mut()
+                        .start(nav, fresh_address.as_deref());
                     if let Some(busy) = started.start(nav, canceled.as_bool()) {
                         loading(Event::Loading(id, busy));
                     }
@@ -669,9 +757,12 @@ impl View {
                     let mut nav = 0;
                     args.NavigationId(&mut nav)?;
                     let mut error_page = BOOL::default();
-                    let committed =
-                        args.IsErrorPage(&mut error_page).is_ok() && !error_page.as_bool();
-                    capture_navigation.content_loading(nav, committed);
+                    let observed = args.IsErrorPage(&mut error_page).is_ok();
+                    capture_navigation.content_loading(nav, observed && !error_page.as_bool());
+                    capture_navigation
+                        .network_retry
+                        .borrow_mut()
+                        .content_loading(nav, observed && error_page.as_bool());
                     Ok(())
                 })),
                 &mut token,
@@ -689,12 +780,23 @@ impl View {
                     if !pending.finish(nav, status.is_ok() && success.as_bool()) {
                         return Ok(());
                     }
+                    let mut error = COREWEBVIEW2_WEB_ERROR_STATUS::default();
+                    let error_status = (status.is_ok() && !success.as_bool())
+                        .then(|| args.WebErrorStatus(&mut error));
+                    pending.network_retry.borrow_mut().complete(
+                        nav,
+                        error_status
+                            .as_ref()
+                            .is_some_and(Result::is_ok)
+                            .then_some(error),
+                        pending.revision.get(),
+                        Instant::now(),
+                    );
                     send(Event::Loading(id, false));
                     status?;
-                    if !success.as_bool() {
-                        let mut status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
-                        args.WebErrorStatus(&mut status)?;
-                        if status == COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED {
+                    if let Some(status) = error_status {
+                        status?;
+                        if error == COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED {
                             return Ok(());
                         }
                     }
@@ -716,6 +818,7 @@ impl View {
         let title = send.clone();
         let audio = send.clone();
         let activity = self.navigation.clone();
+        let failed_navigation = self.navigation.clone();
         let fullscreen = send.clone();
         let mut token = 0;
         unsafe {
@@ -767,6 +870,9 @@ impl View {
                     match kind {
                         COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED
                         | COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED => {
+                            failed_navigation
+                                .network_retry
+                                .replace(network_retry::Retry::default());
                             send(Event::Failed(id));
                         }
                         COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE => {
@@ -908,14 +1014,12 @@ fn key_binding(
     if keys.shortcuts.is_empty() {
         return (KeyHandling::Pass, None);
     }
-    // A disabled or rebound shortcut must not invoke WebView2's own
-    // implementation of the original browser command, e.g. F5 or Ctrl+F.
-    let handling = match shortcuts::lookup(vk, ctrl, shift, alt, &DEFAULTS) {
-        // A user who frees Ctrl+Shift+L can try the original key in a
-        // password manager without invoking WebView2's browser feature.
-        Some(Action::PasteGo) => KeyHandling::PassWithoutBrowserAccelerator,
-        Some(_) => KeyHandling::Consume,
-        None => KeyHandling::Pass,
+    // A former Astra chord belongs to page input, with any equivalent
+    // built-in WebView2 browser command suppressed (e.g. F5 or Ctrl+F).
+    let handling = if shortcuts::lookup(vk, ctrl, shift, alt, &DEFAULTS).is_some() {
+        KeyHandling::PassWithoutBrowserAccelerator
+    } else {
+        KeyHandling::Pass
     };
     (handling, None)
 }
@@ -926,6 +1030,7 @@ fn key_binding(
 struct Navigation {
     link_menu_placement: Cell<u64>,
     checkout_start: RefCell<security::CheckoutStart>,
+    network_retry: RefCell<network_retry::Retry>,
     pending: Cell<Option<u64>>,
     committed_content: Cell<bool>,
     revision: Cell<u64>,
@@ -1089,6 +1194,9 @@ mod tests {
         settings.muted_sites.insert("https://muted.example".into());
         settings.blocked_hosts = vec!["blocked.example".into()].into();
         settings
+            .compatibility_sites
+            .insert("https://site.example".into());
+        settings
             .shortcuts
             .insert("Reload".into(), "Disabled".into());
         settings
@@ -1115,6 +1223,11 @@ mod tests {
         );
         assert!(profiles[1].sharing.borrow().blocked_screen_share.is_empty());
         assert!(profiles[1].current.borrow().host_rules.rules.is_empty());
+        assert!(initial.compatibility_mode("https://site.example/page"));
+        assert!(!profiles[1]
+            .current
+            .borrow()
+            .compatibility_mode("https://site.example"));
 
         settings.theme = "dark".into();
         settings.tracking = "strict".into();
@@ -1133,12 +1246,14 @@ mod tests {
         let profile = Rc::new(ProfilePreferences::default());
         let mut settings = Settings {
             blocked_hosts: vec!["blocked.example".into()].into(),
+            compatibility_sites: ["https://site.example".into()].into(),
             ..Settings::default()
         };
         profile.refresh(&settings);
         let first = ControllerPreferences::new(profile.clone());
         let second = ControllerPreferences::new(profile.clone());
         settings.blocked_hosts = Default::default();
+        settings.compatibility_sites.clear();
         settings
             .shortcuts
             .insert("Reload".into(), "Disabled".into());
@@ -1160,12 +1275,19 @@ mod tests {
             first.applied.borrow().host_rules.rules.as_ref(),
             ["blocked.example"]
         );
+        assert!(!profile
+            .current
+            .borrow()
+            .compatibility_mode("https://site.example"));
         assert!(second.applied.borrow().host_rules.rules.is_empty());
         let reload = |view: &ControllerPreferences| {
             key_binding(0x74, false, false, false, &view.applied.borrow())
         };
         assert_eq!(reload(&first), (KeyHandling::Consume, Some(Action::Reload)));
-        assert_eq!(reload(&second), (KeyHandling::Consume, None));
+        assert_eq!(
+            reload(&second),
+            (KeyHandling::PassWithoutBrowserAccelerator, None)
+        );
         first.update(&settings, |_| Ok(())).unwrap();
         assert!(Rc::ptr_eq(
             &first.applied.borrow(),
@@ -1264,12 +1386,19 @@ mod tests {
     }
 
     #[test]
-    fn disabled_browser_commands_do_not_fall_through_to_webview() {
+    fn disabled_browser_commands_yield_to_page_input_with_browser_commands_suppressed() {
         let mut keys = Settings::default();
         let reload = |keys: &Settings| key_binding(0x74, false, false, false, keys); // F5
         assert_eq!(reload(&keys), (KeyHandling::Consume, Some(Action::Reload)));
         keys.shortcuts.insert("Reload".into(), "Disabled".into());
-        assert_eq!(reload(&keys), (KeyHandling::Consume, None));
+        assert_eq!(
+            reload(&keys),
+            (KeyHandling::PassWithoutBrowserAccelerator, None)
+        );
+        assert_eq!(
+            key_binding(u32::from(b'R'), true, false, false, &keys),
+            (KeyHandling::PassWithoutBrowserAccelerator, None)
+        );
         assert_eq!(
             key_binding(0x1b, false, false, false, &keys),
             (KeyHandling::Pass, Some(Action::Escape))
@@ -1282,7 +1411,31 @@ mod tests {
             key_binding(0x43, true, false, false, &keys),
             (KeyHandling::Pass, None)
         );
-        // Ctrl+C
+    }
+
+    #[test]
+    fn remapping_save_page_frees_ctrl_s_for_web_editors_until_reassigned() {
+        let mut keys = Settings::default();
+        let save = |keys: &Settings| key_binding(u32::from(b'S'), true, false, false, keys);
+        assert_eq!(save(&keys), (KeyHandling::Consume, Some(Action::SavePage)));
+
+        keys.shortcuts
+            .insert("SavePage".into(), "Ctrl+Shift+S".into());
+        assert_eq!(
+            save(&keys),
+            (KeyHandling::PassWithoutBrowserAccelerator, None)
+        );
+        assert_eq!(
+            key_binding(u32::from(b'S'), true, true, false, &keys),
+            (KeyHandling::Consume, Some(Action::SavePage))
+        );
+
+        keys.shortcuts.insert("Find".into(), "Ctrl+S".into());
+        assert_eq!(save(&keys), (KeyHandling::Consume, Some(Action::Find)));
+        assert_eq!(
+            key_binding(u32::from(b'F'), true, false, false, &keys),
+            (KeyHandling::PassWithoutBrowserAccelerator, None)
+        );
     }
 
     #[test]

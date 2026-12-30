@@ -3,12 +3,12 @@
 //! navigation, visibility, permissions, transfers and keep-awake settings.
 
 use serde::Deserialize;
-use std::{cell::Cell, rc::Rc};
+use std::{cell::Cell, rc::Rc, sync::OnceLock};
 use webview2_com::{
     CallDevToolsProtocolMethodCompletedHandler, ExecuteScriptCompletedHandler,
     Microsoft::Web::WebView2::Win32::*, TrySuspendCompletedHandler,
 };
-use windows::core::{w, Interface, BOOL, HSTRING, PCWSTR};
+use windows::core::{w, Interface, BOOL, HSTRING};
 
 mod playback_color;
 
@@ -19,8 +19,28 @@ pub struct Snapshot {
     pub playing: bool,
     pub has_video: bool,
     pub summary: String,
-    pub scroll: i32,
+    pub scroll: Option<i32>,
 }
+
+/// Read only the top-level vertical offset. An in-progress restore retains
+/// its original target until the viewport arrives and settles.
+pub const SCROLL_SAMPLE: &str = r#"
+    () => {
+        try {
+            const root = document.scrollingElement;
+            if (root && !document[Symbol.for('astra.scrollRestore')]) {
+                const y = window.scrollY;
+                const available = Math.max(0, root.scrollHeight - root.clientHeight);
+                if (Number.isFinite(y) && y >= 0 && y <= 2147483647 && y <= available + 1) {
+                    return Math.round(Math.min(y, available));
+                }
+            }
+        } catch {
+            // An unavailable offset should not interfere with lifecycle checks.
+        }
+        return null;
+    }
+"#;
 
 // A restored feed may need to reach its current end several times to load more.
 // Back off when progress stalls and spend the retry budget only while visible.
@@ -63,7 +83,6 @@ const RESTORE_SCROLL: &str = r#"
             return Math.abs(target - expectedY) <= 1;
         }
 
-        if (!document.hidden && advance()) return;
         let started = performance.now();
         let lastProgress = started;
         let pausedAt = document.hidden ? started : null;
@@ -96,12 +115,12 @@ const RESTORE_SCROLL: &str = r#"
             }
             if (reached) {
                 // A lazy feed can briefly reach the target before its placeholders collapse.
-                settleUntil ||= now + 320;
+                settleUntil ||= now + 500;
                 if (now >= settleUntil) {
                     stop();
                     return;
                 }
-                timer = setTimeout(retry, settleUntil - now);
+                timer = setTimeout(retry, Math.min(160, settleUntil - now));
                 return;
             }
             settleUntil = 0;
@@ -135,9 +154,11 @@ const RESTORE_SCROLL: &str = r#"
         window.addEventListener('pagehide', stop, options);
         window.addEventListener('popstate', stop, options);
         window.addEventListener('hashchange', stop, options);
-        window.navigation?.addEventListener('navigate', stop, options);
+        window.navigation?.addEventListener('navigate', event => {
+            if (!event.destination.sameDocument || event.destination.url !== url) stop();
+        }, options);
         document.addEventListener('visibilitychange', visibilityChanged, options);
-        if (!document.hidden) timer = setTimeout(retry, delay);
+        if (!document.hidden) retry();
     }
 "#;
 
@@ -184,8 +205,8 @@ pub enum Command {
 // Only the small, static subset with document-start clearance can sleep.
 // Complex pages may have invisible state, so at most request a memory hint.
 // The probe is read-only. No form contents are returned to the host.
-const SLEEP_PROBE: PCWSTR = w!(r#"
-(() => {
+const SLEEP_PROBE: &str = r#"
+sampleScroll => {
     if (document.visibilityState !== 'hidden' || document.readyState !== 'complete'
         || document.designMode !== 'off' || !document.body || document.hasFocus()
         || window.onbeforeunload || window.__rustBrowserUnedited !== true
@@ -382,9 +403,9 @@ const SLEEP_PROBE: PCWSTR = w!(r#"
     }
     if (!elements || (frames && (!replay || youtubeLive))) return null;
     if (!canSleep) return { target_only: true };
-    return { sleep_scroll: Math.max(0, Math.round(window.scrollY)) };
-})()
-"#);
+    return { sleep_scroll: sampleScroll() };
+}
+"#;
 
 // Keep control and statistics on the same source. PiP and fullscreen reflect
 // explicit user intent. On ordinary pages a visible player can remain primary
@@ -1197,7 +1218,7 @@ fn snapshot(json: &str, audio: Option<bool>, tab_muted: Option<bool>) -> Option<
         playing,
         has_video,
         summary,
-        scroll: 0,
+        scroll: None,
     })
 }
 
@@ -1262,15 +1283,17 @@ fn sleep_snapshot(json: &str, audio: impl FnOnce() -> Option<bool>) -> Option<Sn
     #[derive(Deserialize)]
     #[serde(rename_all = "snake_case")]
     enum SleepObservation {
-        SleepScroll(i32),
+        SleepScroll(Option<i32>),
         TargetOnly(bool),
     }
     if !json.starts_with('{') || json.len() > 64 {
         return None;
     }
     let (safe_to_sleep, scroll) = match serde_json::from_str(json).ok()? {
-        SleepObservation::SleepScroll(scroll) if scroll >= 0 => (true, scroll),
-        SleepObservation::TargetOnly(true) => (false, 0),
+        SleepObservation::SleepScroll(scroll) if scroll.is_none_or(|offset| offset >= 0) => {
+            (true, scroll)
+        }
+        SleepObservation::TargetOnly(true) => (false, None),
         _ => return None,
     };
     if audio() != Some(false) {
@@ -1288,10 +1311,21 @@ fn sleep_snapshot(json: &str, audio: impl FnOnce() -> Option<bool>) -> Option<Sn
 /// None vetoes all actions. A result without safe_to_sleep permits only a
 /// low memory target, subject to the owner's inactivity and safety checks.
 /// Never reuse a previous success.
-pub fn probe_sleep(core: &ICoreWebView2, callback: impl FnOnce(Option<Snapshot>) + 'static) {
+pub fn probe_sleep(
+    core: &ICoreWebView2,
+    capture_scroll: bool,
+    callback: impl FnOnce(Option<Snapshot>) + 'static,
+) {
+    static WITH_SCROLL: OnceLock<HSTRING> = OnceLock::new();
+    static WITHOUT_SCROLL: OnceLock<HSTRING> = OnceLock::new();
+    let script = if capture_scroll {
+        WITH_SCROLL.get_or_init(|| HSTRING::from(format!("({SLEEP_PROBE})({SCROLL_SAMPLE})")))
+    } else {
+        WITHOUT_SCROLL.get_or_init(|| HSTRING::from(format!("({SLEEP_PROBE})(() => null)")))
+    };
     execute_probe(
         core,
-        |handler| unsafe { core.ExecuteScript(SLEEP_PROBE, handler) },
+        |handler| unsafe { core.ExecuteScript(script, handler) },
         |json, view| sleep_snapshot(json, || playing_audio(view)),
         callback,
     );
@@ -1618,6 +1652,114 @@ mod tests {
         "resolution":null,"frames":null,"codecs":[true,false,true,false,false,false,false,false,false]}"#;
 
     #[test]
+    #[ignore = "requires Node.js for JavaScript fixtures"]
+    fn restore_scroll_settles_visible_layout_and_waits_for_lazy_growth() {
+        let fixture = r#"
+            const assert = require('node:assert/strict');
+            const url = 'https://example.test/feed';
+            function page(maximum, hidden = false) {
+                let now = 0;
+                let nextTimer = 0;
+                const timers = new Map();
+                const performance = { now: () => now };
+                const setTimeout = (callback, delay) => {
+                    const id = ++nextTimer;
+                    timers.set(id, { callback, at: now + delay });
+                    return id;
+                };
+                const clearTimeout = id => timers.delete(id);
+                const document = new EventTarget();
+                document.hidden = hidden;
+                document.scrollingElement = { scrollHeight: maximum + 100, clientHeight: 100 };
+                const window = new EventTarget();
+                window.scrollX = 20;
+                window.scrollY = 0;
+                window.scrollTo = ({ left, top }) => {
+                    assert.equal(left, 20);
+                    window.scrollY = Math.min(top, maximum);
+                };
+                const navigator = { userActivation: { hasBeenActive: false } };
+                const location = { href: url };
+                function trusted(target, type) {
+                    const event = new Event(type);
+                    Object.defineProperty(event, 'isTrusted', { value: true });
+                    target.dispatchEvent(event);
+                }
+                return {
+                    y: () => window.scrollY,
+                    sample: ($SAMPLE),
+                    restore: ($RESTORE),
+                    layout(value) {
+                        maximum = value;
+                        document.scrollingElement.scrollHeight = maximum + 100;
+                        if (window.scrollY > maximum) {
+                            window.scrollY = maximum;
+                            trusted(document, 'scroll');
+                        }
+                    },
+                    show() {
+                        document.hidden = false;
+                        document.dispatchEvent(new Event('visibilitychange'));
+                    },
+                    tick(ms) {
+                        const end = now + ms;
+                        while (timers.size) {
+                            const [id, timer] = [...timers].sort((a, b) => a[1].at - b[1].at)[0];
+                            if (timer.at > end) break;
+                            now = timer.at;
+                            timers.delete(id);
+                            timer.callback();
+                        }
+                        now = end;
+                    },
+                    wheel: () => trusted(window, 'wheel'),
+                };
+            }
+
+            const reflow = page(2400);
+            reflow.restore(url, 1700);
+            assert.equal(reflow.y(), 1700);
+            assert.equal(reflow.sample(), null);
+            reflow.tick(70);
+            reflow.layout(0);
+            reflow.tick(200);
+            reflow.layout(2400);
+            reflow.tick(800);
+            assert.equal(reflow.sample(), 1700);
+
+            const lazy = page(600, true);
+            lazy.restore(url, 1700);
+            lazy.tick(30000);
+            assert.equal(lazy.y(), 0);
+            assert.equal(lazy.sample(), null);
+            lazy.show();
+            assert.equal(lazy.y(), 600);
+            lazy.layout(1200);
+            lazy.tick(160);
+            assert.equal(lazy.y(), 1200);
+            assert.equal(lazy.sample(), null);
+            lazy.wheel();
+            lazy.layout(1800);
+            lazy.tick(1000);
+            assert.equal(lazy.sample(), 1200);
+
+            const other = page(2400);
+            other.restore(url + '/different', 1700);
+            assert.equal(other.sample(), 0);
+        "#;
+        let status = std::process::Command::new("node")
+            .arg("-e")
+            .arg(
+                fixture
+                    .replace("$SAMPLE", SCROLL_SAMPLE)
+                    .replace("$RESTORE", RESTORE_SCROLL),
+            )
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    #[test]
     fn playback_color_is_shown_with_a_video_and_never_authorizes_sleep() {
         let mut json: serde_json::Value = serde_json::from_str(IDLE).unwrap();
         json["playback_color"] = serde_json::json!({
@@ -1642,7 +1784,10 @@ mod tests {
         let clear = r#"{"sleep_scroll":42}"#;
         let idle = sleep_snapshot(clear, || Some(false)).unwrap();
         assert!(idle.safe_to_sleep && !idle.playing && idle.summary.is_empty());
-        assert_eq!(idle.scroll, 42);
+        assert_eq!(idle.scroll, Some(42));
+        let without_scroll = sleep_snapshot(r#"{"sleep_scroll":null}"#, || Some(false)).unwrap();
+        assert!(without_scroll.safe_to_sleep);
+        assert_eq!(without_scroll.scroll, None);
         for audio in [None, Some(true)] {
             assert!(sleep_snapshot(clear, || audio).is_none());
         }
@@ -1658,7 +1803,7 @@ mod tests {
         let scripted = r#"{"target_only":true}"#;
         let result = sleep_snapshot(scripted, || Some(false)).unwrap();
         assert!(!result.safe_to_sleep && !result.playing);
-        assert_eq!(result.scroll, 0);
+        assert_eq!(result.scroll, None);
         for audio in [None, Some(true)] {
             assert!(sleep_snapshot(scripted, || audio).is_none());
         }
@@ -1693,7 +1838,7 @@ mod tests {
                 static HAVE_NOTHING = 0;
             }
             class HTMLVideoElement extends HTMLMediaElement {}
-            const probe = (document, window, navigator) => $PROBE;
+            const probe = (document, window, navigator, sample = ($SAMPLE)) => ($PROBE)(sample);
             class MutationObserver {
                 observe() {}
                 disconnect() {}
@@ -1703,6 +1848,7 @@ mod tests {
             const nav = { mediaSession: { playbackState: 'none' } };
             const doc = {
                 body: {}, visibilityState: 'hidden', readyState: 'complete', designMode: 'off',
+                scrollingElement: { scrollHeight: 15, clientHeight: 5 },
                 hasFocus: () => false,
                 createTreeWalker(root) {
                     let i = 0;
@@ -1718,6 +1864,13 @@ mod tests {
             const search = new HTMLInputElement('input', { type: 'search', value: '', defaultValue: '' });
             const video = new HTMLMediaElement('video', { paused: true, srcObject: null, duration: 60 });
             check([div], { sleep_scroll: 3 });
+            doc[Symbol.for('astra.scrollRestore')] = true;
+            check([div], { sleep_scroll: null });
+            delete doc[Symbol.for('astra.scrollRestore')];
+            let reads = 0;
+            const privateWindow = Object.create(win, { scrollY: { get: () => ++reads } });
+            assert.deepEqual(probe(doc, privateWindow, nav, () => null), { sleep_scroll: null });
+            assert.equal(reads, 0);
             win.__rustBrowserSleepClear = false;
             check([div], hint);
             win.__rustBrowserSleepClear = true;
@@ -1964,12 +2117,15 @@ mod tests {
             formDoc.nodes = [div];
             checkForm(null);
         "#;
-        // SAFETY: w! provides a static, NUL-terminated UTF-16 string.
-        let probe = unsafe { SLEEP_PROBE.to_string() }.unwrap();
         let guard = crate::sleep_guard::document_start_script();
         let status = std::process::Command::new("node")
             .arg("-e")
-            .arg(fixture.replace("$PROBE", &probe).replace("$GUARD", &guard))
+            .arg(
+                fixture
+                    .replace("$PROBE", SLEEP_PROBE)
+                    .replace("$SAMPLE", SCROLL_SAMPLE)
+                    .replace("$GUARD", &guard),
+            )
             .status()
             .unwrap();
         assert!(status.success());

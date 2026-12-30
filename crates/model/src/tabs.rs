@@ -9,6 +9,11 @@ const CLOSED_BUDGET: ArchiveSize = ArchiveSize {
 };
 
 impl Tab {
+    fn has_restorable_destination(&self) -> bool {
+        // A blank-first checkout popup has no destination until it navigates.
+        self.url != "about:blank"
+    }
+
     pub fn group_site_label(&self) -> Option<String> {
         let url = Url::parse(&self.url).ok()?;
         if !matches!(url.scheme(), "http" | "https") {
@@ -218,6 +223,30 @@ impl Window {
         removed
     }
 
+    fn discard_unrestorable_tabs(&mut self) {
+        let tab_count = self.tabs.len();
+        self.tabs.retain(Tab::has_restorable_destination);
+        if self.tabs.len() == tab_count {
+            return;
+        }
+        let contains = |id| self.tabs.iter().any(|tab| tab.id == id);
+        self.streaming_pair = self
+            .streaming_pair
+            .filter(|pair| pair.iter().copied().all(contains));
+        if !contains(self.active) {
+            let replacement = self
+                .tabs
+                .iter()
+                .find(|tab| tab.workspace == self.workspace)
+                .or_else(|| self.tabs.first());
+            if let Some(tab) = replacement {
+                self.active = tab.id;
+                self.workspace.clone_from(&tab.workspace);
+            }
+        }
+        self.validate_split();
+    }
+
     fn select_neighbor(&mut self, index: usize) {
         let right = self.tabs[index..].iter();
         let left = self.tabs[..index].iter().rev();
@@ -363,9 +392,7 @@ impl Session {
         let Some((window_index, tab_index)) = self.tab_location(id) else {
             return;
         };
-        // A temporary checkout child has no restorable destination until
-        // its first web navigation. Never let it displace a real Undo entry.
-        if self.windows[window_index].tabs[tab_index].url == "about:blank" {
+        if !self.windows[window_index].tabs[tab_index].has_restorable_destination() {
             if self.windows[window_index].tabs.len() == 1 {
                 self.windows.remove(window_index);
                 shrink_sparse(&mut self.windows);
@@ -434,6 +461,10 @@ impl Session {
     }
 
     fn push_closed_window(&mut self, mut window: Window) {
+        window.discard_unrestorable_tabs();
+        if window.tabs.is_empty() {
+            return;
+        }
         window.closed_order = Some(self.next_closed_order());
         window.tabs.iter_mut().for_each(redact_archived_tab);
         if CLOSED_BUDGET.fits(ArchiveSize::window(&window)) {
@@ -592,8 +623,13 @@ impl Session {
     }
 
     pub fn reopen(&mut self, wid: u64) -> Option<u64> {
+        self.reopen_tab_at(wid, self.closed.len().checked_sub(1)?)
+    }
+
+    pub fn reopen_tab_at(&mut self, wid: u64, index: usize) -> Option<u64> {
         self.window(wid)?;
-        let mut tab = self.closed.pop()?;
+        self.closed.get(index)?;
+        let mut tab = self.closed.remove(index);
         self.closed_windows
             .retain(|window| sole_tab_id(window) != Some(tab.id));
         shrink_sparse(&mut self.closed);
@@ -618,42 +654,51 @@ impl Session {
         let tab_order = self.closed.last().and_then(|tab| tab.closed_order);
         if let Some(window) = self.closed_windows.last() {
             if self.closed.is_empty() || window.closed_order > tab_order {
-                let index = self.closed_windows.len() - 1;
-                let group = window.closed_group;
-                let mut window = self.take_closed_window(index);
-                if let Some(location) = group {
-                    let target = if self.window(location.window).is_some() {
-                        location.window
-                    } else {
-                        wid
-                    };
-                    if let Some(target) = self.window_mut(target) {
-                        let active = window.active;
-                        let collapsed = window.groups.first().is_some_and(|group| group.collapsed);
-                        let pinned = target.tabs.partition_point(|tab| tab.pinned);
-                        let incoming = window.tabs.partition_point(|tab| tab.pinned);
-                        let regular =
-                            pinned + location.unpinned_position.min(target.tabs.len() - pinned);
-                        target
-                            .tabs
-                            .splice(regular..regular, window.tabs.drain(incoming..));
-                        let pinned_position = location.pinned_position.min(pinned);
-                        target
-                            .tabs
-                            .splice(pinned_position..pinned_position, window.tabs);
-                        target.groups.append(&mut window.groups);
-                        if !collapsed {
-                            target.select_tab(active);
-                        }
-                        return Some(active);
-                    }
-                }
-                let active = window.active;
-                self.windows.push(window);
+                let (_, active) = self.restore_closed_window(wid, self.closed_windows.len() - 1);
                 return Some(active);
             }
         }
         self.reopen(wid)
+    }
+
+    /// Restore a selected archived window or group and return its destination window.
+    pub fn reopen_window_at(&mut self, wid: u64, index: usize) -> Option<u64> {
+        self.closed_windows.get(index)?;
+        Some(self.restore_closed_window(wid, index).0)
+    }
+
+    fn restore_closed_window(&mut self, wid: u64, index: usize) -> (u64, u64) {
+        let location = self.closed_windows[index].closed_group;
+        let mut window = self.take_closed_window(index);
+        let active = window.active;
+        if let Some(location) = location {
+            let target = if self.window(location.window).is_some() {
+                location.window
+            } else {
+                wid
+            };
+            if let Some(target) = self.window_mut(target) {
+                let collapsed = window.groups.first().is_some_and(|group| group.collapsed);
+                let pinned = target.tabs.partition_point(|tab| tab.pinned);
+                let incoming = window.tabs.partition_point(|tab| tab.pinned);
+                let regular = pinned + location.unpinned_position.min(target.tabs.len() - pinned);
+                target
+                    .tabs
+                    .splice(regular..regular, window.tabs.drain(incoming..));
+                let pinned_position = location.pinned_position.min(pinned);
+                target
+                    .tabs
+                    .splice(pinned_position..pinned_position, window.tabs);
+                target.groups.append(&mut window.groups);
+                if !collapsed {
+                    target.select_tab(active);
+                }
+                return (target.id, active);
+            }
+        }
+        let id = window.id;
+        self.windows.push(window);
+        (id, active)
     }
 
     pub fn reopen_window(&mut self) -> Option<u64> {
@@ -707,10 +752,14 @@ impl Session {
         window.tabs.retain_mut(|tab| {
             let close = index >= start && tab.id != id && !tab.pinned && tab.workspace == workspace;
             index += 1;
-            if close {
-                if window.active == tab.id {
-                    selection = Some(kept);
-                }
+            if !close {
+                kept += 1;
+                return true;
+            }
+            if window.active == tab.id {
+                selection = Some(kept);
+            }
+            if tab.has_restorable_destination() {
                 // The first closed neighbor is the next to reopen. Bound the
                 // new suffix eagerly when no window entries interleave with it.
                 redact_archived_tab(tab);
@@ -722,10 +771,8 @@ impl Session {
                     }
                     self.closed.push(std::mem::take(tab));
                 }
-            } else {
-                kept += 1;
             }
-            !close
+            false
         });
         if let Some(index) = selection {
             window.select_neighbor(index);
@@ -1753,16 +1800,56 @@ mod tests {
 
     #[test]
     fn transient_popup_does_not_replace_the_last_closed_tab() {
-        let mut session = Session::default();
-        let window = session.new_window("https://shop.test/checkout".into());
-        let opener = session.window(window).unwrap().active;
-        let previous = session.new_tab(window, "https://other.test".into(), true);
-        session.close_tab(previous);
-        let popup = session.new_tab(window, "about:blank".into(), true);
-        session.close_tab(popup);
-        assert_eq!(session.window(window).unwrap().active, opener);
+        let mut original = Session::default();
+        let window = original.new_window("https://shop.test/checkout".into());
+        let opener = original.window(window).unwrap().active;
+        let previous = original.new_tab(window, "https://other.test".into(), true);
+        original.close_tab(previous);
+        let popup = original.new_tab(window, "about:blank".into(), true);
+        for (close, id) in [
+            (Session::close_tab as fn(&mut Session, u64), popup),
+            (Session::close_right, opener),
+            (Session::close_others, opener),
+        ] {
+            let mut session = original.clone();
+            close(&mut session, id);
+            assert_eq!(tab_ids(session.window(window).unwrap()), [opener]);
+            assert_eq!(session.window(window).unwrap().active, opener);
+            assert_eq!(session.reopen_recent(window), Some(previous));
+            assert_eq!(session.reopen_recent(window), None);
+        }
+
+        let mut session = original;
+        let group = session.create_group(popup, "Checkout".into(), "".into());
+        session.close_group(window, group.unwrap());
         assert_eq!(session.reopen_recent(window), Some(previous));
         assert_eq!(session.reopen_recent(window), None);
+    }
+
+    #[test]
+    fn transient_popup_is_omitted_from_window_close_and_recovery() {
+        let mut original = Session::default();
+        let window = original.new_window("https://shop.test/checkout".into());
+        let opener = original.window(window).unwrap().active;
+        original.new_tab(window, "about:blank".into(), true);
+        let detached = original.new_window("about:blank".into());
+
+        let mut session = original.clone();
+        session.close_window(window);
+        session.close_window(detached);
+        assert_eq!(session.reopen_window(), Some(window));
+        assert_eq!(session.reopen_window(), None);
+        let restored = session.window(window).unwrap();
+        assert_eq!(tab_ids(restored), [opener]);
+        assert_eq!(restored.active, opener);
+
+        let mut recovered = original;
+        assert_eq!(recovered.archive_open_windows(), 1);
+        assert_eq!(recovered.reopen_window(), Some(window));
+        assert_eq!(recovered.reopen_window(), None);
+        let restored = recovered.window(window).unwrap();
+        assert_eq!(tab_ids(restored), [opener]);
+        assert_eq!(restored.active, opener);
     }
 
     #[test]
@@ -1828,6 +1915,34 @@ mod tests {
         assert_eq!(session.reopen_recent(origin), Some(tab));
         assert_eq!(session.reopen_recent(origin), None);
         assert_eq!(session.reopen_window(), None);
+    }
+
+    #[test]
+    fn reopening_selected_archive_entries_retains_the_order_of_remaining_items() {
+        let mut session = Session::default();
+        let origin = session.new_window("https://origin.test/".into());
+        let caller = session.new_window("https://caller.test/".into());
+        let oldest = session.new_tab(origin, "https://oldest.test/".into(), false);
+        session.close_tab(oldest);
+        let grouped = session.new_tab(origin, "https://grouped.test/".into(), true);
+        let group = session
+            .create_group(grouped, "Sources".into(), "#395BD9".into())
+            .unwrap();
+        session.close_group(origin, group);
+        let detached = session.new_window("https://detached.test/".into());
+        let final_tab = session.window(detached).unwrap().active;
+        session.close_tab(final_tab);
+        let latest = session.new_tab(origin, "https://latest.test/".into(), false);
+        session.close_tab(latest);
+
+        assert_eq!(session.reopen_tab_at(caller, 0), Some(oldest));
+        assert_eq!(session.window_for_tab(oldest), Some(caller));
+        assert_eq!(session.reopen_window_at(caller, 0), Some(origin));
+        assert_eq!(session.tab(grouped).unwrap().group, Some(group));
+        assert_eq!(session.reopen_window_at(caller, 0), Some(detached));
+        assert_eq!(session.window_for_tab(final_tab), Some(detached));
+        assert_eq!(session.reopen_recent(caller), Some(latest));
+        assert_eq!(session.reopen_recent(caller), None);
     }
 
     #[test]

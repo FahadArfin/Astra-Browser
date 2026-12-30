@@ -1,24 +1,25 @@
 //! Native WebView2 PDF export to a destination explicitly selected by the user.
 
-use std::cell::Cell;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2, ICoreWebView2PrintSettings, ICoreWebView2_7,
 };
-use webview2_com::{NavigationStartingEventHandler, PrintToPdfCompletedHandler};
+use webview2_com::PrintToPdfCompletedHandler;
 use windows::core::{Interface, PCWSTR};
 use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+use crate::DocumentStamp;
 
 const DESTINATION_EXISTS: &str = "A file with that name already exists. Choose a new PDF filename.";
 
 pub fn print_to_pdf(
     core: &ICoreWebView2,
+    document: DocumentStamp,
     choose_destination: impl FnOnce() -> Option<PathBuf>,
     complete: impl FnOnce(Result<(), String>) + 'static,
 ) -> Result<(), String> {
@@ -27,23 +28,10 @@ pub fn print_to_pdf(
         .map_err(|_| "Print to PDF is unavailable in this WebView2 Runtime.".to_owned())?;
 
     // The native file picker pumps messages while it waits for the user.
-    let changed = Rc::new(Cell::new(false));
-    let changed_on_navigation = Rc::clone(&changed);
-    let navigation = NavigationStartingEventHandler::create(Box::new(move |_, _| {
-        changed_on_navigation.set(true);
-        Ok(())
-    }));
-    let mut token = 0;
-    unsafe { core.add_NavigationStarting(&navigation, &mut token) }.map_err(|err| {
-        format!(
-            "Could not prepare the page for PDF printing. ({})",
-            err.code()
-        )
-    })?;
-    let path = choose_destination();
-    let _ = unsafe { core.remove_NavigationStarting(token) };
-    let Some(path) = path else { return Ok(()) };
-    if changed.get() {
+    let Some(path) = choose_destination() else {
+        return Ok(());
+    };
+    if !document.is_current() {
         return Err(
             "The page navigated while choosing a destination. Open Print to PDF again.".into(),
         );
@@ -77,6 +65,9 @@ pub fn print_to_pdf(
                 err.code()
             )),
             Ok(()) if !success => Err("WebView2 could not print this page to PDF.".into()),
+            Ok(()) if !document.is_current() => {
+                Err("The page changed while printing. Open Print to PDF again.".into())
+            }
             Ok(()) => staged.publish(&path),
         };
         drop(staged);

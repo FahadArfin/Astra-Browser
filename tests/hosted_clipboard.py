@@ -27,6 +27,7 @@ EXPECTED_RUNNER = {
 }
 WINDOWS_RUNNERS = {
     "clipboard": (("win22",), "20348", "2022"),
+    "rich-clipboard": (("win22",), "20348", "2022"),
     # The hosted windows-2025 label can resolve to either image.
     "ime": (("win25", "win25-vs2026"), "26100", "2025"),
 }

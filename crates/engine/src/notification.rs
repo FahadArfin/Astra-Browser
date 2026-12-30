@@ -5,7 +5,7 @@ mod permission;
 pub(super) use permission::install_permission_prompt;
 pub use permission::PermissionRequest;
 
-use crate::{Event, SendEvent};
+use crate::{DocumentStamp, Event, Navigation, SendEvent};
 use model::navigation;
 use std::{
     cell::Cell,
@@ -71,6 +71,7 @@ pub struct Notice {
     pub origin: String,
     pub title: String,
     pub body: String,
+    document: DocumentStamp,
     notification: ICoreWebView2Notification,
     dismiss: Rc<Dismiss>,
     token: Cell<Option<i64>>,
@@ -79,20 +80,30 @@ pub struct Notice {
 }
 
 impl Notice {
+    pub fn is_current(&self) -> bool {
+        self.document.is_current() && !self.dismiss.requested.get()
+    }
+
+    /// Register before deferring the notice so a script can withdraw it unseen.
+    pub fn on_close(&self, close: impl FnOnce() + 'static) {
+        if self.dismiss.requested.get() {
+            close();
+        } else {
+            self.dismiss.callback.set(Some(Box::new(close)));
+        }
+    }
+
     /// Call after displaying the host UI. If false, dismiss it immediately.
-    /// The callback should enqueue a dismissal on the UI thread.
-    pub fn shown(&self, close: impl FnOnce() + 'static) -> bool {
-        if self.token.get().is_none() || self.dismiss.requested.get() || self.reported.replace(true)
-        {
+    pub fn shown(&self) -> bool {
+        if self.token.get().is_none() || !self.is_current() || self.reported.replace(true) {
             return false;
         }
-        self.dismiss.callback.set(Some(Box::new(close)));
         if unsafe { self.notification.ReportShown() }.is_err() {
             self.reported.set(false);
             self.finish(false);
             return false;
         }
-        !self.dismiss.requested.get()
+        self.is_current()
     }
 
     /// When a notice was suppressed or canceled before display, WebView2
@@ -176,14 +187,22 @@ fn read(get: impl FnOnce(*mut PWSTR) -> Result<()>) -> Option<String> {
 }
 
 /// Register once per view. Its controller releases this listener on Close.
-/// Only the per-view limiter and the shell event sink are retained.
-pub fn install(core: &ICoreWebView2, id: u64, send: SendEvent) -> Result<()> {
+/// The listener retains the per-view limiter, navigation state and event sink.
+pub(super) fn install(
+    core: &ICoreWebView2,
+    id: u64,
+    navigation: Rc<Navigation>,
+    send: SendEvent,
+) -> Result<()> {
     let view = core.cast::<ICoreWebView2_24>()?;
     let limit = Rc::new(Limit::default());
     let handler = NotificationReceivedEventHandler::create(Box::new(move |_, args| {
         let args = args.ok_or(E_POINTER)?;
         // Suppress the default surface even for rejected or throttled notices.
         unsafe { args.SetHandled(true)? };
+        let Some(document) = navigation.stamp(true) else {
+            return Ok(());
+        };
         let Some(slot) = limit.reserve(Instant::now()) else {
             return Ok(());
         };
@@ -221,6 +240,7 @@ pub fn install(core: &ICoreWebView2, id: u64, send: SendEvent) -> Result<()> {
                 origin,
                 title,
                 body,
+                document,
                 notification,
                 dismiss,
                 token: Cell::new(Some(token)),

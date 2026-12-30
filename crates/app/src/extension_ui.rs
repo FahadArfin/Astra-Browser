@@ -1,4 +1,6 @@
+mod archive;
 mod frankerfacez_chat;
+pub(crate) mod pins;
 mod window;
 
 pub(crate) use frankerfacez_chat::Chat as FrankerFaceZChat;
@@ -642,6 +644,7 @@ pub(crate) enum EntryPoint {
     Reading,
     Manager,
     ActionPicker(ActionScope),
+    Pinned([u8; 32]),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -669,16 +672,7 @@ pub(crate) fn show(
         return;
     }
 
-    PAGE_REGISTRY.with(|registry| {
-        registry.borrow_mut().get_or_insert_with(|| {
-            settings
-                .extension_pages
-                .iter()
-                .filter(|(id, _)| valid_id(id))
-                .map(|(id, stored)| (id.clone(), Pages::restore(stored)))
-                .collect()
-        });
-    });
+    initialize_registry(settings);
     let manager = Rc::new(Manager {
         hwnd,
         toolbar_window: if let EntryPoint::Toolbar(wid) = entry {
@@ -695,6 +689,7 @@ pub(crate) fn show(
         post: post.clone(),
         open_url,
         shortcut_settings: shortcut_snapshot(settings),
+        extension_pins: settings.extension_pins.clone(),
     });
     post(Box::new(move || {
         if unsafe { IsWindow(hwnd) } != 0 {
@@ -704,9 +699,23 @@ pub(crate) fn show(
                 }
                 EntryPoint::Manager | EntryPoint::Toolbar(_) => manager.refresh(),
                 EntryPoint::ActionPicker(scope) => manager.refresh_actions(scope),
+                EntryPoint::Pinned(id) => manager.open_pin(id),
             }
         }
     }));
+}
+
+fn initialize_registry(settings: &model::Settings) {
+    PAGE_REGISTRY.with(|registry| {
+        registry.borrow_mut().get_or_insert_with(|| {
+            settings
+                .extension_pages
+                .iter()
+                .filter(|(id, _)| valid_id(id))
+                .map(|(id, stored)| (id.clone(), Pages::restore(stored)))
+                .collect()
+        });
+    });
 }
 
 fn shortcut_snapshot(settings: &model::Settings) -> model::Settings {
@@ -772,6 +781,7 @@ enum RefreshTarget {
 #[derive(Clone, Copy)]
 enum ManagerAction {
     Manage(usize),
+    InstallZip,
     Install,
     Review,
     Inventory,
@@ -785,7 +795,7 @@ impl ManagerAction {
     fn icon(self) -> ChoiceIcon {
         match self {
             Self::Manage(_) | Self::Components => ChoiceIcon::Extension,
-            Self::Install => ChoiceIcon::Add,
+            Self::Install | Self::InstallZip => ChoiceIcon::Add,
             Self::Review => ChoiceIcon::Folder,
             Self::Inventory => ChoiceIcon::Page,
             Self::Bitwarden => ChoiceIcon::Lock,
@@ -798,6 +808,7 @@ impl ManagerAction {
 #[derive(Clone, Copy)]
 enum ExtensionAction {
     OpenPage(PageKind),
+    SetPin(bool),
     ControlCenter,
     CopyChatEmote,
     Details,
@@ -842,22 +853,35 @@ pub(crate) fn toolbar(
             }
             Some(i) if i == installed.len() + 1 => crate::queue(crate::Msg::ExtensionSettings(wid)),
             Some(_) => {
-                let choices = [
+                let mut choices = vec![
                     "uBlock Origin Lite  ·  Chromium ZIP".into(),
                     "Dark Reader  ·  Chrome MV3 ZIP".into(),
                     if manager.is_some() {
-                        "Install or update from folder…"
+                        "Install from ZIP…"
                     } else {
                         "Enable extensions in Settings"
                     }
                     .into(),
+                ];
+                let mut icons = vec![
+                    ChoiceIcon::Extension,
+                    ChoiceIcon::Extension,
+                    ChoiceIcon::Add,
+                ];
+                if manager.is_some() {
+                    choices.push("Install or update from folder…".into());
+                    icons.push(ChoiceIcon::Folder);
+                }
+                let reading_choice = choices.len();
+                choices.extend([
                     "Astra Reading Time  ·  Included".into(),
                     "Back to extensions".into(),
-                ];
+                ]);
+                icons.extend([ChoiceIcon::Extension, ChoiceIcon::Back]);
                 match crate::frame::with_action_flyout(hwnd, Action::Extensions, || {
                     dialog::choose_with_icons(hwnd, "Get extensions",
-                        "Open a publisher’s release page. Extract the ZIP, then select the folder containing manifest.json.",
-                        &choices, None, &[ChoiceIcon::Extension, ChoiceIcon::Extension, ChoiceIcon::Folder, ChoiceIcon::Extension, ChoiceIcon::Back])
+                        "Download a trusted publisher’s extension ZIP, then choose Install from ZIP to review its permissions.",
+                        &choices, None, &icons)
                 }) {
                     Some(0) => {
                         open_url("https://github.com/uBlockOrigin/uBOL-home/releases/latest")
@@ -865,18 +889,23 @@ pub(crate) fn toolbar(
                     Some(1) => open_url("https://github.com/darkreader/darkreader/releases/latest"),
                     Some(2) => {
                         if let Some(m) = manager {
-                            if !m.install() {
+                            if !m.install_zip() {
                                 continue;
                             }
                         } else {
                             crate::queue(crate::Msg::ExtensionSettings(wid));
                         }
                     }
-                    Some(3) => {
+                    Some(index) if index == reading_choice => {
                         if let Some(m) = manager {
                             m.reading();
                         } else {
                             crate::queue(crate::Msg::ExtensionSettings(wid));
+                        }
+                    }
+                    Some(3) if manager.is_some() => {
+                        if !manager.is_some_and(|m| m.install()) {
+                            continue;
                         }
                     }
                     Some(_) => continue,
@@ -901,6 +930,7 @@ pub(crate) struct Manager {
     post: Post,
     open_url: OpenUrl,
     shortcut_settings: model::Settings,
+    extension_pins: Vec<String>,
 }
 
 impl Drop for Manager {
@@ -910,6 +940,35 @@ impl Drop for Manager {
 }
 
 impl Manager {
+    fn open_pin(self: Rc<Self>, id: [u8; 32]) {
+        extensions::list(
+            &self.core,
+            self.defer(move |manager, result: Result<Vec<Item>, String>| {
+                let opened = result.and_then(|items| {
+                    pins::report_inventory(&items);
+                    let item = items.iter().find(|item| item.id.as_bytes() == id);
+                    let (item, pages) = item
+                        .and_then(|item| Some((item, reviewed_pages(item)?)))
+                        .filter(|(_, pages)| pages.has(PageKind::Popup))
+                        .ok_or_else(|| {
+                            "This extension has no available reviewed action page.".to_owned()
+                        })?;
+                    window::open(
+                        manager.hwnd,
+                        &manager.core,
+                        item,
+                        &pages,
+                        PageKind::Popup,
+                        Rc::clone(&manager.post),
+                    )
+                });
+                if let Err(error) = opened {
+                    dialog::info(manager.hwnd, "Extension action unavailable", &error);
+                }
+            }),
+        );
+    }
+
     fn refresh_actions(self: Rc<Self>, scope: ActionScope) {
         extensions::list(
             &self.core,
@@ -1012,6 +1071,7 @@ impl Manager {
                 return;
             }
         };
+        pins::report_inventory(&items);
         if let Some(RefreshTarget::Installed(id)) = &target {
             if let Some(item) = items.iter().find(|item| item.id == *id) {
                 if self.manage(item) {
@@ -1059,6 +1119,7 @@ impl Manager {
             choices.push(label);
             actions.push(action);
         };
+        push("Install from ZIP…".into(), ManagerAction::InstallZip);
         push(
             "Install or update from folder…".into(),
             ManagerAction::Install,
@@ -1134,6 +1195,7 @@ impl Manager {
             initial_selection = Some(choice);
             let pending = match action {
                 ManagerAction::Manage(index) => self.manage(&installed[index]),
+                ManagerAction::InstallZip => self.install_zip(),
                 ManagerAction::Install => self.install(),
                 ManagerAction::Review => {
                     review_folder(self.hwnd, None, &self.shortcut_settings);
@@ -1183,12 +1245,27 @@ impl Manager {
         }
         dialog::report(self.hwnd, "WebView2 extension support", &format!(
             "WebView2 {}\nThis profile reported {enabled} enabled and {disabled} disabled add-ons. Built-in components are listed separately.\n\n\
-             Select a trusted publisher’s unpacked Manifest V3 folder containing manifest.json. Keep the folder available. To update, review and install the new build manually. The same ID replaces the existing installation.\n\n\
-             Chrome Web Store and Edge Add-ons installs, CRX files, automatic updates and a browser extension toolbar are unavailable here.\n\n\
-             Choose an enabled extension to open its registered settings or action page in a separate window. Review and reinstall its unpacked folder to register supported pages if they are missing. Actions that require a browser toolbar or an active tab may be unavailable.\n\n\
+             Select a trusted publisher’s Manifest V3 ZIP or an unpacked folder containing manifest.json. Astra keeps the unpacked copy of a ZIP in this profile. Keep manually selected folders available. To update, review and install the new build manually. The same ID replaces the existing installation.\n\n\
+             Chrome Web Store and Edge Add-ons installs, CRX files and automatic updates are unavailable here.\n\n\
+             Choose an enabled extension to open its registered settings or action page in a separate window. Use Pin to toolbar for quick access to its reviewed action page. Review and reinstall its unpacked folder to register supported pages if they are missing. Some extension features still need different browser APIs or active-tab access.\n\n\
              The profile reports which extensions are enabled. Folder review shows declared permissions. Current grants, site behavior, native messaging and individual API support are unavailable in this status report.",
             display(&version)
         ));
+    }
+
+    fn install_zip(self: &Rc<Self>) -> bool {
+        let Some(source) = dialog::open_extension_zip(self.hwnd) else {
+            return false;
+        };
+        let package = match archive::unpack(&source, &self.profile_dir) {
+            Ok(package) => package,
+            Err(error) => {
+                dialog::info(self.hwnd, "Could not open the extension ZIP", &error);
+                return false;
+            }
+        };
+        let folder = package.folder().to_owned();
+        self.install_package(&folder, Some((source.as_path(), package)))
     }
 
     fn install(self: &Rc<Self>) -> bool {
@@ -1208,25 +1285,48 @@ impl Manager {
     }
 
     fn install_folder(self: &Rc<Self>, folder: std::path::PathBuf) -> bool {
-        let Some(summary) = review(self.hwnd, &folder, None, &self.shortcut_settings) else {
+        self.install_package(&folder, None)
+    }
+
+    fn install_package(
+        self: &Rc<Self>,
+        folder: &Path,
+        archive: Option<(&Path, archive::Package)>,
+    ) -> bool {
+        let Some(summary) = review(self.hwnd, folder, None, &self.shortcut_settings) else {
             return false;
         };
+        let source = archive.as_ref().map_or_else(String::new, |(source, _)| {
+            format!(
+                "ZIP archive\n{}\nAstra keeps the unpacked copy in this profile.\n\n",
+                display(&source.to_string_lossy())
+            )
+        });
         let prompt = format!(
             "Installation enables this extension immediately and replaces any copy with the same ID. \
              Changes to the folder can cause WebView2 to remove it.\n\n\
-             Folder\n{}\n\n{summary}",
+             {source}Folder\n{}\n\n{summary}",
             display(&folder.to_string_lossy()),
         );
         if !dialog::confirm(self.hwnd, "Install and enable this extension?", &prompt) {
             return false;
         }
 
+        let completed = self.defer(Self::after_install);
+        let package = archive.map(|(_, package)| package);
         extensions::add_reviewed_with_pages(
             &self.core,
-            &folder,
+            folder,
             &summary,
             Some(&self.shortcut_settings),
-            self.defer(Self::after_install),
+            move |result| {
+                if result.is_ok() {
+                    if let Some(package) = package {
+                        package.keep();
+                    }
+                }
+                completed(result);
+            },
         );
         true
     }
@@ -1290,6 +1390,14 @@ impl Manager {
                 }
             }
         }
+        if self.extension_pins.contains(&item.id) {
+            push("Unpin from toolbar", ExtensionAction::SetPin(false));
+        } else if pages
+            .as_ref()
+            .is_some_and(|pages| pages.has(PageKind::Popup))
+        {
+            push("Pin to toolbar", ExtensionAction::SetPin(true));
+        }
         if offers_frankerfacez_control_center(&item.name, item.enabled) {
             push(
                 "Open Control Center on Twitch…",
@@ -1328,6 +1436,12 @@ impl Manager {
             };
             selection = Some(choice);
             match action {
+                ExtensionAction::SetPin(pin) => {
+                    if let Ok(id) = item.id.as_bytes().try_into() {
+                        self.set_pin(id, pin);
+                        return true;
+                    }
+                }
                 ExtensionAction::Details => {
                     let pages = extension_page_status(item.enabled, pages.as_ref());
                     let report = format!(
@@ -1400,6 +1514,32 @@ impl Manager {
             }
         }
         false
+    }
+
+    fn set_pin(self: &Rc<Self>, id: [u8; 32], pin: bool) {
+        if !pin {
+            crate::queue(crate::Msg::ExtensionPin(id, None));
+            return;
+        }
+        extensions::list(
+            &self.core,
+            self.defer(move |manager, result: Result<Vec<Item>, String>| {
+                let pin = result.and_then(|items| {
+                    items
+                        .iter()
+                        .find(|item| item.id.as_bytes() == id)
+                        .and_then(pins::reviewed_pin)
+                        .ok_or_else(|| {
+                            "This extension no longer has an available reviewed action page."
+                                .to_owned()
+                        })
+                });
+                match pin {
+                    Ok(pin) => crate::queue(crate::Msg::ExtensionPin(pin.id, Some(pin.name))),
+                    Err(error) => dialog::info(manager.hwnd, "Could not pin extension", &error),
+                }
+            }),
+        );
     }
 
     fn open_frankerfacez_control_center(self: &Rc<Self>, id: &str) -> bool {

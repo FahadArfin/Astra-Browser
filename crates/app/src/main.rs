@@ -208,6 +208,7 @@ impl Args {
 
 enum Msg {
     Engine(u64, Event),
+    SystemResumed(Instant),
     Resize(u64),
     RefreshAppearance(u64),
     Close(u64),
@@ -220,6 +221,8 @@ enum Msg {
     MediaKey(u64, media::Command),
     MediaKeyReady(media_keys::Request),
     ExtensionPages(String, Option<engine::extensions::Pages>),
+    ExtensionPin([u8; 32], Option<String>),
+    ExtensionPinInventory(Vec<model::ToolbarExtension>),
     TransportSnapshot(usize, Option<engine::transport::Snapshot>),
     TransportButton(u64, usize, media::Command),
     MediaControlsReady(actions::MediaControlsReady),
@@ -257,6 +260,7 @@ enum Msg {
     Go(u64, String),
     CopyCleanAddress(u64, String),
     DroppedLink(u64, String),
+    BookmarkDroppedLink(u64, String),
     LinkMenu(
         u64,
         u64,
@@ -266,14 +270,22 @@ enum Msg {
     AutoFloat(auto_float::Check, bool),
     UnloadChecked(Box<unload::Check>, bool, Option<i32>),
     NoticeDismiss(u64),
+    NoticePermissionChecked(u64, bool),
     NoticeDone(u64, bool),
     ProbeReady(u64, u64),
     Probe(u64, u64, Option<media::Snapshot>, bool),
     Slept(u64, u64, bool),
     Exec(Box<dyn FnOnce()>),
     ScreenShare(String, bool),
+    SetCompatibilityMode {
+        tab: u64,
+        origin: String,
+        enabled: bool,
+        document: engine::DocumentStamp,
+    },
     Cleared(u64, bool),
     SavedPasswordsCleared(u64, bool),
+    SavedAutofillCleared(u64, bool),
     Welcome(u64),
     ResetKeys,
     Checked(u64, u64, bool, Option<i32>),
@@ -388,6 +400,7 @@ struct Live {
 }
 struct App {
     transport: Option<transport::Session>,
+    last_system_resume: Option<Instant>,
     live: HashMap<u64, Live>,
     creating: browser::Creations,
     signins: HashMap<u64, browser::PendingSignIn>,
@@ -396,6 +409,7 @@ struct App {
     env: Option<Environment>,
     profile_tool: Option<profile_tools::Request>,
     password_saving_revoked: bool,
+    general_autofill_revoked: bool,
     initializing: bool,
     engine_failed: bool,
     extensions: bool,
@@ -431,6 +445,7 @@ struct App {
     auto_float: auto_float::AutoFloat,
     media_key_target: Option<media_keys::Target>,
     banner: Option<notices::Banner>,
+    pending_notices: VecDeque<notices::Pending>,
     last_notice: Option<Instant>,
 }
 
@@ -453,6 +468,7 @@ impl App {
             (Some(s), d, c)
         };
         navigation::sanitize(&mut state);
+        extension_ui::pins::sanitize(&mut state.settings);
         let first = state.settings.first_run && fresh;
         if a.no_restore || !state.settings.restore {
             state.session = Default::default();
@@ -509,6 +525,7 @@ impl App {
         };
         let extensions = state.settings.extensions && !a.private;
         let mut app = Self {
+            last_system_resume: None,
             live: HashMap::new(),
             creating: Default::default(),
             signins: Default::default(),
@@ -517,6 +534,7 @@ impl App {
             env: None,
             profile_tool: None,
             password_saving_revoked: false,
+            general_autofill_revoked: false,
             initializing: false,
             engine_failed: false,
             extensions,
@@ -553,6 +571,7 @@ impl App {
             transport: None,
             media_key_target: None,
             banner: None,
+            pending_notices: VecDeque::new(),
             last_notice: None,
         };
         // Honor Windows pressure even before the first periodic sweep.
@@ -602,6 +621,9 @@ impl App {
             app.open_settings(wid, settings::StartAt::Appearance)?;
         } else {
             app.sync()?;
+        }
+        if app.extensions && !app.state.settings.extension_pins.is_empty() {
+            let _ = app.request_profile_tool(wid, profile_tools::Tool::CheckExtensionPins);
         }
         if let Some(source) = a.native {
             app.open_native(wid, source, None)?;
@@ -844,10 +866,13 @@ impl App {
                     self.hide_capture();
                 }
             } else if m.message == WM_TIMER && m.hwnd.is_null() && m.wParam == timer {
+                self.pump_notices();
                 self.poll_native();
                 self.auto_native(true);
                 self.poll_transport();
+                self.poll_network_recovery();
                 self.expire_auto_float()?;
+                self.navigation_history.retire_stale_watch();
                 self.poll_dislike_lookup();
                 self.poll_gpu_report();
                 if self.capture_pending.as_ref().is_some_and(|c| {

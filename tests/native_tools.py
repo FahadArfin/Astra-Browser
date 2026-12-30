@@ -170,8 +170,8 @@ PASSKEY_STATES = {
     ),
 }
 PASSKEY_AUTOFILL = {
-    True: "Available on compatible sign-in forms. If a saved suggestion fails, cancel and try the site’s passkey button or another sign-in method.",
-    False: "Unavailable on this page. You can still try the website's passkey sign-in option.",
+    True: "Available on compatible sign-in forms.",
+    False: "The browser reports that passkey suggestions are unavailable in this context.",
 }
 
 
@@ -194,7 +194,10 @@ def windows_authenticator_capability():
         return "Windows could not check built-in authenticator availability."
     if present.value:
         return "Windows reports an available built-in authenticator."
-    return "Windows reports no available built-in authenticator."
+    return (
+        "Windows reports no available built-in authenticator. To check Windows Hello setup, "
+        "go to Windows Settings → Accounts → Sign-in options."
+    )
 
 
 def windows_build():
@@ -372,8 +375,8 @@ class NativeToolsRun(FeatureRun):
         message = self.text(detail)
         evidence["passkeys_dialog"] = message
         normalized = "\n".join(message.splitlines())
-        if not normalized.startswith(f"{origin}\n\n"):
-            raise SmokeFailure("The passkey dialog did not identify the fixture origin")
+        if not normalized.startswith(f"{origin}\nWebView2 runtime · "):
+            raise SmokeFailure("The passkey dialog did not identify the fixture origin and runtime")
         if f"\n\nBrowser capability\n{expected}\n\n" not in normalized:
             raise SmokeFailure(
                 "The browser capability disagreed with the genuine WebAuthn result"
@@ -381,14 +384,17 @@ class NativeToolsRun(FeatureRun):
         if f"\n\nWindows capability\n{windows}\n\n" not in normalized:
             raise SmokeFailure("The Windows capability disagreed with the system API")
         autofill = PASSKEY_AUTOFILL.get(fixture.get("passkey_autofill"))
-        if autofill:
-            if f"\n\nPasskey autofill\n{autofill}\n\n" not in normalized:
-                raise SmokeFailure("Passkey autofill disagreed with the genuine WebAuthn result")
-        elif "\n\nPasskey autofill\n" in normalized:
-            raise SmokeFailure("The dialog reported passkey autofill without an available result")
+        if autofill is None:
+            if expected in (INSECURE_CAPABILITY, PASSKEY_STATES[3]):
+                autofill = "This page cannot use passkey suggestions through WebAuthn."
+            else:
+                autofill = "The browser could not confirm support for passkey suggestions."
+        if f"\n\nPasskey autofill\n{autofill}\n\n" not in normalized:
+            raise SmokeFailure("Passkey autofill disagreed with the genuine WebAuthn result")
         website_guidance = (
             "\n\nWebsite sign-in\n"
-            "Check the website's sign-in options to see whether it accepts passkeys. "
+            "If a saved passkey suggestion fails, cancel the prompt and try the site's passkey "
+            "button or another sign-in option. "
             "This check does not look for saved passkeys."
         )
         if website_guidance not in normalized:

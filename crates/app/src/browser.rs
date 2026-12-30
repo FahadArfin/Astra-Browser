@@ -1,5 +1,5 @@
 use super::*;
-use windows::core::{Interface, HSTRING};
+use windows::core::Interface;
 use windows::Win32::Foundation::{HWND as Parent, RECT as Bounds};
 
 pub(super) struct PendingSignIn {
@@ -231,6 +231,37 @@ fn page_events(token: u64, id: u64) -> engine::SendEvent {
 }
 
 impl App {
+    pub(super) fn poll_network_recovery(&self) {
+        use windows::Networking::Connectivity::{NetworkConnectivityLevel, NetworkInformation};
+
+        if self.closing.is_some() {
+            return;
+        }
+        let now = Instant::now();
+        let resumed = self.last_system_resume;
+        let Some(live) = self.live.iter().find_map(|(&id, live)| {
+            if !live.shown || live.sign_in.is_some() {
+                return None;
+            }
+            let tab = self.state.session.tab(id)?;
+            if !tab.failed || tab.loading || !live.view.network_retry_ready(now, resumed) {
+                return None;
+            }
+            let frame = self.frames.get(&self.state.session.window_for_tab(id)?)?;
+            (unsafe { IsIconic(frame.hwnd) == 0 && GetFocus() != frame.edit }).then_some(live)
+        }) else {
+            return;
+        };
+        // Windows owns the connectivity probe. No third-party request is
+        // needed, and this query only runs while a visible error can recover.
+        if NetworkInformation::GetInternetConnectionProfile()
+            .and_then(|profile| profile.GetNetworkConnectivityLevel())
+            .is_ok_and(|level| level == NetworkConnectivityLevel::InternetAccess)
+        {
+            live.view.retry_network_navigation(now, resumed);
+        }
+    }
+
     // Once Chromium has requested pixels, a delayed readback can complete
     // after the renderer is hidden. Stop presenting the controller promptly,
     // then allow a short tail for its already bounded result.
@@ -608,6 +639,7 @@ impl App {
             // against the restored frame now that the failed controller is gone.
             return self.sync();
         }
+        self.navigation_history.retire_stale_watch();
         crate::segments::retire_stale_document();
         self.frames.retain(|id, _| s.window(*id).is_some());
         self.eager.retain(|id| {
@@ -758,12 +790,9 @@ impl App {
             l.view
                 .prepare_player(&url)
                 .map_err(|_| "Could not prepare the local lightweight player.")?;
-            unsafe {
-                l.view
-                    .core
-                    .Navigate(&HSTRING::from(&url))
-                    .map_err(|_| "Navigation was declined.")?;
-            }
+            l.view
+                .navigate_address(&url)
+                .map_err(|_| "Navigation was declined.")?;
             if let Some(t) = self.state.session.tab_mut(id) {
                 t.loading = true;
                 // Keep the current document's address until WebView2 reports
@@ -976,6 +1005,7 @@ impl App {
             | Fullscreen(id, _)
             | Status(id, _)
             | NavigationBlocked(id, _)
+            | ExternalAppRequested(id, _)
             | DownloadStarted(id)
             | DownloadWarning(id, _)
             | Failed(id) => Some(*id),
@@ -1016,6 +1046,9 @@ impl App {
             Ready(e) => {
                 e.set_password_saving_preference(
                     !self.password_saving_revoked && self.profile.password_saving(),
+                );
+                e.set_general_autofill_preference(
+                    !self.general_autofill_revoked && self.profile.general_autofill(),
                 );
                 self.env = Some(e);
                 self.initializing = false;
@@ -1078,6 +1111,7 @@ impl App {
                 let should_mute = t.muted || self.state.settings.muted_sites.contains(&origin);
                 let mut muted = false;
                 let signin = self.signins.remove(&id);
+                let restore_scroll = !self.profile.private && signin.is_none() && t.scroll > 0;
                 let sign_in = signin
                     .as_ref()
                     .map(|p| (p.opener, p.generation, Instant::now()));
@@ -1088,7 +1122,7 @@ impl App {
                         view.set_parent_window(Parent(hwnd))
                             .map_err(|_| "Unable to attach this page to its window.")
                     })
-                    .and_then(|_| unsafe {
+                    .and_then(|_| {
                         view.prepare_player(&t.url)
                             .map_err(|_| "Could not prepare the local lightweight player.")?;
                         // Apply restored mute before the page can start playing.
@@ -1102,8 +1136,7 @@ impl App {
                                     "Could not connect the pop-up. Retry from the original site."
                                 });
                         }
-                        view.core
-                            .Navigate(&HSTRING::from(&t.url))
+                        view.navigate_address(&t.url)
                             .map_err(|_| "Could not open this address.")
                     });
                 if let Err(message) = result {
@@ -1133,7 +1166,7 @@ impl App {
                         low: false,
                         manual_low: false,
                         probe: None,
-                        restore_scroll: t.scroll > 0,
+                        restore_scroll,
                         zoom: 1.,
                         muted,
                     },
@@ -1208,7 +1241,7 @@ impl App {
                 let l = self.live.get_mut(&id).unwrap();
                 let restore = std::mem::take(&mut l.restore_scroll) && l.navigation_count == 1;
                 if ok {
-                    if restore {
+                    if restore && l.view.document_stamp_for_source(&t.url).is_some() {
                         engine::media::restore_scroll(&l.view.core, &t.url, t.scroll);
                     }
                     if !self.profile.private {
@@ -1369,6 +1402,10 @@ impl App {
                 self.navigation_block(id, reason);
                 return Ok(());
             }
+            ExternalAppRequested(id, request) => {
+                self.confirm_external_app(id, request);
+                return Ok(());
+            }
             Status(id, text) => {
                 let Some((wi, ti)) = self.page_location(id) else {
                     return Ok(());
@@ -1385,6 +1422,10 @@ impl App {
     }
     pub(super) fn handle(&mut self, msg: Msg) -> Result<(), String> {
         match msg {
+            Msg::SystemResumed(at) => {
+                self.last_system_resume = Some(at);
+                return Ok(());
+            }
             Msg::Thumbnail(id, epoch, capture, bytes) => {
                 if !self
                     .capture_pending
@@ -1412,7 +1453,13 @@ impl App {
                 self.dismiss_notice(serial);
                 return Ok(());
             }
-            Msg::NoticeDone(serial, clicked) => return self.finish_notice(serial, clicked),
+            Msg::NoticePermissionChecked(serial, allowed) => {
+                return self.notice_permission_checked(serial, allowed);
+            }
+            Msg::NoticeDone(serial, clicked) => {
+                self.finish_notice(serial, clicked);
+                return Ok(());
+            }
             Msg::ResetKeys => {
                 self.modifiers = [false; 3];
                 self.popup.hide();
@@ -1515,6 +1562,22 @@ impl App {
                 self.dirty = true;
                 self.sync()?;
                 self.focus_view(wid);
+                return Ok(());
+            }
+            Msg::BookmarkDroppedLink(wid, url) => {
+                if self.profile.private
+                    || self.closing.is_some()
+                    || self.state.session.window(wid).is_none()
+                {
+                    return Ok(());
+                }
+                let Some(frame) = self.frames.get(&wid) else {
+                    return Ok(());
+                };
+                self.popup.hide();
+                if library::bookmark_dropped_link(frame.hwnd, &mut self.state, &url) {
+                    self.dirty = true;
+                }
                 return Ok(());
             }
             Msg::RefreshAppearance(wid) => {
@@ -1627,13 +1690,36 @@ impl App {
             Msg::MediaControlsReady(result) => return self.finish_media_controls(result),
             Msg::ExtensionPages(id, pages) => {
                 if !self.profile.private && self.extensions {
-                    let known = &mut self.state.settings.extension_pages;
+                    let settings = &mut self.state.settings;
                     if let Some(pages) = pages {
-                        known.insert(id, pages.paths());
+                        settings.extension_pages.insert(id, pages.paths());
                     } else {
-                        known.remove(&id);
+                        settings.extension_pages.remove(&id);
+                        settings.extension_pins.retain(|pin| pin != &id);
                     }
+                    let inventory = settings.toolbar_extensions.clone();
+                    let relayout = extension_ui::pins::update_visible(settings, &inventory);
                     self.dirty = true;
+                    if relayout {
+                        return self.sync();
+                    }
+                }
+                return Ok(());
+            }
+            Msg::ExtensionPin(id, name) => {
+                if !self.profile.private && self.extensions {
+                    extension_ui::pins::set(&mut self.state.settings, id, name);
+                    self.dirty = true;
+                    return self.sync();
+                }
+                return Ok(());
+            }
+            Msg::ExtensionPinInventory(inventory) => {
+                if !self.profile.private
+                    && self.extensions
+                    && extension_ui::pins::update_visible(&mut self.state.settings, &inventory)
+                {
+                    return self.sync();
                 }
                 return Ok(());
             }
@@ -2182,6 +2268,12 @@ impl App {
                     return Err("Some tabs could not apply the screen sharing policy. Close them and reopen them before continuing.".into());
                 }
             }
+            Msg::SetCompatibilityMode {
+                tab,
+                origin,
+                enabled,
+                document,
+            } => self.apply_site_compatibility(tab, &origin, enabled, &document)?,
             Msg::Cleared(wid, ok) => {
                 if !ok {
                     return Err("WebView2 could not clear all selected data.".into());
@@ -2204,6 +2296,11 @@ impl App {
             Msg::SavedPasswordsCleared(wid, ok) => {
                 if let Some(frame) = self.frames.get(&wid) {
                     site_ui::report_saved_password_cleanup(frame.hwnd, ok);
+                }
+            }
+            Msg::SavedAutofillCleared(wid, ok) => {
+                if let Some(frame) = self.frames.get(&wid) {
+                    site_ui::report_saved_autofill_cleanup(frame.hwnd, ok);
                 }
             }
         }

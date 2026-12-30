@@ -6,18 +6,36 @@ pub(super) const TIMER: usize = 0x4174;
 pub(super) const SHOW_ALL: u32 = WM_APP + 91;
 
 pub fn search_tabs(owner: HWND, labels: &[String], keys: &[String]) -> Option<usize> {
+    let icons = vec![ChoiceIcon::Page; labels.len()];
+    show(owner, labels, keys, &icons, "Search tabs", false)
+}
+
+pub fn search_recently_closed(
+    owner: HWND,
+    labels: &[String],
+    keys: &[String],
+    icons: &[ChoiceIcon],
+) -> Option<usize> {
+    show(owner, labels, keys, icons, "Search recently closed", true)
+}
+
+fn show(
+    owner: HWND,
+    labels: &[String],
+    keys: &[String],
+    icons: &[ChoiceIcon],
+    title: &str,
+    show_initial_results: bool,
+) -> Option<usize> {
     if labels.len() != keys.len() {
         return None;
     }
-    show(owner, labels, keys)
-}
-
-fn show(owner: HWND, labels: &[String], keys: &[String]) -> Option<usize> {
-    let icons = vec![ChoiceIcon::Page; labels.len()];
     let state = Picker {
         tabs: Some(Search {
             keys,
-            show_all: Cell::new(false),
+            title,
+            show_initial_results,
+            show_all: Cell::new(show_initial_results),
             height: Cell::new(0),
             flight: Cell::new(None),
         }),
@@ -25,12 +43,12 @@ fn show(owner: HWND, labels: &[String], keys: &[String]) -> Option<usize> {
         description: "",
         initial_selection: None,
         activate_on_click: true,
-        icons: &icons,
+        icons,
         search_keys: OnceCell::new(),
         hover: Cell::new(None),
         pressed: Cell::new(None),
     };
-    let template = state.template("Search tabs");
+    let template = state.template(title);
     let result = unsafe {
         let anchor = flyout::take_anchor(owner)
             .map(|a| a.bounds)
@@ -54,6 +72,8 @@ fn show(owner: HWND, labels: &[String], keys: &[String]) -> Option<usize> {
 }
 pub(super) struct Search<'a> {
     pub(super) keys: &'a [String],
+    pub(super) title: &'a str,
+    show_initial_results: bool,
     pub(super) show_all: Cell<bool>,
     height: Cell<i32>,
     flight: Cell<Option<HeightFlight>>,
@@ -90,6 +110,10 @@ unsafe extern "system" fn surface_edit(
     DefSubclassProc(hwnd, msg, wp, lp)
 }
 impl Search<'_> {
+    pub(super) fn reset_show_all(&self) {
+        self.show_all.set(self.show_initial_results);
+    }
+
     fn width(m: &Layout) -> i32 {
         m.width(320, 440, m.px(400))
     }
@@ -108,11 +132,16 @@ impl Search<'_> {
             search,
             windows_sys::Win32::UI::Controls::EM_SETCUEBANNER,
             1,
-            wide("Search tabs").as_ptr() as LPARAM,
+            wide(self.title).as_ptr() as LPARAM,
         );
         let list = item(dialog, RESULTS);
         SendMessageW(list, LB_SETITEMHEIGHT, 0, d(ROW_HEIGHT) as LPARAM);
-        SetWindowTextW(item(dialog, STATUS), wide("No matching tabs").as_ptr());
+        let message = if self.show_initial_results {
+            "No matching tabs, groups or windows"
+        } else {
+            "No matching tabs"
+        };
+        SetWindowTextW(item(dialog, STATUS), wide(message).as_ptr());
         self.stop(dialog);
         self.height.set(top + 1);
         m.resize(width, top + 1);

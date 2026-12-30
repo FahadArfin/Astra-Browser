@@ -520,7 +520,7 @@ fn control_state(view: &Snapshot, action: Action) -> u32 {
         Action::CollapseSidebar if view.settings.collapsed => STATE_SYSTEM_PRESSED,
         Action::Vertical if view.settings.vertical => STATE_SYSTEM_PRESSED,
         Action::Split if view.window.split.is_some() => STATE_SYSTEM_PRESSED,
-        Action::Menu => STATE_SYSTEM_HASPOPUP,
+        Action::Menu | Action::Profiles => STATE_SYSTEM_HASPOPUP,
         _ => 0,
     }
 }
@@ -529,7 +529,11 @@ fn default_action(view: &Snapshot, target: Target) -> &'static str {
     match target.action {
         Action::Select(_) if target.tab().is_some() => "Switch",
         Action::Select(_) => "Activate pane",
-        Action::Quick(_) | Action::Menu | Action::SearchTabs | Action::SiteInfo => "Open",
+        Action::Quick(_)
+        | Action::Menu
+        | Action::Profiles
+        | Action::SearchTabs
+        | Action::SiteInfo => "Open",
         Action::Split if view.window.split.is_some() => "Exit split view",
         Action::Split => "Enter split view",
         Action::Vertical if view.settings.vertical => "Use horizontal tabs",
@@ -728,7 +732,7 @@ impl IAccessible_Impl for Client_Impl {
             let role = match control.target.action {
                 Action::Select(_) if control.target.tab().is_some() => ROLE_SYSTEM_PAGETAB,
                 Action::Quick(_) => ROLE_SYSTEM_LINK,
-                Action::Menu => ROLE_SYSTEM_BUTTONMENU,
+                Action::Menu | Action::Profiles => ROLE_SYSTEM_BUTTONMENU,
                 _ => ROLE_SYSTEM_PUSHBUTTON,
             };
             return Ok((role as i32).into());

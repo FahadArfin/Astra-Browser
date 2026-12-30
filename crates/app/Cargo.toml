@@ -1,6 +1,6 @@
 [package]
 name = "astra"
-version = "0.1.79"
+version = "0.1.80"
 edition = "2021"
 
 [dependencies]
@@ -9,7 +9,7 @@ serde_json = { workspace = true, features = ["raw_value"] }
 url.workspace = true
 model.workspace = true
 windows-sys = { workspace = true, features = ["Win32_Security_Authorization", "Win32_Security_Isolation", "Win32_System_Pipes", "Win32_System_IO", "Win32_System_Console", "Win32_System_Time"] }
-windows = {workspace = true, features = ["Win32_Graphics_Direct2D", "Win32_Graphics_Direct2D_Common", "Win32_Graphics_DirectWrite"]}
+windows = {workspace = true, features = ["Networking_Connectivity", "System", "Win32_Graphics_Direct2D", "Win32_Graphics_Direct2D_Common", "Win32_Graphics_DirectWrite"]}
 windows-core = "=0.61.2"
 webview2-com.workspace = true
 engine = {path="../engine"}
@@ -17,6 +17,7 @@ ui = {path="../ui"}
 storage = {path="../storage"}
 migration = {path="../migration"}
 image = { version = "=0.25.10", default-features = false, features = ["jpeg", "webp"] }
+zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [dev-dependencies]
 windows-sys = { workspace = true, features = ["Win32_System_StationsAndDesktops"] }

@@ -15,7 +15,7 @@ use std::{
 use windows_sys::{
     core::w,
     Win32::{
-        Foundation::{HWND, POINT, RECT},
+        Foundation::{HWND, RECT},
         Graphics::Gdi::*,
         System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD},
         UI::{
@@ -332,25 +332,12 @@ impl TabDormancy {
         }
     }
 
-    fn label(self) -> &'static str {
-        match self {
-            Self::Sleeping => "Sleeping",
-            Self::Unloaded => "Unloaded",
-        }
-    }
-
     pub fn description(self) -> &'static str {
         match self {
             Self::Sleeping => "Sleeping · resumes when selected",
             Self::Unloaded => "Unloaded · reloads when selected",
         }
     }
-}
-
-fn dormancy_label_left(title_left: i32, right: i32, dpi: u32) -> Option<i32> {
-    let left = right - px(56, dpi);
-    // Leave space for the title and a gap before the label.
-    (left - title_left >= px(56, dpi)).then_some(left)
 }
 
 #[derive(Clone, Copy)]
@@ -382,6 +369,7 @@ struct ChromeState<'a> {
     selection: Option<(u64, u32)>,
     active_left: Option<i32>,
     window: &'a Window,
+    toolbar_extensions: &'a [model::ToolbarExtension],
     site_muted_tabs: &'a HashSet<u64>,
     hover: Option<Action>,
     hover_level: &'a dyn Fn(Action) -> u32,
@@ -953,85 +941,64 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    fn dormancy_mark(&self, r: RECT, state: TabDormancy, fg: u32, bg: u32) {
+    fn dormancy_mark(&self, r: RECT, over_favicon: bool, fg: u32, bg: u32) {
         if !overlaps(r, self.dirty) {
             return;
         }
-        let size = self.d(22).min(r.right - r.left).min(r.bottom - r.top);
-        if size < 8 {
+        let size = self
+            .d(if over_favicon { 10 } else { 14 })
+            .min(r.right - r.left)
+            .min(r.bottom - r.top);
+        if size < 6 {
             return;
         }
-        let left = r.left + (r.right - r.left - size) / 2;
-        let top = r.top + (r.bottom - r.top - size) / 2;
-        let x = left + size / 2;
-        let y = top + size / 2;
-        // Scale the mark with its badge to keep a margin in icon-only tabs.
-        let d = |n: i32| (n * size + 11) / 22;
-        let badge = if self.colors.high {
-            bg
+        let x = r.left + (r.right - r.left) / 2;
+        let y = r.top + (r.bottom - r.top) / 2;
+        let bounds = if over_favicon {
+            // Sit at the lower right of the favicon within the same icon slot.
+            let right = (x + self.d(10)).min(r.right);
+            let bottom = (y + self.d(10)).min(r.bottom);
+            rect(right - size, bottom - size, right, bottom)
         } else {
-            blend(bg, fg, 12)
+            let left = x - size / 2;
+            let top = y - size / 2;
+            rect(left, top, left + size, top + size)
         };
-        self.rounded(rect(left, top, left + size, top + size), 6, badge);
-        match state {
-            TabDormancy::Sleeping => {
-                if let Some(gpu) = self.gpu {
-                    unsafe {
-                        gpu.oval(rect(x - d(7), y - d(6), x + d(6), y + d(7)), fg);
-                        gpu.oval(rect(x - d(2), y - d(8), x + d(8), y + d(4)), badge);
-                    }
-                    return;
-                }
-                // Cut an offset oval out of the filled oval to make a crescent.
-                unsafe {
-                    if !crate::vector::ellipse(
-                        self.dc,
-                        rect(x - d(7), y - d(6), x + d(6), y + d(7)),
-                        rgb(fg),
-                        None,
-                    ) {
-                        SetDCBrushColor(self.dc, rgb(fg));
-                        Ellipse(self.dc, x - d(7), y - d(6), x + d(6), y + d(7));
-                    }
-                    if !crate::vector::ellipse(
-                        self.dc,
-                        rect(x - d(2), y - d(8), x + d(8), y + d(4)),
-                        rgb(badge),
-                        None,
-                    ) {
-                        SetDCBrushColor(self.dc, rgb(badge));
-                        Ellipse(self.dc, x - d(2), y - d(8), x + d(8), y + d(4));
-                    }
-                }
+        let oval = |bounds: RECT, color| unsafe {
+            if let Some(gpu) = self.gpu {
+                gpu.oval(bounds, color);
+            } else if !crate::vector::ellipse(self.dc, bounds, rgb(color), None) {
+                SetDCBrushColor(self.dc, rgb(color));
+                Ellipse(
+                    self.dc,
+                    bounds.left,
+                    bounds.top,
+                    bounds.right,
+                    bounds.bottom,
+                );
             }
-            TabDormancy::Unloaded => {
-                let stem = d(2).max(1);
-                let point = |dx, dy| POINT {
-                    x: x + dx,
-                    y: y + dy,
-                };
-                let arrow = [
-                    point(-stem, -d(6)),
-                    point(stem, -d(6)),
-                    point(stem, -d(1)),
-                    point(d(5), -d(1)),
-                    point(0, d(3)),
-                    point(-d(5), -d(1)),
-                    point(-stem, -d(1)),
-                ];
-                unsafe {
-                    if let Some(gpu) = self.gpu {
-                        if gpu.polygon(&arrow, fg).is_none() {
-                            gpu.ok.set(false)
-                        }
-                    } else {
-                        SetDCBrushColor(self.dc, rgb(fg));
-                        Polygon(self.dc, arrow.as_ptr(), arrow.len() as i32);
-                    }
-                }
-                self.fill(rect(x - d(7), y + d(5), x + d(7), y + d(7)), fg);
-            }
+        };
+        if over_favicon {
+            oval(bounds, bg);
         }
+        // Cut an offset oval out of the filled oval to make a crescent.
+        let unit = (size / 5).max(1);
+        let crescent = rect(
+            bounds.left + unit,
+            bounds.top + unit,
+            bounds.right - unit,
+            bounds.bottom - unit,
+        );
+        oval(crescent, fg);
+        oval(
+            rect(
+                crescent.left + unit,
+                crescent.top - unit,
+                crescent.right + unit,
+                crescent.bottom - unit,
+            ),
+            bg,
+        );
     }
 
     fn caption_controls(
@@ -1368,9 +1335,10 @@ impl<'a> Canvas<'a> {
         if show_close {
             right = r.right - d(32);
         }
-        let dormancy = TabDormancy::of(tab);
+        let dormant = TabDormancy::of(tab).is_some();
         let cue_ink = if highlighted { fg } else { p.ink };
-        let attention = tab.failed || tab.loading || dormancy.is_some();
+        let pending = tab.failed || tab.loading;
+        let attention = pending || dormant;
         let settings = tab.url == model::SETTINGS_URL;
         let status = if settings {
             SETTINGS_GLYPH
@@ -1406,18 +1374,24 @@ impl<'a> Canvas<'a> {
             fg
         };
         let icon = |bounds| {
-            !attention
+            !pending
                 && !settings
                 && overlaps(bounds, self.dirty)
                 && !tab.url.is_empty()
                 && unsafe { self.favicon(tab.id, bounds, d(16), bg) }
+        };
+        let dormant_icon = |bounds| {
+            let over_favicon = icon(bounds);
+            self.dormancy_mark(bounds, over_favicon, fg, bg);
         };
         if compact {
             let width = r.right - r.left;
             if hot_level != 0 && width >= d(24) {
                 if width >= d(40) {
                     let slot = rect(r.left, r.top, r.right - d(21), r.bottom);
-                    if !icon(slot) {
+                    if dormant {
+                        dormant_icon(slot);
+                    } else if !icon(slot) {
                         self.glyph(slot, status, status_color, true);
                     }
                 }
@@ -1435,8 +1409,8 @@ impl<'a> Canvas<'a> {
                     true,
                 );
             }
-            if let Some(state) = dormancy {
-                self.dormancy_mark(primary, state, cue_ink, bg);
+            if dormant {
+                dormant_icon(primary);
             } else if attention || settings {
                 self.glyph(primary, status, status_color, false);
             } else if let Some(audio) = audio {
@@ -1468,13 +1442,10 @@ impl<'a> Canvas<'a> {
             right -= d(20);
         }
         let available = right - left;
-        if dormancy.is_some()
-            || available >= d(54)
-            || ((settings || attention || tab.pinned) && available >= d(28))
-        {
+        if available >= d(54) || ((settings || pending || tab.pinned) && available >= d(28)) {
             let bounds = rect(left, r.top, (left + d(20)).min(right), r.bottom);
-            if let Some(state) = dormancy {
-                self.dormancy_mark(bounds, state, cue_ink, bg);
+            if dormant {
+                dormant_icon(bounds);
             } else if !icon(bounds) {
                 self.glyph(bounds, status, status_color, false);
             }
@@ -1491,18 +1462,6 @@ impl<'a> Canvas<'a> {
                 );
             }
             left += d(24);
-        }
-        if let Some(state) = dormancy {
-            if let Some(label_left) = dormancy_label_left(left, right, self.dpi) {
-                self.label(
-                    rect(label_left, r.top, right, r.bottom),
-                    state.label(),
-                    Face::Small,
-                    cue_ink,
-                    false,
-                );
-                right = label_left - d(6);
-            }
         }
         let title = if !tab.title.trim().is_empty() {
             &tab.title
@@ -1565,6 +1524,7 @@ impl<'a> Canvas<'a> {
         let wide = r.right - r.left >= d(86);
         let mut label = "";
         let mut mini = false;
+        let mut pin_initial = None;
         let amount = (state.hover_level)(action);
         let mut color = blend(p.ink, p.hover_text, amount);
         let icon = match action {
@@ -1573,11 +1533,21 @@ impl<'a> Canvas<'a> {
             Action::Home => "\u{e80f}",
             Action::Reload => "\u{e72c}",
             Action::Stop => "\u{e711}",
+            Action::Profiles => "\u{e77b}",
             Action::Downloads => "\u{e896}",
             Action::Menu => "\u{e712}",
             Action::Bookmark => "\u{e734}",
             Action::Bookmarks => "\u{e728}",
             Action::Extensions => "\u{ea86}",
+            Action::PinnedExtension(id) => {
+                pin_initial = state
+                    .toolbar_extensions
+                    .iter()
+                    .find(|pin| pin.id == id)
+                    .and_then(|pin| pin.name.chars().find(|c| c.is_alphanumeric()))
+                    .and_then(|initial| initial.to_uppercase().next());
+                "\u{ea86}"
+            }
             Action::SearchTabs => "\u{e721}",
             Action::Vertical => {
                 if wide {
@@ -1659,7 +1629,19 @@ impl<'a> Canvas<'a> {
         if amount != 0 || private_workspace {
             self.rounded(r, if mini { 5 } else { 7 }, background);
         }
-        if label.is_empty() {
+        if let Some(initial) = pin_initial {
+            let badge = inset(r, d(7), d(7));
+            if !p.high {
+                self.rounded(badge, 5, blend(background, p.accent, 18));
+            }
+            self.label(
+                badge,
+                initial.encode_utf8(&mut [0; 4]),
+                Face::Strong,
+                color,
+                true,
+            );
+        } else if label.is_empty() {
             self.glyph(r, icon, color, mini);
         } else {
             self.glyph(
@@ -2211,19 +2193,6 @@ fn tab_dormancy_distinguishes_unloaded_from_suspended() {
     assert_eq!(TabDormancy::of(&tab), None);
 }
 
-#[test]
-fn tab_dormancy_label_reserves_title_space_at_each_scale() {
-    for dpi in [96, 120, 144, 192, 240] {
-        let title_left = px(33, dpi);
-        let threshold = title_left + px(56, dpi) * 2;
-        assert_eq!(dormancy_label_left(title_left, threshold - 1, dpi), None);
-        assert_eq!(
-            dormancy_label_left(title_left, threshold, dpi),
-            Some(title_left + px(56, dpi))
-        );
-    }
-}
-
 // At 32 bpp allow 512 KiB for contiguous paints. When the clip has
 // holes, keep double buffering for small hover updates only (64 KiB).
 // Larger updates use the DWM-redirected window DC and its exact clip.
@@ -2483,6 +2452,7 @@ pub unsafe fn paint(
                 .iter()
                 .find_map(|(r, a)| (*a == Action::Select(w.active)).then_some(r.left)),
             window: w,
+            toolbar_extensions: &s.toolbar_extensions,
             site_muted_tabs,
             hover,
             hover_level: &hover_level,
@@ -2723,6 +2693,7 @@ fn toolbar_and_caption_buttons_fade_between_resting_and_hovered_fill() {
                     selection: None,
                     active_left: None,
                     window: &window,
+                    toolbar_extensions: &[],
                     site_muted_tabs: &muted,
                     hover: (amount == 100).then_some(Action::Menu),
                     hover_level: &|_| amount,
@@ -2854,6 +2825,7 @@ fn contrast_chrome_paints_windows_system_colors() {
                 selection: None,
                 active_left: None,
                 window: &window,
+                toolbar_extensions: &[],
                 site_muted_tabs: &HashSet::new(),
                 hover: None,
                 hover_level: &|_| 0,

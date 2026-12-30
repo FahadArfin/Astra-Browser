@@ -445,6 +445,9 @@ impl App {
                 self.native_attempts.remove(&id);
                 continue;
             };
+            if !self.state.settings.auto_native_player_for(&t.url) {
+                continue;
+            }
             let Some(attempt) = Attempt::next(
                 self.native_attempts.get(&id),
                 source,
@@ -477,6 +480,33 @@ impl App {
                 self.eager.retain(|tab| *tab != id);
             }
         }
+    }
+
+    pub(super) fn toggle_auto_native_site(&mut self, url: &str) -> Result<(), String> {
+        if self.profile.private
+            || !self.state.settings.auto_native_player
+            || self.state.settings.compatibility_mode(url)
+            || !model::player::supports_site(url)
+        {
+            return Ok(());
+        }
+        let origin = model::navigation::origin(url);
+        let exceptions = &mut self.state.settings.auto_native_player_exceptions;
+        let enabling = exceptions.remove(&origin);
+        if !enabling {
+            exceptions.insert(origin.clone());
+        }
+        self.dirty = true;
+        if let Err(error) = self.save() {
+            let exceptions = &mut self.state.settings.auto_native_player_exceptions;
+            if enabling {
+                exceptions.insert(origin);
+            } else {
+                exceptions.remove(&origin);
+            }
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub(super) fn native_menu(&mut self, wid: u64, id: u64, url: &str) -> Result<(), String> {

@@ -179,6 +179,9 @@ def render(cargo_home, vendor_cache, fetch):
                 and member.name.startswith(f"{stem}/")
                 and NOTICE_FILENAME.match(PurePosixPath(member.name).name)
             }
+            # r-efi distributes the license texts in AUTHORS.
+            if package["name"] == "r-efi":
+                paths.add("AUTHORS")
             if "license-file" in package:
                 paths.add(PurePosixPath(package["license-file"]).as_posix())
 

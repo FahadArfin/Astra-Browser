@@ -602,7 +602,13 @@ impl super::Frame {
             // Project only the visible tabs. Restore the session flag before any
             // Win32 calls so neither persistence nor cancellation needs a rollback.
             window.groups[index].collapsed = false;
-            let next = Rc::new(Snapshot::new(window, settings, old.geometry, Some(&old)));
+            let next = Rc::new(Snapshot::for_profile(
+                window,
+                settings,
+                old.geometry,
+                old.private,
+                Some(&old),
+            ));
             window.groups[index].collapsed = true;
             if !next
                 .layout

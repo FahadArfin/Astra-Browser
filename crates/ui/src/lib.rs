@@ -14,7 +14,7 @@ pub mod text;
 pub mod theme;
 pub mod vector;
 
-pub use layout::{layout, Layout};
+pub use layout::{layout, layout_with_privacy, Layout};
 
 /// Tab offsets are transient physical pixels along the visible strip.
 /// The immutable hit layout remains the reference for drop positions.

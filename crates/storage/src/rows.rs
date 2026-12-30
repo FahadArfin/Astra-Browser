@@ -162,9 +162,16 @@ impl Snapshot {
         Ok(())
     }
 
-    pub(crate) fn changes(&self, old: Option<&Self>) -> Result<Changes, String> {
+    pub(crate) fn changes(
+        &self,
+        old: Option<&Self>,
+        mut write: impl FnMut(Key, Option<&str>) -> Result<(), String>,
+    ) -> Result<bool, String> {
         self.validate_zoom()?;
-        let mut changes = Changes::default();
+        let mut changes = Changes {
+            write: &mut write,
+            changed: false,
+        };
         changes.shared_item((SETTINGS, 0, 0), &self.settings, old.map(|s| &s.settings))?;
         changes.item(
             (NEXT_ID, 0, 0),
@@ -202,7 +209,7 @@ impl Snapshot {
             &self.bookmark_folders,
             old.map(|s| &s.bookmark_folders),
         )?;
-        Ok(changes)
+        Ok(changes.changed)
     }
 }
 
@@ -252,16 +259,19 @@ fn capture_windows<'a>(
         .collect()
 }
 
-#[derive(Default)]
-pub(crate) struct Changes {
-    pub(crate) updates: Vec<(Key, String)>,
-    // Each key removes that position and the remainder of the same kind and owner.
-    pub(crate) truncations: Vec<Key>,
+type WriteChange<'a> = dyn FnMut(Key, Option<&str>) -> Result<(), String> + 'a;
+
+struct Changes<'a> {
+    write: &'a mut WriteChange<'a>,
+    changed: bool,
 }
 
-impl Changes {
-    pub(crate) fn is_empty(&self) -> bool {
-        self.updates.is_empty() && self.truncations.is_empty()
+impl Changes<'_> {
+    // A missing payload removes this position and the remainder of the same kind and owner.
+    fn write(&mut self, key: Key, payload: Option<&str>) -> Result<(), String> {
+        (self.write)(key, payload)?;
+        self.changed = true;
+        Ok(())
     }
 
     fn item<T: Serialize + PartialEq>(
@@ -271,7 +281,7 @@ impl Changes {
         old: Option<&T>,
     ) -> Result<(), String> {
         if old != Some(value) {
-            self.updates.push((key, json(value)?));
+            self.write(key, Some(&json(value)?))?;
         }
         Ok(())
     }
@@ -311,10 +321,10 @@ impl Changes {
             )?;
         }
         if old.len() > windows.len() {
-            self.truncations.push((headers, 0, windows.len() as i64));
+            self.write((headers, 0, windows.len() as i64), None)?;
             for index in windows.len()..old.len() {
-                self.truncations.push((tabs, index as i64, 0));
-                self.truncations.push((groups, index as i64, 0));
+                self.write((tabs, index as i64, 0), None)?;
+                self.write((groups, index as i64, 0), None)?;
             }
         }
         Ok(())
@@ -342,8 +352,7 @@ impl Changes {
             )?;
         }
         if old.len() > items.0.len() && items.0.last().is_none_or(|last| last.len() == PAGE) {
-            self.truncations
-                .push((kind, owner, (items.0.len() * PAGE) as i64));
+            self.write((kind, owner, (items.0.len() * PAGE) as i64), None)?;
         }
         Ok(())
     }
@@ -360,8 +369,7 @@ impl Changes {
             self.item((kind, owner, (offset + index) as i64), item, old.get(index))?;
         }
         if old.len() > items.len() {
-            self.truncations
-                .push((kind, owner, (offset + items.len()) as i64));
+            self.write((kind, owner, (offset + items.len()) as i64), None)?;
         }
         Ok(())
     }
@@ -492,6 +500,23 @@ pub(crate) fn parse<T: serde::de::DeserializeOwned>(value: &str) -> Result<T, St
 mod tests {
     use super::*;
 
+    fn changed_keys(next: &Snapshot, old: &Snapshot) -> (Vec<Key>, Vec<Key>) {
+        let mut updates = Vec::new();
+        let mut truncations = Vec::new();
+        let changed = next
+            .changes(Some(old), |key, payload| {
+                if payload.is_some() {
+                    updates.push(key);
+                } else {
+                    truncations.push(key);
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(changed, !(updates.is_empty() && truncations.is_empty()));
+        (updates, truncations)
+    }
+
     #[test]
     fn packed_links_preserve_boundaries_redaction_and_partial_tail_deletes() {
         let mut state = State {
@@ -510,8 +535,8 @@ mod tests {
         let loaded = Snapshot::capture(&state, None);
         let mut saved = Snapshot::capture(&state, Some(&loaded));
         saved.redact();
-        let changes = saved.changes(Some(&loaded)).unwrap();
-        assert_eq!(changes.updates.len(), 2);
+        let (updates, _) = changed_keys(&saved, &loaded);
+        assert_eq!(updates.len(), 2);
         let decoded: State = parse(&json(&saved).unwrap()).unwrap();
         privacy::redact_link(&mut state.history[1]);
         privacy::redact_link(&mut state.bookmarks[1]);
@@ -520,9 +545,9 @@ mod tests {
 
         state.history.truncate(PAGE - 1);
         let next = Snapshot::capture(&state, Some(&saved));
-        let changes = next.changes(Some(&saved)).unwrap();
-        assert!(changes.updates.is_empty());
-        assert_eq!(changes.truncations, [(HISTORY, 0, PAGE as i64 - 1)]);
+        let (updates, truncations) = changed_keys(&next, &saved);
+        assert!(updates.is_empty());
+        assert_eq!(truncations, [(HISTORY, 0, PAGE as i64 - 1)]);
     }
 
     #[test]
@@ -544,12 +569,9 @@ mod tests {
             &after.session.windows[0].tabs.0[0].items,
             &before.session.windows[1].tabs.0[0].items,
         ));
-        let changes = after.changes(Some(&before)).unwrap();
-        assert!(changes.updates.iter().any(|(key, _)| *key == (TABS, 0, 0)));
-        assert!(changes
-            .updates
-            .iter()
-            .any(|(key, _)| *key == (CLOSED_WINDOW_TABS, 0, 0)));
+        let (updates, _) = changed_keys(&after, &before);
+        assert!(updates.contains(&(TABS, 0, 0)));
+        assert!(updates.contains(&(CLOSED_WINDOW_TABS, 0, 0)));
     }
 
     #[test]
@@ -598,14 +620,12 @@ mod tests {
             .filter(|(a, b)| Arc::ptr_eq(&a.items, &b.items))
             .count();
         assert_eq!(shared_tabs, original.session.windows[0].tabs.0.len() - 1);
-        let changes = next.changes(Some(&original)).unwrap();
-        assert_eq!(changes.updates.len(), 2);
-        assert_eq!(changes.updates[0].0, (TABS, 0, 64));
-        assert_eq!(changes.updates[1].0, (HISTORY, 0, 99_999));
-        assert!(changes.truncations.is_empty());
-        assert!(Snapshot::capture(&state, Some(&next))
-            .changes(Some(&next))
-            .unwrap()
-            .is_empty());
+        let (updates, truncations) = changed_keys(&next, &original);
+        assert_eq!(updates, [(TABS, 0, 64), (HISTORY, 0, 99_999)]);
+        assert!(truncations.is_empty());
+        let unchanged = Snapshot::capture(&state, Some(&next));
+        assert!(!unchanged
+            .changes(Some(&next), |_, _| panic!("unexpected write"))
+            .unwrap());
     }
 }

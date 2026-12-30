@@ -1,5 +1,5 @@
 use crate::privacy;
-use crate::rows::{self, Changes, Snapshot};
+use crate::rows::{self, Snapshot};
 use model::State;
 use rusqlite::{params, Connection, ErrorCode, OptionalExtension, Transaction};
 use std::fs;
@@ -138,13 +138,10 @@ impl Database {
     }
 
     pub(crate) fn save(&mut self, next: &Arc<Snapshot>) -> Result<(), String> {
-        let changes = next.changes(self.saved.as_deref())?;
-        if !changes.is_empty() {
-            let tx = self.conn.transaction().map_err(sql_message)?;
-            write_changes(&tx, &changes).map_err(sql_message)?;
-            tx.commit().map_err(sql_message)?;
-        }
-        self.publish(Arc::clone(next), !changes.is_empty());
+        let tx = self.conn.transaction().map_err(sql_message)?;
+        let changed = write_changes(&tx, next, self.saved.as_deref())?;
+        tx.commit().map_err(sql_message)?;
+        self.publish(Arc::clone(next), changed);
         Ok(())
     }
 
@@ -156,9 +153,8 @@ impl Database {
         before.validate_zoom()?;
         let payload = rows::json(&before)?;
         let next = after.unwrap_or(before);
-        let changes = next.changes(self.saved.as_deref())?;
         let tx = self.conn.transaction().map_err(sql_message)?;
-        write_changes(&tx, &changes).map_err(sql_message)?;
+        let changed = write_changes(&tx, &next, self.saved.as_deref())?;
         let written = tx
             .execute(
                 "INSERT INTO import_checkpoint (id, payload) VALUES (1, ?1)
@@ -170,7 +166,7 @@ impl Database {
             return Err("Cannot save the import rollback point".into());
         }
         tx.commit().map_err(sql_message)?;
-        self.publish(Arc::new(next), !changes.is_empty());
+        self.publish(Arc::new(next), changed);
         Ok(())
     }
 
@@ -196,12 +192,11 @@ impl Database {
             .map_err(sql_message)?
             .ok_or("There is no import checkpoint to restore")??;
         let next = Snapshot::capture(&state, self.saved.as_deref());
-        let changes = next.changes(self.saved.as_deref())?;
-        write_changes(&tx, &changes).map_err(sql_message)?;
+        let changed = write_changes(&tx, &next, self.saved.as_deref())?;
         tx.execute("DELETE FROM import_checkpoint WHERE id = 1", [])
             .map_err(sql_message)?;
         tx.commit().map_err(sql_message)?;
-        self.publish(Arc::new(next), !changes.is_empty());
+        self.publish(Arc::new(next), changed);
         // If the last backup includes the import, back up the reinstated state on the next flush.
         self.last_backup = None;
         Ok(state)
@@ -437,9 +432,8 @@ fn connect(path: &Path, initial_schema: &str) -> Result<Connection, OpenError> {
 
 fn repair(conn: &mut Connection, state: &State) -> Result<Arc<Snapshot>, String> {
     let next = Arc::new(Snapshot::capture(state, None));
-    let changes = next.changes(None)?;
     let tx = conn.transaction().map_err(sql_message)?;
-    write_changes(&tx, &changes).map_err(sql_message)?;
+    write_changes(&tx, &next, None)?;
     // An interruption after repair must still prompt for recovery on restart.
     write_run_marker(&tx, true)?;
     tx.commit().map_err(sql_message)?;
@@ -460,22 +454,32 @@ fn write_run_marker(conn: &Connection, dirty: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn write_changes(tx: &Transaction<'_>, changes: &Changes) -> rusqlite::Result<()> {
-    let mut delete = tx.prepare_cached(
-        "DELETE FROM session_rows WHERE kind = ?1 AND owner = ?2 AND position >= ?3",
-    )?;
-    for &(kind, owner, position) in &changes.truncations {
-        delete.execute(params![kind, owner, position])?;
-    }
-
-    let mut update = tx.prepare_cached(
-        "INSERT INTO session_rows (kind, owner, position, payload) VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT(kind, owner, position) DO UPDATE SET payload = excluded.payload",
-    )?;
-    for ((kind, owner, position), payload) in &changes.updates {
-        update.execute(params![kind, owner, position, payload])?;
-    }
-    Ok(())
+fn write_changes(
+    tx: &Transaction<'_>,
+    next: &Snapshot,
+    previous: Option<&Snapshot>,
+) -> Result<bool, String> {
+    let mut delete = tx
+        .prepare_cached(
+            "DELETE FROM session_rows WHERE kind = ?1 AND owner = ?2 AND position >= ?3",
+        )
+        .map_err(sql_message)?;
+    let mut update = tx
+        .prepare_cached(
+            "INSERT INTO session_rows (kind, owner, position, payload) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(kind, owner, position) DO UPDATE SET payload = excluded.payload",
+        )
+        .map_err(sql_message)?;
+    // Serialize and write one changed row at a time. The transaction still rolls
+    // back every write on error, even when a later row fails to serialize.
+    next.changes(previous, |(kind, owner, position), payload| {
+        match payload {
+            Some(payload) => update.execute(params![kind, owner, position, payload]),
+            None => delete.execute(params![kind, owner, position]),
+        }
+        .map(drop)
+        .map_err(sql_message)
+    })
 }
 
 fn quarantine_names() -> impl Iterator<Item = String> {

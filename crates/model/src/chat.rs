@@ -1,6 +1,6 @@
-//! A dedicated chat or live control room can keep a connection while its
-//! composer and message list are unmounted. A mailbox shell can retain drafts
-//! as its visible folders change. Protect these routes before a renderer probe.
+//! A dedicated chat, meeting or live control room can keep a connection without
+//! visible controls. A mailbox shell can retain drafts as its visible folders
+//! change. Protect these routes before a renderer probe.
 //! On ordinary player pages inspect the mounted chat instead.
 
 use url::Url;
@@ -22,6 +22,11 @@ pub(crate) fn dedicated(page: &Url) -> bool {
     };
     let path = page.path().strip_suffix('/').unwrap_or(page.path());
     match host.trim_end_matches('.') {
+        // The same meeting shell can hold a call with camera and mic off
+        // while its in-page route and remote media state change.
+        "meet.google.com" | "teams.microsoft.com" | "teams.cloud.microsoft" | "teams.live.com" => {
+            true
+        }
         "youtube.com" | "www.youtube.com" | "m.youtube.com" => path == "/live_chat",
         "studio.youtube.com" => {
             path == "/live_chat"
@@ -99,6 +104,45 @@ mod tests {
         Settings, Tab,
     };
     use std::time::Duration;
+
+    #[test]
+    fn meeting_shells_stay_awake_during_bulk_and_automatic_cleanup() {
+        let settings = Settings::default();
+        for (url, protected) in [
+            ("https://meet.google.com/abc-defg-hij", true),
+            ("https://teams.microsoft.com/v2/", true),
+            ("https://teams.cloud.microsoft/meet/example", true),
+            ("https://teams.live.com/meet/example", true),
+            ("https://MEET.GOOGLE.COM:443/", true),
+            ("https://meet.google.com.example.org/", false),
+            ("https://support.microsoft.com/teams", false),
+            ("https://teams.microsoft.com:8443/", false),
+            ("http://teams.microsoft.com/", false),
+        ] {
+            let tab = Tab {
+                url: url.into(),
+                muted: true,
+                ..Tab::default()
+            };
+            assert_eq!(excluded_for_sleep(url, &[], false), protected, "{url}");
+            assert!(!excluded_for_sleep(url, &[], true), "{url}");
+            assert_eq!(
+                decide(
+                    &tab,
+                    &settings,
+                    Some(Duration::MAX),
+                    Some(Risk::Clear),
+                    Pressure::Critical,
+                ),
+                if protected {
+                    State::ActiveBackground
+                } else {
+                    State::Discarded
+                },
+                "{url}",
+            );
+        }
+    }
 
     #[test]
     fn hidden_chat_survives_cleanup_until_navigation() {

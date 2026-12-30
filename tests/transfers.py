@@ -8,8 +8,8 @@ Use --test-download-continuity on an isolated desktop to check the native
 close guard against a download that is still receiving a response.
 Use --test-download-close-race to check a second download admitted while
 the first close warning is already open.
-Use --test-file-upload on an isolated desktop to select a temporary file in
-the WebView2 native chooser and verify its multipart upload to loopback.
+Use --test-file-upload on an isolated desktop to cancel the WebView2 native
+chooser, reopen it, and verify a temporary file's multipart upload to loopback.
 """
 
 import argparse
@@ -74,6 +74,11 @@ field.addEventListener('change', async event => {
       ? 'Astra disk upload verified' : 'Astra disk upload rejected';
   } catch {
     document.title = 'Astra disk upload failed';
+  }
+});
+field.addEventListener('cancel', event => {
+  if (event.isTrusted && field.files.length === 0) {
+    navigator.sendBeacon(location.pathname + '/cancelled');
   }
 });
 addEventListener('load', () => requestAnimationFrame(() => {
@@ -381,7 +386,8 @@ fetch('/upload', {{ method: 'POST', body: parts }}).then(response => {{
     def do_POST(self):
         path = urlsplit(self.path).path
         signal = {FILE_UPLOAD_PATH + "/ready": "disk_upload_page_ready",
-                  FILE_UPLOAD_PATH + "/activated": "disk_upload_activated"}.get(path)
+                  FILE_UPLOAD_PATH + "/activated": "disk_upload_activated",
+                  FILE_UPLOAD_PATH + "/cancelled": "disk_upload_cancelled"}.get(path)
         if signal and self.server.upload_file is not None:
             if self.headers.get("Origin") != self.server.url("") or self.headers.get("Content-Length", "0") != "0":
                 self.respond(403, "text/plain")
@@ -393,6 +399,7 @@ fetch('/upload', {{ method: 'POST', body: parts }}).then(response => {{
             if self.headers.get("Origin") != self.server.url(""):
                 self.respond(403, "text/plain")
                 return
+            self.server.mark("disk_upload_attempt")
             name, expected = self.server.upload_file
             event = "matched_disk_upload"
         elif path == "/upload":
@@ -556,10 +563,11 @@ class Transfers(Smoke):
         self.server.upload_file = path.name, payload
 
         url = self.server.url(FILE_UPLOAD_PATH)
+        ready_state = ("Astra file upload fixture \u2014 Astra", url)
         self.browser.navigate(frame, url)
         self.wait("the loopback file upload page", lambda: (
             self.server.observed("disk_upload_page_ready")
-            and self.browser.state(frame) == ("Astra file upload fixture \u2014 Astra", url)))
+            and self.browser.state(frame) == ready_state))
         widget, point = self.wait("the upload page's WebView2 widget",
                                   lambda: isolated.target(self.browser, frame))
 
@@ -610,23 +618,29 @@ class Transfers(Smoke):
             return found
 
         job_members()
-        if dialogs(owned=False) or self.server.observed("matched_disk_upload"):
+        if dialogs(owned=False) or self.server.observed("disk_upload_attempt"):
             raise SmokeFailure("Unexpected chooser or upload before fixture input")
         if not isolated.to_client(widget, ctypes.byref(point)):
             raise win_error("ScreenToClient(upload widget)")
         coordinates = (point.x & 0xFFFF) | ((point.y & 0xFFFF) << 16)
-        isolated.window_thread(self.browser, widget)
-        if (not self.native.post_message(widget, WM_MOUSEMOVE, 0, coordinates)
-                or not self.native.post_message(widget, WM_LBUTTONDOWN, MK_LBUTTON, coordinates)
-                or not self.native.post_message(widget, WM_LBUTTONUP, 0, coordinates)):
-            raise win_error("PostMessageW(upload input click)")
-        self.wait("trusted activation of the fixture upload input",
-                  lambda: self.server.observed("disk_upload_activated"))
-        (dialog,) = self.wait("a single chooser owned by the fixture", lambda: (
-            windows if len(windows := dialogs()) == 1 else None))
 
-        def chooser_controls():
-            candidates = {"filename": [], "open": []}
+        def activated(count):
+            with self.server.lock:
+                return self.server.ready["disk_upload_activated"] == count
+
+        def open_chooser(count):
+            isolated.window_thread(self.browser, widget)
+            if (not self.native.post_message(widget, WM_MOUSEMOVE, 0, coordinates)
+                    or not self.native.post_message(widget, WM_LBUTTONDOWN, MK_LBUTTON, coordinates)
+                    or not self.native.post_message(widget, WM_LBUTTONUP, 0, coordinates)):
+                raise win_error("PostMessageW(upload input click)")
+            self.wait("trusted activation of the fixture upload input", lambda: activated(count))
+            (dialog,) = self.wait("a single chooser owned by the fixture", lambda: (
+                windows if len(windows := dialogs()) == 1 else None))
+            return dialog
+
+        def chooser_controls(dialog, button_id):
+            candidates = {"filename": [], "button": []}
             pid = self.native.pid(dialog)
 
             @self.native.enumerator
@@ -634,8 +648,8 @@ class Transfers(Smoke):
                 if self.native.pid(window) != pid or not self.native.visible(window) or not enabled(window):
                     return True
                 kind = window_class(window)
-                if kind == "Button" and control_id(window) == IDOK:
-                    candidates["open"].append(window)
+                if kind == "Button" and control_id(window) == button_id:
+                    candidates["button"].append(window)
                 if kind == "Edit":
                     parent = ancestor(window, GA_PARENT)
                     while parent and parent != dialog and self.native.pid(parent) == pid:
@@ -649,15 +663,8 @@ class Transfers(Smoke):
 
             enum_children(dialog, visit, 0)
             if all(len(matches) == 1 for matches in candidates.values()):
-                return candidates["filename"][0], candidates["open"][0]
+                return candidates["filename"][0], candidates["button"][0]
             return None
-
-        edit, button = self.wait("unique filename and Open controls", chooser_controls)
-        isolated.window_thread(self.browser, dialog)
-        for control in (edit, button):
-            isolated.window_thread(self.browser, control)
-        if not related_dialog(dialog) or chooser_controls() != (edit, button):
-            raise SmokeFailure("The file chooser or its controls changed before selection")
 
         def send(control, message, value, buffer):
             result = ctypes.c_size_t()
@@ -666,23 +673,45 @@ class Transfers(Smoke):
                 raise win_error("SendMessageTimeoutW(file chooser)")
             return result.value
 
-        native_path = ctypes.create_unicode_buffer(str(path))
-        if not send(edit, WM_SETTEXT, 0, native_path):
-            raise SmokeFailure("The chooser rejected the disposable path")
-        readback = ctypes.create_unicode_buffer(len(native_path))
-        send(edit, WM_GETTEXT, len(readback), readback)
-        if readback.value != str(path) or not related_dialog(dialog) or chooser_controls() != (edit, button):
-            raise SmokeFailure("The chooser did not retain the disposable path")
-        if not self.native.post_message(button, BM_CLICK, 0, 0):
-            raise win_error("PostMessageW(file chooser Open)")
+        def use_chooser(dialog, button_id):
+            def controls():
+                return chooser_controls(dialog, button_id)
+
+            edit, button = self.wait("unique filename and action controls", controls)
+            for window in (dialog, edit, button):
+                isolated.window_thread(self.browser, window)
+            if not related_dialog(dialog) or controls() != (edit, button):
+                raise SmokeFailure("The file chooser or its controls changed before selection")
+
+            native_path = ctypes.create_unicode_buffer(str(path))
+            if not send(edit, WM_SETTEXT, 0, native_path):
+                raise SmokeFailure("The chooser rejected the disposable path")
+            readback = ctypes.create_unicode_buffer(len(native_path))
+            send(edit, WM_GETTEXT, len(readback), readback)
+            if readback.value != str(path) or not related_dialog(dialog) or controls() != (edit, button):
+                raise SmokeFailure("The chooser did not retain the disposable path")
+            if not self.native.post_message(button, BM_CLICK, 0, 0):
+                raise win_error("PostMessageW(file chooser action)")
+
+        use_chooser(open_chooser(1), IDCANCEL)
+        self.wait("canceled chooser and unchanged upload page", lambda: (
+            self.server.observed("disk_upload_cancelled") and not dialogs()
+            and self.browser.state(frame) == ready_state))
+        if self.server.observed("disk_upload_attempt"):
+            raise SmokeFailure("The canceled selection reached the upload endpoint")
+
+        use_chooser(open_chooser(2), IDOK)
         self.wait("exact disk-file upload and browser acknowledgment", lambda: (
             self.server.observed("matched_disk_upload") and not dialogs()
             and self.browser.state(frame) == ("Astra disk upload verified \u2014 Astra", url)))
         with self.server.lock:
-            if self.server.ready["matched_disk_upload"] != 1:
-                raise SmokeFailure("The fixture received multiple matching uploads")
+            if any(self.server.ready[event] != 1 for event in (
+                "matched_disk_upload", "disk_upload_attempt", "disk_upload_cancelled",
+            )):
+                raise SmokeFailure("The fixture expected one canceled selection and one upload")
         path.unlink()
         return {"bytes_received": len(payload), "sha256": hashlib.sha256(payload).hexdigest(),
+                "cancelled_without_upload": True,
                 "source": "disposable disk file picked in WebView2", "destination": "IPv4 loopback"}
 
     def inline_pdf(self, frame):
