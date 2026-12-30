@@ -70,7 +70,7 @@ pub(super) fn play(
             "--script-opts=osc-layout=bottombar,osc-visibility=always",
         ]);
     }
-    let mut child = command
+    command
         .arg(format!("--wid={}", control.hwnd as u32))
         .arg(if control.muted {
             "--mute=yes"
@@ -80,9 +80,8 @@ pub(super) fn play(
         .stdin(Stdio::from(server))
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .map_err(|_| "Could not start mpv.")?;
+        .creation_flags(CREATE_NO_WINDOW);
+    let (mut child, _job) = super::job::spawn(command).map_err(|_| "Could not start mpv.")?;
     let _lease = crate::metrics::players::Lease::mpv(&child, control.hwnd);
 
     let result = client

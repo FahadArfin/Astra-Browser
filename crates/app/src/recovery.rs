@@ -8,11 +8,7 @@ pub(super) fn restore(session: &mut Session, interactive: bool) -> Result<(), St
     match interactive.then(|| dialog::restore_tabs(tabs)).flatten() {
         Some(true) => {} // Normal restore loads visible pages only.
         Some(false) => {
-            let before =
-                session.closed.len() + session.closed_windows.len() + session.windows.len();
-            session.closed_windows.append(&mut session.windows);
-            session.trim_closed();
-            let omitted = before - session.closed.len() - session.closed_windows.len();
+            let omitted = session.archive_open_windows();
             if omitted > 0 && !dialog::confirm(
                 null_mut(),
                 "Some windows or tabs would be lost",

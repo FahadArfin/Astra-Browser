@@ -17,7 +17,9 @@ use windows_sys::Win32::{
         SetThreadpoolWait, SetWaitableTimer, WaitForSingleObject, WaitForThreadpoolWaitCallbacks,
         CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, PTP_CALLBACK_INSTANCE, PTP_WAIT, TIMER_MODIFY_STATE,
     },
-    UI::WindowsAndMessaging::{KillTimer, PostMessageW, SendNotifyMessageW, SetTimer, WM_APP},
+    UI::WindowsAndMessaging::{
+        IsIconic, KillTimer, PostMessageW, SendNotifyMessageW, SetTimer, WM_APP,
+    },
 };
 
 pub(super) const MESSAGE: u32 = WM_APP + 76;
@@ -169,6 +171,10 @@ impl Clock {
         let Some(bit) = source_bit(source).filter(|_| !self.closed.get() && !hwnd.is_null()) else {
             return false;
         };
+        // Model updates can arrive after WM_SIZE has cleared the frame's transitions.
+        if unsafe { IsIconic(hwnd) } != 0 {
+            return false;
+        }
         let previous = self.active.get();
         self.active.set(previous | bit);
         if previous != 0 || self.dispatching.get() || self.arm(hwnd) {
@@ -305,6 +311,7 @@ mod tests {
         core::w,
         Win32::UI::WindowsAndMessaging::{
             CreateWindowExW, DestroyWindow, PeekMessageW, HWND_MESSAGE, MSG, PM_REMOVE, WM_TIMER,
+            WS_MINIMIZE, WS_OVERLAPPEDWINDOW,
         },
     };
 
@@ -312,17 +319,21 @@ mod tests {
 
     impl MessageWindow {
         fn new() -> Self {
+            Self::create(0, HWND_MESSAGE)
+        }
+
+        fn create(style: u32, parent: HWND) -> Self {
             let hwnd = unsafe {
                 CreateWindowExW(
                     0,
                     w!("STATIC"),
                     w!(""),
+                    style,
                     0,
                     0,
                     0,
                     0,
-                    0,
-                    HWND_MESSAGE,
+                    parent,
                     null_mut(),
                     null_mut(),
                     null(),
@@ -351,6 +362,20 @@ mod tests {
         fn drop(&mut self) {
             unsafe { DestroyWindow(self.0) };
         }
+    }
+
+    #[test]
+    fn minimized_frame_does_not_arm_animation_after_model_update() {
+        let window = MessageWindow::create(WS_OVERLAPPEDWINDOW | WS_MINIMIZE, null_mut());
+        let hwnd = window.0;
+        assert_ne!(unsafe { IsIconic(hwnd) }, 0);
+        let clock = Clock::default();
+
+        assert!(!clock.start(hwnd, transitions::TIMER));
+        assert!(!clock.start(hwnd, group_motion::TIMER));
+        assert_eq!(clock.active.get(), 0);
+        assert!(clock.native.borrow().is_none());
+        assert!(clock.fallback.get().is_null());
     }
 
     #[test]

@@ -43,16 +43,25 @@ TASK_INVENTORY = "Task Manager · Profile extensions"
 ATTRIBUTION = "Extension process attribution"
 EXTENSIONS_BUTTON = 115
 INSPECT_PROCESS = 101
+LOOPBACK_MATCH = "http://127.0.0.1/*"
+SCRIPT_MARKER = " · Extension active"
 
 
-def make_extension(folder):
+def make_extension(folder, port):
     folder.mkdir()
+    smoke_scope = f"http://127.0.0.1:{port}/smoke/*"
     manifest = {
         "manifest_version": 3,
         "name": NAME,
         "version": "1.0",
         "options_ui": {"page": "options.html"},
         "action": {"default_popup": "popup.html"},
+        "content_scripts": [{
+            "matches": [LOOPBACK_MATCH],
+            "include_globs": [smoke_scope],
+            "js": ["content.js"],
+            "run_at": "document_start",
+        }],
         "web_accessible_resources": [{
             "resources": ["exposed.txt"],
             "matches": ["https://asset-scope.invalid/*"],
@@ -60,6 +69,12 @@ def make_extension(folder):
     }
     (folder / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     (folder / "exposed.txt").write_text("Astra fixture resource", encoding="utf-8")
+    (folder / "content.js").write_text(
+        'document.addEventListener("DOMContentLoaded", () => {\n'
+        f'  document.title += {json.dumps(SCRIPT_MARKER)};\n'
+        '}, { once: true });\n',
+        encoding="utf-8",
+    )
     for page, title in [("options", "Fixture options"), ("popup", "Fixture action")]:
         (folder / f"{page}.html").write_text(
             f'<!doctype html><meta charset="utf-8"><title>{title}</title><h1>{title}</h1>',
@@ -314,10 +329,15 @@ def verify_disabled_attribution(browser, frame, extension_id, checks):
 def verify_permission_review(browser, frame, folder, checks):
     manifest = folder / "manifest.json"
     updated = json.loads(manifest.read_bytes())
+    smoke_scope = updated["content_scripts"][0]["include_globs"][0]
     optional_site = "https://scope-review.invalid/*"
     identity = (
-        str(folder), NAME, "Version 1.0 (Manifest V3)", "No static content scripts declared.",
+        str(folder), NAME, "Version 1.0 (Manifest V3)",
         "\n\nSite access\nNone declared\n\n",
+        "Content script 1 · Top frame only",
+        f'Content script sites\n"{LOOPBACK_MATCH}"',
+        f'Include globs\n"{smoke_scope}"',
+        'JavaScript  "content.js"',
         "Exposed extension resources · rule 1",
         'Files exposed by this rule\n"exposed.txt"',
         'Sites that can load these files\n"https://asset-scope.invalid/*"',
@@ -364,15 +384,27 @@ def verify_permission_review(browser, frame, folder, checks):
     return enabled
 
 
-def verify(browser, folder, url, checks):
+def verify_content_script(browser, frame, server, page, enabled):
+    url = server.url(page)
+    before = server.beacons(page)
+    browser.navigate(frame, url)
+    # The fixture beacons on pageshow, after the content script's DOMContentLoaded handler.
+    browser.wait(f"loopback page {page} to finish loading", lambda: server.beacons(page) > before)
+    marker = SCRIPT_MARKER if enabled else ""
+    state = (f"Astra Fixture {page.title()}{marker} — Astra", url)
+    browser.wait(f"fixture title with the extension {'enabled' if enabled else 'inactive'}",
+                 lambda: browser.state(frame) == state)
+    return state
+
+
+def verify(browser, folder, server, checks):
     frame = browser.first_frame()
     browser.wait("browser address control", lambda: browser.address(frame))
-    browser.navigate(frame, url)
-    state = ("Astra Fixture One — Astra", url)
-    browser.wait("loopback fixture tab", lambda: browser.state(frame) == state)
+    verify_content_script(browser, frame, server, "one", enabled=False)
     browser.choose(verify_permission_review(browser, frame, folder, checks), OPTIONS)
     options = browser.panel_ready(frame, "Extension settings")
     checks.append("The locally reviewed MV3 fixture opened its native settings panel")
+    state = verify_content_script(browser, frame, server, "two", enabled=True)
 
     def manage(state, manager):
         browser.choose(manager, f"{DISPLAY_NAME}  ·  {state}")
@@ -409,6 +441,7 @@ def verify(browser, folder, url, checks):
     browser.close_dialog(browser.popup_shortcut(frame, NO_POPUP_ACTIONS))
     if browser.panels(frame):
         raise SmokeFailure("The keyboard shortcut opened a panel for the disabled extension")
+    verify_content_script(browser, frame, server, "three", enabled=False)
     verify_disabled_attribution(browser, frame, extension_id, checks)
     listing = browser.open_manager(frame, MANAGER)
     disabled = manage("Disabled", listing)
@@ -421,6 +454,7 @@ def verify(browser, folder, url, checks):
     browser.confirm(frame, "Enable this extension?", (NAME, f"Extension ID\n{extension_id}"))
     browser.choose(manage("Enabled", browser.owned_dialog(frame, MANAGER)), POPUP)
     popup = browser.panel_ready(frame, "Extension action")
+    verify_content_script(browser, frame, server, "four", enabled=True)
     browser.choose(manage("Enabled", browser.open_manager(frame, MANAGER)), "Remove extension…")
     browser.confirm(frame, "Remove this extension?", (NAME, f"Extension ID\n{extension_id}"))
     empty = browser.owned_dialog(frame, EMPTY)
@@ -428,7 +462,10 @@ def verify(browser, folder, url, checks):
     if any(DISPLAY_NAME in row for row in browser.rows(empty)[1]):
         raise SmokeFailure("The removed extension still appears in the manager")
     checks.append("Removing the re-enabled fixture closed its action panel and cleared its row")
-    browser.post(empty, WM_CLOSE)
+    browser.close_dialog(empty)
+    verify_content_script(browser, frame, server, "one", enabled=False)
+    checks.append("The reviewed MV3 content script ran on fresh loopback pages after install and re-enable. "
+                  "Fresh loads skipped the script before install, after disable, and after removal.")
 
 
 def verify_ads(browser, server, checks):
@@ -450,13 +487,13 @@ def run(exe, out, checks):
     with disposable_workspace() as workspace, loopback_fixture() as server:
         folder = workspace / "fixture"
         profile = workspace / "data"
-        make_extension(folder)
+        make_extension(folder, server.server_port)
         setup = out / "setup"
         setup.mkdir()
         enable_extensions(exe, profile, setup, server.server_port)
         browser = PanelBrowser(exe, profile, out, server.server_port)
         try:
-            verify(browser, folder, server.url("one"), checks)
+            verify(browser, folder, server, checks)
         finally:
             browser.cleanup()
         with tracker_preset_live.fixture("ads.doubleclick.net") as ads:

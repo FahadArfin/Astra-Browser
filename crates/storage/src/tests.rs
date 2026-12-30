@@ -1,6 +1,6 @@
 use super::*;
 use crate::database::{BACKUP_FILE, LIVE_FILE};
-use model::{Group, Link, Tab, Window};
+use model::{ClosedGroupLocation, Group, Link, Tab, Window};
 use rusqlite::Connection;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -64,6 +64,7 @@ fn fixture() -> State {
         split: Some(12),
         streaming_pair: Some([12, 11]),
         bounds: Some([10, 20, 850, 600]),
+        ..Window::default()
     };
     let link = Link {
         url: "https://example.invalid/bookmark".into(),
@@ -89,6 +90,26 @@ fn fixture() -> State {
     state.bookmark_folders.push("Research".into());
     state.bookmark_folders.push("Empty Folder".into());
     state
+}
+
+#[test]
+fn save_and_restore_preserves_recent_close_order_and_group_location() {
+    let directory = Directory::new();
+    let (store, _, _) = Store::open(&directory.0).unwrap();
+    let mut state = fixture();
+    state.session.closed[0].closed_order = Some(8);
+    state.session.closed_windows[0].closed_order = Some(9);
+    state.session.closed_windows[0].closed_group = Some(ClosedGroupLocation {
+        window: 2,
+        pinned_position: 0,
+        unpinned_position: 1,
+    });
+    store.save(state.clone()).unwrap();
+    store.close().unwrap();
+
+    let (store, restored, _) = Store::open(&directory.0).unwrap();
+    assert_eq!(restored, state);
+    store.close().unwrap();
 }
 
 #[test]

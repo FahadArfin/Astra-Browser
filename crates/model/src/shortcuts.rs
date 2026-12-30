@@ -67,7 +67,11 @@ macro_rules! shortcut {
 const SHORTCUTS: &[Shortcut] = &[
     shortcut!(NewTab, "New tab", "Ctrl+T"),
     shortcut!(CloseTab, "Close tab", "Ctrl+W", "Ctrl+F4"),
-    shortcut!(Reopen, "Reopen the last closed tab", "Ctrl+Shift+T"),
+    shortcut!(
+        Reopen,
+        "Reopen the last closed tab, group or window",
+        "Ctrl+Shift+T"
+    ),
     shortcut!(NextTab, "Next tab", "Ctrl+Tab", "Ctrl+PageDown"),
     shortcut!(PrevTab, "Previous tab", "Ctrl+Shift+Tab", "Ctrl+PageUp"),
     shortcut!("SelectTab1", Action::SelectIndex(0), "First tab", "Ctrl+1"),

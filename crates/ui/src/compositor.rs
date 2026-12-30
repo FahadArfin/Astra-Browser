@@ -5,7 +5,7 @@ use std::{
     rc::{Rc, Weak},
 };
 use windows::{
-    core::{Error, Interface, Result},
+    core::{Error, Interface, Result, HRESULT},
     Win32::{
         Foundation::{D2DERR_RECREATE_TARGET, HMODULE, HWND, POINT},
         Graphics::{
@@ -29,7 +29,8 @@ use windows::{
                 },
                 CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIFactory6,
                 DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED,
-                DXGI_ERROR_DEVICE_RESET, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+                DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
             },
         },
     },
@@ -47,14 +48,24 @@ struct Gpu {
     lost: Cell<bool>,
 }
 
+fn is_device_loss(code: HRESULT) -> bool {
+    matches!(
+        code,
+        D2DERR_RECREATE_TARGET
+            | DXGI_ERROR_DEVICE_HUNG
+            | DXGI_ERROR_DEVICE_REMOVED
+            | DXGI_ERROR_DEVICE_RESET
+            | DXGI_ERROR_DRIVER_INTERNAL_ERROR
+    )
+}
+
 impl Gpu {
     unsafe fn acquire() -> Option<Rc<Self>> {
         GPU.try_with(|slot| {
-            if let Some(gpu) = slot.borrow().upgrade().filter(|gpu| !gpu.lost.get()) {
-                if gpu.d3d.GetDeviceRemovedReason().is_ok() {
+            if let Some(gpu) = slot.borrow().upgrade() {
+                if gpu.check_device() {
                     return Some(gpu);
                 }
-                gpu.lost.set(true);
             }
             let gpu = Rc::new(Self::create()?);
             slot.replace(Rc::downgrade(&gpu));
@@ -119,16 +130,18 @@ impl Gpu {
         })
     }
 
-    unsafe fn record_failure(&self, error: &Error) {
-        if matches!(
-            error.code(),
-            D2DERR_RECREATE_TARGET
-                | DXGI_ERROR_DEVICE_HUNG
-                | DXGI_ERROR_DEVICE_REMOVED
-                | DXGI_ERROR_DEVICE_RESET
-        ) || self.d3d.GetDeviceRemovedReason().is_err()
-        {
+    unsafe fn check_device(&self) -> bool {
+        if !self.lost.get() && self.d3d.GetDeviceRemovedReason().is_err() {
             self.lost.set(true);
+        }
+        !self.lost.get()
+    }
+
+    unsafe fn record_failure(&self, error: &Error) {
+        if is_device_loss(error.code()) {
+            self.lost.set(true);
+        } else {
+            self.check_device();
         }
     }
 }
@@ -150,21 +163,35 @@ impl Compositor {
     /// Use on the HWND's owning UI thread, with one compositor per window.
     pub(crate) unsafe fn new(hwnd: windows_sys::Win32::Foundation::HWND) -> Option<Self> {
         let gpu = Gpu::acquire()?;
-        let device: IDCompositionDesktopDevice = DCompositionCreateDevice2(&gpu.d2d).ok()?;
-        let target = device.CreateTargetForHwnd(HWND(hwnd), false).ok()?;
-        let visual = device.CreateVisual().ok()?;
-        target.SetRoot(&visual).ok()?;
-        Some(Self {
+        match Self::attach(hwnd, &gpu) {
+            Ok(compositor) => Some(compositor),
+            Err(error) => {
+                gpu.record_failure(&error);
+                None
+            }
+        }
+    }
+
+    unsafe fn attach(hwnd: windows_sys::Win32::Foundation::HWND, gpu: &Rc<Gpu>) -> Result<Self> {
+        let device: IDCompositionDesktopDevice = DCompositionCreateDevice2(&gpu.d2d)?;
+        let target = device.CreateTargetForHwnd(HWND(hwnd), false)?;
+        let visual = device.CreateVisual()?;
+        target.SetRoot(&visual)?;
+        Ok(Self {
             target: Some(target),
             visual,
             strip: None,
             device,
-            gpu,
+            gpu: Rc::clone(gpu),
         })
     }
 
     pub(crate) fn adapter(&self) -> &str {
         &self.gpu.adapter
+    }
+
+    pub(crate) fn device_lost(&self) -> bool {
+        self.gpu.lost.get()
     }
 
     /// Fill the damaged area of the strip in client pixels. The callback uses the supplied
@@ -175,15 +202,17 @@ impl Compositor {
         width: u32,
         height: u32,
         damage: windows_sys::Win32::Foundation::RECT,
-        draw: impl FnOnce(&ID2D1DeviceContext) -> bool,
+        draw: impl FnOnce(&ID2D1DeviceContext) -> Result<bool>,
     ) -> bool {
         if self.target.is_none() {
             return false;
         }
-        if width != 0 && height != 0 && !self.gpu.lost.get() {
+        if width != 0 && height != 0 && !self.device_lost() {
             match self.draw_strip(width, height, damage, draw) {
                 Ok(true) => return true,
-                Ok(false) => (),
+                Ok(false) => {
+                    self.gpu.check_device();
+                }
                 Err(error) => self.gpu.record_failure(&error),
             }
         }
@@ -196,7 +225,7 @@ impl Compositor {
         width: u32,
         height: u32,
         damage: windows_sys::Win32::Foundation::RECT,
-        draw: impl FnOnce(&ID2D1DeviceContext) -> bool,
+        draw: impl FnOnce(&ID2D1DeviceContext) -> Result<bool>,
     ) -> Result<bool> {
         let size = (width, height);
         let fresh = self.strip.as_ref().is_none_or(|strip| strip.size != size);
@@ -254,6 +283,7 @@ impl Compositor {
         let drawn = draw(context);
         context.PopAxisAlignedClip();
         update.finish()?;
+        let drawn = drawn?;
         if drawn {
             self.device.Commit()?;
         }
@@ -265,6 +295,27 @@ impl Compositor {
             let _ = target.SetRoot(None::<&IDCompositionVisual>);
             let _ = self.device.Commit();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG};
+
+    #[test]
+    fn only_device_failure_codes_invalidate_the_shared_gpu_directly() {
+        for error in [
+            D2DERR_RECREATE_TARGET,
+            DXGI_ERROR_DEVICE_HUNG,
+            DXGI_ERROR_DEVICE_REMOVED,
+            DXGI_ERROR_DEVICE_RESET,
+            DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+        ] {
+            assert!(is_device_loss(error));
+        }
+        assert!(!is_device_loss(E_FAIL));
+        assert!(!is_device_loss(E_INVALIDARG));
     }
 }
 

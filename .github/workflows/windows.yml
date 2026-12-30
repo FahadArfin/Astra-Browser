@@ -31,6 +31,10 @@ jobs:
           restore-keys: win64-1.101-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}-
       - name: Compile Windows executable
         run: cargo build --release --locked --bin astra
+      - name: Daily compatibility checks on disposable profiles
+        if: github.event_name == 'workflow_dispatch'
+        timeout-minutes: 3
+        run: python -B tests/isolated_checks.py --exe "$env:CARGO_TARGET_DIR/release/astra.exe" --out out/daily --seconds 25 daily
       - name: Confirm Rust formatting
         run: cargo fmt --all -- --check
       - name: Check Windows targets

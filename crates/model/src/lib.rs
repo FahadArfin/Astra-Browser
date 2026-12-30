@@ -13,6 +13,8 @@ pub struct Tab {
     pub group: Option<u64>,
     pub workspace: String,
     pub scroll: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub closed_order: Option<u64>,
     /// Tab that was foregrounded on the last exit from its workspace.
     #[serde(skip)]
     pub workspace_selected: bool,
@@ -63,6 +65,17 @@ pub struct Window {
     pub split: Option<u64>,
     pub streaming_pair: Option<[u64; 2]>,
     pub bounds: Option<[i32; 4]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub closed_order: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub closed_group: Option<ClosedGroupLocation>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct ClosedGroupLocation {
+    pub window: u64,
+    pub pinned_position: usize,
+    pub unpinned_position: usize,
 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]

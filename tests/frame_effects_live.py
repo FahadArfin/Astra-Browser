@@ -426,23 +426,30 @@ class FrameProbe:
         def move_and_read(monitor, row, bounds):
             nonlocal previous_viewport
             previous_dpi = self.title.dpi
+            check_new_scale = check_viewport and references[monitor] != previous_dpi
+
+            def viewport(phase, after_sequence):
+                return self.smoke.wait(
+                    f"fresh loopback WebView viewport at {references[monitor]} DPI {phase}",
+                    lambda: read_viewport(self, references[monitor], after_sequence),
+                )
+
             with measure_address_dpi(self) as read_font:
                 self.command(WM_ENTERSIZEMOVE)
                 try:
                     self.position(*bounds)
                     row.update(sample(monitor, row, settled=False))
                     row["address_font"] = read_font()
+                    if check_new_scale:
+                        row["sizing_viewport"] = viewport("during sizing", previous_viewport["sequence"])
                 finally:
                     self.command(WM_EXITSIZEMOVE)
                 row["settled"] = sample(monitor, row, settled=True)
                 row["settled"]["address_font"] = read_font()
                 assert_equal(row["settled"]["address_font"]["span_px"], row["address_font"]["span_px"],
                              "Native address glyph advances during and after sizing")
-            if check_viewport and row["dpi"] != previous_dpi:
-                row["viewport"] = self.smoke.wait(
-                    f"fresh loopback WebView viewport at {row['dpi']} DPI",
-                    lambda: read_viewport(self, row["dpi"], previous_viewport["sequence"]),
-                )
+            if check_new_scale:
+                row["viewport"] = viewport("after sizing", row["sizing_viewport"]["sequence"] - 1)
                 previous_viewport = row["viewport"]
 
         x, y, right, bottom = original
@@ -768,7 +775,8 @@ def main():
         }
     if args.dpi_only:
         report["scope"] = ("Owned frame on a non-input desktop. Independent Windows monitor DPI, native "
-                           "address and caption layout, and loopback WebView scaling across monitor round trips.")
+                           "address and caption layout, and loopback WebView scaling during and after sizing "
+                           "across monitor round trips.")
     try:
         with physical_pixels(), disposable_workspace() as workspace, loopback_fixture() as server:
             install_viewport_probe(server)

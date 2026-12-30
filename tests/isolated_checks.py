@@ -25,6 +25,15 @@ from isolated_desktop import run_on_desktop
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
+SUITES = {
+    "daily": ("login_persistence_live", "signin_popup_live", "upload_live",
+              "middle_click_live", "side_nav_live"),
+    "daily-accounts": ("passkeys_live", "password_saving_live", "permissions_origin_live", "notifications"),
+    "daily-tabs": ("recover_live", "reclaim_guards", "travel_history_live", "wheel_live"),
+    "daily-content": ("extension_panel_live", "printing_live", "pip_live", "auto_float"),
+    "daily-display": ("gpu_memory_direct2d", "frame_effects_live", "frame_motion_live"),
+}
+
 CHECKS = {
     "d3d12_live": [],
     "d3d12_residency": [
@@ -38,6 +47,11 @@ CHECKS = {
     "visual": [],
     "titlebar": [],
     "signin_popup_live": [],
+    "login_persistence_live": [],
+    "upload_live": ["--test-file-upload", "--timeout", "6"],
+    "middle_click_live": [],
+    "side_nav_live": [],
+    "notifications": [],
     "local_suggestions": [],
     "wizard": [],
     "pip_live": [],
@@ -161,6 +175,7 @@ def child(options, case):
     name = {
         "appearance_contrast": "appearance_live",
         "d3d12_residency": "d3d12_live",
+        "upload_live": "transfers",
         "download_continuity": "transfers",
         "download_close_race": "transfers",
         "media_session_keys": "media_session_live",
@@ -281,8 +296,11 @@ def main():
                        help="Use the input desktop of the dedicated hosted Edge VM")
     modes.add_argument("--hosted-interface-input", action="store_true",
                        help="Use the input desktop of the exact-candidate interface workflow")
-    parser.add_argument("cases", choices=tuple(CHECKS), nargs="+")
+    parser.add_argument("cases", choices=(*CHECKS, *SUITES), nargs="+")
     options = parser.parse_args()
+    if options.child and (len(options.cases) != 1 or options.cases[0] not in CHECKS):
+        parser.error("A child must run one individual check")
+    options.cases = [case for name in options.cases for case in SUITES.get(name, (name,))]
     options.exe, options.out = options.exe.resolve(), options.out.resolve()
     if (os.name != "nt" or not options.exe.is_file() or options.exe.name.lower() != "astra.exe"
             or not 1 <= options.seconds <= 90 or len(set(options.cases)) != len(options.cases)):

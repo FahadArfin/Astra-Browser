@@ -98,6 +98,7 @@ pub(super) struct Resize {
     pending: Cell<bool>,
     armed: Cell<bool>,
     next: Cell<Option<Instant>>,
+    compositor_deadline: Cell<Option<Instant>>,
     cadence: Cell<Option<(HMONITOR, Duration)>>,
     clock: Cell<Option<compositor::Clock>>,
     clock_attempted: Cell<bool>,
@@ -195,20 +196,26 @@ impl Resize {
     pub(super) fn display_changed(&self) {
         self.cadence.set(None);
         self.submitted.set(None);
+        self.compositor_deadline.set(None);
         self.clock.set(None);
         self.clock_attempted.set(false);
     }
 
-    fn preview_interval(&self, hwnd: HWND) -> Duration {
-        let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    fn preview_interval(
+        &self,
+        monitor: HMONITOR,
+        measure: impl FnOnce() -> Duration,
+    ) -> (Duration, bool) {
         if let Some((_, interval)) = self.cadence.get().filter(|&(cached, _)| cached == monitor) {
-            return interval;
+            return (interval, false);
         }
-        let interval = motion::display_frequency(monitor)
-            .and_then(|hz| refresh_interval(hz, 1))
-            .unwrap_or_else(desktop_interval);
+        // A submission on the old output must not defer the new output.
+        // Keep the surface pacing deadline from the last bounds update.
+        self.submitted.set(None);
+        self.compositor_deadline.set(None);
+        let interval = measure();
         self.cadence.set(Some((monitor, interval)));
-        interval
+        (interval, true)
     }
 
     // A missing export or failed query disables the counter for this drag.
@@ -334,12 +341,22 @@ impl Resize {
             self.disarm(hwnd);
             return;
         }
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let (cadence, changed_monitor) = self.preview_interval(monitor, || {
+            motion::display_frequency(monitor)
+                .and_then(|hz| refresh_interval(hz, 1))
+                .unwrap_or_else(desktop_interval)
+        });
+        if changed_monitor {
+            self.disarm(hwnd);
+        }
         // Keep exactly one trailing wakeup for the latest client rectangle.
         // A fixed short timer can fire twice before a slow desktop refresh.
         let now = Instant::now();
         if self
             .next
             .get()
+            .max(self.compositor_deadline.get())
             .filter(|&next| now < next)
             .is_some_and(|next| self.schedule(hwnd, next - now))
         {
@@ -352,13 +369,13 @@ impl Resize {
             .and_then(|_| self.completed_frame());
         if let Some(deadline) = compositor::defer_until(previous, completed, now) {
             if self.schedule(hwnd, deadline - now) {
-                self.next.set(Some(deadline));
+                self.compositor_deadline.set(Some(deadline));
                 return;
             }
         }
         self.disarm(hwnd);
         self.busy.set(true);
-        let cadence = self.preview_interval(hwnd);
+        self.compositor_deadline.set(None);
         let stretched = self
             .geometry
             .replace(Some(geometry))
@@ -521,6 +538,44 @@ mod tests {
         assert_eq!(
             next_preview(started, finished, cadence, 1920 * 1080),
             finished + DEFAULT_INTERVAL / 2
+        );
+    }
+
+    #[test]
+    fn crossing_monitors_switches_refresh_without_inheriting_compositor_deferral() {
+        let resize = Resize::default();
+        resize.begin();
+        let fast = std::ptr::without_provenance_mut(1);
+        let slow = std::ptr::without_provenance_mut(2);
+        let slow_interval = refresh_interval(60, 1).unwrap();
+        let fast_interval = refresh_interval(144, 1).unwrap();
+        let now = Instant::now();
+        let next = now + slow_interval;
+        let compositor_deadline = now + SLOWEST;
+
+        assert_eq!(
+            resize.preview_interval(slow, || slow_interval),
+            (slow_interval, true)
+        );
+        resize.next.set(Some(next));
+        resize.submitted.set(Some((1, now)));
+        resize.compositor_deadline.set(Some(compositor_deadline));
+
+        assert_eq!(
+            resize.preview_interval(slow, || panic!("cached monitor")),
+            (slow_interval, false)
+        );
+        assert_eq!(resize.compositor_deadline.get(), Some(compositor_deadline));
+        assert_eq!(
+            resize.preview_interval(fast, || fast_interval),
+            (fast_interval, true)
+        );
+        assert!(resize.submitted.get().is_none());
+        assert!(resize.compositor_deadline.get().is_none());
+        assert_eq!(resize.next.get(), Some(next));
+        assert_eq!(
+            resize.preview_interval(slow, || slow_interval),
+            (slow_interval, true)
         );
     }
 

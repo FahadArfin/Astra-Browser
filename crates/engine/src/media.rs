@@ -188,7 +188,7 @@ const SLEEP_PROBE: PCWSTR = w!(r#"
 (() => {
     if (document.visibilityState !== 'hidden' || document.readyState !== 'complete'
         || document.designMode !== 'off' || !document.body || document.hasFocus()
-        || window.onbeforeunload || window.__rustBrowserUnedited === false
+        || window.onbeforeunload || window.__rustBrowserUnedited !== true
         || document.pictureInPictureElement
         || window.documentPictureInPicture?.window || document.fullscreenElement) return null;
     const session = navigator.mediaSession;
@@ -217,17 +217,14 @@ const SLEEP_PROBE: PCWSTR = w!(r#"
         }
     }
 
-    // Only use the additional hint cases if the document-start edit watch
-    // was installed. A pagehide/unload callback cannot run from a memory
-    // target change. Never suspend such pages, even with static clearance.
-    const unedited = window.__rustBrowserUnedited === true;
+    // A pagehide/unload callback cannot run from a memory target change.
+    // Never suspend such pages, even with static clearance.
     const exitHandler = !!(window.onpagehide || window.onunload);
-    if (exitHandler && !unedited) return null;
 
     // A single same-origin YouTube replay frame may share a low memory
     // target with its paused page. It must pass the same bounded scan.
     const frames = window.frames.length;
-    if (frames && (frames !== 1 || !youtubeWatch || !unedited)) return null;
+    if (frames && (frames !== 1 || !youtubeWatch)) return null;
     function replayDocument(frame) {
         const container = 'ytd-live-chat-frame,ytm-live-chat-frame';
         if (frame.hasAttribute('srcdoc')
@@ -250,7 +247,7 @@ const SLEEP_PROBE: PCWSTR = w!(r#"
     // check, including the rest of the tree and muted preview players.
     let query;
     function committedSearch(el) {
-        if (!unedited || !el.value.length || el.value.length > 2048
+        if (!el.value.length || el.value.length > 2048
             || (el.defaultValue.length && el.defaultValue !== el.value)) return false;
         if (query === undefined) {
             query = null;
@@ -272,7 +269,7 @@ const SLEEP_PROBE: PCWSTR = w!(r#"
     // even its metadata. Limit this case to a dormant muted video. Never
     // start a request, decode a frame, pause a player or modify the source.
     function dormantPreview(el) {
-        return unedited && el instanceof HTMLVideoElement && el.preload === 'none'
+        return el instanceof HTMLVideoElement && el.preload === 'none'
             && el.autoplay === false && el.muted === true && el.ended === false
             && el.readyState === HTMLMediaElement.HAVE_NOTHING
             && el.networkState === HTMLMediaElement.NETWORK_IDLE
@@ -347,18 +344,18 @@ const SLEEP_PROBE: PCWSTR = w!(r#"
                 if (el.type === 'text' || el.type === 'search') {
                     if ((el.value.length || el.defaultValue.length) && !committedSearch(el)) return null;
                 } else if (el.type === 'checkbox' || el.type === 'radio') {
-                    if (!unedited || el.indeterminate || el.checked !== el.defaultChecked) return null;
+                    if (el.indeterminate || el.checked !== el.defaultChecked) return null;
                 } else if (!['hidden', 'submit', 'button', 'reset'].includes(el.type)) return null;
             } else if (name === 'textarea') {
                 canSleep = false;
-                if (!unedited || !(el instanceof HTMLTextAreaElement) || root.activeElement === el
+                if (!(el instanceof HTMLTextAreaElement) || root.activeElement === el
                     || el.value.length || el.defaultValue.length) return null;
             } else if (hasRole
                 && el.matches('[role~="textbox" i],[role~="searchbox" i],[role~="combobox" i]')) {
                 // Collapsed filter menus often wrap a separate input. The
                 // input and any shadow descendants still need their own scan.
                 canSleep = false;
-                if (!unedited || root.activeElement === el || el.isContentEditable
+                if (root.activeElement === el || el.isContentEditable
                     || el.matches('[role~="textbox" i],[role~="searchbox" i]')
                     || el.getAttribute('aria-expanded') !== 'false') return null;
             }
@@ -1797,6 +1794,8 @@ mod tests {
             check(feed, null);
             win.onpagehide = win.onbeforeunload = null;
             win.__rustBrowserUnedited = undefined;
+            check([div], null);
+            check([new Element('script'), div], null);
             for (const el of feed) check([el], null);
             check([preview], null);
             win.__rustBrowserUnedited = false;

@@ -70,15 +70,24 @@ async function passkeyCapability() {
     const credential = window.PublicKeyCredential;
     if (typeof credential !== 'function' ||
         typeof navigator.credentials?.create !== 'function' ||
-        typeof navigator.credentials?.get !== 'function') return ['four'];
+        typeof navigator.credentials?.get !== 'function') return 'unsupported';
     if (typeof credential.isUserVerifyingPlatformAuthenticatorAvailable !== 'function') {
-        return ['two', 'four'];
+        return 'unknown';
     }
     try {
         const available = await credential.isUserVerifyingPlatformAuthenticatorAvailable();
-        return [available ? 'two' : 'three'];
+        return available ? 'available' : 'unavailable';
     } catch {
-        return ['three', 'four'];
+        return 'failed';
+    }
+}
+
+async function passkeyAutofill() {
+    try {
+        const available = await window.PublicKeyCredential?.isConditionalMediationAvailable?.();
+        return typeof available === 'boolean' ? available : null;
+    } catch {
+        return null;
     }
 }
 
@@ -91,10 +100,15 @@ async function passkeyCapability() {
     }
     if (!isSecureContext || window.getSelection().toString() !== range.toString()) return;
     const real = await passkeyCapability();
-    const replacementAvailable = real.length !== 1 || real[0] !== 'two';
+    const autofill = real === 'unsupported' ? null : await passkeyAutofill();
+    const replacementAvailable = real !== 'available';
+    const replacementAutofill = autofill !== true;
     class FixtureCredential {
         static async isUserVerifyingPlatformAuthenticatorAvailable() {
             return replacementAvailable;
+        }
+        static async isConditionalMediationAvailable() {
+            return replacementAutofill;
         }
     }
     Object.defineProperty(window, 'PublicKeyCredential', {value: FixtureCredential});
@@ -106,8 +120,14 @@ async function passkeyCapability() {
     });
     // Signal readiness only after the page's replacement gives a different result.
     const replacement = await passkeyCapability();
-    if (replacement.join() !== (replacementAvailable ? 'two' : 'three')) return;
-    await Promise.all(real.map(signal));
+    if (replacement !== (replacementAvailable ? 'available' : 'unavailable') ||
+        await passkeyAutofill() !== replacementAutofill) return;
+    // The fixture server exposes four beacon counters. Use 'two' and 'three'
+    // to record platform and autofill independently before signaling 'one'.
+    const platformSignals = {available: 1, unavailable: 2, unsupported: 3, unknown: 4, failed: 5};
+    for (let sent = 0; sent < platformSignals[real]; sent++) await signal('two');
+    const autofillSignals = autofill === null ? 0 : autofill ? 2 : 1;
+    for (let sent = 0; sent < autofillSignals; sent++) await signal('three');
     await signal('one');
 })();
 </script>"""
@@ -138,19 +158,20 @@ addEventListener('load', () => fetch('/smoke/ready/four', {cache:'no-store', cre
 </script>"""
 
 PASSKEY_STATES = {
-    ("two",): "A built-in authenticator such as Windows Hello is available.",
-    ("three",): (
+    1: "A built-in authenticator such as Windows Hello is available.",
+    2: (
         "WebAuthn is supported, but no built-in authenticator is available. "
         "The site may still let you use a phone or a security key."
     ),
-    ("four",): "WebView2 does not expose WebAuthn on this page.",
-    (
-        "two",
-        "four",
-    ): "WebAuthn is supported, but this runtime cannot check for a built-in authenticator.",
-    ("three", "four"): (
+    3: "WebView2 does not expose WebAuthn on this page.",
+    4: "WebAuthn is supported, but this runtime cannot check for a built-in authenticator.",
+    5: (
         "Could not check WebAuthn availability in this page's WebView2 context."
     ),
+}
+PASSKEY_AUTOFILL = {
+    True: "Available on compatible sign-in forms.",
+    False: "Unavailable on this page. You can still try the website's passkey sign-in option.",
 }
 
 
@@ -239,17 +260,23 @@ class NativeToolsRun(FeatureRun):
 
     def check_passkeys(self, evidence):
         # The fixture records the genuine result before replacing its own API.
-        state = tuple(
-            name for name in ("two", "three", "four") if self.fixture.beacons(name)
-        )
+        state = self.fixture.beacons("two")
         expected = PASSKEY_STATES.get(state)
         if not expected:
             raise SmokeFailure(
                 "The fixture did not report a recognized WebAuthn capability"
             )
+        autofill_state = self.fixture.beacons("three")
+        if autofill_state > 2:
+            raise SmokeFailure(
+                "The fixture did not report a recognized passkey autofill capability"
+            )
+        autofill = (None, False, True)[autofill_state]
         evidence["passkeys_fixture"] = {
             "browser_capability": expected,
-            "page_replacement_reports_available": state != ("two",),
+            "page_replacement_reports_available": state != 1,
+            "passkey_autofill": autofill,
+            "page_replacement_reports_autofill": autofill is not True,
             "windows_capability": windows_authenticator_capability(),
         }
         origin = self.fixture.url("one").rsplit("/smoke/", 1)[0]
@@ -353,6 +380,12 @@ class NativeToolsRun(FeatureRun):
             )
         if f"\n\nWindows capability\n{windows}\n\n" not in normalized:
             raise SmokeFailure("The Windows capability disagreed with the system API")
+        autofill = PASSKEY_AUTOFILL.get(fixture.get("passkey_autofill"))
+        if autofill:
+            if f"\n\nPasskey autofill\n{autofill}\n\n" not in normalized:
+                raise SmokeFailure("Passkey autofill disagreed with the genuine WebAuthn result")
+        elif "\n\nPasskey autofill\n" in normalized:
+            raise SmokeFailure("The dialog reported passkey autofill without an available result")
         website_guidance = (
             "\n\nWebsite sign-in\n"
             "Check the website's sign-in options to see whether it accepts passkeys. "

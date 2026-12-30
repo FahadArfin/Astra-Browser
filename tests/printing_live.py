@@ -22,11 +22,12 @@ from smoke import (
     win_error,
 )
 from wheel_live import IsolatedWheel, WEBVIEW_RENDER_CLASS
-from wizard import BM_CLICK, EDIT1, FILENAME_COMBO, IDOK, assert_equal, disposable_workspace
+from wizard import BM_CLICK, DETAIL_TEXT, EDIT1, FILENAME_COMBO, IDOK, assert_equal, disposable_workspace
 
 
 TITLE = "Astra Printing Fixture"
 DIALOG_TITLE = "Print to a new PDF file"
+EXISTING_FILE_MESSAGE = "A file with that name already exists. Choose a new PDF filename."
 DEFAULT_NAMES = {"page", "page.pdf"}
 EM_SETSEL = 0x00B1
 EM_REPLACESEL = 0x00C2
@@ -106,11 +107,15 @@ def require_new_file(path):
 
 
 class PrintingBrowser(ReadingBrowser):
-    def save_pdf(self, isolated, frame, path):
-        dialog = self.dialog(DIALOG_TITLE)
+    def owned_dialog(self, isolated, frame, title):
+        dialog = self.dialog(title)
         isolated.window_thread(self, dialog)
         get_window = bind(isolated.user, "GetWindow", wintypes.HWND, wintypes.HWND, wintypes.UINT)
-        assert_equal(get_window(dialog, GW_OWNER), frame, "PDF picker owner")
+        assert_equal(get_window(dialog, GW_OWNER), frame, f"{title} dialog owner")
+        return dialog
+
+    def save_pdf(self, isolated, frame, path, *, already_exists=False):
+        dialog = self.owned_dialog(isolated, frame, DIALOG_TITLE)
 
         def filename_edit():
             candidates = []
@@ -148,7 +153,10 @@ class PrintingBrowser(ReadingBrowser):
         assert_equal(self.edit_text(save).replace("&", "").strip().casefold(), "save", "PDF save button")
         assert_equal(self.edit_text(edit), str(path), "PDF destination before saving")
         assert_equal(path.parent.resolve(strict=True), path.parent, "Disposable PDF directory")
-        require_new_file(path)
+        if already_exists:
+            assert_equal(path.is_file(), True, "Existing PDF before duplicate save")
+        else:
+            require_new_file(path)
         self.post(save, BM_CLICK)
         self.wait("the PDF save dialog to close", lambda: not self.owns(dialog))
 
@@ -270,13 +278,30 @@ def exercise(smoke, isolated, workspace, report):
 
     destination = workspace / "printing"
     destination.mkdir()
-    path = destination / "astra-printing-fixture.pdf"
+    path = destination / "Astra \u2013 mar\u00e9es.PDF"
     browser.page_command(frame, isolated, "p")  # Page → Print to &PDF…
     browser.save_pdf(isolated, frame, path)
-    browser.wait("the newly generated PDF", path.is_file)
-    report["pdf"] = inspect_pdf(path, f"http://127.0.0.1:{server.server_port}")
-    assert_equal(sorted(entry.name for entry in destination.iterdir()), [path.name], "PDF directory contents")
+    browser.wait(
+        "the new PDF and removal of its staging directory",
+        lambda: path.is_file() and [entry.name for entry in destination.iterdir()] == [path.name],
+    )
+    origin = f"http://127.0.0.1:{server.server_port}"
+    report["pdf"] = inspect_pdf(path, origin)
     print("PASS  Print to PDF produced a one-page document with the fixture's print-only link", flush=True)
+
+    original = path.stat()
+    browser.page_command(frame, isolated, "p")
+    browser.save_pdf(isolated, frame, path, already_exists=True)
+    error = browser.owned_dialog(isolated, frame, "Print to PDF")
+    message = browser.control(error, DETAIL_TEXT)
+    isolated.window_thread(browser, message)
+    assert_equal(browser.edit_text(message), EXISTING_FILE_MESSAGE, "Duplicate PDF destination message")
+    browser.close_dialog(error)
+    assert_equal(path.stat().st_ino, original.st_ino, "Original PDF file identity")
+    assert_equal(inspect_pdf(path, origin), report["pdf"], "Original PDF after duplicate save")
+    assert_equal([entry.name for entry in destination.iterdir()], [path.name], "PDF directory contents")
+    report["existing_destination"] = {"rejected": True, "original_preserved": True}
+    print("PASS  Print to PDF rejected a duplicate filename and preserved the original", flush=True)
 
     # A fresh fixture document gives preview its own event sequence. Delayed
     # events from PDF export remain associated with the first document.

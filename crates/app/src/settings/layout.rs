@@ -472,8 +472,14 @@ pub(super) fn layout() -> Template {
     form.note("Leave blank to use the browser start page.");
     form.group("Address bar");
     form.combo(SEARCH, "&Search engine");
-    form.checkbox(super::PREDICTIONS, "Show live Google and YouTube suggestions", 0);
-    form.note("Sends partial searches to Google when using Google or YouTube. Off in private windows.");
+    form.checkbox(
+        super::PREDICTIONS,
+        "Show live Google and YouTube suggestions",
+        0,
+    );
+    form.note(
+        "Sends partial searches to Google when using Google or YouTube. Off in private windows.",
+    );
     form.checkbox(HTTPS_ONLY, "Require HTTPS for &web pages", 0);
     form.note("Upgrade addresses to HTTPS and block insecure links and redirects. Localhost and loopback IP addresses can still use HTTP.");
 

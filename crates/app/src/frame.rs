@@ -444,6 +444,7 @@ impl Snapshot {
                         split: window.split,
                         streaming_pair: window.streaming_pair,
                         bounds: None,
+                        ..Window::default()
                     })
                 },
                 |prev| prev.window.clone(),
@@ -1547,6 +1548,10 @@ impl Frame {
         }
     }
 
+    pub(super) fn prune_favicons(&self) {
+        self.host.strip.prune_favicons();
+    }
+
     pub fn redraw_tab(&self, id: u64) {
         let current = self.host.view.borrow().clone();
         if let Some(view) = current {
@@ -1771,6 +1776,16 @@ fn window_text(hwnd: HWND) -> Vec<u16> {
     }
 }
 
+fn release_side_button(wid: u64, wp: WPARAM) -> LRESULT {
+    let action = match (wp >> 16) as u16 {
+        XBUTTON1 => Action::Back,
+        XBUTTON2 => Action::Forward,
+        _ => return 1,
+    };
+    queue(Msg::Act(wid, action));
+    1
+}
+
 // The stock cue banner uses the system gray text color, which can be
 // unreadable on a dark custom background. Leave all text and IME handling
 // to EDIT. Draw the hint or resting address with the same renderer as tabs.
@@ -1809,6 +1824,19 @@ unsafe extern "system" fn edit_proc(
     }
     if msg == WM_NCDESTROY {
         RemoveWindowSubclass(hwnd, Some(edit_proc), id);
+    }
+    match msg {
+        WM_XBUTTONDOWN | WM_XBUTTONDBLCLK => return 1,
+        WM_XBUTTONUP => {
+            let window = host(GetParent(hwnd)).and_then(|state| {
+                let view = state.view.borrow();
+                view.as_ref().map(|view| view.window.id)
+            });
+            if let Some(wid) = window {
+                return release_side_button(wid, wp);
+            }
+        }
+        _ => {}
     }
     if matches!(msg, WM_MOUSEWHEEL | WM_MOUSEHWHEEL) {
         let frame = GetParent(hwnd);
@@ -2937,7 +2965,18 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     let p = point(lp);
     let starts_other_press = matches!(
         msg,
-        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK
+        WM_LBUTTONDOWN
+            | WM_LBUTTONDBLCLK
+            | WM_RBUTTONDOWN
+            | WM_RBUTTONDBLCLK
+            | WM_XBUTTONDOWN
+            | WM_XBUTTONDBLCLK
+            | WM_NCLBUTTONDOWN
+            | WM_NCLBUTTONDBLCLK
+            | WM_NCRBUTTONDOWN
+            | WM_NCRBUTTONDBLCLK
+            | WM_NCXBUTTONDOWN
+            | WM_NCXBUTTONDBLCLK
     );
     if (starts_other_press || (msg == WM_ACTIVATE && wp as u16 == WA_INACTIVE as u16))
         && state.middle_press.take().is_some()
@@ -2968,6 +3007,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             | WM_MBUTTONDOWN
             | WM_MBUTTONDBLCLK
             | WM_XBUTTONDOWN
+            | WM_XBUTTONDBLCLK
+            | WM_NCXBUTTONDOWN
+            | WM_NCXBUTTONDBLCLK
             | WM_KEYDOWN
             | WM_SYSKEYDOWN
             | WM_CONTEXTMENU
@@ -3450,16 +3492,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 }
             }
         }
-        WM_XBUTTONDOWN => return 1,
-        WM_XBUTTONUP => {
-            let action = if (wp >> 16) as u16 == XBUTTON1 {
-                Action::Back
-            } else {
-                Action::Forward
-            };
-            queue(Msg::Act(wid, action));
+        WM_XBUTTONDOWN | WM_XBUTTONDBLCLK | WM_NCXBUTTONDOWN | WM_NCXBUTTONDBLCLK => {
+            // Each click queues navigation on release, including in a double-click.
             return 1;
         }
+        WM_XBUTTONUP | WM_NCXBUTTONUP => return release_side_button(wid, wp),
         crate::transport::BUTTON => {
             let cmd = match lp {
                 1 => engine::media::Command::Play,

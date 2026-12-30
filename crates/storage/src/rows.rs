@@ -1,5 +1,5 @@
 use crate::privacy;
-use model::{Group, Link, Settings, State, Tab, Window};
+use model::{ClosedGroupLocation, Group, Link, Settings, State, Tab, Window};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -91,6 +91,10 @@ struct WindowHeader {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     streaming_pair: Option<[u64; 2]>,
     bounds: Option<[i32; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    closed_order: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    closed_group: Option<ClosedGroupLocation>,
 }
 
 impl Snapshot {
@@ -238,6 +242,8 @@ fn capture_windows<'a>(
                     split: window.split,
                     streaming_pair: window.streaming_pair,
                     bounds: window.bounds,
+                    closed_order: window.closed_order,
+                    closed_group: window.closed_group,
                 },
                 tabs: TabPages::capture(&window.tabs, old.map(|old| &old.tabs)),
                 groups: Pages::capture(&window.groups, old.map(|old| &old.groups)),
@@ -440,6 +446,8 @@ fn push_window(windows: &mut Vec<Window>, position: i64, payload: &str) -> Resul
         split: header.split,
         streaming_pair: header.streaming_pair,
         bounds: header.bounds,
+        closed_order: header.closed_order,
+        closed_group: header.closed_group,
         tabs: Vec::new(),
         groups: Vec::new(),
     };

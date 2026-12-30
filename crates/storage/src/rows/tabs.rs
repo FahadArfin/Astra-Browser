@@ -16,6 +16,8 @@ struct Row<T> {
     group: Option<u64>,
     workspace: T,
     scroll: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    closed_order: Option<u64>,
 }
 
 impl<T> Row<T> {
@@ -30,6 +32,7 @@ impl<T> Row<T> {
             group: self.group,
             workspace,
             scroll: self.scroll,
+            closed_order: self.closed_order,
         }
     }
 }
@@ -46,6 +49,7 @@ impl<'a> From<&'a Tab> for Row<&'a str> {
             group: tab.group,
             workspace: &tab.workspace,
             scroll: tab.scroll,
+            closed_order: tab.closed_order,
         }
     }
 }

@@ -8,6 +8,8 @@ Use --test-download-continuity on an isolated desktop to check the native
 close guard against a download that is still receiving a response.
 Use --test-download-close-race to check a second download admitted while
 the first close warning is already open.
+Use --test-file-upload on an isolated desktop to select a temporary file in
+the WebView2 native chooser and verify its multipart upload to loopback.
 """
 
 import argparse
@@ -32,17 +34,52 @@ import time
 from urllib.parse import urlsplit
 from uuid import UUID
 
-from closing import IDCANCEL, IDOK, WM_COMMAND
-from features import FeatureRun, GW_OWNER, powershell
+from features import FeatureRun, GW_OWNER, IDOK, WM_COMMAND, powershell
 from isolated_checks import check_desktop
-from smoke import PW_RENDERFULLCONTENT, VK_CONTROL, WM_CLOSE, WM_GETTEXT, Smoke, SmokeFailure, bind, win_error
+from smoke import PW_RENDERFULLCONTENT, VK_CONTROL, WM_CLOSE, WM_GETTEXT, WM_SETTEXT, Smoke, SmokeFailure, bind, win_error
 from wheel_live import IsolatedWheel
-from wizard import TDM_CLICK_BUTTON
+from wizard import BM_CLICK, EDIT1, FILENAME_COMBO, TDM_CLICK_BUTTON
 
 
 TRANSFER_ERRORS = (OSError, SmokeFailure, subprocess.SubprocessError)
+IDCANCEL = 2
 PDF_COLORS = ((211, 71, 113), (19, 131, 160))
 UPLOAD_NAME = "astra-transfer.txt"
+FILE_UPLOAD_PATH = "/file-upload"
+WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP, MK_LBUTTON = 0x0200, 0x0201, 0x0202, 0x0001
+GA_PARENT, GA_ROOTOWNER = 1, 3
+FILE_UPLOAD_PAGE = b"""<!doctype html><meta charset="utf-8">
+<title>Astra file upload fixture</title><link rel="icon" href="data:,">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none';
+  img-src data:; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'">
+<style>button { position: fixed; inset: 0; width: 100%; height: 100%; }</style>
+<form><input type="file" name="sample" hidden required>
+<button type="button">Choose test file</button></form>
+<script>
+const form = document.querySelector('form');
+const field = form.elements.sample;
+document.querySelector('button').addEventListener('click', event => {
+  if (event.isTrusted && navigator.userActivation.isActive) {
+    navigator.sendBeacon(location.pathname + '/activated');
+    field.click();
+  } else {
+    document.title = 'Astra file upload click lacked trusted activation';
+  }
+});
+field.addEventListener('change', async event => {
+  if (!event.isTrusted || field.files.length !== 1) return;
+  try {
+    const response = await fetch(location.pathname, {method: 'POST', body: new FormData(form)});
+    document.title = response.ok && await response.text() === 'verified\\n'
+      ? 'Astra disk upload verified' : 'Astra disk upload rejected';
+  } catch {
+    document.title = 'Astra disk upload failed';
+  }
+});
+addEventListener('load', () => requestAnimationFrame(() => {
+  navigator.sendBeacon(location.pathname + '/ready');
+}), {once: true});
+</script>"""
 DOWNLOADS_ID = UUID("374de290-123f-4565-9164-39c4925e467b")
 UNSAFE_FILE_ATTRIBUTES = (
     stat.FILE_ATTRIBUTE_REPARSE_POINT | stat.FILE_ATTRIBUTE_OFFLINE
@@ -223,6 +260,7 @@ class TransferServer(ThreadingHTTPServer):
         self.ready = Counter()
         self.lock = threading.Lock()
         self.payload = f"Astra synthetic upload {secrets.token_hex(16)}\n"
+        self.upload_file = None
         self.pdf = build_pdf()
         self.download_name = f"Astra-Download-Check-{secrets.token_hex(16)}.txt"
         self.download_payload = f"Astra download check {self.download_name}\n".encode()
@@ -282,6 +320,8 @@ fetch('/upload', {{ method: 'POST', body: parts }}).then(response => {{
 }});
 </script>"""
             self.respond(200, "text/html; charset=utf-8", body.encode())
+        elif path == FILE_UPLOAD_PATH and self.server.upload_file is not None:
+            self.respond(200, "text/html; charset=utf-8", FILE_UPLOAD_PAGE)
         elif path == "/inline.pdf":
             self.respond(200, "application/pdf", self.server.pdf, disposition="inline")
             self.server.mark("inline_pdf")
@@ -339,7 +379,26 @@ fetch('/upload', {{ method: 'POST', body: parts }}).then(response => {{
             self.server.mark("late_download_disconnected")
 
     def do_POST(self):
-        if urlsplit(self.path).path != "/upload":
+        path = urlsplit(self.path).path
+        signal = {FILE_UPLOAD_PATH + "/ready": "disk_upload_page_ready",
+                  FILE_UPLOAD_PATH + "/activated": "disk_upload_activated"}.get(path)
+        if signal and self.server.upload_file is not None:
+            if self.headers.get("Origin") != self.server.url("") or self.headers.get("Content-Length", "0") != "0":
+                self.respond(403, "text/plain")
+                return
+            self.server.mark(signal)
+            self.respond(204, "text/plain")
+            return
+        if path == FILE_UPLOAD_PATH and self.server.upload_file is not None:
+            if self.headers.get("Origin") != self.server.url(""):
+                self.respond(403, "text/plain")
+                return
+            name, expected = self.server.upload_file
+            event = "matched_disk_upload"
+        elif path == "/upload":
+            name, expected = UPLOAD_NAME, self.server.payload.encode()
+            event = "matched_upload"
+        else:
             self.respond(404, "text/plain")
             return
         try:
@@ -363,13 +422,13 @@ fetch('/upload', {{ method: 'POST', body: parts }}).then(response => {{
         if (
             part.get_content_disposition() != "form-data"
             or part.get_param("name", header="Content-Disposition") != "sample"
-            or part.get_filename() != UPLOAD_NAME
+            or part.get_filename() != name
             or part.get_content_type() != "text/plain"
-            or part.get_payload(decode=True) != self.server.payload.encode()
+            or part.get_payload(decode=True) != expected
         ):
             self.respond(422, "text/plain")
             return
-        self.server.mark("matched_upload")
+        self.server.mark(event)
         self.respond(200, "text/plain", b"verified\n")
 
     def log_message(self, format, *args):
@@ -488,6 +547,143 @@ class Transfers(Smoke):
             "bytes_received": len(self.server.payload.encode()),
             "source": "synthetic File",
         }
+
+    def upload_file(self, frame, isolated):
+        path = self.profile.parent / f"Astra upload {secrets.token_hex(12)}.txt"
+        payload = self.server.payload.encode()
+        with path.open("xb") as stream:
+            stream.write(payload)
+        self.server.upload_file = path.name, payload
+
+        url = self.server.url(FILE_UPLOAD_PATH)
+        self.browser.navigate(frame, url)
+        self.wait("the loopback file upload page", lambda: (
+            self.server.observed("disk_upload_page_ready")
+            and self.browser.state(frame) == ("Astra file upload fixture \u2014 Astra", url)))
+        widget, point = self.wait("the upload page's WebView2 widget",
+                                  lambda: isolated.target(self.browser, frame))
+
+        user = isolated.user
+        hwnd = wintypes.HWND
+        ancestor = bind(user, "GetAncestor", hwnd, hwnd, wintypes.UINT)
+        enum_children = bind(user, "EnumChildWindows", wintypes.BOOL, hwnd,
+                             self.native.enumerator, wintypes.LPARAM)
+        control_id = bind(user, "GetDlgCtrlID", ctypes.c_int, hwnd)
+        enabled = bind(user, "IsWindowEnabled", wintypes.BOOL, hwnd)
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        query_job = bind(kernel, "QueryInformationJobObject", wintypes.BOOL, wintypes.HANDLE,
+                         ctypes.c_int, wintypes.LPVOID, wintypes.DWORD, wintypes.LPVOID)
+
+        def job_members():
+            # WebView2 may create the Open dialog in a separate process.
+            # Query membership in the disposable runner job shared with Astra.
+            info = ctypes.create_string_buffer(8 + 256 * ctypes.sizeof(ctypes.c_size_t))
+            if not query_job(None, 3, info, len(info), None):  # JobObjectBasicProcessIdList
+                raise SmokeFailure(str(win_error("QueryInformationJobObject(upload fixture)")))
+            count = ctypes.cast(info, ctypes.POINTER(wintypes.DWORD))[1]
+            entries = ctypes.cast(ctypes.byref(info, 8), ctypes.POINTER(ctypes.c_size_t))
+            members = set(entries[:count])
+            if not {os.getpid(), self.browser.process.pid, self.native.pid(widget)} <= members:
+                raise SmokeFailure("The upload fixture and WebView2 are outside the same disposable job")
+            return members
+
+        def window_class(window):
+            name = ctypes.create_unicode_buffer(128)
+            self.native.class_name(window, name, len(name))
+            return name.value
+
+        def related_dialog(window):
+            return (self.native.visible(window) and window_class(window) == "#32770"
+                    and ancestor(window, GA_ROOTOWNER) == frame and self.native.pid(window) in job_members())
+
+        def dialogs(*, owned=True):
+            found = []
+
+            @self.native.enumerator
+            def visit(window, _):
+                if (related_dialog(window) if owned else
+                        self.native.visible(window) and window_class(window) == "#32770"):
+                    found.append(window)
+                return True
+
+            self.native.enum_windows(visit, 0)
+            return found
+
+        job_members()
+        if dialogs(owned=False) or self.server.observed("matched_disk_upload"):
+            raise SmokeFailure("Unexpected chooser or upload before fixture input")
+        if not isolated.to_client(widget, ctypes.byref(point)):
+            raise win_error("ScreenToClient(upload widget)")
+        coordinates = (point.x & 0xFFFF) | ((point.y & 0xFFFF) << 16)
+        isolated.window_thread(self.browser, widget)
+        if (not self.native.post_message(widget, WM_MOUSEMOVE, 0, coordinates)
+                or not self.native.post_message(widget, WM_LBUTTONDOWN, MK_LBUTTON, coordinates)
+                or not self.native.post_message(widget, WM_LBUTTONUP, 0, coordinates)):
+            raise win_error("PostMessageW(upload input click)")
+        self.wait("trusted activation of the fixture upload input",
+                  lambda: self.server.observed("disk_upload_activated"))
+        (dialog,) = self.wait("a single chooser owned by the fixture", lambda: (
+            windows if len(windows := dialogs()) == 1 else None))
+
+        def chooser_controls():
+            candidates = {"filename": [], "open": []}
+            pid = self.native.pid(dialog)
+
+            @self.native.enumerator
+            def visit(window, _):
+                if self.native.pid(window) != pid or not self.native.visible(window) or not enabled(window):
+                    return True
+                kind = window_class(window)
+                if kind == "Button" and control_id(window) == IDOK:
+                    candidates["open"].append(window)
+                if kind == "Edit":
+                    parent = ancestor(window, GA_PARENT)
+                    while parent and parent != dialog and self.native.pid(parent) == pid:
+                        if control_id(parent) == FILENAME_COMBO:
+                            break
+                        parent = ancestor(parent, GA_PARENT)
+                    if control_id(window) == EDIT1 or (parent and parent != dialog
+                            and self.native.pid(parent) == pid and control_id(parent) == FILENAME_COMBO):
+                        candidates["filename"].append(window)
+                return True
+
+            enum_children(dialog, visit, 0)
+            if all(len(matches) == 1 for matches in candidates.values()):
+                return candidates["filename"][0], candidates["open"][0]
+            return None
+
+        edit, button = self.wait("unique filename and Open controls", chooser_controls)
+        isolated.window_thread(self.browser, dialog)
+        for control in (edit, button):
+            isolated.window_thread(self.browser, control)
+        if not related_dialog(dialog) or chooser_controls() != (edit, button):
+            raise SmokeFailure("The file chooser or its controls changed before selection")
+
+        def send(control, message, value, buffer):
+            result = ctypes.c_size_t()
+            if not self.native.send_timeout(control, message, value, ctypes.addressof(buffer),
+                                            0x23, 750, ctypes.byref(result)):
+                raise win_error("SendMessageTimeoutW(file chooser)")
+            return result.value
+
+        native_path = ctypes.create_unicode_buffer(str(path))
+        if not send(edit, WM_SETTEXT, 0, native_path):
+            raise SmokeFailure("The chooser rejected the disposable path")
+        readback = ctypes.create_unicode_buffer(len(native_path))
+        send(edit, WM_GETTEXT, len(readback), readback)
+        if readback.value != str(path) or not related_dialog(dialog) or chooser_controls() != (edit, button):
+            raise SmokeFailure("The chooser did not retain the disposable path")
+        if not self.native.post_message(button, BM_CLICK, 0, 0):
+            raise win_error("PostMessageW(file chooser Open)")
+        self.wait("exact disk-file upload and browser acknowledgment", lambda: (
+            self.server.observed("matched_disk_upload") and not dialogs()
+            and self.browser.state(frame) == ("Astra disk upload verified \u2014 Astra", url)))
+        with self.server.lock:
+            if self.server.ready["matched_disk_upload"] != 1:
+                raise SmokeFailure("The fixture received multiple matching uploads")
+        path.unlink()
+        return {"bytes_received": len(payload), "sha256": hashlib.sha256(payload).hexdigest(),
+                "source": "disposable disk file picked in WebView2", "destination": "IPv4 loopback"}
 
     def inline_pdf(self, frame):
         url = self.server.url("/inline.pdf")
@@ -738,6 +934,8 @@ def main():
     parser.add_argument("--out", type=Path, default=Path("out/transfers"))
     parser.add_argument("--timeout", type=float, default=30)
     download = parser.add_mutually_exclusive_group()
+    download.add_argument("--test-file-upload", action="store_true",
+                          help="Only test the native file chooser and upload to the loopback fixture")
     download.add_argument("--test-local-download", action="store_true",
                           help="Opt in to using Windows' verified local Downloads known folder")
     download.add_argument("--test-download-continuity", action="store_true",
@@ -751,7 +949,9 @@ def main():
     if not 0 < args.timeout < float("inf"):
         parser.error("--timeout must be positive and finite")
     isolated = None
-    if args.test_download_continuity or args.test_download_close_race:
+    if args.test_file_upload and any(key.upper().startswith("WEBVIEW2_") for key in os.environ):
+        parser.error("WebView2 startup overrides are present")
+    if args.test_file_upload or args.test_download_continuity or args.test_download_close_race:
         check_desktop()
         isolated = IsolatedWheel()
     args.out.mkdir(parents=True, exist_ok=True)
@@ -774,7 +974,10 @@ def main():
             try:
                 test.start(restore=False)
                 (frame,) = test.wait("one Astra test frame", lambda: test.window_count(1))
-                routine_checks = () if isolated else (("upload", test.upload), ("inline_pdf", test.inline_pdf))
+                if args.test_file_upload:
+                    routine_checks = (("file_upload", lambda window: test.upload_file(window, isolated)),)
+                else:
+                    routine_checks = () if isolated else (("upload", test.upload), ("inline_pdf", test.inline_pdf))
                 for name, trial in routine_checks:
                     try:
                         checks[name] = {"status": "passed", **trial(frame)}

@@ -376,6 +376,7 @@ impl App {
         self.stop_capture();
         ui::previews::clear_all();
         ui::icons::clear_all();
+        self.prune_favicon_uploads();
         ui::release_paint_cache();
         let mut queue = Vec::new();
         for (&id, l) in &self.live {

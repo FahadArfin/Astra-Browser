@@ -944,12 +944,9 @@ impl DragMotion {
 
     pub(super) fn drop_intent(&self, id: u64, point: POINT) -> Option<u64> {
         let state = self.preview.borrow();
-        let Some(p) = state
+        let p = state
             .as_ref()
-            .filter(|p| p.can_group && p.tabs[p.dragged].id == id)
-        else {
-            return None;
-        };
+            .filter(|p| p.can_group && p.tabs[p.dragged].id == id)?;
         let left = p.tabs[p.dragged].axis + p.dragged_offset;
         if (p.position(point) - left).abs() > p.group_slop {
             return None;

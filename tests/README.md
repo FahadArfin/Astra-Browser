@@ -1,5 +1,34 @@
 # Local Windows validation
 
+## Daily compatibility suite
+
+Run this quick check on Windows with WebView2 and a fresh output path. The manual
+**Build and test Astra** workflow runs it against its own release build too.
+
+    python -B tests/isolated_checks.py --exe target/release/astra.exe --out out/daily --seconds 25 daily
+
+The runner uses separate non-input desktops and disposable profiles. It checks
+session cookies across restart, opener callbacks for sign-in and checkout,
+actual file selection and upload, middle-click tab closure and mouse side buttons.
+Each check has its own timeout. A timeout or failure returns a nonzero exit.
+See summary.json for the binary hash and times, and the corresponding log for details.
+
+For focused follow-up, replace daily with a suite below and use a fresh output
+path. Allow up to 60 seconds per case for multi-restart and graphics fixtures.
+
+| Suite | Coverage |
+| --- | --- |
+| daily-accounts | Passkey capability, password preferences, origin permissions, notifications |
+| daily-tabs | Crash recovery, sleeping safeguards, history menus, mouse wheel |
+| daily-content | Extension lifecycle, print to PDF, floating video and automatic floating |
+| daily-display | Direct2D memory, monitor transitions and frame motion on supported hardware |
+
+These checks do not sign in to third-party accounts, authorize payments or perform
+a Windows Hello ceremony. Physical file drops, driver resets, high-refresh presentation,
+multi-monitor behavior and long-session memory still require suitable hardware or
+a separate desktop run.
+
+
 Use an interactive Windows 11 x64 desktop. These checks open and close windows. Run one benchmark at a time and avoid other GPU-heavy jobs. Each automation uses temporary data and the supplied executable. The lifecycle and visual checks seed settings in a closed test profile. A failure can leave test files in the Windows temporary directory. Do not point an existing browser at any of the generated data.
 
 From the repository root in PowerShell 7, build and run the unit tests with `scripts/build.ps1`. That script runs locked workspace checks with Clippy warnings denied, rustfmt, the companion tests and the release build. Use Python 3.11 or newer. The primary controlled desktop tests use Win32, local HTTP fixtures and the WebView2 runtime. Web application automation uses Python Playwright for the isolated source Chromium instance. The media diagnostics need FFmpeg with libx264 and WebSockets 15 or 16.

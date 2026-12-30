@@ -98,6 +98,8 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             body = b"<!doctype html><title>Setup</title>"
         elif page == "other":
             body = b"<!doctype html><title>Destination</title><h1>Second tab</h1>"
+        elif page == "alternate":
+            body = b"<!doctype html><title>Alternate destination</title><h1>Alternate tab</h1>"
         elif page == "navigated":
             body = b"<!doctype html><title>Navigated video tab</title>"
         elif page == "advance" and case == "on":
@@ -275,6 +277,7 @@ class AutoFloat(smoke.Smoke):
         browser, main = self.browser, self.main
         base = f"http://127.0.0.1:{self.server.server_port}/{case}/"
         destination = ("Destination \u2014 Astra", base + "other")
+        alternate = ("Alternate destination \u2014 Astra", base + "alternate")
         playing = ("Floating video \u2014 Astra", base + "video")
 
         def latest():
@@ -297,8 +300,7 @@ class AutoFloat(smoke.Smoke):
             with self.server.lock:
                 return self.server.ready[f"/{case}/pip-opt-out/{str(opted_out).lower()}"]
 
-        # Prepare tab two before playback, so Ctrl+Tab is the only possible
-        # transition away from the playing document.
+        # Prepare both destination tabs before starting playback.
         browser.navigate(main, base + "prepare")
         self.wait(
             "first tab",
@@ -308,6 +310,10 @@ class AutoFloat(smoke.Smoke):
         self.blank_tab(main)
         browser.navigate(main, destination[1])
         self.wait("destination", lambda: browser.state(main) == destination)
+        browser.key(main, ord("T"), smoke.VK_CONTROL)
+        self.blank_tab(main)
+        browser.navigate(main, alternate[1])
+        self.wait("alternate destination", lambda: browser.state(main) == alternate)
         browser.key(main, ord("1"), smoke.VK_CONTROL)
         self.wait(
             "return to first tab",
@@ -358,6 +364,22 @@ class AutoFloat(smoke.Smoke):
                 and result["quality_total_frames"] >= decoded + 3,
             )
             result["frame_after_float"] = latest()
+
+            browser.key(main, ord("3"), smoke.VK_CONTROL)
+            self.wait("the alternate tab to be selected", lambda: browser.state(main) == alternate)
+            baseline = latest()
+            decoded = result["quality_total_frames"]
+            self.wait(
+                "continued playback in the same companion with another source tab selected",
+                lambda: set(self.windows()) == {main, floating}
+                and self.topmost(floating)
+                and latest() >= baseline + 3
+                and result["quality_total_frames"] >= decoded + 3,
+            )
+            result["frame_after_additional_switch"] = latest()
+            browser.key(main, ord("2"), smoke.VK_CONTROL)
+            self.wait("the second tab to be selected", lambda: browser.state(main) == destination)
+
             result["mouse_activation_result"] = self.companion_mouse_activation(floating)
             result["resize_window_pixels"] = self.resize_companion(floating)
             baseline = latest()

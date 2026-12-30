@@ -3,7 +3,10 @@ use std::{
     ffi::c_void,
     io::{Cursor, Write},
     ptr::{null, null_mut},
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    },
     time::Instant,
 };
 use windows_sys::{core::w, Win32::Networking::WinHttp::*};
@@ -35,7 +38,7 @@ impl Handle {
 
 // No credentials, cookies, redirects or arbitrary destinations. Each image has
 // both a wire limit and a separate decoded pixel budget.
-fn fetch(raw: &str) -> Option<Vec<u8>> {
+fn fetch(raw: &str, cancelled: &AtomicBool) -> Option<Vec<u8>> {
     let url = url::Url::parse(raw).ok()?;
     let host = match url.host_str()? {
         "i.ytimg.com" => w!("i.ytimg.com"),
@@ -76,7 +79,9 @@ fn fetch(raw: &str) -> Option<Vec<u8>> {
             WINHTTP_OPTION_AUTOLOGON_POLICY,
             WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH,
         )?;
-        if WinHttpSendRequest(req.0, null(), 0, null(), 0, 0, 0) == 0
+        if cancelled.load(Ordering::Relaxed)
+            || WinHttpSendRequest(req.0, null(), 0, null(), 0, 0, 0) == 0
+            || cancelled.load(Ordering::Relaxed)
             || WinHttpReceiveResponse(req.0, null_mut()) == 0
         {
             return None;
@@ -97,7 +102,7 @@ fn fetch(raw: &str) -> Option<Vec<u8>> {
         }
         let mut body = Vec::new();
         let mut buf = [0u8; 8192];
-        while started.elapsed().as_secs() < 6 {
+        while !cancelled.load(Ordering::Relaxed) && started.elapsed().as_secs() < 6 {
             let mut n = 0;
             if WinHttpReadData(req.0, buf.as_mut_ptr().cast(), 8192, &mut n) == 0 {
                 return None;
@@ -179,19 +184,41 @@ pub(super) struct Worker {
     pub request: mpsc::Sender<u32>,
     pub ready: mpsc::Receiver<Tile>,
     pub displayed: Option<Tile>,
+    cancelled: Arc<AtomicBool>,
+}
+impl Drop for Worker {
+    fn drop(&mut self) {
+        // A disconnected request channel can still contain queued keys.
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
 }
 impl Worker {
     pub fn new(sheets: Vec<Sheet>) -> Option<Self> {
+        Self::with_fetch(sheets, fetch)
+    }
+
+    fn with_fetch(
+        sheets: Vec<Sheet>,
+        fetch: impl Fn(&str, &AtomicBool) -> Option<Vec<u8>> + Send + 'static,
+    ) -> Option<Self> {
         sheets.first()?;
         let (request, rx) = mpsc::channel::<u32>();
         let (tx, ready) = mpsc::sync_channel(1);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&cancelled);
         std::thread::Builder::new()
             .name("astra-preview".into())
             .spawn(move || {
                 let mut cache: Option<(usize, image::DynamicImage, Instant)> = None;
-                while let Ok(mut key) = rx.recv() {
+                'requests: while let Ok(mut key) = rx.recv() {
                     for latest in rx.try_iter() {
+                        if stop.load(Ordering::Relaxed) {
+                            break 'requests;
+                        }
                         key = latest;
+                    }
+                    if stop.load(Ordering::Relaxed) {
+                        break;
                     }
                     let index = (key / (sheets[0].cols * sheets[0].rows)) as usize;
                     let Some(sheet) = sheets.get(index) else {
@@ -202,14 +229,21 @@ impl Worker {
                     });
                     if !fresh {
                         cache = None;
-                        let Some(img) = fetch(&sheet.url).and_then(decode) else {
+                        let bytes = fetch(&sheet.url, &stop);
+                        if stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let Some(img) = bytes.and_then(decode) else {
                             continue;
                         };
                         cache = Some((index, img, Instant::now()));
                     }
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
                     if let Some((_, img, _)) = &cache {
                         if let Some(output) = tile(sheet, img, key) {
-                            if tx.send(output).is_err() {
+                            if stop.load(Ordering::Relaxed) || tx.send(output).is_err() {
                                 break;
                             }
                         }
@@ -221,6 +255,48 @@ impl Worker {
             request,
             ready,
             displayed: None,
+            cancelled,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn dropping_playback_abandons_queued_previews_during_fetch() {
+        let (fetch_started, started) = mpsc::channel();
+        let (finish, fetch_can_finish) = mpsc::channel();
+        let (fetch_cancelled, observed) = mpsc::channel();
+        let timeout = Duration::from_secs(2);
+        let worker = Worker::with_fetch(
+            vec![Sheet {
+                url: String::new(),
+                cols: 2,
+                rows: 1,
+                fps: 1.0,
+            }],
+            move |_, cancelled| {
+                fetch_started.send(()).unwrap();
+                fetch_can_finish.recv_timeout(timeout).unwrap();
+                fetch_cancelled
+                    .send(cancelled.load(Ordering::Relaxed))
+                    .unwrap();
+                None
+            },
+        )
+        .unwrap();
+        worker.request.send(0).unwrap();
+        started.recv_timeout(timeout).unwrap();
+        worker.request.send(1).unwrap();
+        drop(worker);
+        finish.send(()).unwrap();
+        assert!(observed.recv_timeout(timeout).unwrap());
+        assert_eq!(
+            started.recv_timeout(timeout),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
     }
 }

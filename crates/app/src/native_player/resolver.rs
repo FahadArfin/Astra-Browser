@@ -1,6 +1,5 @@
 use std::ffi::OsString;
 use std::io::Read;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,11 +8,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use url::{Host, Url};
-use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-    SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-};
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 use super::{Source, Tools};
@@ -48,7 +42,7 @@ pub(super) fn resolve(
     source: &Source,
     cancel: &AtomicBool,
 ) -> Result<Streams, String> {
-    let mut command = match source {
+    let command = match source {
         Source::Youtube(page) => {
             let mut command = Command::new(&tools.yt_dlp);
             command.args([
@@ -101,7 +95,7 @@ pub(super) fn resolve(
         }
     };
 
-    let output = read_resolver_output(&mut command, cancel)?;
+    let output = read_resolver_output(command, cancel)?;
     catalog(source, &output).map_err(str::to_owned)
 }
 
@@ -248,15 +242,14 @@ fn catalog(source: &Source, output: &[u8]) -> Result<Streams, &'static str> {
 }
 
 fn read_resolver_output(
-    command: &mut Command,
+    mut command: Command,
     cancel: &AtomicBool,
 ) -> Result<Vec<u8>, &'static str> {
     if cancel.load(Ordering::Relaxed) {
         return Err(CANCELED);
     }
 
-    let job = resolver_job()?;
-    let mut child = command
+    command
         .creation_flags(CREATE_NO_WINDOW)
         .env_remove("NODE_OPTIONS")
         .env_remove("NODE_PATH")
@@ -265,14 +258,8 @@ fn read_resolver_output(
         .env_remove("SSLKEYLOGFILE")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| START_FAILED)?;
-    // SAFETY: Both handles are live and owned in this function.
-    if unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) } == 0 {
-        let _ = child.kill();
-        return Err(START_FAILED);
-    }
+        .stderr(Stdio::null());
+    let (mut child, _job) = super::job::spawn(command).map_err(|_| START_FAILED)?;
     let stdout = child.stdout.take().ok_or(START_FAILED)?;
     let (send, receive) = mpsc::sync_channel(1);
     thread::Builder::new()
@@ -313,31 +300,6 @@ fn read_resolver_output(
         }
         thread::sleep(POLL_INTERVAL);
     }
-}
-
-fn resolver_job() -> Result<OwnedHandle, &'static str> {
-    // SAFETY: Null attributes and name create a private, non-inheritable job.
-    let raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-    if raw.is_null() {
-        return Err(START_FAILED);
-    }
-    // SAFETY: Successful creation transfers ownership of the handle.
-    let job = unsafe { OwnedHandle::from_raw_handle(raw) };
-    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    // SAFETY: The size and pointer match the job information class.
-    let applied = unsafe {
-        SetInformationJobObject(
-            job.as_raw_handle(),
-            JobObjectExtendedLimitInformation,
-            std::ptr::from_ref(&limits).cast(),
-            std::mem::size_of_val(&limits) as u32,
-        )
-    };
-    if applied == 0 {
-        return Err(START_FAILED);
-    }
-    Ok(job)
 }
 
 fn parse_media_urls(

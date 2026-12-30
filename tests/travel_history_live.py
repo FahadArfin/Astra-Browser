@@ -39,10 +39,10 @@ class TravelHistory(Review):
         self.item_id = bind(user, "GetMenuItemID", w.UINT, w.HMENU, ctypes.c_int)
         self.item_state = bind(user, "GetMenuState", w.UINT, w.HMENU, w.UINT, w.UINT)
 
-    def wait_for_page(self, server, page):
+    def wait_for_page(self, server, page, previous_beacons):
         expected = (f"{title(page)} — Astra", server.url(page))
         wait_for(f"the {title(page)} document",
-                 lambda: server.beacons(page) and self.browser.state(self.frame) == expected)
+                 lambda: server.beacons(page) > previous_beacons and self.browser.state(self.frame) == expected)
 
     def open_history(self, name, pages, evidence):
         with client_for(self, self.frame) as client:
@@ -71,7 +71,9 @@ class TravelHistory(Review):
                 f"The {name} history menu did not open below and aligned with its button")
 
         handle, labels = self.labels(popup)
-        expected = [*(title(page) for page in pages), "", "Manage history"]
+        placeholder = "No earlier pages" if name == "Back" else "No later pages"
+        expected = [title(page) for page in pages] or [placeholder]
+        expected.extend(("", "Manage history"))
         evidence["labels"] = labels
         require(labels == expected, f"Unexpected {name} history labels: {labels}")
         commands = {label: self.item_id(handle, index) for index, label in enumerate(labels) if label}
@@ -81,7 +83,9 @@ class TravelHistory(Review):
                 f"The {name} entries do not have distinct native command IDs")
         for label, command in commands.items():
             state = self.item_state(handle, command, 0)  # MF_BYCOMMAND
-            require(state != INVALID_ITEM and not state & MF_UNAVAILABLE, f"The {label} history command is unavailable")
+            disabled = bool(state & MF_UNAVAILABLE)
+            require(state != INVALID_ITEM and disabled == (label == placeholder),
+                    f"The {label} history command has the wrong availability")
         return popup, handle, labels, commands
 
     def select_history_entry(self, menu, page, evidence):
@@ -106,20 +110,30 @@ class TravelHistory(Review):
     def run(self, server, evidence):
         wait_for("the native New Tab page", lambda: self.browser.state(self.frame) == BLANK)
         for page in ("one", "two", "three"):
+            previous_beacons = server.beacons(page)
             self.browser.navigate(self.frame, server.url(page))
-            self.wait_for_page(server, page)
+            self.wait_for_page(server, page, previous_beacons)
 
         back = evidence["back"] = {}
         menu = self.open_history("Back", ("two", "one"), back)
+        previous_beacons = server.beacons("one")
         self.select_history_entry(menu, "one", back)
-        self.wait_for_page(server, "one")
+        self.wait_for_page(server, "one", previous_beacons)
         back["destination"] = server.url("one")
 
         forward = evidence["forward"] = {}
         menu = self.open_history("Forward", ("two", "three"), forward)
+        previous_beacons = server.beacons("three")
         self.select_history_entry(menu, "three", forward)
-        self.wait_for_page(server, "three")
+        self.wait_for_page(server, "three", previous_beacons)
         forward["destination"] = server.url("three")
+
+        no_forward = evidence["no_forward"] = {}
+        popup, _, _, _ = self.open_history("Forward", (), no_forward)
+        self.browser.stroke(popup, VK_ESCAPE, True)
+        require(runner.wait_for(lambda: not self.menus(), 3, 0.02), "Escape did not dismiss the history menu")
+        require(self.browser.state(self.frame) == (f"{title('three')} — Astra", server.url("three")),
+                "Dismissing the history menu changed the current page")
 
 
 def run(exe, out, desktop, report):

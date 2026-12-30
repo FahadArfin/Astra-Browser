@@ -1,4 +1,4 @@
-"""Exercise popup handoff on loopback without accounts, tokens or external sites."""
+"""Exercise sign-in and checkout popup handoffs with loopback fixtures."""
 import argparse
 import json
 import os
@@ -10,25 +10,41 @@ from local_suggestions import seed_recent_search
 from smoke import FixtureHandler, Smoke, loopback_fixture
 from wizard import disposable_workspace
 
-PAGES = {
-    "/": b"""<title>Sign-in test</title><script>
-        const child = window.open('/oauth/authorize', '_blank', 'width=500,height=600');
-        addEventListener('message', event => {
+
+def opener_page(title, popup):
+    return f"""<title>{title}</title><script>
+        const child = window.open('{popup}', '_blank', 'width=500,height=600');
+        addEventListener('message', event => {{
             if (event.origin === location.origin && event.source === child && event.data === 'done')
                 document.title = 'Callback received';
-        });
-        </script>""",
-    "/oauth/authorize": b"""<title>Sign in</title><script>
+        }});
+        </script>""".encode()
+
+
+CALLBACK_PAGE = b"""<title>Popup callback</title><script>
         window.onload = () => {
             if (!opener) { document.title = 'Missing opener'; return; }
             opener.postMessage('done', location.origin);
             window.close();
         };
-        </script>""",
+        </script>"""
+
+PAGES = {
+    "/": opener_page("Sign-in test", "/oauth/authorize"),
+    "/oauth/authorize": CALLBACK_PAGE,
+    "/store": opener_page("Checkout test", "/checkout/start"),
+    "/payment/return": CALLBACK_PAGE,
 }
 
 
 def serve(self):
+    if self.path == "/checkout/start":
+        self.send_response(302)
+        self.send_header("Location", "/payment/return")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+        return
+
     body = PAGES.get(self.path, b"")
     self.send_response(200 if body else 404)
     self.send_header("Content-Type", "text/html")
@@ -63,14 +79,16 @@ def main():
         try:
             frame, = smoke.wait("one frame", lambda: smoke.window_count(1))
             smoke.blank_tab(frame)
-            smoke.browser.navigate(frame, origin + "/")
+            for path, label in [("/", "Sign-in"), ("/store", "Checkout")]:
+                opener_url = origin + path
+                smoke.browser.navigate(frame, opener_url)
 
-            def returned():
-                title, address = smoke.browser.state(frame)
-                return address == origin + "/" and title.startswith("Callback received")
+                def returned():
+                    title, address = smoke.browser.state(frame)
+                    return address == opener_url and title.startswith("Callback received")
 
-            smoke.wait("verified popup message and return to original tab", returned)
-            smoke.passed("Sign-in retained the exact opener, returned a message and closed")
+                smoke.wait(f"{label} message and return to original tab", returned)
+                smoke.passed(f"{label} retained the exact opener, returned a message and closed")
         finally:
             smoke.browser.cleanup()
 

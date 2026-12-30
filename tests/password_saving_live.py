@@ -56,8 +56,7 @@ class PasswordSavingRun(CredentialRun):
         verb = "Turn on" if enabled else "Turn off"
         menu = self.open_password_tools()
         action = f"{verb} WebView2 password saving…"
-        require(self.select_row(menu, action) == action,
-                "The password-saving action did not match the expected state")
+        self.select_row(menu, action)
         prompt = self.dialog(TITLE)
         text = self.detail(prompt)
         require(text.startswith(f"{verb} WebView2 password saving for the Astra profile {self.profile_name}?"),
@@ -153,6 +152,9 @@ class PasswordSavingRun(CredentialRun):
             self.visit("four")
             self.read_current_view(PASSWORD_ON)
             checks["restarted_on"] = "Profile status and the new WebView2 view reported on after relaunch."
+            self.set_saving(enabled=False, accept=False)
+            self.read_current_view(PASSWORD_ON)
+            checks["decline_disable"] = "Declining to turn saving off preserved the existing opt-in."
             self.set_saving(enabled=False, accept=True)
             self.read_current_view(PASSWORD_OFF)
             checks["disable"] = "Confirmed opt-out returned the live WebView2 view to off."

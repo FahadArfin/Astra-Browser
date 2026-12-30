@@ -1,5 +1,5 @@
 use crate::navigation::credentials::redact_archived_tab;
-use crate::{Group, Session, Tab, Window};
+use crate::{ClosedGroupLocation, Group, Session, Tab, Window};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use url::Url;
 
@@ -363,11 +363,14 @@ impl Session {
         let Some((window_index, tab_index)) = self.tab_location(id) else {
             return;
         };
+        let closed_order = self.next_closed_order();
         if self.windows[window_index].tabs.len() == 1 {
             let mut window = self.windows.remove(window_index);
             shrink_sparse(&mut self.windows);
             // The final tab can be restored from either recently closed command.
             redact_archived_tab(&mut window.tabs[0]);
+            window.closed_order = Some(closed_order);
+            window.tabs[0].closed_order = Some(closed_order);
             let combined = ArchiveSize::tab(&window.tabs[0]).plus(ArchiveSize::window(&window));
             if CLOSED_BUDGET.fits(combined) {
                 compact_closed_window(&mut window);
@@ -378,6 +381,7 @@ impl Session {
         } else {
             let mut tab = self.windows[window_index].remove_tab(tab_index);
             redact_archived_tab(&mut tab);
+            tab.closed_order = Some(closed_order);
             if CLOSED_BUDGET.fits(ArchiveSize::tab(&tab)) {
                 compact_closed_tab(&mut tab);
             }
@@ -388,13 +392,77 @@ impl Session {
 
     pub fn close_window(&mut self, wid: u64) {
         if let Some(index) = self.windows.iter().position(|window| window.id == wid) {
-            let mut window = self.windows.remove(index);
+            let window = self.windows.remove(index);
             shrink_sparse(&mut self.windows);
-            window.tabs.iter_mut().for_each(redact_archived_tab);
-            if CLOSED_BUDGET.fits(ArchiveSize::window(&window)) {
-                compact_closed_window(&mut window);
-            }
-            self.closed_windows.push(window);
+            self.push_closed_window(window);
+            self.trim_closed_history(true);
+        }
+    }
+
+    /// Archive the recovered session in window order and return the number of omitted entries.
+    pub fn archive_open_windows(&mut self) -> usize {
+        let before = self.closed.len() + self.closed_windows.len() + self.windows.len();
+        for window in std::mem::take(&mut self.windows) {
+            self.push_closed_window(window);
+        }
+        self.trim_closed_history(true);
+        before - self.closed.len() - self.closed_windows.len()
+    }
+
+    fn next_closed_order(&self) -> u64 {
+        self.closed
+            .last()
+            .and_then(|tab| tab.closed_order)
+            .max(
+                self.closed_windows
+                    .last()
+                    .and_then(|window| window.closed_order),
+            )
+            .unwrap_or_default()
+            .saturating_add(1)
+    }
+
+    fn push_closed_window(&mut self, mut window: Window) {
+        window.closed_order = Some(self.next_closed_order());
+        window.tabs.iter_mut().for_each(redact_archived_tab);
+        if CLOSED_BUDGET.fits(ArchiveSize::window(&window)) {
+            compact_closed_window(&mut window);
+        }
+        self.closed_windows.push(window);
+    }
+
+    pub fn close_group(&mut self, wid: u64, gid: u64) {
+        let Some(source) = self.window(wid) else {
+            return;
+        };
+        if !source.groups.iter().any(|group| group.id == gid)
+            || !source.tabs.iter().any(|tab| tab.group == Some(gid))
+        {
+            return;
+        }
+        if source.tabs.iter().all(|tab| tab.group == Some(gid)) {
+            self.close_window(wid);
+            return;
+        }
+        let pin_boundary = source.tabs.partition_point(|tab| tab.pinned);
+        let pinned_position = source.tabs[..pin_boundary]
+            .iter()
+            .position(|tab| tab.group == Some(gid))
+            .unwrap_or(pin_boundary);
+        let unpinned_position = source.tabs[pin_boundary..]
+            .iter()
+            .position(|tab| tab.group == Some(gid))
+            .unwrap_or(source.tabs.len() - pin_boundary);
+        // Reserve a window ID for the case where the source is later unavailable.
+        let id = self.alloc();
+        if let Some(mut group) = self.take_group(wid, gid, None) {
+            group.id = id;
+            group.closed_group = Some(ClosedGroupLocation {
+                window: wid,
+                pinned_position,
+                unpinned_position,
+            });
+            self.push_closed_window(group);
             self.trim_closed_history(true);
         }
     }
@@ -457,20 +525,32 @@ impl Session {
             }
         }
 
-        let mut tabs = (0..self.closed.len()).rev().map(ClosedEntry::Tab);
-        let mut windows = (0..self.closed_windows.len())
-            .rev()
-            .map(ClosedEntry::Window);
+        let mut tabs = (0..self.closed.len()).rev().peekable();
+        let mut windows = (0..self.closed_windows.len()).rev().peekable();
         let mut keep_tabs = vec![None; self.closed.len()];
         let mut keep_windows = vec![None; self.closed_windows.len()];
         remaining = CLOSED_BUDGET;
-        // The stacks have independent order. Alternate their newest remaining entries
-        // so a long run of one kind can still leave room for the other kind.
-        while let Some(entry) = if window_first {
-            windows.next().or_else(|| tabs.next())
-        } else {
-            tabs.next().or_else(|| windows.next())
-        } {
+        // Merge by recorded recency. Alternate when legacy entries have no shared order.
+        loop {
+            let tab_order = tabs
+                .peek()
+                .and_then(|&index| self.closed[index].closed_order);
+            let window_order = windows
+                .peek()
+                .and_then(|&index| self.closed_windows[index].closed_order);
+            let prefer_window =
+                window_order > tab_order || (window_order == tab_order && window_first);
+            let entry = if prefer_window {
+                windows
+                    .next()
+                    .map(ClosedEntry::Window)
+                    .or_else(|| tabs.next().map(ClosedEntry::Tab))
+            } else {
+                tabs.next()
+                    .map(ClosedEntry::Tab)
+                    .or_else(|| windows.next().map(ClosedEntry::Window))
+            };
+            let Some(entry) = entry else { break };
             window_first = !window_first;
             let (tab, window) = match entry {
                 ClosedEntry::Tab(index) if keep_tabs[index].is_none() => {
@@ -523,8 +603,61 @@ impl Session {
         Some(id)
     }
 
+    pub fn reopen_recent(&mut self, wid: u64) -> Option<u64> {
+        let tab_order = self.closed.last().and_then(|tab| tab.closed_order);
+        if let Some(window) = self.closed_windows.last() {
+            if self.closed.is_empty() || window.closed_order > tab_order {
+                let index = self.closed_windows.len() - 1;
+                let group = window.closed_group;
+                let mut window = self.take_closed_window(index);
+                if let Some(location) = group {
+                    let target = if self.window(location.window).is_some() {
+                        location.window
+                    } else {
+                        wid
+                    };
+                    if let Some(target) = self.window_mut(target) {
+                        let active = window.active;
+                        let collapsed = window.groups.first().is_some_and(|group| group.collapsed);
+                        let pinned = target.tabs.partition_point(|tab| tab.pinned);
+                        let incoming = window.tabs.partition_point(|tab| tab.pinned);
+                        let regular =
+                            pinned + location.unpinned_position.min(target.tabs.len() - pinned);
+                        target
+                            .tabs
+                            .splice(regular..regular, window.tabs.drain(incoming..));
+                        let pinned_position = location.pinned_position.min(pinned);
+                        target
+                            .tabs
+                            .splice(pinned_position..pinned_position, window.tabs);
+                        target.groups.append(&mut window.groups);
+                        if !collapsed {
+                            target.select_tab(active);
+                        }
+                        return Some(active);
+                    }
+                }
+                let active = window.active;
+                self.windows.push(window);
+                return Some(active);
+            }
+        }
+        self.reopen(wid)
+    }
+
     pub fn reopen_window(&mut self) -> Option<u64> {
-        let mut window = self.closed_windows.pop()?;
+        let index = self
+            .closed_windows
+            .iter()
+            .rposition(|window| window.closed_group.is_none())?;
+        let window = self.take_closed_window(index);
+        let id = window.id;
+        self.windows.push(window);
+        Some(id)
+    }
+
+    fn take_closed_window(&mut self, index: usize) -> Window {
+        let mut window = self.closed_windows.remove(index);
         if let Some(id) = sole_tab_id(&window) {
             self.closed.retain(|tab| tab.id != id);
             shrink_sparse(&mut self.closed);
@@ -533,9 +666,9 @@ impl Session {
         for tab in &mut window.tabs {
             reset_runtime(tab);
         }
-        let id = window.id;
-        self.windows.push(window);
-        Some(id)
+        window.closed_order = None;
+        window.closed_group = None;
+        window
     }
 
     pub fn close_right(&mut self, id: u64) {
@@ -550,6 +683,7 @@ impl Session {
         let Some((window_index, tab_index)) = self.tab_location(id) else {
             return;
         };
+        let closed_order = self.next_closed_order();
         let window = &mut self.windows[window_index];
         let workspace = window.tabs[tab_index].workspace.clone();
         let start = if right_only { tab_index + 1 } else { 0 };
@@ -569,6 +703,7 @@ impl Session {
                 // The first closed neighbor is the next to reopen. Bound the
                 // new suffix eagerly when no window entries interleave with it.
                 redact_archived_tab(tab);
+                tab.closed_order = Some(closed_order);
                 let size = ArchiveSize::tab(tab);
                 if !no_windows || remaining.reserve(size) {
                     if CLOSED_BUDGET.fits(size) {
@@ -1426,6 +1561,7 @@ fn shrink_sparse<T>(entries: &mut Vec<T>) {
 }
 
 fn reset_runtime(tab: &mut Tab) {
+    tab.closed_order = None;
     tab.workspace_selected = false;
     tab.loading = false;
     tab.audio = false;
@@ -1602,6 +1738,71 @@ mod tests {
         assert_eq!(session.reopen(first), Some(tab));
         assert_eq!(session.reopen_window(), None);
         assert_eq!(session.window(first).unwrap().active, tab);
+    }
+
+    #[test]
+    fn reopen_recent_restores_interleaved_tabs_groups_and_windows() {
+        let mut session = Session::default();
+        let origin = session.new_window("https://origin.test/".into());
+        let home = session.window(origin).unwrap().active;
+        let old = session.new_tab(origin, "https://old.test/".into(), false);
+        session.close_tab(old);
+        let other = session.new_window("https://other.test/".into());
+        let other_tab = session.window(other).unwrap().active;
+        session.close_window(other);
+        let first = session.new_tab(origin, "https://first.test/".into(), false);
+        let second = session.new_tab(origin, "https://second.test/".into(), true);
+        let group = session
+            .create_group(first, "Sources".into(), "#395BD9".into())
+            .unwrap();
+        session.set_group(second, Some(group));
+        let tail = session.new_tab(origin, "https://tail.test/".into(), false);
+        session.close_group(origin, group);
+        assert_eq!(tab_ids(session.window(origin).unwrap()), [home, tail]);
+        let new = session.new_tab(origin, "https://new.test/".into(), false);
+        session.close_tab(new);
+        session.normalize();
+
+        assert_eq!(session.reopen_recent(origin), Some(new));
+        assert_eq!(session.reopen_recent(origin), Some(second));
+        let window = session.window(origin).unwrap();
+        assert_eq!(tab_ids(window), [home, first, second, tail, new]);
+        assert_eq!(window.groups[0].name, "Sources");
+        assert_eq!(window.active, second);
+        assert_eq!(session.reopen_recent(origin), Some(other_tab));
+        assert!(session.window(other).is_some());
+        assert_eq!(session.reopen_recent(origin), Some(old));
+        assert_eq!(session.reopen_recent(origin), None);
+    }
+
+    #[test]
+    fn recovery_windows_are_newer_than_preexisting_closed_tabs() {
+        let mut session = Session::default();
+        let first = session.new_window("https://first.test/".into());
+        let first_tab = session.window(first).unwrap().active;
+        let second = session.new_window("https://second.test/".into());
+        let second_tab = session.window(second).unwrap().active;
+        let closed = session.new_tab(first, "https://closed.test/".into(), false);
+        session.close_tab(closed);
+
+        assert_eq!(session.archive_open_windows(), 0);
+        assert!(session.windows.is_empty());
+        let fresh = session.new_window(String::new());
+        assert_eq!(session.reopen_recent(fresh), Some(second_tab));
+        assert_eq!(session.reopen_recent(fresh), Some(first_tab));
+        assert_eq!(session.reopen_recent(fresh), Some(closed));
+    }
+
+    #[test]
+    fn reopen_recent_consumes_the_final_tab_mirror_only_once() {
+        let mut session = Session::default();
+        let origin = session.new_window("https://origin.test/".into());
+        let other = session.new_window("https://other.test/".into());
+        let tab = session.window(other).unwrap().active;
+        session.close_tab(tab);
+        assert_eq!(session.reopen_recent(origin), Some(tab));
+        assert_eq!(session.reopen_recent(origin), None);
+        assert_eq!(session.reopen_window(), None);
     }
 
     #[test]
@@ -2203,6 +2404,31 @@ mod tests {
             session.closed.len() + session.closed_windows[0].tabs.len(),
             CLOSED_BUDGET.tabs
         );
+    }
+
+    #[test]
+    fn archive_limit_keeps_newer_tabs_before_an_older_window() {
+        let mut session = Session::default();
+        let active = session.new_window("https://active.test/".into());
+        let old = session.new_window("https://old-window.test/".into());
+        let old_members = session.alloc_many(CLOSED_BUDGET.tabs - 2);
+        session
+            .window_mut(old)
+            .unwrap()
+            .tabs
+            .extend(old_members.into_iter().map(|id| Tab {
+                id,
+                ..Tab::default()
+            }));
+        session.close_window(old);
+        let first = session.new_tab(active, "https://first.test/".into(), false);
+        let second = session.new_tab(active, "https://second.test/".into(), false);
+        session.close_tab(first);
+        session.close_tab(second);
+
+        assert!(session.closed_windows.is_empty());
+        assert_eq!(session.reopen_recent(active), Some(second));
+        assert_eq!(session.reopen_recent(active), Some(first));
     }
 
     #[test]

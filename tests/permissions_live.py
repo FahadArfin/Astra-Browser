@@ -8,8 +8,8 @@ The permissions_origin_live case checks two same-host loopback origins in
 one disposable profile, including a read-only query after the first Block.
 
 On GitHub-hosted Windows, --hosted-foreground verifies native Block and Allow
-choices at separate loopback origins, then reads them back after an Astra
-restart in the same disposable profile.
+choices at separate loopback origins, then reads them back in the page and
+in Site permissions after an Astra restart in the same disposable profile.
 The --hosted-protocol case checks unregistered protocol cancellation.
 """
 
@@ -733,12 +733,18 @@ class PermissionRun(FeatureRun):
                   lambda: self.notification_state(case, expected))
         evidence["web_outcome"] = expected
         self.assert_same_tab()
-        permissions = self.site_permissions()
-        require(f"Notifications · {choice}" in self.list_rows(permissions)[1],
-                f"Site permissions did not confirm the saved notification {choice}")
-        self.close_dialog(permissions)
-        evidence["saved_site_permission"] = choice
+        evidence["saved_site_permission"] = self.notification_site_permission(choice)
         evidence["fresh_document_permission"] = self.notification_readback("notification-readback", expected)
+
+    def notification_site_permission(self, choice):
+        permissions = self.site_permissions()
+        try:
+            rows = [row for row in self.list_rows(permissions)[1] if row.startswith("Notifications · ")]
+            require(rows == [f"Notifications · {choice}"],
+                    f"Site permissions for {self.fixture.origin} showed {rows!r}, expected Notifications · {choice}")
+        finally:
+            self.close_dialog(permissions)
+        return choice
 
     def notification_state(self, case, expected):
         outcomes = [state for state in (*NOTIFICATION_STATES, "unexpected") if self.event(case, state)]
@@ -868,6 +874,9 @@ class PermissionRun(FeatureRun):
                         decisions[choice]["restarted_document_permission"] = self.notification_readback(
                             "notification-restarted", expected, launch_document=server is blocked,
                         )
+                        self.wait("the restarted notification fixture navigation to complete",
+                                  self.notification_navigation_complete)
+                        decisions[choice]["restarted_site_permission"] = self.notification_site_permission(choice)
             finally:
                 self.fixture = blocked
         notification["status"] = check["status"] = "passed"

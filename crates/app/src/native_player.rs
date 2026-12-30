@@ -1,4 +1,5 @@
 //! Public links only. The UI thread never receives signed playback URLs.
+mod job;
 mod mpv;
 mod preview;
 mod resolver;

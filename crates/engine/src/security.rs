@@ -72,14 +72,29 @@ fn sign_in_destination(url: &str, requester: Option<&str>) -> bool {
             ))
 }
 
-fn close_allowed(url: &str, opener: &str, initial: &str) -> bool {
+fn checkout_destination(url: &str, requester: Option<&str>) -> bool {
+    let Some(parsed) = navigation::web_url(url) else {
+        return false;
+    };
+    requester == Some(parsed.origin().ascii_serialization().as_str())
+        && navigation::allowed_in_https_only(url)
+        && matches!(
+            parsed.path().split('/').nth(1),
+            Some("checkout" | "payment" | "payments")
+        )
+}
+
+fn close_allowed(url: &str, opener: &str, sign_in_origin: Option<&str>) -> bool {
     let origin = navigation::origin(url);
-    !origin.is_empty() && (origin == initial || origin == opener || sign_in_destination(url, None))
+    !origin.is_empty()
+        && (origin == opener
+            || sign_in_origin
+                .is_some_and(|initial| origin == initial || sign_in_destination(url, None)))
 }
 
 pub struct SignInPopup {
     opener_origin: String,
-    initial_origin: String,
+    sign_in_origin: Option<String>,
     args: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2NewWindowRequestedEventArgs,
     deferral: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Deferral,
 }
@@ -97,7 +112,7 @@ impl SignInPopup {
         unsafe {
             let mut token = 0;
             let opener_origin = self.opener_origin.clone();
-            let initial_origin = self.initial_origin.clone();
+            let sign_in_origin = self.sign_in_origin.clone();
             core.add_WindowCloseRequested(
                 &webview2_com::WindowCloseRequestedEventHandler::create(Box::new(
                     move |sender, _| {
@@ -105,7 +120,8 @@ impl SignInPopup {
                             let mut raw = PWSTR::null();
                             let read = view.Source(&mut raw);
                             let url = take_pwstr(raw);
-                            if read.is_ok() && close_allowed(&url, &opener_origin, &initial_origin)
+                            if read.is_ok()
+                                && close_allowed(&url, &opener_origin, sign_in_origin.as_deref())
                             {
                                 send(Event::PopupClosed(child, opener));
                             }
@@ -639,14 +655,15 @@ pub(super) fn install(
                 });
                 if permitted {
                     let requester = requester.or_else(|| popup_requester(sender.as_ref(), &args));
-                    let popup = if sign_in_destination(&url, requester.as_deref()) {
+                    let sign_in = sign_in_destination(&url, requester.as_deref());
+                    let popup = if sign_in || checkout_destination(&url, requester.as_deref()) {
                         let mut source = PWSTR::null();
                         let read = sender.as_ref().ok_or(E_POINTER)?.Source(&mut source);
                         let source = take_pwstr(source);
                         read?;
                         Some(SignInPopup {
                             opener_origin: navigation::origin(&source),
-                            initial_origin: navigation::origin(&url),
+                            sign_in_origin: sign_in.then(|| navigation::origin(&url)),
                             deferral: args.GetDeferral()?,
                             args,
                         })
@@ -852,13 +869,65 @@ mod tests {
         assert!(close_allowed(
             "https://example.org/callback",
             site,
-            "https://login.live.com"
+            Some("https://login.live.com")
         ));
         assert!(!close_allowed(
             "https://other.org/callback",
             site,
-            "https://login.live.com"
+            Some("https://login.live.com")
         ));
+    }
+
+    #[test]
+    fn checkout_handoff_requires_a_secure_exact_origin_and_path_segment() {
+        let site = "https://shop.example:8443";
+        for url in [
+            "https://shop.example:8443/checkout",
+            "https://shop.example:8443/payment/start",
+            "https://shop.example:8443/payments/?order=test",
+        ] {
+            assert!(checkout_destination(url, Some(site)));
+            assert!(!checkout_destination(url, None));
+        }
+        for url in [
+            "https://shop.example/checkout",
+            "https://other.example:8443/checkout",
+            "https://sub.shop.example:8443/checkout",
+            "https://shop.example:8443/checkout-help",
+            "https://shop.example:8443/account/payment",
+            "https://shop.example:8443/?next=/checkout",
+            "https://user@shop.example:8443/checkout",
+        ] {
+            assert!(!checkout_destination(url, Some(site)));
+        }
+        assert!(!checkout_destination(
+            "http://shop.example:8443/checkout",
+            Some("http://shop.example:8443")
+        ));
+        assert!(checkout_destination(
+            "http://127.0.0.1:8000/checkout",
+            Some("http://127.0.0.1:8000")
+        ));
+    }
+
+    #[test]
+    fn checkout_handoff_keeps_the_popup_gate_and_closes_on_the_opener_origin() {
+        let site = "https://shop.example";
+        let url = "https://shop.example/checkout";
+        let mut settings = Settings::default();
+        assert!(!popup_permitted(url, false, Some(site), &settings, true));
+        assert!(popup_permitted(url, true, Some(site), &settings, true));
+        settings.popup_exceptions.insert(site.into());
+        assert!(popup_permitted(url, false, Some(site), &settings, true));
+        assert!(close_allowed("https://shop.example/return", site, None));
+        for url in [
+            "about:blank",
+            "https://shop.example:8443/return",
+            "https://processor.example/return",
+            "https://accounts.google.com/return",
+        ] {
+            assert!(!close_allowed(url, site, None));
+        }
     }
 
     #[test]

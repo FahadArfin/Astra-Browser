@@ -42,17 +42,16 @@ const DOCUMENT_START: PCWSTR = w!(r#"
     const edits = new AbortController();
     const edited = event => {
         if (!event.isTrusted) return;
-        // Upload drop zones can take files without changing a form field.
-        // Observe only the type marker and keep no file or clipboard data.
-        if (event.type === 'drop' && !event.dataTransfer?.types.includes('Files')) return;
-        if (event.type === 'paste' && !event.clipboardData?.types.includes('Files')) return;
         unedited = false;
         veto();
         edits.abort();
     };
     // formdata also covers a direct HTMLFormElement.submit() call, which
     // bypasses the submit event. Serialization alone is an activity veto.
-    for (const type of ['beforeinput', 'input', 'change', 'compositionstart', 'submit', 'formdata', 'drop', 'paste']) {
+    // Custom editors can handle cut, paste and drop without a form event.
+    // Track the action without accessing clipboard or drag contents.
+    for (const type of ['beforeinput', 'input', 'change', 'compositionstart',
+                        'submit', 'formdata', 'cut', 'paste', 'drop']) {
         window.addEventListener(type, edited, { capture: true, passive: true, signal: edits.signal });
     }
     unedited = true;
@@ -61,7 +60,7 @@ const DOCUMENT_START: PCWSTR = w!(r#"
 "#);
 
 /// Register once before navigation. A failed or late registration leaves the
-/// marker absent on that document, so the sleep probe allows at most a hint.
+/// marker absent on that document, so the sleep probe vetoes reclamation.
 pub(super) fn install(core: &ICoreWebView2) {
     let done = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(())));
     let _ = unsafe { core.AddScriptToExecuteOnDocumentCreated(DOCUMENT_START, &done) };
@@ -90,7 +89,8 @@ mod tests {
                 disconnect() { notify = null; }
             }
             const install = window => $GUARD;
-            for (const type of ['input', 'beforeinput', 'change', 'compositionstart']) {
+            for (const type of ['input', 'beforeinput', 'change', 'compositionstart',
+                                'submit', 'formdata', 'cut', 'paste', 'drop']) {
                 const listeners = new Map();
                 const win = {
                     addEventListener(name, callback, { signal }) {
@@ -106,7 +106,12 @@ mod tests {
                 assert.equal(win.__rustBrowserSleepClear, false);
                 listeners.get(type)({ isTrusted: false });
                 assert.equal(win.__rustBrowserUnedited, true);
-                listeners.get(type)({ isTrusted: true });
+                listeners.get(type)({
+                    isTrusted: true,
+                    type,
+                    get dataTransfer() { assert.fail('must not inspect dropped data'); },
+                    get clipboardData() { assert.fail('must not inspect clipboard data'); }
+                });
                 assert.equal(win.__rustBrowserUnedited, false);
                 assert.equal(listeners.size, 0);
             }

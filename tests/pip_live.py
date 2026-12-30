@@ -133,10 +133,15 @@ class ManualFloat(AutoFloat):
         self.launch()
         browser, main = self.browser, self.main
         base = f"http://127.0.0.1:{self.server.server_port}/off/"
+        alternate = "Alternate destination \u2014 Astra", base + "alternate"
         destination = "Destination \u2014 Astra", base + "other"
         playing = "Floating video \u2014 Astra", base + "video"
+        browser.navigate(main, alternate[1])
+        self.wait("the first tab", lambda: browser.state(main) == alternate)
+        browser.key(main, ord("T"), smoke.VK_CONTROL)
+        self.blank_tab(main)
         browser.navigate(main, destination[1])
-        self.wait("the first tab", lambda: browser.state(main) == destination)
+        self.wait("the second tab", lambda: browser.state(main) == destination)
         browser.key(main, ord("T"), smoke.VK_CONTROL)
         self.blank_tab(main)
         browser.navigate(main, playing[1])
@@ -158,6 +163,18 @@ class ManualFloat(AutoFloat):
         self.confirm_background(main, floating)
         result["floating_topmost"] = True
         result["while_floating"] = self.playback("in the floating window")
+        browser.key(main, ord("1"), smoke.VK_CONTROL)
+        self.wait("the alternate source tab to be selected", lambda: browser.state(main) == alternate)
+        result["after_additional_switch"] = self.playback("with another source tab selected")
+        require(
+            set(browser.frames()) == {main, floating}
+            and browser.state(floating) == playing
+            and self.topmost(floating),
+            "Switching source tabs changed the floating player",
+        )
+        browser.key(main, ord("2"), smoke.VK_CONTROL)
+        self.wait("the second source tab to be selected", lambda: browser.state(main) == destination)
+
         result["resize_window_pixels"] = self.resize(floating)
         result["after_resize"] = self.playback("after resizing the floating window")
         require(
@@ -173,7 +190,7 @@ class ManualFloat(AutoFloat):
             and browser.frames() == [main]
             and browser.state(main) == destination,
         )
-        browser.key(main, ord("2"), smoke.VK_CONTROL)
+        browser.key(main, ord("3"), smoke.VK_CONTROL)
         self.wait("the returned tab to be selected", lambda: browser.state(main) == playing)
         result["after_return"] = self.playback("after returning to the original window")
         self.confirm_background(main)
@@ -183,7 +200,9 @@ class ManualFloat(AutoFloat):
         require(result["video_requests"] == 1, "The video page was requested again")
         result["non_input_desktop"] = True
         self.close()
-        self.passed("Tools menu float remained topmost through resize and returned the live video tab")
+        self.passed(
+            "Tools menu float kept playing through source tab switches and resizing, then returned"
+        )
 
 
 def main():

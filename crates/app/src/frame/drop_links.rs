@@ -23,6 +23,7 @@ use windows_sys::{
     core::w,
     Win32::{
         Foundation::{HGLOBAL, HWND, POINT},
+        Globalization::{MultiByteToWideChar, CP_ACP, MB_ERR_INVALID_CHARS},
         Graphics::Gdi::ScreenToClient,
         System::{
             DataExchange::RegisterClipboardFormatW,
@@ -54,6 +55,7 @@ impl Registration {
         let target: IDropTarget = LinkTarget {
             hwnd,
             format: RegisterClipboardFormatW(w!("UniformResourceLocatorW")) as u16,
+            ansi_format: RegisterClipboardFormatW(w!("UniformResourceLocator")) as u16,
             offered: Cell::new(false),
         }
         .into();
@@ -112,6 +114,7 @@ pub(super) unsafe fn confirm(hwnd: HWND, state: &Rc<Host>, wid: u64) {
 struct LinkTarget {
     hwnd: HWND,
     format: u16,
+    ansi_format: u16,
     offered: Cell<bool>,
 }
 
@@ -130,7 +133,7 @@ impl LinkTarget {
         if data.QueryGetData(&self.format(CF_HDROP)) == S_OK {
             return None;
         }
-        [self.format, CF_UNICODETEXT]
+        [self.format, self.ansi_format, CF_UNICODETEXT]
             .into_iter()
             .filter(|&format| format != 0)
             .map(|format| self.format(format))
@@ -141,7 +144,7 @@ impl LinkTarget {
         let format = self.offered_format(data)?;
         let mut medium = data.GetData(&format).ok()?;
         let url = if medium.tymed == TYMED_HGLOBAL.0 as u32 {
-            read_url(medium.u.hGlobal.0)
+            read_url(medium.u.hGlobal.0, format.cfFormat == self.ansi_format)
         } else {
             None
         };
@@ -250,25 +253,32 @@ impl IDropTarget_Impl for LinkTarget_Impl {
     }
 }
 
-unsafe fn read_url(handle: HGLOBAL) -> Option<Url> {
+unsafe fn read_url(handle: HGLOBAL, ansi: bool) -> Option<Url> {
     let size = GlobalSize(handle);
-    if !(2..=(MAX_UNITS + 1) * 2).contains(&size) || !size.is_multiple_of(2) {
+    let valid_size = if ansi {
+        (1..=MAX_UNITS + 1).contains(&size)
+    } else {
+        (2..=(MAX_UNITS + 1) * 2).contains(&size) && size.is_multiple_of(2)
+    };
+    if !valid_size {
         return None;
     }
     let buffer = GlobalLock(handle).cast::<u16>();
     if buffer.is_null() {
         return None;
     }
-    if !buffer.is_aligned() {
-        GlobalUnlock(handle);
-        return None;
-    }
     // The locked HGLOBAL stays valid through this bounded copy.
-    let units = std::slice::from_raw_parts(buffer, size / 2);
-    let string = units
-        .iter()
-        .position(|&c| c == 0)
-        .and_then(|end| String::from_utf16(&units[..end]).ok());
+    let string = if ansi {
+        decode_ansi(std::slice::from_raw_parts(buffer.cast(), size))
+    } else if buffer.is_aligned() {
+        let units = std::slice::from_raw_parts(buffer, size / 2);
+        units
+            .iter()
+            .position(|&c| c == 0)
+            .and_then(|end| String::from_utf16(&units[..end]).ok())
+    } else {
+        None
+    };
     GlobalUnlock(handle);
     let string = string?;
     let text = string.trim();
@@ -284,6 +294,25 @@ unsafe fn read_url(handle: HGLOBAL) -> Option<Url> {
         && url.password().is_none()
         && url.as_str().len() <= MAX_UNITS * 2)
         .then_some(url)
+}
+
+fn decode_ansi(bytes: &[u8]) -> Option<String> {
+    let end = bytes.iter().position(|&byte| byte == 0)?;
+    let mut units = vec![0; end];
+    let len = unsafe {
+        MultiByteToWideChar(
+            CP_ACP,
+            MB_ERR_INVALID_CHARS,
+            bytes.as_ptr(),
+            end as i32,
+            units.as_mut_ptr(),
+            end as i32,
+        )
+    };
+    if len <= 0 {
+        return None;
+    }
+    String::from_utf16(&units[..len as usize]).ok()
 }
 
 #[cfg(test)]
@@ -307,11 +336,11 @@ mod tests {
         System::Memory::{GlobalAlloc, GMEM_MOVEABLE},
     };
 
-    fn allocate_payload(units: &[u16]) -> HGLOBAL {
+    fn allocate_payload<T: Copy>(units: &[T]) -> HGLOBAL {
         unsafe {
             let handle = GlobalAlloc(GMEM_MOVEABLE, size_of_val(units));
             assert!(!handle.is_null(), "GlobalAlloc failed");
-            let memory = GlobalLock(handle).cast::<u16>();
+            let memory = GlobalLock(handle).cast::<T>();
             if memory.is_null() {
                 GlobalFree(handle);
                 panic!("GlobalLock failed");
@@ -325,22 +354,28 @@ mod tests {
         }
     }
 
-    fn read_payload(units: &[u16]) -> Option<Url> {
+    fn read_encoded_payload<T: Copy>(units: &[T], ansi: bool) -> Option<Url> {
         // Use the same OLE memory representation without registering a drop target
         // or reading or writing the clipboard.
         unsafe {
             let handle = allocate_payload(units);
-            let result = read_url(handle);
+            let result = read_url(handle, ansi);
             assert!(GlobalFree(handle).is_null(), "GlobalFree failed");
             result
         }
+    }
+
+    fn read_payload(units: &[u16]) -> Option<Url> {
+        read_encoded_payload(units, false)
     }
 
     fn utf16(text: &str) -> Vec<u16> {
         text.encode_utf16().chain([0]).collect()
     }
 
-    const WIDE_URL: u16 = 0xc001;
+    // Private fixture formats cannot collide with registered shell formats.
+    const WIDE_URL: u16 = 0x0200;
+    const ANSI_URL: u16 = 0x0201;
 
     #[implement(IDataObject)]
     struct DropFixture {
@@ -358,10 +393,16 @@ mod tests {
                 .find(|entry| entry.0 == format.cfFormat)
                 .and_then(|entry| entry.1)
                 .ok_or(DV_E_FORMATETC)?;
+            let handle = if format.cfFormat == ANSI_URL {
+                let bytes: Vec<_> = text.bytes().chain([0]).collect();
+                allocate_payload(&bytes)
+            } else {
+                allocate_payload(&utf16(text))
+            };
             Ok(STGMEDIUM {
                 tymed: TYMED_HGLOBAL.0 as u32,
                 u: STGMEDIUM_0 {
-                    hGlobal: OleHglobal(allocate_payload(&utf16(text))),
+                    hGlobal: OleHglobal(handle),
                 },
                 ..Default::default()
             })
@@ -430,6 +471,7 @@ mod tests {
         let target = LinkTarget {
             hwnd: ptr::null_mut(),
             format: WIDE_URL,
+            ansi_format: ANSI_URL,
             offered: Cell::new(false),
         };
         let url = unsafe { target.data_url(&data) };
@@ -439,13 +481,21 @@ mod tests {
     }
 
     #[test]
-    fn ole_link_drop_prefers_native_url_and_falls_back_to_unicode_text() {
+    fn ole_link_drop_prefers_native_url_formats_before_unicode_text() {
         let native = "https://preferred.example/path";
+        let ansi = "https://ansi.example/path";
         let text = "https://fallback.example/path";
-        let (url, requests) =
-            drop_fixture(vec![(CF_UNICODETEXT, Some(text)), (WIDE_URL, Some(native))]);
+        let (url, requests) = drop_fixture(vec![
+            (CF_UNICODETEXT, Some(text)),
+            (ANSI_URL, Some(ansi)),
+            (WIDE_URL, Some(native)),
+        ]);
         assert_eq!(url.unwrap().as_str(), native);
         assert_eq!(requests, [WIDE_URL]);
+        let (url, requests) =
+            drop_fixture(vec![(CF_UNICODETEXT, Some(text)), (ANSI_URL, Some(ansi))]);
+        assert_eq!(url.unwrap().as_str(), ansi);
+        assert_eq!(requests, [ANSI_URL]);
         let (url, requests) = drop_fixture(vec![(CF_UNICODETEXT, Some(text))]);
         assert_eq!(url.unwrap().as_str(), text);
         assert_eq!(requests, [CF_UNICODETEXT]);
@@ -455,6 +505,7 @@ mod tests {
     fn ole_link_drop_rejects_file_offer_before_requesting_any_payload() {
         let (url, requests) = drop_fixture(vec![
             (WIDE_URL, Some("https://preferred.example/path")),
+            (ANSI_URL, Some("https://ansi.example/path")),
             (CF_UNICODETEXT, Some("https://fallback.example/path")),
             (CF_HDROP, None),
         ]);
@@ -464,13 +515,15 @@ mod tests {
 
     #[test]
     fn ole_link_drop_rejects_unreadable_or_invalid_preferred_payload() {
-        for invalid in [None, Some("file:///C:/fake.txt")] {
-            let (url, requests) = drop_fixture(vec![
-                (WIDE_URL, invalid),
-                (CF_UNICODETEXT, Some("https://fallback.example/path")),
-            ]);
-            assert!(url.is_none());
-            assert_eq!(requests, [WIDE_URL]);
+        for format in [WIDE_URL, ANSI_URL] {
+            for invalid in [None, Some("file:///C:/fake.txt")] {
+                let (url, requests) = drop_fixture(vec![
+                    (format, invalid),
+                    (CF_UNICODETEXT, Some("https://fallback.example/path")),
+                ]);
+                assert!(url.is_none());
+                assert_eq!(requests, [format]);
+            }
         }
     }
 
@@ -509,5 +562,15 @@ mod tests {
         let unterminated: Vec<_> = "https://example.test/".encode_utf16().collect();
         assert!(read_payload(&unterminated).is_none());
         assert!(read_payload(&vec![b'A' as u16; MAX_UNITS + 2]).is_none());
+    }
+
+    #[test]
+    fn ole_link_ansi_payload_requires_termination_and_stays_bounded() {
+        assert!(read_encoded_payload(b"https://example.test/", true).is_none());
+        assert!(read_encoded_payload(b"\0", true).is_none());
+        let mut oversized = b"https://example.test/".to_vec();
+        oversized.resize(MAX_UNITS + 1, b'a');
+        oversized.push(0);
+        assert!(read_encoded_payload(&oversized, true).is_none());
     }
 }

@@ -68,6 +68,13 @@ impl App {
         }
         previews::set_budget(preview);
         icons::set_budget(icon);
+        self.prune_favicon_uploads();
+    }
+
+    pub(super) fn prune_favicon_uploads(&self) {
+        for frame in self.frames.values() {
+            frame.prune_favicons();
+        }
     }
 
     pub(super) fn gpu_memory(&mut self, hwnd: HWND, id: u64) {

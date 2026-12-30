@@ -433,9 +433,13 @@ impl App {
                 } else {
                     None
                 };
-                for &id in affected.iter().rev() {
-                    if self.state.session.window_for_tab(id) == Some(wid) {
-                        self.state.session.close_tab(id)
+                if let Operation::Group(group) = p.op {
+                    self.state.session.close_group(wid, group);
+                } else {
+                    for &id in affected.iter().rev() {
+                        if self.state.session.window_for_tab(id) == Some(wid) {
+                            self.state.session.close_tab(id)
+                        }
                     }
                 }
                 if let Some(previous) = previous {

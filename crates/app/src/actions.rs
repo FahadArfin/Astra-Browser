@@ -600,7 +600,7 @@ impl App {
             PrivateWindow => self.profile.spawn(&self.profile.name, true)?,
             Action::CloseWindow => return self.handle(Msg::Close(wid)),
             Reopen => {
-                self.state.session.reopen(wid);
+                self.state.session.reopen_recent(wid);
             }
             ReopenWindow => {
                 self.state.session.reopen_window();

@@ -1,4 +1,4 @@
-"""Check WebView2 wheel scrolling with interactive input or isolated Win32 messages."""
+"""Check WebView2 sub-detent scrolling with native input or isolated Win32 messages."""
 
 import argparse
 import ctypes
@@ -30,6 +30,8 @@ GA_ROOT = 2
 MOUSEEVENTF_WHEEL = 0x0800
 SPI_GETMOUSEWHEELROUTING = 0x201C
 WM_MOUSEWHEEL = 0x020A
+FULL_WHEEL_DELTA = -120
+PRECISION_WHEEL_DELTA = FULL_WHEEL_DELTA // 4
 UOI_NAME = 2
 UOI_IO = 6
 CWP_SKIPINVISIBLE = 0x0001
@@ -40,10 +42,13 @@ WEBVIEW_RENDER_CLASS = "Chrome_RenderWidgetHostHWND"
 PAGE = b"""<!doctype html><meta charset="utf-8"><title>Astra wheel fixture</title>
 <style>body{min-height:5000px;background:repeating-linear-gradient(#fff,#ddd 100px)}</style>
 <p>Native wheel fixture</p><script>
+let wheelCount = 0;
 addEventListener('wheel', event => {
   const delta = Math.round(event.deltaY);
-  if (event.isTrusted && delta > 0) navigator.sendBeacon(`/probe/wheel/${delta}`);
-}, {passive: true, once: true});
+  if (!event.isTrusted || delta <= 0 || wheelCount >= 2) return;
+  const probe = wheelCount++ ? 'wheel-reference' : 'wheel';
+  navigator.sendBeacon(`/probe/${probe}/${delta}`);
+}, {passive: true});
 addEventListener('scroll', () => {
   const position = Math.round(scrollY);
   if (position > 0) navigator.sendBeacon(`/probe/scroll/${position}`);
@@ -58,7 +63,7 @@ class WheelFixture(FixtureHandler):
         if (
             len(parts) != 4
             or parts[1] != "probe"
-            or parts[2] not in {"ready", "wheel", "scroll"}
+            or parts[2] not in {"ready", "wheel", "wheel-reference", "scroll"}
             or len(parts[3]) > 6
             or not parts[3].isascii()
             or not parts[3].isdigit()
@@ -262,14 +267,29 @@ def read_samples(fixture):
         return dict(fixture.samples)
 
 
-def wait_for_scroll(browser, fixture, deadline):
+def verify_precision_wheel(browser, fixture, deadline, report, send):
     def measurements():
         samples = read_samples(fixture)
         if samples.get("wheel", 0) > 0 and samples.get("scroll", 0) > 0:
             return samples
         return None
 
-    return wait(browser, deadline, "a trusted wheel and a positive scroll offset", measurements)
+    send(PRECISION_WHEEL_DELTA)
+    samples = wait(browser, deadline, "a sub-detent wheel event and scroll offset", measurements)
+    if "wheel-reference" in samples:
+        raise SmokeFailure("The page recorded multiple wheel events before the reference input")
+    send(FULL_WHEEL_DELTA)
+    reference = wait(
+        browser, deadline, "a full-detent reference wheel event",
+        lambda: read_samples(fixture).get("wheel-reference"),
+    )
+    if samples["wheel"] >= reference:
+        raise SmokeFailure("The sub-detent wheel event was as large as a full detent")
+    report.update(
+        wheel_delta_y=samples["wheel"],
+        reference_wheel_delta_y=reference,
+        scroll_y_css_pixels=samples["scroll"],
+    )
 
 
 def exercise_isolated(browser, fixture, deadline, report, wheel, frame, thread):
@@ -287,27 +307,29 @@ def exercise_isolated(browser, fixture, deadline, report, wheel, frame, thread):
     )
     if read_samples(fixture) != {"ready": 0}:
         raise SmokeFailure("The page received input or scrolled before the wheel was posted")
-    if not wheel.active_edit(thread, frame, edit):
-        raise SmokeFailure("The address focus changed before the wheel was posted")
     if not all(-32768 <= value <= 32767 for value in (point.x, point.y)):
         raise SmokeFailure("The WebView2 test point exceeds WM_MOUSEWHEEL's signed coordinates")
 
-    browser.require_owned(frame)
-    wheel.require_desktop(wheel.current_thread())
-    delta = (-120 & 0xFFFF) << 16
     coordinates = ctypes.c_int32(((point.y & 0xFFFF) << 16) | (point.x & 0xFFFF)).value
-    if not browser.native.post_message(target, WM_MOUSEWHEEL, delta, coordinates):
-        raise win_error("PostMessageW(WM_MOUSEWHEEL)")
-    report.update(wheel_target_window_class=WEBVIEW_RENDER_CLASS, wheel_point_screen_px=[point.x, point.y])
-    samples = wait_for_scroll(browser, fixture, deadline)
+
+    def send(delta):
+        browser.require_owned(frame)
+        wheel.window_thread(browser, target)
+        if not wheel.active_edit(thread, frame, edit):
+            raise SmokeFailure("The address focus changed before wheel input")
+        packet = (delta & 0xFFFF) << 16
+        if not browser.native.post_message(target, WM_MOUSEWHEEL, packet, coordinates):
+            raise win_error("PostMessageW(WM_MOUSEWHEEL)")
+
+    report.update(
+        wheel_target_window_class=WEBVIEW_RENDER_CLASS,
+        wheel_point_screen_px=[point.x, point.y],
+    )
+    verify_precision_wheel(browser, fixture, deadline, report, send)
     browser.require_owned(edit)
     if not wheel.active_edit(thread, frame, edit):
         raise SmokeFailure("WebView2 scrolling changed the isolated address focus")
-    report.update(
-        wheel_delta_y=samples["wheel"],
-        scroll_y_css_pixels=samples["scroll"],
-        address_focus_preserved=True,
-    )
+    report["address_focus_preserved"] = True
 
 
 def exercise(browser, fixture, deadline, report, isolated=None):
@@ -358,25 +380,26 @@ def exercise(browser, fixture, deadline, report, isolated=None):
             raise SmokeFailure("The pointer did not land over the owned WebView2 pane")
         if read_samples(fixture) != {"ready": 0}:
             raise SmokeFailure("The page received input or scrolled before the wheel was sent")
-        browser.require_owned(frame)
-        if wheel.cursor() != hover or not wheel.active_edit(frame, edit):
-            raise SmokeFailure("The cursor or address focus changed before native input")
+
         # A real Win32 input injection supplies signed wheel data to whichever
         # window Windows chooses. Posting WM_MOUSEWHEEL cannot exercise that path.
-        packet = Input(
-            mouse=MouseInput(mouse_data=ctypes.c_uint32(-120).value, flags=MOUSEEVENTF_WHEEL)
-        )
-        if wheel.send(1, ctypes.byref(packet), ctypes.sizeof(packet)) != 1:
-            raise win_error("SendInput wheel")
+        def send(delta):
+            browser.require_owned(frame)
+            if wheel.cursor() != hover or not wheel.active_edit(frame, edit):
+                raise SmokeFailure("The cursor or address focus changed before native input")
+            packet = Input(
+                mouse=MouseInput(
+                    mouse_data=ctypes.c_uint32(delta).value,
+                    flags=MOUSEEVENTF_WHEEL,
+                )
+            )
+            if wheel.send(1, ctypes.byref(packet), ctypes.sizeof(packet)) != 1:
+                raise win_error("SendInput wheel")
 
-        samples = wait_for_scroll(browser, fixture, deadline)
+        verify_precision_wheel(browser, fixture, deadline, report, send)
         if not wheel.active_edit(frame, edit):
             raise SmokeFailure("WebView2 scrolling changed keyboard focus")
-        report.update(
-            wheel_delta_y=samples["wheel"],
-            scroll_y_css_pixels=samples["scroll"],
-            address_focus_preserved=True,
-        )
+        report["address_focus_preserved"] = True
     finally:
         if wheel.cursor() == hover:
             wheel.move(*previous)
@@ -411,6 +434,8 @@ def main():
         report = {
             "exe": str(args.exe),
             "sha256": hashlib.file_digest(executable, "sha256").hexdigest(),
+            "requested_win32_wheel_delta": PRECISION_WHEEL_DELTA,
+            "reference_win32_wheel_delta": FULL_WHEEL_DELTA,
         }
     try:
         isolated = None
@@ -434,7 +459,10 @@ def main():
                 report["beacons"] = read_samples(fixture)
         report["status"] = "passed"
         source = "Posted WM_MOUSEWHEEL" if isolated else "Native wheel"
-        print(f"PASS  {source} scrolled WebView2 by {report['scroll_y_css_pixels']} CSS pixels")
+        print(
+            f"PASS  {source} ({PRECISION_WHEEL_DELTA}) scrolled WebView2 "
+            f"by {report['scroll_y_css_pixels']} CSS pixels"
+        )
     except (OSError, SmokeFailure, subprocess.SubprocessError) as error:
         report.update(status="failed", failure=str(error))
         print(f"FAIL  {error}", file=sys.stderr)

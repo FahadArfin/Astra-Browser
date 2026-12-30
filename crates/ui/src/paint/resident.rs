@@ -2,9 +2,21 @@
 //! controls remain child windows, above the visual in z order.
 use super::*;
 use crate::compositor::Compositor;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct2D::{Common::*, *};
 use windows_numerics::Vector2;
+
+const RETRY_DELAY: Duration = Duration::from_secs(15);
+
+fn retry_at(now: Instant, previously_presented: bool, device_lost: bool) -> Option<Instant> {
+    // An established strip gets one immediate recovery paint. A failure while
+    // building its replacement returns to the usual cooldown.
+    if previously_presented && device_lost {
+        None
+    } else {
+        Some(now + RETRY_DELAY)
+    }
+}
 
 #[derive(Default)]
 pub struct ChromeSurface {
@@ -26,6 +38,16 @@ impl ChromeSurface {
     pub fn release(&self) {
         if let Ok(mut state) = self.active.try_borrow_mut() {
             state.take();
+            self.retry.set(None);
+        }
+    }
+    /// Release stale favicon uploads even when chrome is idle.
+    pub fn prune_favicons(&self) {
+        let Ok(mut state) = self.active.try_borrow_mut() else {
+            return;
+        };
+        if let Some(layer) = state.as_mut() {
+            layer.icons.get_mut().prune_favicons();
         }
     }
     pub fn summary(&self) -> String {
@@ -50,23 +72,27 @@ impl ChromeSurface {
         draw: impl FnOnce(&Gpu<'_>, RECT),
     ) -> bool {
         let size = (bounds.right as u32, bounds.bottom as u32);
-        if self.retry.get().is_some_and(|t| t.elapsed().as_secs() < 15) {
+        if self.retry.get().is_some_and(|t| Instant::now() < t) {
             return false;
         }
         let Ok(mut state) = self.active.try_borrow_mut() else {
             return false;
         };
-        if state.as_ref().is_some_and(|s| s.size == size) && !overlaps(bounds, dirty) {
+        let reusable = state
+            .as_ref()
+            .is_some_and(|s| s.size == size && !s.compositor.device_lost());
+        if reusable && !overlaps(bounds, dirty) {
             return true;
         }
-        let damage = if state.as_ref().is_some_and(|s| s.size == size) {
+        let damage = if reusable {
             intersection(dirty, bounds).unwrap_or(bounds)
         } else {
             bounds
         };
-        if state.is_none() {
+        let previously_presented = state.is_some();
+        if !previously_presented {
             let Some(compositor) = Compositor::new(hwnd) else {
-                self.retry.set(Some(Instant::now()));
+                self.retry.set(Some(Instant::now() + RETRY_DELAY));
                 return false;
             };
             *state = Some(LayerState {
@@ -80,34 +106,48 @@ impl ChromeSurface {
         layer.icons.borrow_mut().prune_favicons();
         let ok = layer.compositor.present(size.0, size.1, damage, |ctx| {
             if layer.brush.is_none() {
-                layer.brush = ctx
-                    .CreateSolidColorBrush(&D2D1_COLOR_F::default(), None)
-                    .ok();
+                layer.brush = Some(ctx.CreateSolidColorBrush(&D2D1_COLOR_F::default(), None)?);
             }
-            let Some(brush) = layer.brush.clone() else {
-                return false;
-            };
             let gpu = Gpu {
                 ctx,
-                brush,
+                brush: layer.brush.as_ref().unwrap().clone(),
                 icons: &layer.icons,
                 ok: Cell::new(true),
             };
             ctx.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             ctx.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             draw(&gpu, damage);
-            gpu.ok.get()
+            Ok(gpu.ok.get())
         });
         if ok {
             layer.size = size;
             self.frames.set(self.frames.get().saturating_add(1));
             self.retry.set(None);
         } else {
+            self.retry.set(retry_at(
+                Instant::now(),
+                previously_presented,
+                layer.compositor.device_lost(),
+            ));
             state.take();
-            self.retry.set(Some(Instant::now()));
             InvalidateRect(hwnd, &bounds, 0);
         }
         ok
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn established_device_loss_retries_once_before_cooling_down() {
+        let now = Instant::now();
+        let delayed = Some(now + RETRY_DELAY);
+        assert_eq!(retry_at(now, true, true), None);
+        assert_eq!(retry_at(now, false, true), delayed);
+        assert_eq!(retry_at(now, true, false), delayed);
+        assert_eq!(retry_at(now, false, false), delayed);
     }
 }
 

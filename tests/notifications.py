@@ -16,9 +16,10 @@ import subprocess
 import sys
 import tempfile
 
-from features import FeatureRun, IDOK, LB_SETCURSEL, WM_COMMAND
-from site_information import click_site_action, site_panel
-from smoke import SmokeFailure, WM_GETTEXT, bind, loopback_fixture, win_error
+from features import FeatureRun, GW_OWNER, IDOK, LB_SETCURSEL, WM_COMMAND
+from msaa_live import ROLE_PUSH_BUTTON, client_for
+from site_information import BM_CLICK, SITE_INFORMATION, click_site_action, site_panel
+from smoke import SmokeFailure, WM_GETTEXT, bind, loopback_fixture
 
 
 PAGE = rb"""<!doctype html><meta charset="utf-8"><link rel="icon" href="data:,">
@@ -52,22 +53,9 @@ class Notifications(FeatureRun):
         self.browser.post(dialog, WM_COMMAND, IDOK)
 
     def set_permission(self, origin, page, label, previous, choice):
-        user = ctypes.WinDLL("user32", use_last_error=True)
-        client = bind(user, "ScreenToClient", w.BOOL, w.HWND, ctypes.POINTER(w.POINT))
-        edit = self.browser.address(self.frame)
-        rect = w.RECT()
-        if not edit or not self.native.window_rect(edit, ctypes.byref(rect)):
-            raise SmokeFailure("Missing address control")
-        # The Site information button sits one edit-height left of the text box.
-        point = w.POINT(
-            rect.left - (rect.bottom - rect.top), (rect.top + rect.bottom) // 2
-        )
-        self.browser.require_owned(self.frame)
-        if not client(self.frame, ctypes.byref(point)):
-            raise win_error("ScreenToClient")
-        where = point.x | (point.y << 16)
-        self.browser.post(self.frame, 0x0201, 1, where)
-        self.browser.post(self.frame, 0x0202, 0, where)
+        with client_for(self, self.frame) as client:
+            button = client.find(client.children(), SITE_INFORMATION, ROLE_PUSH_BUTTON)
+            client.invoke(button)
         click_site_action(self, site_panel(self), "Site permissions")
         self.choose(f"Site permissions · {origin}", f"{label} · {previous}")
         if self.browser.state(self.frame)[1] != self.fixture.url(page):
@@ -96,15 +84,41 @@ class Notifications(FeatureRun):
             None,
         )
 
+    def verify_permission(self, fixture, page, expected):
+        url = fixture.url(page)
+        title = f"Read notification permission ({expected})"
+        success_before = fixture.beacons("one")
+        failure_before = fixture.beacons("four")
+        fixture.html = f"""<!doctype html><title>{title}</title>
+        <script>
+        const success = globalThis.Notification?.permission === '{expected}';
+        fetch('/smoke/ready/' + (success ? 'one' : 'four'), {{cache:'no-store', credentials:'omit'}});
+        </script>""".encode()
+        self.browser.navigate(self.frame, url)
+
+        def readback():
+            if fixture.beacons("four") > failure_before:
+                raise SmokeFailure(f"{url} did not observe {expected} notification permission")
+            return (
+                fixture.beacons("one") > success_before
+                and self.browser.state(self.frame) == (f"{title} — Astra", url)
+            )
+
+        self.wait(f"{expected} notification permission at {url}", readback)
+
     def verify(self, checks):
         origin = f"http://127.0.0.1:{self.fixture.server_port}"
         with self.session("loopback"):
             self.set_permission(origin, "one", "Notifications", "Ask", "Allow")
-            checks.append("Allowed notifications only for the fixture origin")
+            with loopback_fixture() as other_origin:
+                self.verify_permission(other_origin, "one", "default")
+            checks.append("Allow left the separate loopback origin at Ask")
             # Navigate after the grant so the page sees the new permission.
             self.fixture.html = PAGE
             self.browser.navigate(self.frame, self.fixture.url("two"))
             popup = self.wait("Astra site notification", self.banner)
+            if self.get_window(popup, GW_OWNER) != self.frame:
+                raise SmokeFailure("The notification banner is not owned by the fixture frame")
             item = bind(
                 ctypes.WinDLL("user32"), "GetDlgItem", w.HWND, w.HWND, ctypes.c_int
             )
@@ -136,7 +150,7 @@ class Notifications(FeatureRun):
             checks.append("Native banner showed the exact origin, title and body")
             if self.fixture.beacons("three"):
                 raise SmokeFailure("Page received a click before Open")
-            self.browser.post(button, 0x00F5)  # BM_CLICK
+            self.browser.post(button, BM_CLICK)
             self.wait(
                 "web notification click and banner dismissal",
                 lambda: self.fixture.beacons("three") == 1
@@ -158,22 +172,7 @@ class Notifications(FeatureRun):
                 ("three", "four", "Block", "Ask", "default"),
             ):
                 self.set_permission(origin, page, "Notifications", previous, choice)
-                before = self.fixture.beacons("one")
-                self.fixture.html = f"""<!doctype html><title>Read notification state</title>
-                <script>
-                const success = Notification.permission === '{expected}';
-                fetch('/smoke/ready/' + (success ? 'one' : 'four'), {{cache:'no-store'}});
-                </script>""".encode()
-                self.browser.navigate(self.frame, self.fixture.url(target))
-                self.wait(
-                    "notification permission on a fresh document",
-                    lambda: self.fixture.beacons("one") > before
-                    or self.fixture.beacons("four"),
-                )
-                if self.fixture.beacons("four"):
-                    raise SmokeFailure(
-                        f"Page did not observe {expected} notification permission"
-                    )
+                self.verify_permission(self.fixture, target, expected)
                 checks.append(f"Fresh document confirmed {choice} as {expected}")
 
 

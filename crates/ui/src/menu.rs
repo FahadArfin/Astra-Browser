@@ -300,7 +300,7 @@ pub fn main_menu(
             menu.item("&Downloads", Downloads);
             menu.submenu("&Tabs and workspaces", |tabs| {
                 tabs.item("&Search tabs…", SearchTabs);
-                tabs.when("&Reopen closed tab", Reopen, !private);
+                tabs.when("&Reopen last closed tab, group or window", Reopen, !private);
                 tabs.when("Reopen closed &window", ReopenWindow, !private);
                 tabs.separator();
                 tabs.item("&Workspaces…", Workspace);
