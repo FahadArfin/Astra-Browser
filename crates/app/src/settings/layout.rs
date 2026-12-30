@@ -549,6 +549,10 @@ pub(super) fn layout() -> Template {
     form.action(super::PASSWORD_MANAGE, "Password managers and saving");
     form.note("Choose how Astra handles passwords or open a password manager.");
 
+    form.group("Windows Hello");
+    form.checkbox(super::GOOGLE_EMAIL_FIRST, "Enter email first on Google", 0);
+    form.note("Hide passkey suggestions in the email field. Choose a passkey after Next. Applies to new tabs.");
+
     form.page(Page::Downloads);
     form.card();
     form.action(super::DOWNLOAD_MANAGE, "View downloads");

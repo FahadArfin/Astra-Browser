@@ -117,6 +117,7 @@ static INDEX: &[Entry] = {
     use Page::*;
     &[
         Entry::category(Profiles, "users people account import migration"),
+        Entry::setting(Passwords, "Enter email first on Google", super::GOOGLE_EMAIL_FIRST, "windows hello passkey autofill sign in"),
         Entry::category(Passwords, "password vault credential login address autofill"),
         Entry::category(Privacy, "protection permissions safety"),
         Entry::category(Appearance, "look personalization design display"),

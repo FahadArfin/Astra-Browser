@@ -136,6 +136,7 @@ impl ProfilePreferences {
         let mut current = self.current.borrow_mut();
         let hosts_changed = current.host_rules.rules != settings.blocked_hosts;
         if hosts_changed
+            || current.google_email_first != settings.google_email_first
             || current.lean_streaming != settings.lean_streaming
             || current.block_ads != settings.block_ads
             || current.block_known_trackers != settings.block_known_trackers
@@ -155,6 +156,7 @@ impl ProfilePreferences {
             };
             *current = Rc::new(PreferenceSnapshot {
                 settings: Settings {
+                    google_email_first: settings.google_email_first,
                     lean_streaming: settings.lean_streaming,
                     block_ads: settings.block_ads,
                     block_known_trackers: settings.block_known_trackers,
