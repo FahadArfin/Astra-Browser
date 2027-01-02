@@ -5,7 +5,7 @@ mod runtime;
 #[path = "servo_process.rs"]
 mod servo_process;
 
-use super::Engine;
+use super::{Engine, ServoChild};
 use crate::hash::sha256;
 use std::{
     env,
@@ -17,6 +17,8 @@ use std::{
     },
     path::Path,
     process::{Child, Command, ExitStatus, Stdio},
+    sync::mpsc,
+    thread,
 };
 use windows_sys::Win32::{
     Storage::FileSystem::{
@@ -100,6 +102,46 @@ impl HostProcess {
 }
 
 pub(super) fn launch(engine: Engine, url: &str, muted: bool) -> Result<HostProcess, String> {
+    launch_host(engine, url, muted, false)
+}
+
+pub(super) fn launch_tab(url: &str) -> Result<ServoChild, String> {
+    // Keep stage cleanup and process waiting off the browser's UI thread.
+    let (reap, work) = mpsc::sync_channel::<HostProcess>(1);
+    let pending = crate::servo_tabs::Lease::new();
+    thread::Builder::new()
+        .name("Servo tab cleanup".into())
+        .spawn(move || {
+            let _pending = pending;
+            if let Ok(host) = work.recv() {
+                let _ = host.wait();
+            }
+        })
+        .map_err(|error| format!("Could not start Servo tab cleanup. {error}"))?;
+
+    let mut host = launch_host(Engine::MseSandboxed, url, false, true)?;
+    let window = host.window();
+    let child = match &mut host.child {
+        Player::Servo(process) => process
+            .take_job()
+            .zip(window)
+            .map(|(_job, window)| ServoChild { _job, window }),
+        Player::Gecko(_) => None,
+    };
+    if let Err(error) = reap.send(host) {
+        drop(child);
+        let _ = error.0.wait();
+        return Err("Could not schedule Servo tab cleanup.".into());
+    }
+    child.ok_or_else(|| "Could not track the verified Servo tab process.".into())
+}
+
+fn launch_host(
+    engine: Engine,
+    url: &str,
+    muted: bool,
+    docked: bool,
+) -> Result<HostProcess, String> {
     let (label, subfolder, executable, pin, setup) = match engine {
         Engine::Mse | Engine::MseSandboxed => (
             "Servo MSE",
@@ -185,7 +227,11 @@ pub(super) fn launch(engine: Engine, url: &str, muted: bool) -> Result<HostProce
     }
     // Preserve normal Servo navigation for arbitrary public pages. Only
     // strictly canonical direct media URLs enter the official embed path.
-    let player = super::policy::lightweight_target(engine, url);
+    let player = if docked {
+        None
+    } else {
+        super::policy::lightweight_target(engine, url)
+    };
     if player.is_some() {
         command.arg("--lightweight");
         // Moving a muted source tab must never start a second audio stream.
@@ -209,7 +255,7 @@ pub(super) fn launch(engine: Engine, url: &str, muted: bool) -> Result<HostProce
     command.arg(player.as_deref().unwrap_or(url));
     let child = match engine {
         Engine::Mse | Engine::MseSandboxed => {
-            servo_process::Process::spawn(&command, sandbox.as_ref()).map(Player::Servo)
+            servo_process::Process::spawn(&command, sandbox.as_ref(), docked).map(Player::Servo)
         }
         Engine::Gecko => command
             .stdin(Stdio::null())

@@ -85,6 +85,8 @@ fn page_title(tab: &Tab) -> String {
     let title = label(&tab.title);
     if !title.trim().is_empty() {
         title
+    } else if let Some(launch) = tab.servo_launch_address() {
+        launch
     } else if tab.url.is_empty() {
         "New tab".into()
     } else {
@@ -102,6 +104,7 @@ fn caption_changed(before: Option<&Tab>, after: Option<&Tab>) -> bool {
     match (before, after) {
         (Some(before), Some(after)) => {
             if before.title == after.title
+                && before.servo == after.servo
                 && (before.url == after.url
                     || label_chars(&after.title).any(|c| !c.is_whitespace()))
             {
@@ -118,7 +121,7 @@ fn caption_changed(before: Option<&Tab>, after: Option<&Tab>) -> bool {
 // the native security cue and its tooltip unchanged. Fall back to refreshing
 // them when the address is outside this canonical subset.
 fn site_cue_changed(before: &Tab, after: &Tab) -> bool {
-    if before.failed != after.failed {
+    if before.failed != after.failed || before.servo != after.servo {
         return true;
     }
     if before.url == after.url {
@@ -136,6 +139,7 @@ fn tab_visuals_changed(before: &Tab, after: &Tab, site_changed: bool, split_head
         || before.group != after.group
         || before.loading != after.loading
         || before.failed != after.failed
+        || before.servo != after.servo
         || before.sleeping != after.sleeping
         || before.discarded != after.discarded
         || before.muted != after.muted
@@ -770,7 +774,7 @@ impl Address {
         if self == Self::Typing {
             return !focused;
         }
-        before.map(|t| &t.url) != after.map(|t| &t.url)
+        before.map(|t| (&t.url, t.servo)) != after.map(|t| (&t.url, t.servo))
     }
 }
 
@@ -1414,8 +1418,9 @@ impl Frame {
             } else {
                 self.host.address.get()
             };
-            if address.should_refresh(focused, before, after) {
-                self.set_text(after.map_or("", |tab| tab.url.as_str()));
+            let refresh_address = address.should_refresh(focused, before, after);
+            if refresh_address {
+                self.reset_address(after);
                 if focused {
                     SendMessageW(self.edit, EM_SETSEL, 0, -1);
                 }
@@ -1521,6 +1526,9 @@ impl Frame {
                 );
             }
             self.host.view.replace(Some(view.clone()));
+            if refresh_address && [before, after].into_iter().flatten().any(|tab| tab.servo) {
+                InvalidateRect(self.edit, null(), 1);
+            }
             self.host.load_progress.changed(self.hwnd, prev, &view);
             let caption_height = view.layout.controls[0].0.bottom;
             if theme_changed
@@ -1540,7 +1548,8 @@ impl Frame {
                     || shortcuts_changed
                     || prev.is_none_or(|v| v.geometry != geometry)
                     || before.map(|tab| tab.id) != after.map(|tab| tab.id)
-                    || (before.map(|tab| &tab.url) != after.map(|tab| &tab.url)
+                    || (before.map(|tab| (&tab.url, tab.servo))
+                        != after.map(|tab| (&tab.url, tab.servo))
                         && fullscreen_origin(before) != fullscreen_origin(after)))
             {
                 self.show_notice(&view);
@@ -1907,6 +1916,11 @@ impl Frame {
         self.host.address.set(Address::Following);
     }
 
+    pub(super) fn reset_address(&self, tab: Option<&Tab>) {
+        // The launch address is a hint. The native edit holds the next input.
+        self.set_text(tab.filter(|tab| !tab.servo).map_or("", |tab| &tab.url));
+    }
+
     pub fn bounds(&self) -> Option<[i32; 4]> {
         let mut r = RECT::default();
         unsafe {
@@ -2223,11 +2237,25 @@ unsafe extern "system" fn edit_proc(
                 ui::text::resting_address(dc, &window_text(hwnd), r, bg);
             }
         } else {
-            for hint in [
-                "Search or enter a web address",
-                "Search or enter URL",
-                "Search",
-            ] {
+            let launch = if GetFocus() == hwnd {
+                None
+            } else {
+                state
+                    .view
+                    .borrow()
+                    .as_ref()
+                    .and_then(|view| view.window.active_tab())
+                    .and_then(Tab::servo_launch_address)
+            };
+            let hints = match &launch {
+                Some(launch) => [launch.as_str(), "WebRust2 · Launch address", "WebRust2"],
+                None => [
+                    "Search or enter a web address",
+                    "Search or enter URL",
+                    "Search",
+                ],
+            };
+            for hint in hints {
                 let text = wide(hint);
                 let count = text.len() as i32 - 1;
                 let mut ext = SIZE::default();
@@ -2256,6 +2284,9 @@ unsafe extern "system" fn edit_proc(
 }
 
 fn fullscreen_origin(tab: Option<&Tab>) -> String {
+    if let Some(launch) = tab.and_then(Tab::servo_launch_address) {
+        return launch;
+    }
     let name = tab
         .map(|t| model::navigation::origin(&t.url))
         .unwrap_or_default();
@@ -2550,8 +2581,11 @@ impl Frame {
         if let Some(old) = previous.filter(|old| {
             view.same_tooltips(old) && view.same_dormant_tab_tooltips(old, self.host.private)
         }) {
-            if old.window.active_tab().map(|t| (&t.url, t.failed))
-                != view.window.active_tab().map(|t| (&t.url, t.failed))
+            if old.window.active_tab().map(|t| (&t.url, t.failed, t.servo))
+                != view
+                    .window
+                    .active_tab()
+                    .map(|t| (&t.url, t.failed, t.servo))
             {
                 self.refresh_site_tip(view);
             }
@@ -3557,6 +3591,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     // A long URL must return to its origin when the caret leaves.
                     SendMessageW(state.edit, EM_SETSEL, 0, 0);
                     SendMessageW(state.edit, EM_SCROLLCARET, 0, 0);
+                    if view.window.active_tab().is_some_and(|tab| tab.servo) {
+                        InvalidateRect(state.edit, null(), 1);
+                    }
                     queue(Msg::Blur(wid));
                 }
                 EN_SETFOCUS => {
@@ -4034,6 +4071,26 @@ mod tests {
         assert!(!Address::Following.should_refresh(false, Some(&tab), Some(&cancelled)));
         redirected.id += 1;
         assert!(Address::Typing.should_refresh(true, Some(&tab), Some(&redirected)));
+    }
+
+    #[test]
+    fn servo_attachment_refreshes_chrome_with_the_same_launch_url() {
+        let before = Tab {
+            id: 42,
+            url: "https://Example.ORG:8443/path?view=private".into(),
+            ..Default::default()
+        };
+        let after = Tab {
+            servo: true,
+            ..before.clone()
+        };
+        assert!(Address::Following.should_refresh(false, Some(&before), Some(&after)));
+        assert!(!Address::Typing.should_refresh(true, Some(&before), Some(&after)));
+        assert!(site_cue_changed(&before, &after));
+        assert_eq!(
+            fullscreen_origin(Some(&after)),
+            "WebRust2 · Launch address · https://example.org:8443"
+        );
     }
 
     #[test]

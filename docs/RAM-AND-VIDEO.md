@@ -1,5 +1,16 @@
 # Where the memory goes
 
+## X Home engine trial in 0.1.101
+
+Astra opened https://x.com/home in separate fresh profiles on a hidden Windows desktop at 1280 × 800. Each engine ran once with 12 seconds to start and five samples over the next four seconds. Values cover the entire Astra process tree.
+
+| Engine | Median private working set | Dedicated GPU memory, lower bound | Sum of process GPU counters |
+| --- | ---: | ---: | ---: |
+| WebView2 | 296.1 MiB | 104.4 MiB | 126.8 MiB |
+| Forced WebRust2 Servo | 248.1 MiB | 144.1 MiB | 165.5 MiB |
+
+Shared allocations can appear in multiple process counters. The largest process gives a lower bound. The sum may double count. The forced run contained only Astra and WebRust2, with a 1272 × 710 child in the browser. Both runs exited normally. The hidden capture could not verify equivalent page contents. These are launch measurements only. The signed-in timeline, scrolling, smart autoplay and seeking remain unverified.
+
 Astra uses a native Rust window and WebView2 Evergreen for web content. An empty start page can avoid launching a renderer. Opening a site starts a [browser process group](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/process-model) with a browser broker, renderer processes, GPU services and utility processes. Site isolation can put frames from one page in different processes. One tab does not imply one renderer.
 
 ## Astra 0.1.20 and WebRust2 MSE 0.1.8

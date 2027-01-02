@@ -32,8 +32,9 @@ use windows_sys::Win32::{
         LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROCESS_MITIGATION_POLICY,
         PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, PROC_THREAD_ATTRIBUTE_JOB_LIST,
         PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
-        STARTUPINFOEXW,
+        STARTF_USESHOWWINDOW, STARTUPINFOEXW,
     },
+    UI::WindowsAndMessaging::SW_HIDE,
 };
 
 // PROCESS_CREATION_MITIGATION_POLICY_*_ALWAYS_ON (WinBase.h).
@@ -56,9 +57,9 @@ pub(super) struct Process {
     handle: OwnedHandle,
     pid: u32,
     app_container_attested: bool,
-    // Keep the owner handle open while Astra waits for the player. If Astra
-    // exits first, closing this handle also ends the player.
-    _job: OwnedHandle,
+    // Standalone launches retain the job here. A docked tab takes the job
+    // handle while its cleanup worker keeps the original process handle.
+    job: Option<OwnedHandle>,
 }
 
 impl Process {
@@ -67,6 +68,7 @@ impl Process {
     pub(super) fn spawn(
         command: &Command,
         sandbox: Option<&app_container::Session>,
+        docked: bool,
     ) -> io::Result<Self> {
         let program = wide_z(command.get_program())?;
         let mut args = command_line(command)?;
@@ -88,6 +90,10 @@ impl Process {
         let mut startup = STARTUPINFOEXW::default();
         startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
         startup.StartupInfo.lpDesktop = desktop.as_mut_ptr();
+        if docked {
+            startup.StartupInfo.dwFlags = STARTF_USESHOWWINDOW;
+            startup.StartupInfo.wShowWindow = SW_HIDE as u16;
+        }
         startup.lpAttributeList = attrs.as_mut_ptr();
         let mut result = PROCESS_INFORMATION::default();
         // SAFETY: the Win32 inputs are initialized and remain in scope, including
@@ -149,8 +155,12 @@ impl Process {
             pid: result.dwProcessId,
             // The suspended child passed Session::attest before it could run.
             app_container_attested: sandbox.is_some(),
-            _job: job,
+            job: Some(job),
         })
+    }
+
+    pub(super) fn take_job(&mut self) -> Option<OwnedHandle> {
+        self.job.take()
     }
 
     pub(super) fn tracking_handle(&self) -> io::Result<(u32, OwnedHandle)> {

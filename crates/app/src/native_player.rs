@@ -472,7 +472,9 @@ impl App {
                 self.native_attempts.remove(&id);
                 continue;
             };
-            if !self.state.settings.auto_native_player_for(&t.url) {
+            if self.state.settings.site_engine(&t.url) != model::settings::SiteEngine::Auto
+                || !self.state.settings.auto_native_player_for(&t.url)
+            {
                 continue;
             }
             let Some(attempt) =

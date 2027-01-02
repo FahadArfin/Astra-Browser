@@ -37,7 +37,7 @@ pub use launch_policy::{harden_browser_process, require_unelevated_browser_proce
 pub use network_retry::ConnectionFailure;
 pub use security::reputation::reputation_checks_required;
 
-use model::{shortcuts, Action, Settings};
+use model::{settings::SiteEngine, shortcuts, Action, Settings};
 use std::{
     cell::{Cell, RefCell},
     ops::Deref,
@@ -161,6 +161,7 @@ impl ProfilePreferences {
             || current.block_popups != settings.block_popups
             || current.popup_exceptions != settings.popup_exceptions
             || current.tracking != settings.tracking
+            || current.site_engines != settings.site_engines
         {
             let host_rules = if hosts_changed {
                 Rc::new(filter::HostRules::new(settings.blocked_hosts.clone()))
@@ -183,6 +184,7 @@ impl ProfilePreferences {
                     block_popups: settings.block_popups,
                     popup_exceptions: settings.popup_exceptions.clone(),
                     tracking: settings.tracking.clone(),
+                    site_engines: settings.site_engines.clone(),
                     ..Settings::default()
                 },
                 host_rules,
@@ -755,12 +757,13 @@ impl View {
         let source = send.clone();
         let document_icon = self.icons.as_ref().map(Rc::downgrade).unwrap_or_default();
         let completed_icon = document_icon.clone();
+        let last_engine_notice = Cell::new(None::<Instant>);
         let mut token = 0;
         // Event senders are borrowed for each invocation. Handlers never hold
         // references back to their WebView, avoiding a COM reference cycle.
         unsafe {
             self.core.add_NavigationStarting(
-                &NavigationStartingEventHandler::create(Box::new(move |_, args| {
+                &NavigationStartingEventHandler::create(Box::new(move |sender, args| {
                     let args = args.ok_or(E_POINTER)?;
                     // Redirects share navigation IDs, so check each destination
                     // before tracking progress. Never replay a blocked request.
@@ -793,6 +796,44 @@ impl View {
                     let mut canceled = BOOL::default();
                     args.NavigationId(&mut nav)?;
                     args.Cancel(&mut canceled)?;
+                    let has_site_rules = !policy.current.borrow().site_engines.is_empty();
+                    let force_servo = !canceled.as_bool()
+                        && has_site_rules
+                        && read_page_text(|out| args.Uri(out), String::from_utf16_lossy).is_ok_and(
+                            |url| {
+                                policy.current.borrow().site_engine(&url) == SiteEngine::ForceServo
+                            },
+                        );
+                    if force_servo {
+                        // WebView2 does not expose the request method here. A user
+                        // gesture can submit a form, so leave cross-engine launches
+                        // to the browser's address and new-tab entry points.
+                        args.SetCancel(true)
+                            .and_then(|()| {
+                                args.Cancel(&mut canceled)?;
+                                if canceled.as_bool() {
+                                    Ok(())
+                                } else {
+                                    Err(E_ACCESSDENIED.into())
+                                }
+                            })
+                            .inspect_err(|_| {
+                                if let Some(view) = sender {
+                                    let _ = view.Stop();
+                                }
+                                loading(Event::Failed(id));
+                            })?;
+                        if last_engine_notice
+                            .get()
+                            .is_none_or(|at| at.elapsed().as_secs() >= 1)
+                        {
+                            last_engine_notice.set(Some(Instant::now()));
+                            loading(Event::NavigationBlocked(
+                                id,
+                                security::NavigationBlock::ForceServo,
+                            ));
+                        }
+                    }
                     let fresh_address = if !canceled.as_bool()
                         && started.network_retry.borrow().awaiting_start()
                     {
@@ -815,6 +856,8 @@ impl View {
                         .start(nav, fresh_address.as_deref());
                     if let Some(busy) = started.start(nav, canceled.as_bool()) {
                         loading(Event::Loading(id, busy));
+                    } else if force_servo && started.pending.get().is_none() {
+                        loading(Event::Loading(id, false));
                     }
                     Ok(())
                 })),
@@ -1318,21 +1361,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn https_policy_is_live_even_if_filter_registration_fails() {
+    fn navigation_policies_are_live_even_if_filter_registration_fails() {
+        let url = "https://site.example/";
         let profiles: [Rc<ProfilePreferences>; 2] = Default::default();
         let first = ControllerPreferences::new(profiles[0].clone());
         let second = ControllerPreferences::new(profiles[0].clone());
-        let settings = Settings {
+        let mut settings = Settings {
             https_only: true,
             ..Settings::default()
         };
+        assert!(settings.set_site_engine(url, SiteEngine::ForceServo));
         assert!(first
             .update(&settings, |_| Err(E_ACCESSDENIED.into()))
             .is_err());
         assert!(second.profile.https_only.get());
         assert!(!profiles[1].https_only.get());
+        assert_eq!(
+            second.profile.current.borrow().site_engine(url),
+            SiteEngine::ForceServo
+        );
+        assert_eq!(
+            profiles[1].current.borrow().site_engine(url),
+            SiteEngine::Auto
+        );
         second.update(&Settings::default(), |_| Ok(())).unwrap();
         assert!(!first.profile.https_only.get());
+        assert_eq!(
+            first.profile.current.borrow().site_engine(url),
+            SiteEngine::Auto
+        );
     }
 
     #[test]

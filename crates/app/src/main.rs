@@ -37,6 +37,8 @@ mod profile_tools;
 mod profiles;
 mod resources;
 mod runtime_restart;
+mod servo_dock;
+mod servo_tabs;
 mod settings;
 mod settings_page;
 mod signin;
@@ -320,6 +322,7 @@ enum Msg {
     Slept(u64, u64, bool),
     Exec(Box<dyn FnOnce()>),
     ScreenShare(String, bool),
+    SetSiteEngine(u64, String, model::settings::SiteEngine),
     SetCompatibilityMode {
         tab: u64,
         origin: String,
@@ -490,6 +493,7 @@ struct App {
     gpu_report: Option<resources::GpuReport>,
     dirty: bool,
     modifiers: [bool; 3],
+    servo_tabs: HashMap<u64, servo_tabs::Session>,
     native_players: Vec<native_player::Session>,
     player_hold: std::cell::Cell<Option<native_player::Hold>>,
     native_attempts: HashMap<u64, native_player::Attempt>,
@@ -525,6 +529,18 @@ impl App {
         };
         navigation::sanitize(&mut state);
         extension_ui::pins::sanitize(&mut state.settings);
+        // Explicit opt-in for a local comparison. Only applies to an X Home launch.
+        if !a.private && a.root.is_some() && a.urls.iter().any(|url| url == "https://x.com/home") {
+            use model::settings::SiteEngine;
+            let choice = match std::env::var("ASTRA_X_TAB_TRIAL").as_deref() {
+                Ok("servo") => Some(SiteEngine::ForceServo),
+                Ok("webview2") => Some(SiteEngine::WebView2),
+                _ => None,
+            };
+            if let Some(choice) = choice {
+                state.settings.set_site_engine("https://x.com/", choice);
+            }
+        }
         let first = state.settings.first_run && fresh;
         if a.no_restore || !state.settings.restore {
             state.session.windows.clear();
@@ -621,6 +637,7 @@ impl App {
             gpu_report: None,
             dirty: true,
             modifiers: [false; 3],
+            servo_tabs: HashMap::new(),
             native_players: Vec::new(),
             player_hold: std::cell::Cell::new(None),
             native_attempts: HashMap::new(),
@@ -967,6 +984,7 @@ impl App {
                     self.state.settings.gaming_mode && gaming::foreign_fullscreen_is_foreground();
                 self.pump_notices();
                 self.poll_native();
+                self.poll_servo()?;
                 if let Some(start) = active_trial {
                     let seconds = start.elapsed().as_secs();
                     if seconds >= 30 {
@@ -1095,7 +1113,9 @@ impl App {
         self.banner.take();
         self.capture_pending = None;
         self.live.clear();
+        self.servo_tabs.clear();
         self.frames.clear();
+        servo_tabs::drain();
         Ok(())
     }
 }

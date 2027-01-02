@@ -1,8 +1,34 @@
 use super::{
     menu_address,
-    policy::{approved_url, lightweight_target},
+    policy::{approved_tab_url, approved_url, lightweight_target},
     Engine, OpenWindow, Request,
 };
+
+#[test]
+fn docked_servo_urls_preserve_the_public_document_and_reject_private_input() {
+    for input in [
+        "https://example.org/guide",
+        "https://youtu.be/8aGhZQkoFbQ",
+        "https://www.youtube.com/watch?v=8aGhZQkoFbQ",
+        "https://www.twitch.tv/CritterVision",
+    ] {
+        assert_eq!(approved_tab_url(input).unwrap().as_str(), input);
+    }
+    for input in [
+        "https://example.org/guide#section",
+        "https://example.org/?view=full",
+        "https://example.org/?access_token=private",
+        "https://example.org/reset-password/secret",
+        "https://user:password@example.org/",
+        "https://www.youtube.com/watch?v=8aGhZQkoFbQ&si=private",
+        "https://192.168.1.1/",
+        "https://server.local/",
+        "http://127.0.0.1:8000/",
+        "https://io.github.fahadarfin.astrabrowser/youtube/8aGhZQkoFbQ",
+    ] {
+        assert!(approved_tab_url(input).is_none(), "{input}");
+    }
+}
 
 #[test]
 fn repeated_window_requests_reserve_only_one_slot_until_exit() {

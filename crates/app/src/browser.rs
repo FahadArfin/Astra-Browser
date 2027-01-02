@@ -328,6 +328,7 @@ impl App {
                 self.frames.insert(w.id, frame);
             }
         }
+        self.prepare_servo();
         self.auto_native(false);
         let _retired_presentation = self.retire_invalid_presentation();
         let presentation = self.auto_float.placement();
@@ -384,6 +385,7 @@ impl App {
                 }
             }
             let start_restore = frame.selected_tab_changed(w.active)
+                && !w.active_tab().is_some_and(|t| t.servo)
                 && !self.live.contains_key(&w.active)
                 && !self.creating.reserved(w.active)
                 && !eager.contains(&w.active)
@@ -442,6 +444,15 @@ impl App {
                 } else {
                     None
                 };
+                if t.servo {
+                    if let Some(session) = self.servo_tabs.get_mut(&t.id) {
+                        let panel = session.present(frame.hwnd, which.filter(|_| !minimized));
+                        if t.id == w.active {
+                            frame.set_content_panel(panel);
+                        }
+                    }
+                    continue;
+                }
                 if let Some(player) = self
                     .native_players
                     .iter_mut()
@@ -807,7 +818,9 @@ impl App {
     }
     pub(super) fn focus_view(&self, wid: u64) {
         if let Some(w) = self.state.session.window(wid) {
-            if let Some(tab) = self
+            if let Some(session) = self.servo_tabs.get(&w.active).filter(|s| s.attached()) {
+                session.focus();
+            } else if let Some(tab) = self
                 .settings_tabs
                 .get(&w.active)
                 .filter(|_| w.active_tab().is_some_and(|t| t.url == model::SETTINGS_URL))
@@ -854,6 +867,10 @@ impl App {
         self.revoke_restore_preview(wid, id);
         self.popup.hide();
         self.native_players.retain(|p| p.tab != id);
+        self.servo_tabs.remove(&id);
+        if crate::servo_tabs::chosen(self.state.settings.site_engine(&url)) {
+            self.live.remove(&id);
+        }
         if self.state.session.tab(id).is_none() {
             self.state.session.new_tab(wid, url, true);
         } else if let Some(l) = self.live.get(&id) {
@@ -2550,6 +2567,7 @@ impl App {
                     return Err("Some tabs could not apply the screen sharing policy. Close them and reopen them before continuing.".into());
                 }
             }
+            Msg::SetSiteEngine(id, url, choice) => self.apply_site_engine(id, &url, choice)?,
             Msg::SetCompatibilityMode {
                 tab,
                 origin,

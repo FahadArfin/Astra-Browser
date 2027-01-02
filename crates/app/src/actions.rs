@@ -1058,7 +1058,7 @@ impl App {
                 if f.fullscreen {
                     self.frames.get_mut(&wid).unwrap().toggle_fullscreen();
                 } else if unsafe { GetFocus() } == f.edit {
-                    f.set_text(&url);
+                    f.reset_address(self.state.session.tab(id));
                     self.focus_view(wid);
                 } else if f.clear_tab_selection() {
                     return Ok(());
@@ -1337,7 +1337,14 @@ impl App {
                 self.state.session.tab_mut(id).unwrap().url.clear();
                 return self.open_native(wid, source, None);
             }
+            SiteInfo if !self.live.contains_key(&id) && navigation::web_url(&url).is_some() => {
+                self.servo_site_info(hwnd, id, &url);
+            }
+            Stop if self.servo_tabs.contains_key(&id) && !self.live.contains_key(&id) => {
+                self.stop_servo(id);
+            }
             Reload | HardReload if !self.live.contains_key(&id) => {
+                self.servo_tabs.remove(&id);
                 if let Some(t) = self.state.session.tab_mut(id) {
                     t.failed = false;
                     self.engine_failed = false;
@@ -1652,6 +1659,7 @@ impl App {
                             post(),
                             l.view.document_stamp(),
                             site_ui::SitePreferences {
+                                engine: self.engine_preference(id, &url),
                                 share_blocked: blocked,
                                 set_share_blocked: Rc::new(move |block| {
                                     queue(Msg::ScreenShare(origin.clone(), block))

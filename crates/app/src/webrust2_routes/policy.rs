@@ -4,10 +4,7 @@ use std::net::Ipv4Addr;
 use url::{Host, Url};
 
 pub(super) fn approved_url(engine: Engine, raw: &str) -> Option<String> {
-    if raw.len() > 8192 || raw.contains('\\') {
-        return None;
-    }
-    let url = navigation::storable_url(raw)?;
+    let url = checked_url(raw)?;
     if engine == Engine::MseSandboxed && url.scheme() != "https" {
         return None;
     }
@@ -22,6 +19,22 @@ pub(super) fn approved_url(engine: Engine, raw: &str) -> Option<String> {
             mse_host(&url, raw).then(|| player::focused_website(raw).unwrap_or_else(|| url.into()))
         }
     }
+}
+
+pub(super) fn approved_tab_url(raw: &str) -> Option<Url> {
+    let url = checked_url(raw)?;
+    (url.scheme() == "https"
+        && mse_host(&url, raw)
+        && url.fragment().is_none()
+        && (url.query().is_none() || direct_media_url(&url).is_some()))
+    .then_some(url)
+}
+
+fn checked_url(raw: &str) -> Option<Url> {
+    if raw.len() > 8192 || raw.contains('\\') {
+        return None;
+    }
+    navigation::storable_url(raw)
 }
 
 pub(super) fn lightweight_target(engine: Engine, url: &str) -> Option<String> {

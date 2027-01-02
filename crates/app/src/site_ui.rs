@@ -1,7 +1,8 @@
-//! Native site controls for the current WebView2 page.
+//! Native site controls for the current tab and its WebView2 document when available.
 
 mod cookies;
 mod credentials;
+mod engine_choice;
 mod passkeys;
 mod popup;
 mod preferences;
@@ -12,6 +13,7 @@ pub(crate) use credentials::{
     AutofillPreference, PasswordManagerAction, PreferenceState, ProfileOptions,
     STATUS_TITLE as PASSWORD_STATUS_TITLE,
 };
+pub(crate) use engine_choice::{show_without_webview, EnginePreference, UnobservedSite};
 pub(crate) use preferences::{SiteSetting, SiteSettings};
 
 use std::rc::Rc;
@@ -20,7 +22,7 @@ use engine::{
     privacy::{self, SiteStorage, SiteStorageUsage},
     tools, DocumentStamp,
 };
-use model::{navigation, Action};
+use model::navigation;
 use ui::dialog::{confirm, info, pick, pick_with_selection, report};
 use webview2_com::{take_pwstr, Microsoft::Web::WebView2::Win32::ICoreWebView2};
 use windows::core::PWSTR;
@@ -257,6 +259,7 @@ pub(crate) struct SitePreferences {
     pub compatibility: Option<Compatibility>,
     pub settings: Option<SiteSettings>,
     pub open_history: Option<Rc<dyn Fn(String)>>,
+    pub engine: Option<EnginePreference>,
 }
 
 #[derive(Clone)]
@@ -271,6 +274,7 @@ struct Site {
     compatibility: Option<Compatibility>,
     settings: Option<SiteSettings>,
     open_history: Option<Rc<dyn Fn(String)>>,
+    engine: Option<EnginePreference>,
 }
 
 impl Site {
@@ -316,21 +320,27 @@ impl Site {
         use popup::{AvailableActions, Page, SiteAction};
 
         let mut page = Page::Overview;
-        let address =
-            navigation::web_url(&self.origin).filter(|_| self.source_at_origin().is_some());
+        let address = navigation::web_url(&self.origin);
         loop {
+            let observed_address = address
+                .as_ref()
+                .filter(|_| self.source_at_origin().is_some());
             let has_certificate_error =
                 engine::security::last_certificate_error(&self.core).is_some();
             // A canceled TLS navigation can leave WebView2 on the previous document.
             // The tab's blocked-request report is scoped separately from page controls.
-            if !self.origin.is_empty() && address.is_none() && !has_certificate_error {
+            if !self.origin.is_empty()
+                && observed_address.is_none()
+                && !has_certificate_error
+                && self.engine.is_none()
+            {
                 return self.show_changed();
             }
-            let Some(anchor) = crate::frame::action_anchor(self.hwnd, Action::SiteInfo)
-                .or_else(|| crate::frame::action_anchor(self.hwnd, Action::Menu))
-            else {
+            let Some(anchor) = popup::anchor(self.hwnd) else {
                 return;
             };
+            let unobserved = (observed_address.is_none() && !self.origin.is_empty())
+                .then_some(UnobservedSite::WebView2Unavailable);
             let Some(action) = popup::show(
                 self.hwnd,
                 anchor,
@@ -342,17 +352,15 @@ impl Site {
                     compatibility_mode: self.compatibility.as_ref().map(|mode| mode.enabled),
                     settings: self.settings.is_some(),
                     history: self.open_history.is_some(),
+                    engine: self.engine.as_ref().map(|engine| engine.current),
+                    unobserved,
                 },
             ) else {
                 return;
             };
-            if address.is_none() {
-                if matches!(action, SiteAction::CertificateError) {
-                    self.show_certificate_error();
-                }
-                return;
-            }
-            if self.checked_source().is_none() {
+            if !matches!(action, SiteAction::Engine(_) | SiteAction::CertificateError)
+                && (observed_address.is_none() || self.checked_source().is_none())
+            {
                 return;
             }
             page = match action {
@@ -377,6 +385,12 @@ impl Site {
                 SiteAction::SmartScreen => return self.reputation(),
                 SiteAction::CertificateError => return self.show_certificate_error(),
                 SiteAction::CompatibilityMode(enabled) => return self.set_compatibility(!enabled),
+                SiteAction::Engine(_) => {
+                    if let Some(engine) = &self.engine {
+                        engine.choose(self.hwnd, &self.origin);
+                    }
+                    return;
+                }
             };
         }
     }
@@ -884,6 +898,7 @@ pub(crate) fn show(
         compatibility: preferences.compatibility,
         settings: preferences.settings,
         open_history: preferences.open_history,
+        engine: preferences.engine,
     };
     site.defer(Site::menu);
 }

@@ -121,6 +121,7 @@ pub(super) fn navigation_block(owner: HWND, reason: NavigationBlock) -> bool {
         NavigationBlock::UnsafeDestination => {
             "Tab navigation requires a valid HTTP or HTTPS address."
         }
+        NavigationBlock::ForceServo => "Open the public address in the address bar to use Servo.",
         NavigationBlock::ExternalApp => "You can continue browsing in this tab.",
     };
     let Some(hwnd) = show_banner(

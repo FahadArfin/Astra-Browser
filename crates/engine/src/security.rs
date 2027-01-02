@@ -22,6 +22,7 @@ use windows::{
 pub enum NavigationBlock {
     UnsafeDestination,
     ExternalApp,
+    ForceServo,
 }
 
 impl NavigationBlock {
@@ -37,6 +38,7 @@ impl NavigationBlock {
         match self {
             Self::UnsafeDestination => "Blocked unsafe navigation",
             Self::ExternalApp => "Blocked external app launch",
+            Self::ForceServo => "Site requires Servo",
         }
     }
 }

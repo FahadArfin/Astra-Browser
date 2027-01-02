@@ -86,6 +86,34 @@ pub(super) struct PlayerWindow {
     process: std::os::windows::io::OwnedHandle,
 }
 
+/// The tab owns the sole job handle. Closing it signals termination while the
+/// launch worker retains the verified runtime and AppContainer until exit.
+pub(super) struct ServoChild {
+    _job: std::os::windows::io::OwnedHandle,
+    window: PlayerWindow,
+}
+
+impl ServoChild {
+    pub(super) fn pid(&self) -> u32 {
+        self.window.pid
+    }
+
+    pub(super) fn running(&self) -> bool {
+        self.window.running()
+    }
+}
+
+pub(super) fn tab_allowed(raw: &str) -> bool {
+    policy::approved_tab_url(raw).is_some()
+}
+
+pub(super) fn launch_tab(raw: &str) -> Result<ServoChild, String> {
+    let url = policy::approved_tab_url(raw).ok_or(
+        "Use a public HTTPS address without sign-in information, a query or a fragment, or a direct public media link.",
+    )?;
+    host::launch_tab(url.as_str())
+}
+
 impl PlayerWindow {
     pub(super) fn native(child: &std::process::Child) -> Option<Self> {
         use std::os::windows::io::AsHandle;

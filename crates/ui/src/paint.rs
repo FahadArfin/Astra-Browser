@@ -231,6 +231,7 @@ pub fn address_colors(s: &Settings) -> (u32, u32) {
 enum SiteCue {
     NewTab,
     Settings,
+    Servo,
     Unknown,
     Failed,
     Http,
@@ -246,6 +247,9 @@ struct SiteAddress {
 }
 
 fn site_cue(tab: Option<&Tab>) -> (SiteCue, Option<SiteAddress>) {
+    if tab.is_some_and(|tab| tab.servo) {
+        return (SiteCue::Servo, None);
+    }
     let Some(tab) = tab.filter(|tab| !tab.url.is_empty()) else {
         return (SiteCue::NewTab, None);
     };
@@ -284,6 +288,14 @@ pub fn site_tooltip(tab: Option<&Tab>) -> String {
     let details = match cue {
         SiteCue::NewTab => return "New tab · No site connection".into(),
         SiteCue::Settings => return "Astra Settings · Browser page".into(),
+        SiteCue::Servo => {
+            let address = tab
+                .and_then(Tab::servo_launch_address)
+                .unwrap_or_else(|| "WebRust2".into());
+            return format!(
+                "{address}\r\nAstra cannot verify the displayed page address or connection."
+            );
+        }
         SiteCue::Unknown => {
             return "Cannot identify this site. Avoid entering sensitive information.".into();
         }
@@ -1467,6 +1479,7 @@ impl<'a> Canvas<'a> {
         let icon = |bounds| {
             !pending
                 && !settings
+                && !tab.servo
                 && overlaps(bounds, self.dirty)
                 && !tab.url.is_empty()
                 && unsafe { self.favicon(tab.id, bounds, d(16), bg) }
@@ -1504,7 +1517,7 @@ impl<'a> Canvas<'a> {
                 self.glyph(speaker, "\u{e767}", cue_ink, true);
             } else if dormant {
                 dormant_icon(primary);
-            } else if attention || settings {
+            } else if attention || settings || tab.servo {
                 self.glyph(primary, status, status_color, false);
             } else if let Some(audio) = audio {
                 self.glyph(primary, audio, cue_ink, false);
@@ -1554,6 +1567,8 @@ impl<'a> Canvas<'a> {
         }
         let title = if !tab.title.trim().is_empty() {
             &tab.title
+        } else if tab.servo {
+            "WebRust2"
         } else if settings {
             "Settings"
         } else if tab.url.is_empty() {
@@ -1702,6 +1717,7 @@ impl<'a> Canvas<'a> {
                 match cue {
                     SiteCue::NewTab => "\u{e721}",
                     SiteCue::Settings => SETTINGS_GLYPH,
+                    SiteCue::Servo => "\u{e774}",
                     SiteCue::Https => "\u{e946}",
                     _ => "\u{e7ba}",
                 }
@@ -1794,10 +1810,12 @@ impl<'a> Canvas<'a> {
             self.fill(rect(r.left, r.bottom - 1, r.right, r.bottom), p.edge);
         }
         let mark = rect(r.left + d(6), r.top, r.left + d(26), r.bottom - d(1));
-        if overlaps(mark, self.dirty) && !unsafe { self.favicon(tab.id, mark, d(14), bg) } {
+        if overlaps(mark, self.dirty)
+            && (tab.servo || !unsafe { self.favicon(tab.id, mark, d(14), bg) })
+        {
             self.glyph(
                 mark,
-                if tab.url.is_empty() {
+                if tab.url.is_empty() && !tab.servo {
                     "\u{e80f}"
                 } else {
                     "\u{e774}"
@@ -1808,9 +1826,12 @@ impl<'a> Canvas<'a> {
         }
         let title = rect(mark.right + d(4), r.top, end, r.bottom - d(1));
         if overlaps(title, self.dirty) {
+            let location = tab
+                .servo_launch_address()
+                .unwrap_or_else(|| pane_location(&tab.url));
             self.label(
                 title,
-                &pane_location(&tab.url),
+                &location,
                 if active { Face::Strong } else { Face::Body },
                 fg,
                 false,
@@ -2329,6 +2350,20 @@ fn panes_show_origin_and_path_only() {
     assert_eq!(pane_location("https://example.org/"), "https://example.org");
     assert_eq!(pane_location("file:///C:/private.txt"), "Local file");
     assert_eq!(pane_location(""), "New tab");
+}
+
+#[test]
+fn servo_site_cue_only_describes_the_launch_address() {
+    let tab = Tab {
+        url: "https://example.org:8443/path?view=private".into(),
+        servo: true,
+        ..Default::default()
+    };
+    assert_eq!(site_cue(Some(&tab)).0, SiteCue::Servo);
+    assert_eq!(
+        site_tooltip(Some(&tab)),
+        "WebRust2 · Launch address · https://example.org:8443\r\nAstra cannot verify the displayed page address or connection."
+    );
 }
 
 #[test]

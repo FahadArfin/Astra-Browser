@@ -1,5 +1,6 @@
 //! Toolbar-anchored site information with native, individually named actions.
 
+use model::{settings::SiteEngine, Action};
 use ui::{
     dialog::{finish, Template},
     theme::Theme,
@@ -24,7 +25,7 @@ use windows_sys::{
     },
 };
 
-use super::{passkeys, CERTIFICATE_ERROR_TITLE};
+use super::{passkeys, UnobservedSite, CERTIFICATE_ERROR_TITLE};
 
 const BUTTON: u16 = 0x0080;
 const STATIC: u16 = 0x0082;
@@ -61,6 +62,7 @@ pub(super) enum SiteAction {
     SmartScreen,
     CertificateError,
     CompatibilityMode(bool),
+    Engine(SiteEngine),
 }
 
 impl SiteAction {
@@ -83,15 +85,27 @@ impl SiteAction {
             Self::CertificateError => (CERTIFICATE_ERROR_TITLE, 0xe7ba),
             Self::CompatibilityMode(true) => ("Compatibility mode · On", 0xe713),
             Self::CompatibilityMode(false) => ("Compatibility mode · Off", 0xe713),
+            Self::Engine(SiteEngine::Auto) => ("Rendering engine · Automatic", 0xe713),
+            Self::Engine(SiteEngine::WebView2) => ("Rendering engine · WebView2", 0xe713),
+            Self::Engine(SiteEngine::Servo) => ("Rendering engine · Prefer Servo", 0xe713),
+            Self::Engine(SiteEngine::ForceServo) => ("Rendering engine · Force Servo", 0xe713),
         }
     }
 }
 
+#[derive(Default)]
 pub(super) struct AvailableActions {
     pub certificate_error: bool,
     pub compatibility_mode: Option<bool>,
     pub settings: bool,
     pub history: bool,
+    pub engine: Option<SiteEngine>,
+    pub unobserved: Option<UnobservedSite>,
+}
+
+pub(super) fn anchor(owner: HWND) -> Option<RECT> {
+    crate::frame::action_anchor(owner, Action::SiteInfo)
+        .or_else(|| crate::frame::action_anchor(owner, Action::Menu))
 }
 
 pub(super) fn show(
@@ -104,16 +118,22 @@ pub(super) fn show(
 ) -> Option<SiteAction> {
     use SiteAction::*;
 
-    let (status, https) = match address.map(url::Url::scheme) {
-        Some("https") => ("HTTPS address · Security details unverified", true),
-        Some("http") => ("HTTP · Connection is unencrypted", false),
-        _ if available.certificate_error => {
-            ("A certificate request was blocked in this tab.", false)
-        }
-        _ => ("No HTTP or HTTPS site connection", false),
+    let observed = address.filter(|_| available.unobserved.is_none());
+    let https = observed.is_some_and(|url| url.scheme() == "https");
+    let status = match (observed.map(url::Url::scheme), available.unobserved) {
+        (Some("https"), _) => "HTTPS address · Security details unverified",
+        (Some("http"), _) => "HTTP · Connection is unencrypted",
+        _ if available.certificate_error => "A certificate request was blocked in this tab.",
+        (_, Some(state)) => state.status(),
+        _ => "No HTTP or HTTPS site connection",
+    };
+    let page = if observed.is_some() {
+        page
+    } else {
+        Page::Overview
     };
     let (title, mut actions) = match page {
-        Page::Overview if address.is_none() => ("Site information", Vec::new()),
+        Page::Overview if observed.is_none() => ("Site information", Vec::new()),
         Page::Overview => {
             let mut actions = vec![Connection, Permissions];
             if available.settings {
@@ -126,7 +146,6 @@ pub(super) fn show(
             if let Some(enabled) = available.compatibility_mode {
                 actions.push(CompatibilityMode(enabled));
             }
-            actions.push(More);
             ("Site information", actions)
         }
         Page::CookiesAndData => ("Cookies and site data", vec![Back, Cookies, Storage]),
@@ -138,7 +157,15 @@ pub(super) fn show(
             ("More site information", actions)
         }
     };
-    if available.certificate_error && (address.is_none() || matches!(page, Page::More)) {
+    if matches!(page, Page::Overview) {
+        if let Some(choice) = available.engine {
+            actions.push(Engine(choice));
+        }
+        if observed.is_some() {
+            actions.push(More);
+        }
+    }
+    if available.certificate_error && (observed.is_none() || matches!(page, Page::More)) {
         actions.push(CertificateError);
     }
 
@@ -152,6 +179,11 @@ pub(super) fn show(
     let mut template = Template::new(title, WIDTH, height);
     let static_style = SS_NOPREFIX | SS_CENTERIMAGE | SS_ENDELLIPSIS;
     if address.is_some() {
+        let label = if available.unobserved.is_some() {
+            format!("Requested origin · {origin}")
+        } else {
+            origin.to_owned()
+        };
         // Keep the full validated ASCII origin in the native label for accessibility.
         template.add(
             STATIC,
@@ -159,7 +191,7 @@ pub(super) fn show(
             static_style,
             0,
             [INSET, 4, inner, 13],
-            origin,
+            &label,
         );
     }
     template.add(

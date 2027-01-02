@@ -214,6 +214,10 @@ struct Profile {
     sid: PSID,
 }
 
+// SAFETY: the SID is an owned, unshared Windows heap allocation. Windows
+// permits FreeSid and deletion of the named profile on any thread.
+unsafe impl Send for Profile {}
+
 impl Profile {
     fn create(name: &str, internet: &SID_AND_ATTRIBUTES) -> io::Result<Self> {
         let name = wide(name);

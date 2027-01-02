@@ -28,9 +28,31 @@ pub struct Tab {
     pub discarded: bool,
     #[serde(skip)]
     pub failed: bool,
+    /// The live surface belongs to WebRust2. The URL is its launch address.
+    #[serde(skip)]
+    pub servo: bool,
 }
 
 impl Tab {
+    pub fn servo_launch_address(&self) -> Option<String> {
+        if !self.servo {
+            return None;
+        }
+        Some(
+            navigation::web_url(&self.url)
+                .filter(|url| url.host_str().is_some_and(|host| host.len() <= 254))
+                .map_or_else(
+                    || "WebRust2 · Launch address unavailable".into(),
+                    |url| {
+                        format!(
+                            "WebRust2 · Launch address · {}",
+                            url.origin().ascii_serialization()
+                        )
+                    },
+                ),
+        )
+    }
+
     /// An explicit unload can stop playback. Automatic reclamation keeps
     /// its stricter activity, capture, chat and memory pressure checks.
     pub fn can_unload(&self) -> bool {
@@ -182,6 +204,9 @@ pub struct Settings {
     /// Exact HTTP(S) origins with compatibility mode enabled.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub compatibility_sites: BTreeSet<String>,
+    /// Engine overrides for exact HTTPS hosts.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub site_engines: BTreeMap<String, settings::SiteEngine>,
     /// Exact HTTP(S) origins whose HTML fullscreen keeps the browser controls visible.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub windowed_fullscreen_sites: BTreeSet<String>,
@@ -295,6 +320,7 @@ impl Default for Settings {
             tracker_exceptions: Vec::new(),
             tracker_site_exceptions: BTreeMap::new(),
             compatibility_sites: BTreeSet::new(),
+            site_engines: BTreeMap::new(),
             windowed_fullscreen_sites: BTreeSet::new(),
             lean_streaming: false,
             lightweight_x: false,
@@ -514,6 +540,7 @@ mod chat;
 pub mod lifecycle;
 pub mod navigation;
 pub mod player;
+pub mod settings;
 pub mod shortcuts;
 pub mod tabs;
 pub mod youtube;
