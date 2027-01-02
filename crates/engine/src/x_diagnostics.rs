@@ -103,6 +103,8 @@ const PAGE_STATS: &str = r#"(() => {
         released: lightweightXActive ? counter(lightweightX.released) : 0,
         deferred: lightweightXActive ? counter(lightweightX.deferred) : 0,
         held: lightweightXActive ? counter(lightweightX.held) : 0,
+        assignments: lightweightXActive ? counter(lightweightX.assignments) : 0,
+        holds: lightweightXActive ? counter(lightweightX.holds) : 0,
         resumed: lightweightXActive ? counter(lightweightX.resumed) : 0,
     };
 })()"#;
@@ -160,6 +162,8 @@ struct Page {
     deferred: u32,
     held: u32,
     resumed: u32,
+    assignments: u32,
+    holds: u32,
     played: u32,
     with_media_keys: u32,
     with_remote_playback: u32,
@@ -331,6 +335,10 @@ impl Snapshot {
                     "Video source actions (Lightweight X)    {} buffers released · {} preload hints · {} blob videos currently held · {} blob videos restored in total",
                     page.released, page.deferred, page.held, page.resumed,
                 ));
+                rows.push(format!(
+                    "Video attachment    {} connected blob assignments · {} deferrals in total",
+                    page.assignments, page.holds,
+                ));
             }
             if page.videos > 0 {
                 rows.push(format!(
@@ -396,7 +404,7 @@ mod tests {
                     "posts":5,"videos":2,"images":7,"paused":2,"noPreload":1,
                     "withFrames":1,"played":1,"withMediaKeys":1,"withRemotePlayback":0,
                     "bufferedSeconds":5.125,"width":640,"height":360,"mediaLimited":true,
-                    "lightweightXActive":true,"released":4,"deferred":8,"held":1,"resumed":6,
+                    "lightweightXActive":true,"released":4,"deferred":8,"held":1,"resumed":6,"assignments":9,"holds":7,
                     "blob":{"count":1,"buffered":1,"seconds":3},
                     "direct":{"count":1,"buffered":1,"seconds":2.125},
                     "other":{"count":0,"buffered":0,"seconds":0},
@@ -413,6 +421,7 @@ mod tests {
         assert!(text.contains(
             "Video source actions (Lightweight X)    4 buffers released · 8 preload hints · 1 blob videos currently held · 6 blob videos restored in total"
         ));
+        assert!(text.contains("9 connected blob assignments · 7 deferrals in total"));
         assert!(text.contains("1 with frame history · 1 with played ranges"));
         assert!(text.contains(
             "Video (partial sample)    5.1 s buffered in total · largest intrinsic frame 640 × 360"

@@ -23,18 +23,18 @@
     const deferredVideos = new WeakSet();
     let released = 0, deferred = 0, distance;
     const margin = 320;
-    // Remember only MediaSources created on this timeline. Ordinary Blob URLs
-    // (uploads, cached files) and streams already opened by X stay untouched.
+    // A worker or a cached createObjectURL can bypass our URL observer. Record
+    // regular Blob URLs too so known local files are never treated as streams.
     const sources = new Map();
-    let resumed = 0;
+    let resumed = 0, assignments = 0, holds = 0;
     const urls = window.URL;
     const createURL = urls?.createObjectURL;
     const revokeURL = urls?.revokeObjectURL;
     function remember(...args) {
         const url = Reflect.apply(createURL, this, args);
-        if (!listeners.signal.aborted && args[0] instanceof window.MediaSource) {
+        if (!listeners.signal.aborted) {
             if (sources.size >= limit) sources.delete(sources.keys().next().value);
-            sources.set(url, new WeakRef(args[0]));
+            sources.set(url, args[0] instanceof window.MediaSource ? new WeakRef(args[0]) : null);
         }
         return url;
     }
@@ -57,16 +57,37 @@
         urls.revokeObjectURL = revoke;
     }
 
+    // Run in the assignment task, before load() or the browser's resource
+    // selection microtask. Only shadow the video interface on this timeline.
+    const proto = window.HTMLVideoElement?.prototype;
+    const descriptor = proto && Object.getOwnPropertyDescriptor(window.HTMLMediaElement.prototype, 'src');
+    function assignVideoSource(value) {
+        descriptor.set.call(this, value);
+        if (!listeners.signal.aborted && this.isConnected && this.getAttribute('src')?.startsWith('blob:')) {
+            assignments++;
+            considerVideo(this);
+        }
+    }
+    if (descriptor?.set && Object.isExtensible(proto) && !Object.hasOwn(proto, 'src')) {
+        Object.defineProperty(proto, 'src', {...descriptor, configurable: true, set: assignVideoSource});
+    }
+
     function holdStream(video, state) {
         const src = video.getAttribute('src');
-        const stream = sources.get(src)?.deref();
-        if (!stream || stream.readyState !== 'closed' || video.currentSrc ||
+        if (!src?.startsWith('blob:')) return;
+        const reference = sources.get(src);
+        if (reference === undefined) {
+            if (!src.startsWith('blob:' + window.location?.origin + '/') ||
+                !video.closest(player + ', ' + component)) return;
+        } else if (reference?.deref()?.readyState !== 'closed') return;
+        if (video.currentSrc ||
             video.readyState || video.currentTime || video.seeking || video.played.length ||
             video.error || video.mediaKeys || video.srcObject || protectedVideos.has(video) ||
             video.remote && video.remote.state !== 'disconnected' ||
-            video.querySelector('source, track') || !video.closest(player + ', ' + component)) return;
+            video.querySelector('source')) return;
         // Before native source selection. Never detach a running decoder or
         // queue chunks in JS. Reattach the original URL in the capture phase.
+        holds++;
         state.held = src;
         video.removeAttribute('src');
     }
@@ -218,16 +239,23 @@
             return;
         }
         const silent = video.muted || video.volume === 0;
-        if (manualGrant(video, state) || !silent ||
+        if (manualGrant(video, state) ||
             document.pictureInPictureElement === video || document.fullscreenElement?.contains(video)) {
             cancelRelease(video, state);
             restore(video, state);
             return;
         }
+        // X can set muted after src. A paused, unopened preview is still
+        // eligible. Never pause a player with sound that is already running.
+        if (silent || video.paused) holdStream(video, state);
+        if (!silent) {
+            cancelRelease(video, state);
+            if (!state.held) restore(video, state);
+            return;
+        }
         change(video, state, 'preload', 'none');
         change(video, state, 'autoplay', null);
         if ('loading' in video && !video.hasAttribute('loading')) change(video, state, 'loading', 'lazy');
-        holdStream(video, state);
         if (!video.paused) video.pause();
         if (!deferredVideos.has(video)) {
             deferredVideos.add(video);
@@ -380,6 +408,9 @@
         listeners.abort();
         if (urls?.createObjectURL === remember) urls.createObjectURL = createURL;
         if (urls?.revokeObjectURL === revoke) urls.revokeObjectURL = revokeURL;
+        if (proto && Object.getOwnPropertyDescriptor(proto, 'src')?.set === assignVideoSource) {
+            delete proto.src;
+        }
         sources.clear();
         for (const element of trackedElements(videos)) {
             const state = media.get(element);
@@ -426,6 +457,8 @@
             return count;
         }},
         resumed: {get: () => resumed},
+        assignments: {get: () => assignments},
+        holds: {get: () => holds},
         released: {get: () => released},
         deferred: {get: () => deferred},
     });

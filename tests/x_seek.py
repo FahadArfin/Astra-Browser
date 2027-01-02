@@ -24,6 +24,9 @@ FIXTURE = """
             <article data-testid="tweet" style="padding-top: 3000px"></article>
         </main>`;
     const article = document.querySelector('article');
+    const createOriginalObjectURL = URL.createObjectURL.bind(URL);
+    const earlySource = new MediaSource();
+    const earlyUrl = createOriginalObjectURL(earlySource);
 
     function makePlayer(id, sourceState = () => ({})) {
         const player = document.createElement('div');
@@ -71,9 +74,9 @@ FIXTURE = """
         return {player, video, snapshot, until};
     }
 
-    function mountStream(data) {
-        const source = new MediaSource();
-        const url = URL.createObjectURL(source);
+    function mountStream(data, precreated) {
+        const source = precreated ? earlySource : new MediaSource();
+        const url = precreated ? earlyUrl : URL.createObjectURL(source);
         const stats = document[Symbol.for('astra.lightweightX')];
         let sourceOpens = 0;
         const stream = makePlayer('mse-player', () => ({
@@ -85,8 +88,14 @@ FIXTURE = """
             buffer.addEventListener('updateend', () => source.endOfStream(), {once: true});
             buffer.appendBuffer(Uint8Array.from(atob(data), c => c.charCodeAt(0)));
         });
-        stream.video.src = url;
-        article.append(stream.player);
+        if (precreated) {
+            article.append(stream.player);
+            stream.video.src = url;
+            stream.video.load();
+        } else {
+            stream.video.src = url;
+            article.append(stream.player);
+        }
         return stream;
     }
 
@@ -181,6 +190,47 @@ def click(cdp, session, selector):
         }, session)
 
 
+def verify_mse(cdp, session, data, *, precreated, previous_resumes):
+    def evaluate(expression):
+        return cdp.evaluate(session, expression)
+
+    label = "Precreated MediaSource" if precreated else "Tracked MediaSource"
+    evaluate(f"window.stream = xSeek.mountStream({data}, {json.dumps(precreated)})")
+    deferred = evaluate("new Promise(resolve => setTimeout(() => resolve(stream.snapshot()), 350))")
+    if (deferred["sourceOpens"] or deferred["sourceReady"] != "closed" or deferred["ready"] or
+            deferred["buffered"] or deferred["seekable"] or deferred["clicks"] or deferred.get("error") or
+            not deferred["paused"] or not deferred["muted"] or deferred["offscreen"] or
+            deferred["held"] != 1 or deferred["resumed"] != previous_resumes):
+        raise AssertionError(f"{label} attached or loaded before manual playback: {deferred}")
+
+    click(cdp, session, "#mse-player [data-testid=playButton]")
+    expected_resumes = previous_resumes + 1
+    evaluate(f"""stream.until(s => !s.paused && s.time > 0 && s.sourceOpens === 1 &&
+        s.sourceReady === 'ended' && s.src === s.url && s.currentSrc === s.url &&
+        s.buffered >= 11.9 && s.seekable >= 11.9 && s.held === 0 && s.resumed === {expected_resumes},
+        '{label} manual playback')""")
+    click(cdp, session, "#mse-player [data-testid=seekButton]")
+    evaluate(f"""stream.until(s => s.paused && !s.seeking && Math.abs(s.time - 7) < 0.05 &&
+        s.ready >= 2 && s.buffered >= 11.9, '{label} manual seek')""")
+
+    evaluate("scrollTo(0, 0)")
+    offscreen = evaluate("new Promise(resolve => setTimeout(() => resolve(stream.snapshot()), 1600))")
+    evaluate("scrollTo(0, 3000)")
+    returned = evaluate("stream.snapshot()")
+    for state in (offscreen, returned):
+        if (state["src"] != state["url"] or state["currentSrc"] != state["url"] or
+                state["sourceOpens"] != 1 or state["sourceReady"] != "ended" or
+                state["ready"] < 2 or state["buffered"] < 11.9 or state["seekable"] < 11.9 or
+                not state["paused"] or state["seeking"] or abs(state["time"] - 7) >= 0.05 or
+                state["clicks"] != [True, True] or state.get("error") or
+                state["held"] != 0 or state["resumed"] != expected_resumes):
+            raise AssertionError(f"{label} lost manual playback or seek during scrolling: {state}")
+    if not offscreen["offscreen"] or returned["offscreen"]:
+        raise AssertionError(f"{label} did not leave and return to the viewport")
+    evaluate("stream.player.remove()")
+    return deferred, returned
+
+
 def verify(executable, media, fragmented):
     with headless(executable) as cdp:
         route = MediaRoute(cdp.wire, media)
@@ -242,43 +292,14 @@ def verify(executable, media, fragmented):
         })()""")
         if counters != {"deferred": 1, "released": 1}:
             raise AssertionError(f"Expected exactly one deferred player and one release: {counters}")
-        # Mount a muted timeline player with a MediaSource URL already assigned.
         data = json.dumps(base64.b64encode(fragmented).decode("ascii"))
-        evaluate(f"window.stream = xSeek.mountStream({data})")
-        deferred = evaluate("new Promise(resolve => setTimeout(() => resolve(stream.snapshot()), 350))")
-        if (deferred["sourceOpens"] or deferred["sourceReady"] != "closed" or deferred["ready"] or
-                deferred["buffered"] or deferred["seekable"] or deferred["clicks"] or deferred.get("error") or
-                not deferred["paused"] or not deferred["muted"] or deferred["offscreen"] or
-                deferred["held"] != 1 or deferred["resumed"] != 0):
-            raise AssertionError(f"MediaSource attached or loaded before manual playback: {deferred}")
-
-        click(cdp, session, "#mse-player [data-testid=playButton]")
-        evaluate("""stream.until(s => !s.paused && s.time > 0 && s.sourceOpens === 1 &&
-            s.sourceReady === 'ended' && s.src === s.url && s.currentSrc === s.url &&
-            s.buffered >= 11.9 && s.seekable >= 11.9 && s.held === 0 && s.resumed === 1,
-            'Manual MediaSource playback')""")
-        click(cdp, session, "#mse-player [data-testid=seekButton]")
-        evaluate("""stream.until(s => s.paused && !s.seeking && Math.abs(s.time - 7) < 0.05 &&
-            s.ready >= 2 && s.buffered >= 11.9, 'Manual MediaSource seek')""")
-
-        evaluate("scrollTo(0, 0)")
-        mse_offscreen = evaluate("new Promise(resolve => setTimeout(() => resolve(stream.snapshot()), 1600))")
-        evaluate("scrollTo(0, 3000)")
-        mse_returned = evaluate("stream.snapshot()")
-        for state in (mse_offscreen, mse_returned):
-            if (state["src"] != state["url"] or state["currentSrc"] != state["url"] or
-                    state["sourceOpens"] != 1 or state["sourceReady"] != "ended" or
-                    state["ready"] < 2 or state["buffered"] < 11.9 or state["seekable"] < 11.9 or
-                    not state["paused"] or state["seeking"] or abs(state["time"] - 7) >= 0.05 or
-                    state["clicks"] != [True, True] or state.get("error") or
-                    state["held"] != 0 or state["resumed"] != 1):
-                raise AssertionError(f"Manual MediaSource playback or seek was lost during scrolling: {state}")
-        if not mse_offscreen["offscreen"] or mse_returned["offscreen"]:
-            raise AssertionError("The MediaSource video did not leave and return to the viewport")
+        deferred, mse_returned = verify_mse(cdp, session, data, precreated=False, previous_resumes=0)
+        early_deferred, early_returned = verify_mse(cdp, session, data, precreated=True, previous_resumes=1)
         return {"browser": version, "mseSeek": mse_returned["time"], "mediaRequests": route.requests,
                 "counts": counters, "initial": initial, "evicted": evicted,
                 "afterManualSeekAndScroll": returned, "mseBeforeClick": deferred,
-                "mseAfterManualSeekAndScroll": mse_returned}
+                "mseAfterManualSeekAndScroll": mse_returned, "precreatedMseBeforeClick": early_deferred,
+                "precreatedMseAfterManualSeekAndScroll": early_returned}
 
 
 def main():

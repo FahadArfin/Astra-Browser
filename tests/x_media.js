@@ -112,7 +112,8 @@ class IntersectionObserver {
     move(target, isIntersecting) { this.callback([{target, isIntersecting}]); }
 }
 vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../crates/engine/src/lightweight_x.js'), 'utf8'), {
-    document, window: {addEventListener, URL: urls, MediaSource}, Element, MutationObserver, AbortController,
+    document, window: {addEventListener, URL: urls, MediaSource, location: {origin: 'https://x.com'}},
+    Element, MutationObserver, AbortController,
     IntersectionObserver, innerHeight: 720,
     setTimeout(fn) { timers.set(++serial, fn); return serial; },
     clearTimeout(id) { timers.delete(id); },
@@ -272,6 +273,16 @@ for (const source of [{}, Object.assign(new MediaSource(), {readyState: 'open'})
     assert.equal(v.getAttribute('src'), src);
 }
 const stats = document[Symbol.for('astra.lightweightX')];
+for (const origin of ['https://example.org', 'https://x.com.example.org', 'https://x.com']) {
+    const holder = new Element('div', {'data-testid': 'videoPlayer'}, tweet);
+    const src = 'blob:' + origin + '/preexisting';
+    const v = Object.assign(makeVideo(holder, src), {
+        paused: true, muted: false, played: {length: 0}, querySelector: () => null,
+    });
+    added(holder);
+    assert.equal(v.hasAttribute('src'), origin !== 'https://x.com');
+    urls.revokeObjectURL(src);
+}
 const held = streamPlayer();
 assert.equal(stats.held, 1);
 dispatch('click', held.v, {isTrusted: false});
