@@ -4,6 +4,8 @@ use model::player;
 pub(crate) enum Source {
     Youtube(String),
     Twitch(String),
+    KickLive(String),
+    KickVod(String),
 }
 
 impl Source {
@@ -18,7 +20,9 @@ impl Source {
 
         // Send only the canonical address to the native player. The shared
         // focused route also rejects credentials and unsupported options.
-        let website = player::focused_address(input).or_else(|| selected_video(input))?;
+        let Some(website) = player::focused_address(input).or_else(|| selected_video(input)) else {
+            return kick_source(input);
+        };
         if website.starts_with("https://www.youtube.com/watch?v=") {
             return Some(Self::Youtube(website));
         }
@@ -34,6 +38,98 @@ impl Source {
         }
         Some(Self::Twitch(website))
     }
+}
+
+fn kick_source(input: &str) -> Option<Source> {
+    if input.len() > 8192 || input.contains('\\') {
+        return None;
+    }
+    // Automatic handoff runs on a timer. Skip URL parsing for unrelated sites.
+    if !input
+        .trim()
+        .as_bytes()
+        .windows(8)
+        .take(24)
+        .any(|part| part.eq_ignore_ascii_case(b"kick.com"))
+    {
+        return None;
+    }
+    let address = model::navigation::explicit_address(input.trim())?;
+    let url = model::navigation::storable_url(address.as_str())?;
+    if url.scheme() != "https"
+        || !matches!(url.host_str()?, "kick.com" | "www.kick.com")
+        || url.port().is_some()
+        || url.fragment().is_some()
+        || url.query_pairs().any(|(key, _)| {
+            !matches!(
+                key.as_ref(),
+                "si" | "utm_source" | "utm_medium" | "utm_campaign" | "utm_content"
+            )
+        })
+    {
+        return None;
+    }
+
+    let path = url.path().strip_prefix('/')?;
+    let mut segments = path.strip_suffix('/').unwrap_or(path).split('/');
+    let channel = segments.next()?.to_ascii_lowercase();
+    if !channel.bytes().any(|byte| byte.is_ascii_alphanumeric())
+        || !channel
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        || matches!(
+            channel.as_str(),
+            "about"
+                | "api"
+                | "auth"
+                | "browse"
+                | "categories"
+                | "channel"
+                | "clips"
+                | "community-guidelines"
+                | "dashboard"
+                | "following"
+                | "help"
+                | "login"
+                | "logout"
+                | "privacy-policy"
+                | "search"
+                | "settings"
+                | "signup"
+                | "terms-of-service"
+                | "video"
+                | "videos"
+        )
+    {
+        return None;
+    }
+
+    let channel_url = format!("https://kick.com/{channel}");
+    match segments.next() {
+        None => Some(Source::KickLive(channel_url)),
+        Some("videos") => {
+            let id = segments.next()?;
+            if segments.next().is_some() || !kick_vod_id(id) {
+                return None;
+            }
+            Some(Source::KickVod(format!(
+                "{channel_url}/videos/{}",
+                id.to_ascii_lowercase()
+            )))
+        }
+        _ => None,
+    }
+}
+
+fn kick_vod_id(id: &str) -> bool {
+    id.len() == 36
+        && id.bytes().enumerate().all(|(index, byte)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                byte == b'-'
+            } else {
+                byte.is_ascii_hexdigit()
+            }
+        })
 }
 
 // YouTube adds playlist and attribution parameters to ordinary watch links.
@@ -97,6 +193,54 @@ mod tests {
                 "https://www.twitch.tv/example_stream".into()
             ))
         );
+    }
+
+    #[test]
+    fn canonicalizes_kick_channels_and_individual_recordings() {
+        let live = Source::KickLive("https://kick.com/a-log_burner".into());
+        for input in [
+            "https://kick.com/a-log_burner",
+            "kick.com/A-Log_Burner",
+            " //www.kick.com/A-Log_Burner/?utm_source=share ",
+        ] {
+            assert!(live.matches_url(input), "{input:?}");
+        }
+
+        let vod = Source::KickVod(
+            "https://kick.com/a-log_burner/videos/01a02882-5428-7ea1-9237-97f070aab4cc".into(),
+        );
+        assert!(vod.matches_url(
+            "https://www.kick.com/A-Log_Burner/videos/01A02882-5428-7EA1-9237-97F070AAB4CC/?si=share"
+        ));
+        assert!(!vod.matches_url("https://kick.com/a-log_burner"));
+    }
+
+    #[test]
+    fn rejects_kick_clips_listings_and_nonpublic_link_forms() {
+        for input in [
+            "http://kick.com/example",
+            "https://kick.com:444/example",
+            "https://kick.com.example.org/example",
+            "https://player.kick.com/example",
+            "https://name:token@kick.com/example",
+            "https://kick.com/example?access_token=private",
+            "https://kick.com/example?next=https://example.org",
+            "https://kick.com/example#t=20",
+            "https://kick.com/example%2Fchat",
+            "https://kick.com\\example",
+            "https://kick.com/Categories",
+            "https://kick.com/auth",
+            "https://kick.com/search",
+            "https://kick.com/example/clips/clip_id",
+            "https://kick.com/example?clip=clip_id",
+            "https://kick.com/example/videos/",
+            "https://kick.com/example/videos/invalid",
+            "https://kick.com/example/videos/01a02882-5428-7ea1-9237-97f070aab4cg",
+            "https://kick.com/example/videos/01a02882-5428-7ea1-9237-97f070aab4cc/extra",
+            "https://kick.com/video/01a02882-5428-7ea1-9237-97f070aab4cc",
+        ] {
+            assert_eq!(Source::parse(input), None, "{input:?}");
+        }
     }
 
     #[test]

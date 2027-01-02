@@ -1,4 +1,4 @@
-//! Opt-in blocking for HTTP(S) subresources. Each WebView filters document
+//! Opt-in filtering for HTTP(S) subresources. Each WebView filters document
 //! sources, which include frames and dedicated workers. Each WebView2 profile
 //! also elects one live WebView to filter shared and service worker requests.
 
@@ -16,7 +16,7 @@ use webview2_com::{
     WebResourceRequestedEventHandler,
 };
 use windows::{
-    core::{w, Interface, Result, BOOL, PWSTR},
+    core::{w, Interface, Result, BOOL, HSTRING, PCWSTR, PWSTR},
     Win32::Foundation::{E_NOINTERFACE, E_POINTER, E_UNEXPECTED},
 };
 
@@ -173,6 +173,7 @@ pub(super) struct Filter {
     documents: Cell<bool>,
     workers: Cell<bool>,
     artwork: Cell<bool>,
+    x_images: Cell<bool>,
     skipped: Rc<Cell<u64>>,
 }
 
@@ -505,57 +506,144 @@ unsafe fn skip_artwork(view: Option<&ICoreWebView2>, uri: &[u16]) -> bool {
     status.is_ok() && document_url(source).is_some_and(|page| player_artwork(&page, &image))
 }
 
+fn small_x_image_url(uri: &str) -> Option<String> {
+    let rest = uri.strip_prefix("https://pbs.twimg.com/media/")?;
+    let (id, query) = rest.split_once('?')?;
+    if id.is_empty()
+        || !id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return None;
+    }
+    // Change only X's standard two-parameter still image URLs. Preserve the
+    // format, spelling and parameter order, and keep explicit original sizes.
+    let (first, second) = query.split_once('&')?;
+    let format_first = first.starts_with("format=");
+    let (format, name) = if format_first {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    if !matches!(format, "format=jpg" | "format=png" | "format=webp")
+        || !matches!(
+            name,
+            "name=medium" | "name=900x900" | "name=large" | "name=2048x2048"
+        )
+    {
+        return None;
+    }
+    let prefix = &uri[..uri.len() - query.len()];
+    Some(if format_first {
+        format!("{prefix}{format}&name=small")
+    } else {
+        format!("{prefix}name=small&{format}")
+    })
+}
+
+fn x_image_from_timeline(page: &Url, referer: &Url, settings: &Settings) -> bool {
+    let origin = &page[..Position::BeforePath];
+    settings.lightweight_x
+        && crate::lightweight_x::is_timeline(page)
+        && &referer[..Position::BeforePath] == origin
+        && ((referer.path() == "/" && referer.query().is_none())
+            || crate::lightweight_x::is_timeline(referer))
+        && !settings.compatibility_sites.contains(origin)
+}
+
+unsafe fn resize_x_timeline_image(
+    view: &ICoreWebView2,
+    args: &ICoreWebView2WebResourceRequestedEventArgs,
+    request: &ICoreWebView2WebResourceRequest,
+    uri: &[u16],
+    navigation: &Rc<Navigation>,
+    policy: &ProfilePreferences,
+) -> Option<()> {
+    let mut scratch = [0; 256];
+    let replacement = small_x_image_url(ascii_url(uri, &mut scratch)?)?;
+    let document = navigation.stamp(true)?;
+    if !is_document_request(args) {
+        return None;
+    }
+    let mut raw = PWSTR::null();
+    let read = request.Method(&mut raw);
+    let method = take_pwstr(raw);
+    if read.is_err() || method != "GET" {
+        return None;
+    }
+    let headers = request.Headers().ok()?;
+    let mut raw = PWSTR::null();
+    let read = headers.GetHeader(w!("Referer"), &mut raw);
+    let referer = CoTaskMemPWSTR::from(raw);
+    read.ok()?;
+    let referer = document_url(referer)?;
+    let mut raw = PWSTR::null();
+    let read = view.Source(&mut raw);
+    let source = CoTaskMemPWSTR::from(raw);
+    read.ok()?;
+    let page = document_url(source)?;
+    if !document.is_current() || !x_image_from_timeline(&page, &referer, &policy.current.borrow()) {
+        return None;
+    }
+    request.SetUri(&HSTRING::from(replacement)).ok()
+}
+
 impl Filter {
     pub(super) fn skipped_artwork(&self) -> u64 {
         self.skipped.get()
     }
 
     fn set_artwork(&self, enabled: bool) -> Result<()> {
-        if self.artwork.get() == enabled {
-            return Ok(());
-        }
-        // Use an image-only registration when the broader filters are off.
-        let pattern = w!("https://*");
-        let ctx = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE;
-        let source = COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_DOCUMENT;
-        unsafe {
-            match (&self.modern, enabled) {
-                (Some(view), true) => {
-                    view.AddWebResourceRequestedFilterWithRequestSourceKinds(pattern, ctx, source)
-                }
-                (Some(view), false) => view
-                    .RemoveWebResourceRequestedFilterWithRequestSourceKinds(pattern, ctx, source),
-                (None, true) => self.core.AddWebResourceRequestedFilter(pattern, ctx),
-                (None, false) => self.core.RemoveWebResourceRequestedFilter(pattern, ctx),
-            }?;
-        }
-        self.artwork.set(enabled);
-        Ok(())
+        self.set_filter(
+            enabled,
+            w!("https://*"),
+            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE,
+            COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_DOCUMENT,
+            &self.artwork,
+        )
+    }
+
+    fn set_x_images(&self, enabled: bool) -> Result<()> {
+        self.set_filter(
+            enabled && self.modern.is_some(),
+            w!("https://pbs.twimg.com/media/*"),
+            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE,
+            COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_DOCUMENT,
+            &self.x_images,
+        )
     }
 
     fn set_documents(&self, enabled: bool) -> Result<()> {
         self.set_filter(
             enabled,
+            w!("http*://*"),
+            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
             COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_DOCUMENT,
             &self.documents,
         )
     }
 
     fn set_workers(&self, enabled: bool) -> Result<()> {
-        self.set_filter(enabled, WORKER_SOURCES, &self.workers)
+        self.set_filter(
+            enabled,
+            w!("http*://*"),
+            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+            WORKER_SOURCES,
+            &self.workers,
+        )
     }
 
     fn set_filter(
         &self,
         enabled: bool,
+        pattern: PCWSTR,
+        context: COREWEBVIEW2_WEB_RESOURCE_CONTEXT,
         source: COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS,
         registered: &Cell<bool>,
     ) -> Result<()> {
         if registered.get() == enabled {
             return Ok(());
         }
-        let pattern = w!("http*://*");
-        let context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL;
         unsafe {
             match (&self.modern, enabled) {
                 (Some(view), true) => view
@@ -594,14 +682,18 @@ impl Filter {
 
     /// Change registrations only on an empty/nonempty transition. WebView2
     /// counts duplicate registrations, so record each successful change.
-    pub(super) fn update(&self, enabled: bool, lean: bool) -> Result<()> {
-        let previous = self.artwork.get();
+    pub(super) fn update(&self, enabled: bool, lean: bool, lightweight_x: bool) -> Result<()> {
+        let previous_artwork = self.artwork.get();
+        let previous_x_images = self.x_images.get();
         self.set_artwork(lean && !enabled)?;
-        if let Err(error) = self.update_domains(enabled) {
-            let _ = self.set_artwork(previous);
-            return Err(error);
+        let result = self
+            .set_x_images(lightweight_x && !enabled && !lean)
+            .and_then(|()| self.update_domains(enabled));
+        if result.is_err() {
+            let _ = self.set_x_images(previous_x_images);
+            let _ = self.set_artwork(previous_artwork);
         }
-        Ok(())
+        result
     }
 
     fn update_domains(&self, enabled: bool) -> Result<()> {
@@ -665,9 +757,13 @@ pub(super) fn install(
     policy: Rc<ProfilePreferences>,
     navigation: Rc<Navigation>,
 ) -> Result<Rc<Filter>> {
-    let (active, lean) = {
+    let (active, lean, lightweight_x) = {
         let current = settings.try_borrow().map_err(|_| E_UNEXPECTED)?;
-        (enabled(&current), current.lean_streaming)
+        (
+            enabled(&current),
+            current.lean_streaming,
+            current.lightweight_x,
+        )
     };
     let modern = match core.cast::<ICoreWebView2_22>() {
         Ok(view) => Some(view),
@@ -758,13 +854,18 @@ pub(super) fn install(
                     let artwork = current.lean_streaming
                         && context == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE
                         && artwork_host(host);
-                    if !(ad || tracker || artwork) {
+                    let x_image = current.lightweight_x
+                        && context == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE
+                        && host == "pbs.twimg.com";
+                    if !(ad || tracker || artwork || x_image) {
                         return None;
                     }
                     // Release the settings borrow before asking WebView2 for attribution.
                     let snapshot = Rc::clone(&current);
                     drop(current);
-                    if document_compatibility_mode(sender.as_ref(), &args, &navigation, &policy) {
+                    if (ad || tracker || artwork)
+                        && document_compatibility_mode(sender.as_ref(), &args, &navigation, &policy)
+                    {
                         return None;
                     }
                     if artwork && skip_artwork(sender.as_ref(), uri) {
@@ -779,7 +880,22 @@ pub(super) fn install(
                             document_has_tracker_exception(view, &args, &request, &snapshot, host)
                                 .unwrap_or(false)
                         });
-                    (tracker && !exempt).then_some(Block::Host)
+                    if tracker && !exempt {
+                        return Some(Block::Host);
+                    }
+                    if x_image {
+                        if let Some(view) = sender.as_ref() {
+                            let _ = resize_x_timeline_image(
+                                view,
+                                &args,
+                                &request,
+                                uri,
+                                &navigation,
+                                &policy,
+                            );
+                        }
+                    }
+                    None
                 })
                 .flatten()
             };
@@ -812,9 +928,10 @@ pub(super) fn install(
         documents: Cell::default(),
         workers: Cell::default(),
         artwork: Cell::default(),
+        x_images: Cell::default(),
         skipped,
     });
-    if let Err(error) = filter.update(active, lean) {
+    if let Err(error) = filter.update(active, lean, lightweight_x) {
         unsafe {
             let _ = core.remove_WebResourceRequested(token);
         }
@@ -834,6 +951,90 @@ pub(super) fn install(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn reduces_only_known_x_photo_renditions() {
+        let media = "https://pbs.twimg.com/media/Ab_-01";
+        for name in ["medium", "900x900", "large", "2048x2048"] {
+            for format in ["jpg", "png", "webp"] {
+                assert_eq!(
+                    small_x_image_url(&format!("{media}?format={format}&name={name}")),
+                    Some(format!("{media}?format={format}&name=small"))
+                );
+                assert_eq!(
+                    small_x_image_url(&format!("{media}?name={name}&format={format}")),
+                    Some(format!("{media}?name=small&format={format}"))
+                );
+            }
+        }
+        for query in [
+            "format=jpg&name=orig",
+            "format=jpg&name=4096x4096",
+            "format=jpg&name=small",
+            "format=jpg&name=thumb",
+            "format=jpg&name=360x360",
+            "format=gif&name=large",
+            "format=jpg&name=unknown",
+            "format=jpg&name=large&name=orig",
+            "format=jpg&name=large&extra=1",
+            "format=jpg&name=large#original",
+            "name=large",
+        ] {
+            assert_eq!(
+                small_x_image_url(&format!("{media}?{query}")),
+                None,
+                "{query}"
+            );
+        }
+        for path in [
+            "http://pbs.twimg.com/media/Ab_-01",
+            "https://pbs.twimg.com.example/media/Ab_-01",
+            "https://pbs.twimg.com:8443/media/Ab_-01",
+            "https://pbs.twimg.com/ext_tw_video_thumb/Ab_-01",
+            "https://pbs.twimg.com/profile_images/Ab_-01",
+            "https://pbs.twimg.com/media/Ab_-01.jpg:large",
+            "https://pbs.twimg.com/media/Ab_-01/extra",
+        ] {
+            assert_eq!(
+                small_x_image_url(&format!("{path}?format=jpg&name=large")),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn x_image_sizing_respects_image_viewers_and_compatibility() {
+        let url = |raw| Url::parse(raw).unwrap();
+        let page = url("https://x.com/home");
+        let origin = url("https://x.com/");
+        let viewer = url("https://x.com/astrabrowser/status/123/photo/1");
+        let mut settings = Settings {
+            lightweight_x: true,
+            ..Settings::default()
+        };
+        assert!(x_image_from_timeline(&page, &origin, &settings));
+        assert!(x_image_from_timeline(&page, &page, &settings));
+        assert!(!x_image_from_timeline(&viewer, &origin, &settings));
+        assert!(!x_image_from_timeline(&page, &viewer, &settings));
+        assert!(!x_image_from_timeline(
+            &page,
+            &url("https://twitter.com/"),
+            &settings
+        ));
+        assert!(!x_image_from_timeline(
+            &url("https://news.example/home"),
+            &origin,
+            &settings
+        ));
+        settings.compatibility_sites.insert("https://x.com".into());
+        assert!(!x_image_from_timeline(&page, &origin, &settings));
+        let twitter = url("https://twitter.com/home");
+        assert!(x_image_from_timeline(&twitter, &twitter, &settings));
+        settings.lightweight_x = false;
+        assert!(!x_image_from_timeline(&twitter, &twitter, &settings));
+    }
+
     #[test]
     fn lean_artwork_preserves_players_and_catalogs() {
         let skip = |page: &str, image: &str| {
@@ -862,8 +1063,6 @@ mod tests {
         assert!(!skip("https://www.twitch.tv/directory", art));
         assert!(!skip("https://www.twitch.tv.example/test", art));
     }
-
-    use super::*;
 
     fn blocks(uri: &str, rules: &[String]) -> bool {
         blocked(&uri.encode_utf16().collect::<Vec<_>>(), rules, None)

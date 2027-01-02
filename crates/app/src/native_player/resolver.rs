@@ -37,12 +37,38 @@ const INVALID_OUTPUT: &str = "The native video resolver did not return a support
 const TIMED_OUT: &str = "The native video resolver timed out.";
 const CANCELED: &str = "Native video playback was canceled.";
 
+mod kick_live;
+mod kick_vod;
+
+fn streamlink_command(tools: &Tools, page: &str) -> Command {
+    let mut command = Command::new(&tools.streamlink);
+    command
+        .args([
+            "--no-config",
+            "--no-plugin-cache",
+            "--no-plugin-sideloading",
+            "--webbrowser",
+            "no",
+            "--http-ignore-env",
+            "--http-timeout",
+            "8",
+            "--loglevel",
+            "none",
+            "--json",
+            "--",
+        ])
+        .arg(page);
+    command
+}
+
 pub(super) fn resolve(
     tools: &Tools,
     source: &Source,
     cancel: &AtomicBool,
 ) -> Result<Streams, String> {
     let command = match source {
+        Source::KickLive(page) => return kick_live::resolve(tools, page, cancel),
+        Source::KickVod(page) => return kick_vod::resolve(tools, page, cancel),
         Source::Youtube(page) => {
             let mut command = Command::new(&tools.yt_dlp);
             command.args([
@@ -73,26 +99,7 @@ pub(super) fn resolve(
             command.arg("--").arg(page);
             command
         }
-        Source::Twitch(page) => {
-            let mut command = Command::new(&tools.streamlink);
-            command
-                .args([
-                    "--no-config",
-                    "--no-plugin-cache",
-                    "--no-plugin-sideloading",
-                    "--webbrowser",
-                    "no",
-                    "--http-ignore-env",
-                    "--http-timeout",
-                    "8",
-                    "--loglevel",
-                    "none",
-                    "--json",
-                    "--",
-                ])
-                .arg(page);
-            command
-        }
+        Source::Twitch(page) => streamlink_command(tools, page),
     };
 
     let output = read_resolver_output(command, cancel)?;
@@ -105,6 +112,7 @@ fn catalog(source: &Source, output: &[u8]) -> Result<Streams, &'static str> {
     let mut options = BTreeMap::new();
     let mut previews = Vec::new();
     let initial = match source {
+        Source::KickLive(_) | Source::KickVod(_) => return Err(INVALID_OUTPUT),
         Source::Youtube(_) => {
             let mut links = Vec::new();
             let mut formats = Vec::new();
@@ -366,6 +374,18 @@ fn is_media_url(raw: &str, domains: &[&str]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires local media tools and a public Kick URL in ASTRA_KICK_PROBE"]
+    fn kick_manifest_probe() {
+        let source = Source::parse(&std::env::var("ASTRA_KICK_PROBE").unwrap()).unwrap();
+        assert!(matches!(source, Source::KickLive(_) | Source::KickVod(_)));
+        let tools = Tools::discover(&source).unwrap();
+        let streams = resolve(&tools, &source, &AtomicBool::new(false)).unwrap();
+        assert_eq!(streams.initial.len(), 1);
+        assert!(!streams.options.is_empty());
+        eprintln!("Available heights: {:?}", streams.options.keys());
+    }
 
     #[test]
     fn quality_options_keep_audio_and_reject_untrusted_variants() {

@@ -186,6 +186,7 @@ pub struct Settings {
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub windowed_fullscreen_sites: BTreeSet<String>,
     pub lean_streaming: bool,
+    pub lightweight_x: bool,
     pub compact_javascript: bool,
     pub auto_float_video: bool,
     pub auto_native_player: bool,
@@ -294,6 +295,7 @@ impl Default for Settings {
             compatibility_sites: BTreeSet::new(),
             windowed_fullscreen_sites: BTreeSet::new(),
             lean_streaming: false,
+            lightweight_x: false,
             compact_javascript: false,
             auto_float_video: false,
             auto_native_player: false,
@@ -494,7 +496,8 @@ mod profile_tests {
     fn existing_profiles_keep_default_js_until_explicit_opt_in() {
         let mut settings: Settings = serde_json::from_str(r#"{"lean_streaming":true}"#).unwrap();
         assert!(settings.lean_streaming && !settings.compact_javascript);
-        assert!(!settings.auto_native_player);
+        assert!(!settings.auto_native_player && !settings.lightweight_x);
+        settings.lightweight_x = true;
         settings.auto_native_player = true;
         settings.compact_javascript = true;
         let saved = serde_json::to_vec(&settings).unwrap();

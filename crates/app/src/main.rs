@@ -196,7 +196,7 @@ impl Args {
             }
             a.native = Some(
                 native_player::Source::parse(&a.urls.remove(0))
-                    .ok_or("Use a direct public YouTube video or Twitch channel URL.")?,
+                    .ok_or("Use a direct public YouTube, Twitch or Kick playback URL.")?,
             );
             a.lazy = true;
         }

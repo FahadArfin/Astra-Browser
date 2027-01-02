@@ -26,8 +26,10 @@ impl Tools {
         let yt_dlp = find_tool(directories, "yt-dlp.exe");
         let streamlink = find_tool(directories, "streamlink.exe");
         match source {
-            Source::Youtube(_) if yt_dlp.is_none() => return Err(missing_tool("yt-dlp.exe")),
-            Source::Twitch(_) if streamlink.is_none() => {
+            Source::Youtube(_) | Source::KickVod(_) if yt_dlp.is_none() => {
+                return Err(missing_tool("yt-dlp.exe"))
+            }
+            Source::Twitch(_) | Source::KickLive(_) if streamlink.is_none() => {
                 return Err(missing_tool("streamlink.exe"))
             }
             _ => {}
@@ -115,7 +117,11 @@ mod tests {
         let directories = search_directories(Some(root.clone()), Some(&path), Some(&current));
         let youtube = Tools::discover_in(&Source::Youtube(String::new()), &directories).unwrap();
         let twitch = Tools::discover_in(&Source::Twitch(String::new()), &directories);
+        let vod = Tools::discover_in(&Source::KickVod(String::new()), &directories).unwrap();
+        let live = Tools::discover_in(&Source::KickLive(String::new()), &directories);
         fs::remove_dir_all(&root).unwrap();
+        assert_eq!(vod.yt_dlp, youtube.yt_dlp);
+        assert!(matches!(live, Err(message) if message.contains("streamlink.exe")));
 
         assert_eq!(
             directories,

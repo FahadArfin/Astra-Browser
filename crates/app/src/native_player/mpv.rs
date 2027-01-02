@@ -53,7 +53,7 @@ pub(super) fn play(
     if cancel.load(Ordering::Relaxed) {
         return Ok(());
     }
-    let request = load_request(source, &streams.initial)?;
+    let request = load_request(source, &streams.initial, 0.)?;
     let mut playback = Playback::new(source, streams);
     let (server, mut client) =
         private_pipe().map_err(|_| "Could not create the native player connection.")?;
@@ -64,6 +64,9 @@ pub(super) fn play(
         let mut arg = std::ffi::OsString::from("--script=");
         arg.push(&script.path);
         command.arg("--osc=no").arg(arg);
+        if matches!(source, Source::Twitch(_) | Source::KickLive(_)) {
+            command.arg("--script-opts=astra-live=yes");
+        }
     } else {
         command.args([
             "--osc=yes",
@@ -135,6 +138,20 @@ fn player_args(source: &Source) -> impl Iterator<Item = &'static str> {
             "--demuxer-max-back-bytes=0",
             "--cache-secs=2",
         ],
+        Source::KickLive(_) => [
+            "--title=Astra Native Player - Kick Live | ${height}p ${container-fps} fps | ${audio-codec-name} | ${time-pos}",
+            "--force-media-title=Kick Live",
+            "--demuxer-max-bytes=2MiB",
+            "--demuxer-max-back-bytes=0",
+            "--cache-secs=2",
+        ],
+        Source::KickVod(_) => [
+            "--title=Astra Native Player - Kick VOD | ${height}p ${container-fps} fps | ${audio-codec-name} | ${time-pos}",
+            "--force-media-title=Kick VOD",
+            "--demuxer-max-bytes=8MiB",
+            "--demuxer-max-back-bytes=1MiB",
+            "--cache-secs=20",
+        ],
     };
     [
         "--no-config",
@@ -169,14 +186,24 @@ fn player_args(source: &Source) -> impl Iterator<Item = &'static str> {
     .chain(profile)
 }
 
-fn load_request(source: &Source, urls: &[String]) -> Result<Vec<u8>, String> {
-    let command = match (source, urls) {
-        (_, [media]) => json!(["loadfile", media]),
+fn load_request(source: &Source, urls: &[String], position: f64) -> Result<Vec<u8>, String> {
+    let mut options = serde_json::Map::new();
+    let media = match (source, urls) {
+        (_, [media]) => media,
         (Source::Youtube(_), [video, audio]) => {
             // An append operation treats the entire signed URL as one path.
-            json!(["loadfile", video, "replace", -1, {"audio-files-append": audio}])
+            options.insert("audio-files-append".into(), json!(audio));
+            video
         }
         _ => return Err("The resolver returned an unexpected set of media streams.".into()),
+    };
+    if matches!(source, Source::Youtube(_) | Source::KickVod(_)) && position > 0. {
+        options.insert("start".into(), json!(position.to_string()));
+    }
+    let command = if options.is_empty() {
+        json!(["loadfile", media])
+    } else {
+        json!(["loadfile", media, "replace", -1, options])
     };
     let mut request =
         serde_json::to_vec(&json!({"command": command, "request_id": LOAD_REQUEST_ID}))
@@ -352,14 +379,9 @@ impl<'a> Playback<'a> {
         Ok(())
     }
     fn reload(&self, client: &mut File) -> Result<(), String> {
-        let mut msg: Value = serde_json::from_slice(&load_request(self.source, &self.urls)?)
-            .map_err(|_| IPC_ERROR)?;
-        let mut opts = msg["command"].get(4).cloned().unwrap_or_else(|| json!({}));
-        if matches!(self.source, Source::Youtube(_)) && self.position > 0. {
-            opts["start"] = json!(self.position.to_string());
-        }
-        msg["command"] = json!(["loadfile", self.urls[0], "replace", -1, opts]);
-        writeln!(client, "{msg}").map_err(|_| IPC_ERROR.to_owned())
+        client
+            .write_all(&load_request(self.source, &self.urls, self.position)?)
+            .map_err(|_| IPC_ERROR.to_owned())
     }
     fn property(&mut self, msg: &Value, client: &mut File) -> Result<(), String> {
         let data = &msg["data"];
@@ -553,9 +575,13 @@ mod tests {
     fn builds_source_specific_arguments_without_media_addresses() {
         let youtube = Source::Youtube("https://example.test/video".into());
         let twitch = Source::Twitch("https://example.test/channel".into());
+        let kick_live = Source::KickLive("https://example.test/channel".into());
+        let kick_vod = Source::KickVod("https://example.test/video".into());
         let youtube_args: Vec<_> = player_args(&youtube).collect();
         let twitch_args: Vec<_> = player_args(&twitch).collect();
-        for args in [&youtube_args, &twitch_args] {
+        let kick_live_args: Vec<_> = player_args(&kick_live).collect();
+        let kick_vod_args: Vec<_> = player_args(&kick_vod).collect();
+        for args in [&youtube_args, &twitch_args, &kick_live_args, &kick_vod_args] {
             for required in [
                 "--no-config",
                 "--no-ytdl",
@@ -569,12 +595,16 @@ mod tests {
             }
             assert!(args.iter().all(|arg| !arg.contains("example.test")));
         }
-        assert!(youtube_args.contains(&"--demuxer-max-bytes=8MiB"));
-        assert!(youtube_args.contains(&"--demuxer-max-back-bytes=1MiB"));
-        assert!(youtube_args.contains(&"--cache-secs=20"));
-        assert!(twitch_args.contains(&"--demuxer-max-bytes=2MiB"));
-        assert!(twitch_args.contains(&"--demuxer-max-back-bytes=0"));
-        assert!(twitch_args.contains(&"--cache-secs=2"));
+        for args in [&youtube_args, &kick_vod_args] {
+            assert!(args.contains(&"--demuxer-max-bytes=8MiB"));
+            assert!(args.contains(&"--demuxer-max-back-bytes=1MiB"));
+            assert!(args.contains(&"--cache-secs=20"));
+        }
+        for args in [&twitch_args, &kick_live_args] {
+            assert!(args.contains(&"--demuxer-max-bytes=2MiB"));
+            assert!(args.contains(&"--demuxer-max-back-bytes=0"));
+            assert!(args.contains(&"--cache-secs=2"));
+        }
     }
 
     #[test]
@@ -582,11 +612,22 @@ mod tests {
         let video = "https://example.test/video?key=a&part=2";
         let audio = "https://example.test/audio?key=b;part=3,4";
         let urls = [video.to_owned(), audio.to_owned()];
-        let request = load_request(&Source::Youtube(String::new()), &urls).unwrap();
+        let request = load_request(&Source::Youtube(String::new()), &urls, 0.).unwrap();
         assert_eq!(request.last(), Some(&b'\n'));
         let parsed: Value = serde_json::from_slice(&request).unwrap();
         assert_eq!(parsed["command"][1], video);
         assert_eq!(parsed["command"][4]["audio-files-append"], audio);
-        assert!(load_request(&Source::Twitch(String::new()), &urls).is_err());
+        assert!(load_request(&Source::Twitch(String::new()), &urls, 0.).is_err());
+    }
+
+    #[test]
+    fn kick_quality_reload_resumes_a_recording_and_loads_live_at_the_edge() {
+        let urls = ["https://example.test/kick.m3u8".to_owned()];
+        let vod = load_request(&Source::KickVod(String::new()), &urls, 123.5).unwrap();
+        let live = load_request(&Source::KickLive(String::new()), &urls, 123.5).unwrap();
+        let vod: Value = serde_json::from_slice(&vod).unwrap();
+        let live: Value = serde_json::from_slice(&live).unwrap();
+        assert_eq!(vod["command"][4]["start"], "123.5");
+        assert_eq!(live["command"], json!(["loadfile", urls[0]]));
     }
 }

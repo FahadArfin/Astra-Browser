@@ -12,6 +12,7 @@ mod icons;
 pub mod image_search;
 pub mod image_zoom;
 mod launch_policy;
+mod lightweight_x;
 pub mod media;
 pub mod navigation_history;
 mod network_retry;
@@ -143,6 +144,7 @@ impl ProfilePreferences {
         let hosts_changed = current.host_rules.rules != settings.blocked_hosts;
         if hosts_changed
             || current.lean_streaming != settings.lean_streaming
+            || current.lightweight_x != settings.lightweight_x
             || current.block_ads != settings.block_ads
             || current.block_known_trackers != settings.block_known_trackers
             || current.tracker_exceptions != settings.tracker_exceptions
@@ -161,6 +163,7 @@ impl ProfilePreferences {
             *current = Rc::new(PreferenceSnapshot {
                 settings: Settings {
                     lean_streaming: settings.lean_streaming,
+                    lightweight_x: settings.lightweight_x,
                     block_ads: settings.block_ads,
                     block_known_trackers: settings.block_known_trackers,
                     tracker_exceptions: settings.tracker_exceptions.clone(),
@@ -600,12 +603,17 @@ impl View {
     }
 
     pub fn update_preferences(&self, settings: &Settings) -> Result<()> {
-        self.preferences.update(settings, |enabled| {
+        let updated = self.preferences.update(settings, |enabled| {
             if let Some(filter) = &self.filter {
-                filter.update(enabled, settings.lean_streaming)?;
+                filter.update(enabled, settings.lean_streaming, settings.lightweight_x)?;
             }
             Ok(())
-        })
+        });
+        let settings = self.preferences.profile.current.borrow().clone();
+        self.navigation
+            .lightweight_x
+            .sync_document(&self.core, &settings);
+        updated
     }
 
     fn configure(
@@ -710,6 +718,8 @@ impl View {
 
     fn navigation_events(&self, id: u64, send: SendEvent) -> Result<()> {
         let policy = self.preferences.profile.clone();
+        let x_source_policy = policy.clone();
+        let x_content_policy = policy.clone();
         let pending = self.navigation.clone();
         let started = pending.clone();
         let source_navigation = pending.clone();
@@ -794,10 +804,14 @@ impl View {
                             icons.clear();
                         }
                     }
-                    let url = read_page_text(
-                        |out| sender.ok_or(E_POINTER)?.Source(out),
-                        String::from_utf16_lossy,
-                    )?;
+                    let sender = sender.ok_or(E_POINTER)?;
+                    let url = read_page_text(|out| sender.Source(out), String::from_utf16_lossy)?;
+                    if !new_document {
+                        let settings = x_source_policy.current.borrow().clone();
+                        source_navigation
+                            .lightweight_x
+                            .sync_source(&sender, &url, &settings);
+                    }
                     source(Event::Source {
                         id,
                         url,
@@ -810,7 +824,7 @@ impl View {
             // ContentLoading is for replacement documents, including reloads.
             // If it is unavailable, keep the capture veto until the view closes.
             let _ = self.core.add_ContentLoading(
-                &ContentLoadingEventHandler::create(Box::new(move |_, args| {
+                &ContentLoadingEventHandler::create(Box::new(move |sender, args| {
                     let args = args.ok_or(E_POINTER)?;
                     let mut nav = 0;
                     args.NavigationId(&mut nav)?;
@@ -824,6 +838,14 @@ impl View {
                         .network_retry
                         .borrow_mut()
                         .content_loading(nav, error_page == Some(true));
+                    if error_page == Some(false) && capture_navigation.pending.get() == Some(nav) {
+                        if let Some(sender) = sender {
+                            let settings = x_content_policy.current.borrow().clone();
+                            capture_navigation
+                                .lightweight_x
+                                .sync_document(&sender, &settings);
+                        }
+                    }
                     Ok(())
                 })),
                 &mut token,
@@ -1093,6 +1115,7 @@ struct Navigation {
     link_menu_placement: Cell<u64>,
     checkout_start: RefCell<security::CheckoutStart>,
     network_retry: RefCell<network_retry::Retry>,
+    lightweight_x: lightweight_x::Mode,
     pending: Cell<Option<u64>>,
     committed_content: Cell<bool>,
     error_document: Cell<bool>,

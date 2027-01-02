@@ -1,5 +1,7 @@
 -- Draw and hit-test in the same logical coordinates, including in fullscreen.
 local assdraw = require 'mp.assdraw'
+local options = {live=false}
+require('mp.options').read_options(options,'astra')
 local osd = mp.create_osd_overlay('ass-events')
 local get = mp.get_property_number
 local white, red, black = 'FFFFFF','4230FF','0A0807'
@@ -16,6 +18,9 @@ local function pointer()
     return x/scale,y/scale
 end
 local function clamp(x) return math.min(1,math.max(0,x)) end
+local function can_seek()
+    return not options.live and mp.get_property_bool('seekable')
+end
 local function timer(minutes)
     if sleep then sleep:kill(); sleep=nil end
     if minutes>0 then
@@ -127,7 +132,7 @@ local function draw()
         rect(0,height-120+i*4,width,height-116+i*4,0,black,255-i*3)
     end
     local dur,pos=get('duration',0),get('time-pos',0)
-    local vod=dur>0 and mp.get_property('media-title')~='Twitch' and mp.get_property_bool('seekable')
+    local vod=dur>0 and can_seek()
     local function fraction(px) return clamp((px-16)/(width-32)) end
     local dragging=held and held.kind=='seek'
     local hover=vod and hit(5,bar-13,width-5,bar+10,nil,function(px)
@@ -144,7 +149,7 @@ local function draw()
     end
     rect(16,bar-thick,endx,bar+thick,thick,red)
     if vod then dot(endx,bar,(hover or dragging) and 8 or 6,red) end
-    local live_hover=not vod and fps==0 and ((y>=bar-14 and y<=bar+10) or (x>=(width>=530 and 202 or 118) and x<=(width>=530 and 292 or 208) and math.abs(y-row)<21))
+    local live_hover=options.live and ((y>=bar-14 and y<=bar+10) or (x>=(width>=530 and 202 or 118) and x<=(width>=530 and 292 or 208) and math.abs(y-row)<21))
     if (hover or dragging or live_hover) and not menu then
         local margin=math.max(65,149/scale)
         local px=math.min(width-margin,math.max(margin,x))
@@ -380,7 +385,7 @@ mp.register_script_message('astra-volume',function(amount,origin)
     draw()
 end)
 mp.register_script_message('astra-seek',function(amount)
-    if mp.get_property('media-title')=='Twitch' or not mp.get_property_bool('seekable') then return end
+    if not can_seek() then return end
     activity=mp.get_time()
     mp.commandv('seek',tonumber(amount),'relative+exact')
     draw()

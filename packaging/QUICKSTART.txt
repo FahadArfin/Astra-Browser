@@ -1,4 +1,4 @@
-Astra Browser 0.1.81 for Windows x64
+Astra Browser 0.1.82 for Windows x64
 Unsigned local evaluation build. See KNOWN_LIMITATIONS.md before use.
 
 Astra uses the Microsoft Edge WebView2 Evergreen Runtime. If it is missing,
@@ -99,14 +99,15 @@ the guest is closed. See README.md for the required Windows feature and limitati
 
 Native playback with mpv
 
-For automatic playback, enable the YouTube and Twitch switch under Settings >
+For automatic playback, enable the YouTube, Twitch and Kick switch under Settings >
 System and performance > Video playback and save. External tools play public
 links signed out and replace the page, including chat and back history.
 Astra can retry once after an interruption. Press F5 to try again.
 
 Choose Page > Play in native player from the menu on a public YouTube video
-or live Twitch channel. From a blank tab you can paste a link instead.
+or live Twitch channel, Kick channel or Kick replay. From a blank tab you can paste a link instead.
 Install mpv plus yt-dlp and Node.js for YouTube or Streamlink for Twitch.
+Kick uses Streamlink for live channels and yt-dlp for public replays.
 These optional programs are separate downloads. Add their folders to PATH
 or place them under %LOCALAPPDATA%\Astra\MediaTools. Playback runs signed
 out inside the tab. Press F5 to renew an expired stream. Close the tab to
@@ -118,7 +119,7 @@ WebRust2 MSE is an experimental player for public test videos. The regular
 launch runs with your Windows user permissions. Use public links and keep
 accounts and confidential URLs out of either launch mode.
 
-Use WebRust2 MSE 0.1.8 with Astra 0.1.81. Verify the MSE ZIP before extracting
+Use WebRust2 MSE 0.1.8 with Astra 0.1.82. Verify the MSE ZIP before extracting
 it. In x64 PowerShell 7.3 or later, run its installer with -AstraDirectory
 set to the folder containing astra.exe on your local drive. If you upgraded
 an existing installation, close Astra and the Servo player, then move its

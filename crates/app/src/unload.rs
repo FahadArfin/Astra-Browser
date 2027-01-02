@@ -308,10 +308,12 @@ impl App {
             .or_else(|| {
                 native.as_ref().map(|s| match s {
                     crate::native_player::Source::Youtube(page)
+                    | crate::native_player::Source::KickLive(page)
+                    | crate::native_player::Source::KickVod(page)
                     | crate::native_player::Source::Twitch(page) => page.clone(),
                 })
             })
-            .ok_or("Use a direct public YouTube or Twitch link without a timestamp.")?;
+            .ok_or("Use a direct public YouTube, Twitch or Kick link without a timestamp.")?;
         let Some(live) = self.live.get(&id) else {
             return Ok(());
         };

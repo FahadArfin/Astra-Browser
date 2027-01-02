@@ -178,7 +178,7 @@ fn destination(input: &str, search: &str) -> Result<Destination, String> {
 }
 
 /// Resolve an unambiguous address without turning a search into a website.
-pub(super) fn explicit_address(input: &str) -> Option<Url> {
+pub fn explicit_address(input: &str) -> Option<Url> {
     match destination(input, "").ok()? {
         Destination::Address(url) => Some(url),
         Destination::Search(_) => None,

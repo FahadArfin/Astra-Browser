@@ -488,11 +488,13 @@ pub(super) fn layout() -> Template {
     form.group("Video playback");
     form.checkbox(
         super::AUTO_NATIVE,
-        "Automatically play YouTube and Twitch in the native player",
+        "Automatically play YouTube, Twitch and Kick in the native player",
         0,
     );
     form.note("Public links open signed out in mpv using external helpers. This closes chat and page history. Use Page > Play in native player to return to the website.");
     form.group("Memory management");
+    form.checkbox(super::LIGHTWEIGHT_X, "Lightweight X timeline", 0);
+    form.note("Reduce image size and video autoplay in the X feed. Reload X to apply all changes.");
     form.combo(MODE, "Memory &mode");
     form.number(SLEEP, "&Sleep delay in minutes", true);
     form.note("0 turns off automatic sleep.");

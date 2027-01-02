@@ -86,10 +86,12 @@ fn site(url: &url::Url) -> Option<Site> {
 }
 
 pub fn supports_site(address: &str) -> bool {
-    crate::navigation::web_url(address)
-        .as_ref()
-        .and_then(site)
-        .is_some()
+    crate::navigation::web_url(address).is_some_and(|url| {
+        site(&url).is_some()
+            || (url.scheme() == "https"
+                && url.port().is_none()
+                && matches!(url.host_str(), Some("kick.com" | "www.kick.com")))
+    })
 }
 
 pub fn from_site(address: &str) -> Option<Target> {

@@ -555,13 +555,14 @@ impl App {
         let Some(input) = dialog::ask(
             self.frames[&wid].hwnd,
             "Play in native player",
-            "Public YouTube video or live Twitch channel",
+            "Public YouTube video, Twitch live or Kick live/replay",
             "",
         ) else {
             return Ok(());
         };
-        let source = Source::parse(&input)
-            .ok_or("Use a direct public YouTube video or live Twitch channel link.")?;
+        let source = Source::parse(&input).ok_or(
+            "Use a public YouTube video, live Twitch channel, Kick channel or Kick replay link.",
+        )?;
         self.open_native(wid, source, None)
     }
 
@@ -588,7 +589,10 @@ impl App {
             return Err("This stream is already opening or playing in mpv.".into());
         }
         let page = match &source {
-            Source::Youtube(page) | Source::Twitch(page) => page,
+            Source::Youtube(page)
+            | Source::Twitch(page)
+            | Source::KickLive(page)
+            | Source::KickVod(page) => page,
         };
         let muted = self
             .state
@@ -647,6 +651,8 @@ impl App {
                 t.title = match source {
                     Source::Youtube(_) => "YouTube · Native player",
                     Source::Twitch(_) => "Twitch · Native player",
+                    Source::KickLive(_) => "Kick · Native player",
+                    Source::KickVod(_) => "Kick replay · Native player",
                 }
                 .into();
             }
