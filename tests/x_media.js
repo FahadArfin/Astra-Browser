@@ -45,7 +45,7 @@ class Element {
     setAttribute(name, value) { this.attributes.set(name, value); this.mutated(name); }
     removeAttribute(name) { if (this.attributes.delete(name)) this.mutated(name); }
     mutated(name) {
-        if (observer?.options?.attributeFilter.includes(name)) changes.push({type: 'attributes', target: this});
+        if (observer?.targets.get(this)?.attributeFilter?.includes(name)) changes.push({type: 'attributes', target: this});
     }
     pause() { this.paused = true; }
 }
@@ -60,8 +60,9 @@ function dispatch(type, target, fields = {}) {
 let observer;
 class MutationObserver {
     constructor(callback) { this.callback = callback; observer = this; }
-    observe(_, options) { this.options = options; }
-    disconnect() { this.options = null; }
+    targets = new WeakMap();
+    observe(node, options) { this.targets.set(node, options); }
+    disconnect() { this.targets = new WeakMap(); }
 }
 function flushChanges() {
     for (let pass = 0; changes.length; pass++) {
@@ -121,6 +122,8 @@ vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../crates/engine/src/li
 });
 flushChanges();
 
+assert.equal(observer.targets.get(document).attributeFilter, undefined);
+assert.ok(observer.targets.get(video).attributeFilter.includes('src'));
 assert.equal(video.paused, true);
 assert.equal(video.getAttribute('preload'), 'none');
 assert.equal(video.hasAttribute('autoplay'), false);

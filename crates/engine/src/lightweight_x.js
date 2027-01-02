@@ -430,6 +430,8 @@
         media.set(element, state);
         if (video) {
             state.attributes = new Map();
+            // Do not enqueue mutations for every thumbnail, avatar or script URL.
+            changes.observe(element, videoAttributes);
             visible?.observe(element);
             const scope = playerFor(element, article);
             const pendingScope = pending.has(scope) ? scope : article;
@@ -482,6 +484,7 @@
         }
     }
 
+    const videoAttributes = {attributeFilter: ['preload', 'autoplay', 'muted', 'src']};
     const changes = new MutationObserver(records => {
         let added, updated;
         let removedElements = false;
@@ -651,7 +654,6 @@
     });
     Object.defineProperty(document, key, {value: stop, configurable: true});
     setSmart(requested);
-    changes.observe(document, {childList: true, subtree: true,
-        attributeFilter: ['preload', 'autoplay', 'muted', 'src']});
+    changes.observe(document, {childList: true, subtree: true});
     if (document.documentElement) scan(document.documentElement, scanLimit);
 })()

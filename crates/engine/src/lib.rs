@@ -303,9 +303,13 @@ pub fn initialize(
             // URLs or relax the policy for inherited runtime arguments.
             // Let V8 start its own idle reducer earlier after page startup.
             // No forced collections, active-tab suspension or hard heap cap.
-            options.set_additional_browser_arguments(
-                r#"--js-flags="--optimize-for-size --memory-saver-mode --gc-memory-reducer-start-delay-ms=5000 --memory-reducer-delay-ms=3000 --flush-baseline-code""#.to_owned(),
-            );
+            let mut args = r#"--js-flags="--optimize-for-size --memory-saver-mode --gc-memory-reducer-start-delay-ms=5000 --memory-reducer-delay-ms=3000 --flush-baseline-code""#.to_owned();
+            // Development A/B only. Fixed strings, never forward user-supplied switches.
+            // The environment is shared by every renderer in this session.
+            if std::env::var("ASTRA_COMPACT_CACHE_TRIAL").as_deref() == Ok("1") {
+                args.push_str(" --enable-features=CompressParkableStrings --disable-features=LessAggressiveParkableString,MemoryCacheStrongReference,PartitionAllocLargeThreadCacheSize,PartitionAllocLargeEmptySlotSpanRing,PartitionAllocAdjustSizeWhenInForeground");
+            }
+            options.set_additional_browser_arguments(args);
         } else if compact_js {
             options.set_additional_browser_arguments(launch_policy::COMPACT_JS.to_owned());
         }

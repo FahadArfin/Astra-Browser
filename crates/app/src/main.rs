@@ -906,6 +906,12 @@ impl App {
             && std::env::var_os("ASTRA_X_MEMORY_ONCE").as_deref()
                 == Some(std::ffi::OsStr::new("1")))
         .then(Instant::now);
+        // Give Chromium time to age idle script sources in a diagnostic run.
+        let x_delay = if std::env::var("ASTRA_X_SETTLED_ONCE").as_deref() == Ok("1") {
+            24
+        } else {
+            8
+        };
         let mut slickdeals_sample = (!self.profile.private
             && std::env::var_os("ASTRA_SLICKDEALS_ONCE").as_deref()
                 == Some(std::ffi::OsStr::new("1")))
@@ -952,7 +958,7 @@ impl App {
                     self.state.settings.gaming_mode && gaming::foreign_fullscreen_is_foreground();
                 self.pump_notices();
                 self.poll_native();
-                if x_sample.is_some_and(|start| start.elapsed().as_secs() >= 8) {
+                if x_sample.is_some_and(|start| start.elapsed().as_secs() >= x_delay) {
                     x_sample = None;
                     self.sample_visible_x();
                 }
