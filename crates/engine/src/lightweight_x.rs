@@ -118,6 +118,7 @@ impl Mode {
         let (active, start, stop) = if deals_origin(&url) {
             (
                 settings.compact_javascript
+                    && !settings.slickdeals_lite
                     && url.path() == "/"
                     && !settings.compatibility_mode(url.as_str()),
                 DEALS,

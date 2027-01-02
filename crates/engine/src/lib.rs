@@ -13,6 +13,7 @@ pub mod image_search;
 pub mod image_zoom;
 mod launch_policy;
 mod lightweight_x;
+mod slickdeals;
 pub mod x_diagnostics;
 pub use lightweight_x::is_timeline as is_x_timeline;
 pub mod media;
@@ -147,6 +148,7 @@ impl ProfilePreferences {
         if hosts_changed
             || current.lean_streaming != settings.lean_streaming
             || current.lightweight_x != settings.lightweight_x
+            || current.slickdeals_lite != settings.slickdeals_lite
             || current.x_click_to_play != settings.x_click_to_play
             || current.compact_javascript != settings.compact_javascript
             || current.block_ads != settings.block_ads
@@ -168,6 +170,7 @@ impl ProfilePreferences {
                 settings: Settings {
                     lean_streaming: settings.lean_streaming,
                     lightweight_x: settings.lightweight_x,
+                    slickdeals_lite: settings.slickdeals_lite,
                     x_click_to_play: settings.x_click_to_play,
                     compact_javascript: settings.compact_javascript,
                     block_ads: settings.block_ads,
@@ -801,6 +804,10 @@ impl View {
                 })),
                 &mut token,
             )?;
+            let lite_policy = self.preferences.profile.clone();
+            slickdeals::install(&self.core, move |url| {
+                slickdeals::eligible(url, &lite_policy.current.borrow())
+            })?;
             self.core.add_SourceChanged(
                 &SourceChangedEventHandler::create(Box::new(move |sender, args| {
                     source_navigation.advance_revision();

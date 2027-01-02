@@ -497,6 +497,8 @@ pub(super) fn layout() -> Template {
     form.note(
         "Smart plays one visible video muted. Maximum Savings waits for a click. Standard uses X defaults.",
     );
+    form.checkbox(super::SLICKDEALS_LITE, "Use Slickdeals Lite", 0);
+    form.note("Save changes and reload Slickdeals to switch views. Use the Full site link on the page, or turn this off and reload.");
     form.combo(MODE, "Memory &mode");
     form.number(SLEEP, "&Sleep delay in minutes", true);
     form.note("0 turns off automatic sleep.");

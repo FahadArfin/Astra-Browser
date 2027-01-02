@@ -155,6 +155,7 @@ static INDEX: &[Entry] = {
         Entry::setting(Accessibility, "Keyboard shortcuts", ACCESS_SHORTCUTS, "keys navigation hotkeys commands"),
         Entry::setting(Performance, "Use GPU rendering for tabs and toolbar", super::GPU_STRIP, "directcomposition direct2d graphics acceleration d3d11 vram"),
         Entry::setting(Performance, "X timeline playback", super::LIGHTWEIGHT_X, "lightweight twitter media ram memory smart autoplay images maximum savings standard"),
+        Entry::setting(Performance, "Use Slickdeals Lite", super::SLICKDEALS_LITE, "slickdeals deals lightweight lite full site ram memory savings reload"),
         Entry::setting(Performance, "Automatic native player", super::AUTO_NATIVE, "youtube twitch kick replay vod video playback mpv"),
         Entry::setting(Performance, "Memory mode", MODE, "ram memory saver savings balanced maximum"),
         Entry::setting(Performance, "Sleep delay in minutes", SLEEP, "tab sleeping idle timeout"),

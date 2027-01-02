@@ -1,13 +1,18 @@
 //! cargo test -p engine live_thumbnail -- --ignored --nocapture
+//! cargo test -p engine live_slickdeals_lite -- --ignored --nocapture
 use crate::{initialize, Event};
 use std::{
     fs,
+    path::Path,
     rc::Rc,
     sync::mpsc::{channel, Receiver},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use webview2_com::{CreateCoreWebView2ControllerCompletedHandler, NavigationCompletedEventHandler};
+use webview2_com::{
+    CreateCoreWebView2ControllerCompletedHandler, ExecuteScriptCompletedHandler,
+    Microsoft::Web::WebView2::Win32::ICoreWebView2Controller, NavigationCompletedEventHandler,
+};
 use windows::{
     core::{w, BOOL},
     Win32::{
@@ -21,7 +26,11 @@ use windows::{
 };
 
 fn wait<T>(rx: Receiver<T>) -> T {
-    let deadline = Instant::now() + Duration::from_secs(4);
+    wait_for(rx, Duration::from_secs(4))
+}
+
+fn wait_for<T>(rx: Receiver<T>, timeout: Duration) -> T {
+    let deadline = Instant::now() + timeout;
     loop {
         if let Ok(result) = rx.try_recv() {
             return result;
@@ -39,7 +48,7 @@ fn wait<T>(rx: Receiver<T>) -> T {
     }
 }
 
-fn capture(host: HWND, profile: &std::path::Path) -> Option<Vec<u8>> {
+fn create_view(host: HWND, profile: &Path) -> ICoreWebView2Controller {
     let (tx, rx) = channel();
     initialize(
         profile,
@@ -51,7 +60,7 @@ fn capture(host: HWND, profile: &std::path::Path) -> Option<Vec<u8>> {
         }),
     )
     .unwrap();
-    let env = match wait(rx) {
+    let env = match wait_for(rx, Duration::from_secs(10)) {
         Event::Ready(env) => env,
         Event::Error(_, message) => panic!("{message}"),
         _ => panic!("expected a WebView2 environment"),
@@ -63,7 +72,11 @@ fn capture(host: HWND, profile: &std::path::Path) -> Option<Vec<u8>> {
             Ok(())
         }));
     unsafe { env.raw.CreateCoreWebView2Controller(host, &created) }.unwrap();
-    let view = wait(rx).unwrap().unwrap();
+    wait_for(rx, Duration::from_secs(12)).unwrap().unwrap()
+}
+
+fn capture(host: HWND, profile: &Path) -> Option<Vec<u8>> {
+    let view = create_view(host, profile);
     let core = unsafe { view.CoreWebView2() }.unwrap();
     let (tx, rx) = channel();
     let loaded = NavigationCompletedEventHandler::create(Box::new(move |_, args| {
@@ -120,22 +133,20 @@ fn capture(host: HWND, profile: &std::path::Path) -> Option<Vec<u8>> {
     result
 }
 
-#[test]
-#[ignore = "requires WebView2 and a desktop session"]
-fn live_thumbnail() {
+fn with_hidden_host<T>(test: impl FnOnce(HWND, &Path) -> T + std::panic::UnwindSafe) -> T {
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
     let profile =
-        std::env::temp_dir().join(format!("astra-preview-{}-{nonce}", std::process::id()));
+        std::env::temp_dir().join(format!("astra-webview-test-{}-{nonce}", std::process::id()));
     fs::create_dir(&profile).unwrap();
     let host = unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             w!("STATIC"),
-            w!("Astra preview test"),
+            w!("Astra WebView2 test"),
             WS_OVERLAPPEDWINDOW,
             0,
             0,
@@ -148,7 +159,7 @@ fn live_thumbnail() {
         )
         .unwrap()
     };
-    let png = std::panic::catch_unwind(|| capture(host, &profile));
+    let result = std::panic::catch_unwind(|| test(host, &profile));
     unsafe {
         DestroyWindow(host).unwrap();
         CoUninitialize();
@@ -164,9 +175,13 @@ fn live_thumbnail() {
         "could not clean up {}",
         profile.display()
     );
-    let png = png
-        .unwrap()
-        .expect("missing thumbnail while switching away");
+    result.unwrap_or_else(|error| std::panic::resume_unwind(error))
+}
+
+#[test]
+#[ignore = "requires WebView2 and a desktop session"]
+fn live_thumbnail() {
+    let png = with_hidden_host(capture).expect("missing thumbnail while switching away");
     let width = u32::from_be_bytes(png[16..20].try_into().unwrap());
     let height = u32::from_be_bytes(png[20..24].try_into().unwrap());
     println!(
@@ -176,4 +191,68 @@ fn live_thumbnail() {
     assert_eq!(width, 320);
     // The tall fixture can have a vertical scrollbar, depending on the OS.
     assert!((179..=192).contains(&height));
+}
+
+#[test]
+#[ignore = "requires WebView2, a desktop session, and public Slickdeals access"]
+fn live_slickdeals_lite() {
+    with_hidden_host(|host, profile| {
+        let view = create_view(host, profile);
+        let core = unsafe { view.CoreWebView2() }.unwrap();
+        let settings = model::Settings::default();
+        crate::slickdeals::install(&core, move |url| {
+            crate::slickdeals::eligible(url, &settings)
+        })
+        .unwrap();
+        unsafe {
+            view.SetBounds(RECT {
+                left: 0,
+                top: 0,
+                right: 1400,
+                bottom: 850,
+            })
+            .unwrap();
+            view.SetIsVisible(true).unwrap();
+            core.Navigate(w!("https://slickdeals.net/")).unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(14);
+        let (before, after) = loop {
+            thread::sleep(Duration::from_millis(100));
+            let (tx, rx) = channel();
+            let inspected = ExecuteScriptCompletedHandler::create(Box::new(move |status, json| {
+                let _ = tx.send(status.map(|()| json));
+                Ok(())
+            }));
+            unsafe {
+                core.ExecuteScript(
+                w!(r#"(() => {
+                    const lite = document.getElementById('astra-lite');
+                    if (!lite) return [false, 0, 0];
+                    const visibleDeals = () => Array.from(lite.querySelectorAll('li:not([hidden])'))
+                        .filter(card => /^https?:/.test(card.querySelector('a[href]')?.href ?? '')).length;
+                    const before = visibleDeals();
+                    document.getElementById('astra-more')?.click();
+                    return [true, before, visibleDeals()];
+                })()"#),
+                &inspected,
+            )
+            .unwrap();
+            }
+            let json = wait_for(rx, Duration::from_secs(10)).unwrap();
+            if let Ok((true, before, after)) = serde_json::from_str::<(bool, usize, usize)>(&json) {
+                break (before, after);
+            }
+            assert!(Instant::now() < deadline, "no Lite document");
+        };
+        if std::env::var_os("ASTRA_MEASURE_LITE").is_some() {
+            let mut pid = 0;
+            unsafe { core.BrowserProcessId(&mut pid) }.unwrap();
+            println!("Browser PID {pid}");
+            thread::sleep(Duration::from_secs(3));
+        }
+        unsafe { view.Close() }.unwrap();
+        assert!(before > 0, "Slickdeals Lite has no visible deal links");
+        assert!(after > before, "Show more left {before} deal links visible");
+        println!("Slickdeals Lite showed {before} deal links, then {after} after Show more");
+    });
 }

@@ -22,6 +22,7 @@ const RECHECK_DELAY: Duration = Duration::from_secs(120);
 const PUMP_SLICE: Duration = Duration::from_millis(3);
 const WARM_TAB_LIMIT: usize = 3;
 const WARM_GRACE: Duration = Duration::from_secs(5 * 60);
+const SLICKDEALS_SLEEP_AFTER: Duration = Duration::from_secs(90);
 const RECLAIM_SETTLE_MS: u32 = 750;
 
 #[derive(Default)]
@@ -165,6 +166,46 @@ fn background(session: &model::Session, id: u64) -> bool {
         .all(|w| w.active != id && w.split != Some(id))
 }
 
+fn configured_sleep_after(settings: &Settings) -> Duration {
+    Duration::from_secs(u64::from(settings.sleep_minutes) * 60)
+}
+
+fn slickdeals_homepage(url: &str) -> bool {
+    matches!(
+        url,
+        "https://slickdeals.net/" | "https://www.slickdeals.net/"
+    )
+}
+
+fn primary_slickdeals_homepage(session: &model::Session, settings: &Settings) -> Option<u64> {
+    if !settings.slickdeals_lite || configured_sleep_after(settings) <= SLICKDEALS_SLEEP_AFTER {
+        return None;
+    }
+    // Prefer a visible copy, then an awake copy. Use a stable order when
+    // there are several copies in the background.
+    session
+        .windows
+        .iter()
+        .flat_map(|w| w.tabs.iter().map(move |tab| (w, tab)))
+        .filter(|(_, tab)| slickdeals_homepage(&tab.url))
+        .min_by_key(|(w, tab)| {
+            (
+                tab.id != w.active && w.split != Some(tab.id),
+                tab.sleeping || tab.discarded,
+                tab.id,
+            )
+        })
+        .map(|(_, tab)| tab.id)
+}
+
+fn suspension_after(tab: &Tab, configured: Duration, primary: Option<u64>) -> Duration {
+    if primary.is_some_and(|id| id != tab.id) && slickdeals_homepage(&tab.url) {
+        configured.min(SLICKDEALS_SLEEP_AFTER)
+    } else {
+        configured
+    }
+}
+
 fn sustained(settings: &Settings, since: Option<Instant>) -> bool {
     settings.release_sleepers
         && settings.sleep_minutes != 0
@@ -241,20 +282,30 @@ impl<D> Pending<D> {
     // Only called after the fresh snapshot and local protections both pass.
     // A sleeper was resumed for reassessment. Its previous release decision
     // must not override a changed timer, pressure or release preference.
-    fn target(&self, tab: &Tab, settings: &Settings, pressure: Pressure) -> State {
+    fn target(
+        &self,
+        tab: &Tab,
+        settings: &Settings,
+        pressure: Pressure,
+        suspend_after: Duration,
+    ) -> State {
         if self.bulk() {
             return State::Discarded;
         }
         if self.interactive() {
             return State::Suspended;
         }
-        let target = lifecycle::decide(
-            tab,
-            settings,
-            Some(self.hidden.elapsed()),
-            Some(Risk::Clear),
-            pressure,
-        );
+        let age = self.hidden.elapsed();
+        let target = lifecycle::decide(tab, settings, Some(age), Some(Risk::Clear), pressure);
+        // The shorter delay permits suspension only. Discard still requires
+        // the configured deadline and the usual pressure and reload checks.
+        if !self.release
+            && settings.sleep_minutes != 0
+            && age >= suspend_after
+            && matches!(target, State::Background | State::Idle | State::LowMemory)
+        {
+            return State::Suspended;
+        }
         if self.release && matches!(target, State::Suspended | State::Discarded) {
             if settings.release_sleepers && pressure != Pressure::Normal {
                 State::Discarded
@@ -391,11 +442,28 @@ fn report(live: &Live, manual: bool, message: &str) {
 }
 
 impl App {
+    fn sleep_after_for(&self, id: u64) -> Duration {
+        let settings = &self.state.settings;
+        let configured = configured_sleep_after(settings);
+        if !settings.slickdeals_lite || configured <= SLICKDEALS_SLEEP_AFTER {
+            return configured;
+        }
+        let session = &self.state.session;
+        let Some(tab) = session.tab(id).filter(|tab| slickdeals_homepage(&tab.url)) else {
+            return configured;
+        };
+        suspension_after(
+            tab,
+            configured,
+            primary_slickdeals_homepage(session, settings),
+        )
+    }
+
     pub(super) fn apply_sleep_preferences(&mut self) {
         let settings = &self.state.settings;
         let low_after = lifecycle::low_memory_after(settings, self.pressure);
-        let sleep_after = (settings.sleep_minutes != 0)
-            .then(|| Duration::from_secs(u64::from(settings.sleep_minutes) * 60));
+        let configured = configured_sleep_after(settings);
+        let primary = primary_slickdeals_homepage(&self.state.session, settings);
         self.reclaim.automatic = VecDeque::new();
         self.reclaim.sleepers = VecDeque::new();
         self.reclaim.warm_sleepers = [None; WARM_TAB_LIMIT];
@@ -418,7 +486,11 @@ impl App {
             let request = live.probe.as_ref();
             let interactive = live.suspended_manually || request.is_some_and(Pending::interactive);
             let manual = interactive || request.is_some_and(|p| p.manual);
-            let delay = if tab.sleeping { sleep_after } else { low_after };
+            let delay = if tab.sleeping {
+                (settings.sleep_minutes != 0).then(|| suspension_after(tab, configured, primary))
+            } else {
+                low_after
+            };
             let hidden = live.hidden;
             let too_early = !manual
                 && !live.manual_low
@@ -620,7 +692,8 @@ impl App {
             .sum();
         self.trend.record(mb, count);
         let earliest = lifecycle::low_memory_after(settings, self.pressure);
-        let sleep_after = Duration::from_secs(u64::from(settings.sleep_minutes) * 60);
+        let sleep_after = configured_sleep_after(settings);
+        let primary = primary_slickdeals_homepage(&self.state.session, settings);
         let now = Instant::now();
         self.reclaim.recent_checks.retain(|id, veto| {
             self.live.get(id).is_some_and(|live| {
@@ -708,7 +781,9 @@ impl App {
                 }
                 continue;
             }
-            if !hint_due(earliest, now.duration_since(hidden), live.manual_low)
+            let suspend_after = suspension_after(tab, sleep_after, primary);
+            let observe_after = earliest.map(|delay| delay.min(suspend_after));
+            if !hint_due(observe_after, now.duration_since(hidden), live.manual_low)
                 || !eligible(tab, settings, false, false, live.manual_low)
             {
                 set_low(live, id, false);
@@ -720,7 +795,7 @@ impl App {
                 && live.low
                 && recent.is_some_and(|r| r.budget_deferred);
             if !self.reclaim.running
-                && (retry || needs_observation(live.epoch, hidden, now, sleep_after, recent))
+                && (retry || needs_observation(live.epoch, hidden, now, suspend_after, recent))
             {
                 // Prefer potential first-navigation unloads over history-rich
                 // controllers under critical pressure. Oldest first per class.
@@ -764,6 +839,7 @@ impl App {
         }
         let interactive = manual && !release;
         let background = background(&self.state.session, id);
+        let suspend_after = self.sleep_after_for(id);
         let Some(live) = self.live.get_mut(&id) else {
             return;
         };
@@ -794,8 +870,7 @@ impl App {
             && (!tab.sleeping
                 || !self.reclaim.can_discard(true)
                 || self.reclaim.keeps_warm(id)
-                || hidden.elapsed()
-                    < Duration::from_secs(u64::from(self.state.settings.sleep_minutes) * 60)
+                || hidden.elapsed() < configured_sleep_after(&self.state.settings)
                 || !ready_for_release(
                     &self.state.settings,
                     self.reclaim.pressure_since,
@@ -807,7 +882,8 @@ impl App {
         if !manual
             && !release
             && !hint_due(
-                lifecycle::low_memory_after(&self.state.settings, self.pressure),
+                lifecycle::low_memory_after(&self.state.settings, self.pressure)
+                    .map(|delay| delay.min(suspend_after)),
                 hidden.elapsed(),
                 live.manual_low,
             )
@@ -907,6 +983,7 @@ impl App {
         snap: Option<media::Snapshot>,
         manual: bool,
     ) {
+        let suspend_after = self.sleep_after_for(id);
         let Some(live) = self.live.get_mut(&id) else {
             return;
         };
@@ -957,13 +1034,15 @@ impl App {
         // their JS and connections live. They must never reach TrySuspend.
         // A controller with history, SPA navigation or a non-GET response
         // must stay alive. A verified low target still preserves its state.
-        let auto_due = lifecycle::low_memory_after(settings, self.pressure)
-            .is_some_and(|delay| pending.hidden.elapsed() >= delay);
+        let age = pending.hidden.elapsed();
+        let low_due =
+            lifecycle::low_memory_after(settings, self.pressure).is_some_and(|delay| age >= delay);
+        let suspend_due = settings.sleep_minutes != 0 && age >= suspend_after;
         if !snapshot.safe_to_sleep
             || (pending.bulk() && !reloadable(live, tab, false))
-            || (!manual && live.manual_low && !auto_due)
+            || (!manual && live.manual_low && !low_due && !suspend_due)
         {
-            let low = pending.bulk() || (!manual && (auto_due || live.manual_low));
+            let low = pending.bulk() || (!manual && (low_due || live.manual_low));
             set_low(live, id, low);
             if pending.bulk() && live.low {
                 // Keep the explicit request for this hidden interval only.
@@ -978,10 +1057,10 @@ impl App {
             );
             return;
         }
-        let target = pending.target(tab, settings, self.pressure);
+        let target = pending.target(tab, settings, self.pressure, suspend_after);
         // A retained low-memory hint cannot authorize controller release.
         let target = if !manual && target == State::Discarded {
-            pending.target(tab, settings, self.reclaim.discard_pressure)
+            pending.target(tab, settings, self.reclaim.discard_pressure, suspend_after)
         } else {
             target
         };
@@ -1052,6 +1131,7 @@ impl App {
 
     pub(super) fn slept(&mut self, id: u64, token: u64, ok: bool) {
         let background = background(&self.state.session, id);
+        let suspend_after = self.sleep_after_for(id);
         let Some(live) = self.live.get_mut(&id) else {
             return;
         };
@@ -1078,9 +1158,11 @@ impl App {
                     && eligible(tab, &self.state.settings, p.manual, p.interactive(), false)
                     && (p.manual
                         || p.hidden.elapsed()
-                            >= Duration::from_secs(
-                                u64::from(self.state.settings.sleep_minutes) * 60,
-                            ))
+                            >= if p.release {
+                                configured_sleep_after(&self.state.settings)
+                            } else {
+                                suspend_after
+                            })
             })
             && native_reclaim_clear(live, id)
         {
@@ -1298,6 +1380,69 @@ mod tests {
         }
     }
 
+    #[test]
+    fn slickdeals_keeps_one_homepage_on_the_configured_timer() {
+        let mut settings = Settings {
+            sleep_minutes: 10,
+            slickdeals_lite: true,
+            ..Settings::default()
+        };
+        let homepage = |id, url: &str| Tab {
+            id,
+            url: url.into(),
+            ..Tab::default()
+        };
+        let root = homepage(1, "https://slickdeals.net/");
+        let www = homepage(2, "https://www.slickdeals.net/");
+        let mut session = model::Session {
+            windows: vec![model::Window {
+                tabs: vec![root.clone()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let delay = |tab: &Tab, session: &model::Session, settings: &Settings| {
+            suspension_after(
+                tab,
+                configured_sleep_after(settings),
+                primary_slickdeals_homepage(session, settings),
+            )
+        };
+        let normal = configured_sleep_after(&settings);
+        assert_eq!(delay(&root, &session, &settings), normal);
+
+        session.windows.push(model::Window {
+            tabs: vec![www.clone()],
+            split: Some(www.id),
+            ..Default::default()
+        });
+        assert_eq!(delay(&www, &session, &settings), normal);
+        assert_eq!(delay(&root, &session, &settings), SLICKDEALS_SLEEP_AFTER);
+        session.windows[1].split = None;
+        assert_eq!(delay(&root, &session, &settings), normal);
+        assert_eq!(delay(&www, &session, &settings), SLICKDEALS_SLEEP_AFTER);
+
+        for url in [
+            "http://slickdeals.net/",
+            "https://slickdeals.net/deals/",
+            "https://slickdeals.net/?q=deal",
+            "https://slickdeals.net/#deals",
+            "https://slickdeals.net.example.org/",
+        ] {
+            assert_eq!(delay(&homepage(3, url), &session, &settings), normal);
+        }
+        settings.slickdeals_lite = false;
+        assert_eq!(delay(&www, &session, &settings), normal);
+        settings.slickdeals_lite = true;
+        for minutes in [0, 1] {
+            settings.sleep_minutes = minutes;
+            assert_eq!(
+                delay(&www, &session, &settings),
+                configured_sleep_after(&settings)
+            );
+        }
+    }
+
     fn attempt() -> Pending<()> {
         let now = Instant::now();
         Pending {
@@ -1311,6 +1456,59 @@ mod tests {
             suspending: false,
             discard: false,
         }
+    }
+
+    #[test]
+    fn early_homepage_sleep_preserves_protections_and_the_discard_deadline() {
+        let mut request = Pending {
+            hidden: Instant::now() - SLICKDEALS_SLEEP_AFTER,
+            ..attempt()
+        };
+        let mut tab = Tab {
+            url: "https://slickdeals.net/".into(),
+            ..Tab::default()
+        };
+        let mut settings = Settings {
+            sleep_minutes: 10,
+            slickdeals_lite: true,
+            ..Settings::default()
+        };
+        let early = SLICKDEALS_SLEEP_AFTER;
+        assert_eq!(
+            request.target(&tab, &settings, Pressure::Critical, early),
+            State::Suspended
+        );
+        assert_eq!(
+            request.target(
+                &tab,
+                &settings,
+                Pressure::Critical,
+                configured_sleep_after(&settings)
+            ),
+            State::LowMemory
+        );
+        tab.pinned = true;
+        assert_eq!(
+            request.target(&tab, &settings, Pressure::Critical, early),
+            State::ActiveBackground
+        );
+        tab.pinned = false;
+        settings.exclusions.push("slickdeals.net".into());
+        assert_eq!(
+            request.target(&tab, &settings, Pressure::Critical, early),
+            State::ActiveBackground
+        );
+        settings.exclusions.clear();
+        request.hidden = Instant::now() - configured_sleep_after(&settings);
+        assert_eq!(
+            request.target(&tab, &settings, Pressure::Critical, early),
+            State::Discarded
+        );
+        settings.sleep_minutes = 0;
+        assert_eq!(
+            request.target(&tab, &settings, Pressure::Critical, early),
+            State::Background
+        );
     }
 
     #[test]
@@ -1330,36 +1528,71 @@ mod tests {
             ..Settings::default()
         };
         assert_eq!(
-            request.target(&tab, &settings, Pressure::Elevated),
+            request.target(
+                &tab,
+                &settings,
+                Pressure::Elevated,
+                configured_sleep_after(&settings)
+            ),
             State::Discarded
         );
         assert_eq!(
-            request.target(&tab, &settings, Pressure::Normal),
+            request.target(
+                &tab,
+                &settings,
+                Pressure::Normal,
+                configured_sleep_after(&settings)
+            ),
             State::Suspended
         );
         settings.release_sleepers = false;
         assert_eq!(
-            request.target(&tab, &settings, Pressure::Critical),
+            request.target(
+                &tab,
+                &settings,
+                Pressure::Critical,
+                configured_sleep_after(&settings)
+            ),
             State::Suspended
         );
         settings.sleep_minutes = 10;
         assert_eq!(
-            request.target(&tab, &settings, Pressure::Critical),
+            request.target(
+                &tab,
+                &settings,
+                Pressure::Critical,
+                configured_sleep_after(&settings)
+            ),
             State::LowMemory
         );
         settings.sleep_minutes = 0;
         assert_eq!(
-            request.target(&tab, &settings, Pressure::Critical),
+            request.target(
+                &tab,
+                &settings,
+                Pressure::Critical,
+                configured_sleep_after(&settings)
+            ),
             State::Background
         );
         request.manual = true;
         assert_eq!(
-            request.target(&tab, &settings, Pressure::Normal),
+            request.target(
+                &tab,
+                &settings,
+                Pressure::Normal,
+                configured_sleep_after(&settings)
+            ),
             State::Discarded
         );
         request.release = false;
         assert_eq!(
-            request.target(&tab, &settings, Pressure::Normal),
+            request.target(
+                &tab,
+                &settings,
+                Pressure::Normal,
+                configured_sleep_after(&settings)
+            ),
             State::Suspended
         );
     }

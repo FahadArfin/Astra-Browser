@@ -92,6 +92,7 @@ const BACKGROUND: u16 = 123;
 const PREDICTIONS: u16 = 617;
 const HTTPS_ONLY: u16 = 607;
 const LIGHTWEIGHT_X: u16 = 619;
+const SLICKDEALS_LITE: u16 = 620;
 const AUTO_NATIVE: u16 = 136;
 const MODE: u16 = 130;
 const SLEEP: u16 = 131;
@@ -744,6 +745,7 @@ macro_rules! settings_fields {
             HTTPS_ONLY => https_only,
             AUTO_NATIVE => auto_native_player,
             LIGHTWEIGHT_X => {lightweight_x, x_click_to_play},
+            SLICKDEALS_LITE => slickdeals_lite,
             MODE => mode,
             SLEEP => sleep_minutes,
             MEMORY => memory_mb,
@@ -914,6 +916,7 @@ unsafe fn populate(
         (GPU_STRIP, settings.gpu_strip),
         (TAB_PREVIEWS, settings.tab_previews),
         (AUTO_NATIVE, settings.auto_native_player),
+        (SLICKDEALS_LITE, settings.slickdeals_lite),
         (RELEASE_SLEEPERS, settings.release_sleepers),
         (POPUPS, settings.block_popups),
         (EXTENSIONS, settings.extensions),
@@ -1082,6 +1085,7 @@ unsafe fn read_settings(
         (GPU_STRIP, &mut settings.gpu_strip),
         (TAB_PREVIEWS, &mut settings.tab_previews),
         (AUTO_NATIVE, &mut settings.auto_native_player),
+        (SLICKDEALS_LITE, &mut settings.slickdeals_lite),
         (RELEASE_SLEEPERS, &mut settings.release_sleepers),
         (POPUPS, &mut settings.block_popups),
         (EXTENSIONS, &mut settings.extensions),

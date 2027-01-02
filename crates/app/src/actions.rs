@@ -338,6 +338,7 @@ impl App {
             || previous.memory_mb != next.memory_mb
             || previous.lean_streaming != next.lean_streaming
             || previous.lightweight_x != next.lightweight_x
+            || previous.slickdeals_lite != next.slickdeals_lite
             || previous.release_sleepers != next.release_sleepers
             || previous.compatibility_sites != next.compatibility_sites;
         if self.state.settings.auto_native_player != next.auto_native_player {
