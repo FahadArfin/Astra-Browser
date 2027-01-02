@@ -102,7 +102,7 @@ impl HostProcess {
 }
 
 pub(super) fn launch(engine: Engine, url: &str, muted: bool) -> Result<HostProcess, String> {
-    launch_host(engine, url, muted, false)
+    launch_host(engine, url, muted)
 }
 
 pub(super) fn launch_tab(url: &str) -> Result<ServoChild, String> {
@@ -119,7 +119,7 @@ pub(super) fn launch_tab(url: &str) -> Result<ServoChild, String> {
         })
         .map_err(|error| format!("Could not start Servo tab cleanup. {error}"))?;
 
-    let mut host = launch_host(Engine::MseSandboxed, url, false, true)?;
+    let mut host = launch_docked(url).map_err(|e| format!("Could not launch Servo tab. {e}"))?;
     let window = host.window();
     let child = match &mut host.child {
         Player::Servo(process) => process
@@ -136,12 +136,63 @@ pub(super) fn launch_tab(url: &str) -> Result<ServoChild, String> {
     child.ok_or_else(|| "Could not track the verified Servo tab process.".into())
 }
 
-fn launch_host(
-    engine: Engine,
-    url: &str,
-    muted: bool,
-    docked: bool,
-) -> Result<HostProcess, String> {
+// The full-page runtime is optional. An installed but unverified runtime
+// must fail closed. Never redirect a failed tab to a standalone process.
+// WebRust2 0.1.15, cf9ac15, Windows x64 ANGLE build 53265407157.
+const TAB_SHA256: Option<[u8; 32]> = Some([
+    0x14, 0xe4, 0x6c, 0x81, 0xd8, 0xb6, 0xde, 0x94, 0x97, 0xa8, 0x92, 0x14, 0x5e, 0xf6, 0x6b, 0x18,
+    0xc1, 0x95, 0x7f, 0x70, 0x49, 0x0b, 0xb7, 0xfb, 0x74, 0x65, 0x95, 0xa2, 0xec, 0xb2, 0xa0, 0xbe,
+]);
+
+fn prepare_tab_stage(stage: &Path) -> io::Result<Vec<File>> {
+    let astra = env::current_exe()?.canonicalize()?;
+    let install = astra
+        .parent()
+        .ok_or_else(|| io::Error::other("Missing Astra folder"))?;
+    let mut source = runtime::lock_installation(install)?;
+    let root = install.join("WebRust2");
+    source.push(open_locked(&root, true)?);
+    let (folder, pin) = if root.join("tabs").try_exists()? {
+        (root.join("tabs"), TAB_SHA256)
+    } else {
+        (root.join("mse"), MSE_SHA256)
+    };
+    let pin = pin.ok_or_else(|| io::Error::other("Missing Servo tab pin"))?;
+    let inventory = MSE_RUNTIME.ok_or_else(|| io::Error::other("Missing Servo inventory"))?;
+    source.push(open_locked(&folder, true)?);
+    let executable = "webrust2-mse.exe";
+    let mut binary = open_locked(&folder.join(executable), false)?;
+    if sha256(&mut binary)? != pin {
+        return Err(io::Error::other("Unexpected Servo tab host checksum"));
+    }
+    runtime::stage_docked(&folder, executable, &mut binary, pin, inventory, stage)
+}
+
+fn launch_docked(url: &str) -> io::Result<HostProcess> {
+    let sandbox = app_container::Session::create_docked()?;
+    let stage = sandbox.stage();
+    sandbox.initialize_stage(|| prepare_tab_stage(stage))?;
+    let mut command = Command::new(stage.join("webrust2-mse.exe"));
+    runtime::configure_command(&mut command, stage)?;
+    sandbox.configure(&mut command);
+    command
+        .env("WEBRUST2_COMPACT_CACHE", "1")
+        .env("WEBRUST2_STREAM_UNCACHED", "1")
+        .env("WEBRUST2_COMPACT_MEDIA_CACHE", "1")
+        .env("WEBRUST2_D3D11_INTEROP", "1")
+        .env("WEBRUST2_COMPACT_JS", "1")
+        .arg(url);
+    let process = servo_process::Process::spawn(&command, Some(&sandbox), true)?;
+    Ok(HostProcess {
+        _metrics: process.lease(),
+        child: Player::Servo(process),
+        // The shared stage owns the locks until the last tab exits.
+        runtime_locks: Vec::new(),
+        sandbox: Some(sandbox),
+    })
+}
+
+fn launch_host(engine: Engine, url: &str, muted: bool) -> Result<HostProcess, String> {
     let (label, subfolder, executable, pin, setup) = match engine {
         Engine::Mse | Engine::MseSandboxed => (
             "Servo MSE",
@@ -225,13 +276,7 @@ fn launch_host(
     } else {
         command.current_dir(&folder);
     }
-    // Preserve normal Servo navigation for arbitrary public pages. Only
-    // strictly canonical direct media URLs enter the official embed path.
-    let player = if docked {
-        None
-    } else {
-        super::policy::lightweight_target(engine, url)
-    };
+    let player = super::policy::lightweight_target(engine, url);
     if player.is_some() {
         command.arg("--lightweight");
         // Moving a muted source tab must never start a second audio stream.
@@ -255,7 +300,7 @@ fn launch_host(
     command.arg(player.as_deref().unwrap_or(url));
     let child = match engine {
         Engine::Mse | Engine::MseSandboxed => {
-            servo_process::Process::spawn(&command, sandbox.as_ref(), docked).map(Player::Servo)
+            servo_process::Process::spawn(&command, sandbox.as_ref(), false).map(Player::Servo)
         }
         Engine::Gecko => command
             .stdin(Stdio::null())

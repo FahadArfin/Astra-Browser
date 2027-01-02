@@ -165,6 +165,17 @@ pub(super) fn verify(
     locks: &mut Vec<File>,
     stage: Option<&Path>,
 ) -> io::Result<()> {
+    verify_bundle(folder, executable, inventory, locks, stage, false)
+}
+
+fn verify_bundle(
+    folder: &Path,
+    executable: &str,
+    inventory: &str,
+    locks: &mut Vec<File>,
+    stage: Option<&Path>,
+    docked: bool,
+) -> io::Result<()> {
     let inventory = Inventory::parse(inventory)?;
     let gst = folder.join(GST);
     let lib = gst.join(LIB);
@@ -177,12 +188,22 @@ pub(super) fn verify(
     if let Some(path) = &stage_plugins {
         fs::create_dir_all(path)?;
     }
-    verify_libraries(folder, &inventory.binaries, locks, stage)?;
+    let subset = docked.then(|| DOCKED_LIBS.lines().collect::<HashSet<_>>());
+    if let Some(names) = &subset {
+        if names
+            .iter()
+            .any(|name| !inventory.binaries.contains_key(*name))
+        {
+            return Err(invalid("Unknown docked runtime library"));
+        }
+    }
+    verify_libraries(folder, &inventory.binaries, locks, stage, subset.as_ref())?;
     verify_libraries(
         &plugins,
         &inventory.plugins,
         locks,
         stage_plugins.as_deref(),
+        None,
     )?;
 
     // Inspect the namespace after hashing to catch extra loadable files and
@@ -204,6 +225,64 @@ pub(super) fn verify(
             .chain([executable, GST]),
         true,
     )
+}
+
+// Full source inventory is still verified. For the pinned hosts, stage
+// imports (including delay loads) of the EXE, ANGLE and all 47 plugins, plus
+// dynamically loaded libraries observed in the full-page X run. Re-audit this
+// list when repinning the host. Standalone players retain their full bundle.
+const DOCKED_LIBS: &str = include_str!("docked-libs.txt");
+
+pub(super) fn stage_docked(
+    folder: &Path,
+    executable: &str,
+    binary: &mut File,
+    expected_host: [u8; 32],
+    inventory: &str,
+    stage: &Path,
+) -> io::Result<Vec<File>> {
+    let mut locks = lock_installation(stage)?;
+    let mut source = Vec::new();
+    verify_bundle(
+        folder,
+        executable,
+        inventory,
+        &mut source,
+        Some(stage),
+        true,
+    )?;
+    copy_verified(binary, &stage.join(executable))?;
+    let plugins = stage.join(GST).join(LIB).join(PLUGINS);
+    for sub in [stage.join(GST), stage.join(GST).join(LIB), plugins.clone()] {
+        locks.push(open_locked(&sub, true)?);
+    }
+    // Pin the reduced namespace for every lease. The staged image may load
+    // another codec long after the first tab has finished loading.
+    let inventory = Inventory::parse(inventory)?;
+    let pin = |path: &Path, expected: [u8; 32]| -> io::Result<File> {
+        let mut file = open_locked(path, false)?;
+        if sha256(&mut file)? != expected {
+            return Err(invalid("Staged Servo file has an unexpected checksum"));
+        }
+        Ok(file)
+    };
+    locks.push(pin(&stage.join(executable), expected_host)?);
+    for name in DOCKED_LIBS.lines() {
+        let item = &inventory.binaries[name];
+        locks.push(pin(&stage.join(item.name), item.digest)?);
+    }
+    for item in inventory.plugins.values() {
+        locks.push(pin(&plugins.join(item.name), item.digest)?);
+    }
+    check_listing(stage, DOCKED_LIBS.lines().chain([executable, GST]), false)?;
+    check_listing(&stage.join(GST), [LIB].into_iter(), false)?;
+    check_listing(&stage.join(GST).join(LIB), [PLUGINS].into_iter(), false)?;
+    check_listing(
+        &plugins,
+        inventory.plugins.keys().map(String::as_str),
+        false,
+    )?;
+    Ok(locks)
 }
 
 struct Library<'a> {
@@ -267,8 +346,9 @@ fn verify_libraries(
     libraries: &Libraries<'_>,
     locks: &mut Vec<File>,
     stage: Option<&Path>,
+    subset: Option<&HashSet<&str>>,
 ) -> io::Result<()> {
-    for entry in libraries.values() {
+    for (name, entry) in libraries {
         let mut file = open_locked(&folder.join(entry.name), false)?;
         if sha256(&mut file)? != entry.digest {
             return Err(invalid(format!(
@@ -276,7 +356,7 @@ fn verify_libraries(
                 entry.name
             )));
         }
-        if let Some(path) = stage {
+        if let Some(path) = stage.filter(|_| subset.is_none_or(|set| set.contains(name.as_str()))) {
             copy_verified(&mut file, &path.join(entry.name))?;
         }
         locks.push(file);
@@ -344,6 +424,28 @@ mod tests {
 
     fn inventory() -> String {
         format!("{ABC}  bin/Core.dll\r\n{ABC}  lib/gstreamer-1.0/gstplugin.dll\r\n")
+    }
+
+    #[test]
+    fn docked_runtime_keeps_the_pinned_graphics_and_media_runtime() {
+        let inventory = Inventory::parse(include_str!("mse-runtime.sha256")).unwrap();
+        let libs: HashSet<_> = DOCKED_LIBS.lines().collect();
+        assert_eq!(libs.len(), DOCKED_LIBS.lines().count());
+        assert!(libs
+            .iter()
+            .all(|name| inventory.binaries.contains_key(*name)));
+        assert!(libs.len() < inventory.binaries.len());
+        for required in [
+            "libegl.dll",
+            "libglesv2.dll",
+            "gstd3d11-1.0-0.dll",
+            "gstreamer-1.0-0.dll",
+        ] {
+            assert!(libs.contains(required));
+        }
+        for plugin in ["gstd3d11.dll", "gstlibav.dll", "gstmse.dll", "gstdav1d.dll"] {
+            assert!(inventory.plugins.contains_key(plugin));
+        }
     }
 
     #[test]
@@ -417,6 +519,35 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn docked_stage_checks_excluded_files_and_pins_reduced_copies() {
+        let source = Fixture::new();
+        let target = Fixture::new();
+        let plugins = source.0.join(GST).join(LIB).join(PLUGINS);
+        fs::create_dir_all(&plugins).unwrap();
+        let mut contents = inventory();
+        for name in DOCKED_LIBS.lines() {
+            contents.push_str(&format!("{ABC}  bin/{name}\n"));
+            fs::write(source.0.join(name), b"abc").unwrap();
+        }
+        fs::write(plugins.join("gstplugin.dll"), b"abc").unwrap();
+        fs::write(source.0.join(EXE), b"abc").unwrap();
+        let mut binary = open_locked(&source.0.join(EXE), false).unwrap();
+        let host = sha256(&b"abc"[..]).unwrap();
+        let excluded = source.0.join("Core.dll");
+        fs::write(&excluded, b"abc").unwrap();
+        let pins = stage_docked(&source.0, EXE, &mut binary, host, &contents, &target.0).unwrap();
+        assert!(!target.0.join("Core.dll").exists());
+        let copied = target.0.join("libegl.dll");
+        assert_eq!(fs::read(&copied).unwrap(), b"abc");
+        assert!(fs::write(&copied, b"changed").is_err());
+        drop(pins);
+        fs::write(&excluded, b"unexpected").unwrap();
+        let invalid = Fixture::new();
+        assert!(stage_docked(&source.0, EXE, &mut binary, host, &contents, &invalid.0).is_err());
+        assert!(!invalid.0.join(EXE).exists());
     }
 
     #[test]

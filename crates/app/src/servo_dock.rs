@@ -5,6 +5,7 @@ use std::{
     ptr::{null, null_mut},
     sync::{Arc, Condvar, Mutex},
     thread,
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     Foundation::{GetLastError, SetLastError, HWND, LPARAM, LRESULT, RECT, WPARAM},
@@ -342,23 +343,35 @@ fn dock_worker(player: PlayerWindow, container: HWND, mailbox: &Mailbox) {
 
 fn run_dock(player: PlayerWindow, container: HWND, mailbox: &Mailbox) -> Result<(), String> {
     let hwnd = player.hwnd();
-    if mailbox.state.lock().unwrap().stopped {
-        return Ok(());
-    }
-    if !player.exists()
-        || unsafe {
+    // Winit creates the HWND before Servo finishes initializing. Concurrent
+    // launches can delay its first message pump. Check cancellation and HWND
+    // ownership between bounded probes without stalling the Astra UI.
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        if mailbox.state.lock().unwrap().stopped {
+            return Ok(());
+        }
+        if !player.exists() {
+            return Err("The Servo window closed during initialization.".into());
+        }
+        if unsafe {
             SendMessageTimeoutW(
                 hwnd,
                 WM_NULL,
                 0,
                 0,
                 SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT,
-                3_000,
+                300,
                 null_mut(),
             )
-        } == 0
-    {
-        return Err("The Servo player window did not respond to the docking request.".into());
+        } != 0
+        {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err("The Servo player window did not respond to the docking request.".into());
+        }
+        thread::sleep(Duration::from_millis(60));
     }
     if !player.exists() || mailbox.state.lock().unwrap().stopped {
         return Ok(());

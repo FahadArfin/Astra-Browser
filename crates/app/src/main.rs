@@ -494,6 +494,7 @@ struct App {
     dirty: bool,
     modifiers: [bool; 3],
     servo_tabs: HashMap<u64, servo_tabs::Session>,
+    eager_servo_trial: bool,
     native_players: Vec<native_player::Session>,
     player_hold: std::cell::Cell<Option<native_player::Hold>>,
     native_attempts: HashMap<u64, native_player::Attempt>,
@@ -529,6 +530,7 @@ impl App {
         };
         navigation::sanitize(&mut state);
         extension_ui::pins::sanitize(&mut state.settings);
+        let mut eager_servo_trial = false;
         // Explicit opt-in for a local comparison. Only applies to an X Home launch.
         if !a.private && a.root.is_some() && a.urls.iter().any(|url| url == "https://x.com/home") {
             use model::settings::SiteEngine;
@@ -538,6 +540,12 @@ impl App {
                 _ => None,
             };
             if let Some(choice) = choice {
+                eager_servo_trial = choice == SiteEngine::ForceServo
+                    && a.no_first
+                    && a.no_restore
+                    && a.urls.len() == 8
+                    && a.urls.iter().all(|u| u.starts_with("https://x.com/"))
+                    && std::env::var("ASTRA_SERVO_BENCH_ALL").as_deref() == Ok("1");
                 state.settings.set_site_engine("https://x.com/", choice);
             }
         }
@@ -638,6 +646,7 @@ impl App {
             dirty: true,
             modifiers: [false; 3],
             servo_tabs: HashMap::new(),
+            eager_servo_trial,
             native_players: Vec::new(),
             player_hold: std::cell::Cell::new(None),
             native_attempts: HashMap::new(),

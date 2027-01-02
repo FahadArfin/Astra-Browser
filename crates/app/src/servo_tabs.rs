@@ -165,6 +165,7 @@ impl Session {
         }
         let d = dock.as_ref().unwrap();
         if !d.valid() || d.error().is_some() {
+            diagnostic(format_args!("dock worker stopped: {:?}", d.error()));
             self.fail("attach");
             return true;
         }
@@ -197,7 +198,10 @@ impl App {
                     {
                         let engine = settings.site_engine(&t.url);
                         if chosen(engine) {
-                            if !visible && !self.servo_tabs.contains_key(&t.id) {
+                            if !visible
+                                && !self.servo_tabs.contains_key(&t.id)
+                                && !self.eager_servo_trial
+                            {
                                 t.servo = true;
                                 t.sleeping = true;
                                 t.discarded = true;

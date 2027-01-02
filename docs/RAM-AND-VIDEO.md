@@ -1,5 +1,48 @@
 # Where the memory goes
 
+## Eight X tabs in 0.1.102
+
+Astra and WebRust2 now share one read-only copy of the verified executable, ANGLE libraries and GStreamer runtime across up to 16 tab launches. Each tab keeps a separate AppContainer identity, process, JavaScript heap and writable data. The verified 0.1.15 build reduces the staged bundle from 285.5 MiB to 176.0 MiB by excluding 76 DLLs outside the observed and imported dependency set. All 47 media plugins remain. The change saves disk space and permits shared code pages. Private RAM is measured separately.
+
+| Eight signed-out X tabs | Median private RAM | Dedicated GPU lower bound | Sum of dedicated GPU counters |
+| --- | ---: | ---: | ---: |
+| WebView2 | 1,153.9 MiB | 295.2 MiB | 322.8 MiB |
+| WebRust2 0.1.8 before sharing | 2,347.9 MiB | 235.7 MiB | 723.1 MiB |
+| WebRust2 0.1.8 with shared files and compact caching | 2,355.1 MiB | 308.5 MiB | 776.9 MiB |
+| WebRust2 0.1.15 with sharing and compact JS | 2,097.8 MiB | 308.5 MiB | 771.6 MiB |
+
+The compact build used 250.1 MiB less private RAM than the starting Servo run and 943.9 MiB more than WebView2. Windows reported about 41 to 111 MiB of executable pages shared with other processes in each of the eight compact hosts. These references overlap. The dedicated GPU sum can also count shared allocations more than once.
+
+Each row uses one short run on the RX 9070 XT. WebView2 used the build just before the Servo-only docking retry change. Its eight requested addresses appeared in successful navigation history and all eight widgets remained live. Some signed-out addresses redirected. The compact Servo run used the retry fix and all eight hosts stayed docked. An earlier seven-host attempt, a WebView2 shutdown timeout and a WebView2 repeat with only one recorded navigation were excluded. Identical rendered content was not established, and the private RAM differences are observations from separate runs.
+
+### What used the original 248 MiB?
+
+A repeat on X Home with the 0.1.8 host measured 247.8 MiB median private working set for the whole job. The final sample was about 32.4 MiB for Astra and 215.5 MiB for WebRust2. A subsequent walk of the host’s memory regions found about 202.3 MiB of ordinary writable private pages, 12.5 MiB of write-combined private pages, 0.6 MiB of executable private pages and 4.1 MiB of private image pages. Sampling as the page runs introduces timing differences.
+
+A separate sandboxed WebRust2 memory probe at about ten seconds attributed the following allocations on X Home. These are internal counters. They overlap the operating system measurements and include memory that may be outside the working set.
+
+| Servo allocation | 0.1.8 | Compact 0.1.15 |
+| --- | ---: | ---: |
+| JavaScript malloc | 81.1 MiB | 49.9 MiB |
+| Used garbage-collected heap | 25.4 MiB | 21.9 MiB |
+| JavaScript outside the heap | 25.4 MiB | 15.0 MiB |
+| HTTP response cache | 3.9 MiB | 3.0 MiB |
+| Image cache | 4.4 MiB | 4.4 MiB |
+| WebRender images | 5.4 MiB | 4.8 MiB |
+
+The largest JS nursery reported 21 MiB of capacity before and 4 MiB after. The compact run used baseline compilers, one layout worker and smaller caches. It also included intervening host changes, so the comparison cannot isolate individual effects. A single docked X Home trial in the compact build measured 236.1 MiB for the whole job, including Astra.
+
+### How to repeat the comparison
+
+From the repository root, use x64 Python on Windows with a verified WebRust2 installation next to the test executable. Use fresh report filenames.
+
+```powershell
+python -B benchmarks/servo_tabs.py --exe C:\Astra\astra.exe --out eight.json
+python -B benchmarks/servo_tabs.py --exe C:\Astra\astra.exe --workload x-home --mode servo --profile-memory --out home.json
+```
+
+Each run uses a hidden desktop and a disposable signed-out profile. The eight addresses cover Home, Explore, Search, the sign-in landing page and four public profiles. The trial explicitly starts all eight even though ordinary background Servo launches are lazy. Each engine gets 21 seconds to start, then five samples one second apart. WebView2 must show eight live widgets and eight successful requested navigations. Servo must have eight distinct docked processes at every sample. Docking cannot prove completed rendering. The workload does not exercise a signed-in timeline, autoplay or seeking.
+
 ## X Home engine trial in 0.1.101
 
 Astra opened https://x.com/home in separate fresh profiles on a hidden Windows desktop at 1280 × 800. Each engine ran once with 12 seconds to start and five samples over the next four seconds. Values cover the entire Astra process tree.

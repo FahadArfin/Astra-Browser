@@ -1,7 +1,8 @@
 //! Disposable AppContainer for the reviewed single-process Servo MSE player.
 use super::runtime;
 use std::{
-    fs, io,
+    fs::{self, File},
+    io,
     os::windows::{
         ffi::{OsStrExt, OsStringExt},
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
@@ -9,6 +10,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     ptr::null_mut,
+    sync::{Arc, Mutex, Weak},
     thread,
     time::Duration,
 };
@@ -24,7 +26,8 @@ use windows_sys::Win32::{
         Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG},
         EqualSid, FreeSid, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation,
         Isolation::{
-            CreateAppContainerProfile, DeleteAppContainerProfile, GetAppContainerFolderPath,
+            CreateAppContainerProfile, DeleteAppContainerProfile,
+            DeriveAppContainerSidFromAppContainerName, GetAppContainerFolderPath,
         },
         TokenAppContainerSid, TokenCapabilities, TokenElevation, TokenIntegrityLevel,
         TokenIsAppContainer, TokenMandatoryPolicy, TokenUIAccess, TokenUser,
@@ -44,9 +47,10 @@ use windows_sys::Win32::{
 const SE_GROUP_ENABLED: u32 = 0x4;
 const SECURITY_MANDATORY_LOW_RID: u32 = 0x1000;
 const SID_WORDS: usize = (SECURITY_MAX_SID_SIZE as usize).div_ceil(size_of::<usize>());
+const DOCKED_STAGE_CAPACITY: usize = 16;
 
 pub(super) struct Session {
-    stage: Stage,
+    stage: SessionStage,
     profile: Profile,
     local_app_data: PathBuf,
     capability: Box<[usize; SID_WORDS]>,
@@ -54,22 +58,14 @@ pub(super) struct Session {
 
 impl Session {
     pub(super) fn create() -> io::Result<Self> {
-        let mut nonce = [0_u8; 16];
-        // SAFETY: the fixed buffer is writable and the OS owns RNG state.
-        let status = unsafe {
-            BCryptGenRandom(
-                null_mut(),
-                nonce.as_mut_ptr(),
-                nonce.len() as u32,
-                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
-            )
-        };
-        if status < 0 {
-            return Err(io::Error::other(format!(
-                "Could not allocate a Servo session identity ({status:#010x})"
-            )));
-        }
-        let name = format!("Astra.Servo.{:032x}", u128::from_be_bytes(nonce));
+        Self::create_with_stage(false)
+    }
+
+    pub(super) fn create_docked() -> io::Result<Self> {
+        Self::create_with_stage(true)
+    }
+
+    fn create_with_stage(docked: bool) -> io::Result<Self> {
         let mut capability = Box::new([0_usize; SID_WORDS]);
         let mut bytes = SECURITY_MAX_SID_SIZE;
         // SAFETY: the aligned SID buffer is writable and is at least `bytes` long.
@@ -88,16 +84,29 @@ impl Session {
             Sid: capability.as_mut_ptr().cast(),
             Attributes: SE_GROUP_ENABLED,
         };
-        let profile = Profile::create(&name, &internet)?;
-        let sid = sid_string(profile.sid)?;
-        let data = profile.data_path(&sid)?;
-        fs::create_dir_all(data.join("Temp"))?;
         let stage_parent = runtime::local_temp()
             .ok_or_else(|| io::Error::other("Missing local temporary folder for Servo"))?;
         let local_app_data = stage_parent
             .parent()
             .ok_or_else(|| io::Error::other("Missing local application data folder for Servo"))?;
-        let stage = Stage::create(&stage_parent, &name, &sid)?;
+        let (profile, stage) = if docked {
+            let (stage, identity) = DockedStage::lease(&stage_parent)?;
+            let profile = Profile::create(&identity.name, &internet)?;
+            if sid_string(profile.sid)? != identity.sid {
+                return Err(io::Error::other(
+                    "Windows returned an unexpected Servo AppContainer SID",
+                ));
+            }
+            fs::create_dir_all(profile.data_path(&identity.sid)?.join("Temp"))?;
+            (profile, SessionStage::Docked(stage))
+        } else {
+            let name = random_name("Astra.Servo")?;
+            let profile = Profile::create(&name, &internet)?;
+            let sid = sid_string(profile.sid)?;
+            fs::create_dir_all(profile.data_path(&sid)?.join("Temp"))?;
+            let stage = Stage::create(&stage_parent, &name, [sid.as_str()])?;
+            (profile, SessionStage::Standalone(stage))
+        };
         Ok(Self {
             stage,
             profile,
@@ -107,12 +116,35 @@ impl Session {
     }
 
     pub(super) fn stage(&self) -> &Path {
-        &self.stage.path
+        match &self.stage {
+            SessionStage::Standalone(stage) => &stage.path,
+            SessionStage::Docked(stage) => &stage.stage.path,
+        }
     }
 
-    pub(super) fn cleanup(mut self) -> io::Result<()> {
-        let stage = self.stage.remove();
-        let profile = self.profile.delete();
+    pub(super) fn initialize_stage(
+        &self,
+        init: impl FnOnce() -> io::Result<Vec<File>>,
+    ) -> io::Result<()> {
+        let SessionStage::Docked(stage) = &self.stage else {
+            return Err(io::Error::other(
+                "Servo stage initialization requires a docked session",
+            ));
+        };
+        stage.initialize(init)
+    }
+
+    pub(super) fn cleanup(self) -> io::Result<()> {
+        let Self {
+            stage, mut profile, ..
+        } = self;
+        let stage = match stage {
+            SessionStage::Standalone(mut stage) => stage.remove(),
+            SessionStage::Docked(stage) => {
+                Arc::into_inner(stage).map_or(Ok(()), DockedStage::remove)
+            }
+        };
+        let profile = profile.delete();
         match (stage, profile) {
             (Ok(()), result) | (result, Ok(())) => result,
             (Err(stage), Err(profile)) => Err(io::Error::other(format!("{stage}\n{profile}"))),
@@ -209,6 +241,152 @@ impl Session {
     }
 }
 
+fn random_name(prefix: &str) -> io::Result<String> {
+    let mut nonce = [0_u8; 16];
+    // SAFETY: the fixed buffer is writable and the OS owns RNG state.
+    let status = unsafe {
+        BCryptGenRandom(
+            null_mut(),
+            nonce.as_mut_ptr(),
+            nonce.len() as u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status < 0 {
+        return Err(io::Error::other(format!(
+            "Could not allocate a Servo session identity ({status:#010x})"
+        )));
+    }
+    Ok(format!("{prefix}.{:032x}", u128::from_be_bytes(nonce)))
+}
+
+struct StageIdentity {
+    name: String,
+    sid: String,
+}
+
+impl StageIdentity {
+    fn reserve() -> io::Result<Self> {
+        let name = random_name("Astra.Servo")?;
+        let wide_name = wide(&name);
+        let mut sid = null_mut();
+        // SAFETY: the name is NUL terminated and the SID output is writable.
+        let status =
+            unsafe { DeriveAppContainerSidFromAppContainerName(wide_name.as_ptr(), &mut sid) };
+        hresult(status, "Could not derive a Servo AppContainer SID")?;
+        if sid.is_null() {
+            return Err(io::Error::other(
+                "Windows returned an empty Servo AppContainer SID",
+            ));
+        }
+        let value = sid_string(sid);
+        // SAFETY: Windows allocated this SID on success and it is no longer needed.
+        unsafe { FreeSid(sid) };
+        Ok(Self { name, sid: value? })
+    }
+}
+
+enum SessionStage {
+    Standalone(Stage),
+    Docked(Arc<DockedStage>),
+}
+
+struct DockedStage {
+    // Drop the file locks before removal, including when startup returns early.
+    state: Mutex<DockedStageState>,
+    stage: Stage,
+}
+
+struct DockedStageState {
+    available: Vec<StageIdentity>,
+    initialization: StageInitialization,
+}
+
+enum StageInitialization {
+    Pending,
+    Ready { _locks: Vec<File> },
+    Failed(String),
+}
+
+impl DockedStage {
+    fn lease(parent: &Path) -> io::Result<(Arc<Self>, StageIdentity)> {
+        static CURRENT_STAGE: Mutex<Weak<DockedStage>> = Mutex::new(Weak::new());
+        let mut current = CURRENT_STAGE
+            .lock()
+            .map_err(|_| io::Error::other("The Servo staging pool could not be locked"))?;
+        if let Some(stage) = current.upgrade() {
+            let identity = stage
+                .state
+                .lock()
+                .map_err(|_| io::Error::other("The Servo runtime stage could not be locked"))?
+                .available
+                .pop();
+            if let Some(identity) = identity {
+                return Ok((stage, identity));
+            }
+        }
+
+        let mut identities: Vec<StageIdentity> = Vec::with_capacity(DOCKED_STAGE_CAPACITY);
+        for _ in 0..DOCKED_STAGE_CAPACITY {
+            let identity = StageIdentity::reserve()?;
+            if identities.iter().any(|other| other.sid == identity.sid) {
+                return Err(io::Error::other(
+                    "Windows returned a duplicate Servo AppContainer SID",
+                ));
+            }
+            identities.push(identity);
+        }
+        let name = random_name("Astra.Servo.Stage")?;
+        let stage = Stage::create(
+            parent,
+            &name,
+            identities.iter().map(|identity| identity.sid.as_str()),
+        )?;
+        // Consuming an identity prevents tabs from inheriting an earlier profile.
+        let identity = identities
+            .pop()
+            .expect("a docked stage has at least one identity");
+        let stage = Arc::new(Self {
+            state: Mutex::new(DockedStageState {
+                available: identities,
+                initialization: StageInitialization::Pending,
+            }),
+            stage,
+        });
+        *current = Arc::downgrade(&stage);
+        Ok((stage, identity))
+    }
+
+    fn initialize(&self, init: impl FnOnce() -> io::Result<Vec<File>>) -> io::Result<()> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("The Servo runtime stage could not be locked"))?;
+        match &state.initialization {
+            StageInitialization::Pending => {}
+            StageInitialization::Ready { .. } => return Ok(()),
+            StageInitialization::Failed(message) => return Err(io::Error::other(message.clone())),
+        }
+        match init() {
+            Ok(locks) => {
+                state.initialization = StageInitialization::Ready { _locks: locks };
+                Ok(())
+            }
+            Err(error) => {
+                state.available.clear();
+                state.initialization = StageInitialization::Failed(error.to_string());
+                Err(error)
+            }
+        }
+    }
+
+    fn remove(self) -> io::Result<()> {
+        let Self { state, mut stage } = self;
+        drop(state);
+        stage.remove()
+    }
+}
+
 struct Profile {
     name: Option<Vec<u16>>,
     sid: PSID,
@@ -297,7 +475,11 @@ struct Stage {
 }
 
 impl Stage {
-    fn create(parent: &Path, name: &str, package_sid: &str) -> io::Result<Self> {
+    fn create<'a>(
+        parent: &Path,
+        name: &str,
+        package_sids: impl IntoIterator<Item = &'a str>,
+    ) -> io::Result<Self> {
         let parents = runtime::lock_installation(parent)?;
         let directory = parents
             .last()
@@ -326,11 +508,15 @@ impl Stage {
         }
         let path = parent.join(name);
         // Only the launcher and SYSTEM can modify these copies. OWNER RIGHTS
-        // suppresses implicit owner WRITE_DAC. The container SID gets RX only.
+        // suppresses implicit owner WRITE_DAC. Each admitted package SID gets RX only.
         let current = process_token(unsafe { GetCurrentProcess() })?;
         let token = TokenBuffer::read(current.as_raw_handle(), TokenUser)?;
         let user_sid = sid_string(token.field::<TOKEN_USER>()?.User.Sid)?;
-        let sddl = wide(&format!("D:P(A;OICI;FA;;;{user_sid})(A;OICI;FA;;;SY)(A;OICI;RC;;;OW)(A;OICI;FRFX;;;{package_sid})"));
+        let mut sddl = format!("D:P(A;OICI;FA;;;{user_sid})(A;OICI;FA;;;SY)(A;OICI;RC;;;OW)");
+        for package_sid in package_sids {
+            sddl.push_str(&format!("(A;OICI;FRFX;;;{package_sid})"));
+        }
+        let sddl = wide(&sddl);
         let mut descriptor = null_mut();
         // SAFETY: the descriptor output is writable and sddl is NUL terminated.
         if unsafe {
@@ -482,5 +668,54 @@ fn hresult(status: i32, message: &str) -> io::Result<()> {
         Err(io::Error::other(format!("{message} ({status:#010x})")))
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn docked_leases_share_one_immutable_stage_and_never_reuse_identities() {
+        let temp = runtime::local_temp().expect("local temporary directory");
+        let mut leases = Vec::new();
+        let mut names = HashSet::new();
+        let mut sids = HashSet::new();
+        for _ in 0..DOCKED_STAGE_CAPACITY {
+            let (stage, identity) = DockedStage::lease(&temp).unwrap();
+            assert!(names.insert(identity.name));
+            assert!(sids.insert(identity.sid));
+            if let Some(first) = leases.first() {
+                assert!(Arc::ptr_eq(first, &stage));
+            }
+            leases.push(stage);
+        }
+        let path = leases[0].stage.path.clone();
+        let (other, _) = DockedStage::lease(&temp).unwrap();
+        assert_ne!(other.stage.path, path);
+        let other_path = other.stage.path.clone();
+        let error = other.initialize(|| Err(io::Error::other("verification failed")));
+        assert!(error.is_err());
+        assert!(other
+            .initialize(|| panic!("failed stage was reused"))
+            .is_err());
+        drop(other);
+        assert!(!other_path.exists());
+
+        let file = path.join("runtime");
+        leases[0]
+            .initialize(|| {
+                fs::write(&file, b"test")?;
+                Ok(vec![super::super::open_locked(&file, false)?])
+            })
+            .unwrap();
+        leases.truncate(1);
+        leases[0]
+            .initialize(|| panic!("repeated verification"))
+            .unwrap();
+        assert!(fs::write(&file, b"overwritten").is_err());
+        drop(leases);
+        assert!(!path.exists());
     }
 }
