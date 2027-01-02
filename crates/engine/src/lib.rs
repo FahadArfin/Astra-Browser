@@ -314,6 +314,11 @@ pub fn initialize(
             if std::env::var("ASTRA_COMPACT_CACHE_TRIAL").as_deref() == Ok("1") {
                 args.push_str(" --enable-features=CompressParkableStrings --disable-features=LessAggressiveParkableString,MemoryCacheStrongReference,PartitionAllocLargeThreadCacheSize,PartitionAllocLargeEmptySlotSpanRing,PartitionAllocAdjustSizeWhenInForeground");
             }
+            // Session-only on compact profiles. Retain the GPU blocklist and
+            // fallback paths. The runtime can already have rasterization enabled.
+            if std::env::var("ASTRA_GPU_RASTER_TRIAL").as_deref() == Ok("1") {
+                args.push_str(" --use-angle=d3d11 --enable-gpu-rasterization");
+            }
             options.set_additional_browser_arguments(args);
         } else if compact_js {
             options.set_additional_browser_arguments(launch_policy::COMPACT_JS.to_owned());

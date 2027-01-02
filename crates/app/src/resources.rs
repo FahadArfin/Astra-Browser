@@ -323,7 +323,15 @@ impl App {
         if self.profile.private {
             return;
         }
-        for window in &self.state.session.windows {
+        // When multiple windows show X, profile the foreground feed first.
+        let foreground = unsafe { GetForegroundWindow() };
+        let windows = &self.state.session.windows;
+        let focused = windows.iter().find(|w| {
+            w.active_tab()
+                .and_then(|t| self.live.get(&t.id))
+                .is_some_and(|v| v.parent == foreground && v.shown)
+        });
+        for window in focused.into_iter().chain(windows.iter()) {
             let Some(tab) = window.active_tab() else {
                 continue;
             };

@@ -12,7 +12,7 @@
     const component = '[data-testid="videoComponent"]';
     const playButton = '[data-testid="playButton"]';
     const playerTarget = `video, ${player}, ${component}, ${playButton}`;
-    const mediaTarget = `video, ${photo} img:not([loading])`;
+    const mediaTarget = `video, ${photo} img:not([loading]), ${photo} img:not([decoding])`;
     const dialog = '[role="dialog"], [aria-modal="true"]';
     const limit = 192;
     const scanLimit = 4096;
@@ -35,6 +35,8 @@
         steadyFrames: 0, steadyDrops: 0, scrollFrames: 0, scrollDrops: 0, stalls: 0};
     const observations = new WeakMap();
     let lastScroll = -Infinity, activeAt = -Infinity;
+    let scrollPosition = window.scrollY, scrollWindow = -Infinity, scrollDistance = 0;
+    let rapidScrollUntil = -Infinity, nextColdStart = -Infinity;
     function recordFrames(video, start = false) {
         if (!video || !media.has(video) || !video.getVideoPlaybackQuality) return;
         const prior = observations.get(video);
@@ -62,15 +64,21 @@
             prior.time = video.currentTime;
         }
     }
+    function needsBuffer(video, state) {
+        return !!state?.held || video.readyState < 2;
+    }
+
     // Reuse one timer. Never pause an existing preview just because the feed moved.
     function settlePreview() {
         if (!queued || queued === automatic) return;
         const now = performance.now();
-        // Starting a cold MediaSource commits a buffer we cannot safely evict.
-        // Wait through short wheel pauses, but keep returns to a warm clip fast.
-        const delay = media.get(queued)?.held && now - lastScroll < 400 ? 360 : 160;
+        const cold = needsBuffer(queued, media.get(queued));
+        const delay = cold && now - lastScroll < 400 ? 360 : 160;
         previewDue = now + delay;
-        if (dwell === undefined) dwell = setTimeout(checkPreview, delay);
+        // A cold preview can commit a new buffer. Wait out rapid feed movement
+        // and space successive allocations while keeping warm returns responsive.
+        if (cold) previewDue = Math.max(previewDue, rapidScrollUntil, nextColdStart);
+        if (dwell === undefined) dwell = setTimeout(checkPreview, Math.ceil(previewDue - now));
     }
     // Coalesce scroll bursts without allocating a fresh timer for each event.
     let previewDue = 0;
@@ -134,6 +142,7 @@
             state.ratio < 0.6 || manual.has(best) || document.fullscreenElement ||
             document.pictureInPictureElement || document.querySelector(dialog) ||
             tweetFor(best) !== state.tweet.deref()) return;
+        if (needsBuffer(best, state)) nextColdStart = performance.now() + 850;
         automatic = best;
         activeAt = -Infinity;
         cancelRelease(best, state);
@@ -359,7 +368,8 @@
 
     function restore(element, state) {
         if (!state.video) {
-            if (element.getAttribute('loading') === 'lazy') element.removeAttribute('loading');
+            if (state.loading && element.getAttribute('loading') === 'lazy') element.removeAttribute('loading');
+            if (state.decoding && element.getAttribute('decoding') === 'async') element.removeAttribute('decoding');
             return;
         }
         for (const [name, {previous, value}] of state.attributes) {
@@ -475,9 +485,8 @@
             return;
         }
         const video = element.localName === 'video';
-        // Apply the browser's own loading hint to timeline photos whose loading
-        // priority the site hasn't specified. Keep sources and layout intact.
-        if (!video && (element.localName !== 'img' || !element.closest(photo) || element.hasAttribute('loading'))) return;
+        // Respect the site's loading and decoding hints. Keep sources and layout intact.
+        if (!video && (element.localName !== 'img' || !element.closest(photo))) return;
         const article = tweetFor(element);
         if (!article || !reserveMediaSlot(video)) return;
         const state = {tweet: new WeakRef(article), video, reference: new WeakRef(element)};
@@ -500,7 +509,10 @@
             }
             updateVideo(element, state);
         } else {
-            element.setAttribute('loading', 'lazy');
+            state.loading = !element.hasAttribute('loading');
+            state.decoding = !element.hasAttribute('decoding');
+            if (state.loading) element.setAttribute('loading', 'lazy');
+            if (state.decoding) element.setAttribute('decoding', 'async');
         }
     }
 
@@ -692,6 +704,14 @@
     }
     document.addEventListener('scroll', () => {
         lastScroll = performance.now();
+        if (lastScroll - scrollWindow >= 220) {
+            scrollWindow = lastScroll;
+            scrollDistance = 0;
+        }
+        const position = window.scrollY;
+        scrollDistance += Math.abs(position - scrollPosition);
+        scrollPosition = position;
+        if (scrollDistance >= innerHeight * 0.65) rapidScrollUntil = lastScroll + 650;
         settlePreview();
     }, {passive: true, signal: listeners.signal});
     document.addEventListener('playing', e => recordFrames(e.target, true), options);

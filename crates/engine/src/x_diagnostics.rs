@@ -108,7 +108,7 @@ const PAGE_STATS: &str = r#"(() => {
         aggregate.dropped += dropped;
     }
     let mediaLimited = connected.limited || connected.videos > videoLimit;
-    let bufferedSeconds = 0, noPreload = 0, withFrames = 0;
+    let playingAhead = 0, bufferedSeconds = 0, noPreload = 0, withFrames = 0;
     let withMediaKeys = 0, withRemotePlayback = 0;
     let width = 0;
     let height = 0;
@@ -147,6 +147,11 @@ const PAGE_STATS: &str = r#"(() => {
             if (!Number.isFinite(duration) || duration < 0) {
                 mediaLimited = true;
                 continue;
+            }
+            // Count only the uninterrupted range containing the playhead.
+            // Old ranges retained for rewind do not protect against a stall.
+            if (!video.paused && ranges.start(r) <= video.currentTime && video.currentTime < ranges.end(r)) {
+                playingAhead += Math.min(secondsPerVideoLimit, ranges.end(r) - video.currentTime);
             }
             seconds += duration;
             if (seconds > secondsPerVideoLimit) {
@@ -229,7 +234,7 @@ const PAGE_STATS: &str = r#"(() => {
         __proto__: null,
         connected,
         imageArea, frames, videoIntervals, playingVideos, pausedVideos,
-        bufferedSeconds, noPreload, withFrames,
+        playingAhead, bufferedSeconds, noPreload, withFrames,
         width,
         height,
         mediaLimited,
@@ -473,6 +478,7 @@ impl ConnectedDom {
 struct Page {
     connected: ConnectedDom,
     buffered_seconds: f64,
+    playing_ahead: Option<f64>,
     no_preload: u32,
     with_frames: u32,
     width: u32,
@@ -691,6 +697,12 @@ impl Snapshot {
                     ""
                 };
                 rows.push(format!("Video{scope}    {buffered} · {dimensions}"));
+                if let Some(ahead) = page.playing_ahead {
+                    rows.push(format!(
+                        "Video ahead{scope}    {}",
+                        buffered_time(ahead, " ahead across unpaused players")
+                    ));
+                }
                 rows.push(page.blob.report("with blob sources"));
                 rows.push(page.direct.report("with HTTP(S) sources"));
                 rows.push(page.other.report("with other or unassigned sources"));

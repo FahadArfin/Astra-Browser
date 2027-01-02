@@ -21,23 +21,53 @@ fn report(json: &str, pid: u32) -> Option<String> {
             continue;
         }
         let mut rows = Vec::new();
+        // Exact names only. Detailed dumps can include URLs, pointers, and identifiers.
         for key in [
             "v8",
             "v8/main",
             "v8/main/heap/code_space",
             "v8/main/heap/code_large_object_space",
+            "v8/main/heap/new_space",
+            "v8/main/heap/new_large_object_space",
+            "v8/main/heap/old_space",
+            "v8/main/heap/large_object_space",
+            "v8/main/heap/trusted_space",
+            "v8/main/heap/trusted_large_object_space",
+            "v8/main/malloc",
+            "v8/main/global_handles",
             "v8/workers",
             "blink_gc",
             "blink_objects",
             "parkable_strings",
             "malloc",
+            "malloc/allocated_objects",
+            "malloc/allocated_objects/partitions",
+            "malloc/metadata_fragmentation_caches",
+            "malloc/partitions",
+            "malloc/partitions/allocator",
+            "malloc/partitions/allocator/thread_cache",
+            "malloc/partitions/allocator/thread_cache/main_thread",
+            "malloc/partitions/aligned",
+            "malloc/partitions/original",
+            "malloc/win_heap",
+            "malloc/sys_malloc",
             "partition_alloc",
+            "partition_alloc/allocated_objects",
+            "partition_alloc/partitions",
             "partition_alloc/partitions/array_buffer",
             "partition_alloc/partitions/buffer",
+            "partition_alloc/partitions/buffer/thread_cache",
+            "partition_alloc/partitions/fast_malloc",
+            "partition_alloc/partitions/layout",
             "web_cache",
             "web_cache/Image_resources",
             "web_cache/Script_resources",
+            "web_cache/Font_resources",
+            "web_cache/Code_cache",
+            "web_cache/Other_resources",
             "skia",
+            "skia/sk_glyph_cache",
+            "skia/sk_resource_cache",
             "cc",
             "gpu",
             "media",
@@ -47,7 +77,20 @@ fn report(json: &str, pid: u32) -> Option<String> {
             let attrs = &a[key]["attrs"];
             // The fields describe overlapping bytes. Parent and child dumps also overlap.
             let fields: &[&str] = match key {
-                "malloc" => &["effective_size", "size", "allocated_objects_size"],
+                "malloc" => &[
+                    "effective_size",
+                    "size",
+                    "allocated_objects_size",
+                    "virtual_size",
+                ],
+                "malloc/partitions" | "malloc/win_heap" | "malloc/sys_malloc" => &[
+                    "effective_size",
+                    "size",
+                    "allocated_objects_size",
+                    "virtual_size",
+                    "virtual_committed_size",
+                    "wasted",
+                ],
                 "parkable_strings" => &[
                     "effective_size",
                     "size",
@@ -56,10 +99,37 @@ fn report(json: &str, pid: u32) -> Option<String> {
                     "savings_size",
                     "on_disk_size",
                 ],
+                "malloc/partitions/allocator/thread_cache"
+                | "malloc/partitions/allocator/thread_cache/main_thread"
+                | "partition_alloc/partitions/buffer/thread_cache" => {
+                    &["effective_size", "size", "metadata_overhead"]
+                }
+                _ if key.starts_with("malloc/partitions/")
+                    || key.starts_with("partition_alloc/partitions/") =>
+                {
+                    &[
+                        "effective_size",
+                        "size",
+                        "allocated_objects_size",
+                        "virtual_size",
+                        "virtual_committed_size",
+                        "decommittable_size",
+                        "discardable_size",
+                        "wasted",
+                    ]
+                }
+                _ if key.starts_with("v8/main/heap/") || key == "v8/main/global_handles" => {
+                    &["effective_size", "size", "allocated_objects_size"]
+                }
                 _ => &["effective_size", "size"],
             };
             for &field in fields {
-                if let Some(size) = attrs[field]["value"]
+                let attr = &attrs[field];
+                let units = &attr["units"];
+                if !units.is_null() && units != "bytes" {
+                    continue;
+                }
+                if let Some(size) = attr["value"]
                     .as_str()
                     .and_then(|s| u64::from_str_radix(s, 16).ok())
                 {
@@ -205,6 +275,43 @@ fn overlapping_allocator_sizes_stay_separate() {
         Some(
             "v8.size=1.00 v8/main.effective_size=0.50 malloc.effective_size=2.00 malloc.size=3.00 malloc.allocated_objects_size=1.00"
         )
+    );
+}
+
+#[test]
+fn native_breakdown_exports_only_explicit_byte_fields() {
+    let batch =
+        serde_json::json!({"value": [{"ph": "v", "pid": 19, "args": {"dumps": {"allocators": {
+            "malloc/partitions/allocator": {"attrs": {
+                "size": {"units": "bytes", "value": "500000"},
+                "allocated_objects_size": {"units": "bytes", "value": "300000"},
+                "virtual_committed_size": {"units": "bytes", "value": "600000"},
+                "decommittable_size": {"units": "bytes", "value": "80000"},
+                "discardable_size": {"units": "bytes", "value": "0"},
+                "wasted": {"units": "objects", "value": "100000"},
+                "fragmentation": {"units": "percent", "value": "20"}
+            }},
+            "malloc/partitions/allocator/thread_cache": {"attrs": {
+                "metadata_overhead": {"units": "bytes", "value": "40000"}
+            }},
+            "malloc/partitions/allocator/thread_cache/0x1234": {"attrs": {
+                "size": {"units": "bytes", "value": "100000"}
+            }},
+            "web_cache/Image_resources/https://example.invalid": {"attrs": {
+                "size": {"units": "bytes", "value": "100000"}
+            }}
+        }}}}]})
+        .to_string();
+    assert_eq!(
+        report(&batch, 19).as_deref(),
+        Some(concat!(
+            "malloc/partitions/allocator.size=5.00 ",
+            "malloc/partitions/allocator.allocated_objects_size=3.00 ",
+            "malloc/partitions/allocator.virtual_committed_size=6.00 ",
+            "malloc/partitions/allocator.decommittable_size=0.50 ",
+            "malloc/partitions/allocator.discardable_size=0.00 ",
+            "malloc/partitions/allocator/thread_cache.metadata_overhead=0.25"
+        ))
     );
 }
 

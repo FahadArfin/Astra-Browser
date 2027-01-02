@@ -1,4 +1,4 @@
-"""Check X video buffer eviction and manual seeking in disposable headless Edge.
+"""Check X video buffer admission, eviction and seeking in disposable headless Edge.
 
 Run `python tests/x_seek.py` with FFmpeg and websockets installed. The page is
 synthetic and DevTools serves its generated silent MP4 without network access.
@@ -292,6 +292,55 @@ def verify_smart(cdp, session, data):
         raise AssertionError("Maximum Savings unexpectedly started a preview")
 
 
+def verify_cold_admission(cdp, session, data):
+    def evaluate(expression):
+        return cdp.evaluate(session, expression)
+
+    evaluate(f"""(() => {{
+        first.player.remove();
+        second.player.remove();
+        scrollTo(0, 0);
+        window.fastScroll = xSeek.mountStream({data}, false);
+        window.following = xSeek.mountStream({data}, false);
+        following.player.id = 'following';
+        following.player.hidden = true;
+        document[Symbol.for('astra.lightweightX')].setSmart(true);
+    }})()""")
+    deferred = evaluate("""new Promise(resolve => {
+        const box = fastScroll.video.getBoundingClientRect();
+        const center = scrollY + box.top - (innerHeight - box.height) / 2;
+        const offsets = [1.8, 1.2, 0.6, 0];
+        const id = setInterval(() => {
+            scrollTo(0, center - offsets.shift() * innerHeight);
+            if (offsets.length) return;
+            clearInterval(id);
+            setTimeout(() => {
+                const box = fastScroll.video.getBoundingClientRect();
+                resolve({fullyVisible: box.top >= 0 && box.bottom <= innerHeight,
+                    ...fastScroll.snapshot()});
+            }, 480);
+        }, 60);
+    })""")
+    if not deferred["fullyVisible"] or deferred["sourceOpens"] or deferred["buffered"]:
+        raise AssertionError(f"Rapid scrolling attached a cold preview during the short stop: {deferred}")
+
+    evaluate("""(async () => {
+        await fastScroll.until(s => s.sourceOpens === 1 && !s.paused, 'Settled cold preview');
+        fastScroll.player.hidden = true;
+        following.player.hidden = false;
+    })()""")
+    paced = evaluate("new Promise(resolve => setTimeout(() => resolve(following.snapshot()), 470))")
+    if paced["sourceOpens"] or paced["buffered"]:
+        raise AssertionError(f"A consecutive cold preview attached without spacing: {paced}")
+    click(cdp, session, "#following [data-testid=playButton]")
+    played = evaluate("""following.until(s => s.sourceOpens === 1 && !s.paused && s.time > 0 &&
+        s.buffered >= 11.9 && s.clicks[0], 'Manual play during cold preview spacing')""")
+    if not evaluate("fastScroll.snapshot().sourceOpens === 1 && fastScroll.snapshot().buffered >= 11.9"):
+        raise AssertionError("Cold preview spacing reset the earlier source or buffer")
+    return {"rapidScrollSourceOpens": deferred["sourceOpens"],
+            "pacedSourceOpens": paced["sourceOpens"], "manualSourceOpens": played["sourceOpens"]}
+
+
 def verify(executable, media, fragmented, *, compact_trials=False):
     with headless(executable, compact_trials=compact_trials) as cdp:
         route = MediaRoute(cdp.wire, media)
@@ -357,7 +406,9 @@ def verify(executable, media, fragmented, *, compact_trials=False):
         deferred, mse_returned = verify_mse(cdp, session, data, precreated=False, previous_resumes=0)
         early_deferred, early_returned = verify_mse(cdp, session, data, precreated=True, previous_resumes=1)
         verify_smart(cdp, session, data)
+        cold_admission = verify_cold_admission(cdp, session, data)
         return {"browser": version, "mseSeek": mse_returned["time"], "mediaRequests": route.requests,
+                "coldAdmission": cold_admission,
                 "counts": counters, "initial": initial, "evicted": evicted,
                 "afterManualSeekAndScroll": returned, "mseBeforeClick": deferred,
                 "mseAfterManualSeekAndScroll": mse_returned, "precreatedMseBeforeClick": early_deferred,

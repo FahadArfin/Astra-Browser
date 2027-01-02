@@ -99,6 +99,8 @@ const video = makeVideo(player);
 video.loading = '';
 const dialog = new Element('div', {role: 'dialog'}, tweet);
 const viewer = makeVideo(dialog);
+const viewerPhoto = new Element('div', {'data-testid': 'tweetPhoto'}, dialog);
+const fullImage = new Element('img', {src: '/full.jpg'}, viewerPhoto);
 const document = {documentElement: root, hidden: true, addEventListener};
 let now = 0;
 class MediaSource { readyState = 'closed'; }
@@ -133,8 +135,13 @@ assert.equal(video.hasAttribute('autoplay'), false);
 assert.equal(video.getAttribute('loading'), 'lazy');
 assert.equal(video.getAttribute('src'), '/clip.mp4');
 assert.equal(viewer.paused, false);
+assert.equal(fullImage.getAttribute('src'), '/full.jpg');
+assert.equal(fullImage.hasAttribute('loading'), false);
+assert.equal(fullImage.hasAttribute('decoding'), false);
 assert.equal(images[0].hasAttribute('loading'), false);
+assert.equal(images[0].hasAttribute('decoding'), false);
 assert.equal(images[1].getAttribute('loading'), 'lazy');
+assert.equal(images[1].getAttribute('decoding'), 'async');
 
 const videoScopeChecks = video.closestChecks;
 const photoScopeChecks = images[1].closestChecks;
@@ -154,6 +161,7 @@ movedPhoto.isConnected = true;
 root.children.push(movedPhoto);
 added(movedPhoto);
 assert.equal(movedPhoto.hasAttribute('loading'), false, 'a reparented photo must restore its loading hint');
+assert.equal(movedPhoto.hasAttribute('decoding'), false, 'a reparented photo must restore its decoding hint');
 
 video.setAttribute('autoplay', '');
 video.setAttribute('preload', 'metadata');
@@ -219,17 +227,33 @@ assert.equal(appendedVideo.getAttribute('loading'), 'eager');
 detach(images.at(-1));
 flushChanges();
 assert.equal(images.at(-1).hasAttribute('loading'), false);
-const appendedImage = new Element('img', {}, appendedPhoto);
+assert.equal(images.at(-1).hasAttribute('decoding'), false);
+const authoredImage = {loading: 'eager', src: '/photo.jpg', srcset: '/photo.jpg 1x, /photo-large.jpg 2x',
+    width: '640', height: '360'};
+const appendedImage = new Element('img', authoredImage, appendedPhoto);
 added(appendedImage);
-assert.equal(appendedImage.getAttribute('loading'), 'lazy');
+assert.equal(appendedImage.getAttribute('decoding'), 'async');
+for (const [attribute, value] of Object.entries(authoredImage)) {
+    assert.equal(appendedImage.getAttribute(attribute), value);
+}
 detach(appended);
 flushChanges();
 assert.equal(appendedVideo.getAttribute('preload'), 'auto');
 assert.equal(appendedVideo.hasAttribute('autoplay'), true);
 assert.equal(appendedVideo.getAttribute('loading'), 'eager');
-assert.equal(appendedImage.hasAttribute('loading'), false);
+assert.equal(appendedImage.hasAttribute('decoding'), false);
+assert.equal(appendedImage.getAttribute('loading'), 'eager');
 appendedVideo.setAttribute('src', '/cached.mp4');
 assert.equal(changes.length, 0, 'site-retained detached videos must stop delivering attribute records');
+
+const authoredDecoding = new Element('img', {decoding: 'sync'}, photo);
+added(authoredDecoding);
+assert.equal(authoredDecoding.getAttribute('loading'), 'lazy');
+assert.equal(authoredDecoding.getAttribute('decoding'), 'sync');
+detach(authoredDecoding);
+flushChanges();
+assert.equal(authoredDecoding.hasAttribute('loading'), false);
+assert.equal(authoredDecoding.getAttribute('decoding'), 'sync');
 
 for (const [name, attributes] of [['article', {}], ['div', {role: 'article'}],
     ['div', {'data-testid': 'cellInnerDiv'}], ['div', {'data-testid': 'post'}], ['main', {}]]) {
@@ -412,6 +436,7 @@ assert.equal(video.getAttribute('preload'), 'metadata');
 assert.equal(video.hasAttribute('autoplay'), true);
 assert.equal(video.hasAttribute('loading'), false);
 assert.ok(images.every(image => !image.hasAttribute('loading')));
+assert.ok(images.every(image => !image.hasAttribute('decoding')));
 video.paused = false;
 dispatch('play', video);
 assert.equal(video.paused, false);

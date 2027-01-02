@@ -321,3 +321,13 @@ The largest change was 113.3 MiB at startup. All seven feed pages confirmed load
 The YouTube samples advanced by 85–86 frames with zero additional drops during each measurement interval. WebView2 reported AV1 and direct NV12 binding. In three runs the page had multiple players and only the playing group could be attributed. Twitch used H.264 through D3D11 with direct NV12 binding. The Twitch runs advanced by 104 and 103 frames and each added two dropped frames. Startup drops are excluded. The first normal Twitch visit had no top-level media and was excluded. The table uses the one successful retry.
 
 Each fresh profile loaded the same public JSConf talk or CritterVision channel, settled for six seconds and sampled for three seconds after the mute and play checks. The app requested no quality override. A brief run cannot rule out a preview, advertisement or subsequent quality change. These results provide no matched comparison with Edge or Chrome.
+
+## X timeline playback in 0.1.100
+
+Lightweight X asks for asynchronous decoding on timeline photos when the site leaves decoding unspecified. Smart Autoplay waits for rapid scrolling to settle before starting a new buffer and spaces consecutive cold starts by at least 850 ms. Manual play bypasses the delay. Existing buffered ranges stay available for seeking.
+
+A live X Home sample on the RX 9070 XT showed 175.34 MiB of private renderer RAM at the initial snapshot and 194.71 MiB later in the same instrumented run. The initial sample had 16 posts, two videos and 13.1 seconds buffered ahead of playback. The distant video had no buffered data. This run did not capture simultaneous user scrolling and playback. The separate headless fixture verified media behavior during scrolling. The 150 MiB target remains open.
+
+For a one-shot local profile, start a fresh Astra process with ASTRA_X_MEMORY_ONCE=1 and ASTRA_X_ALLOCATIONS_ONCE=1 and redirect stdout privately. Match the X renderer PID across reports. Trace values overlap and measure allocations differently from Windows private working set. The dump itself can affect subsequent readings. ASTRA_X_ACTIVE_TRIAL=1 limits additional sampling to the first 30 seconds and reports only qualifying foreground scroll and Smart Autoplay activity on unshared renderers.
+
+This sample used ASTRA_COMPACT_CACHE_TRIAL=1 and ASTRA_GPU_RASTER_TRIAL=1 with the compact memory policy. The latter asks the shared WebView2 environment for D3D11 and GPU rasterization for that launch. The runtime may already enable acceleration. Windows counters showed activity on the RX 9070 XT video engine for the shared GPU process. Those counters cannot isolate a single tab or prove that the trial reduced RAM.
