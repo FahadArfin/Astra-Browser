@@ -139,9 +139,7 @@ impl App {
         };
         let preference = self.state.settings.compact_javascript;
         let compact = match self.compact_requested {
-            _ if self.memory_saver => {
-                "Requested with V8 memory saver for this WebRust2 player session"
-            }
+            _ if self.memory_saver => "Requested with V8 memory saver for this session",
             _ if self.compact_once => "Requested by --compact-js for this launch",
             None if preference => "Will request on first site",
             None => "Off",

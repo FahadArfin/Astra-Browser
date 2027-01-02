@@ -357,18 +357,30 @@ fn native_reclaim_clear(live: &Live, id: u64) -> bool {
 }
 
 fn set_low(live: &mut Live, id: u64, low: bool) {
-    let low = low && native_reclaim_clear(live, id);
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_19;
+    use windows::{core::Interface, Win32::Foundation::E_NOINTERFACE};
+
+    let low = low && !live.normal_restore_pending && native_reclaim_clear(live, id);
     if !low {
         live.manual_low = false;
-    }
-    if live.low != low {
-        if media::low_memory(&live.view.core, low) {
-            live.low = low;
-        } else if low {
-            // A failed readback can follow a successful write. Undo uncertain
-            // hints and never present them as confirmed by the engine.
-            let _ = media::low_memory(&live.view.core, false);
+        if live.low || live.normal_restore_pending {
+            live.normal_restore_pending = !media::low_memory(&live.view.core, false);
+            if !live.normal_restore_pending {
+                live.low = false;
+            }
         }
+        return;
+    }
+    if live.low {
+        return;
+    }
+    if media::low_memory(&live.view.core, true) {
+        live.low = true;
+    } else if !matches!(live.view.core.cast::<ICoreWebView2_19>(), Err(error) if error.code() == E_NOINTERFACE)
+    {
+        // A failed readback can follow a successful write. Keep retrying a
+        // failed rollback without presenting the LOW hint as confirmed.
+        live.normal_restore_pending = !media::low_memory(&live.view.core, false);
     }
 }
 
@@ -661,6 +673,14 @@ impl App {
                 }
                 report(live, manual, "The page did not respond in time.");
             }
+            // A selected controller has already lost its hidden timestamp.
+            // Retry failed NORMAL restoration even after it becomes visible.
+            if live.normal_restore_pending || (live.low && live.hidden.is_none()) {
+                set_low(live, id, false);
+                if live.normal_restore_pending {
+                    continue;
+                }
+            }
             let Some(hidden) = live.hidden else { continue };
             if live.shown
                 || signing_in.contains(&id)
@@ -869,9 +889,15 @@ impl App {
             queue(Msg::Probe(id, token, None, manual));
             return;
         }
-        media::probe_sleep(&live.view.core, !self.profile.private, move |snapshot| {
-            queue(Msg::Probe(id, token, snapshot, manual))
-        });
+        let timeline = !pending.interactive()
+            && self.state.settings.lightweight_x
+            && !self.state.settings.compatibility_mode(&pending.url);
+        media::probe_sleep(
+            &live.view.core,
+            !self.profile.private,
+            timeline.then_some(pending.url.as_ref()),
+            move |snapshot| queue(Msg::Probe(id, token, snapshot, manual)),
+        );
     }
 
     pub(super) fn probed(
@@ -979,7 +1005,7 @@ impl App {
                 // Do not mix a low-memory hint with the suspension API.
                 // A failed reset leaves the page alive until re-evaluation.
                 set_low(live, id, false);
-                if live.low {
+                if live.low || live.normal_restore_pending {
                     report(live, pending.interactive(), "The engine could not restore the normal memory target. This tab stayed awake.");
                     return;
                 }

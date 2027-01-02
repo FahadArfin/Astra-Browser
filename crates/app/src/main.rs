@@ -442,6 +442,7 @@ struct Live {
     bounds: Option<[i32; 4]>,
     origin: String,
     low: bool,
+    normal_restore_pending: bool,
     manual_low: bool,
     probe: Option<sleep::Pending>,
     restore_scroll: bool,

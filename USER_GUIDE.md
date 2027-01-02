@@ -1,4 +1,4 @@
-# Astra Browser 0.1.82 user guide
+# Astra Browser 0.1.83 user guide
 
 Astra is a local Windows x64 browser built in Rust. Its frame, address field, tabs, start page, menus, preferences, import wizard and task manager use Win32. Microsoft Edge WebView2 Evergreen renders websites. A new empty window starts without a web renderer.
 
@@ -6,13 +6,13 @@ Astra is a local Windows x64 browser built in Rust. Its frame, address field, ta
 
 [Download the latest Windows release](https://github.com/FahadArfin/Astra-Browser/releases/latest) · [Privacy and security](SECURITY.md) · [Limitations](KNOWN_LIMITATIONS.md)
 
-This guide covers Astra 0.1.82. Check the version on the release page before following the WebRust2 setup steps.
+This guide covers Astra 0.1.83. Check the version on the release page before following the WebRust2 setup steps.
 
 ![Astra 0.1.23 on Windows with the Alpine night new tab page](https://raw.githubusercontent.com/FahadArfin/Astra-Browser/main/assets/new-tab.png)
 
 [How Astra uses RAM and VRAM, including YouTube and Twitch measurements](https://github.com/FahadArfin/Astra-Browser/blob/main/docs/RAM-AND-VIDEO.md)
 
-## Everyday browsing in 0.1.82
+## Everyday browsing in 0.1.83
 
 **Returning to a tab.** With tab previews enabled, Astra can show a labeled picture of an unloaded page for up to 1.5 seconds while the site reloads. Wait for the live page before interacting. The image has to match the tab and address. Private windows, sensitive pages and evicted entries use the ordinary reload path. Memory pressure can clear the cache.
 
@@ -54,7 +54,7 @@ Reuse the same configuration to start a fresh session with the same Astra build.
 
 **Experimental, for public test videos only.** WebRust2 MSE runs official YouTube and Twitch embeds in a separate player built with Servo and GStreamer. The standard launch uses the current Windows user token with process and image controls. Avoid private URLs, sign-ins and credentials. Your URL appears in process arguments.
 
-1. Locate the Astra 0.1.82 installation or extract its portable ZIP into a fresh writable folder on a local drive. This version requires WebRust2 MSE 0.1.8. If you upgraded an existing installation, close Astra and the Servo player, then move the old `WebRust2\mse` folder out of that installation for rollback. The MSE installer requires that target folder to be absent.
+1. Locate the Astra 0.1.83 installation or extract its portable ZIP into a fresh writable folder on a local drive. This version requires WebRust2 MSE 0.1.8. If you upgraded an existing installation, close Astra and the Servo player, then move the old `WebRust2\mse` folder out of that installation for rollback. The MSE installer requires that target folder to be absent.
 2. Verify the MSE ZIP before extracting it. Use the installer from x64 PowerShell 7.3 or later. Pass `-AstraDirectory` with the folder containing astra.exe. The installer checks the required GStreamer packages and puts the private runtime under `WebRust2\mse`. [MSE 0.1.8 download and checksum](https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.8) · [Verification and setup](https://github.com/FahadArfin/WebRust2/blob/mse-v0.1.8/mse/package/INSTALL.md)
 3. From the folder containing astra.exe, run one of these commands.
 
@@ -137,7 +137,7 @@ Press **Ctrl+Shift+K** again to return to the full site. Use this if the provide
 
 ## Lightweight X timeline
 
-Under **Settings → System and performance → Memory management**, enable **Lightweight X timeline**, save and reload X. The feed requests smaller images and limits automatic video playback. Use Compatibility mode for a site to opt out.
+Under **Settings → System and performance → Memory management**, enable **Lightweight X timeline**, save and reload X. The feed requests smaller photos, posters and avatars. Click muted feed videos to play them. An untouched, empty inline composer no longer prevents a quiet background timeline from requesting a lower WebView2 memory target. This exception never authorizes suspension or unloading. Use Compatibility mode for a site to opt out.
 
 ## Native player
 
@@ -163,6 +163,8 @@ To launch from PowerShell, replace `VIDEO_ID` with the ID of a public YouTube vi
 ```
 
 ## Compact JavaScript
+
+With **Lean streaming** and **Compact JavaScript** both enabled, Astra requests V8 memory saver for all sites at engine startup. Restart after changing either setting. This experiment can increase CPU use or stutter and may be ignored by the runtime. Turn off Lean streaming to keep only compact JavaScript.
 
 Choose **Tools → Compact JavaScript (experimental)** before loading the first site. If a site is already open, close all windows for that profile and reopen Astra. The checkmark shows your saved choice. **Ctrl+Shift+G** shows what Astra requested for the current session. Turn the option off the same way.
 
@@ -257,7 +259,7 @@ Use Windows 11 x64 with the [WebView2 Evergreen Runtime](https://developer.micro
 
 - Run **astra.exe** to use regular storage in `%LOCALAPPDATA%\Astra`. A first-run dialog offers import or a fresh start.
 - For portable use, extract the entire ZIP to a writable directory and open **Launch Astra Portable.cmd**. This launcher keeps the data root in the adjacent `profile` folder. Opening the EXE directly uses regular local storage. Keep portable profiles private. Website sessions protected by Windows may not transfer between computers.
-- For a per-user installation, run **Astra-Browser-0.1.82-win-x64-Setup.exe**. Remove Astra from Windows **Settings → Apps → Installed apps**. The uninstaller leaves browsing data intact. Setup does not change the default browser.
+- For a per-user installation, run **Astra-Browser-0.1.83-win-x64-Setup.exe**. Remove Astra from Windows **Settings → Apps → Installed apps**. The uninstaller leaves browsing data intact. Setup does not change the default browser.
 
 For an isolated trial from a PowerShell prompt in the extracted folder, run
 

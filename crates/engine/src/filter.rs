@@ -506,18 +506,43 @@ unsafe fn skip_artwork(view: Option<&ICoreWebView2>, uri: &[u16]) -> bool {
     status.is_ok() && document_url(source).is_some_and(|page| player_artwork(&page, &image))
 }
 
-fn small_x_image_url(uri: &str) -> Option<String> {
-    let rest = uri.strip_prefix("https://pbs.twimg.com/media/")?;
-    let (id, query) = rest.split_once('?')?;
-    if id.is_empty()
-        || !id
+fn x_image_key(key: &str) -> bool {
+    !key.is_empty()
+        && key
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-    {
+}
+
+fn x_numbered_image(path: &str) -> Option<(&str, &str)> {
+    let (id, image) = path.split_once('/')?;
+    (!id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit())).then_some((id, image))
+}
+
+fn small_x_image_url(uri: &str) -> Option<String> {
+    const CDN: &str = "https://pbs.twimg.com/";
+    let (family, image) = uri.strip_prefix(CDN)?.split_once('/')?;
+    if family == "profile_images" {
+        let (id, file) = x_numbered_image(image)?;
+        let (stem, format) = file.rsplit_once('.')?;
+        let key = stem.strip_suffix("_400x400")?;
+        // Keep enough resolution for the avatar on profile timelines as well.
+        return (x_image_key(key) && matches!(format, "jpg" | "jpeg" | "png" | "webp"))
+            .then(|| format!("{CDN}profile_images/{id}/{key}_200x200.{format}"));
+    }
+
+    let (path, query) = image.split_once('?')?;
+    let key = match family {
+        "media" | "tweet_video_thumb" => path,
+        "card_img" => x_numbered_image(path)?.1,
+        "amplify_video_thumb" => x_numbered_image(path)?.1.strip_prefix("img/")?,
+        "ext_tw_video_thumb" => x_numbered_image(path)?.1.strip_prefix("pu/img/")?,
+        _ => return None,
+    };
+    if !x_image_key(key) {
         return None;
     }
-    // Change only X's standard two-parameter still image URLs. Preserve the
-    // format, spelling and parameter order, and keep explicit original sizes.
+    // Resize named still-image renditions of photos, posters and link cards.
+    // Keep original sizes and URLs with additional or unknown parameters.
     let (first, second) = query.split_once('&')?;
     let format_first = first.starts_with("format=");
     let (format, name) = if format_first {
@@ -546,8 +571,9 @@ fn x_image_from_timeline(page: &Url, referer: &Url, settings: &Settings) -> bool
     settings.lightweight_x
         && crate::lightweight_x::is_timeline(page)
         && &referer[..Position::BeforePath] == origin
+        && referer.fragment().is_none()
         && ((referer.path() == "/" && referer.query().is_none())
-            || crate::lightweight_x::is_timeline(referer))
+            || (referer.path() == page.path() && referer.query() == page.query()))
         && !settings.compatibility_sites.contains(origin)
 }
 
@@ -606,7 +632,7 @@ impl Filter {
     fn set_x_images(&self, enabled: bool) -> Result<()> {
         self.set_filter(
             enabled && self.modern.is_some(),
-            w!("https://pbs.twimg.com/media/*"),
+            w!("https://pbs.twimg.com/*"),
             COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE,
             COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_DOCUMENT,
             &self.x_images,
@@ -1004,6 +1030,72 @@ mod tests {
     }
 
     #[test]
+    fn reduces_x_video_posters_and_link_cards() {
+        for path in [
+            "ext_tw_video_thumb/1932460416505282560/pu/img/AbCdefGhIjKlMnOp",
+            "amplify_video_thumb/1932460416505282560/img/AbCdefGhIjKlMnOp",
+            "tweet_video_thumb/Ab_-01DefGhIjKl",
+            "card_img/1932460416505282560/AbCdeF_1",
+        ] {
+            let base = format!("https://pbs.twimg.com/{path}");
+            assert_eq!(
+                small_x_image_url(&format!("{base}?format=jpg&name=large")),
+                Some(format!("{base}?format=jpg&name=small"))
+            );
+            assert_eq!(
+                small_x_image_url(&format!("{base}?name=900x900&format=webp")),
+                Some(format!("{base}?name=small&format=webp"))
+            );
+            for suffix in [
+                "",
+                ".jpg",
+                "?format=jpg&name=orig",
+                "?format=jpg&name=4096x4096",
+                "?format=jpg&name=large&token=123",
+            ] {
+                assert_eq!(small_x_image_url(&format!("{base}{suffix}")), None);
+            }
+        }
+        for path in [
+            "card_img/AbCdef/AbCdeF_1",
+            "card_img/1932460416505282560/AbCdeF_1/extra",
+            "amplify_video_thumb/1932460416505282560/pu/img/AbCdefGhIjKlMnOp",
+            "ext_tw_video_thumb/1932460416505282560/pr/img/AbCdefGhIjKlMnOp",
+            "tweet_video_thumb/Ab_-01DefGhIjKl%2Fextra",
+        ] {
+            let url = format!("https://pbs.twimg.com/{path}?format=jpg&name=large");
+            assert_eq!(small_x_image_url(&url), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn reduces_only_explicit_large_x_avatars() {
+        let base = "https://pbs.twimg.com/profile_images/1932460416505282560/Ab_Cde-1";
+        for format in ["jpg", "jpeg", "png", "webp"] {
+            assert_eq!(
+                small_x_image_url(&format!("{base}_400x400.{format}")),
+                Some(format!("{base}_200x200.{format}"))
+            );
+        }
+        for suffix in [
+            ".jpg",
+            "_normal.jpg",
+            "_bigger.jpg",
+            "_200x200.jpg",
+            "_400x400.gif",
+            "_400x400.jpg?token=123",
+            "_400x400.jpg#original",
+            "_400x400.jpg/extra",
+        ] {
+            assert_eq!(small_x_image_url(&format!("{base}{suffix}")), None);
+        }
+        assert_eq!(
+            small_x_image_url("https://pbs.twimg.com/profile_banners/1/123/1500x500"),
+            None
+        );
+    }
+
+    #[test]
     fn x_image_sizing_respects_image_viewers_and_compatibility() {
         let url = |raw| Url::parse(raw).unwrap();
         let page = url("https://x.com/home");
@@ -1015,6 +1107,21 @@ mod tests {
         };
         assert!(x_image_from_timeline(&page, &origin, &settings));
         assert!(x_image_from_timeline(&page, &page, &settings));
+        let search = url("https://x.com/search?q=video");
+        assert!(x_image_from_timeline(&search, &search, &settings));
+        for route in [
+            "https://x.com/explore",
+            "https://x.com/home#photo",
+            "https://x.com/i/redirect",
+            "https://x.com/?q=timeline",
+        ] {
+            assert!(!x_image_from_timeline(&page, &url(route), &settings));
+        }
+        assert!(!x_image_from_timeline(
+            &search,
+            &url("https://x.com/search?q=photo"),
+            &settings
+        ));
         assert!(!x_image_from_timeline(&viewer, &origin, &settings));
         assert!(!x_image_from_timeline(&page, &viewer, &settings));
         assert!(!x_image_from_timeline(

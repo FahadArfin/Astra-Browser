@@ -715,6 +715,9 @@ impl App {
             self.initializing = true;
             let compact = self.compact_once || self.state.settings.compact_javascript;
             self.compact_requested = Some(compact);
+            // V8 startup options apply to the whole environment, never a single URL.
+            self.memory_saver |=
+                self.state.settings.compact_javascript && self.state.settings.lean_streaming;
             if let Err(e) = engine::initialize(
                 &self.profile.dir.join("WebView2"),
                 self.extensions,
@@ -1313,6 +1316,7 @@ impl App {
                         bounds: None,
                         origin,
                         low: false,
+                        normal_restore_pending: false,
                         manual_low: false,
                         probe: None,
                         restore_scroll,

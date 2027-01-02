@@ -206,7 +206,7 @@ pub enum Command {
 // Complex pages may have invisible state, so at most request a memory hint.
 // The probe is read-only. No form contents are returned to the host.
 const SLEEP_PROBE: &str = r#"
-sampleScroll => {
+(sampleScroll, lightweightX = false) => {
     if (document.visibilityState !== 'hidden' || document.readyState !== 'complete'
         || document.designMode !== 'off' || !document.body || document.hasFocus()
         || window.onbeforeunload || window.__rustBrowserUnedited !== true
@@ -309,7 +309,7 @@ sampleScroll => {
     }
     const roots = [document];
     let remaining = 65536, elements = 0;
-    let canSleep = !frames && !exitHandler && window.__rustBrowserSleepClear === true;
+    let canSleep = !lightweightX && !frames && !exitHandler && window.__rustBrowserSleepClear === true;
     let replay = null;
     while (roots.length) {
         const root = roots.pop();
@@ -329,7 +329,13 @@ sampleScroll => {
                 roots.push(replay);
                 continue;
             }
-            if (typeof name !== 'string' || el.matches(blockers)) return null;
+            // On an opted-in X timeline the empty inline composer may coexist
+            // with a LOW target. Never authorize suspension or discard here.
+            const emptyComposer = lightweightX && name === 'div' && el.isContentEditable
+                && el.getAttribute('role') === 'textbox' && el.getAttribute('data-testid') === 'tweetTextarea_0'
+                && root.activeElement !== el && !el.shadowRoot && !el.hasAttribute('shadowrootmode')
+                && el.textContent === '' && !el.querySelector('img,video,audio,[data-contents="false"]');
+            if (typeof name !== 'string' || (el.matches(blockers) && !emptyComposer)) return null;
             if (youtubeChat) {
                 // A live composer can outlast the player and its live flags.
                 if (name === 'yt-live-chat-message-input-renderer') return null;
@@ -371,7 +377,7 @@ sampleScroll => {
                 canSleep = false;
                 if (!(el instanceof HTMLTextAreaElement) || root.activeElement === el
                     || el.value.length || el.defaultValue.length) return null;
-            } else if (hasRole
+            } else if (hasRole && !emptyComposer
                 && el.matches('[role~="textbox" i],[role~="searchbox" i],[role~="combobox" i]')) {
                 // Collapsed filter menus often wrap a separate input. The
                 // input and any shadow descendants still need their own scan.
@@ -1252,7 +1258,7 @@ fn tab_muted(core: &ICoreWebView2) -> Option<bool> {
 fn execute_probe(
     core: &ICoreWebView2,
     run: impl FnOnce(&ICoreWebView2ExecuteScriptCompletedHandler) -> windows::core::Result<()>,
-    read: fn(&str, &ICoreWebView2) -> Option<Snapshot>,
+    read: impl Fn(&str, &ICoreWebView2) -> Option<Snapshot> + 'static,
     callback: impl FnOnce(Option<Snapshot>) + 'static,
 ) {
     let done = once(callback);
@@ -1316,11 +1322,19 @@ fn sleep_snapshot(json: &str, audio: impl FnOnce() -> Option<bool>) -> Option<Sn
 pub fn probe_sleep(
     core: &ICoreWebView2,
     capture_scroll: bool,
+    lightweight_url: Option<&str>,
     callback: impl FnOnce(Option<Snapshot>) + 'static,
 ) {
+    static X_HINT: OnceLock<HSTRING> = OnceLock::new();
     static WITH_SCROLL: OnceLock<HSTRING> = OnceLock::new();
     static WITHOUT_SCROLL: OnceLock<HSTRING> = OnceLock::new();
-    let script = if capture_scroll {
+    let timeline = lightweight_url
+        .and_then(model::navigation::web_url)
+        .as_ref()
+        .is_some_and(crate::lightweight_x::is_timeline);
+    let script = if timeline {
+        X_HINT.get_or_init(|| HSTRING::from(format!("({SLEEP_PROBE})(() => null, true)")))
+    } else if capture_scroll {
         WITH_SCROLL.get_or_init(|| HSTRING::from(format!("({SLEEP_PROBE})({SCROLL_SAMPLE})")))
     } else {
         WITHOUT_SCROLL.get_or_init(|| HSTRING::from(format!("({SLEEP_PROBE})(() => null)")))
@@ -1328,7 +1342,9 @@ pub fn probe_sleep(
     execute_probe(
         core,
         |handler| unsafe { core.ExecuteScript(script, handler) },
-        |json, view| sleep_snapshot(json, || playing_audio(view)),
+        move |json, view| {
+            sleep_snapshot(json, || playing_audio(view)).filter(|s| !timeline || !s.safe_to_sleep)
+        },
         callback,
     );
 }
@@ -1866,7 +1882,7 @@ mod tests {
                 static HAVE_NOTHING = 0;
             }
             class HTMLVideoElement extends HTMLMediaElement {}
-            const probe = (document, window, navigator, sample = ($SAMPLE)) => ($PROBE)(sample);
+            const probe = (document, window, navigator, sample = ($SAMPLE), x = false) => ($PROBE)(sample, x);
             class MutationObserver {
                 observe() {}
                 disconnect() {}
@@ -1888,6 +1904,19 @@ mod tests {
                 assert.deepEqual(probe(doc, win, nav), expected);
             };
             const hint = { target_only: true };
+            const xComposer = new Element('div', {isContentEditable:true, role:'textbox',
+                'data-testid':'tweetTextarea_0', textContent:'', selectors:['[contenteditable]'], querySelector:()=>null});
+            const timeline = () => probe(doc, win, nav, () => null, true);
+            check([xComposer],null);
+            assert.deepEqual(timeline(),hint);
+            xComposer.textContent='draft';
+            assert.equal(timeline(),null);
+            xComposer.textContent='';
+            doc.activeElement=xComposer;
+            assert.equal(timeline(),null);
+            delete doc.activeElement;
+            doc.nodes=[xComposer,new Element('iframe')];
+            assert.equal(timeline(),null);
             const div = new Element('div');
             const search = new HTMLInputElement('input', { type: 'search', value: '', defaultValue: '' });
             const video = new HTMLMediaElement('video', { paused: true, srcObject: null, duration: 60 });

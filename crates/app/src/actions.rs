@@ -337,6 +337,7 @@ impl App {
             || previous.mode != next.mode
             || previous.memory_mb != next.memory_mb
             || previous.lean_streaming != next.lean_streaming
+            || previous.lightweight_x != next.lightweight_x
             || previous.release_sleepers != next.release_sleepers
             || previous.compatibility_sites != next.compatibility_sites;
         if self.state.settings.auto_native_player != next.auto_native_player {
@@ -1202,7 +1203,7 @@ impl App {
                     "This takes effect when you open the first site."
                 };
                 let question = if enable {
-                    "Ask JavaScript to use less memory on every site in this profile? This experimental WebView2 setting may increase CPU use or slow down pages. A runtime update may ignore it."
+                    "Ask JavaScript to use less memory on every site in this profile? This experimental WebView2 setting may increase CPU use or slow down pages. With Lean streaming enabled, Astra also requests V8 memory saver. A runtime update may ignore it."
                 } else {
                     "Return to the default JavaScript memory policy for this profile?"
                 };
@@ -1216,7 +1217,7 @@ impl App {
             LeanStreaming => {
                 let s = &mut self.state.settings;
                 if !s.lean_streaming && !dialog::confirm(hwnd,"Lean streaming",
-                    "Skip YouTube recommendation images and Twitch preview artwork on player pages? Some images will be blank. This also defers loading extra startup tabs and asks quiet background pages to use less RAM sooner.\n\nStream quality is unchanged. Reload an open page to see the full effect.") {
+                    "Skip YouTube recommendation images and Twitch preview artwork on player pages? Some images will be blank. This also defers loading extra startup tabs and asks quiet background pages to use less RAM sooner.\n\nStream quality is unchanged. With Compact JavaScript, this also requests V8 memory saver for all sites after restart. Reload an open page to see the artwork change.") {
                     return Ok(());
                 }
                 s.lean_streaming = !s.lean_streaming;
