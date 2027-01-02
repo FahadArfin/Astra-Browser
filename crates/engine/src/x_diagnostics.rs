@@ -100,6 +100,7 @@ const PAGE_STATS: &str = r#"(() => {
         played, withMediaKeys, withRemotePlayback,
         blob, direct, other, offscreen,
         lightweightXActive,
+        smartAutoplay: lightweightXActive && !!lightweightX.smart,
         released: lightweightXActive ? counter(lightweightX.released) : 0,
         deferred: lightweightXActive ? counter(lightweightX.deferred) : 0,
         held: lightweightXActive ? counter(lightweightX.held) : 0,
@@ -158,6 +159,7 @@ struct Page {
     height: u32,
     media_limited: bool,
     lightweight_x_active: bool,
+    smart_autoplay: bool,
     released: u32,
     deferred: u32,
     held: u32,
@@ -332,6 +334,10 @@ impl Snapshot {
             ));
             if page.lightweight_x_active {
                 rows.push(format!(
+                    "Smart Autoplay    {}",
+                    if page.smart_autoplay { "on" } else { "off" }
+                ));
+                rows.push(format!(
                     "Video source actions (Lightweight X)    {} buffers released · {} preload hints · {} blob videos currently held · {} blob videos restored in total",
                     page.released, page.deferred, page.held, page.resumed,
                 ));
@@ -404,7 +410,7 @@ mod tests {
                     "posts":5,"videos":2,"images":7,"paused":2,"noPreload":1,
                     "withFrames":1,"played":1,"withMediaKeys":1,"withRemotePlayback":0,
                     "bufferedSeconds":5.125,"width":640,"height":360,"mediaLimited":true,
-                    "lightweightXActive":true,"released":4,"deferred":8,"held":1,"resumed":6,"assignments":9,"holds":7,
+                    "lightweightXActive":true,"smartAutoplay":true,"released":4,"deferred":8,"held":1,"resumed":6,"assignments":9,"holds":7,
                     "blob":{"count":1,"buffered":1,"seconds":3},
                     "direct":{"count":1,"buffered":1,"seconds":2.125},
                     "other":{"count":0,"buffered":0,"seconds":0},
@@ -417,6 +423,7 @@ mod tests {
         assert!(text.contains("1.0 MiB used · 2.0 MiB allocated"));
         assert!(text.contains("Renderer DOM    unavailable"));
         assert!(text.contains("5 X post elements · 2 videos · 7 images"));
+        assert!(text.contains("Smart Autoplay    on"));
         assert!(text.contains("Lightweight X active    1"));
         assert!(text.contains(
             "Video source actions (Lightweight X)    4 buffers released · 8 preload hints · 1 blob videos currently held · 6 blob videos restored in total"

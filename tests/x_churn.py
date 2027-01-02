@@ -2,16 +2,19 @@
 
 Run from a development checkout with `websockets>=15,<17` installed:
     python tests/x_churn.py --baseline 06e62a1
+On Windows, each snapshot includes the private working set of the document's
+renderer, identified by a trace marker. Live snapshots precede any forced GC.
 """
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import json
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import time
 
@@ -20,6 +23,10 @@ from websockets.sync.client import connect
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "benchmarks"))
+from counters import WindowsMetrics  # noqa: E402
+
+
 SCRIPT = "crates/engine/src/lightweight_x.js"
 ROWS = 48
 
@@ -167,7 +174,7 @@ def endpoint(profile, process):
     while process.poll() is None and time.monotonic() < deadline:
         try:
             lines = port_file.read_text(encoding="ascii").splitlines()
-        except FileNotFoundError:
+        except (FileNotFoundError, PermissionError):
             lines = []
         if len(lines) == 2 and lines[0].isdigit() and re.fullmatch(r"/devtools/browser/[a-f0-9-]+", lines[1]):
             return f"ws://127.0.0.1:{lines[0]}{lines[1]}"
@@ -175,9 +182,21 @@ def endpoint(profile, process):
     raise RuntimeError("The disposable headless browser did not open a DevTools endpoint.")
 
 
+class BrowserDirectory(TemporaryDirectory):
+    def cleanup(self):
+        # Windows can briefly retain a lock after the main Edge process exits.
+        for attempt in range(11):
+            try:
+                return super().cleanup()
+            except PermissionError as error:
+                if getattr(error, "winerror", None) != 32 or attempt == 10:
+                    raise
+                time.sleep(0.1)
+
+
 @contextmanager
 def headless(executable, *, js_flags=None):
-    with TemporaryDirectory(prefix="astra-x-churn-") as directory:
+    with BrowserDirectory(prefix="astra-x-churn-") as directory:
         profile = Path(directory) / "profile"
         command = [
             executable, "--headless=new", "--remote-debugging-port=0",
@@ -207,47 +226,102 @@ def headless(executable, *, js_flags=None):
                     process.wait(timeout=4)
 
 
-def snapshot(cdp, session):
-    for _ in range(3):
-        cdp.evaluate(session, "xChurn.nextTask()")
-        cdp.call("HeapProfiler.collectGarbage", session=session)
+def document_renderer(cdp, session, marker):
+    """Map a page session to the renderer PID that emitted its trace marker."""
+    cdp.call("Tracing.start", {"categories": "blink.user_timing", "transferMode": "ReportEvents"})
+    encoded_marker = json.dumps(marker)
+    cdp.evaluate(session, f"performance.mark({encoded_marker}); performance.clearMarks({encoded_marker}); null")
+    # Trace events can arrive before the Tracing.end reply. Read both together.
+    cdp.sequence += 1
+    cdp.wire.send(json.dumps({"id": cdp.sequence, "method": "Tracing.end"}))
+    deadline = time.monotonic() + 8
+    pids = set()
+    acknowledged = False
+    complete = False
+    while not (acknowledged and complete):
+        try:
+            event = json.loads(cdp.wire.recv(timeout=max(0, deadline - time.monotonic())))
+        except TimeoutError as error:
+            raise RuntimeError("Timed out identifying the document renderer through CDP") from error
+        if event.get("id") == cdp.sequence:
+            if "error" in event:
+                raise RuntimeError(f"Could not finish the CDP trace: {event['error']}")
+            acknowledged = True
+        elif event.get("method") == "Tracing.dataCollected":
+            pids.update(item["pid"] for item in event["params"]["value"] if item["name"] == marker)
+        elif event.get("method") == "Tracing.tracingComplete":
+            if event["params"].get("dataLossOccurred"):
+                raise RuntimeError("The document renderer CDP trace lost data")
+            complete = True
+    if len(pids) != 1:
+        raise RuntimeError("Could not identify the document renderer through CDP tracing")
+    return pids.pop()
+
+
+def snapshot(cdp, session, metrics, renderer_pid):
     heap = cdp.call("Runtime.getHeapUsage", session=session)
+    dom = cdp.call("Memory.getDOMCounters", session=session)
+    private_working_set = None
+    if metrics is not None:
+        private_working_set = metrics._process_memory(renderer_pid, None)[0]
+        if not private_working_set:
+            raise RuntimeError(f"Could not read private working set for document renderer {renderer_pid}")
     return {
         "jsHeapBytes": int(heap["usedSize"]),
         "embedderHeapBytes": int(heap["embedderHeapUsedSize"]),
-        "dom": cdp.call("Memory.getDOMCounters", session=session),
+        "dom": dom,
+        "rendererPrivateWorkingSetBytes": private_working_set,
     }
 
 
 def measure(executable, script, turns):
-    with headless(executable) as cdp:
+    counter_context = WindowsMetrics() if os.name == "nt" else nullcontext()
+    with counter_context as metrics, headless(executable) as cdp:
         version = cdp.call("Browser.getVersion")["product"]
         targets = cdp.call("Target.getTargets")["targetInfos"]
         page = next(target for target in targets if target["url"] == "about:blank" and target["type"] == "page")
         session = cdp.call("Target.attachToTarget", {"targetId": page["targetId"], "flatten": True})["sessionId"]
+
         def evaluate(expression):
             return cdp.evaluate(session, expression)
 
         evaluate(FIXTURE)
         if script:
-            evaluate(script)
+            evaluate(f"(() => {{ const astraSmartAutoplay = true; {script}\n}})()")
+        smart_autoplay = evaluate("document[Symbol.for('astra.lightweightX')]?.smart ?? null")
+        renderer_pid = document_renderer(cdp, session, "astra-x-churn")
+        processes = cdp.call("SystemInfo.getProcessInfo")["processInfo"]
+        if not any(process["type"] == "renderer" and process["id"] == renderer_pid for process in processes):
+            raise RuntimeError(f"The traced PID {renderer_pid} is missing from the CDP renderer roster")
+
         evaluate(f"xChurn.churn(12, {ROWS}, false)")
-        live_start = snapshot(cdp, session)
+        live_start = snapshot(cdp, session, metrics, renderer_pid)
         churn_ms = evaluate(f"xChurn.churn({turns}, {ROWS}, true)")
-        live_end = snapshot(cdp, session)
+        live_end = snapshot(cdp, session, metrics, renderer_pid)
         coverage = evaluate("xChurn.coverage()")
         evaluate("xChurn.drain()")
-        emptied = snapshot(cdp, session)
+        drained_before_gc = snapshot(cdp, session, metrics, renderer_pid)
+        for _ in range(3):
+            evaluate("xChurn.nextTask()")
+            cdp.call("HeapProfiler.collectGarbage", session=session)
+        drained_after_gc = snapshot(cdp, session, metrics, renderer_pid)
         retained = evaluate("xChurn.retention()")
         detached_trees = cdp.call("DOM.getDetachedDomNodes", session=session)["detachedNodes"]
         burst = evaluate("xChurn.denseBurst()")
+        growth = None
+        if metrics is not None:
+            growth = live_end["rendererPrivateWorkingSetBytes"] - live_start["rendererPrivateWorkingSetBytes"]
         return {
-            "browser": version, "churnMs": churn_ms, "liveStart": live_start,
+            "browser": version, "documentRendererPid": renderer_pid,
+            "smartAutoplayRequested": script is not None, "smartAutoplayActive": smart_autoplay,
+            "churnMs": churn_ms, "liveStart": live_start,
             "liveEnd": live_end, "liveGrowth": {
                 "jsHeapBytes": live_end["jsHeapBytes"] - live_start["jsHeapBytes"],
                 "domNodes": live_end["dom"]["nodes"] - live_start["dom"]["nodes"],
+                "rendererPrivateWorkingSetBytes": growth,
             },
-            "liveCoverage": coverage, "drained": emptied, "detachedProbe": retained,
+            "liveCoverage": coverage, "drainedBeforeForcedGc": drained_before_gc,
+            "drainedAfterForcedGc": drained_after_gc, "detachedProbe": retained,
             "detachedDomTrees": len(detached_trees), "denseBurstCoverage": burst,
         }
 

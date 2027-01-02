@@ -731,6 +731,7 @@ impl View {
         let policy = self.preferences.profile.clone();
         let x_source_policy = policy.clone();
         let x_content_policy = policy.clone();
+        let x_complete_policy = policy.clone();
         let pending = self.navigation.clone();
         let started = pending.clone();
         let source_navigation = pending.clone();
@@ -866,7 +867,7 @@ impl View {
                 &mut token,
             );
             self.core.add_NavigationCompleted(
-                &NavigationCompletedEventHandler::create(Box::new(move |_, args| {
+                &NavigationCompletedEventHandler::create(Box::new(move |sender, args| {
                     let args = args.ok_or(E_POINTER)?;
                     let mut nav = 0;
                     args.NavigationId(&mut nav)?;
@@ -901,6 +902,21 @@ impl View {
                     }
                     send(Event::Complete(id, success.as_bool()));
                     if success.as_bool() {
+                        // An early ContentLoading script may race a restored page.
+                        // Reconcile the committed route without resetting existing players.
+                        let settings = x_complete_policy.current.borrow().clone();
+                        if let Some(core) = sender.filter(|_| settings.lightweight_x) {
+                            if let Ok(source) =
+                                read_page_text(|out| core.Source(out), String::from_utf16_lossy)
+                            {
+                                if model::navigation::web_url(&source)
+                                    .as_ref()
+                                    .is_some_and(is_x_timeline)
+                                {
+                                    pending.lightweight_x.sync_source(&core, &source, &settings);
+                                }
+                            }
+                        }
                         if let Some(icons) = completed_icon.upgrade() {
                             icons.refresh_if_missing();
                         }

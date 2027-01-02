@@ -29,6 +29,30 @@ pub(crate) struct MainRenderer {
     pub other_tabs: Option<usize>,
 }
 
+impl MainRenderer {
+    pub(crate) fn memory_report(&self) -> String {
+        let shared = self
+            .other_tabs
+            .map_or_else(|| "unknown".into(), |n| n.to_string());
+        let ram = Process::open(self.pid)
+            .and_then(|process| process.counters())
+            .filter(|sample| sample.PrivateWorkingSetSize != usize::MAX)
+            .map_or_else(
+                || "private RAM unavailable".into(),
+                |sample| {
+                    format!(
+                        "{:.2} MiB private RAM",
+                        sample.PrivateWorkingSetSize as f64 / 1048576.0
+                    )
+                },
+            );
+        format!(
+            "X main renderer    PID {} · {ram} · other tabs sharing process {shared}",
+            self.pid
+        )
+    }
+}
+
 /// One-shot attribution for a specific main frame. Read only process and
 /// frame identifiers, counting other roots that use the renderer.
 pub(crate) fn sample_main_renderer(

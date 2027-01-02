@@ -306,11 +306,39 @@ detach(unmounted.v);
 flushChanges();
 assert.equal(unmounted.v.hasAttribute('src'), false);
 urls.revokeObjectURL(unmounted.src);
+
+const previewDistance = distance;
+stats.setSmart(true);
+const smartObserver = distance;
+const detachedPlayers = [];
+for (let index = 0; index < 193; index++) {
+    const entry = streamPlayer();
+    assert.equal(entry.v.hasAttribute('src'), false, 'detached players must free tracking slots');
+    assert.ok(smartObserver.nodes.has(entry.v));
+    detachedPlayers.push({...entry, parent: entry.v.parent});
+    detach(entry.v);
+    flushChanges();
+    assert.ok(!smartObserver.nodes.has(entry.v));
+}
+const {v: returning, parent: previousParent} = detachedPlayers[0];
+returning.parent = previousParent;
+previousParent.children.push(returning);
+returning.isConnected = true;
+added(returning);
+assert.ok(smartObserver.nodes.has(returning));
+assert.equal(returning.hasAttribute('src'), false);
+assert.equal(stats.held, 1);
+detach(returning);
+flushChanges();
+stats.setSmart(false);
+distance = previewDistance;
+
 const remaining = streamPlayer();
 assert.equal(stats.held, 1);
 distance.move(preview(), false);
 dispatch('pagehide', document);
 assert.equal(remaining.v.getAttribute('src'), remaining.src);
+assert.equal(returning.getAttribute('src'), detachedPlayers[0].src);
 assert.equal(urls.createObjectURL, createObjectURL);
 assert.equal(urls.revokeObjectURL, revokeObjectURL);
 assert.equal(timers.size, 0);

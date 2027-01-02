@@ -40,6 +40,7 @@
     "header,form,nav,footer{display:flex;align-items:center;gap:16px;flex-wrap:wrap}header{margin-bottom:22px}strong{font-size:22px;color:var(--accent)}",
     "form{flex:1;min-width:min(280px,100%);gap:6px}input,button{font:inherit;border-radius:24px;border:1px solid #8886;padding:9px 16px;background:var(--paper);color:inherit}input{flex:1;min-width:0}button{cursor:pointer}button:hover{border-color:var(--accent)}",
     "nav{font-size:14px;margin:12px 0;color:var(--accent)}nav a{max-width:160px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}",
+    "#astra-sections{gap:4px;border-bottom:1px solid #8885;flex-wrap:nowrap;overflow-x:auto;color:inherit;font-size:15px}#astra-sections>*{padding:10px 15px;white-space:nowrap;flex-shrink:0;border-bottom:3px solid transparent;max-width:none}#astra-sections [aria-current]{color:var(--accent);border-color:currentColor;font-weight:650}#astra-sections a:hover{color:var(--accent);text-decoration:none;border-color:currentColor}#astra-login{padding:8px 17px;background:var(--accent);color:var(--paper);border-radius:24px;font-weight:600}#astra-recent:empty{display:none}",
     "ul{list-style:none;padding:0;display:grid;grid-template-columns:repeat(auto-fill,minmax(min(218px,100%),1fr));gap:16px}",
     "li{background:var(--paper);border-radius:16px;padding:14px;display:flex;flex-direction:column;gap:10px}li>a:first-child{flex:1;font-weight:600}img{width:100%;height:158px;object-fit:contain;background:white;border-radius:10px;display:block;margin-bottom:12px}",
     "b{color:var(--accent);font-size:18px}li a:last-child{font-size:13px;opacity:.86}footer{justify-content:center;padding:18px}"
@@ -51,7 +52,19 @@
   for (const [name,value] of Object.entries({searcharea:"deals", searchin:"first", isUserSearch:1, searchtype:"normal", "filters[forum][]":0}))
     search.append(el("input","",{type:"hidden",name,value}));
   search.append(el("button","Search"));
-  header.append(el("strong","Slickdeals Lite"), search, el("a","Sign in",{href:"/login/"}), full);
+  header.append(el("strong","Slickdeals Lite"), search);
+  if (document.querySelector('[data-qa="header-icon-link-sign-up-/-log-in"]')) {
+    header.append(el("a","Sign in",{id:"astra-login",href:"/login/"}));
+  }
+  header.append(full);
+  const sections = el("nav","",{id:"astra-sections","aria-label":"Browse Slickdeals"});
+  sections.append(el("span","Frontpage",{"aria-current":"page"}));
+  for (const [id,label,href] of [
+    ["popular","Popular","/deals/"],
+    ["hot","Hot Deals","/forums/forumdisplay.php?f=9"],
+    ["for-you","For You","/for-you/"],
+    ["forums","Forums","/forums/"]
+  ]) sections.append(el("a",label,{id:"astra-"+id,href}));
   const recent = el("nav","",{id:"astra-recent","aria-label":"Recently opened deals"});
   const key = "astra.recentDeals.v1";
   function historyRow(deal) {
@@ -74,7 +87,7 @@
   }
   const list = el("ul"), footer = el("footer"), more = el("button","Show more",{id:"astra-more"});
   footer.append(more,el("a","Next page",{href:"/?page=2"}));
-  root.append(header, recent, list, footer);
+  root.append(header, sections, recent, list, footer);
   let count = 0;
   const observer = new IntersectionObserver(entries => {
     if (entries.some(e => e.isIntersecting)) reveal();

@@ -74,6 +74,38 @@ fn write_slickdeals_report(report: String) {
         });
 }
 
+fn sample_x(
+    core: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2,
+    env: Option<&engine::Environment>,
+    done: impl FnOnce(String) + 'static,
+) {
+    let frame = metrics::attribution::frame_id(core);
+    let env = env.map(|environment| environment.raw.clone());
+    engine::x_diagnostics::sample(core, move |report| {
+        let complete = Rc::new(Cell::new(Some(done)));
+        if let Some((env, frame)) = env.zip(frame) {
+            let callback = complete.clone();
+            let body = report.clone();
+            if metrics::attribution::sample_main_renderer(&env, frame, move |renderer| {
+                let summary = renderer.map_or_else(
+                    || "X main renderer    unavailable".into(),
+                    |info| info.memory_report(),
+                );
+                if let Some(done) = callback.take() {
+                    done(format!("{summary}\n{body}"));
+                }
+            })
+            .is_some()
+            {
+                return;
+            }
+        }
+        if let Some(done) = complete.take() {
+            done(report);
+        }
+    });
+}
+
 impl App {
     pub(super) fn cache_policy(&mut self) {
         let s = &self.state.settings;
@@ -133,7 +165,7 @@ impl App {
                 continue;
             };
             let started = Instant::now();
-            engine::x_diagnostics::sample(&live.view.core, move |report| {
+            sample_x(&live.view.core, self.env.as_ref(), move |report| {
                 if started.elapsed() < Duration::from_secs(4) && stamp.is_current() {
                     let _ = std::thread::Builder::new()
                         .name("x-report".into())
@@ -358,7 +390,7 @@ impl App {
                 }) {
                     let slot = Rc::new(Cell::new(None));
                     r.timeline = Some(slot.clone());
-                    engine::x_diagnostics::sample(&live.view.core, move |report| {
+                    sample_x(&live.view.core, self.env.as_ref(), move |report| {
                         slot.set(Some(report))
                     });
                 }

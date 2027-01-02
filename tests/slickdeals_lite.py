@@ -8,13 +8,9 @@ exclude the browser, GPU, and network processes and describe a live snapshot.
 import argparse
 from contextlib import contextmanager
 import json
-import sys
 import time
 
-from x_churn import ROOT, browser_path, headless
-
-sys.path.insert(0, str(ROOT / "benchmarks"))
-from counters import WindowsMetrics  # noqa: E402
+from x_churn import ROOT, WindowsMetrics, browser_path, document_renderer, headless
 
 
 URL = "https://slickdeals.net/"
@@ -88,37 +84,6 @@ def block_frame_navigations(cdp, session):
         cdp.wire = original
 
 
-def document_renderer(cdp, session):
-    marker = "astra-slickdeals-lite-smoke"
-    cdp.call("Tracing.start", {"categories": "blink.user_timing", "transferMode": "ReportEvents"})
-    cdp.evaluate(session, f"performance.mark('{marker}'); performance.clearMarks('{marker}'); null")
-    # Trace events can arrive before the Tracing.end reply. Read both together.
-    cdp.sequence += 1
-    cdp.wire.send(json.dumps({"id": cdp.sequence, "method": "Tracing.end"}))
-    deadline = time.monotonic() + 8
-    pids = set()
-    acknowledged = False
-    complete = False
-    while not (acknowledged and complete):
-        try:
-            event = json.loads(cdp.wire.recv(timeout=max(0, deadline - time.monotonic())))
-        except TimeoutError as error:
-            raise RuntimeError("Timed out identifying the Lite document renderer through CDP") from error
-        if event.get("id") == cdp.sequence:
-            if "error" in event:
-                raise RuntimeError(f"Could not finish the CDP trace: {event['error']}")
-            acknowledged = True
-        elif event.get("method") == "Tracing.dataCollected":
-            pids.update(item["pid"] for item in event["params"]["value"] if item["name"] == marker)
-        elif event.get("method") == "Tracing.tracingComplete":
-            if event["params"].get("dataLossOccurred"):
-                raise RuntimeError("The document renderer CDP trace lost data")
-            complete = True
-    if len(pids) != 1:
-        raise RuntimeError("Could not identify the Lite document renderer through CDP tracing")
-    return pids.pop()
-
-
 def renderer_memory(cdp, metrics, document_pid):
     def renderer_pids():
         processes = cdp.call("SystemInfo.getProcessInfo")["processInfo"]
@@ -174,12 +139,47 @@ def measure(executable, script):
                 Array.from(document.querySelectorAll({source_selector}), link =>
                     new URL(link.pathname, location.origin).href)
             """))
+            signed_out = evaluate(
+                "Boolean(document.querySelector('[data-qa=\"header-icon-link-sign-up-/-log-in\"]'))"
+            )
             evaluate(script + "(true)")
         report["blockedScriptsAndFrames"] = frame_filter.blocked
         report["sourceDealLinks"] = len(source_links)
         wait_for("the Lite feed to apply", lambda: evaluate(
             "Boolean(document.querySelector('#astra-lite #astra-full[href]'))"
         ), 3)
+
+        navigation_links = evaluate("""
+            Object.fromEntries(['login', 'forums', 'popular', 'hot', 'for-you'].map(name => {
+                const link = document.querySelector(`#astra-lite a#astra-${name}[href]`);
+                if (!link) return [name, null];
+                return [name, {
+                    sameOrigin: link.protocol === 'https:' && link.origin === location.origin &&
+                        !link.username && !link.password,
+                    visible: link.checkVisibility({visibilityProperty: true}),
+                    label: link.textContent.trim(),
+                    route: link.pathname + link.search,
+                    href: link.href,
+                }];
+            }))
+        """)
+        expected_routes = {
+            "forums": ("Forums", "/forums/"),
+            "popular": ("Popular", "/deals/"),
+            "hot": ("Hot Deals", "/forums/forumdisplay.php?f=9"),
+            "for-you": ("For You", "/for-you/"),
+        }
+        if signed_out:
+            expected_routes["login"] = ("Sign in", "/login/")
+        elif navigation_links["login"] is not None:
+            raise RuntimeError("Lite showed a sign-in link without a sign-in control on the source page")
+        for name, (label, route) in expected_routes.items():
+            link = navigation_links[name]
+            if not link or not link["visible"] or not link["sameOrigin"]:
+                raise RuntimeError(f"Lite did not render a visible same-origin HTTPS link for {label}")
+            if (link["label"], link["route"]) != (label, route):
+                raise RuntimeError(f"Lite {name} link did not show {label} or point to {route}: {link}")
+        report["navigationLinks"] = {name: navigation_links[name]["href"] for name in expected_routes}
 
         def visible_deal_links():
             return evaluate(f"""
@@ -217,7 +217,7 @@ def measure(executable, script):
 
         # Give removed frames time to exit before sampling the browser's current roster.
         time.sleep(1)
-        document_pid = document_renderer(cdp, session)
+        document_pid = document_renderer(cdp, session, "astra-slickdeals-lite-smoke")
         report["initialRendererMemory"] = renderer_memory(cdp, metrics, document_pid)
 
         evaluate("document.querySelector('#astra-more').scrollIntoView({block: 'end'})")
