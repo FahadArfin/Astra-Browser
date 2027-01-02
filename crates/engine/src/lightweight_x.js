@@ -18,6 +18,70 @@
     const manual = new WeakMap();
     const pending = new WeakMap();
     const listeners = new AbortController();
+    // Once a player is touched, never reset it, even if X recycles its node.
+    const protectedVideos = new WeakSet();
+    const deferredVideos = new WeakSet();
+    let released = 0, deferred = 0, distance;
+    const margin = 320;
+
+    function cancelRelease(video, state) {
+        if (state.timer !== undefined) {
+            clearTimeout(state.timer);
+            state.timer = undefined;
+        }
+        if (state.watching) {
+            distance.unobserve(video);
+            state.watching = false;
+        }
+    }
+
+    function canRelease(video, state) {
+        if (!video.isConnected || !video.paused || !video.muted || video.autoplay ||
+            video.preload !== 'none' || video.currentTime !== 0 || video.seeking ||
+            video.ended || video.error || video.srcObject || video.mediaKeys ||
+            video.remote && video.remote.state !== 'disconnected' ||
+            protectedVideos.has(video) || manual.has(video) || video.played.length ||
+            !video.buffered.length || !Number.isFinite(video.duration) || video.duration <= 0 ||
+            !video.poster || video.currentSrc !== video.src || video.querySelector('source, track') ||
+            document.activeElement === video || document.pictureInPictureElement === video || document.fullscreenElement ||
+            tweetFor(video) !== state.tweet.deref()) return false;
+        // Never reload a site-owned MediaSource, blob, live manifest or signed URL.
+        return /^https:\/\/video\.twimg\.com\/[a-zA-Z0-9_./-]+\.mp4(?:\?tag=\d+)?$/.test(video.currentSrc);
+    }
+
+    function watchBuffer(video, state) {
+        if (typeof IntersectionObserver !== 'function' || state.watching ||
+            !canRelease(video, state)) return;
+        distance ??= new IntersectionObserver(entries => {
+            for (const entry of entries) {
+                const clip = entry.target;
+                const item = media.get(clip);
+                if (!item?.watching) continue;
+                if (entry.isIntersecting) {
+                    clearTimeout(item.timer);
+                    item.timer = undefined;
+                    continue;
+                }
+                if (item.timer !== undefined) continue;
+                const source = clip.currentSrc, route = window.location?.pathname;
+                item.timer = setTimeout(() => {
+                    cancelRelease(clip, item);
+                    if (listeners.signal.aborted || media.get(clip) !== item ||
+                        window.location?.pathname !== route || clip.currentSrc !== source || !canRelease(clip, item)) return;
+                    const box = clip.getBoundingClientRect();
+                    if (!box.width || !box.height ||
+                        (box.bottom >= -margin && box.top <= innerHeight + margin)) return;
+                    // Re-run native resource selection once with preload disabled.
+                    // No URL mutation, retained media bytes or detached player.
+                    protectedVideos.add(clip);
+                    clip.load();
+                    if (clip.buffered.length === 0) released++;
+                }, 1250);
+            }
+        }, {rootMargin: margin + 'px 0px'});
+        state.watching = true;
+        distance.observe(video);
+    }
 
     // The index supports restoration without keeping detached media or its article alive.
     function* trackedElements(references) {
@@ -62,7 +126,10 @@
     }
 
     function forget(element, state) {
-        if (state.video) manual.delete(element);
+        if (state.video) {
+            cancelRelease(element, state);
+            manual.delete(element);
+        }
         (state.video ? videos : photos).delete(state.reference);
         restore(element, state);
         media.delete(element);
@@ -94,6 +161,7 @@
         const silent = video.muted || video.volume === 0;
         if (manualGrant(video, state) || !silent ||
             document.pictureInPictureElement === video || document.fullscreenElement?.contains(video)) {
+            cancelRelease(video, state);
             restore(video, state);
             return;
         }
@@ -101,6 +169,11 @@
         change(video, state, 'autoplay', null);
         if ('loading' in video && !video.hasAttribute('loading')) change(video, state, 'loading', 'lazy');
         if (!video.paused) video.pause();
+        if (!deferredVideos.has(video)) {
+            deferredVideos.add(video);
+            deferred++;
+        }
+        watchBuffer(video, state);
     }
 
     function track(element) {
@@ -129,7 +202,10 @@
             const grant = pending.get(pendingScope);
             if (grant) {
                 pending.delete(pendingScope);
-                if (!manual.has(element) && grant.tweet.deref() === article) manual.set(element, grant);
+                if (!manual.has(element) && grant.tweet.deref() === article) {
+                    protectedVideos.add(element);
+                    manual.set(element, grant);
+                }
             }
             updateVideo(element, state);
         } else {
@@ -214,6 +290,7 @@
         } else if (tweetFor(video) === article) {
             const state = media.get(video);
             if (state && state.tweet.deref() !== article) forget(video, state);
+            protectedVideos.add(video);
             manual.set(video, grant);
             considerVideo(video);
         }
@@ -233,7 +310,12 @@
     function stop() {
         changes.disconnect();
         listeners.abort();
-        for (const element of trackedElements(videos)) restore(element, media.get(element));
+        for (const element of trackedElements(videos)) {
+            const state = media.get(element);
+            cancelRelease(element, state);
+            restore(element, state);
+        }
+        distance?.disconnect();
         for (const element of trackedElements(photos)) restore(element, media.get(element));
         videos.clear();
         photos.clear();
@@ -241,7 +323,19 @@
     }
 
     const options = {capture: true, passive: true, signal: listeners.signal};
+    document.addEventListener('pointerdown', allowManual, options);
     document.addEventListener('click', allowManual, options);
+    document.addEventListener('seeking', event => {
+        const video = event.target;
+        if (video?.localName !== 'video') return;
+        protectedVideos.add(video);
+        const state = media.get(video);
+        if (state) cancelRelease(video, state);
+    }, options);
+    document.addEventListener('canplay', event => {
+        const state = media.get(event.target);
+        if (state?.video) watchBuffer(event.target, state);
+    }, options);
     document.addEventListener('keydown', allowManual, options);
     for (const type of ['play', 'volumechange', 'loadedmetadata', 'emptied',
         'enterpictureinpicture', 'leavepictureinpicture']) {
@@ -249,7 +343,15 @@
     }
     document.addEventListener('visibilitychange', refreshVideos, options);
     document.addEventListener('fullscreenchange', refreshVideos, options);
-    window.addEventListener('pagehide', stop, options);
+    window.addEventListener('pagehide', event => {
+        if (!event.persisted) stop();
+        else for (const video of trackedElements(videos)) cancelRelease(video, media.get(video));
+    }, options);
+    window.addEventListener('pageshow', refreshVideos, options);
+    Object.defineProperties(stop, {
+        released: {get: () => released},
+        deferred: {get: () => deferred},
+    });
     Object.defineProperty(document, key, {value: stop, configurable: true});
     changes.observe(document, {childList: true, subtree: true,
         attributeFilter: ['preload', 'autoplay', 'muted']});

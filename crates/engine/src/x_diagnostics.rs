@@ -21,8 +21,27 @@ const PAGE_STATS: &str = r#"(() => {
     const videos = document.querySelectorAll('video');
     const videoLimit = 200;
     const rangeLimit = 32;
+    const secondsPerVideoLimit = 86400;
+    const offscreenDistance = 320;
+    const viewportHeight = window.innerHeight;
+    const emptyAggregate = () => ({__proto__: null, count: 0, buffered: 0, seconds: 0});
+    const blob = emptyAggregate();
+    const direct = emptyAggregate();
+    const other = emptyAggregate();
+    const offscreen = emptyAggregate();
+    function addVideo(aggregate, seconds) {
+        aggregate.count++;
+        if (seconds > 0) aggregate.buffered++;
+        aggregate.seconds += seconds;
+    }
+
+    const lightweightX = document[Symbol.for('astra.lightweightX')];
+    const lightweightXActive = typeof lightweightX === 'function';
+    const counter = value => Number.isSafeInteger(value) && value > 0 ?
+        Math.min(value, 0xffffffff) : 0;
     let mediaLimited = videos.length > videoLimit;
     let bufferedSeconds = 0, paused = 0, noPreload = 0, withFrames = 0;
+    let played = 0, withMediaKeys = 0, withRemotePlayback = 0;
     let width = 0;
     let height = 0;
     for (let i = 0; i < Math.min(videos.length, videoLimit); i++) {
@@ -34,10 +53,38 @@ const PAGE_STATS: &str = r#"(() => {
         if (video.paused) paused++;
         if (video.preload === 'none') noPreload++;
         if (video.getVideoPlaybackQuality?.().totalVideoFrames > 0) withFrames++;
+        if (video.played.length > 0) played++;
+        if (video.mediaKeys) withMediaKeys++;
+        const remoteState = video.remote?.state;
+        if (remoteState === 'connecting' || remoteState === 'connected') withRemotePlayback++;
+
         const ranges = video.buffered;
         mediaLimited ||= ranges.length > rangeLimit;
+        let seconds = 0;
         for (let r = 0; r < Math.min(ranges.length, rangeLimit); r++) {
-            bufferedSeconds += ranges.end(r) - ranges.start(r);
+            const duration = ranges.end(r) - ranges.start(r);
+            if (!Number.isFinite(duration) || duration < 0) {
+                mediaLimited = true;
+                continue;
+            }
+            seconds += duration;
+            if (seconds > secondsPerVideoLimit) {
+                seconds = secondsPerVideoLimit;
+                mediaLimited = true;
+                break;
+            }
+        }
+        bufferedSeconds += seconds;
+        // Only the source category leaves the page. Never return a source identifier.
+        const source = video.srcObject ? '' : (video.currentSrc || video.src);
+        if (source.startsWith('blob:')) addVideo(blob, seconds);
+        else if (/^https?:/i.test(source)) addVideo(direct, seconds);
+        else addVideo(other, seconds);
+
+        const rect = video.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0 &&
+            (rect.bottom < -offscreenDistance || rect.top > viewportHeight + offscreenDistance)) {
+            addVideo(offscreen, seconds);
         }
     }
 
@@ -50,7 +97,11 @@ const PAGE_STATS: &str = r#"(() => {
         width,
         height,
         mediaLimited,
-        lightweightXActive: typeof document[Symbol.for('astra.lightweightX')] === 'function',
+        played, withMediaKeys, withRemotePlayback,
+        blob, direct, other, offscreen,
+        lightweightXActive,
+        released: lightweightXActive ? counter(lightweightX.released) : 0,
+        deferred: lightweightXActive ? counter(lightweightX.deferred) : 0,
     };
 })()"#;
 
@@ -72,6 +123,24 @@ struct Dom {
 }
 
 #[derive(Deserialize)]
+struct VideoAggregate {
+    count: u32,
+    buffered: u32,
+    seconds: f64,
+}
+
+impl VideoAggregate {
+    fn report(&self, label: &str) -> String {
+        format!(
+            "Video {label}    {} total · {} with buffers · {}",
+            self.count,
+            self.buffered,
+            buffered_time(self.seconds, "")
+        )
+    }
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Page {
     posts: u32,
@@ -85,6 +154,15 @@ struct Page {
     height: u32,
     media_limited: bool,
     lightweight_x_active: bool,
+    released: u32,
+    deferred: u32,
+    played: u32,
+    with_media_keys: u32,
+    with_remote_playback: u32,
+    blob: VideoAggregate,
+    direct: VideoAggregate,
+    other: VideoAggregate,
+    offscreen: VideoAggregate,
 }
 
 #[derive(Default)]
@@ -198,9 +276,17 @@ fn mib(bytes: f64) -> String {
     }
 }
 
+fn buffered_time(seconds: f64, qualifier: &str) -> String {
+    if seconds.is_finite() && seconds >= 0.0 {
+        format!("{seconds:.1} s buffered{qualifier}")
+    } else {
+        format!("buffered time {UNAVAILABLE}")
+    }
+}
+
 impl Snapshot {
     fn report(&self) -> String {
-        let mut rows = Vec::with_capacity(7);
+        let mut rows = Vec::with_capacity(16);
         if let Some(heap) = &self.heap {
             rows.push(format!(
                 "JavaScript heap (V8 isolate)    {} used · {} allocated",
@@ -236,17 +322,18 @@ impl Snapshot {
                 "Lightweight X active    {}",
                 u8::from(page.lightweight_x_active),
             ));
+            if page.lightweight_x_active {
+                rows.push(format!(
+                    "Video source actions (Lightweight X)    {} buffers released · {} preload hints",
+                    page.released, page.deferred,
+                ));
+            }
             if page.videos > 0 {
                 rows.push(format!(
-                    "Video states    {} paused · {} preload disabled · {} with frame history",
-                    page.paused, page.no_preload, page.with_frames
+                    "Video states    {} paused · {} preload disabled · {} with frame history · {} with played ranges",
+                    page.paused, page.no_preload, page.with_frames, page.played
                 ));
-                let buffered = if page.buffered_seconds.is_finite() && page.buffered_seconds >= 0.0
-                {
-                    format!("{:.1} s buffered in total", page.buffered_seconds)
-                } else {
-                    format!("buffered time {UNAVAILABLE}")
-                };
+                let buffered = buffered_time(page.buffered_seconds, " in total");
                 let dimensions = if page.width > 0 && page.height > 0 {
                     format!("largest intrinsic frame {} × {}", page.width, page.height)
                 } else {
@@ -258,6 +345,17 @@ impl Snapshot {
                     ""
                 };
                 rows.push(format!("Video{scope}    {buffered} · {dimensions}"));
+                rows.push(page.blob.report("with blob sources"));
+                rows.push(page.direct.report("with HTTP(S) sources"));
+                rows.push(page.other.report("with other or unassigned sources"));
+                rows.push(
+                    page.offscreen
+                        .report("more than 320 px above or below the viewport"),
+                );
+                rows.push(format!(
+                    "Video protected playback    {} with media keys · {} using or connecting to remote playback",
+                    page.with_media_keys, page.with_remote_playback
+                ));
             }
         } else {
             rows.push(format!("Connected elements    {UNAVAILABLE}"));
@@ -285,18 +383,43 @@ mod tests {
     #[test]
     fn formats_only_known_aggregate_fields_and_independent_results() {
         let text = Snapshot {
-            heap: parse(r#"{"usedSize":1048576,"totalSize":2097152,"extra":"https://example.org"}"#),
+            heap: parse(
+                r#"{"usedSize":1048576,"totalSize":2097152,"extra":"https://example.org"}"#,
+            ),
             dom: None,
-            page: parse(r#"{"posts":5,"videos":2,"images":7,"paused":2,"noPreload":1,"withFrames":1,"bufferedSeconds":5.125,"width":640,"height":360,"mediaLimited":true,"lightweightXActive":true}"#),
+            page: parse(
+                r#"{
+                    "posts":5,"videos":2,"images":7,"paused":2,"noPreload":1,
+                    "withFrames":1,"played":1,"withMediaKeys":1,"withRemotePlayback":0,
+                    "bufferedSeconds":5.125,"width":640,"height":360,"mediaLimited":true,
+                    "lightweightXActive":true,"released":4,"deferred":8,
+                    "blob":{"count":1,"buffered":1,"seconds":3},
+                    "direct":{"count":1,"buffered":1,"seconds":2.125},
+                    "other":{"count":0,"buffered":0,"seconds":0},
+                    "offscreen":{"count":1,"buffered":1,"seconds":3},
+                    "source":"https://example.org"
+                }"#,
+            ),
         }
         .report();
         assert!(text.contains("1.0 MiB used · 2.0 MiB allocated"));
         assert!(text.contains("Renderer DOM    unavailable"));
         assert!(text.contains("5 X post elements · 2 videos · 7 images"));
         assert!(text.contains("Lightweight X active    1"));
+        assert!(text.contains("4 buffers released · 8 preload hints"));
+        assert!(text.contains("1 with frame history · 1 with played ranges"));
         assert!(text.contains(
             "Video (partial sample)    5.1 s buffered in total · largest intrinsic frame 640 × 360"
         ));
+        assert!(
+            text.contains("Video with blob sources    1 total · 1 with buffers · 3.0 s buffered")
+        );
+        assert!(text
+            .contains("Video with HTTP(S) sources    1 total · 1 with buffers · 2.1 s buffered"));
+        assert!(text.contains(
+            "Video more than 320 px above or below the viewport    1 total · 1 with buffers · 3.0 s buffered"
+        ));
+        assert!(text.contains("1 with media keys · 0 using or connecting to remote playback"));
         assert!(!text.contains("https://example.org"));
     }
 
@@ -304,6 +427,9 @@ mod tests {
     fn fails_closed_on_missing_oversize_or_non_numeric_replies() {
         assert!(parse::<Page>("null").is_none());
         assert!(parse::<Dom>(r#"{"documents":0,"nodes":"html","jsEventListeners":0}"#).is_none());
+        assert!(
+            parse::<VideoAggregate>(r#"{"count":1,"buffered":1,"seconds":"blob:x"}"#).is_none()
+        );
         assert!(parse::<Heap>(&" ".repeat(REPLY_LIMIT + 1)).is_none());
     }
 }

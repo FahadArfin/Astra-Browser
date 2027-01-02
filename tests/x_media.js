@@ -97,8 +97,20 @@ const dialog = new Element('div', {role: 'dialog'}, tweet);
 const viewer = makeVideo(dialog);
 const document = {documentElement: root, hidden: true, addEventListener};
 let now = 0;
+let distance, serial = 0;
+const timers = new Map();
+class IntersectionObserver {
+    constructor(callback) { distance = this; this.callback = callback; this.nodes = new Set(); }
+    observe(node) { this.nodes.add(node); }
+    unobserve(node) { this.nodes.delete(node); }
+    disconnect() { this.nodes.clear(); }
+    move(target, isIntersecting) { this.callback([{target, isIntersecting}]); }
+}
 vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../crates/engine/src/lightweight_x.js'), 'utf8'), {
     document, window: {addEventListener}, Element, MutationObserver, AbortController,
+    IntersectionObserver, innerHeight: 720,
+    setTimeout(fn) { timers.set(++serial, fn); return serial; },
+    clearTimeout(id) { timers.delete(id); },
     performance: {now: () => now}, Node: {ELEMENT_NODE: 1},
 });
 flushChanges();
@@ -200,7 +212,51 @@ for (const [name, attributes] of [['article', {}], ['div', {role: 'article'}],
 const unrelated = makeVideo(root);
 added(unrelated);
 assert.equal(unrelated.paused, false);
+const url = 'https://video.twimg.com/test/preview.mp4?tag=1';
+function preview(src = url) {
+    const clip = Object.assign(makeVideo(tweet, src), {
+        src, currentSrc: src, paused: true, currentTime: 0, duration: 25,
+        played: {length: 0}, buffered: {length: 1}, poster: 'poster', preload: 'none',
+        querySelector: () => null,
+        getBoundingClientRect: () => ({width: 160, height: 90, top: 1100, bottom: 1190}),
+        load() { this.buffered.length = 0; },
+    });
+    added(clip);
+    return clip;
+}
+const candidate = preview();
+for (const src of ['blob:https://x.com/example', url + '&sig=1', 'https://example.org/test.mp4']) {
+    assert.ok(!distance.nodes.has(preview(src)));
+}
+distance.move(candidate, false);
+distance.move(candidate, true);
+assert.equal(timers.size, 0);
+for (const protect of [
+    clip => dispatch('seeking', clip),
+    clip => dispatch('pointerdown', clip),
+    clip => { clip.currentSrc = clip.src = url + '2'; },
+    clip => { clip.played.length = 1; },
+    clip => { clip.srcObject = {}; },
+    clip => { clip.paused = false; },
+    clip => { clip.remote = {state: 'connected'}; },
+    clip => { document.pictureInPictureElement = clip; },
+]) {
+    const clip = preview();
+    distance.move(clip, false);
+    assert.equal(timers.size, 1);
+    protect(clip);
+    for (const fn of timers.values()) fn();
+    assert.equal(clip.buffered.length, 1);
+    document.pictureInPictureElement = null;
+}
+distance.move(candidate, false);
+for (const fn of timers.values()) fn();
+assert.equal(candidate.buffered.length, 0);
+assert.equal(document[Symbol.for('astra.lightweightX')].released, 1);
+distance.move(preview(), false);
 dispatch('pagehide', document);
+assert.equal(timers.size, 0);
+assert.equal(distance.nodes.size, 0);
 assert.equal(document[Symbol.for('astra.lightweightX')], undefined);
 assert.equal(video.getAttribute('preload'), 'metadata');
 assert.equal(video.hasAttribute('autoplay'), true);
