@@ -176,7 +176,7 @@ def endpoint(profile, process):
 
 
 @contextmanager
-def headless(executable):
+def headless(executable, *, js_flags=None):
     with TemporaryDirectory(prefix="astra-x-churn-") as directory:
         profile = Path(directory) / "profile"
         command = [
@@ -185,6 +185,8 @@ def headless(executable):
             "--disable-background-networking", "--disable-sync", "--disable-extensions",
             "--no-proxy-server", "about:blank",
         ]
+        if js_flags:
+            command.insert(1, "--js-flags=" + js_flags)
         with subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as process:
             try:

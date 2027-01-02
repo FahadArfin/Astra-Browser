@@ -142,6 +142,8 @@
                 if (item.timer !== undefined) continue;
                 const source = clip.currentSrc, route = window.location?.pathname;
                 item.timer = setTimeout(() => {
+                    const clip = item.reference.deref();
+                    if (!clip) return;
                     cancelRelease(clip, item);
                     if (listeners.signal.aborted || media.get(clip) !== item ||
                         window.location?.pathname !== route || clip.currentSrc !== source || !canRelease(clip, item)) return;
@@ -310,6 +312,7 @@
             track(root);
             if (--budget === 0) return budget;
         }
+        if (root.localName === 'img') return budget;
         for (const element of root.querySelectorAll(mediaTarget)) {
             track(element);
             if (--budget === 0) break;
@@ -322,7 +325,10 @@
             const state = media.get(element);
             // Virtualized feed rows can return. Reattaching here would open
             // a stream on a detached player. The index holds only weak refs.
-            if (state.held && !element.isConnected) continue;
+            if (state.held && !element.isConnected) {
+                cancelRelease(element, state);
+                continue;
+            }
             if (tweetFor(element) !== state.tweet.deref() || (!state.video && !element.closest(photo))) {
                 forget(element, state);
             }
@@ -330,16 +336,15 @@
     }
 
     const changes = new MutationObserver(records => {
-        const added = new Set();
-        const updated = new Set();
+        let added, updated;
         let removedElements = false;
         for (const record of records) {
             if (record.type === 'attributes') {
-                if (record.target.localName === 'video') updated.add(record.target);
+                if (record.target.localName === 'video') (updated ??= new Set()).add(record.target);
                 continue;
             }
             for (const node of record.addedNodes) {
-                if (node.nodeType === Node.ELEMENT_NODE && node.isConnected) added.add(node);
+                if (node.nodeType === Node.ELEMENT_NODE && node.isConnected) (added ??= new Set()).add(node);
             }
             if (!removedElements) {
                 for (const node of record.removedNodes) {
@@ -353,14 +358,17 @@
             prune(videos);
             prune(photos);
         }
-        let budget = scanLimit;
-        for (const root of added) {
-            let ancestor = root.parentElement;
-            while (ancestor && !added.has(ancestor)) ancestor = ancestor.parentElement;
-            if (ancestor) continue;
-            budget = scan(root, budget);
-            if (budget === 0) break;
+        if (added) {
+            let budget = scanLimit;
+            for (const root of added) {
+                let ancestor = root.parentElement;
+                while (ancestor && !added.has(ancestor)) ancestor = ancestor.parentElement;
+                if (ancestor) continue;
+                budget = scan(root, budget);
+                if (budget === 0) break;
+            }
         }
+        if (!updated) return;
         for (const target of updated) {
             const state = media.get(target);
             if (state) updateVideo(target, state);

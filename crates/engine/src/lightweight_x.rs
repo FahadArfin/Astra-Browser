@@ -1,4 +1,4 @@
-//! Apply conservative timeline media hints only to a committed X page.
+//! Apply site-specific media hints only to committed pages.
 
 use model::Settings;
 use std::cell::Cell;
@@ -8,6 +8,17 @@ use windows::core::HSTRING;
 
 const ENABLE: &str = include_str!("lightweight_x.js");
 const DISABLE: &str = "document[Symbol.for('astra.lightweightX')]?.();";
+const DEALS: &str = include_str!("lightweight_slickdeals.js");
+const STOP_DEALS: &str = "document[Symbol.for('astra.lightweightSlickdeals')]?.();";
+
+fn deals_origin(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.port().is_none()
+        && matches!(
+            url.host_str(),
+            Some("slickdeals.net" | "www.slickdeals.net")
+        )
+}
 
 fn supported_origin(url: &Url) -> bool {
     url.scheme() == "https"
@@ -84,7 +95,7 @@ pub(super) struct Mode {
 
 impl Mode {
     pub(super) fn sync_document(&self, core: &ICoreWebView2, settings: &Settings) {
-        if !settings.lightweight_x && !self.might_be_active.get() {
+        if !settings.lightweight_x && !settings.compact_javascript && !self.might_be_active.get() {
             return;
         }
         if let Ok(source) =
@@ -95,27 +106,34 @@ impl Mode {
     }
 
     pub(super) fn sync_source(&self, core: &ICoreWebView2, source: &str, settings: &Settings) {
-        if !settings.lightweight_x && !self.might_be_active.get() {
+        if !settings.lightweight_x && !settings.compact_javascript && !self.might_be_active.get() {
             return;
         }
-        let Some(url) = model::navigation::web_url(source).filter(supported_origin) else {
+        let Some(url) = model::navigation::web_url(source)
+            .filter(|url| supported_origin(url) || deals_origin(url))
+        else {
             self.might_be_active.set(false);
             return;
         };
-        let active = enabled(&url, settings);
+        let (active, start, stop) = if deals_origin(&url) {
+            (
+                settings.compact_javascript
+                    && url.path() == "/"
+                    && !settings.compatibility_mode(url.as_str()),
+                DEALS,
+                STOP_DEALS,
+            )
+        } else {
+            (enabled(&url, settings), ENABLE, DISABLE)
+        };
         if !active && !self.might_be_active.get() {
             return;
         }
         let origin = serde_json::Value::from(url.origin().ascii_serialization());
-        let body = if active {
-            let path = serde_json::Value::from(url.path());
-            // WebView2 can execute after another SPA route is selected.
-            format!("if (location.pathname !== {path}) return; {ENABLE}")
-        } else {
-            DISABLE.to_owned()
-        };
+        let path = serde_json::Value::from(url.path());
+        let body = if active { start } else { stop };
         let script = HSTRING::from(format!(
-            "(() => {{ if (window !== window.top || location.origin !== {origin}) return; {body} }})()"
+            "(() => {{ if (window !== window.top || location.origin !== {origin} || location.pathname !== {path}) return; {body} }})()"
         ));
         // An optional optimization must not prevent navigation or preferences from applying.
         if unsafe { core.ExecuteScript(&script, None) }.is_ok() {
@@ -127,6 +145,21 @@ impl Mode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restricts_deal_feed_to_official_origins() {
+        assert!(deals_origin(
+            &Url::parse("https://slickdeals.net/").unwrap()
+        ));
+        for uri in [
+            "http://slickdeals.net/",
+            "https://slickdeals.net:444/",
+            "https://slickdeals.net.example.org/",
+            "https://other.slickdeals.net/",
+        ] {
+            assert!(!deals_origin(&Url::parse(uri).unwrap()));
+        }
+    }
 
     #[test]
     fn limits_hints_to_x_timeline_routes() {

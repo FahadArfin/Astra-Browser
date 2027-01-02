@@ -147,6 +147,7 @@ impl ProfilePreferences {
         if hosts_changed
             || current.lean_streaming != settings.lean_streaming
             || current.lightweight_x != settings.lightweight_x
+            || current.compact_javascript != settings.compact_javascript
             || current.block_ads != settings.block_ads
             || current.block_known_trackers != settings.block_known_trackers
             || current.tracker_exceptions != settings.tracker_exceptions
@@ -166,6 +167,7 @@ impl ProfilePreferences {
                 settings: Settings {
                     lean_streaming: settings.lean_streaming,
                     lightweight_x: settings.lightweight_x,
+                    compact_javascript: settings.compact_javascript,
                     block_ads: settings.block_ads,
                     block_known_trackers: settings.block_known_trackers,
                     tracker_exceptions: settings.tracker_exceptions.clone(),
@@ -293,8 +295,10 @@ pub fn initialize(
         if memory_saver {
             // A single fixed value. Do not accept arbitrary JS switches from
             // URLs or relax the policy for inherited runtime arguments.
+            // Let V8 start its own idle reducer earlier after page startup.
+            // No forced collections, active-tab suspension or hard heap cap.
             options.set_additional_browser_arguments(
-                r#"--js-flags="--optimize-for-size --memory-saver-mode""#.to_owned(),
+                r#"--js-flags="--optimize-for-size --memory-saver-mode --gc-memory-reducer-start-delay-ms=5000 --memory-reducer-delay-ms=3000 --flush-baseline-code""#.to_owned(),
             );
         } else if compact_js {
             options.set_additional_browser_arguments(launch_policy::COMPACT_JS.to_owned());
