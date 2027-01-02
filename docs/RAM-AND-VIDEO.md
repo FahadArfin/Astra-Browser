@@ -1,5 +1,26 @@
 # Where the memory goes
 
+## Shared script execution and ANGLE output in 0.1.106
+
+On this RX 9070 XT the delayed switch used **162.3 MiB less resident system RAM** with the [0.1.19 experiment](https://github.com/FahadArfin/WebRust2/actions/runs/53276934778). Private commit rose by 302.3 MiB. Lower residency alone does not prove lower overall memory pressure.
+
+| Eight signed-out X tabs | Private resident RAM | Private commit | Largest dedicated GPU counter | Sum of dedicated GPU counters |
+| --- | ---: | ---: | ---: | ---: |
+| WebView2, delayed cycle | 1,272.1 | 1,751.5 | 532.6 | 560.0 |
+| Servo, delayed cycle | 1,109.8 | 2,053.8 | 677.3 | 704.7 |
+| WebView2, early cycle | 1,410.0 | 2,078.9 | 739.4 | 767.3 |
+| Servo, early cycle | 904.9 | 1,342.8 | 275.8 | 304.2 |
+
+Values are median job totals in MiB. GPU sums can count shared allocations twice. Fresh profiles ran sequentially on a hidden desktop. The delayed test switched at 24 seconds and sampled at 35–37 seconds. All eight Servo tabs reported X loads before switching. Each reached the presentation call. Both engines visited eight tabs and returned to the first. WebView2 recorded six distinct final URLs. Early switching began at nine seconds with samples at 21–25 seconds while Servo memory was still rising.
+
+The opt-in host reuses a live event loop for eligible top-level public X documents with separate browsing-context groups and globals. It shares one ANGLE output across separate offscreen framebuffers. A separate diagnostic measured 1,134.9 MiB resident and counted 17 JavaScript runtimes versus 24 in the previous diagnostic. These include more than top-level pages. Content and timing vary.
+
+These checks do not establish pixel parity, concurrent split-view performance, sign-in, playback or complete isolation.
+
+```powershell
+python -B benchmarks/servo_tabs.py --exe .\astra.exe --workload x-public --mode webview2 --mode servo-shared --cycle --tab-pool both --late-cycle --settle 35 --seconds 2 --regions --out delayed.json
+```
+
 ## Switching through eight public X tabs in 0.1.105
 
 **WebView2 still uses less system RAM.** Keep WebRust2 0.1.17 if already installed. The optional [0.1.18 host](https://github.com/FahadArfin/WebRust2/actions/runs/53274442287) reduces dedicated GPU allocations but did not improve resident RAM in the two ordinary runs.

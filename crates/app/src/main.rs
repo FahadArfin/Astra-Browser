@@ -935,7 +935,14 @@ impl App {
         let timer = unsafe { SetTimer(null_mut(), 0, 750, Some(expire_previews)) };
         // The disposable eight-tab benchmark can exercise the real tab switch path
         // on its non-input desktop. No global keyboard or mouse events are sent.
-        let mut cycle = self.cycle_trial.then(|| (Instant::now(), 8u8));
+        let mut cycle = self.cycle_trial.then(|| {
+            let delay = if std::env::var("ASTRA_SERVO_LATE_CYCLE").as_deref() == Ok("1") {
+                24
+            } else {
+                9
+            };
+            (Instant::now() + std::time::Duration::from_secs(delay), 8u8)
+        });
         let mut active_trial = (!self.profile.private
             && std::env::var("ASTRA_X_ACTIVE_TRIAL").as_deref() == Ok("1"))
         .then(Instant::now);
@@ -1002,8 +1009,8 @@ impl App {
                 self.pump_notices();
                 self.poll_native();
                 self.poll_servo()?;
-                if let Some((started, remaining)) = cycle.as_mut() {
-                    if started.elapsed() >= std::time::Duration::from_secs(9)
+                if let Some((start_at, remaining)) = cycle.as_mut() {
+                    if Instant::now() >= *start_at
                         && if self.eager_servo_trial {
                             self.servo_tabs.len() == 8
                                 && self.servo_tabs.values().all(servo_tabs::Session::attached)

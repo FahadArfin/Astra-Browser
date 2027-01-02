@@ -381,9 +381,15 @@ const COMPACT_TAB_SHA256: Option<[u8; 32]> = Some([
 ]);
 
 // WebRust2 0.1.18, a502e0e, Windows x64 ANGLE build 53274442287.
-const TAB_SHA256: Option<[u8; 32]> = Some([
+const TRIM_TAB_SHA256: Option<[u8; 32]> = Some([
     0xb8, 0x8e, 0x31, 0x12, 0x29, 0xbd, 0xa6, 0xbd, 0x76, 0xab, 0x17, 0x19, 0x9a, 0xe3, 0xcb, 0x63,
     0xbd, 0xd7, 0x84, 0xf8, 0xfc, 0xcf, 0x36, 0x25, 0xc0, 0xc2, 0x79, 0x3b, 0x08, 0x2e, 0x16, 0x9a,
+]);
+
+// WebRust2 0.1.19, 78282b7, Windows x64 ANGLE build 53276934778.
+const TAB_SHA256: Option<[u8; 32]> = Some([
+    0xf0, 0xf3, 0x4e, 0x8b, 0x92, 0x0c, 0x05, 0xc1, 0xe2, 0x1c, 0x1a, 0x1a, 0x1f, 0x43, 0x98, 0x78,
+    0xe0, 0xad, 0xe1, 0x31, 0xd0, 0xeb, 0xc9, 0x25, 0x4b, 0xb3, 0x2a, 0x25, 0xf7, 0x19, 0x79, 0xf2,
 ]);
 
 fn prepare_tab_stage(stage: &Path) -> io::Result<(Vec<File>, [u8; 32])> {
@@ -404,6 +410,7 @@ fn prepare_tab_stage(stage: &Path) -> io::Result<(Vec<File>, [u8; 32])> {
     let approved = if optional {
         [
             TAB_SHA256,
+            TRIM_TAB_SHA256,
             COMPACT_TAB_SHA256,
             SHARED_TAB_SHA256,
             PREVIOUS_TAB_SHA256,
@@ -461,30 +468,46 @@ fn launch_docked(url: &Url, share: bool) -> io::Result<DockedProcess> {
         .env("WEBRUST2_COMPACT_JS", "1")
         .arg(url.as_str());
     // The reviewed MSE fallback predates the shared window protocol.
-    let (mut process, controls) =
-        if share && [TAB_SHA256, COMPACT_TAB_SHA256, SHARED_TAB_SHA256].contains(&Some(host_pin)) {
-            if [TAB_SHA256, COMPACT_TAB_SHA256].contains(&Some(host_pin)) {
-                let trial = env::var("ASTRA_X_TAB_TRIAL").as_deref() == Ok("servo")
-                    && env::var("ASTRA_SERVO_BENCH_ALL").as_deref() == Ok("1");
-                let policy = match env::var("ASTRA_SERVO_TAB_MEMORY").as_deref() {
-                    Ok("baseline") if trial => "baseline",
-                    Ok("lean") if trial => "lean",
-                    Ok("balanced") if trial => "balanced",
-                    _ => "balanced",
-                };
-                command.env("WEBRUST2_TAB_MEMORY", policy);
-                if trial && env::var("ASTRA_SERVO_TAB_REPORT").as_deref() == Ok("1") {
-                    command.env("WEBRUST2_TAB_REPORT", "1");
+    let (mut process, controls) = if share
+        && [
+            TAB_SHA256,
+            TRIM_TAB_SHA256,
+            COMPACT_TAB_SHA256,
+            SHARED_TAB_SHA256,
+        ]
+        .contains(&Some(host_pin))
+    {
+        if [TAB_SHA256, TRIM_TAB_SHA256, COMPACT_TAB_SHA256].contains(&Some(host_pin)) {
+            let trial = env::var("ASTRA_X_TAB_TRIAL").as_deref() == Ok("servo")
+                && env::var("ASTRA_SERVO_BENCH_ALL").as_deref() == Ok("1");
+            let policy = match env::var("ASTRA_SERVO_TAB_MEMORY").as_deref() {
+                Ok("baseline") if trial => "baseline",
+                Ok("lean") if trial => "lean",
+                Ok("balanced") if trial => "balanced",
+                _ => "balanced",
+            };
+            command.env("WEBRUST2_TAB_MEMORY", policy);
+            // Only the pinned 0.1.19 host supports explicit resource sharing.
+            command.env_remove("WEBRUST2_TAB_POOL");
+            if Some(host_pin) == TAB_SHA256 {
+                if let Ok(pool @ ("script" | "gpu" | "both")) =
+                    env::var("ASTRA_SERVO_TAB_POOL").as_deref()
+                {
+                    command.env("WEBRUST2_TAB_POOL", pool);
                 }
             }
-            let (process, controls) = servo_process::Process::spawn_shared(&mut command, &sandbox)?;
-            (process, Some(controls))
-        } else {
-            (
-                servo_process::Process::spawn(&command, Some(&sandbox), true)?,
-                None,
-            )
-        };
+            if trial && env::var("ASTRA_SERVO_TAB_REPORT").as_deref() == Ok("1") {
+                command.env("WEBRUST2_TAB_REPORT", "1");
+            }
+        }
+        let (process, controls) = servo_process::Process::spawn_shared(&mut command, &sandbox)?;
+        (process, Some(controls))
+    } else {
+        (
+            servo_process::Process::spawn(&command, Some(&sandbox), true)?,
+            None,
+        )
+    };
     let job = process.take_job();
     let host = HostProcess {
         _metrics: process.lease(),

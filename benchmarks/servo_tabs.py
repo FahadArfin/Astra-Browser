@@ -338,12 +338,16 @@ def child_environment(mode, options):
     }
     environment["ASTRA_X_TAB_TRIAL"] = "servo" if mode == "servo-shared" else mode
     if mode == "servo-shared":
+        if options.tab_pool:
+            environment["ASTRA_SERVO_TAB_POOL"] = options.tab_pool
         if options.tab_memory:
             environment["ASTRA_SERVO_TAB_MEMORY"] = options.tab_memory
         if options.tab_report:
             environment["ASTRA_SERVO_TAB_REPORT"] = "1"
     if options.cycle:
         environment["ASTRA_SERVO_CYCLE"] = "1"
+        if options.late_cycle:
+            environment["ASTRA_SERVO_LATE_CYCLE"] = "1"
     if mode == "servo":
         environment["ASTRA_SERVO_ISOLATE"] = "1"
     if len(options.urls) > 1:
@@ -498,6 +502,7 @@ def snapshot_windows(job, pids, servo_pids=None):
         }
         if window_class == SERVO_PLAYER:
             row["servo_slot"] = servo_slot(api, hwnd, title)
+            row["pooled_present"] = bool(get_prop(hwnd, "WebRust2.PooledPresent"))
             row["x_load_complete"] = bool(get_prop(hwnd, "WebRust2.XLoadComplete"))
             if get_prop(hwnd, "WebRust2.Runtimes"):
                 row["allocation_report"] = {
@@ -738,6 +743,9 @@ def shared_servo_evidence(root_pid, sample, windows, events, servo_pids, expecte
         "servo_job_pids": sorted(servo_pids),
         "servo_attached_job_pids": sorted({pid for pid, _ in live_docks}),
         "servo_docked_slots": sorted(slot for _, slot in live_docks),
+        "pooled_presents": sum(
+            row.get("pooled_present", False) for row in players.values()
+        ),
         "completed_x_loads": sum(
             row.get("x_load_complete", False) for row in players.values()
         ),
@@ -859,6 +867,10 @@ def collect_samples(options, mode, job, metrics, output, report):
                 ]
             elif len(hosts) == 1:
                 rows = snapshot_windows(job, pids, hosts)
+                if options.late_cycle and time.perf_counter() < job.started + 23:
+                    report["x_load_markers_before_cycle"] = sum(
+                        row.get("x_load_complete", False) for row in rows
+                    )
                 active = [
                     row["servo_slot"]
                     for row in rows
@@ -1033,6 +1045,14 @@ def run_mode(options, mode, desktop, report):
             )
             report["workload_validation"] = {
                 "ready": live_docks_ready
+                and (
+                    options.tab_pool not in ("both", "gpu")
+                    or evidence[-1]["pooled_presents"] == expected_tabs
+                )
+                and (
+                    not options.tab_pool
+                    or evidence[-1]["completed_x_loads"] == expected_tabs
+                )
                 and persistence.get("ready", False)
                 and cycle_ok,
                 "cycle_verified": cycle_ok if options.cycle else None,
@@ -1083,6 +1103,12 @@ def parse_options():
         choices=("1", "aged"),
         help="Use Astra's 24- or 72-second attribution probe for WebView2 memory profiles.",
     )
+    parser.add_argument(
+        "--late-cycle",
+        action="store_true",
+        help="Begin switching at 24 seconds, after initial loading.",
+    )
+    parser.add_argument("--tab-pool", choices=("script", "gpu", "both"))
     parser.add_argument("--tab-memory", choices=("baseline", "balanced", "lean"))
     parser.add_argument(
         "--tab-report",
@@ -1114,9 +1140,13 @@ def parse_options():
         parser.error("--mode servo-shared requires --workload x-public")
     if options.x_diagnostic_delay and not options.profile_memory:
         parser.error("--x-diagnostic-delay requires --profile-memory")
-    if (options.tab_memory or options.tab_report) and "servo-shared" not in (
-        options.mode or ()
-    ):
+    if options.late_cycle and (not options.cycle or options.settle < 33):
+        parser.error("--late-cycle requires --cycle and --settle 33 or greater")
+    if options.tab_pool and not options.cycle:
+        parser.error("--tab-pool requires --cycle")
+    if (
+        options.tab_memory or options.tab_report or options.tab_pool
+    ) and "servo-shared" not in (options.mode or ()):
         parser.error("Shared host diagnostics require --mode servo-shared")
     if options.cycle and (
         options.workload != "x-public" or not options.mode or "servo" in options.mode
@@ -1152,9 +1182,11 @@ def main():
     report = {
         "format": 3,
         "workload": options.workload,
+        "tab_pool": options.tab_pool,
         "tab_memory": options.tab_memory,
         "tab_report": options.tab_report,
         "cycle": options.cycle,
+        "late_cycle": options.late_cycle,
         "expected_tabs": len(options.urls),
         "exe_sha256": digest,
         "desktop": "private_non_input",
