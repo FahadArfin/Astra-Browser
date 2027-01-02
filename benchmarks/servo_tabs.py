@@ -342,8 +342,8 @@ def child_environment(mode, options):
             environment["ASTRA_SERVO_TAB_MEMORY"] = options.tab_memory
         if options.tab_report:
             environment["ASTRA_SERVO_TAB_REPORT"] = "1"
-        if options.cycle:
-            environment["ASTRA_SERVO_CYCLE"] = "1"
+    if options.cycle:
+        environment["ASTRA_SERVO_CYCLE"] = "1"
     if mode == "servo":
         environment["ASTRA_SERVO_ISOLATE"] = "1"
     if len(options.urls) > 1:
@@ -548,7 +548,7 @@ def snapshot_windows(job, pids, servo_pids=None):
     return rows
 
 
-def webview_widget_evidence(root_pid, sample, windows, expected_tabs):
+def webview_widget_evidence(root_pid, sample, windows, expected_tabs, visited=None):
     """Count attached WebView2 surfaces and verify one job-owned X surface is visible."""
     frames = [
         row
@@ -591,18 +591,26 @@ def webview_widget_evidence(root_pid, sample, windows, expected_tabs):
         row["visible_style"] and controllers[row["parent"]]["visible_style"]
         for row in widgets
     )
+    # Chromium can retire a hidden render widget after switching away.
+    # In cycle mode require the exact same eight controllers that each
+    # displayed a live widget during the traversal to still be attached.
+    complete = len(widgets) == expected_tabs and {
+        row["parent"] for row in widgets
+    } == set(controllers)
+    matched = set(controllers) == set(visited) if visited is not None else None
     return {
         "elapsed_seconds": sample["elapsed_seconds"],
         "x_frame_count": len(frames),
         "x_controller_count": len(controllers),
         "render_widget_count": len(widgets),
         "visible_render_widget_count": visible_count,
+        "all_widgets_attached": complete,
+        "matches_visited_controllers": matched,
         "widget_owner_pids": sorted({row["pid"] for row in widgets}),
         "ready": (
             len(frames) == 1
             and len(controllers) == expected_tabs
-            and len(widgets) == expected_tabs
-            and {row["parent"] for row in widgets} == set(controllers)
+            and (matched if visited is not None else complete)
             and visible_count == 1
         ),
     }
@@ -826,13 +834,30 @@ def collect_samples(options, mode, job, metrics, output, report):
     evidence = report["widget_samples" if mode == "webview2" else "servo_samples"] = []
     deadline = job.started + options.settle
     previous_cpu = None
-    if mode == "servo-shared" and options.cycle:
+    if mode in ("servo-shared", "webview2") and options.cycle:
+        ids = {}
         transitions = report["slot_transitions"] = []
         time.sleep(max(0, job.started + 6 - time.perf_counter()))
         while time.perf_counter() < deadline:
             pids = set(job.pids())
             hosts = set(docked_servo_pids(output.events, pids))
-            if len(hosts) == 1:
+            if mode == "webview2":
+                rows = snapshot_windows(job, pids)
+                visible = {
+                    r["hwnd"]
+                    for r in rows
+                    if r["class"] == WEBVIEW_CONTROLLER and r["visible_style"]
+                }
+                active = [
+                    ids.setdefault(r["parent"], len(ids) + 1)
+                    for r in rows
+                    if r["class"] == WEBVIEW_WIDGET
+                    and r["visible_style"]
+                    and r["width"] > 0
+                    and r["height"] > 0
+                    and r["parent"] in visible
+                ]
+            elif len(hosts) == 1:
                 rows = snapshot_windows(job, pids, hosts)
                 active = [
                     row["servo_slot"]
@@ -841,10 +866,10 @@ def collect_samples(options, mode, job, metrics, output, report):
                     and row["visible_style"]
                     and row.get("servo_slot")
                 ]
-                if len(active) == 1 and (
-                    not transitions or transitions[-1] != active[0]
-                ):
-                    transitions.append(active[0])
+            else:
+                active = []
+            if len(active) == 1 and (not transitions or transitions[-1] != active[0]):
+                transitions.append(active[0])
             time.sleep(0.15)
     initial_docks = None
     expected_tabs = len(options.urls)
@@ -859,7 +884,13 @@ def collect_samples(options, mode, job, metrics, output, report):
         if mode == "webview2":
             windows = snapshot_windows(job, pids)
             evidence.append(
-                webview_widget_evidence(job.process.pid, sample, windows, expected_tabs)
+                webview_widget_evidence(
+                    job.process.pid,
+                    sample,
+                    windows,
+                    expected_tabs,
+                    ids if options.cycle else None,
+                )
             )
         elif mode == "servo-shared":
             servo_pids = {
@@ -964,6 +995,12 @@ def run_mode(options, mode, desktop, report):
                 lambda: not job.pids(), 2
             )
         expected_tabs = len(options.urls)
+        seq = report.get("slot_transitions", [])
+        cycle_ok = not options.cycle or (
+            len(seq) == expected_tabs + 1
+            and len(set(seq)) == expected_tabs
+            and seq[0] == seq[-1]
+        )
         if mode == "webview2":
             history = (
                 webview_navigation_history(profile, options.urls)
@@ -976,6 +1013,12 @@ def run_mode(options, mode, desktop, report):
                 report["widget_samples"],
                 expected_tabs,
             )
+            if options.cycle:
+                report["workload_validation"]["method"] = (
+                    "navigation_history_and_same_visited_controllers"
+                )
+                report["workload_validation"]["cycle_verified"] = cycle_ok
+                report["workload_validation"]["ready"] &= cycle_ok
         elif mode == "servo-shared":
             persistence = (
                 servo_tab_persistence(profile, options.urls)
@@ -987,10 +1030,6 @@ def run_mode(options, mode, desktop, report):
             live_docks_ready = len(evidence) >= 2 and all(
                 sample["ready"] and sample["matches_initial_docks"]
                 for sample in evidence
-            )
-            seq = report.get("slot_transitions", [])
-            cycle_ok = not options.cycle or (
-                len(seq) == 9 and len(set(seq)) == 8 and seq[0] == seq[-1]
             )
             report["workload_validation"] = {
                 "ready": live_docks_ready
@@ -1053,7 +1092,7 @@ def parse_options():
     parser.add_argument(
         "--cycle",
         action="store_true",
-        help="Cycle eight shared views and check their native visibility before sampling.",
+        help="Cycle eight WebView2 or shared Servo tabs and check their native visibility before sampling.",
     )
     parser.add_argument(
         "--regions",
@@ -1075,10 +1114,16 @@ def parse_options():
         parser.error("--mode servo-shared requires --workload x-public")
     if options.x_diagnostic_delay and not options.profile_memory:
         parser.error("--x-diagnostic-delay requires --profile-memory")
-    if (
-        options.tab_memory or options.tab_report or options.cycle
-    ) and "servo-shared" not in (options.mode or ()):
+    if (options.tab_memory or options.tab_report) and "servo-shared" not in (
+        options.mode or ()
+    ):
         parser.error("Shared host diagnostics require --mode servo-shared")
+    if options.cycle and (
+        options.workload != "x-public" or not options.mode or "servo" in options.mode
+    ):
+        parser.error(
+            "--cycle requires x-public and explicit webview2 or servo-shared modes"
+        )
     if sys.platform != "win32" or ctypes.sizeof(wintypes.HANDLE) != 8:
         parser.error("use 64-bit Python on Windows")
     if not options.exe.is_file() or options.exe.name.casefold() != "astra.exe":

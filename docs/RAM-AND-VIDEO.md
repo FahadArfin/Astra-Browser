@@ -1,5 +1,28 @@
 # Where the memory goes
 
+## Switching through eight public X tabs in 0.1.105
+
+**WebView2 still uses less system RAM.** Keep WebRust2 0.1.17 if already installed. The optional [0.1.18 host](https://github.com/FahadArfin/WebRust2/actions/runs/53274442287) reduces dedicated GPU allocations but did not improve resident RAM in the two ordinary runs.
+
+| Engine and run | Private resident RAM | Private commit | Largest dedicated GPU counter | Sum of dedicated GPU counters |
+| --- | ---: | ---: | ---: | ---: |
+| WebView2 | 1,331.6 | 2,003.3 | 721.1 | 748.8 |
+| Shared Servo 0.1.17, prior host | 1,678.1 | 3,624.3 | 1,607.9 | 1,632.1 |
+| Shared Servo 0.1.18 | 2,035.4 | 3,363.9 | 1,352.7 | 1,381.9 |
+| Shared Servo 0.1.18, repeat | 1,788.8 | 3,395.1 | 1,373.5 | 1,397.6 |
+
+All values are medians in MiB across five job samples at 21–25 seconds on the RX 9070 XT. GPU counters can count shared allocations multiple times. Each fresh signed-out profile opened the same eight public addresses on a non-input Windows desktop and switched through every tab back to the first. The prior host ran before adding the new executable hash to Astra. The paired WebView2 and new Servo runs used the same final executable. Live content varies. No tabs were deliberately unloaded.
+
+WebView2 visited eight visible render widgets with distinct controllers and retained the same eight controllers through sampling. Hidden widgets may lose their size or detach, so the cycle check tracks controller identity across the whole traversal. All eight navigations succeeded with six distinct final URLs. Each Servo run had eight docked views and eight X load markers. These checks do not establish matching pixels, signed-in behavior or playback.
+
+The new shared host halves both picture tile dimensions and shrinks three atlas dimensions from 2048 to 1024. After 450 ms with the painter hidden it requests WebRender cache reclamation and processes asynchronous resource updates without presenting. The page, rendering context and script state stay alive. A separate diagnostic run measured 1,659.5 MiB resident with 24 runtimes, 403.4 MiB JavaScript malloc, 261.5 MiB used GC heap, 102.3 MiB JavaScript non-heap, 135.5 MiB WebRender images and 99.6 MiB layout. These counters can overlap and do not identify the cause of the entire gap. The interpreter trial used 1,760.2 MiB. Neither diagnostic was used as the ordinary comparison.
+
+Run with a fresh output name and the intended verified host in WebRust2\tabs.
+
+```powershell
+python -B benchmarks/servo_tabs.py --exe .\astra.exe --workload x-public --mode webview2 --mode servo-shared --cycle --regions --out switched.json
+```
+
 ## Eight public X tabs with compact shared rendering in 0.1.104
 
 | Engine | Median private resident RAM | Largest dedicated GPU counter | Sum of dedicated GPU counters |

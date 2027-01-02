@@ -495,6 +495,7 @@ struct App {
     modifiers: [bool; 3],
     servo_tabs: HashMap<u64, servo_tabs::Session>,
     eager_servo_trial: bool,
+    cycle_trial: bool,
     native_players: Vec<native_player::Session>,
     player_hold: std::cell::Cell<Option<native_player::Hold>>,
     native_attempts: HashMap<u64, native_player::Attempt>,
@@ -531,6 +532,7 @@ impl App {
         navigation::sanitize(&mut state);
         extension_ui::pins::sanitize(&mut state.settings);
         let mut eager_servo_trial = false;
+        let mut cycle_trial = false;
         // Explicit opt-in for a local comparison. Only applies to an X Home launch.
         if !a.private && a.root.is_some() && a.urls.iter().any(|url| url == "https://x.com/home") {
             use model::settings::SiteEngine;
@@ -540,12 +542,14 @@ impl App {
                 _ => None,
             };
             if let Some(choice) = choice {
-                eager_servo_trial = choice == SiteEngine::ForceServo
-                    && a.no_first
+                let eight_tab_trial = a.no_first
                     && a.no_restore
                     && a.urls.len() == 8
                     && a.urls.iter().all(|u| u.starts_with("https://x.com/"))
                     && std::env::var("ASTRA_SERVO_BENCH_ALL").as_deref() == Ok("1");
+                eager_servo_trial = eight_tab_trial && choice == SiteEngine::ForceServo;
+                cycle_trial =
+                    eight_tab_trial && std::env::var("ASTRA_SERVO_CYCLE").as_deref() == Ok("1");
                 state.settings.set_site_engine("https://x.com/", choice);
             }
         }
@@ -647,6 +651,7 @@ impl App {
             modifiers: [false; 3],
             servo_tabs: HashMap::new(),
             eager_servo_trial,
+            cycle_trial,
             native_players: Vec::new(),
             player_hold: std::cell::Cell::new(None),
             native_attempts: HashMap::new(),
@@ -930,9 +935,7 @@ impl App {
         let timer = unsafe { SetTimer(null_mut(), 0, 750, Some(expire_previews)) };
         // The disposable eight-tab benchmark can exercise the real tab switch path
         // on its non-input desktop. No global keyboard or mouse events are sent.
-        let mut cycle = (self.eager_servo_trial
-            && std::env::var("ASTRA_SERVO_CYCLE").as_deref() == Ok("1"))
-        .then(|| (Instant::now(), 8u8));
+        let mut cycle = self.cycle_trial.then(|| (Instant::now(), 8u8));
         let mut active_trial = (!self.profile.private
             && std::env::var("ASTRA_X_ACTIVE_TRIAL").as_deref() == Ok("1"))
         .then(Instant::now);
@@ -1001,8 +1004,12 @@ impl App {
                 self.poll_servo()?;
                 if let Some((started, remaining)) = cycle.as_mut() {
                     if started.elapsed() >= std::time::Duration::from_secs(9)
-                        && self.servo_tabs.len() == 8
-                        && self.servo_tabs.values().all(servo_tabs::Session::attached)
+                        && if self.eager_servo_trial {
+                            self.servo_tabs.len() == 8
+                                && self.servo_tabs.values().all(servo_tabs::Session::attached)
+                        } else {
+                            self.live.len() == 8
+                        }
                     {
                         if let [window] = self.state.session.windows.as_slice() {
                             queue(Msg::Act(window.id, Action::NextTab));

@@ -375,9 +375,15 @@ const SHARED_TAB_SHA256: Option<[u8; 32]> = Some([
 ]);
 
 // WebRust2 0.1.17, 592efbf, Windows x64 ANGLE build 53271700767.
-const TAB_SHA256: Option<[u8; 32]> = Some([
+const COMPACT_TAB_SHA256: Option<[u8; 32]> = Some([
     0x39, 0x5d, 0xb1, 0x86, 0xa1, 0xf9, 0x9f, 0xbb, 0x0e, 0xfb, 0x6b, 0x57, 0x7e, 0x61, 0x45, 0xb4,
     0xb9, 0x8b, 0xe8, 0x17, 0x6b, 0xc1, 0xc7, 0x8b, 0x31, 0x12, 0x0c, 0x8e, 0xc8, 0xa3, 0x0c, 0xf7,
+]);
+
+// WebRust2 0.1.18, a502e0e, Windows x64 ANGLE build 53274442287.
+const TAB_SHA256: Option<[u8; 32]> = Some([
+    0xb8, 0x8e, 0x31, 0x12, 0x29, 0xbd, 0xa6, 0xbd, 0x76, 0xab, 0x17, 0x19, 0x9a, 0xe3, 0xcb, 0x63,
+    0xbd, 0xd7, 0x84, 0xf8, 0xfc, 0xcf, 0x36, 0x25, 0xc0, 0xc2, 0x79, 0x3b, 0x08, 0x2e, 0x16, 0x9a,
 ]);
 
 fn prepare_tab_stage(stage: &Path) -> io::Result<(Vec<File>, [u8; 32])> {
@@ -396,7 +402,13 @@ fn prepare_tab_stage(stage: &Path) -> io::Result<(Vec<File>, [u8; 32])> {
     let mut binary = open_locked(&folder.join(executable), false)?;
     let pin = sha256(&mut binary)?;
     let approved = if optional {
-        [TAB_SHA256, SHARED_TAB_SHA256, PREVIOUS_TAB_SHA256].contains(&Some(pin))
+        [
+            TAB_SHA256,
+            COMPACT_TAB_SHA256,
+            SHARED_TAB_SHA256,
+            PREVIOUS_TAB_SHA256,
+        ]
+        .contains(&Some(pin))
     } else {
         MSE_SHA256 == Some(pin)
     };
@@ -450,8 +462,8 @@ fn launch_docked(url: &Url, share: bool) -> io::Result<DockedProcess> {
         .arg(url.as_str());
     // The reviewed MSE fallback predates the shared window protocol.
     let (mut process, controls) =
-        if share && [TAB_SHA256, SHARED_TAB_SHA256].contains(&Some(host_pin)) {
-            if Some(host_pin) == TAB_SHA256 {
+        if share && [TAB_SHA256, COMPACT_TAB_SHA256, SHARED_TAB_SHA256].contains(&Some(host_pin)) {
+            if [TAB_SHA256, COMPACT_TAB_SHA256].contains(&Some(host_pin)) {
                 let trial = env::var("ASTRA_X_TAB_TRIAL").as_deref() == Ok("servo")
                     && env::var("ASTRA_SERVO_BENCH_ALL").as_deref() == Ok("1");
                 let policy = match env::var("ASTRA_SERVO_TAB_MEMORY").as_deref() {
