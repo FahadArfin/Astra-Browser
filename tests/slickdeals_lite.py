@@ -232,6 +232,41 @@ def measure(executable, script):
         report["scrollY"] = evaluate("scrollY")
         report["expandedRendererMemory"] = renderer_memory(cdp, metrics, document_pid)
 
+        report["discounts"] = evaluate("""
+            (() => {
+                const savings = [...document.querySelectorAll('#astra-lite li .saving')];
+                return {count: savings.length, correct: savings.every(badge => {
+                    const card = badge.closest('li');
+                    const amount = tag => Math.round(Number(card.querySelector(tag).textContent.replace(/[$,]/g,''))*100);
+                    const original = amount('s'), current = amount('b');
+                    const pct = Math.min(current ? 99 : 100, Math.round((original-current)*100/original));
+                    return original > current && badge.textContent === (pct ? pct+'% off · ' : '')+
+                        'Save $'+((original-current)/100).toFixed(2);
+                })};
+            })()
+        """)
+        if not report["discounts"]["count"] or not report["discounts"]["correct"]:
+            raise RuntimeError("No verifiable discounts or inconsistent prices")
+        previous_y = evaluate("scrollY")
+        evaluate("""
+            [...document.querySelectorAll('#astra-lite li .comments')]
+                .find(button => parseInt(button.textContent) > 0).click()
+        """)
+        report["preview"] = wait_for("inline comments", lambda: evaluate("""
+            (() => {
+                const dialog = document.querySelector('dialog[open]');
+                const comments = dialog?.querySelectorAll('article p');
+                return comments?.length && {count: comments.length,
+                    text: Array.from(comments).every(p => p.textContent.trim() && !p.children.length),
+                    discussion: dialog.querySelector('a').hash === '#commentsSection'};
+            })()
+        """), 9)
+        if not (report["preview"]["count"] <= 8 and report["preview"]["text"] and report["preview"]["discussion"]):
+            raise RuntimeError("Invalid discussion preview")
+        evaluate("document.querySelector('dialog button').click()")
+        if evaluate("!!document.querySelector('dialog[open]')") or evaluate("scrollY") != previous_y:
+            raise RuntimeError("Closing discussion did not preserve feed position")
+
         full_site = evaluate("document.querySelector('#astra-full').href")
         if full_site not in (URL + "?astra=full", "https://www.slickdeals.net/?astra=full"):
             raise RuntimeError("The Lite Full Site link did not point to the public homepage opt-out")
