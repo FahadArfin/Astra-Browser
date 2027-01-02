@@ -30,11 +30,40 @@
     let released = 0, deferred = 0, distance;
     const margin = 320;
     let visible, automatic, queued, dwell;
+    // Count deltas on existing media events. No frame callbacks or retained clips.
+    const frameStats = {__proto__: null, startFrames: 0, startDrops: 0,
+        steadyFrames: 0, steadyDrops: 0, scrollFrames: 0, scrollDrops: 0, stalls: 0};
+    const observations = new WeakMap();
+    let lastScroll = -Infinity;
+    function recordFrames(video, start = false) {
+        if (!video || !media.has(video) || !video.getVideoPlaybackQuality) return;
+        const prior = observations.get(video);
+        if (!prior && !start) return;
+        const now = performance.now();
+        const quality = video.getVideoPlaybackQuality();
+        const total = quality.totalVideoFrames, drops = quality.droppedVideoFrames;
+        if (prior && prior.total <= total && prior.drops <= drops && !document.hidden) {
+            const phase = now - lastScroll < 350 ? 'scroll' :
+                now - prior.started <= 1100 ? 'start' : 'steady';
+            frameStats[phase + 'Frames'] += total - prior.total;
+            frameStats[phase + 'Drops'] += drops - prior.drops;
+        }
+        if (!prior || start || total < prior.total) {
+            observations.set(video, {started: now, total, drops});
+        } else {
+            prior.total = total;
+            prior.drops = drops;
+        }
+    }
     // Reuse one timer. Never pause an existing preview just because the feed moved.
     function settlePreview() {
         if (!queued || queued === automatic) return;
-        previewDue = performance.now() + 160;
-        if (dwell === undefined) dwell = setTimeout(checkPreview, 160);
+        const now = performance.now();
+        // Starting a cold MediaSource commits a buffer we cannot safely evict.
+        // Wait through short wheel pauses, but keep returns to a warm clip fast.
+        const delay = media.get(queued)?.held && now - lastScroll < 400 ? 360 : 160;
+        previewDue = now + delay;
+        if (dwell === undefined) dwell = setTimeout(checkPreview, delay);
     }
     // Coalesce scroll bursts without allocating a fresh timer for each event.
     let previewDue = 0;
@@ -57,7 +86,7 @@
     function choosePreview() {
         let best = null, score = 0;
         if (visible && !document.hidden && !document.fullscreenElement &&
-            !document.pictureInPictureElement && !document.querySelector(dialog)) {
+            !document.pictureInPictureElement) {
             for (const v of trackedElements(videos)) {
                 const state = media.get(v);
                 if (!v.isConnected || !state) continue;
@@ -69,12 +98,15 @@
                     v.error || v.ended || v.srcObject || v.mediaKeys ||
                     v.remote && v.remote.state !== 'disconnected' ||
                     (!state.held && !sourceOf(v) && !v.querySelector('source'))) continue;
-                if (state.ratio > score || (state.ratio === score && v === automatic)) {
+                // Keep the current clip when adjacent previews are nearly tied.
+                const priority = state.ratio + (v === automatic ? 0.15 : 0);
+                if (priority > score || (priority === score && v === automatic)) {
                     best = v;
-                    score = state.ratio;
+                    score = priority;
                 }
             }
         }
+        if (best && document.querySelector(dialog)) best = null;
         if (automatic && automatic !== best) relinquish();
         if (queued === best) return;
         clearTimeout(dwell);
@@ -150,7 +182,9 @@
     function revoke(...args) {
         const result = Reflect.apply(revokeURL, this, args);
         if (typeof args[0] === 'string' && args[0].startsWith('blob:')) {
+            const ordinaryBlob = sources.get(args[0]) === null;
             sources.delete(args[0]);
+            if (ordinaryBlob) return result;
             for (const v of allVideos()) {
                 const state = media.get(v);
                 if (state.held === args[0]) {
@@ -509,6 +543,10 @@
             if (!removedElements) {
                 for (const node of record.removedNodes) {
                     if (node.nodeType !== Node.ELEMENT_NODE) continue;
+                    // Text, icons and counters churn often. Only a removed media
+                    // subtree can invalidate our index of videos and photos.
+                    if (node.localName !== 'video' && node.localName !== 'img' &&
+                        (!node.childElementCount || !node.querySelector('video, img'))) continue;
                     removedElements = true;
                     break;
                 }
@@ -632,6 +670,8 @@
     for (const type of ['pause', 'ended']) {
         document.addEventListener(type, event => {
             if (!visible) return;
+            recordFrames(event.target);
+            observations.delete(event.target);
             if (event.target === automatic && automatic.paused) {
                 const state = media.get(automatic);
                 if (state) state.blocked = true;
@@ -640,7 +680,17 @@
             choosePreview();
         }, options);
     }
-    document.addEventListener('scroll', settlePreview, {passive: true, signal: listeners.signal});
+    document.addEventListener('scroll', () => {
+        lastScroll = performance.now();
+        settlePreview();
+    }, {passive: true, signal: listeners.signal});
+    document.addEventListener('playing', e => recordFrames(e.target, true), options);
+    document.addEventListener('timeupdate', e => recordFrames(e.target), options);
+    document.addEventListener('waiting', e => {
+        const v = e.target;
+        if (observations.has(v) && !v.paused && !v.seeking && !document.hidden) frameStats.stalls++;
+    }, options);
+    document.addEventListener('loadstart', e => observations.delete(e.target), options);
     document.addEventListener('visibilitychange', refreshVideos, options);
     document.addEventListener('fullscreenchange', refreshVideos, options);
     window.addEventListener('pagehide', event => {
@@ -651,6 +701,7 @@
     Object.defineProperties(stop, {
         setSmart: {value: setSmart},
         smart: {get: () => !!visible},
+        frameStats: {get: () => ({...frameStats})},
         held: {get: () => {
             let count = 0;
             for (const v of trackedElements(videos)) if (v.isConnected && media.get(v).held) count++;

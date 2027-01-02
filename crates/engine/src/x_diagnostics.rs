@@ -33,6 +33,10 @@ const PAGE_STATS: &str = r#"(() => {
     const direct = emptyAggregate();
     const other = emptyAggregate();
     const offscreen = emptyAggregate();
+    const emptyPlayback = () => ({__proto__: null, media: emptyAggregate(), played: 0,
+        quality: {__proto__: null, qualityVideos: 0, total: 0, dropped: 0}});
+    const playingVideos = emptyPlayback();
+    const pausedVideos = emptyPlayback();
     const frames = {__proto__: null, qualityVideos: 0, decodeVideos: 0, total: 0, dropped: 0, decoded: 0};
     const posterSources = new Set();
     function addVideo(aggregate, seconds) {
@@ -46,9 +50,25 @@ const PAGE_STATS: &str = r#"(() => {
     const validCounter = value => Number.isSafeInteger(value) && value >= 0;
     const counter = value => validCounter(value) ?
         Math.min(value, 0xffffffff) : 0;
+    const frameStats = lightweightXActive ? lightweightX.frameStats : null;
+    const videoIntervals = frameStats ? {
+        __proto__: null,
+        startFrames: counter(frameStats.startFrames),
+        startDrops: counter(frameStats.startDrops),
+        steadyFrames: counter(frameStats.steadyFrames),
+        steadyDrops: counter(frameStats.steadyDrops),
+        scrollFrames: counter(frameStats.scrollFrames),
+        scrollDrops: counter(frameStats.scrollDrops),
+        stalls: counter(frameStats.stalls),
+    } : null;
+    function addQuality(aggregate, total, dropped) {
+        aggregate.qualityVideos++;
+        aggregate.total += total;
+        aggregate.dropped += dropped;
+    }
     let mediaLimited = videos.length > videoLimit;
-    let bufferedSeconds = 0, paused = 0, noPreload = 0, withFrames = 0;
-    let played = 0, withMediaKeys = 0, withRemotePlayback = 0;
+    let bufferedSeconds = 0, noPreload = 0, withFrames = 0;
+    let withMediaKeys = 0, withRemotePlayback = 0;
     let width = 0;
     let height = 0;
     for (let i = 0; i < Math.min(videos.length, videoLimit); i++) {
@@ -57,13 +77,14 @@ const PAGE_STATS: &str = r#"(() => {
             width = video.videoWidth;
             height = video.videoHeight;
         }
-        if (video.paused) paused++;
+        const playback = video.paused ? pausedVideos : playingVideos;
         if (video.preload === 'none') noPreload++;
         const quality = video.getVideoPlaybackQuality?.();
         if (validCounter(quality?.totalVideoFrames) && validCounter(quality?.droppedVideoFrames)) {
-            frames.qualityVideos++;
-            frames.total += counter(quality.totalVideoFrames);
-            frames.dropped += counter(quality.droppedVideoFrames);
+            const total = counter(quality.totalVideoFrames);
+            const dropped = counter(quality.droppedVideoFrames);
+            addQuality(frames, total, dropped);
+            addQuality(playback.quality, total, dropped);
         }
         if (quality?.totalVideoFrames > 0) withFrames++;
         const decoded = video.webkitDecodedFrameCount;
@@ -71,7 +92,7 @@ const PAGE_STATS: &str = r#"(() => {
             frames.decodeVideos++;
             frames.decoded += counter(decoded);
         }
-        if (video.played.length > 0) played++;
+        if (video.played.length > 0) playback.played++;
         if (video.mediaKeys) withMediaKeys++;
         const remoteState = video.remote?.state;
         if (remoteState === 'connecting' || remoteState === 'connected') withRemotePlayback++;
@@ -93,6 +114,7 @@ const PAGE_STATS: &str = r#"(() => {
             }
         }
         bufferedSeconds += seconds;
+        addVideo(playback.media, seconds);
         // Only the source category leaves the page. Never return a source identifier.
         const source = video.srcObject ? '' : (video.currentSrc || video.src);
         if (source.startsWith('blob:')) addVideo(blob, seconds);
@@ -167,12 +189,12 @@ const PAGE_STATS: &str = r#"(() => {
         posts: document.querySelectorAll('article, [role="article"], [data-testid="tweet"], [data-testid="post"]').length,
         videos: videos.length,
         images: images.length,
-        imageArea, frames,
-        bufferedSeconds, paused, noPreload, withFrames,
+        imageArea, frames, videoIntervals, playingVideos, pausedVideos,
+        bufferedSeconds, noPreload, withFrames,
         width,
         height,
         mediaLimited,
-        played, withMediaKeys, withRemotePlayback,
+        withMediaKeys, withRemotePlayback,
         blob, direct, other, offscreen,
         lightweightXActive,
         smartAutoplay: lightweightXActive && !!lightweightX.smart,
@@ -222,11 +244,49 @@ impl VideoAggregate {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct VideoFrames {
+struct PlaybackQuality {
     quality_videos: u32,
-    decode_videos: u32,
     total: u64,
     dropped: u64,
+}
+
+impl PlaybackQuality {
+    fn report(&self) -> String {
+        if self.quality_videos == 0 {
+            format!("playback quality {UNAVAILABLE}")
+        } else {
+            format!(
+                "{} playback frames · {} dropped · {} reporting quality",
+                self.total, self.dropped, self.quality_videos,
+            )
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct VideoPlayback {
+    media: VideoAggregate,
+    played: u32,
+    quality: PlaybackQuality,
+}
+
+impl VideoPlayback {
+    fn report(&self, label: &str) -> String {
+        format!(
+            "{} · {} with played ranges · {}",
+            self.media.report(label),
+            self.played,
+            self.quality.report()
+        )
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VideoFrames {
+    #[serde(flatten)]
+    quality: PlaybackQuality,
+    decode_videos: u32,
     decoded: u64,
 }
 
@@ -240,15 +300,35 @@ impl VideoFrames {
                 self.decoded, self.decode_videos
             )
         };
-        let quality = if self.quality_videos == 0 {
-            format!("playback quality {UNAVAILABLE}")
-        } else {
-            format!(
-                "{} playback frames · {} dropped · {} reporting quality",
-                self.total, self.dropped, self.quality_videos,
-            )
-        };
+        let quality = self.quality.report();
         format!("Video frame counters    {decoded} · {quality}")
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VideoIntervals {
+    start_frames: u32,
+    start_drops: u32,
+    steady_frames: u32,
+    steady_drops: u32,
+    scroll_frames: u32,
+    scroll_drops: u32,
+    stalls: u32,
+}
+
+impl VideoIntervals {
+    fn report(&self) -> String {
+        format!(
+            "Video intervals    startup {} frames / {} dropped · steady {} frames / {} dropped · scrolling {} frames / {} dropped · {} stalls",
+            self.start_frames,
+            self.start_drops,
+            self.steady_frames,
+            self.steady_drops,
+            self.scroll_frames,
+            self.scroll_drops,
+            self.stalls,
+        )
     }
 }
 
@@ -310,7 +390,6 @@ struct Page {
     videos: u32,
     images: u32,
     buffered_seconds: f64,
-    paused: u32,
     no_preload: u32,
     with_frames: u32,
     width: u32,
@@ -324,7 +403,6 @@ struct Page {
     resumed: u32,
     assignments: u32,
     holds: u32,
-    played: u32,
     with_media_keys: u32,
     with_remote_playback: u32,
     blob: VideoAggregate,
@@ -332,6 +410,9 @@ struct Page {
     other: VideoAggregate,
     offscreen: VideoAggregate,
     frames: VideoFrames,
+    playing_videos: VideoPlayback,
+    paused_videos: VideoPlayback,
+    video_intervals: Option<VideoIntervals>,
     image_area: ImageArea,
 }
 
@@ -456,7 +537,7 @@ fn buffered_time(seconds: f64, qualifier: &str) -> String {
 
 impl Snapshot {
     fn report(&self) -> String {
-        let mut rows = Vec::with_capacity(28);
+        let mut rows = Vec::with_capacity(31);
         if let Some(heap) = &self.heap {
             rows.push(format!(
                 "JavaScript heap (V8 isolate)    {} used · {} allocated",
@@ -506,12 +587,18 @@ impl Snapshot {
                     page.assignments, page.holds,
                 ));
             }
+            if let Some(intervals) = &page.video_intervals {
+                rows.push(intervals.report());
+            }
             if page.videos > 0 {
                 rows.push(format!(
                     "Video states    {} paused · {} preload disabled · {} with frame history · {} with played ranges",
-                    page.paused, page.no_preload, page.with_frames, page.played
+                    page.paused_videos.media.count, page.no_preload, page.with_frames,
+                    u64::from(page.paused_videos.played) + u64::from(page.playing_videos.played),
                 ));
                 rows.push(page.frames.report());
+                rows.push(page.playing_videos.report("unpaused at sample"));
+                rows.push(page.paused_videos.report("paused at sample"));
                 let buffered = buffered_time(page.buffered_seconds, " in total");
                 let dimensions = if page.width > 0 && page.height > 0 {
                     format!("largest intrinsic frame {} × {}", page.width, page.height)
@@ -541,7 +628,7 @@ impl Snapshot {
             rows.push(format!("Connected elements    {UNAVAILABLE}"));
         }
         rows.push(String::new());
-        rows.push("One-time readings from separate browser calls. The heap can include other contexts in the same V8 isolate. Element counts cover the top-level document. Buffered time measures playback duration. Frame counts reflect playback history. Image area uses intrinsic dimensions already available on image elements, including poster thumbnails, and assigns each source to its nearest occurrence. Browser RAM, decoded media memory, GPU memory, and memory leaks require separate measurements.".into());
+        rows.push("One-time readings from separate browser calls. The heap can include other contexts in the same V8 isolate. Element counts cover the top-level document. Buffered time measures playback duration. Frames grouped by pause state reflect each video's history through the sample. Video intervals count frames observed by Lightweight X during this page visit. Image area uses intrinsic dimensions already available on image elements, including poster thumbnails, and assigns each source to its nearest occurrence. Browser RAM, decoded media memory, GPU memory, and memory leaks require separate measurements.".into());
         rows.join("\n")
     }
 }
@@ -569,8 +656,8 @@ mod tests {
             dom: None,
             page: parse(
                 r#"{
-                    "posts":5,"videos":2,"images":7,"paused":2,"noPreload":1,
-                    "withFrames":1,"played":1,"withMediaKeys":1,"withRemotePlayback":0,
+                    "posts":5,"videos":2,"images":7,"noPreload":1,
+                    "withFrames":2,"withMediaKeys":1,"withRemotePlayback":0,
                     "bufferedSeconds":5.125,"width":640,"height":360,"mediaLimited":true,
                     "lightweightXActive":true,"smartAutoplay":true,"released":4,"deferred":8,"held":1,"resumed":6,"assignments":9,"holds":7,
                     "blob":{"count":1,"buffered":1,"seconds":3},
@@ -578,6 +665,9 @@ mod tests {
                     "other":{"count":0,"buffered":0,"seconds":0},
                     "offscreen":{"count":1,"buffered":1,"seconds":3},
                     "frames":{"qualityVideos":2,"decodeVideos":1,"total":37,"dropped":2,"decoded":35},
+                    "playingVideos":{"media":{"count":1,"buffered":1,"seconds":2.125},"played":1,"quality":{"qualityVideos":1,"total":27,"dropped":1}},
+                    "pausedVideos":{"media":{"count":1,"buffered":1,"seconds":3},"played":1,"quality":{"qualityVideos":1,"total":10,"dropped":1}},
+                    "videoIntervals":{"startFrames":10,"startDrops":1,"steadyFrames":20,"steadyDrops":2,"scrollFrames":30,"scrollDrops":3,"stalls":4,"extra":"https://example.org"},
                     "imageArea":{
                         "limited":true,"total":{"count":4,"pixels":128000},
                         "media":{"count":1,"pixels":96000},"avatars":{"count":1,"pixels":4000},
@@ -599,8 +689,11 @@ mod tests {
             "Video source actions (Lightweight X)    4 buffers released · 8 preload hints · 1 blob videos currently held · 6 blob videos restored in total"
         ));
         assert!(text.contains("9 connected blob assignments · 7 deferrals in total"));
-        assert!(text.contains("1 with frame history · 1 with played ranges"));
+        assert!(text.contains("2 with frame history · 2 with played ranges"));
         assert!(text.contains("Video frame counters    35 decoded frames · 1 reporting decode · 37 playback frames · 2 dropped · 2 reporting quality"));
+        assert!(text.contains("Video unpaused at sample    1 total · 1 with buffers · 2.1 s buffered · 1 with played ranges · 27 playback frames · 1 dropped · 1 reporting quality"));
+        assert!(text.contains("Video paused at sample    1 total · 1 with buffers · 3.0 s buffered · 1 with played ranges · 10 playback frames · 1 dropped · 1 reporting quality"));
+        assert!(text.contains("Video intervals    startup 10 frames / 1 dropped · steady 20 frames / 2 dropped · scrolling 30 frames / 3 dropped · 4 stalls"));
         assert!(text.contains(
             "Video (partial sample)    5.1 s buffered in total · largest intrinsic frame 640 × 360"
         ));
@@ -649,21 +742,33 @@ mod tests {
                 img('https://pbs.twimg.com.example.test/media/sensitive-other', 5, 10, box(0, 0)),
                 img('https://example.test/sensitive-lazy', 0, 0, box(0, 0)),
             ];
-            const videos = [{...video, webkitDecodedFrameCount: 11,
+            const videos = [{...video, webkitDecodedFrameCount: 11, paused: false,
+                played: [{}], buffered: {length: 1, start: () => 2, end: () => 5},
                 getVideoPlaybackQuality: () => ({totalVideoFrames: 10, droppedVideoFrames: 2}),
+            }, {...video, buffered: {length: 1, start: () => 0, end: () => 4},
+                getVideoPlaybackQuality: () => ({totalVideoFrames: 20, droppedVideoFrames: 1}),
             }, video];
-            function run(images, videos) {
+            function run(images, videos, frameStats) {
                 const window = {innerWidth: 800, innerHeight: 600};
                 window.top = window;
                 const location = {protocol: 'https:', port: '', hostname: 'x.com'};
                 const document = {images, querySelectorAll: query => query === 'video' ? videos : []};
+                if (frameStats) document[Symbol.for('astra.lightweightX')] = Object.assign(() => {}, {frameStats});
                 const serialized = JSON.stringify(vm.runInNewContext(script, {window, location, document}));
                 assert.doesNotMatch(serialized, /sensitive|https:|blob:/);
                 return JSON.parse(serialized);
             }
-            const report = run(images, videos);
+            const report = run(images, videos, {startFrames: 2, startDrops: 1,
+                steadyFrames: 8, steadyDrops: 0, scrollFrames: 10, scrollDrops: -2,
+                stalls: 2, source: 'https://example.test/sensitive-interval'});
             const aggregate = (count, pixels) => ({count, pixels});
-            assert.deepEqual(report.frames, {qualityVideos: 1, decodeVideos: 1, total: 10, dropped: 2, decoded: 11});
+            assert.deepEqual(report.frames, {qualityVideos: 2, decodeVideos: 1, total: 30, dropped: 3, decoded: 11});
+            assert.deepEqual(report.playingVideos, {media: {count: 1, buffered: 1, seconds: 3},
+                played: 1, quality: {qualityVideos: 1, total: 10, dropped: 2}});
+            assert.deepEqual(report.pausedVideos, {media: {count: 2, buffered: 1, seconds: 4},
+                played: 0, quality: {qualityVideos: 1, total: 20, dropped: 1}});
+            assert.deepEqual(report.videoIntervals, {startFrames: 2, startDrops: 1, steadyFrames: 8,
+                steadyDrops: 0, scrollFrames: 10, scrollDrops: 0, stalls: 2});
             assert.deepEqual(report.imageArea, {
                 limited: false, total: aggregate(5, 7850),
                 media: aggregate(1, 6000), avatars: aggregate(1, 1000),
@@ -677,6 +782,7 @@ mod tests {
             assert.equal(bounded.imageArea.limited, true);
             assert.deepEqual(bounded.imageArea.total, aggregate(1, 4000));
             assert.equal(bounded.frames.decodeVideos, 0);
+            assert.equal(bounded.videoIntervals, null);
         "#;
         let output = std::process::Command::new("node")
             .args(["-e", fixture, PAGE_STATS])

@@ -256,6 +256,7 @@ def verify_smart(cdp, session, data):
         raise AssertionError("Half-visible previews must remain deferred")
     evaluate("first.video.scrollIntoView({block:'center'})")
     evaluate("new Promise(r => {let n = 0; const id = setInterval(() => {scrollBy(0, 3); if (++n === 5) {clearInterval(id); r()}}, 55)})")
+    evaluate("new Promise(r => setTimeout(r, 225))")
     if evaluate("first.snapshot().sourceOpens"):
         raise AssertionError("Scrolling opened a transient preview")
     evaluate("first.until(s => s.time > 0 && s.muted && !s.paused && !second.snapshot().sourceOpens, 'First preview')")
@@ -263,6 +264,10 @@ def verify_smart(cdp, session, data):
     evaluate("second.until(s => s.time > 0 && s.muted && !s.paused && first.video.paused, 'Handoff')")
     evaluate("first.video.scrollIntoView({block:'center'})")
     evaluate("first.until(s => !s.paused && s.time > 0 && s.sourceOpens === 1 && second.video.paused, 'Resume')")
+    evaluate("first.video.currentTime = 7")
+    evaluate("first.until(s => !s.seeking && s.time >= 6.95 && s.sourceOpens === 1, 'Seek after handoff')")
+    evaluate("first.video.currentTime = 1")
+    evaluate("first.until(s => !s.seeking && s.time >= .95 && s.time < 3 && s.sourceOpens === 1, 'Rewind after handoff')")
     click(cdp, session, "#first video")
     evaluate("new Promise(r => setTimeout(r, 300))")
     if not evaluate("first.video.paused && second.video.paused"):

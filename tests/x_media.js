@@ -14,6 +14,8 @@ class Element {
         this.isConnected = true;
         parent?.children.push(this);
     }
+    get childElementCount() { return this.children.length; }
+    querySelector(selector) { return this.querySelectorAll(selector)[0] ?? null; }
     get parentElement() { return this.parent; }
     matches(selector) {
         return selector.split(', ').some(part => {
@@ -337,11 +339,23 @@ for (const clip of smartObserver.nodes) clip.paused = true;
 document.querySelector = () => null;
 smartObserver.callback([{target: returning, isIntersecting: true, intersectionRatio: 1,
     boundingClientRect: {width: 160, height: 90}}]);
+let quality = {totalVideoFrames: 10, droppedVideoFrames: 1};
+returning.getVideoPlaybackQuality = () => quality;
+dispatch('playing', returning);
+now += 40;
+quality = {totalVideoFrames: 14, droppedVideoFrames: 2};
+dispatch('timeupdate', returning);
+assert.equal(stats.frameStats.startFrames, 4);
+assert.equal(stats.frameStats.startDrops, 1);
 const dwellSerial = serial;
 for (let i = 0; i < 100; i++) {
     now++;
     dispatch('scroll', document);
 }
+quality = {totalVideoFrames: 20, droppedVideoFrames: 3};
+dispatch('timeupdate', returning);
+assert.equal(stats.frameStats.scrollFrames, 6);
+assert.equal(stats.frameStats.scrollDrops, 1);
 assert.equal(serial, dwellSerial);
 assert.ok(timers.has(dwellSerial));
 const checkDeadline = timers.get(dwellSerial);
