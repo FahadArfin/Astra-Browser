@@ -21,53 +21,81 @@ FIXTURE = """
 (url => {
     document.body.innerHTML = `
         <main style="min-height: 4500px">
-            <article data-testid="tweet" style="padding-top: 3000px">
-                <div data-testid="videoPlayer">
-                    <video width="160" height="90" muted preload="auto"
-                        poster="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='90'/%3E">
-                    </video>
-                    <button data-testid="playButton">Play</button>
-                    <button id="seek">Seek to seven seconds</button>
-                </div>
-            </article>
+            <article data-testid="tweet" style="padding-top: 3000px"></article>
         </main>`;
-    const video = document.querySelector('video');
-    const play = document.querySelector('button');
-    const seek = document.querySelector('#seek');
-    const clicks = [];
-    play.addEventListener('click', event => {
-        clicks.push(event.isTrusted);
-        video.play().catch(error => { window.playError = error.message; });
-    });
-    seek.addEventListener('click', event => {
-        clicks.push(event.isTrusted);
-        video.pause();
-        video.currentTime = 7;
-    });
-    const snapshot = () => ({
-        src: video.getAttribute('src'), currentSrc: video.currentSrc,
-        ready: video.readyState, paused: video.paused, muted: video.muted, seeking: video.seeking,
-        time: video.currentTime, duration: Number.isFinite(video.duration) ? video.duration : null,
-        buffered: video.buffered.length ? video.buffered.end(video.buffered.length - 1) : 0,
-        seekable: video.seekable.length ? video.seekable.end(video.seekable.length - 1) : 0,
-        offscreen: video.getBoundingClientRect().top > 2 * innerHeight,
-        error: video.error?.message || window.playError,
-        clicks,
-    });
-    async function until(condition, label) {
-        const deadline = performance.now() + 6000;
-        do {
-            const state = snapshot();
-            if (state.error) throw Error(label + ': ' + state.error);
-            if (condition(state)) return state;
-            await new Promise(resolve => setTimeout(resolve, 40));
-        } while (performance.now() < deadline);
-        throw Error(label + ': ' + JSON.stringify(snapshot()));
+    const article = document.querySelector('article');
+
+    function makePlayer(id, sourceState = () => ({})) {
+        const player = document.createElement('div');
+        player.id = id;
+        player.dataset.testid = 'videoPlayer';
+        player.innerHTML = `
+            <video width="160" height="90" muted preload="auto"
+                poster="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='90'/%3E">
+            </video>
+            <button data-testid="playButton">Play</button>
+            <button data-testid="seekButton">Seek to seven seconds</button>`;
+        const video = player.querySelector('video');
+        const clicks = [];
+        let playError;
+        player.querySelector('[data-testid=playButton]').addEventListener('click', event => {
+            clicks.push(event.isTrusted);
+            video.play().catch(error => { playError = error.message; });
+        });
+        player.querySelector('[data-testid=seekButton]').addEventListener('click', event => {
+            clicks.push(event.isTrusted);
+            video.pause();
+            video.currentTime = 7;
+        });
+        const snapshot = () => ({
+            src: video.getAttribute('src'), currentSrc: video.currentSrc,
+            ready: video.readyState, paused: video.paused, muted: video.muted, seeking: video.seeking,
+            time: video.currentTime, duration: Number.isFinite(video.duration) ? video.duration : null,
+            buffered: video.buffered.length ? video.buffered.end(video.buffered.length - 1) : 0,
+            seekable: video.seekable.length ? video.seekable.end(video.seekable.length - 1) : 0,
+            offscreen: video.getBoundingClientRect().top > 2 * innerHeight,
+            error: video.error?.message || playError,
+            clicks,
+            ...sourceState(),
+        });
+        async function until(condition, label) {
+            const deadline = performance.now() + 6000;
+            do {
+                const state = snapshot();
+                if (state.error) throw Error(label + ': ' + state.error);
+                if (condition(state)) return state;
+                await new Promise(resolve => setTimeout(resolve, 40));
+            } while (performance.now() < deadline);
+            throw Error(label + ': ' + JSON.stringify(snapshot()));
+        }
+        return {player, video, snapshot, until};
     }
-    window.xSeek = {snapshot, until};
+
+    function mountStream(data) {
+        const source = new MediaSource();
+        const url = URL.createObjectURL(source);
+        const stats = document[Symbol.for('astra.lightweightX')];
+        let sourceOpens = 0;
+        const stream = makePlayer('mse-player', () => ({
+            url, sourceOpens, sourceReady: source.readyState, held: stats.held, resumed: stats.resumed,
+        }));
+        source.addEventListener('sourceopen', () => {
+            if (++sourceOpens !== 1) return;
+            const buffer = source.addSourceBuffer('video/mp4; codecs="avc1.42C01E"');
+            buffer.addEventListener('updateend', () => source.endOfStream(), {once: true});
+            buffer.appendBuffer(Uint8Array.from(atob(data), c => c.charCodeAt(0)));
+        });
+        stream.video.src = url;
+        article.append(stream.player);
+        return stream;
+    }
+
+    const clip = makePlayer('mp4-player');
+    article.append(clip.player);
+    window.xSeek = {...clip, mountStream};
     scrollTo(0, 3000);
-    video.src = url;
-    video.load();
+    clip.video.src = url;
+    clip.video.load();
 })
 """
 
@@ -190,9 +218,9 @@ def verify(executable, media, fragmented):
         back = evaluate("new Promise(resolve => setTimeout(() => resolve(xSeek.snapshot()), 150))")
         if back["src"] != MEDIA_URL or not back["paused"] or back["time"] != 0 or back["offscreen"]:
             raise AssertionError(f"The returned video must wait for playback: {back}")
-        click(cdp, session, "[data-testid=playButton]")
+        click(cdp, session, "#mp4-player [data-testid=playButton]")
         evaluate("xSeek.until(s => !s.paused && s.time > 0 && s.seekable >= 11.9, 'Manual playback')")
-        click(cdp, session, "#seek")
+        click(cdp, session, "#mp4-player [data-testid=seekButton]")
         seek = evaluate("""xSeek.until(s => s.paused && !s.seeking && Math.abs(s.time - 7) < 0.05 &&
             s.ready >= 2 && s.buffered >= 11.9, 'Manual seek')""")
         if seek["clicks"] != [True, True]:
@@ -214,31 +242,43 @@ def verify(executable, media, fragmented):
         })()""")
         if counters != {"deferred": 1, "released": 1}:
             raise AssertionError(f"Expected exactly one deferred player and one release: {counters}")
-        # X can also own the bytes via MediaSource. Exercise the actual blob
-        # attachment and SourceBuffer without resetting or replacing either.
-        evaluate("""(data => {
-            const v = document.querySelector('video').cloneNode(false);
-            const source = new MediaSource();
-            const url = URL.createObjectURL(source);
-            source.addEventListener('sourceopen', () => {
-                const b = source.addSourceBuffer('video/mp4; codecs="avc1.42C01E"');
-                b.addEventListener('updateend', () => source.endOfStream(), {once:true});
-                b.appendBuffer(Uint8Array.from(atob(data), c => c.charCodeAt(0)));
-            }, {once:true});
-            v.src = url;
-            document.querySelector('article').append(v);
-            window.stream = {v, source, url};
-        })(""" + json.dumps(base64.b64encode(fragmented).decode()) + ")")
-        evaluate("xSeek.until(() => stream.v.readyState >= 2 && stream.source.readyState === 'ended', 'MSE load')")
+        # Mount a muted timeline player with a MediaSource URL already assigned.
+        data = json.dumps(base64.b64encode(fragmented).decode("ascii"))
+        evaluate(f"window.stream = xSeek.mountStream({data})")
+        deferred = evaluate("new Promise(resolve => setTimeout(() => resolve(stream.snapshot()), 350))")
+        if (deferred["sourceOpens"] or deferred["sourceReady"] != "closed" or deferred["ready"] or
+                deferred["buffered"] or deferred["seekable"] or deferred["clicks"] or deferred.get("error") or
+                not deferred["paused"] or not deferred["muted"] or deferred["offscreen"] or
+                deferred["held"] != 1 or deferred["resumed"] != 0):
+            raise AssertionError(f"MediaSource attached or loaded before manual playback: {deferred}")
+
+        click(cdp, session, "#mse-player [data-testid=playButton]")
+        evaluate("""stream.until(s => !s.paused && s.time > 0 && s.sourceOpens === 1 &&
+            s.sourceReady === 'ended' && s.src === s.url && s.currentSrc === s.url &&
+            s.buffered >= 11.9 && s.seekable >= 11.9 && s.held === 0 && s.resumed === 1,
+            'Manual MediaSource playback')""")
+        click(cdp, session, "#mse-player [data-testid=seekButton]")
+        evaluate("""stream.until(s => s.paused && !s.seeking && Math.abs(s.time - 7) < 0.05 &&
+            s.ready >= 2 && s.buffered >= 11.9, 'Manual MediaSource seek')""")
+
         evaluate("scrollTo(0, 0)")
-        evaluate("new Promise(resolve => setTimeout(resolve, 1600))")
-        if not evaluate("""stream.v.currentSrc === stream.url && stream.v.buffered.end(0) >= 11.9 &&
-                stream.v.getBoundingClientRect().top > innerHeight + 320"""):
-            raise AssertionError("Site-managed media lost its offscreen buffer")
-        evaluate("scrollTo(0, 3000); stream.v.currentTime = 7")
-        evaluate("xSeek.until(() => !stream.v.seeking && stream.v.currentTime === 7 && stream.v.readyState >= 2, 'MSE seek')")
-        return {"browser": version, "mseSeek": 7, "mediaRequests": route.requests, "counts": counters, "initial": initial,
-                "evicted": evicted, "afterManualSeekAndScroll": returned}
+        mse_offscreen = evaluate("new Promise(resolve => setTimeout(() => resolve(stream.snapshot()), 1600))")
+        evaluate("scrollTo(0, 3000)")
+        mse_returned = evaluate("stream.snapshot()")
+        for state in (mse_offscreen, mse_returned):
+            if (state["src"] != state["url"] or state["currentSrc"] != state["url"] or
+                    state["sourceOpens"] != 1 or state["sourceReady"] != "ended" or
+                    state["ready"] < 2 or state["buffered"] < 11.9 or state["seekable"] < 11.9 or
+                    not state["paused"] or state["seeking"] or abs(state["time"] - 7) >= 0.05 or
+                    state["clicks"] != [True, True] or state.get("error") or
+                    state["held"] != 0 or state["resumed"] != 1):
+                raise AssertionError(f"Manual MediaSource playback or seek was lost during scrolling: {state}")
+        if not mse_offscreen["offscreen"] or mse_returned["offscreen"]:
+            raise AssertionError("The MediaSource video did not leave and return to the viewport")
+        return {"browser": version, "mseSeek": mse_returned["time"], "mediaRequests": route.requests,
+                "counts": counters, "initial": initial, "evicted": evicted,
+                "afterManualSeekAndScroll": returned, "mseBeforeClick": deferred,
+                "mseAfterManualSeekAndScroll": mse_returned}
 
 
 def main():

@@ -23,6 +23,62 @@
     const deferredVideos = new WeakSet();
     let released = 0, deferred = 0, distance;
     const margin = 320;
+    // Remember only MediaSources created on this timeline. Ordinary Blob URLs
+    // (uploads, cached files) and streams already opened by X stay untouched.
+    const sources = new Map();
+    let resumed = 0;
+    const urls = window.URL;
+    const createURL = urls?.createObjectURL;
+    const revokeURL = urls?.revokeObjectURL;
+    function remember(...args) {
+        const url = Reflect.apply(createURL, this, args);
+        if (!listeners.signal.aborted && args[0] instanceof window.MediaSource) {
+            if (sources.size >= limit) sources.delete(sources.keys().next().value);
+            sources.set(url, new WeakRef(args[0]));
+        }
+        return url;
+    }
+    function revoke(...args) {
+        const result = Reflect.apply(revokeURL, this, args);
+        if (typeof args[0] === 'string' && args[0].startsWith('blob:')) {
+            sources.delete(args[0]);
+            for (const v of trackedElements(videos)) {
+                const state = media.get(v);
+                if (state.held === args[0]) {
+                    state.held = null;
+                    if (!v.isConnected) forget(v, state);
+                }
+            }
+        }
+        return result;
+    }
+    if (createURL && revokeURL && typeof window.MediaSource === 'function') {
+        urls.createObjectURL = remember;
+        urls.revokeObjectURL = revoke;
+    }
+
+    function holdStream(video, state) {
+        const src = video.getAttribute('src');
+        const stream = sources.get(src)?.deref();
+        if (!stream || stream.readyState !== 'closed' || video.currentSrc ||
+            video.readyState || video.currentTime || video.seeking || video.played.length ||
+            video.error || video.mediaKeys || video.srcObject || protectedVideos.has(video) ||
+            video.remote && video.remote.state !== 'disconnected' ||
+            video.querySelector('source, track') || !video.closest(player + ', ' + component)) return;
+        // Before native source selection. Never detach a running decoder or
+        // queue chunks in JS. Reattach the original URL in the capture phase.
+        state.held = src;
+        video.removeAttribute('src');
+    }
+
+    function resumeStream(video, state) {
+        const src = state.held;
+        if (!src) return;
+        state.held = null;
+        if (video.hasAttribute('src') || video.srcObject || video.querySelector('source')) return;
+        video.setAttribute('src', src);
+        resumed++;
+    }
 
     function cancelRelease(video, state) {
         if (state.timer !== undefined) {
@@ -123,6 +179,7 @@
             else element.setAttribute(name, previous);
         }
         state.attributes.clear();
+        resumeStream(element, state);
     }
 
     function forget(element, state) {
@@ -153,6 +210,8 @@
     }
 
     function updateVideo(video, state) {
+        if (video.hasAttribute('src') || video.srcObject) state.held = null;
+        if (!video.isConnected && state.held) return;
         if (tweetFor(video) !== state.tweet.deref()) {
             forget(video, state);
             track(video);
@@ -168,6 +227,7 @@
         change(video, state, 'preload', 'none');
         change(video, state, 'autoplay', null);
         if ('loading' in video && !video.hasAttribute('loading')) change(video, state, 'loading', 'lazy');
+        holdStream(video, state);
         if (!video.paused) video.pause();
         if (!deferredVideos.has(video)) {
             deferredVideos.add(video);
@@ -177,7 +237,11 @@
     }
 
     function track(element) {
-        if (media.has(element)) return;
+        if (media.has(element)) {
+            const state = media.get(element);
+            if (state.held) updateVideo(element, state);
+            return;
+        }
         const video = element.localName === 'video';
         // Apply the browser's own loading hint to timeline photos whose loading
         // priority the site hasn't specified. Keep sources and layout intact.
@@ -228,6 +292,9 @@
     function prune(references) {
         for (const element of trackedElements(references)) {
             const state = media.get(element);
+            // Virtualized feed rows can return. Reattaching here would open
+            // a stream on a detached player. The index holds only weak refs.
+            if (state.held && !element.isConnected) continue;
             if (tweetFor(element) !== state.tweet.deref() || (!state.video && !element.closest(photo))) {
                 forget(element, state);
             }
@@ -289,6 +356,7 @@
             pending.set(scope, grant);
         } else if (tweetFor(video) === article) {
             const state = media.get(video);
+            if (state?.held && event.type === 'pointerdown') return;
             if (state && state.tweet.deref() !== article) forget(video, state);
             protectedVideos.add(video);
             manual.set(video, grant);
@@ -310,6 +378,9 @@
     function stop() {
         changes.disconnect();
         listeners.abort();
+        if (urls?.createObjectURL === remember) urls.createObjectURL = createURL;
+        if (urls?.revokeObjectURL === revoke) urls.revokeObjectURL = revokeURL;
+        sources.clear();
         for (const element of trackedElements(videos)) {
             const state = media.get(element);
             cancelRelease(element, state);
@@ -349,11 +420,17 @@
     }, options);
     window.addEventListener('pageshow', refreshVideos, options);
     Object.defineProperties(stop, {
+        held: {get: () => {
+            let count = 0;
+            for (const v of trackedElements(videos)) if (v.isConnected && media.get(v).held) count++;
+            return count;
+        }},
+        resumed: {get: () => resumed},
         released: {get: () => released},
         deferred: {get: () => deferred},
     });
     Object.defineProperty(document, key, {value: stop, configurable: true});
     changes.observe(document, {childList: true, subtree: true,
-        attributeFilter: ['preload', 'autoplay', 'muted']});
+        attributeFilter: ['preload', 'autoplay', 'muted', 'src']});
     if (document.documentElement) scan(document.documentElement, scanLimit);
 })()

@@ -102,6 +102,8 @@ const PAGE_STATS: &str = r#"(() => {
         lightweightXActive,
         released: lightweightXActive ? counter(lightweightX.released) : 0,
         deferred: lightweightXActive ? counter(lightweightX.deferred) : 0,
+        held: lightweightXActive ? counter(lightweightX.held) : 0,
+        resumed: lightweightXActive ? counter(lightweightX.resumed) : 0,
     };
 })()"#;
 
@@ -156,6 +158,8 @@ struct Page {
     lightweight_x_active: bool,
     released: u32,
     deferred: u32,
+    held: u32,
+    resumed: u32,
     played: u32,
     with_media_keys: u32,
     with_remote_playback: u32,
@@ -324,8 +328,8 @@ impl Snapshot {
             ));
             if page.lightweight_x_active {
                 rows.push(format!(
-                    "Video source actions (Lightweight X)    {} buffers released · {} preload hints",
-                    page.released, page.deferred,
+                    "Video source actions (Lightweight X)    {} buffers released · {} preload hints · {} blob videos currently held · {} blob videos restored in total",
+                    page.released, page.deferred, page.held, page.resumed,
                 ));
             }
             if page.videos > 0 {
@@ -392,7 +396,7 @@ mod tests {
                     "posts":5,"videos":2,"images":7,"paused":2,"noPreload":1,
                     "withFrames":1,"played":1,"withMediaKeys":1,"withRemotePlayback":0,
                     "bufferedSeconds":5.125,"width":640,"height":360,"mediaLimited":true,
-                    "lightweightXActive":true,"released":4,"deferred":8,
+                    "lightweightXActive":true,"released":4,"deferred":8,"held":1,"resumed":6,
                     "blob":{"count":1,"buffered":1,"seconds":3},
                     "direct":{"count":1,"buffered":1,"seconds":2.125},
                     "other":{"count":0,"buffered":0,"seconds":0},
@@ -406,7 +410,9 @@ mod tests {
         assert!(text.contains("Renderer DOM    unavailable"));
         assert!(text.contains("5 X post elements · 2 videos · 7 images"));
         assert!(text.contains("Lightweight X active    1"));
-        assert!(text.contains("4 buffers released · 8 preload hints"));
+        assert!(text.contains(
+            "Video source actions (Lightweight X)    4 buffers released · 8 preload hints · 1 blob videos currently held · 6 blob videos restored in total"
+        ));
         assert!(text.contains("1 with frame history · 1 with played ranges"));
         assert!(text.contains(
             "Video (partial sample)    5.1 s buffered in total · largest intrinsic frame 640 × 360"

@@ -97,6 +97,11 @@ const dialog = new Element('div', {role: 'dialog'}, tweet);
 const viewer = makeVideo(dialog);
 const document = {documentElement: root, hidden: true, addEventListener};
 let now = 0;
+class MediaSource { readyState = 'closed'; }
+let nextURL = 0;
+const createObjectURL = () => 'blob:https://x.com/' + (++nextURL);
+const revokeObjectURL = () => {};
+const urls = {createObjectURL, revokeObjectURL};
 let distance, serial = 0;
 const timers = new Map();
 class IntersectionObserver {
@@ -107,7 +112,7 @@ class IntersectionObserver {
     move(target, isIntersecting) { this.callback([{target, isIntersecting}]); }
 }
 vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../crates/engine/src/lightweight_x.js'), 'utf8'), {
-    document, window: {addEventListener}, Element, MutationObserver, AbortController,
+    document, window: {addEventListener, URL: urls, MediaSource}, Element, MutationObserver, AbortController,
     IntersectionObserver, innerHeight: 720,
     setTimeout(fn) { timers.set(++serial, fn); return serial; },
     clearTimeout(id) { timers.delete(id); },
@@ -253,8 +258,50 @@ distance.move(candidate, false);
 for (const fn of timers.values()) fn();
 assert.equal(candidate.buffered.length, 0);
 assert.equal(document[Symbol.for('astra.lightweightX')].released, 1);
+function streamPlayer(source = new MediaSource()) {
+    const holder = new Element('div', {'data-testid': 'videoPlayer'}, tweet);
+    const src = urls.createObjectURL(source);
+    const v = Object.assign(makeVideo(holder, src), {
+        paused: true, played: {length: 0}, querySelector: () => null,
+    });
+    added(holder);
+    return {v, src};
+}
+for (const source of [{}, Object.assign(new MediaSource(), {readyState: 'open'})]) {
+    const {v, src} = streamPlayer(source);
+    assert.equal(v.getAttribute('src'), src);
+}
+const stats = document[Symbol.for('astra.lightweightX')];
+const held = streamPlayer();
+assert.equal(stats.held, 1);
+dispatch('click', held.v, {isTrusted: false});
+dispatch('pointerdown', held.v);
+assert.equal(held.v.hasAttribute('src'), false);
+dispatch('keydown', held.v, {key: 'Enter'});
+flushChanges();
+assert.equal(held.v.getAttribute('src'), held.src);
+assert.equal(stats.resumed, 1);
+const replaced = streamPlayer();
+replaced.v.setAttribute('src', '/replacement.mp4');
+flushChanges();
+dispatch('click', replaced.v);
+assert.equal(replaced.v.getAttribute('src'), '/replacement.mp4');
+const revoked = streamPlayer();
+urls.revokeObjectURL(revoked.src);
+dispatch('click', revoked.v);
+assert.equal(revoked.v.hasAttribute('src'), false);
+const unmounted = streamPlayer();
+detach(unmounted.v);
+flushChanges();
+assert.equal(unmounted.v.hasAttribute('src'), false);
+urls.revokeObjectURL(unmounted.src);
+const remaining = streamPlayer();
+assert.equal(stats.held, 1);
 distance.move(preview(), false);
 dispatch('pagehide', document);
+assert.equal(remaining.v.getAttribute('src'), remaining.src);
+assert.equal(urls.createObjectURL, createObjectURL);
+assert.equal(urls.revokeObjectURL, revokeObjectURL);
 assert.equal(timers.size, 0);
 assert.equal(distance.nodes.size, 0);
 assert.equal(document[Symbol.for('astra.lightweightX')], undefined);
