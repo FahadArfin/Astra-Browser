@@ -1021,6 +1021,9 @@ impl App {
                         if let [window] = self.state.session.windows.as_slice() {
                             queue(Msg::Act(window.id, Action::NextTab));
                         }
+                        if std::env::var("ASTRA_SERVO_VERIFY_SLOTS").as_deref() == Ok("1") {
+                            *start_at = Instant::now() + std::time::Duration::from_millis(1800);
+                        }
                         *remaining -= 1;
                         if *remaining == 0 {
                             cycle = None;

@@ -433,6 +433,15 @@ impl Drop for Attributes<'_> {
     }
 }
 
+pub(super) fn noninteractive_trial() -> bool {
+    current_desktop().is_ok_and(|name| {
+        String::from_utf16_lossy(&name)
+            .to_ascii_lowercase()
+            .starts_with("service-")
+            && String::from_utf16_lossy(&name).contains("\\AstraBench")
+    })
+}
+
 fn current_desktop() -> io::Result<Vec<u16>> {
     // SAFETY: both functions return borrowed handles to this launch context.
     let station = unsafe { GetProcessWindowStation() };

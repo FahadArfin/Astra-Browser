@@ -152,20 +152,82 @@ def private_desktop_worker(test):
             None,
         )
     )
-    name = "AstraBench" + secrets.token_hex(16)
     attributes = SecurityAttributes(
         ctypes.sizeof(SecurityAttributes), descriptor, False
     )
+    # Separate non-interactive window station. Never share WinSta0's
+    # cursor, clipboard or input queue, even if an engine requests focus.
+    get_station = runner.define(user, "GetProcessWindowStation", [], wintypes.HANDLE)
+    set_station = runner.define(user, "SetProcessWindowStation", [wintypes.HANDLE])
+    close_station = runner.define(user, "CloseWindowStation", [wintypes.HANDLE])
+    create_station = runner.define(
+        user,
+        "CreateWindowStationW",
+        [
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            ctypes.POINTER(SecurityAttributes),
+        ],
+        wintypes.HANDLE,
+    )
+    get_info = runner.define(
+        user,
+        "GetUserObjectInformationW",
+        [
+            wintypes.HANDLE,
+            ctypes.c_int,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD),
+        ],
+    )
+    original = wincheck(get_station())
+    station = None
     try:
-        desktop = wincheck(
-            create(name, None, None, 0, DESKTOP_ACCESS, ctypes.byref(attributes))
+        station = wincheck(create_station(None, 0, 0x37F, ctypes.byref(attributes)))
+        flags = (wintypes.DWORD * 3)()
+        length = wintypes.DWORD()
+        wincheck(
+            get_info(
+                station,
+                1,
+                ctypes.byref(flags),
+                ctypes.sizeof(flags),
+                ctypes.byref(length),
+            )
+        )
+        if flags[2] & 1:
+            raise RuntimeError("Refusing visible window station")
+        label = ctypes.create_unicode_buffer(256)
+        wincheck(
+            get_info(station, 2, label, ctypes.sizeof(label), ctypes.byref(length))
+        )
+        if not label.value or label.value.lower() == "winsta0":
+            raise RuntimeError("Refusing interactive station")
+        name = label.value
+        wincheck(set_station(station))
+        return station_desktop(
+            test, name, attributes, create, set_thread_desktop, close_desktop, previous
         )
     finally:
         free(descriptor)
+        if station:
+            wincheck(set_station(original))
+            wincheck(close_station(station))
+
+
+def station_desktop(
+    test, name, attributes, create, set_thread_desktop, close_desktop, previous
+):
+    desktop_name = "AstraBench" + secrets.token_hex(16)
+    desktop = wincheck(
+        create(desktop_name, None, None, 0, DESKTOP_ACCESS, ctypes.byref(attributes))
+    )
     try:
         wincheck(set_thread_desktop(desktop))
         try:
-            return test(name)
+            return test((name + "\\" + desktop_name, desktop))
         finally:
             wincheck(set_thread_desktop(previous))
     finally:
@@ -338,6 +400,9 @@ def child_environment(mode, options):
     }
     environment["ASTRA_X_TAB_TRIAL"] = "servo" if mode == "servo-shared" else mode
     if mode == "servo-shared":
+        environment["ASTRA_SERVO_NONINTERACTIVE"] = "1"
+        if options.verify_slots:
+            environment["ASTRA_SERVO_VERIFY_SLOTS"] = "1"
         if options.tab_pool:
             environment["ASTRA_SERVO_TAB_POOL"] = options.tab_pool
         if options.tab_memory:
@@ -502,6 +567,9 @@ def snapshot_windows(job, pids, servo_pids=None):
         }
         if window_class == SERVO_PLAYER:
             row["servo_slot"] = servo_slot(api, hwnd, title)
+            for tag in ("TestWrite", "TestRead", "TestSource", "TestPixel"):
+                row[tag] = bool(get_prop(hwnd, "WebRust2." + tag))
+            row["content_ready"] = bool(get_prop(hwnd, "WebRust2.ContentReady"))
             row["pooled_present"] = bool(get_prop(hwnd, "WebRust2.PooledPresent"))
             row["x_load_complete"] = bool(get_prop(hwnd, "WebRust2.XLoadComplete"))
             if get_prop(hwnd, "WebRust2.Runtimes"):
@@ -743,6 +811,18 @@ def shared_servo_evidence(root_pid, sample, windows, events, servo_pids, expecte
         "servo_job_pids": sorted(servo_pids),
         "servo_attached_job_pids": sorted({pid for pid, _ in live_docks}),
         "servo_docked_slots": sorted(slot for _, slot in live_docks),
+        "content_ready": sum(
+            row.get("content_ready", False) for row in players.values()
+        ),
+        "missing_probe_slots": [
+            row["servo_slot"]
+            for row in players.values()
+            if row.get("TestRead") and not row.get("TestPixel")
+        ],
+        "slot_checks": {
+            tag: sum(row.get(tag, False) for row in players.values())
+            for tag in ("TestWrite", "TestRead", "TestSource", "TestPixel")
+        },
         "pooled_presents": sum(
             row.get("pooled_present", False) for row in players.values()
         ),
@@ -937,6 +1017,37 @@ def run_mode(options, mode, desktop, report):
     profile = runner.disposable_profile()
     try:
         api = runner.Windows()
+        desktop, handle = desktop
+        enum = runner.define(
+            ctypes.WinDLL("user32", use_last_error=True),
+            "EnumDesktopWindows",
+            [wintypes.HANDLE, api.callback, wintypes.LPARAM],
+        )
+
+        def station_windows(callback, arg):
+            return enum(handle, callback, arg)
+
+        api.enum_windows = station_windows
+        # A noninteractive desktop is hidden by definition. Check WS_VISIBLE
+        # for the entire child chain through the root Astra frame instead.
+        user = ctypes.WinDLL("user32", use_last_error=True)
+        style = runner.define(
+            user, "GetWindowLongW", [wintypes.HWND, ctypes.c_int], ctypes.c_long
+        )
+        parent = runner.define(
+            user, "GetAncestor", [wintypes.HWND, wintypes.UINT], wintypes.HWND
+        )
+
+        def shown(hwnd):
+            for _ in range(20):
+                if not hwnd or not style(hwnd, -16) & 0x10000000:
+                    return False
+                if api.class_name(hwnd) == FRAME_CLASS:
+                    return True
+                hwnd = parent(hwnd, 1)
+            return False
+
+        api.visible = shown
         environment = child_environment(mode, options)
         argv = [
             str(options.exe),
@@ -1046,6 +1157,19 @@ def run_mode(options, mode, desktop, report):
             report["workload_validation"] = {
                 "ready": live_docks_ready
                 and (
+                    not options.late_cycle
+                    or (
+                        report.get("x_load_markers_before_cycle") == expected_tabs
+                        and evidence[-1]["content_ready"] == expected_tabs
+                    )
+                )
+                and (
+                    not options.verify_slots
+                    or all(
+                        n == expected_tabs for n in evidence[-1]["slot_checks"].values()
+                    )
+                )
+                and (
                     options.tab_pool not in ("both", "gpu")
                     or evidence[-1]["pooled_presents"] == expected_tabs
                 )
@@ -1108,6 +1232,7 @@ def parse_options():
         action="store_true",
         help="Begin switching at 24 seconds, after initial loading.",
     )
+    parser.add_argument("--verify-slots", action="store_true")
     parser.add_argument("--tab-pool", choices=("script", "gpu", "both"))
     parser.add_argument("--tab-memory", choices=("baseline", "balanced", "lean"))
     parser.add_argument(
@@ -1142,6 +1267,15 @@ def parse_options():
         parser.error("--x-diagnostic-delay requires --profile-memory")
     if options.late_cycle and (not options.cycle or options.settle < 33):
         parser.error("--late-cycle requires --cycle and --settle 33 or greater")
+    if options.verify_slots and (
+        options.settle < 43
+        or not options.late_cycle
+        or options.tab_pool != "both"
+        or options.mode != ["servo-shared"]
+    ):
+        parser.error(
+            "--verify-slots requires --settle >=43 --late-cycle --tab-pool both and only servo-shared"
+        )
     if options.tab_pool and not options.cycle:
         parser.error("--tab-pool requires --cycle")
     if (
@@ -1182,6 +1316,7 @@ def main():
     report = {
         "format": 3,
         "workload": options.workload,
+        "verify_slots": options.verify_slots,
         "tab_pool": options.tab_pool,
         "tab_memory": options.tab_memory,
         "tab_report": options.tab_report,
@@ -1189,7 +1324,7 @@ def main():
         "late_cycle": options.late_cycle,
         "expected_tabs": len(options.urls),
         "exe_sha256": digest,
-        "desktop": "private_non_input",
+        "desktop": "noninteractive_station",
         "viewport": [1280, 800],
         "logical_cpus": os.cpu_count(),
         "settle_seconds": options.settle,

@@ -387,9 +387,15 @@ const TRIM_TAB_SHA256: Option<[u8; 32]> = Some([
 ]);
 
 // WebRust2 0.1.19, 78282b7, Windows x64 ANGLE build 53276934778.
-const TAB_SHA256: Option<[u8; 32]> = Some([
+const POOL_TAB_SHA256: Option<[u8; 32]> = Some([
     0xf0, 0xf3, 0x4e, 0x8b, 0x92, 0x0c, 0x05, 0xc1, 0xe2, 0x1c, 0x1a, 0x1a, 0x1f, 0x43, 0x98, 0x78,
     0xe0, 0xad, 0xe1, 0x31, 0xd0, 0xeb, 0xc9, 0x25, 0x4b, 0xb3, 0x2a, 0x25, 0xf7, 0x19, 0x79, 0xf2,
+]);
+
+// WebRust2 0.1.22, 7c629d5, Windows x64 ANGLE build 53284066173.
+const TAB_SHA256: Option<[u8; 32]> = Some([
+    0x28, 0x3f, 0x95, 0x72, 0x95, 0x71, 0xbb, 0x9c, 0x3c, 0xcd, 0xb1, 0x97, 0x18, 0x2a, 0x90, 0xc2,
+    0x32, 0xe1, 0x46, 0x32, 0xe7, 0x00, 0xe7, 0x31, 0xa3, 0x4c, 0xa3, 0x89, 0x64, 0xce, 0x1e, 0x57,
 ]);
 
 fn prepare_tab_stage(stage: &Path) -> io::Result<(Vec<File>, [u8; 32])> {
@@ -410,6 +416,7 @@ fn prepare_tab_stage(stage: &Path) -> io::Result<(Vec<File>, [u8; 32])> {
     let approved = if optional {
         [
             TAB_SHA256,
+            POOL_TAB_SHA256,
             TRIM_TAB_SHA256,
             COMPACT_TAB_SHA256,
             SHARED_TAB_SHA256,
@@ -471,13 +478,21 @@ fn launch_docked(url: &Url, share: bool) -> io::Result<DockedProcess> {
     let (mut process, controls) = if share
         && [
             TAB_SHA256,
+            POOL_TAB_SHA256,
             TRIM_TAB_SHA256,
             COMPACT_TAB_SHA256,
             SHARED_TAB_SHA256,
         ]
         .contains(&Some(host_pin))
     {
-        if [TAB_SHA256, TRIM_TAB_SHA256, COMPACT_TAB_SHA256].contains(&Some(host_pin)) {
+        if [
+            TAB_SHA256,
+            POOL_TAB_SHA256,
+            TRIM_TAB_SHA256,
+            COMPACT_TAB_SHA256,
+        ]
+        .contains(&Some(host_pin))
+        {
             let trial = env::var("ASTRA_X_TAB_TRIAL").as_deref() == Ok("servo")
                 && env::var("ASTRA_SERVO_BENCH_ALL").as_deref() == Ok("1");
             let policy = match env::var("ASTRA_SERVO_TAB_MEMORY").as_deref() {
@@ -487,9 +502,22 @@ fn launch_docked(url: &Url, share: bool) -> io::Result<DockedProcess> {
                 _ => "balanced",
             };
             command.env("WEBRUST2_TAB_MEMORY", policy);
-            // Only the pinned 0.1.19 host supports explicit resource sharing.
+            // Only reviewed pooling hosts support explicit resource sharing.
             command.env_remove("WEBRUST2_TAB_POOL");
-            if Some(host_pin) == TAB_SHA256 {
+            command
+                .env_remove("WEBRUST2_NONINTERACTIVE")
+                .env_remove("WEBRUST2_VERIFY_SLOTS");
+            if trial
+                && Some(host_pin) == TAB_SHA256
+                && env::var("ASTRA_SERVO_NONINTERACTIVE").as_deref() == Ok("1")
+                && servo_process::noninteractive_trial()
+            {
+                command.env("WEBRUST2_NONINTERACTIVE", "1");
+                if env::var("ASTRA_SERVO_VERIFY_SLOTS").as_deref() == Ok("1") {
+                    command.env("WEBRUST2_VERIFY_SLOTS", "1");
+                }
+            }
+            if [TAB_SHA256, POOL_TAB_SHA256].contains(&Some(host_pin)) {
                 if let Ok(pool @ ("script" | "gpu" | "both")) =
                     env::var("ASTRA_SERVO_TAB_POOL").as_deref()
                 {

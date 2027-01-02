@@ -1,4 +1,4 @@
-# Astra Browser 0.1.106 user guide
+# Astra Browser 0.1.107 user guide
 
 Astra is a local Windows x64 browser built in Rust. Its frame, address field, tabs, start page, menus, preferences, import wizard and task manager use Win32. Microsoft Edge WebView2 Evergreen renders websites. A new empty window starts without a web renderer.
 
@@ -6,13 +6,13 @@ Astra is a local Windows x64 browser built in Rust. Its frame, address field, ta
 
 [Download the latest Windows release](https://github.com/FahadArfin/Astra-Browser/releases/latest) · [Privacy and security](SECURITY.md) · [Limitations](KNOWN_LIMITATIONS.md)
 
-This guide covers Astra 0.1.106. Check the version on the release page before following the WebRust2 setup steps.
+This guide covers Astra 0.1.107. Check the version on the release page before following the WebRust2 setup steps.
 
 ![Astra 0.1.23 on Windows with the Alpine night new tab page](https://raw.githubusercontent.com/FahadArfin/Astra-Browser/main/assets/new-tab.png)
 
 [How Astra uses RAM and VRAM, including YouTube and Twitch measurements](https://github.com/FahadArfin/Astra-Browser/blob/main/docs/RAM-AND-VIDEO.md)
 
-## Everyday browsing in 0.1.106
+## Everyday browsing in 0.1.107
 
 **Returning to a tab.** With tab previews enabled, Astra can show a labeled picture of an unloaded page for up to 1.5 seconds while the site reloads. Wait for the live page before interacting. The image has to match the tab and address. Private windows, sensitive pages and evicted entries use the ordinary reload path. Memory pressure can clear the cache.
 
@@ -62,13 +62,13 @@ Open a public HTTPS address, select the site icon beside the address, then choos
 
 Docked tabs can share read-only program files in batches of up to 16. Most sites use a separate process and storage for each tab. Eligible X tabs can share a host as described below. The compact full-page host uses baseline JavaScript and WebAssembly compilers, a smaller nursery for new objects and one layout worker. Pages may use more CPU or refetch media. See the [eight-tab measurements](docs/RAM-AND-VIDEO.md) before choosing a default.
 
-Use public test pages only. With WebRust2 0.1.16 through 0.1.19, up to eight eligible public HTTPS x.com tabs in one regular Astra process use one Internet-enabled AppContainer. Each tab has its own window and input state. The tabs share cookies, storage and a crash boundary until the last shared tab closes. Cross-origin document navigation is restricted. Use WebView2 for full browsing and sign-in. To keep separate Servo processes, set `ASTRA_SERVO_ISOLATE=1` before starting Astra. The [experimental 0.1.18 host](https://github.com/FahadArfin/WebRust2/actions/runs/53274442287) reduced dedicated GPU allocations but used more resident RAM in switching tests. For experimental sharing use [host 0.1.19](https://github.com/FahadArfin/WebRust2/actions/runs/53276934778) with ASTRA_SERVO_TAB_POOL set to both in the launch environment. Restart without that variable to disable sharing. A busy script can delay other tabs. Version 0.1.18 clears disposable rendering caches after 450 ms in the background. Returning to a tab may require repainting. Like 0.1.17, it skips hidden paints and reclaims startup allocations while keeping baseline JavaScript compilation enabled. The earlier 0.1.16 and 0.1.15 hosts remain supported. Version 0.1.15 runs each tab separately. Your existing cookies and logins stay in WebView2. Local processes can see the launch URL. Most query strings and all fragments are excluded. The address shown is the launch address. Astra cannot track further navigation, verify the current connection or provide normal back and forward history inside this host. Avoid sign-ins and sensitive content. Private windows use regular routing.
+Use public test pages only. With WebRust2 0.1.16 through 0.1.19 or 0.1.22, up to eight eligible public HTTPS x.com tabs in one regular Astra process use one Internet-enabled AppContainer. Each tab has its own window and input state. The tabs share cookies, storage and a crash boundary until the last shared tab closes. Cross-origin document navigation is restricted. Use WebView2 for full browsing and sign-in. To keep separate Servo processes, set `ASTRA_SERVO_ISOLATE=1` before starting Astra. The [experimental 0.1.18 host](https://github.com/FahadArfin/WebRust2/actions/runs/53274442287) reduced dedicated GPU allocations but used more resident RAM in switching tests. For experimental sharing use [host 0.1.22](https://github.com/FahadArfin/WebRust2/actions/runs/53284066173) with ASTRA_SERVO_TAB_POOL set to both in the launch environment. Restart without that variable to disable sharing. A busy script can delay other tabs. Rapid switching may miss a repaint. Keep pooling off for daily use. Version 0.1.18 clears disposable rendering caches after 450 ms in the background. Returning to a tab may require repainting. Like 0.1.17, it skips hidden paints and reclaims startup allocations while keeping baseline JavaScript compilation enabled. The earlier 0.1.16 and 0.1.15 hosts remain supported. Version 0.1.15 runs each tab separately. Your existing cookies and logins stay in WebView2. Local processes can see the launch URL. Most query strings and all fragments are excluded. The address shown is the launch address. Astra cannot track further navigation, verify the current connection or provide normal back and forward history inside this host. Avoid sign-ins and sensitive content. Private windows use regular routing.
 
 ## Play a public stream without WebView2
 
 **Experimental, for public test videos only.** WebRust2 MSE runs official YouTube and Twitch embeds in a separate player built with Servo and GStreamer. The standard launch uses the current Windows user token with process and image controls. Avoid private URLs, sign-ins and credentials. Your URL appears in process arguments.
 
-1. Locate the Astra 0.1.106 installation or extract its portable ZIP into a fresh writable folder on a local drive. This version requires WebRust2 MSE 0.1.8. If you upgraded an existing installation, close Astra and the Servo player, then move the old `WebRust2\mse` folder out of that installation for rollback. The MSE installer requires that target folder to be absent.
+1. Locate the Astra 0.1.107 installation or extract its portable ZIP into a fresh writable folder on a local drive. This version requires WebRust2 MSE 0.1.8. If you upgraded an existing installation, close Astra and the Servo player, then move the old `WebRust2\mse` folder out of that installation for rollback. The MSE installer requires that target folder to be absent.
 2. Verify the MSE ZIP before extracting it. Use the installer from x64 PowerShell 7.3 or later. Pass `-AstraDirectory` with the folder containing astra.exe. The installer checks the required GStreamer packages and puts the private runtime under `WebRust2\mse`. [MSE 0.1.8 download and checksum](https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.8) · [Verification and setup](https://github.com/FahadArfin/WebRust2/blob/mse-v0.1.8/mse/package/INSTALL.md)
 3. From the folder containing astra.exe, run one of these commands.
 
@@ -299,7 +299,7 @@ Use Windows 11 x64 with the [WebView2 Evergreen Runtime](https://developer.micro
 
 - Run **astra.exe** to use regular storage in `%LOCALAPPDATA%\Astra`. A first-run dialog offers import or a fresh start.
 - For portable use, extract the entire ZIP to a writable directory and open **Launch Astra Portable.cmd**. This launcher keeps the data root in the adjacent `profile` folder. Opening the EXE directly uses regular local storage. Keep portable profiles private. Website sessions protected by Windows may not transfer between computers.
-- For a per-user installation, run **Astra-Browser-0.1.106-win-x64-Setup.exe**. Remove Astra from Windows **Settings → Apps → Installed apps**. The uninstaller leaves browsing data intact. Setup does not change the default browser.
+- For a per-user installation, run **Astra-Browser-0.1.107-win-x64-Setup.exe**. Remove Astra from Windows **Settings → Apps → Installed apps**. The uninstaller leaves browsing data intact. Setup does not change the default browser.
 
 For an isolated trial from a PowerShell prompt in the extracted folder, run
 

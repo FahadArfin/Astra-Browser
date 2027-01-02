@@ -1,5 +1,24 @@
 # Where the memory goes
 
+## Eight-tab comparison on a noninteractive station in 0.1.107
+
+The optional [WebRust2 0.1.22 build](https://github.com/FahadArfin/WebRust2/actions/runs/53284066173) reuses shader programs on the same ANGLE context, parks unused framebuffer attachments after 500 ms without resizing the page, reduces texture atlas sizes and performs a second staggered script collection. The window target is bound before copying each view. These optimizations have not met the sub-1 GB target.
+
+| Engine | Resident private RAM | Private commit | Dedicated GPU counters |
+| --- | ---: | ---: | ---: |
+| WebView2 | 1,252.1 | 1,722.5 | 550.4 |
+| Shared Servo, balanced | 1,075.9 | 1,726.1 | 438.9 |
+| Shared Servo, lean follow-up | 1,078.3 | 1,731.3 | 457.8 |
+
+Values are median job totals in MiB on an RX 9070 XT. GPU sums may count shared resources twice. The paired run and lean follow-up used the same public X addresses, fresh signed-out profiles, eight switches beginning at 24 seconds and three samples at 35–37 seconds. All eight Servo tabs reported load completion and met a minimum document size and control check. This does not establish equivalent content across engines. Committed memory was within 4 MiB of WebView2 in the paired run. Prior tests ran on another desktop configuration, so historical changes cannot be attributed solely to this patch.
+
+The benchmark checks the station is noninteractive before starting the application. It observes child window styles and uses the normal tab action without simulating mouse or keyboard input. Servo renders into its buffers even though Windows reports the entire desktop as invisible. A separate disposable verification run adds a distinct global variable, DOM marker and colored overlay per tab. On the fast cycle all eight state checks passed but only one tab matched its expected color. Allowing at least 1.8 seconds per switch in verification mode passed all eight checks before and after the GPU copy. Rapid repaint is unresolved. This checks same-origin page state and synthetic pixels, not cross-origin security, storage isolation, full-page correctness or physical display. The shared tabs still use one process and storage partition. Pooling remains opt-in.
+
+~~~powershell
+python benchmarks/servo_tabs.py --exe .\astra.exe --workload x-public --mode webview2 --mode servo-shared --cycle --tab-pool both --late-cycle --settle 35 --seconds 2 --regions --out pair.json
+python benchmarks/servo_tabs.py --exe .\astra.exe --workload x-public --mode servo-shared --cycle --tab-pool both --late-cycle --settle 44 --seconds 2 --verify-slots --out markers.json
+~~~
+
 ## Shared script execution and ANGLE output in 0.1.106
 
 On this RX 9070 XT the delayed switch used **162.3 MiB less resident system RAM** with the [0.1.19 experiment](https://github.com/FahadArfin/WebRust2/actions/runs/53276934778). Private commit rose by 302.3 MiB. Lower residency alone does not prove lower overall memory pressure.
