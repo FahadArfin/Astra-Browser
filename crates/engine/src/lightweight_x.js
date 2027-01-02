@@ -34,7 +34,7 @@
     const frameStats = {__proto__: null, startFrames: 0, startDrops: 0,
         steadyFrames: 0, steadyDrops: 0, scrollFrames: 0, scrollDrops: 0, stalls: 0};
     const observations = new WeakMap();
-    let lastScroll = -Infinity;
+    let lastScroll = -Infinity, activeAt = -Infinity;
     function recordFrames(video, start = false) {
         if (!video || !media.has(video) || !video.getVideoPlaybackQuality) return;
         const prior = observations.get(video);
@@ -43,16 +43,23 @@
         const quality = video.getVideoPlaybackQuality();
         const total = quality.totalVideoFrames, drops = quality.droppedVideoFrames;
         if (prior && prior.total <= total && prior.drops <= drops && !document.hidden) {
+            if (automatic === video && !video.paused && !video.seeking &&
+                lastScroll > prior.scroll && now - lastScroll < 300 &&
+                total - prior.total > drops - prior.drops && video.currentTime > prior.time) {
+                activeAt = now;
+            }
             const phase = now - lastScroll < 350 ? 'scroll' :
                 now - prior.started <= 1100 ? 'start' : 'steady';
             frameStats[phase + 'Frames'] += total - prior.total;
             frameStats[phase + 'Drops'] += drops - prior.drops;
         }
         if (!prior || start || total < prior.total) {
-            observations.set(video, {started: now, total, drops});
+            observations.set(video, {started: now, total, drops, scroll: lastScroll, time: video.currentTime});
         } else {
             prior.total = total;
             prior.drops = drops;
+            prior.scroll = lastScroll;
+            prior.time = video.currentTime;
         }
     }
     // Reuse one timer. Never pause an existing preview just because the feed moved.
@@ -94,7 +101,8 @@
                     best = null;
                     break;
                 }
-                if (!(state.ratio >= 0.6) || manual.has(v) || state.blocked ||
+                // Starting a clip requires more visibility than keeping it playing.
+                if (!(state.ratio >= (v === automatic ? 0.35 : 0.6)) || manual.has(v) || state.blocked ||
                     v.error || v.ended || v.srcObject || v.mediaKeys ||
                     v.remote && v.remote.state !== 'disconnected' ||
                     (!state.held && !sourceOf(v) && !v.querySelector('source'))) continue;
@@ -127,6 +135,7 @@
             document.pictureInPictureElement || document.querySelector(dialog) ||
             tweetFor(best) !== state.tweet.deref()) return;
         automatic = best;
+        activeAt = -Infinity;
         cancelRelease(best, state);
         best.muted = true;
         resumeStream(best, state);
@@ -159,7 +168,7 @@
                     !document.hidden && (!v.remote || v.remote.state === 'disconnected')) v.pause();
             }
             choosePreview();
-        }, {threshold: [0, 0.6, 0.8, 1]});
+        }, {threshold: [0, 0.35, 0.6, 0.8, 1]});
         for (const v of trackedElements(videos)) {
             if (v.isConnected) visible.observe(v);
         }
@@ -496,11 +505,11 @@
     }
 
     function scan(root, budget) {
-        if (root.matches(mediaTarget)) {
+        if (root.localName === 'video' || (root.localName === 'img' && root.matches(mediaTarget))) {
             track(root);
             if (--budget === 0) return budget;
         }
-        if (root.localName === 'img') return budget;
+        if (!root.childElementCount) return budget;
         for (const element of root.querySelectorAll(mediaTarget)) {
             track(element);
             if (--budget === 0) break;
@@ -508,26 +517,22 @@
         return budget;
     }
 
-    function prune(references) {
-        for (const element of trackedElements(references)) {
-            const state = media.get(element);
-            // Keep the deferred source for virtualized rows that return and
-            // let detached players release their active tracking slots.
-            if (state.held && !element.isConnected) {
-                state.detached = true;
-                state.ratio = 0;
-                state.blocked = false;
-                changes.observe(element, inactiveVideoMutations);
-                visible?.unobserve(element);
-                cancelRelease(element, state);
-                videos.delete(state.reference);
-                detachedVideos.add(state.reference);
-                collected.register(element, state.reference, state.reference);
-                continue;
-            }
-            if (tweetFor(element) !== state.tweet.deref() || (!state.video && !element.closest(photo))) {
-                forget(element, state);
-            }
+    function prune(element, state) {
+        if (state.detached) return;
+        // Keep the deferred source for virtualized rows that return and
+        // let detached players release their active tracking slots.
+        if (state.held && !element.isConnected) {
+            state.detached = true;
+            state.ratio = 0;
+            state.blocked = false;
+            changes.observe(element, inactiveVideoMutations);
+            visible?.unobserve(element);
+            cancelRelease(element, state);
+            videos.delete(state.reference);
+            detachedVideos.add(state.reference);
+            collected.register(element, state.reference, state.reference);
+        } else if (tweetFor(element) !== state.tweet.deref() || (!state.video && !element.closest(photo))) {
+            forget(element, state);
         }
     }
 
@@ -536,8 +541,7 @@
     // never emits characterData mutations, and its children are not observed here.
     const inactiveVideoMutations = {characterData: true};
     const changes = new MutationObserver(records => {
-        let added, updated;
-        let removedElements = false;
+        let added, removed, updated;
         for (const record of records) {
             if (record.type === 'attributes') {
                 if (record.target.isConnected && media.has(record.target)) {
@@ -548,21 +552,19 @@
             for (const node of record.addedNodes) {
                 if (node.nodeType === Node.ELEMENT_NODE && node.isConnected) (added ??= new Set()).add(node);
             }
-            if (!removedElements) {
-                for (const node of record.removedNodes) {
-                    if (node.nodeType !== Node.ELEMENT_NODE) continue;
-                    // Text, icons and counters churn often. Only a removed media
-                    // subtree can invalidate our index of videos and photos.
-                    if (node.localName !== 'video' && node.localName !== 'img' &&
-                        (!node.childElementCount || !node.querySelector('video, img'))) continue;
-                    removedElements = true;
-                    break;
+            for (const node of record.removedNodes) {
+                if (node.nodeType !== Node.ELEMENT_NODE) continue;
+                // Check only tracked media affected by this removal. Avatar
+                // and icon churn should never recheck the rest of the feed.
+                if (media.has(node)) (removed ??= new Set()).add(node);
+                if (!node.childElementCount) continue;
+                for (const element of node.querySelectorAll('video, img')) {
+                    if (media.has(element)) (removed ??= new Set()).add(element);
                 }
             }
         }
-        if (removedElements) {
-            prune(videos);
-            prune(photos);
+        if (removed) {
+            for (const element of removed) prune(element, media.get(element));
         }
         if (added) {
             let budget = scanLimit;
@@ -575,7 +577,7 @@
             }
         }
         if (!updated) {
-            if (removedElements && visible && queued && !queued.isConnected) choosePreview();
+            if (removed && visible && queued && !queued.isConnected) choosePreview();
             return;
         }
         for (const target of updated) {
@@ -709,6 +711,10 @@
     Object.defineProperties(stop, {
         setSmart: {value: setSmart},
         smart: {get: () => !!visible},
+        activePreview: {get: () => !!(visible && automatic?.isConnected &&
+            !document.hidden && !automatic.paused && !automatic.seeking &&
+            automatic.readyState >= 2 && media.get(automatic)?.ratio >= 0.35 &&
+            performance.now() - activeAt < 350 && performance.now() - lastScroll < 300)},
         frameStats: {get: () => ({...frameStats})},
         held: {get: () => {
             let count = 0;

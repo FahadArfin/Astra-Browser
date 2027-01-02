@@ -30,6 +30,7 @@ class Element {
         });
     }
     closest(selector) {
+        this.closestChecks = (this.closestChecks ?? 0) + 1;
         return this.matches(selector) ? this : this.parent?.closest(selector) ?? null;
     }
     *descendants() {
@@ -135,6 +136,25 @@ assert.equal(viewer.paused, false);
 assert.equal(images[0].hasAttribute('loading'), false);
 assert.equal(images[1].getAttribute('loading'), 'lazy');
 
+const videoScopeChecks = video.closestChecks;
+const photoScopeChecks = images[1].closestChecks;
+const avatarWrapper = new Element('div', {}, tweet);
+const avatar = new Element('img', {src: '/avatar.png'}, avatarWrapper);
+added(avatarWrapper);
+detach(avatarWrapper);
+flushChanges();
+assert.equal(avatar.getAttribute('src'), '/avatar.png');
+assert.equal(video.closestChecks, videoScopeChecks, 'unrelated image removal must not recheck video scope');
+assert.equal(images[1].closestChecks, photoScopeChecks, 'unrelated image removal must not recheck photo scope');
+
+const movedPhoto = images[1];
+detach(movedPhoto);
+movedPhoto.parent = root;
+movedPhoto.isConnected = true;
+root.children.push(movedPhoto);
+added(movedPhoto);
+assert.equal(movedPhoto.hasAttribute('loading'), false, 'a reparented photo must restore its loading hint');
+
 video.setAttribute('autoplay', '');
 video.setAttribute('preload', 'metadata');
 flushChanges();
@@ -185,10 +205,12 @@ for (let index = 0; index < 65; index++) {
     const node = new Element('div', {}, root);
     changes.push({type: 'childList', addedNodes: [node], removedNodes: []});
 }
+const lastEmptyNode = root.children.at(-1);
 changes.push({type: 'childList', addedNodes: [branch, appended], removedNodes: []});
 const rootQueries = root.queries;
 flushChanges();
 assert.equal(root.queries, rootQueries);
+assert.equal(lastEmptyNode.queries, undefined, 'empty additions must skip the descendant query');
 assert.equal(appended.queries, 1);
 assert.equal(branch.queries, undefined);
 assert.equal(appendedVideo.paused, true);

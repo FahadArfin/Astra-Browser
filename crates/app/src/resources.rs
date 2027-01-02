@@ -15,6 +15,61 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, IsWindow, KillTimer, SetTimer,
 };
 
+// Opt-in, foreground only. Never count idle feeds or shared renderer totals.
+pub(super) fn sample_active_x(app: &App, seconds: u64) {
+    use std::io::Write;
+    let foreground = unsafe { GetForegroundWindow() };
+    let Some(tab) = app
+        .state
+        .session
+        .windows
+        .iter()
+        .filter_map(|w| w.active_tab())
+        .find(|t| {
+            app.live
+                .get(&t.id)
+                .is_some_and(|v| v.shown && v.parent == foreground)
+                && model::navigation::web_url(&t.url)
+                    .as_ref()
+                    .is_some_and(engine::is_x_timeline)
+                && !app.state.settings.compatibility_mode(&t.url)
+        })
+    else {
+        return;
+    };
+    let view = &app.live[&tab.id].view;
+    let Some(stamp) = view.document_stamp_for_source(&tab.url) else {
+        return;
+    };
+    let (Some(env), Some(frame)) = (app.env.as_ref(), metrics::attribution::frame_id(&view.core))
+    else {
+        return;
+    };
+    let env = env.raw.clone();
+    let start = Instant::now();
+    let done = ExecuteScriptCompletedHandler::create(Box::new(move |status, json| {
+        if status.is_ok() && json == "true" && stamp.is_current() {
+            metrics::attribution::sample_main_renderer(&env, frame, move |info| {
+                let Some(info) = info else { return };
+                if info.other_tabs == Some(0)
+                    && stamp.is_current()
+                    && start.elapsed() < Duration::from_millis(350)
+                    && unsafe { GetForegroundWindow() } == foreground
+                {
+                    let _ = writeln!(
+                        std::io::stdout().lock(),
+                        "X active t={seconds}s {}",
+                        info.memory_report()
+                    );
+                }
+            });
+        }
+        Ok(())
+    }));
+    let script = "document.hasFocus() && !document.hidden && !!document[Symbol.for('astra.lightweightX')]?.activePreview";
+    let _ = unsafe { view.core.ExecuteScript(&HSTRING::from(script), &done) };
+}
+
 // A bounded developer comparison. Pin the first tab, document and unshared
 // renderer. Do not retain a controller or attach a remote debugging endpoint.
 pub(super) struct XRetention {

@@ -260,6 +260,19 @@ def verify_smart(cdp, session, data):
     if evaluate("first.snapshot().sourceOpens"):
         raise AssertionError("Scrolling opened a transient preview")
     evaluate("first.until(s => s.time > 0 && s.muted && !s.paused && !second.snapshot().sourceOpens, 'First preview')")
+    if not evaluate("""new Promise(resolve => {
+        let n = 0, active = false;
+        const id = setInterval(() => {
+            scrollBy(0, 3);
+            active ||= document[Symbol.for('astra.lightweightX')].activePreview;
+            if (++n === 15) { clearInterval(id); resolve(active); }
+        }, 55);
+    })"""):
+        raise AssertionError("No presented Smart Autoplay frames while scrolling")
+    evaluate("scrollBy(0, first.video.getBoundingClientRect().top - innerHeight + 45)")
+    evaluate("new Promise(r => setTimeout(r, 300))")
+    if not evaluate("!first.video.paused && first.snapshot().sourceOpens === 1"):
+        raise AssertionError("Half-visible preview interrupted")
     evaluate("second.video.scrollIntoView({block:'center'})")
     evaluate("second.until(s => s.time > 0 && s.muted && !s.paused && first.video.paused, 'Handoff')")
     evaluate("first.video.scrollIntoView({block:'center'})")
