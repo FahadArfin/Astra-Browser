@@ -19,16 +19,22 @@ const PAGE_STATS: &str = r#"(() => {
     }
 
     const videos = document.querySelectorAll('video');
+    const images = document.images;
     const videoLimit = 200;
+    const imageLimit = 600;
+    const sourceLimit = 4096;
     const rangeLimit = 32;
     const secondsPerVideoLimit = 86400;
     const offscreenDistance = 320;
     const viewportHeight = window.innerHeight;
+    const viewportWidth = window.innerWidth;
     const emptyAggregate = () => ({__proto__: null, count: 0, buffered: 0, seconds: 0});
     const blob = emptyAggregate();
     const direct = emptyAggregate();
     const other = emptyAggregate();
     const offscreen = emptyAggregate();
+    const frames = {__proto__: null, qualityVideos: 0, decodeVideos: 0, total: 0, dropped: 0, decoded: 0};
+    const posterSources = new Set();
     function addVideo(aggregate, seconds) {
         aggregate.count++;
         if (seconds > 0) aggregate.buffered++;
@@ -37,7 +43,8 @@ const PAGE_STATS: &str = r#"(() => {
 
     const lightweightX = document[Symbol.for('astra.lightweightX')];
     const lightweightXActive = typeof lightweightX === 'function';
-    const counter = value => Number.isSafeInteger(value) && value > 0 ?
+    const validCounter = value => Number.isSafeInteger(value) && value >= 0;
+    const counter = value => validCounter(value) ?
         Math.min(value, 0xffffffff) : 0;
     let mediaLimited = videos.length > videoLimit;
     let bufferedSeconds = 0, paused = 0, noPreload = 0, withFrames = 0;
@@ -52,7 +59,18 @@ const PAGE_STATS: &str = r#"(() => {
         }
         if (video.paused) paused++;
         if (video.preload === 'none') noPreload++;
-        if (video.getVideoPlaybackQuality?.().totalVideoFrames > 0) withFrames++;
+        const quality = video.getVideoPlaybackQuality?.();
+        if (validCounter(quality?.totalVideoFrames) && validCounter(quality?.droppedVideoFrames)) {
+            frames.qualityVideos++;
+            frames.total += counter(quality.totalVideoFrames);
+            frames.dropped += counter(quality.droppedVideoFrames);
+        }
+        if (quality?.totalVideoFrames > 0) withFrames++;
+        const decoded = video.webkitDecodedFrameCount;
+        if (validCounter(decoded)) {
+            frames.decodeVideos++;
+            frames.decoded += counter(decoded);
+        }
         if (video.played.length > 0) played++;
         if (video.mediaKeys) withMediaKeys++;
         const remoteState = video.remote?.state;
@@ -81,6 +99,9 @@ const PAGE_STATS: &str = r#"(() => {
         else if (/^https?:/i.test(source)) addVideo(direct, seconds);
         else addVideo(other, seconds);
 
+        const poster = video.poster;
+        if (poster && poster.length <= sourceLimit) posterSources.add(poster);
+
         const rect = video.getBoundingClientRect();
         if (rect.width > 0 && rect.height > 0 &&
             (rect.bottom < -offscreenDistance || rect.top > viewportHeight + offscreenDistance)) {
@@ -88,11 +109,65 @@ const PAGE_STATS: &str = r#"(() => {
         }
     }
 
+    const emptyImageArea = () => ({__proto__: null, count: 0, pixels: 0});
+    const imageArea = {
+        __proto__: null, limited: images.length > imageLimit,
+        total: emptyImageArea(), media: emptyImageArea(), avatars: emptyImageArea(),
+        posters: emptyImageArea(), other: emptyImageArea(),
+        visible: emptyImageArea(), near: emptyImageArea(), far: emptyImageArea(), noBox: emptyImageArea(),
+    };
+    const uniqueImages = new Map();
+    for (let i = 0; i < Math.min(images.length, imageLimit); i++) {
+        const image = images[i];
+        const pixels = image.naturalWidth * image.naturalHeight;
+        const source = image.currentSrc;
+        if (!source || pixels === 0) continue;
+        // Use only dimensions already known to the page. URLs stay in this invocation.
+        if (source.length > sourceLimit || !validCounter(pixels) || pixels > 0xffffffff) {
+            imageArea.limited = true;
+            continue;
+        }
+        const rect = image.getBoundingClientRect();
+        const distance = rect.width > 0 && rect.height > 0 ?
+            Math.max(0, -rect.right, rect.left - viewportWidth, -rect.bottom, rect.top - viewportHeight) : Infinity;
+        const existing = uniqueImages.get(source);
+        if (existing) {
+            // Count the source once, using its largest known dimensions and nearest copy.
+            existing.pixels = Math.max(existing.pixels, pixels);
+            existing.distance = Math.min(existing.distance, distance);
+        } else {
+            uniqueImages.set(source, {pixels, distance});
+        }
+    }
+    function addImage(aggregate, pixels) {
+        aggregate.count++;
+        aggregate.pixels += pixels;
+    }
+    for (const [source, {pixels, distance}] of uniqueImages) {
+        const family = /^https:\/\/pbs\.twimg\.com\/([^/?#]+)/i.exec(source)?.[1];
+        let category = imageArea.other;
+        if (posterSources.has(source) ||
+            ['tweet_video_thumb', 'ext_tw_video_thumb', 'amplify_video_thumb'].includes(family)) {
+            category = imageArea.posters;
+        } else if (family === 'media') {
+            category = imageArea.media;
+        } else if (family === 'profile_images') {
+            category = imageArea.avatars;
+        }
+        const position = distance === 0 ? imageArea.visible :
+            distance <= offscreenDistance ? imageArea.near :
+            Number.isFinite(distance) ? imageArea.far : imageArea.noBox;
+        addImage(imageArea.total, pixels);
+        addImage(category, pixels);
+        addImage(position, pixels);
+    }
+
     return {
         __proto__: null,
         posts: document.querySelectorAll('article, [role="article"], [data-testid="tweet"], [data-testid="post"]').length,
         videos: videos.length,
-        images: document.images.length,
+        images: images.length,
+        imageArea, frames,
         bufferedSeconds, paused, noPreload, withFrames,
         width,
         height,
@@ -147,6 +222,89 @@ impl VideoAggregate {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct VideoFrames {
+    quality_videos: u32,
+    decode_videos: u32,
+    total: u64,
+    dropped: u64,
+    decoded: u64,
+}
+
+impl VideoFrames {
+    fn report(&self) -> String {
+        let decoded = if self.decode_videos == 0 {
+            format!("decoded frames {UNAVAILABLE}")
+        } else {
+            format!(
+                "{} decoded frames · {} reporting decode",
+                self.decoded, self.decode_videos
+            )
+        };
+        let quality = if self.quality_videos == 0 {
+            format!("playback quality {UNAVAILABLE}")
+        } else {
+            format!(
+                "{} playback frames · {} dropped · {} reporting quality",
+                self.total, self.dropped, self.quality_videos,
+            )
+        };
+        format!("Video frame counters    {decoded} · {quality}")
+    }
+}
+
+#[derive(Deserialize)]
+struct ImageAggregate {
+    count: u32,
+    pixels: u64,
+}
+
+impl ImageAggregate {
+    fn report(&self, label: &str) -> String {
+        let unit = if self.count == 1 { "source" } else { "sources" };
+        format!(
+            "Image {label}    {} unique {unit} · {} px²",
+            self.count, self.pixels
+        )
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImageArea {
+    limited: bool,
+    total: ImageAggregate,
+    media: ImageAggregate,
+    avatars: ImageAggregate,
+    posters: ImageAggregate,
+    other: ImageAggregate,
+    visible: ImageAggregate,
+    near: ImageAggregate,
+    far: ImageAggregate,
+    no_box: ImageAggregate,
+}
+
+impl ImageArea {
+    fn report(&self, rows: &mut Vec<String>) {
+        rows.extend([
+            self.total.report(if self.limited {
+                "natural pixel area (partial sample)"
+            } else {
+                "natural pixel area"
+            }),
+            self.media.report("media"),
+            self.avatars.report("avatars"),
+            self.posters.report("posters"),
+            self.other.report("other"),
+            self.visible.report("in viewport"),
+            self.near.report("within 320 px of viewport"),
+            self.far.report("more than 320 px from viewport"),
+            self.no_box.report("without layout box"),
+        ]);
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Page {
     posts: u32,
     videos: u32,
@@ -173,6 +331,8 @@ struct Page {
     direct: VideoAggregate,
     other: VideoAggregate,
     offscreen: VideoAggregate,
+    frames: VideoFrames,
+    image_area: ImageArea,
 }
 
 #[derive(Default)]
@@ -296,7 +456,7 @@ fn buffered_time(seconds: f64, qualifier: &str) -> String {
 
 impl Snapshot {
     fn report(&self) -> String {
-        let mut rows = Vec::with_capacity(16);
+        let mut rows = Vec::with_capacity(28);
         if let Some(heap) = &self.heap {
             rows.push(format!(
                 "JavaScript heap (V8 isolate)    {} used · {} allocated",
@@ -351,6 +511,7 @@ impl Snapshot {
                     "Video states    {} paused · {} preload disabled · {} with frame history · {} with played ranges",
                     page.paused, page.no_preload, page.with_frames, page.played
                 ));
+                rows.push(page.frames.report());
                 let buffered = buffered_time(page.buffered_seconds, " in total");
                 let dimensions = if page.width > 0 && page.height > 0 {
                     format!("largest intrinsic frame {} × {}", page.width, page.height)
@@ -375,11 +536,12 @@ impl Snapshot {
                     page.with_media_keys, page.with_remote_playback
                 ));
             }
+            page.image_area.report(&mut rows);
         } else {
             rows.push(format!("Connected elements    {UNAVAILABLE}"));
         }
         rows.push(String::new());
-        rows.push("One-time readings from separate browser calls. The heap can include other contexts in the same V8 isolate. Element counts cover the top-level document. Buffered time measures playback duration. Browser RAM, decoded media, GPU memory, and memory leaks require separate measurements.".into());
+        rows.push("One-time readings from separate browser calls. The heap can include other contexts in the same V8 isolate. Element counts cover the top-level document. Buffered time measures playback duration. Frame counts reflect playback history. Image area uses intrinsic dimensions already available on image elements, including poster thumbnails, and assigns each source to its nearest occurrence. Browser RAM, decoded media memory, GPU memory, and memory leaks require separate measurements.".into());
         rows.join("\n")
     }
 }
@@ -415,6 +577,14 @@ mod tests {
                     "direct":{"count":1,"buffered":1,"seconds":2.125},
                     "other":{"count":0,"buffered":0,"seconds":0},
                     "offscreen":{"count":1,"buffered":1,"seconds":3},
+                    "frames":{"qualityVideos":2,"decodeVideos":1,"total":37,"dropped":2,"decoded":35},
+                    "imageArea":{
+                        "limited":true,"total":{"count":4,"pixels":128000},
+                        "media":{"count":1,"pixels":96000},"avatars":{"count":1,"pixels":4000},
+                        "posters":{"count":1,"pixels":8000},"other":{"count":1,"pixels":20000},
+                        "visible":{"count":2,"pixels":100000},"near":{"count":0,"pixels":0},
+                        "far":{"count":1,"pixels":8000},"noBox":{"count":1,"pixels":20000}
+                    },
                     "source":"https://example.org"
                 }"#,
             ),
@@ -430,6 +600,7 @@ mod tests {
         ));
         assert!(text.contains("9 connected blob assignments · 7 deferrals in total"));
         assert!(text.contains("1 with frame history · 1 with played ranges"));
+        assert!(text.contains("Video frame counters    35 decoded frames · 1 reporting decode · 37 playback frames · 2 dropped · 2 reporting quality"));
         assert!(text.contains(
             "Video (partial sample)    5.1 s buffered in total · largest intrinsic frame 640 × 360"
         ));
@@ -442,7 +613,80 @@ mod tests {
             "Video more than 320 px above or below the viewport    1 total · 1 with buffers · 3.0 s buffered"
         ));
         assert!(text.contains("1 with media keys · 0 using or connecting to remote playback"));
+        assert!(text.contains(
+            "Image natural pixel area (partial sample)    4 unique sources · 128000 px²"
+        ));
+        assert!(text.contains("Image media    1 unique source · 96000 px²"));
+        assert!(text.contains("Image more than 320 px from viewport    1 unique source · 8000 px²"));
         assert!(!text.contains("https://example.org"));
+    }
+
+    #[test]
+    fn page_script_sums_known_images_and_frame_counters_locally() {
+        let fixture = r#"
+            const assert = require('node:assert/strict');
+            const vm = require('node:vm');
+            const script = process.argv[1];
+            const box = (left, top, width = 10, height = 10) =>
+                ({left, top, width, height, right: left + width, bottom: top + height});
+            const img = (currentSrc, naturalWidth, naturalHeight, rect) => ({
+                currentSrc, naturalWidth, naturalHeight, getBoundingClientRect: () => rect,
+                set src(value) { assert.fail('must not assign an image source'); },
+                decode() { assert.fail('must not decode images'); },
+            });
+            const video = {
+                poster: 'https://example.test/sensitive-poster',
+                currentSrc: 'blob:sensitive-video', videoWidth: 640, videoHeight: 360,
+                played: [], buffered: [], paused: true, preload: 'none',
+                getBoundingClientRect: () => box(0, 0),
+            };
+            const images = [
+                img('https://pbs.twimg.com/media/sensitive-photo', 100, 40, box(0, 1200)),
+                img('https://pbs.twimg.com/media/sensitive-photo', 120, 50, box(900, 0)),
+                img('https://pbs.twimg.com/profile_images/sensitive-avatar', 25, 40, box(20, 0)),
+                img(video.poster, 30, 20, box(10, 10, 0, 0)),
+                img('https://pbs.twimg.com/ext_tw_video_thumb/sensitive-thumbnail', 10, 20, box(0, 1200)),
+                img('https://pbs.twimg.com.example.test/media/sensitive-other', 5, 10, box(0, 0)),
+                img('https://example.test/sensitive-lazy', 0, 0, box(0, 0)),
+            ];
+            const videos = [{...video, webkitDecodedFrameCount: 11,
+                getVideoPlaybackQuality: () => ({totalVideoFrames: 10, droppedVideoFrames: 2}),
+            }, video];
+            function run(images, videos) {
+                const window = {innerWidth: 800, innerHeight: 600};
+                window.top = window;
+                const location = {protocol: 'https:', port: '', hostname: 'x.com'};
+                const document = {images, querySelectorAll: query => query === 'video' ? videos : []};
+                const serialized = JSON.stringify(vm.runInNewContext(script, {window, location, document}));
+                assert.doesNotMatch(serialized, /sensitive|https:|blob:/);
+                return JSON.parse(serialized);
+            }
+            const report = run(images, videos);
+            const aggregate = (count, pixels) => ({count, pixels});
+            assert.deepEqual(report.frames, {qualityVideos: 1, decodeVideos: 1, total: 10, dropped: 2, decoded: 11});
+            assert.deepEqual(report.imageArea, {
+                limited: false, total: aggregate(5, 7850),
+                media: aggregate(1, 6000), avatars: aggregate(1, 1000),
+                posters: aggregate(2, 800), other: aggregate(1, 50),
+                visible: aggregate(2, 1050), near: aggregate(1, 6000),
+                far: aggregate(1, 200), noBox: aggregate(1, 600),
+            });
+            const unused = {get currentSrc() { assert.fail('read past image limit'); }};
+            const bounded = run([...Array(600).fill(images[0]), unused], []);
+            assert.equal(bounded.images, 601);
+            assert.equal(bounded.imageArea.limited, true);
+            assert.deepEqual(bounded.imageArea.total, aggregate(1, 4000));
+            assert.equal(bounded.frames.decodeVideos, 0);
+        "#;
+        let output = std::process::Command::new("node")
+            .args(["-e", fixture, PAGE_STATS])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]

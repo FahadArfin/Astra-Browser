@@ -14,6 +14,7 @@ pub mod image_zoom;
 mod launch_policy;
 mod lightweight_x;
 mod slickdeals;
+pub mod x_allocations;
 pub mod x_diagnostics;
 pub use lightweight_x::is_timeline as is_x_timeline;
 pub mod media;

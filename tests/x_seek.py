@@ -255,6 +255,9 @@ def verify_smart(cdp, session, data):
     if not evaluate("Math.abs(innerHeight - first.video.getBoundingClientRect().top - 45) < 2 && !first.snapshot().sourceOpens"):
         raise AssertionError("Half-visible previews must remain deferred")
     evaluate("first.video.scrollIntoView({block:'center'})")
+    evaluate("new Promise(r => {let n = 0; const id = setInterval(() => {scrollBy(0, 3); if (++n === 5) {clearInterval(id); r()}}, 55)})")
+    if evaluate("first.snapshot().sourceOpens"):
+        raise AssertionError("Scrolling opened a transient preview")
     evaluate("first.until(s => s.time > 0 && s.muted && !s.paused && !second.snapshot().sourceOpens, 'First preview')")
     evaluate("second.video.scrollIntoView({block:'center'})")
     evaluate("second.until(s => s.time > 0 && s.muted && !s.paused && first.video.paused, 'Handoff')")

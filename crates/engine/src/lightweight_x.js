@@ -30,6 +30,12 @@
     let released = 0, deferred = 0, distance;
     const margin = 320;
     let visible, automatic, queued, dwell;
+    // Reuse one timer. Never pause an existing preview just because the feed moved.
+    function settlePreview() {
+        if (!queued || queued === automatic) return;
+        clearTimeout(dwell);
+        dwell = setTimeout(startPreview, 160);
+    }
     function relinquish() {
         const v = automatic;
         automatic = null;
@@ -66,23 +72,27 @@
         queued = best;
         if (!best || best === automatic) return;
         // Skip previews passed during a fast scroll. No polling or frame timer.
-        dwell = setTimeout(() => {
-            queued = null;
-            const state = media.get(best);
-            if (!visible || !state || !best.isConnected || document.hidden ||
-                state.ratio < 0.6 || manual.has(best) || document.fullscreenElement ||
-                document.pictureInPictureElement || document.querySelector(dialog) ||
-                tweetFor(best) !== state.tweet.deref()) return;
-            automatic = best;
-            cancelRelease(best, state);
-            best.muted = true;
-            resumeStream(best, state);
-            best.play().catch(() => {
-                if (automatic !== best) return;
-                automatic = null;
-                state.blocked = true;
-            });
-        }, 160);
+        settlePreview();
+    }
+
+    function startPreview() {
+        const best = queued;
+        queued = null;
+        if (!best) return;
+        const state = media.get(best);
+        if (!visible || !state || !best.isConnected || document.hidden ||
+            state.ratio < 0.6 || manual.has(best) || document.fullscreenElement ||
+            document.pictureInPictureElement || document.querySelector(dialog) ||
+            tweetFor(best) !== state.tweet.deref()) return;
+        automatic = best;
+        cancelRelease(best, state);
+        best.muted = true;
+        resumeStream(best, state);
+        best.play().catch(() => {
+            if (automatic !== best) return;
+            automatic = null;
+            state.blocked = true;
+        });
     }
 
     function setSmart(on) {
@@ -617,6 +627,7 @@
             choosePreview();
         }, options);
     }
+    document.addEventListener('scroll', settlePreview, {passive: true, signal: listeners.signal});
     document.addEventListener('visibilitychange', refreshVideos, options);
     document.addEventListener('fullscreenchange', refreshVideos, options);
     window.addEventListener('pagehide', event => {

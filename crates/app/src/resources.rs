@@ -75,12 +75,14 @@ fn write_slickdeals_report(report: String) {
 }
 
 fn sample_x(
+    allocations: bool,
     core: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2,
     env: Option<&engine::Environment>,
     done: impl FnOnce(String) + 'static,
 ) {
     let frame = metrics::attribution::frame_id(core);
     let env = env.map(|environment| environment.raw.clone());
+    let probe = allocations.then(|| core.clone());
     engine::x_diagnostics::sample(core, move |report| {
         let complete = Rc::new(Cell::new(Some(done)));
         if let Some((env, frame)) = env.zip(frame) {
@@ -89,7 +91,12 @@ fn sample_x(
             if metrics::attribution::sample_main_renderer(&env, frame, move |renderer| {
                 let summary = renderer.map_or_else(
                     || "X main renderer    unavailable".into(),
-                    |info| info.memory_report(),
+                    |info| {
+                        if let Some(view) = probe {
+                            let _ = engine::x_allocations::sample(&view, info.pid);
+                        }
+                        info.memory_report()
+                    },
                 );
                 if let Some(done) = callback.take() {
                     done(format!("{summary}\n{body}"));
@@ -165,15 +172,21 @@ impl App {
                 continue;
             };
             let started = Instant::now();
-            sample_x(&live.view.core, self.env.as_ref(), move |report| {
-                if started.elapsed() < Duration::from_secs(4) && stamp.is_current() {
-                    let _ = std::thread::Builder::new()
-                        .name("x-report".into())
-                        .spawn(move || {
-                            let _ = writeln!(std::io::stdout().lock(), "{report}");
-                        });
-                }
-            });
+            sample_x(
+                std::env::var("ASTRA_X_ALLOCATIONS_ONCE").as_deref() == Ok("1"),
+                &live.view.core,
+                self.env.as_ref(),
+                move |report| {
+                    if started.elapsed() < Duration::from_secs(4) && stamp.is_current() {
+                        let _ =
+                            std::thread::Builder::new()
+                                .name("x-report".into())
+                                .spawn(move || {
+                                    let _ = writeln!(std::io::stdout().lock(), "{report}");
+                                });
+                    }
+                },
+            );
             break;
         }
     }
@@ -390,7 +403,7 @@ impl App {
                 }) {
                     let slot = Rc::new(Cell::new(None));
                     r.timeline = Some(slot.clone());
-                    sample_x(&live.view.core, self.env.as_ref(), move |report| {
+                    sample_x(false, &live.view.core, self.env.as_ref(), move |report| {
                         slot.set(Some(report))
                     });
                 }
