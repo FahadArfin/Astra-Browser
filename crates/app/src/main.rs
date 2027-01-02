@@ -907,7 +907,9 @@ impl App {
                 == Some(std::ffi::OsStr::new("1")))
         .then(Instant::now);
         // Give Chromium time to age idle script sources in a diagnostic run.
-        let x_delay = if std::env::var("ASTRA_X_SETTLED_ONCE").as_deref() == Ok("1") {
+        let x_delay = if std::env::var("ASTRA_X_SETTLED_ONCE").as_deref() == Ok("aged") {
+            72
+        } else if std::env::var("ASTRA_X_SETTLED_ONCE").as_deref() == Ok("1") {
             24
         } else {
             8

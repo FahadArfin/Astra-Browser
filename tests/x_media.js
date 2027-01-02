@@ -331,6 +331,26 @@ added(returning);
 assert.ok(smartObserver.nodes.has(returning));
 assert.equal(returning.hasAttribute('src'), false);
 assert.equal(stats.held, 1);
+// A burst of wheel events should update the deadline without creating 100 timers.
+document.hidden = false;
+for (const clip of smartObserver.nodes) clip.paused = true;
+document.querySelector = () => null;
+smartObserver.callback([{target: returning, isIntersecting: true, intersectionRatio: 1,
+    boundingClientRect: {width: 160, height: 90}}]);
+const dwellSerial = serial;
+for (let i = 0; i < 100; i++) {
+    now++;
+    dispatch('scroll', document);
+}
+assert.equal(serial, dwellSerial);
+assert.ok(timers.has(dwellSerial));
+const checkDeadline = timers.get(dwellSerial);
+timers.delete(dwellSerial);
+now += 60;
+checkDeadline();
+assert.equal(serial, dwellSerial + 1);
+assert.equal(returning.hasAttribute('src'), false);
+document.hidden = true;
 detach(returning);
 flushChanges();
 stats.setSmart(false);

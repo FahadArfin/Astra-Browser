@@ -274,8 +274,8 @@ def verify_smart(cdp, session, data):
         raise AssertionError("Maximum Savings unexpectedly started a preview")
 
 
-def verify(executable, media, fragmented):
-    with headless(executable) as cdp:
+def verify(executable, media, fragmented, *, compact_trials=False):
+    with headless(executable, compact_trials=compact_trials) as cdp:
         route = MediaRoute(cdp.wire, media)
         cdp.wire = route
         version = cdp.call("Browser.getVersion")["product"]
@@ -350,9 +350,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--browser", help="Path to an Edge or Chromium executable")
     parser.add_argument("--ffmpeg", default="ffmpeg", help="Path to FFmpeg with libx264")
+    parser.add_argument("--compact-trials", action="store_true", help="Request both experimental cache and code policies")
     options = parser.parse_args()
     print(json.dumps(verify(browser_path(options.browser), silent_mp4(options.ffmpeg),
-                            silent_mp4(options.ffmpeg, fragmented=True)), indent=2))
+                            silent_mp4(options.ffmpeg, fragmented=True), compact_trials=options.compact_trials), indent=2))
 
 
 if __name__ == "__main__":

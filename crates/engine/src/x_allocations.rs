@@ -24,6 +24,8 @@ fn report(json: &str, pid: u32) -> Option<String> {
         for key in [
             "v8",
             "v8/main",
+            "v8/main/heap/code_space",
+            "v8/main/heap/code_large_object_space",
             "v8/workers",
             "blink_gc",
             "blink_objects",

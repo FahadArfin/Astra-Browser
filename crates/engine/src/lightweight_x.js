@@ -33,8 +33,17 @@
     // Reuse one timer. Never pause an existing preview just because the feed moved.
     function settlePreview() {
         if (!queued || queued === automatic) return;
-        clearTimeout(dwell);
-        dwell = setTimeout(startPreview, 160);
+        previewDue = performance.now() + 160;
+        if (dwell === undefined) dwell = setTimeout(checkPreview, 160);
+    }
+    // Coalesce scroll bursts without allocating a fresh timer for each event.
+    let previewDue = 0;
+    function checkPreview() {
+        dwell = undefined;
+        if (!queued || queued === automatic || listeners.signal.aborted) return;
+        const remaining = previewDue - performance.now();
+        if (remaining > 0) dwell = setTimeout(checkPreview, Math.ceil(remaining));
+        else startPreview();
     }
     function relinquish() {
         const v = automatic;
@@ -69,6 +78,7 @@
         if (automatic && automatic !== best) relinquish();
         if (queued === best) return;
         clearTimeout(dwell);
+        dwell = undefined;
         queued = best;
         if (!best || best === automatic) return;
         // Skip previews passed during a fast scroll. No polling or frame timer.

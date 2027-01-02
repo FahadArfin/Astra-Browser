@@ -303,7 +303,12 @@ pub fn initialize(
             // URLs or relax the policy for inherited runtime arguments.
             // Let V8 start its own idle reducer earlier after page startup.
             // No forced collections, active-tab suspension or hard heap cap.
-            let mut args = r#"--js-flags="--optimize-for-size --memory-saver-mode --gc-memory-reducer-start-delay-ms=5000 --memory-reducer-delay-ms=3000 --flush-baseline-code""#.to_owned();
+            let mut args = r#"--js-flags="--optimize-for-size --memory-saver-mode --gc-memory-reducer-start-delay-ms=5000 --memory-reducer-delay-ms=3000 --flush-baseline-code"#.to_owned();
+            // Session-only trial. Defer cold code compilation, preserve JIT and Wasm.
+            if std::env::var("ASTRA_COMPACT_CODE_TRIAL").as_deref() == Ok("1") {
+                args.push_str(" --max-lazy --regexp-tier-up-ticks=1 --bytecode-old-time=30 --invocation-count-for-maglev=800 --memory-reducer-gc-count=4");
+            }
+            args.push('"');
             // Development A/B only. Fixed strings, never forward user-supplied switches.
             // The environment is shared by every renderer in this session.
             if std::env::var("ASTRA_COMPACT_CACHE_TRIAL").as_deref() == Ok("1") {

@@ -195,7 +195,7 @@ class BrowserDirectory(TemporaryDirectory):
 
 
 @contextmanager
-def headless(executable, *, js_flags=None):
+def headless(executable, *, js_flags=None, compact_trials=False):
     with BrowserDirectory(prefix="astra-x-churn-") as directory:
         profile = Path(directory) / "profile"
         command = [
@@ -204,6 +204,18 @@ def headless(executable, *, js_flags=None):
             "--disable-background-networking", "--disable-sync", "--disable-extensions",
             "--no-proxy-server", "about:blank",
         ]
+        if compact_trials:
+            if js_flags:
+                raise ValueError("Use either the Astra trial or custom V8 flags")
+            js_flags = ("--optimize-for-size --memory-saver-mode --gc-memory-reducer-start-delay-ms=5000 "
+                        "--memory-reducer-delay-ms=3000 --flush-baseline-code "
+                        "--max-lazy --regexp-tier-up-ticks=1 --bytecode-old-time=30 --invocation-count-for-maglev=800 --memory-reducer-gc-count=4")
+            command[1:1] = [
+                "--enable-features=CompressParkableStrings",
+                "--disable-features=LessAggressiveParkableString,MemoryCacheStrongReference,"
+                "PartitionAllocLargeThreadCacheSize,PartitionAllocLargeEmptySlotSpanRing,"
+                "PartitionAllocAdjustSizeWhenInForeground",
+            ]
         if js_flags:
             command.insert(1, "--js-flags=" + js_flags)
         with subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
