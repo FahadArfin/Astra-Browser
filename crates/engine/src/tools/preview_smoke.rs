@@ -197,13 +197,50 @@ fn live_thumbnail() {
 #[ignore = "requires WebView2, a desktop session, and public Slickdeals access"]
 fn live_slickdeals_lite() {
     with_hidden_host(|host, profile| {
-        let view = create_view(host, profile);
-        let core = unsafe { view.CoreWebView2() }.unwrap();
-        let settings = model::Settings::default();
-        crate::slickdeals::install(&core, move |url| {
-            crate::slickdeals::eligible(url, &settings)
-        })
+        let (tx, rx) = channel();
+        initialize(
+            profile,
+            true,
+            true,
+            true,
+            Rc::new(move |event| {
+                let _ = tx.send(event);
+            }),
+        )
         .unwrap();
+        let env = match wait_for(rx, Duration::from_secs(10)) {
+            Event::Ready(env) => env,
+            Event::Error(_, msg) => panic!("{msg}"),
+            _ => panic!("expected environment"),
+        };
+        let settings = model::Settings {
+            block_ads: true,
+            lightweight_x: true,
+            compact_javascript: true,
+            lean_streaming: true,
+            extensions: true,
+            ..Default::default()
+        };
+        let (tx, rx) = channel();
+        env.create(
+            host.0 as isize,
+            1,
+            false,
+            &settings,
+            Rc::new(move |event| {
+                if matches!(event, Event::Created(..) | Event::Error(..)) {
+                    let _ = tx.send(event);
+                }
+            }),
+        )
+        .unwrap();
+        let tab = match wait_for(rx, Duration::from_secs(12)) {
+            Event::Created(_, view) => view,
+            Event::Error(_, msg) => panic!("{msg}"),
+            _ => panic!("expected view"),
+        };
+        let view = &tab.controller;
+        let core = &tab.core;
         unsafe {
             view.SetBounds(RECT {
                 left: 0,
@@ -213,8 +250,8 @@ fn live_slickdeals_lite() {
             })
             .unwrap();
             view.SetIsVisible(true).unwrap();
-            core.Navigate(w!("https://slickdeals.net/")).unwrap();
         }
+        tab.navigate_address("https://slickdeals.net/").unwrap();
         let deadline = Instant::now() + Duration::from_secs(14);
         let (before, after) = loop {
             thread::sleep(Duration::from_millis(100));
@@ -250,7 +287,7 @@ fn live_slickdeals_lite() {
             println!("Browser PID {pid}");
             thread::sleep(Duration::from_secs(3));
         }
-        unsafe { view.Close() }.unwrap();
+        drop(tab);
         assert!(before > 0, "Slickdeals Lite has no visible deal links");
         assert!(after > before, "Show more left {before} deal links visible");
         println!("Slickdeals Lite showed {before} deal links, then {after} after Show more");

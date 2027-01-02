@@ -1,7 +1,8 @@
-(() => {
+((finalAttempt) => {
   "use strict";
   if (window !== top || !/^https:\/\/(www\.)?slickdeals\.net\/$/.test(location.href)
-      || document.getElementById("astra-lite") || !document.body) return;
+      || !document.body) return false;
+  if (document.querySelector("#astra-lite #astra-more")) return true;
   const el = (tag, text, attrs = {}) => {
     const node = document.createElement(tag);
     if (text) node.textContent = text;
@@ -29,7 +30,7 @@
   }
   const deals = extract();
   if (!deals.length) {
-    location.replace(full.href);
+    if (finalAttempt) location.replace(full.href);
     return;
   }
   const sheet = new CSSStyleSheet();
@@ -104,4 +105,5 @@
   window.addEventListener("pageshow", () => historyRow());
   reveal();
   observer.observe(more);
-})();
+  return true;
+})

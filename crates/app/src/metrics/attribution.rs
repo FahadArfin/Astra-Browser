@@ -24,6 +24,46 @@ pub fn frame_id(view: &ICoreWebView2) -> Option<u32> {
     (id != 0).then_some(id)
 }
 
+pub(crate) struct MainRenderer {
+    pub pid: u32,
+    pub other_tabs: Option<usize>,
+}
+
+/// One-shot attribution for a specific main frame. Read only process and
+/// frame identifiers, counting other roots that use the renderer.
+pub(crate) fn sample_main_renderer(
+    env: &ICoreWebView2Environment,
+    frame: u32,
+    complete: impl FnOnce(Option<MainRenderer>) + 'static,
+) -> Option<()> {
+    let runtime = env.cast::<ICoreWebView2Environment13>().ok()?;
+    let handler =
+        GetProcessExtendedInfosCompletedHandler::create(Box::new(move |status, infos| {
+            let renderer = status
+                .ok()
+                .and(infos)
+                .and_then(|infos| collect(infos, false))
+                .and_then(|frames| {
+                    let target = frames
+                        .get(&frame)
+                        .filter(|target| target.parent.is_none())?;
+                    let pid = target.pid;
+                    let roots = frames
+                        .iter()
+                        .filter(|(_, entry)| entry.pid == pid)
+                        .map(|(&id, entry)| entry.resolve(id, &frames, 128).map(|(root, _)| root))
+                        .collect::<Option<HashSet<_>>>();
+                    Some(MainRenderer {
+                        pid,
+                        other_tabs: roots.map(|roots| roots.len() - 1),
+                    })
+                });
+            complete(renderer);
+            Ok(())
+        }));
+    unsafe { runtime.GetProcessExtendedInfos(&handler).ok() }
+}
+
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
 pub struct Usage {
     pub pids: Vec<u32>,

@@ -9,7 +9,11 @@ use std::{
     sync::mpsc::{Receiver, TryRecvError},
     time::{Duration, Instant},
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{IsWindow, KillTimer, SetTimer};
+use webview2_com::ExecuteScriptCompletedHandler;
+use windows::core::HSTRING;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, IsWindow, KillTimer, SetTimer,
+};
 
 pub(super) struct GpuReport {
     pub timer: usize,
@@ -51,6 +55,23 @@ fn budgets(pressure: Pressure, savings: bool, previews_enabled: bool) -> (usize,
 fn cache(label: &str, (entries, bytes): (usize, usize)) -> String {
     let unit = if entries == 1 { "entry" } else { "entries" };
     format!("{label}    {entries} {unit} · {bytes} bytes")
+}
+
+const SLICKDEALS_DOM: &str = r#"(() => {
+    const root = document.getElementById("astra-lite");
+    const deals = 'li[data-item-type="deal"]';
+    return [!!root, root?.querySelectorAll(deals).length ?? 0,
+        document.querySelectorAll(deals).length, document.getElementsByTagName("*").length,
+        document.title === "Slickdeals Lite"];
+})()"#;
+
+fn write_slickdeals_report(report: String) {
+    use std::io::Write;
+    let _ = std::thread::Builder::new()
+        .name("slickdeals-report".into())
+        .spawn(move || {
+            let _ = writeln!(std::io::stdout().lock(), "ASTRA_SLICKDEALS {report}");
+        });
 }
 
 impl App {
@@ -123,6 +144,95 @@ impl App {
             });
             break;
         }
+    }
+
+    // Compare a real Lite or full document during an explicit diagnostic launch.
+    // The callback exports only counters and the known Lite title comparison.
+    pub(super) fn sample_visible_slickdeals(&self, last_attempt: bool) -> bool {
+        let foreground = unsafe { GetForegroundWindow() };
+        let candidate = self
+            .state
+            .session
+            .windows
+            .iter()
+            .filter_map(|window| {
+                let tab = window.active_tab()?;
+                let url = model::navigation::web_url(&tab.url)?;
+                if url.scheme() != "https"
+                    || url.port().is_some()
+                    || !matches!(
+                        url.host_str(),
+                        Some("slickdeals.net" | "www.slickdeals.net")
+                    )
+                {
+                    return None;
+                }
+                let live = self.live.get(&tab.id).filter(|live| live.shown)?;
+                let stamp = live.view.document_stamp_for_source(&tab.url)?;
+                Some((live, stamp))
+            })
+            .min_by_key(|(live, _)| live.parent != foreground);
+        let Some((live, stamp)) = candidate else {
+            if last_attempt {
+                write_slickdeals_report("status=no_active_document".into());
+            }
+            return last_attempt;
+        };
+        let frame = metrics::attribution::frame_id(&live.view.core);
+        let env = self.env.as_ref().map(|env| env.raw.clone());
+        let callback = ExecuteScriptCompletedHandler::create(Box::new(move |status, json| {
+            let dom = status
+                .ok()
+                .filter(|_| json.len() < 128)
+                .and_then(|_| serde_json::from_str::<(bool, u32, u32, u32, bool)>(&json).ok());
+            let report = move |renderer: Option<metrics::attribution::MainRenderer>| {
+                if !stamp.is_current() {
+                    write_slickdeals_report("status=document_changed".into());
+                    return;
+                }
+                let renderer = renderer.map_or_else(
+                    || {
+                        "main_renderer_pid=unavailable other_tabs_sharing_main_renderer=unavailable"
+                            .into()
+                    },
+                    |renderer| {
+                        let shared = renderer
+                            .other_tabs
+                            .map_or_else(|| "unavailable".into(), |count| count.to_string());
+                        format!(
+                            "main_renderer_pid={} other_tabs_sharing_main_renderer={shared}",
+                            renderer.pid
+                        )
+                    },
+                );
+                let dom = dom.map_or_else(
+                    || "dom=unavailable".into(),
+                    |(lite, lite_deals, page_deals, elements, title_is_lite)| {
+                        format!(
+                            "lite_dom={lite} lite_deals={lite_deals} page_deals={page_deals} \
+                             dom_elements={elements} title_is_lite={title_is_lite}"
+                        )
+                    },
+                );
+                write_slickdeals_report(format!("{renderer} {dom}"));
+            };
+            if env.as_ref().zip(frame).is_none_or(|(env, frame)| {
+                metrics::attribution::sample_main_renderer(env, frame, report.clone()).is_none()
+            }) {
+                report(None);
+            }
+            Ok(())
+        }));
+        if unsafe {
+            live.view
+                .core
+                .ExecuteScript(&HSTRING::from(SLICKDEALS_DOM), &callback)
+        }
+        .is_err()
+        {
+            write_slickdeals_report("status=script_start_failed".into());
+        }
+        true
     }
 
     pub(super) fn gpu_memory(&mut self, hwnd: HWND, id: u64) {

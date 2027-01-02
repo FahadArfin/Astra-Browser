@@ -174,7 +174,7 @@ def measure(executable, script):
                 Array.from(document.querySelectorAll({source_selector}), link =>
                     new URL(link.pathname, location.origin).href)
             """))
-            evaluate(script)
+            evaluate(script + "(true)")
         report["blockedScriptsAndFrames"] = frame_filter.blocked
         report["sourceDealLinks"] = len(source_links)
         wait_for("the Lite feed to apply", lambda: evaluate(

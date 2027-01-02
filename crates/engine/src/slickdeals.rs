@@ -2,8 +2,12 @@ use super::{ICoreWebView2, NavigationStartingEventHandler};
 use model::Settings;
 use std::{cell::Cell, rc::Rc};
 use webview2_com::{
+    ExecuteScriptCompletedHandler,
     Microsoft::Web::WebView2::Win32::COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT,
-    WebResourceRequestedEventHandler,
+    Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2_22, COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_DOCUMENT,
+    },
+    NavigationCompletedEventHandler, WebResourceRequestedEventHandler,
 };
 use windows::core::{w, Interface, Result, HSTRING};
 
@@ -21,6 +25,22 @@ fn configure(core: &ICoreWebView2, lite: bool) -> Result<()> {
     // Only the Lite document needs this extra filter.
     let pattern = w!("https://*/*");
     unsafe {
+        if let Ok(view) = core.cast::<ICoreWebView2_22>() {
+            let source = COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_DOCUMENT;
+            return if lite {
+                view.AddWebResourceRequestedFilterWithRequestSourceKinds(
+                    pattern,
+                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT,
+                    source,
+                )
+            } else {
+                view.RemoveWebResourceRequestedFilterWithRequestSourceKinds(
+                    pattern,
+                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT,
+                    source,
+                )
+            };
+        }
         if lite {
             core.AddWebResourceRequestedFilter(pattern, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT)
         } else {
@@ -36,6 +56,13 @@ pub(super) fn install(
     let mut token = 0;
 
     let active = Rc::new(Cell::new(false));
+    let enabled = Rc::new(enabled);
+    let start_policy = enabled.clone();
+    let registered = Cell::new(false);
+    let current = Rc::new(Cell::new(0u64));
+    let started = current.clone();
+    let parsed = current.clone();
+    let completed = active.clone();
     let navigating = active.clone();
     let ready = active.clone();
     let scripts = active.clone();
@@ -50,10 +77,15 @@ pub(super) fn install(
                 if canceled.as_bool() {
                     return Ok(());
                 }
+                let mut id = 0;
+                args.NavigationId(&mut id)?;
+                started.set(id);
                 let lite = super::read_page_text(|out| args.Uri(out), String::from_utf16_lossy)
-                    .is_ok_and(|url| enabled(&url));
-                if navigating.get() != lite {
-                    navigating.set(configure(&core, lite).is_ok() && lite);
+                    .is_ok_and(|url| start_policy(&url));
+                // Filtering is an optimization, never a prerequisite for the reader.
+                navigating.set(lite);
+                if registered.get() != lite && configure(&core, lite).is_ok() {
+                    registered.set(lite);
                 }
                 Ok(())
             })),
@@ -85,14 +117,48 @@ pub(super) fn install(
         )?;
         core.cast::<super::ICoreWebView2_2>()?
             .add_DOMContentLoaded(
-                &webview2_com::DOMContentLoadedEventHandler::create(Box::new(move |sender, _| {
-                    if let Some(core) = sender.filter(|_| ready.get()) {
-                        inject(&core);
-                    }
-                    Ok(())
-                })),
+                &webview2_com::DOMContentLoadedEventHandler::create(Box::new(
+                    move |sender, args| {
+                        if !ready.get() {
+                            return Ok(());
+                        }
+                        if let (Some(core), Some(args)) = (sender, args) {
+                            let mut id = 0;
+                            args.NavigationId(&mut id)?;
+                            if parsed.get() == id {
+                                inject(&core, false);
+                            }
+                        }
+                        Ok(())
+                    },
+                )),
                 &mut token,
             )?;
+        // Reconcile the committed URL as well. Cached restores can miss the
+        // parse event and the site can replace its initial markup during load.
+        core.add_NavigationCompleted(
+            &NavigationCompletedEventHandler::create(Box::new(move |sender, args| {
+                let (Some(core), Some(args)) = (sender, args) else {
+                    return Ok(());
+                };
+                let mut id = 0;
+                args.NavigationId(&mut id)?;
+                if current.get() != id {
+                    return Ok(());
+                }
+                let mut success = Default::default();
+                args.IsSuccess(&mut success)?;
+                let lite = success.as_bool()
+                    && super::read_page_text(|out| core.Source(out), String::from_utf16_lossy)
+                        .is_ok_and(|url| enabled(&url));
+                completed.set(lite);
+                if lite {
+                    inject(&core, true);
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
         core.add_FrameNavigationStarting(
             &NavigationStartingEventHandler::create(Box::new(move |_, args| {
                 if let Some(args) = args.filter(|_| active.get()) {
@@ -105,11 +171,19 @@ pub(super) fn install(
     }
 }
 
-fn inject(core: &ICoreWebView2) {
-    let script = HSTRING::from(include_str!("slickdeals_lite.js"));
-    if unsafe { core.ExecuteScript(&script, None) }.is_err() {
-        let _ = unsafe { core.Navigate(&HSTRING::from("https://slickdeals.net/?astra=full")) };
-    }
+fn inject(core: &ICoreWebView2, final_attempt: bool) {
+    let source = include_str!("slickdeals_lite.js");
+    let script = HSTRING::from(format!("{source}({final_attempt})"));
+    let done = ExecuteScriptCompletedHandler::create(Box::new(move |status, json| {
+        if std::env::var_os("ASTRA_SLICKDEALS_ONCE").is_some() {
+            println!(
+                "ASTRA_SLICKDEALS injection_ok={} final={final_attempt}",
+                status.is_ok() && json == "true"
+            );
+        }
+        Ok(())
+    }));
+    let _ = unsafe { core.ExecuteScript(&script, &done) };
 }
 
 #[test]

@@ -906,6 +906,10 @@ impl App {
             && std::env::var_os("ASTRA_X_MEMORY_ONCE").as_deref()
                 == Some(std::ffi::OsStr::new("1")))
         .then(Instant::now);
+        let mut slickdeals_sample = (!self.profile.private
+            && std::env::var_os("ASTRA_SLICKDEALS_ONCE").as_deref()
+                == Some(std::ffi::OsStr::new("1")))
+        .then(Instant::now);
         while self.running {
             let r = unsafe { GetMessageW(&mut m, null_mut(), 0, 0) };
             if r < 0 {
@@ -951,6 +955,12 @@ impl App {
                 if x_sample.is_some_and(|start| start.elapsed().as_secs() >= 8) {
                     x_sample = None;
                     self.sample_visible_x();
+                }
+                if slickdeals_sample.is_some_and(|start| {
+                    start.elapsed().as_secs() >= 8
+                        && self.sample_visible_slickdeals(start.elapsed().as_secs() >= 20)
+                }) {
+                    slickdeals_sample = None;
                 }
                 self.auto_native(true);
                 self.poll_transport();
