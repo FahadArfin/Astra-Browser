@@ -1,5 +1,47 @@
 # Where the memory goes
 
+## Eight public X tabs with compact shared rendering in 0.1.104
+
+| Engine | Median private resident RAM | Largest dedicated GPU counter | Sum of dedicated GPU counters |
+| --- | ---: | ---: | ---: |
+| WebView2 | 1,191.1 MiB | 266.9 MiB | 297.3 MiB |
+| WebRust2 0.1.17, balanced | 1,380.0 MiB | 763.4 MiB | 784.7 MiB |
+
+The gap in this pair was 188.9 MiB. The previous pair showed a 669.4 MiB gap. Servo used 428.8 MiB less, while WebView2 used 51.7 MiB more. These are individual runs against a changing site. The readings are from one RX 9070 XT system, using the same executable for both engines, new profiles, a non-input desktop, the x-public addresses below and five samples at 21–25 seconds. Aggregate Servo allocation reporting was off for this comparison. Summed GPU counters can double-count shared allocations.
+
+All eight Servo views reported a completed X load and retained their own window under one host. All eight WebView2 navigations succeeded with eight live widgets and six distinct final URLs. Login prompts, redirects or differences in rendered content can affect the result. Signed-in timeline playback and seeking remain unverified.
+
+### What accounts for the difference?
+
+Immediately after sampling, Windows reported 1,347.3 MiB of ordinary private writable pages for the Servo job versus 1,104.3 MiB for WebView2. Write-combined private pages measured 79.1 versus 22.2 MiB. Other regions partly offset these differences. These snapshots were taken sequentially and do not sum to the earlier medians. Windows protection flags cannot identify the owning library or prove that a particular allocation is video data.
+
+Two separate diagnostic runs of the new host reported 18 JavaScript runtimes each and the following allocation sizes near 16 seconds. They used the prior settings and the new balanced policy respectively. The diagnostic runs measured 1,883.3 and 1,665.1 MiB of private resident memory. The reporting work and live page variance can affect totals.
+
+| Servo counter | Prior policy | Balanced |
+| --- | ---: | ---: |
+| JavaScript malloc | 583.0 MiB | 342.9 MiB |
+| JavaScript non-heap | 136.8 MiB | 96.8 MiB |
+| Used GC heap | 261.6 MiB | 253.3 MiB |
+| WebRender images | 139.5 MiB | 132.6 MiB |
+| Layout trees | 106.4 MiB | 107.5 MiB |
+| Image cache | 38.6 MiB | 37.5 MiB |
+| HTTP cache | 2.9 MiB | 1.7 MiB |
+
+These internal counters overlap Windows measurements. The largest observed reduction was in JavaScript allocations. The new host limits each young generation to 2 MiB, triggers a staggered one-time shrinking collection at script event boundaries without waiting for video, requests default heap cleanup once and hides background views from the painter. A separate steady run using the JavaScript interpreter measured 1,374.7 MiB. Astra keeps baseline compilation enabled given the small difference and potential CPU cost.
+
+A separate balanced run switched through all eight tabs and back to the original, with one visible surface at each recorded transition. Its median rose to 1,729.4 MiB private RAM and 1,703.6 MiB summed dedicated GPU counters. Each view retains its rendering context. This check established window switching and load markers, without pixel or audiovisual validation.
+
+### Reproduce
+
+Use the [verified host build](https://github.com/FahadArfin/WebRust2/actions/runs/53271700767) in the tabs folder. Use new report paths for every run.
+
+```powershell
+python -B benchmarks/servo_tabs.py --exe .\astra.exe --workload x-public --mode webview2 --mode servo-shared --regions --out pair.json
+python -B benchmarks/servo_tabs.py --exe .\astra.exe --workload x-public --mode servo-shared --tab-memory baseline --tab-report --regions --seconds 2 --out baseline.json
+python -B benchmarks/servo_tabs.py --exe .\astra.exe --workload x-public --mode servo-shared --tab-report --regions --seconds 2 --out balanced.json
+python -B benchmarks/servo_tabs.py --exe .\astra.exe --workload x-public --mode servo-shared --cycle --seconds 2 --out cycle.json
+```
+
 ## One Servo engine for eight public X tabs in 0.1.103
 
 | Runtime | Median private RAM | Largest dedicated GPU counter | Sum of dedicated GPU counters |

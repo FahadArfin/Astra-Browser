@@ -369,9 +369,15 @@ const PREVIOUS_TAB_SHA256: Option<[u8; 32]> = Some([
 
 // Only the multi-view host understands the inherited read endpoint.
 // WebRust2 0.1.16, bf8f01b, Windows x64 ANGLE build 53269236193.
-const TAB_SHA256: Option<[u8; 32]> = Some([
+const SHARED_TAB_SHA256: Option<[u8; 32]> = Some([
     0x12, 0x81, 0x88, 0x13, 0xf4, 0xd4, 0x93, 0x02, 0xe4, 0xc2, 0x3e, 0xfb, 0xb4, 0x3e, 0x21, 0x2d,
     0xd0, 0x0f, 0xa6, 0xa3, 0x5f, 0xbb, 0x32, 0x6e, 0x39, 0xdd, 0xfc, 0x64, 0x55, 0xd6, 0x4b, 0x92,
+]);
+
+// WebRust2 0.1.17, 592efbf, Windows x64 ANGLE build 53271700767.
+const TAB_SHA256: Option<[u8; 32]> = Some([
+    0x39, 0x5d, 0xb1, 0x86, 0xa1, 0xf9, 0x9f, 0xbb, 0x0e, 0xfb, 0x6b, 0x57, 0x7e, 0x61, 0x45, 0xb4,
+    0xb9, 0x8b, 0xe8, 0x17, 0x6b, 0xc1, 0xc7, 0x8b, 0x31, 0x12, 0x0c, 0x8e, 0xc8, 0xa3, 0x0c, 0xf7,
 ]);
 
 fn prepare_tab_stage(stage: &Path) -> io::Result<(Vec<File>, [u8; 32])> {
@@ -390,7 +396,7 @@ fn prepare_tab_stage(stage: &Path) -> io::Result<(Vec<File>, [u8; 32])> {
     let mut binary = open_locked(&folder.join(executable), false)?;
     let pin = sha256(&mut binary)?;
     let approved = if optional {
-        [TAB_SHA256, PREVIOUS_TAB_SHA256].contains(&Some(pin))
+        [TAB_SHA256, SHARED_TAB_SHA256, PREVIOUS_TAB_SHA256].contains(&Some(pin))
     } else {
         MSE_SHA256 == Some(pin)
     };
@@ -443,15 +449,30 @@ fn launch_docked(url: &Url, share: bool) -> io::Result<DockedProcess> {
         .env("WEBRUST2_COMPACT_JS", "1")
         .arg(url.as_str());
     // The reviewed MSE fallback predates the shared window protocol.
-    let (mut process, controls) = if share && Some(host_pin) == TAB_SHA256 {
-        let (process, controls) = servo_process::Process::spawn_shared(&mut command, &sandbox)?;
-        (process, Some(controls))
-    } else {
-        (
-            servo_process::Process::spawn(&command, Some(&sandbox), true)?,
-            None,
-        )
-    };
+    let (mut process, controls) =
+        if share && [TAB_SHA256, SHARED_TAB_SHA256].contains(&Some(host_pin)) {
+            if Some(host_pin) == TAB_SHA256 {
+                let trial = env::var("ASTRA_X_TAB_TRIAL").as_deref() == Ok("servo")
+                    && env::var("ASTRA_SERVO_BENCH_ALL").as_deref() == Ok("1");
+                let policy = match env::var("ASTRA_SERVO_TAB_MEMORY").as_deref() {
+                    Ok("baseline") if trial => "baseline",
+                    Ok("lean") if trial => "lean",
+                    Ok("balanced") if trial => "balanced",
+                    _ => "balanced",
+                };
+                command.env("WEBRUST2_TAB_MEMORY", policy);
+                if trial && env::var("ASTRA_SERVO_TAB_REPORT").as_deref() == Ok("1") {
+                    command.env("WEBRUST2_TAB_REPORT", "1");
+                }
+            }
+            let (process, controls) = servo_process::Process::spawn_shared(&mut command, &sandbox)?;
+            (process, Some(controls))
+        } else {
+            (
+                servo_process::Process::spawn(&command, Some(&sandbox), true)?,
+                None,
+            )
+        };
     let job = process.take_job();
     let host = HostProcess {
         _metrics: process.lease(),

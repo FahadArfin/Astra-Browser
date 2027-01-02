@@ -337,6 +337,13 @@ def child_environment(mode, options):
         if not key.upper().startswith(("WEBVIEW2_", "WEBRUST2_", "ASTRA_"))
     }
     environment["ASTRA_X_TAB_TRIAL"] = "servo" if mode == "servo-shared" else mode
+    if mode == "servo-shared":
+        if options.tab_memory:
+            environment["ASTRA_SERVO_TAB_MEMORY"] = options.tab_memory
+        if options.tab_report:
+            environment["ASTRA_SERVO_TAB_REPORT"] = "1"
+        if options.cycle:
+            environment["ASTRA_SERVO_CYCLE"] = "1"
     if mode == "servo":
         environment["ASTRA_SERVO_ISOLATE"] = "1"
     if len(options.urls) > 1:
@@ -492,6 +499,25 @@ def snapshot_windows(job, pids, servo_pids=None):
         if window_class == SERVO_PLAYER:
             row["servo_slot"] = servo_slot(api, hwnd, title)
             row["x_load_complete"] = bool(get_prop(hwnd, "WebRust2.XLoadComplete"))
+            if get_prop(hwnd, "WebRust2.Runtimes"):
+                row["allocation_report"] = {
+                    k: get_prop(hwnd, "WebRust2." + k)
+                    for k in (
+                        "Runtimes",
+                        "JsMalloc",
+                        "JsNonHeap",
+                        "JsUsed",
+                        "JsUnused",
+                        "JsAdmin",
+                        "HttpCache",
+                        "Images",
+                        "RenderImages",
+                        "Dom",
+                        "Layout",
+                        "HeapLive",
+                        "HeapCommit",
+                    )
+                }
         rows.append(row)
 
     @api.callback
@@ -707,6 +733,14 @@ def shared_servo_evidence(root_pid, sample, windows, events, servo_pids, expecte
         "completed_x_loads": sum(
             row.get("x_load_complete", False) for row in players.values()
         ),
+        "allocation_report": next(
+            (
+                row["allocation_report"]
+                for row in players.values()
+                if "allocation_report" in row
+            ),
+            None,
+        ),
         "docked_window_count": len(players),
         "occupied_container_count": len(occupied_containers),
         "visible_docked_window_count": visible_count,
@@ -792,6 +826,26 @@ def collect_samples(options, mode, job, metrics, output, report):
     evidence = report["widget_samples" if mode == "webview2" else "servo_samples"] = []
     deadline = job.started + options.settle
     previous_cpu = None
+    if mode == "servo-shared" and options.cycle:
+        transitions = report["slot_transitions"] = []
+        time.sleep(max(0, job.started + 6 - time.perf_counter()))
+        while time.perf_counter() < deadline:
+            pids = set(job.pids())
+            hosts = set(docked_servo_pids(output.events, pids))
+            if len(hosts) == 1:
+                rows = snapshot_windows(job, pids, hosts)
+                active = [
+                    row["servo_slot"]
+                    for row in rows
+                    if row["class"] == SERVO_PLAYER
+                    and row["visible_style"]
+                    and row.get("servo_slot")
+                ]
+                if len(active) == 1 and (
+                    not transitions or transitions[-1] != active[0]
+                ):
+                    transitions.append(active[0])
+            time.sleep(0.15)
     initial_docks = None
     expected_tabs = len(options.urls)
     for _ in range(1 + int(options.seconds / options.interval)):
@@ -864,6 +918,25 @@ def run_mode(options, mode, desktop, report):
                 report["servo_executable_images"] = servo_executable_images(
                     job, metrics, pids
                 )
+            if options.regions:
+                # Measure after the timed interval. Never log page contents,
+                # command lines, file names or paths from process mappings.
+                regions = report["resident_regions"] = []
+                for proc in (
+                    report["samples"][-1]["processes"] if report["samples"] else []
+                ):
+                    data = read_memory_profile(job, metrics, proc["pid"])
+                    details = data.pop("details", {})
+                    regions.append(
+                        {
+                            "image": proc["image"],
+                            "pid": proc["pid"],
+                            "status": data["status"],
+                            "by_type_and_protection": details.get(
+                                "by_type_and_protection", {}
+                            ),
+                        }
+                    )
             if options.profile_memory:
                 report["renderer_memory_profile"] = profile_page_renderer(
                     job, metrics, output.events, mode
@@ -915,8 +988,15 @@ def run_mode(options, mode, desktop, report):
                 sample["ready"] and sample["matches_initial_docks"]
                 for sample in evidence
             )
+            seq = report.get("slot_transitions", [])
+            cycle_ok = not options.cycle or (
+                len(seq) == 9 and len(set(seq)) == 8 and seq[0] == seq[-1]
+            )
             report["workload_validation"] = {
-                "ready": live_docks_ready and persistence.get("ready", False),
+                "ready": live_docks_ready
+                and persistence.get("ready", False)
+                and cycle_ok,
+                "cycle_verified": cycle_ok if options.cycle else None,
                 "method": "stable_shared_servo_windows_and_persisted_tabs",
                 "live_docks_ready": live_docks_ready,
                 "persistence_ready": persistence.get("ready", False),
@@ -964,6 +1044,22 @@ def parse_options():
         choices=("1", "aged"),
         help="Use Astra's 24- or 72-second attribution probe for WebView2 memory profiles.",
     )
+    parser.add_argument("--tab-memory", choices=("baseline", "balanced", "lean"))
+    parser.add_argument(
+        "--tab-report",
+        action="store_true",
+        help="Request one aggregate Servo allocation report. Profile separately from timing runs.",
+    )
+    parser.add_argument(
+        "--cycle",
+        action="store_true",
+        help="Cycle eight shared views and check their native visibility before sampling.",
+    )
+    parser.add_argument(
+        "--regions",
+        action="store_true",
+        help="Classify private resident memory by region after sampling each job.",
+    )
     parser.add_argument("--settle", type=float)
     parser.add_argument("--seconds", type=float, default=4)
     parser.add_argument("--interval", type=float, default=1)
@@ -979,6 +1075,10 @@ def parse_options():
         parser.error("--mode servo-shared requires --workload x-public")
     if options.x_diagnostic_delay and not options.profile_memory:
         parser.error("--x-diagnostic-delay requires --profile-memory")
+    if (
+        options.tab_memory or options.tab_report or options.cycle
+    ) and "servo-shared" not in (options.mode or ()):
+        parser.error("Shared host diagnostics require --mode servo-shared")
     if sys.platform != "win32" or ctypes.sizeof(wintypes.HANDLE) != 8:
         parser.error("use 64-bit Python on Windows")
     if not options.exe.is_file() or options.exe.name.casefold() != "astra.exe":
@@ -1007,6 +1107,9 @@ def main():
     report = {
         "format": 3,
         "workload": options.workload,
+        "tab_memory": options.tab_memory,
+        "tab_report": options.tab_report,
+        "cycle": options.cycle,
         "expected_tabs": len(options.urls),
         "exe_sha256": digest,
         "desktop": "private_non_input",
