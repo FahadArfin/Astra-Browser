@@ -231,6 +231,46 @@ def verify_mse(cdp, session, data, *, precreated, previous_resumes):
     return deferred, returned
 
 
+def verify_smart(cdp, session, data):
+    def evaluate(expression):
+        return cdp.evaluate(session, expression)
+
+    evaluate("xSeek.player.remove(); scrollTo(0, 0)")
+    script = (ROOT / SCRIPT).read_text(encoding="utf-8")
+    evaluate("(() => {const astraSmartAutoplay = true; " + script + "})()")
+    evaluate(f"""(() => {{
+        const bytes = {data};
+        window.first = xSeek.mountStream(bytes, false);
+        window.second = xSeek.mountStream(bytes, false);
+        first.player.id = 'first';
+        second.player.id = 'second';
+        second.player.style.marginTop = '1200px';
+        first.video.addEventListener('click', () => first.video.pause());
+    }})()""")
+    evaluate("new Promise(r => setTimeout(r, 260))")
+    if not evaluate("first.snapshot().held === 2 && !first.snapshot().sourceOpens && !second.snapshot().sourceOpens"):
+        raise AssertionError("Offscreen smart previews must stay deferred")
+    evaluate("scrollBy(0, first.video.getBoundingClientRect().top - innerHeight + 45)")
+    evaluate("new Promise(r => setTimeout(r, 280))")
+    if not evaluate("Math.abs(innerHeight - first.video.getBoundingClientRect().top - 45) < 2 && !first.snapshot().sourceOpens"):
+        raise AssertionError("Half-visible previews must remain deferred")
+    evaluate("first.video.scrollIntoView({block:'center'})")
+    evaluate("first.until(s => s.time > 0 && s.muted && !s.paused && !second.snapshot().sourceOpens, 'First preview')")
+    evaluate("second.video.scrollIntoView({block:'center'})")
+    evaluate("second.until(s => s.time > 0 && s.muted && !s.paused && first.video.paused, 'Handoff')")
+    evaluate("first.video.scrollIntoView({block:'center'})")
+    evaluate("first.until(s => !s.paused && s.time > 0 && s.sourceOpens === 1 && second.video.paused, 'Resume')")
+    click(cdp, session, "#first video")
+    evaluate("new Promise(r => setTimeout(r, 300))")
+    if not evaluate("first.video.paused && second.video.paused"):
+        raise AssertionError("Smart preview overrode a manual pause")
+    evaluate("document[Symbol.for('astra.lightweightX')].setSmart(false)")
+    evaluate("second.video.scrollIntoView({block:'center'})")
+    evaluate("new Promise(r => setTimeout(r, 300))")
+    if not evaluate("second.video.paused"):
+        raise AssertionError("Maximum Savings unexpectedly started a preview")
+
+
 def verify(executable, media, fragmented):
     with headless(executable) as cdp:
         route = MediaRoute(cdp.wire, media)
@@ -295,6 +335,7 @@ def verify(executable, media, fragmented):
         data = json.dumps(base64.b64encode(fragmented).decode("ascii"))
         deferred, mse_returned = verify_mse(cdp, session, data, precreated=False, previous_resumes=0)
         early_deferred, early_returned = verify_mse(cdp, session, data, precreated=True, previous_resumes=1)
+        verify_smart(cdp, session, data)
         return {"browser": version, "mseSeek": mse_returned["time"], "mediaRequests": route.requests,
                 "counts": counters, "initial": initial, "evicted": evicted,
                 "afterManualSeekAndScroll": returned, "mseBeforeClick": deferred,

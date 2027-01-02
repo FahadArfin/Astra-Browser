@@ -147,6 +147,7 @@ impl ProfilePreferences {
         if hosts_changed
             || current.lean_streaming != settings.lean_streaming
             || current.lightweight_x != settings.lightweight_x
+            || current.x_click_to_play != settings.x_click_to_play
             || current.compact_javascript != settings.compact_javascript
             || current.block_ads != settings.block_ads
             || current.block_known_trackers != settings.block_known_trackers
@@ -167,6 +168,7 @@ impl ProfilePreferences {
                 settings: Settings {
                     lean_streaming: settings.lean_streaming,
                     lightweight_x: settings.lightweight_x,
+                    x_click_to_play: settings.x_click_to_play,
                     compact_javascript: settings.compact_javascript,
                     block_ads: settings.block_ads,
                     block_known_trackers: settings.block_known_trackers,

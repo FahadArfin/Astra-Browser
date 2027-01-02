@@ -131,9 +131,10 @@ impl Mode {
         }
         let origin = serde_json::Value::from(url.origin().ascii_serialization());
         let path = serde_json::Value::from(url.path());
+        let smart = !settings.x_click_to_play;
         let body = if active { start } else { stop };
         let script = HSTRING::from(format!(
-            "(() => {{ if (window !== window.top || location.origin !== {origin} || location.pathname !== {path}) return; {body} }})()"
+            "(() => {{ if (window !== window.top || location.origin !== {origin} || location.pathname !== {path}) return; const astraSmartAutoplay = {smart}; {body} }})()"
         ));
         // An optional optimization must not prevent navigation or preferences from applying.
         if unsafe { core.ExecuteScript(&script, None) }.is_ok() {

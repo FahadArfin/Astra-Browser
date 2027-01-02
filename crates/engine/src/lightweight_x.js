@@ -1,6 +1,10 @@
 (() => {
     const key = Symbol.for('astra.lightweightX');
-    if (document[key]) return;
+    const requested = typeof astraSmartAutoplay !== 'undefined' && astraSmartAutoplay;
+    if (document[key]) {
+        document[key].setSmart?.(requested);
+        return;
+    }
 
     const tweet = 'article, [role="article"], [data-testid="tweet"], [data-testid="post"]';
     const photo = '[data-testid="tweetPhoto"]';
@@ -23,6 +27,87 @@
     const deferredVideos = new WeakSet();
     let released = 0, deferred = 0, distance;
     const margin = 320;
+    let visible, automatic, queued, dwell;
+    function relinquish() {
+        const v = automatic;
+        automatic = null;
+        if (v && v !== document.pictureInPictureElement && !document.fullscreenElement?.contains(v)) {
+            if (!v.paused) v.pause();
+            if (media.has(v)) updateVideo(v, media.get(v));
+        }
+    }
+
+    function choosePreview() {
+        let best = null, score = 0;
+        if (visible && !document.hidden && !document.fullscreenElement &&
+            !document.pictureInPictureElement && !document.querySelector(dialog)) {
+            for (const v of trackedElements(videos)) {
+                const state = media.get(v);
+                if (!v.isConnected || !state) continue;
+                if (v !== automatic && !v.paused && (manual.has(v) || !v.muted)) {
+                    best = null;
+                    break;
+                }
+                if (!(state.ratio >= 0.6) || manual.has(v) || state.blocked ||
+                    v.error || v.ended || v.srcObject || v.mediaKeys ||
+                    v.remote && v.remote.state !== 'disconnected' ||
+                    (!state.held && !sourceOf(v) && !v.querySelector('source'))) continue;
+                if (state.ratio > score || (state.ratio === score && v === automatic)) {
+                    best = v;
+                    score = state.ratio;
+                }
+            }
+        }
+        if (automatic && automatic !== best) relinquish();
+        if (queued === best) return;
+        clearTimeout(dwell);
+        queued = best;
+        if (!best || best === automatic) return;
+        // Skip previews passed during a fast scroll. No polling or frame timer.
+        dwell = setTimeout(() => {
+            queued = null;
+            const state = media.get(best);
+            if (!visible || !state || !best.isConnected || document.hidden ||
+                state.ratio < 0.6 || manual.has(best) || document.fullscreenElement ||
+                document.pictureInPictureElement || document.querySelector(dialog) ||
+                tweetFor(best) !== state.tweet.deref()) return;
+            automatic = best;
+            cancelRelease(best, state);
+            best.muted = true;
+            resumeStream(best, state);
+            best.play().catch(() => {
+                if (automatic !== best) return;
+                automatic = null;
+                state.blocked = true;
+            });
+        }, 160);
+    }
+
+    function setSmart(on) {
+        if (Boolean(visible) === on || typeof IntersectionObserver !== 'function') return;
+        if (!on) {
+            visible.disconnect();
+            visible = null;
+            choosePreview();
+            return;
+        }
+        visible = new IntersectionObserver(entries => {
+            for (const entry of entries) {
+                const state = media.get(entry.target);
+                if (!state) continue;
+                const previous = state.ratio;
+                state.ratio = entry.isIntersecting && entry.boundingClientRect.width &&
+                    entry.boundingClientRect.height ? entry.intersectionRatio : 0;
+                if (state.ratio < 0.6) state.blocked = false;
+                const v = entry.target;
+                if (previous > 0 && !state.ratio && manual.has(v) && !v.paused &&
+                    !document.fullscreenElement && !document.pictureInPictureElement &&
+                    !document.hidden && (!v.remote || v.remote.state === 'disconnected')) v.pause();
+            }
+            choosePreview();
+        }, {threshold: [0, 0.6, 0.8, 1]});
+        for (const v of trackedElements(videos)) visible.observe(v);
+    }
     // A worker or a cached createObjectURL can bypass our URL observer. Record
     // regular Blob URLs too so known local files are never treated as streams.
     const sources = new Map();
@@ -207,6 +292,11 @@
 
     function forget(element, state) {
         if (state.video) {
+            visible?.unobserve(element);
+            if (automatic === element) {
+                automatic = null;
+                element.pause();
+            }
             cancelRelease(element, state);
             manual.delete(element);
         }
@@ -241,6 +331,7 @@
             return;
         }
         const silent = video.muted || video.volume === 0;
+        if (automatic === video) return;
         if (manualGrant(video, state) ||
             document.pictureInPictureElement === video || document.fullscreenElement?.contains(video)) {
             cancelRelease(video, state);
@@ -291,6 +382,7 @@
         media.set(element, state);
         if (video) {
             state.attributes = new Map();
+            visible?.observe(element);
             const scope = playerFor(element, article);
             const pendingScope = pending.has(scope) ? scope : article;
             const grant = pending.get(pendingScope);
@@ -374,6 +466,7 @@
             if (state) updateVideo(target, state);
             else track(target);
         }
+        if (visible) choosePreview();
     });
 
     function allowManual(event) {
@@ -395,8 +488,10 @@
             if (state?.held && event.type === 'pointerdown') return;
             if (state && state.tweet.deref() !== article) forget(video, state);
             protectedVideos.add(video);
+            if (automatic === video) automatic = null;
             manual.set(video, grant);
             considerVideo(video);
+            if (visible) choosePreview();
         }
     }
 
@@ -409,11 +504,15 @@
 
     function refreshVideos() {
         for (const video of trackedElements(videos)) updateVideo(video, media.get(video));
+        if (visible) choosePreview();
     }
 
     function stop() {
         changes.disconnect();
         listeners.abort();
+        visible?.disconnect();
+        clearTimeout(dwell);
+        visible = automatic = queued = null;
         if (urls?.createObjectURL === remember) urls.createObjectURL = createURL;
         if (urls?.revokeObjectURL === revoke) urls.revokeObjectURL = revokeURL;
         if (proto && Object.getOwnPropertyDescriptor(proto, 'src')?.set === assignVideoSource) {
@@ -449,7 +548,22 @@
     document.addEventListener('keydown', allowManual, options);
     for (const type of ['play', 'volumechange', 'loadedmetadata', 'emptied',
         'enterpictureinpicture', 'leavepictureinpicture']) {
-        document.addEventListener(type, event => considerVideo(event.target), options);
+        document.addEventListener(type, event => {
+            considerVideo(event.target);
+            if (visible && (type === 'play' || type === 'enterpictureinpicture' ||
+                type === 'leavepictureinpicture')) choosePreview();
+        }, options);
+    }
+    for (const type of ['pause', 'ended']) {
+        document.addEventListener(type, event => {
+            if (!visible) return;
+            if (event.target === automatic && automatic.paused) {
+                const state = media.get(automatic);
+                if (state) state.blocked = true;
+                automatic = null;
+            }
+            choosePreview();
+        }, options);
     }
     document.addEventListener('visibilitychange', refreshVideos, options);
     document.addEventListener('fullscreenchange', refreshVideos, options);
@@ -459,6 +573,8 @@
     }, options);
     window.addEventListener('pageshow', refreshVideos, options);
     Object.defineProperties(stop, {
+        setSmart: {value: setSmart},
+        smart: {get: () => !!visible},
         held: {get: () => {
             let count = 0;
             for (const v of trackedElements(videos)) if (v.isConnected && media.get(v).held) count++;
@@ -471,6 +587,7 @@
         deferred: {get: () => deferred},
     });
     Object.defineProperty(document, key, {value: stop, configurable: true});
+    setSmart(requested);
     changes.observe(document, {childList: true, subtree: true,
         attributeFilter: ['preload', 'autoplay', 'muted', 'src']});
     if (document.documentElement) scan(document.documentElement, scanLimit);

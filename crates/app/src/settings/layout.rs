@@ -493,9 +493,9 @@ pub(super) fn layout() -> Template {
     );
     form.note("Public links open signed out in mpv using external helpers. This closes chat and page history. Use Page > Play in native player to return to the website.");
     form.group("Memory management");
-    form.checkbox(super::LIGHTWEIGHT_X, "Lightweight X timeline", 0);
+    form.combo(super::LIGHTWEIGHT_X, "X timeline playback");
     form.note(
-        "Load smaller feed images and click to play muted videos. Reload X to apply all changes.",
+        "Smart plays one visible video muted. Maximum Savings waits for a click. Standard uses X defaults.",
     );
     form.combo(MODE, "Memory &mode");
     form.number(SLEEP, "&Sleep delay in minutes", true);

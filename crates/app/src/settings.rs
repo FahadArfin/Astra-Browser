@@ -743,7 +743,7 @@ macro_rules! settings_fields {
             PREDICTIONS => live_predictions,
             HTTPS_ONLY => https_only,
             AUTO_NATIVE => auto_native_player,
-            LIGHTWEIGHT_X => lightweight_x,
+            LIGHTWEIGHT_X => {lightweight_x, x_click_to_play},
             MODE => mode,
             SLEEP => sleep_minutes,
             MEMORY => memory_mb,
@@ -809,6 +809,15 @@ unsafe fn initialize_controls(hwnd: HWND) {
             send(hwnd, id, CB_ADDSTRING, 0, wide(label).as_ptr() as LPARAM);
         }
     }
+    for label in ["Smart Autoplay", "Maximum Savings", "Standard"] {
+        send(
+            hwnd,
+            LIGHTWEIGHT_X,
+            CB_ADDSTRING,
+            0,
+            wide(label).as_ptr() as LPARAM,
+        );
+    }
     for (label, _) in page_theme::OPTIONS {
         send(
             hwnd,
@@ -870,6 +879,14 @@ unsafe fn populate(
     if update(THEME) {
         theme_tiles::refresh(hwnd);
     }
+    if update(LIGHTWEIGHT_X) {
+        let index = if !settings.lightweight_x {
+            2
+        } else {
+            usize::from(settings.x_click_to_play)
+        };
+        send(hwnd, LIGHTWEIGHT_X, CB_SETCURSEL, index, 0);
+    }
     if update(PAGE_THEME) {
         let index = page_theme::OPTIONS
             .iter()
@@ -897,7 +914,6 @@ unsafe fn populate(
         (GPU_STRIP, settings.gpu_strip),
         (TAB_PREVIEWS, settings.tab_previews),
         (AUTO_NATIVE, settings.auto_native_player),
-        (LIGHTWEIGHT_X, settings.lightweight_x),
         (RELEASE_SLEEPERS, settings.release_sleepers),
         (POPUPS, settings.block_popups),
         (EXTENSIONS, settings.extensions),
@@ -1023,6 +1039,13 @@ unsafe fn read_settings(
         read_tracker_exceptions(&read_text(hwnd, TRACKER_EXCEPTIONS), &mut settings)
             .map_err(|message| (Page::Privacy, TRACKER_EXCEPTIONS, message))?;
     }
+    if fields.contains(&LIGHTWEIGHT_X) {
+        let index = send(hwnd, LIGHTWEIGHT_X, CB_GETCURSEL, 0, 0);
+        if (0..=2).contains(&index) {
+            settings.lightweight_x = index != 2;
+            settings.x_click_to_play = index == 1;
+        }
+    }
     if fields.contains(&PAGE_THEME) {
         let index = send(hwnd, PAGE_THEME, CB_GETCURSEL, 0, 0);
         settings.page_theme = page_theme::OPTIONS
@@ -1059,7 +1082,6 @@ unsafe fn read_settings(
         (GPU_STRIP, &mut settings.gpu_strip),
         (TAB_PREVIEWS, &mut settings.tab_previews),
         (AUTO_NATIVE, &mut settings.auto_native_player),
-        (LIGHTWEIGHT_X, &mut settings.lightweight_x),
         (RELEASE_SLEEPERS, &mut settings.release_sleepers),
         (POPUPS, &mut settings.block_popups),
         (EXTENSIONS, &mut settings.extensions),
