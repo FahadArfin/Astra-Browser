@@ -2,23 +2,38 @@
     const key = Symbol.for('astra.lightweightX');
     if (document[key]) return;
 
-    const tweet = 'article[data-testid="tweet"]';
+    const tweet = 'article, [role="article"], [data-testid="tweet"], [data-testid="post"]';
     const photo = '[data-testid="tweetPhoto"]';
     const player = '[data-testid="videoPlayer"]';
     const component = '[data-testid="videoComponent"]';
     const playButton = '[data-testid="playButton"]';
     const playerTarget = `video, ${player}, ${component}, ${playButton}`;
+    const mediaTarget = `video, ${photo} img:not([loading])`;
     const dialog = '[role="dialog"], [aria-modal="true"]';
     const limit = 192;
     const scanLimit = 4096;
-    const media = new Map();
+    const media = new WeakMap();
+    const videos = new Set();
     const photos = new Set();
     const manual = new WeakMap();
     const pending = new WeakMap();
     const listeners = new AbortController();
 
+    // The index supports restoration without keeping detached media or its article alive.
+    function* trackedElements(references) {
+        for (const reference of references) {
+            const element = reference.deref();
+            if (element) yield element;
+            else references.delete(reference);
+        }
+    }
+
     function tweetFor(element) {
-        return element.isConnected && !element.closest(dialog) ? element.closest(tweet) : null;
+        if (!element.isConnected || element.closest(dialog)) return null;
+        // X can mount a player directly inside a virtualized cell without
+        // an article test id. Never treat the whole feed as one player.
+        return element.closest(tweet) || element.closest('[data-testid="cellInnerDiv"]')
+            || (element.closest('main, [role="main"]') && element.closest(player + ', ' + component));
     }
 
     function playerFor(element, article) {
@@ -34,6 +49,10 @@
     }
 
     function restore(element, state) {
+        if (!state.video) {
+            if (element.getAttribute('loading') === 'lazy') element.removeAttribute('loading');
+            return;
+        }
         for (const [name, {previous, value}] of state.attributes) {
             if (element.getAttribute(name) !== value) continue;
             if (previous === null) element.removeAttribute(name);
@@ -44,7 +63,7 @@
 
     function forget(element, state) {
         if (state.video) manual.delete(element);
-        else photos.delete(element);
+        (state.video ? videos : photos).delete(state.reference);
         restore(element, state);
         media.delete(element);
     }
@@ -55,7 +74,7 @@
 
     function manualGrant(video, state) {
         const grant = manual.get(video);
-        if (grant?.tweet !== state.tweet) return false;
+        if (grant?.tweet.deref() !== state.tweet.deref()) return false;
         // A framework can reuse the same video node for a different post or source.
         const source = sourceOf(video);
         if (grant.source ? grant.source === source : performance.now() < grant.until) {
@@ -67,8 +86,9 @@
     }
 
     function updateVideo(video, state) {
-        if (tweetFor(video) !== state.tweet) {
+        if (tweetFor(video) !== state.tweet.deref()) {
             forget(video, state);
+            track(video);
             return;
         }
         const silent = video.muted || video.volume === 0;
@@ -79,6 +99,7 @@
         }
         change(video, state, 'preload', 'none');
         change(video, state, 'autoplay', null);
+        if ('loading' in video && !video.hasAttribute('loading')) change(video, state, 'loading', 'lazy');
         if (!video.paused) video.pause();
     }
 
@@ -90,67 +111,89 @@
         if (!video && (element.localName !== 'img' || !element.closest(photo) || element.hasAttribute('loading'))) return;
         const article = tweetFor(element);
         if (!article) return;
-        if (media.size >= limit) {
-            const oldestPhoto = photos.values().next().value;
-            if (!video || !oldestPhoto) return;
-            forget(oldestPhoto, media.get(oldestPhoto));
+        if (videos.size + photos.size >= limit) {
+            if (!video) return;
+            const oldestPhoto = trackedElements(photos).next().value;
+            if (oldestPhoto && videos.size + photos.size >= limit) {
+                forget(oldestPhoto, media.get(oldestPhoto));
+            }
+            if (videos.size + photos.size >= limit) return;
         }
-        const state = {tweet: article, video, attributes: new Map()};
+        const state = {tweet: new WeakRef(article), video, reference: new WeakRef(element)};
+        (video ? videos : photos).add(state.reference);
         media.set(element, state);
         if (video) {
+            state.attributes = new Map();
             const scope = playerFor(element, article);
             const pendingScope = pending.has(scope) ? scope : article;
             const grant = pending.get(pendingScope);
             if (grant) {
                 pending.delete(pendingScope);
-                if (grant.tweet === article) manual.set(element, grant);
+                if (!manual.has(element) && grant.tweet.deref() === article) manual.set(element, grant);
             }
             updateVideo(element, state);
         } else {
-            photos.add(element);
-            change(element, state, 'loading', 'lazy');
+            element.setAttribute('loading', 'lazy');
         }
     }
 
     function scan(root, budget) {
-        if (root.nodeType !== Node.ELEMENT_NODE) return budget - 1;
-        const walk = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
-        for (let element = root; element && budget > 0; element = walk.nextNode()) {
-            budget--;
+        if (root.matches(mediaTarget)) {
+            track(root);
+            if (--budget === 0) return budget;
+        }
+        for (const element of root.querySelectorAll(mediaTarget)) {
             track(element);
+            if (--budget === 0) break;
         }
         return budget;
     }
 
-    function prune() {
-        for (const [element, state] of media) {
-            if (tweetFor(element) !== state.tweet || (!state.video && !element.closest(photo))) {
+    function prune(references) {
+        for (const element of trackedElements(references)) {
+            const state = media.get(element);
+            if (tweetFor(element) !== state.tweet.deref() || (!state.video && !element.closest(photo))) {
                 forget(element, state);
             }
         }
     }
 
     const changes = new MutationObserver(records => {
-        const children = records.filter(record => record.type === 'childList');
-        if (children.length > 64) {
-            prune();
-            if (document.documentElement) scan(document.documentElement, scanLimit);
-        } else {
-            if (children.some(record => record.removedNodes.length)) prune();
-            let budget = scanLimit;
-            for (const record of children) {
-                for (const node of record.addedNodes) {
-                    if (budget <= 0) break;
-                    budget = scan(node, budget);
+        const added = new Set();
+        const updated = new Set();
+        let removedElements = false;
+        for (const record of records) {
+            if (record.type === 'attributes') {
+                if (record.target.localName === 'video') updated.add(record.target);
+                continue;
+            }
+            for (const node of record.addedNodes) {
+                if (node.nodeType === Node.ELEMENT_NODE && node.isConnected) added.add(node);
+            }
+            if (!removedElements) {
+                for (const node of record.removedNodes) {
+                    if (node.nodeType !== Node.ELEMENT_NODE) continue;
+                    removedElements = true;
+                    break;
                 }
             }
         }
-        const updated = new Set();
-        for (const {type, target} of records) {
-            if (type === 'attributes' && media.get(target)?.video && !updated.has(target)) {
-                updated.add(target);
-                updateVideo(target, media.get(target));
-            }
+        if (removedElements) {
+            prune(videos);
+            prune(photos);
+        }
+        let budget = scanLimit;
+        for (const root of added) {
+            let ancestor = root.parentElement;
+            while (ancestor && !added.has(ancestor)) ancestor = ancestor.parentElement;
+            if (ancestor) continue;
+            budget = scan(root, budget);
+            if (budget === 0) break;
+        }
+        for (const target of updated) {
+            const state = media.get(target);
+            if (state) updateVideo(target, state);
+            else track(target);
         }
     });
 
@@ -164,11 +207,13 @@
         const scope = playerFor(target, article);
         const videos = target.localName === 'video' ? [target] : scope.querySelectorAll('video');
         if (videos.length > 1) return;
-        const grant = {tweet: article, source: null, until: performance.now() + 3000};
+        const grant = {tweet: new WeakRef(article), source: null, until: performance.now() + 3000};
         const [video] = videos;
         if (!video) {
             pending.set(scope, grant);
         } else if (tweetFor(video) === article) {
+            const state = media.get(video);
+            if (state && state.tweet.deref() !== article) forget(video, state);
             manual.set(video, grant);
             considerVideo(video);
         }
@@ -182,16 +227,15 @@
     }
 
     function refreshVideos() {
-        for (const [element, state] of media) {
-            if (state.video) updateVideo(element, state);
-        }
+        for (const video of trackedElements(videos)) updateVideo(video, media.get(video));
     }
 
     function stop() {
         changes.disconnect();
         listeners.abort();
-        for (const [element, state] of media) restore(element, state);
-        media.clear();
+        for (const element of trackedElements(videos)) restore(element, media.get(element));
+        for (const element of trackedElements(photos)) restore(element, media.get(element));
+        videos.clear();
         photos.clear();
         delete document[key];
     }

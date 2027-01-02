@@ -18,7 +18,7 @@ fn supported_origin(url: &Url) -> bool {
         )
 }
 
-pub(super) fn is_timeline(url: &Url) -> bool {
+pub fn is_timeline(url: &Url) -> bool {
     if !supported_origin(url) {
         return false;
     }

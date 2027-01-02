@@ -21,6 +21,7 @@ pub(super) struct GpuReport {
     sampled: Option<(String, String)>,
     gpu: Option<Receiver<(String, String)>>,
     codecs: Rc<Cell<Option<String>>>,
+    timeline: Option<Rc<Cell<Option<String>>>>,
 }
 
 impl Drop for GpuReport {
@@ -83,6 +84,44 @@ impl App {
     pub(super) fn prune_favicon_uploads(&self) {
         for frame in self.frames.values() {
             frame.prune_favicons();
+        }
+    }
+
+    // Explicit, one-shot diagnostic for a normal launch with redirected stdout.
+    // Never open a tab, change focus, or start browser-wide remote debugging.
+    pub(super) fn sample_visible_x(&self) {
+        use std::io::Write;
+        if self.profile.private {
+            return;
+        }
+        for window in &self.state.session.windows {
+            let Some(tab) = window.active_tab() else {
+                continue;
+            };
+            if self.state.settings.compatibility_mode(&tab.url)
+                || !model::navigation::web_url(&tab.url)
+                    .as_ref()
+                    .is_some_and(engine::is_x_timeline)
+            {
+                continue;
+            }
+            let Some(live) = self.live.get(&tab.id).filter(|l| l.shown) else {
+                continue;
+            };
+            let Some(stamp) = live.view.document_stamp_for_source(&tab.url) else {
+                continue;
+            };
+            let started = Instant::now();
+            engine::x_diagnostics::sample(&live.view.core, move |report| {
+                if started.elapsed() < Duration::from_secs(4) && stamp.is_current() {
+                    let _ = std::thread::Builder::new()
+                        .name("x-report".into())
+                        .spawn(move || {
+                            let _ = writeln!(std::io::stdout().lock(), "{report}");
+                        });
+                }
+            });
+            break;
         }
     }
 
@@ -168,6 +207,7 @@ impl App {
             gpu,
             summary,
             codecs,
+            timeline: None,
         });
         self.poll_gpu_report();
     }
@@ -200,6 +240,18 @@ impl App {
             if let Some(live) = self.live.get(&r.tab).filter(|l| {
                 l.shown && l.parent == r.hwnd && r.document.as_ref().is_some_and(|d| d.is_current())
             }) {
+                if self.state.session.tab(r.tab).is_some_and(|tab| {
+                    !self.state.settings.compatibility_mode(&tab.url)
+                        && model::navigation::web_url(&tab.url)
+                            .as_ref()
+                            .is_some_and(engine::is_x_timeline)
+                }) {
+                    let slot = Rc::new(Cell::new(None));
+                    r.timeline = Some(slot.clone());
+                    engine::x_diagnostics::sample(&live.view.core, move |report| {
+                        slot.set(Some(report))
+                    });
+                }
                 let slot = r.codecs.clone();
                 engine::gpu_capabilities::inspect(&live.view.core, move |report| {
                     slot.set(Some(report))
@@ -209,6 +261,16 @@ impl App {
                     "Open a web page to check WebView2 file decoding estimates.".into(),
                 ));
             }
+        }
+        if let Some(slot) = &r.timeline {
+            if r.document.as_ref().is_some_and(|d| d.is_current()) {
+                match slot.take() {
+                    Some(report) => r.summary.push_str(&format!("\n\n{report}")),
+                    None if r.start.elapsed() < Duration::from_secs(4) => return,
+                    None => r.summary.push_str("\nX memory counters unavailable."),
+                }
+            }
+            r.timeline = None;
         }
         let caps = match r.codecs.take() {
             _ if r.document.as_ref().is_some_and(|d| !d.is_current()) => {

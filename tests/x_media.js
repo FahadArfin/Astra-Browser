@@ -14,14 +14,21 @@ class Element {
         this.isConnected = true;
         parent?.children.push(this);
     }
-    closest(selector) {
-        const matches = selector.split(', ').some(part => {
-            const match = /^(\w+)?(?:\[([^=]+)="([^"]+)"\])?$/.exec(part);
+    get parentElement() { return this.parent; }
+    matches(selector) {
+        return selector.split(', ').some(part => {
+            const parts = part.split(' ');
+            const leaf = parts.pop();
+            const match = /^(\w+)?(?:\[([^=]+)="([^"]+)"\])?(?::not\(\[(\w+)\]\))?$/.exec(leaf);
             assert.ok(match, part);
-            const [, tag, name, value] = match;
-            return (!tag || this.localName === tag) && (!name || this.getAttribute(name) === value);
+            const [, tag, name, value, absent] = match;
+            return (!tag || this.localName === tag) && (!name || this.getAttribute(name) === value) &&
+                (!absent || !this.hasAttribute(absent)) &&
+                (!parts.length || this.parent?.closest(parts.join(' ')));
         });
-        return matches ? this : this.parent?.closest(selector) ?? null;
+    }
+    closest(selector) {
+        return this.matches(selector) ? this : this.parent?.closest(selector) ?? null;
     }
     *descendants() {
         for (const child of this.children) {
@@ -29,7 +36,10 @@ class Element {
             yield* child.descendants();
         }
     }
-    querySelectorAll(tag) { return [...this.descendants()].filter(node => node.localName === tag); }
+    querySelectorAll(selector) {
+        this.queries = (this.queries ?? 0) + 1;
+        return [...this.descendants()].filter(node => node.matches(selector));
+    }
     getAttribute(name) { return this.attributes.get(name) ?? null; }
     hasAttribute(name) { return this.attributes.has(name); }
     setAttribute(name, value) { this.attributes.set(name, value); this.mutated(name); }
@@ -63,6 +73,13 @@ function added(node) {
     changes.push({type: 'childList', addedNodes: [node], removedNodes: []});
     flushChanges();
 }
+function detach(node) {
+    node.parent.children.splice(node.parent.children.indexOf(node), 1);
+    node.parent = null;
+    node.isConnected = false;
+    for (const descendant of node.descendants()) descendant.isConnected = false;
+    changes.push({type: 'childList', addedNodes: [], removedNodes: [node]});
+}
 
 const root = new Element('body');
 const tweet = new Element('article', {'data-testid': 'tweet'}, root);
@@ -75,22 +92,21 @@ function makeVideo(parent, src = '/clip.mp4') {
         {muted: true, paused: false, volume: 1});
 }
 const video = makeVideo(player);
+video.loading = '';
 const dialog = new Element('div', {role: 'dialog'}, tweet);
 const viewer = makeVideo(dialog);
-const document = {documentElement: root, hidden: true, addEventListener, createTreeWalker(node) {
-    const descendants = node.descendants();
-    return {nextNode: () => descendants.next().value};
-}};
+const document = {documentElement: root, hidden: true, addEventListener};
 let now = 0;
 vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../crates/engine/src/lightweight_x.js'), 'utf8'), {
     document, window: {addEventListener}, Element, MutationObserver, AbortController,
-    performance: {now: () => now}, Node: {ELEMENT_NODE: 1}, NodeFilter: {SHOW_ELEMENT: 1},
+    performance: {now: () => now}, Node: {ELEMENT_NODE: 1},
 });
 flushChanges();
 
 assert.equal(video.paused, true);
 assert.equal(video.getAttribute('preload'), 'none');
 assert.equal(video.hasAttribute('autoplay'), false);
+assert.equal(video.getAttribute('loading'), 'lazy');
 assert.equal(video.getAttribute('src'), '/clip.mp4');
 assert.equal(viewer.paused, false);
 assert.equal(images[0].hasAttribute('loading'), false);
@@ -113,6 +129,7 @@ now = 4000;
 dispatch('visibilitychange', document);
 assert.equal(video.paused, false);
 assert.equal(video.getAttribute('preload'), 'metadata');
+assert.equal(video.hasAttribute('loading'), false);
 video.setAttribute('src', '/recycled.mp4');
 dispatch('play', video);
 assert.equal(video.paused, true);
@@ -133,11 +150,61 @@ const component = new Element('div', {'data-testid': 'videoComponent'}, deferred
 const lateVideo = makeVideo(component);
 added(component);
 assert.equal(lateVideo.paused, false);
+assert.equal(lateVideo.hasAttribute('loading'), false);
 
+const appended = new Element('article', {'data-testid': 'tweet'}, root);
+const branch = new Element('div', {}, appended);
+const appendedVideo = makeVideo(branch);
+appendedVideo.loading = 'eager';
+appendedVideo.setAttribute('loading', 'eager');
+const appendedPhoto = new Element('div', {'data-testid': 'tweetPhoto'}, branch);
+for (let index = 0; index < 65; index++) {
+    const node = new Element('div', {}, root);
+    changes.push({type: 'childList', addedNodes: [node], removedNodes: []});
+}
+changes.push({type: 'childList', addedNodes: [branch, appended], removedNodes: []});
+const rootQueries = root.queries;
+flushChanges();
+assert.equal(root.queries, rootQueries);
+assert.equal(appended.queries, 1);
+assert.equal(branch.queries, undefined);
+assert.equal(appendedVideo.paused, true);
+assert.equal(appendedVideo.getAttribute('loading'), 'eager');
+// Free a photo slot to exercise restoration on an image inserted during churn.
+detach(images.at(-1));
+flushChanges();
+assert.equal(images.at(-1).hasAttribute('loading'), false);
+const appendedImage = new Element('img', {}, appendedPhoto);
+added(appendedImage);
+assert.equal(appendedImage.getAttribute('loading'), 'lazy');
+detach(appended);
+flushChanges();
+assert.equal(appendedVideo.getAttribute('preload'), 'auto');
+assert.equal(appendedVideo.hasAttribute('autoplay'), true);
+assert.equal(appendedVideo.getAttribute('loading'), 'eager');
+assert.equal(appendedImage.hasAttribute('loading'), false);
+
+for (const [name, attributes] of [['article', {}], ['div', {role: 'article'}],
+    ['div', {'data-testid': 'cellInnerDiv'}], ['div', {'data-testid': 'post'}], ['main', {}]]) {
+    const card = new Element(name, attributes, root);
+    const holder = new Element('div', {'data-testid': 'videoPlayer'}, card);
+    const clip = makeVideo(holder);
+    added(card);
+    assert.equal(clip.getAttribute('preload'), 'none');
+    assert.equal(clip.paused, true);
+    dispatch('click', holder, {isTrusted: true});
+    assert.equal(clip.getAttribute('preload'), 'auto');
+    detach(card);
+    flushChanges();
+}
+const unrelated = makeVideo(root);
+added(unrelated);
+assert.equal(unrelated.paused, false);
 dispatch('pagehide', document);
 assert.equal(document[Symbol.for('astra.lightweightX')], undefined);
 assert.equal(video.getAttribute('preload'), 'metadata');
 assert.equal(video.hasAttribute('autoplay'), true);
+assert.equal(video.hasAttribute('loading'), false);
 assert.ok(images.every(image => !image.hasAttribute('loading')));
 video.paused = false;
 dispatch('play', video);

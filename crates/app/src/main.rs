@@ -902,6 +902,10 @@ impl App {
     fn run(&mut self) -> Result<(), String> {
         let mut m = MSG::default();
         let timer = unsafe { SetTimer(null_mut(), 0, 750, Some(expire_previews)) };
+        let mut x_sample = (!self.profile.private
+            && std::env::var_os("ASTRA_X_MEMORY_ONCE").as_deref()
+                == Some(std::ffi::OsStr::new("1")))
+        .then(Instant::now);
         while self.running {
             let r = unsafe { GetMessageW(&mut m, null_mut(), 0, 0) };
             if r < 0 {
@@ -944,6 +948,10 @@ impl App {
                     self.state.settings.gaming_mode && gaming::foreign_fullscreen_is_foreground();
                 self.pump_notices();
                 self.poll_native();
+                if x_sample.is_some_and(|start| start.elapsed().as_secs() >= 8) {
+                    x_sample = None;
+                    self.sample_visible_x();
+                }
                 self.auto_native(true);
                 self.poll_transport();
                 self.poll_network_recovery();

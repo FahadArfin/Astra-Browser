@@ -13,6 +13,8 @@ pub mod image_search;
 pub mod image_zoom;
 mod launch_policy;
 mod lightweight_x;
+pub mod x_diagnostics;
+pub use lightweight_x::is_timeline as is_x_timeline;
 pub mod media;
 pub mod navigation_history;
 mod network_retry;
