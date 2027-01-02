@@ -1,4 +1,4 @@
-# Astra Browser 0.1.97 user guide
+# Astra Browser 0.1.98 user guide
 
 Astra is a local Windows x64 browser built in Rust. Its frame, address field, tabs, start page, menus, preferences, import wizard and task manager use Win32. Microsoft Edge WebView2 Evergreen renders websites. A new empty window starts without a web renderer.
 
@@ -6,13 +6,13 @@ Astra is a local Windows x64 browser built in Rust. Its frame, address field, ta
 
 [Download the latest Windows release](https://github.com/FahadArfin/Astra-Browser/releases/latest) · [Privacy and security](SECURITY.md) · [Limitations](KNOWN_LIMITATIONS.md)
 
-This guide covers Astra 0.1.97. Check the version on the release page before following the WebRust2 setup steps.
+This guide covers Astra 0.1.98. Check the version on the release page before following the WebRust2 setup steps.
 
 ![Astra 0.1.23 on Windows with the Alpine night new tab page](https://raw.githubusercontent.com/FahadArfin/Astra-Browser/main/assets/new-tab.png)
 
 [How Astra uses RAM and VRAM, including YouTube and Twitch measurements](https://github.com/FahadArfin/Astra-Browser/blob/main/docs/RAM-AND-VIDEO.md)
 
-## Everyday browsing in 0.1.97
+## Everyday browsing in 0.1.98
 
 **Returning to a tab.** With tab previews enabled, Astra can show a labeled picture of an unloaded page for up to 1.5 seconds while the site reloads. Wait for the live page before interacting. The image has to match the tab and address. Private windows, sensitive pages and evicted entries use the ordinary reload path. Memory pressure can clear the cache.
 
@@ -54,7 +54,7 @@ Reuse the same configuration to start a fresh session with the same Astra build.
 
 **Experimental, for public test videos only.** WebRust2 MSE runs official YouTube and Twitch embeds in a separate player built with Servo and GStreamer. The standard launch uses the current Windows user token with process and image controls. Avoid private URLs, sign-ins and credentials. Your URL appears in process arguments.
 
-1. Locate the Astra 0.1.97 installation or extract its portable ZIP into a fresh writable folder on a local drive. This version requires WebRust2 MSE 0.1.8. If you upgraded an existing installation, close Astra and the Servo player, then move the old `WebRust2\mse` folder out of that installation for rollback. The MSE installer requires that target folder to be absent.
+1. Locate the Astra 0.1.98 installation or extract its portable ZIP into a fresh writable folder on a local drive. This version requires WebRust2 MSE 0.1.8. If you upgraded an existing installation, close Astra and the Servo player, then move the old `WebRust2\mse` folder out of that installation for rollback. The MSE installer requires that target folder to be absent.
 2. Verify the MSE ZIP before extracting it. Use the installer from x64 PowerShell 7.3 or later. Pass `-AstraDirectory` with the folder containing astra.exe. The installer checks the required GStreamer packages and puts the private runtime under `WebRust2\mse`. [MSE 0.1.8 download and checksum](https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.8) · [Verification and setup](https://github.com/FahadArfin/WebRust2/blob/mse-v0.1.8/mse/package/INSTALL.md)
 3. From the folder containing astra.exe, run one of these commands.
 
@@ -154,6 +154,8 @@ The video report separates paused and playing clips at the time of the sample. I
 For development comparisons with Compact JavaScript and Lean Streaming enabled, launch a fresh process with `ASTRA_COMPACT_CACHE_TRIAL=1`. This session requests compression of idle script text, fewer strong resource references and smaller allocator caches across all WebView2 tabs. These experimental options can increase CPU use or repeat requests. WebView2 may ignore them. Restart normally to return to the default cache policy. The trial does not clear your disk cache, cookies or site data.
 
 With the same settings, `ASTRA_COMPACT_CODE_TRIAL=1` separately requests later compilation of infrequently used JavaScript and regular expressions, earlier collection of unused code, and more idle memory cleanup. The first use of a feature can take longer. Both trials affect all WebView2 pages in that process. Run `python tests/x_seek.py --compact-trials` for a short, isolated playback and seeking check in headless Edge. Use the live renderer reading to assess RAM on your own feed.
+
+For a short retention comparison, launch a fresh regular session with redirected standard output and `ASTRA_X_RETENTION_TRIAL=1`. Keep the same X timeline selected for 36 seconds. Astra checks the same document and unshared renderer, taking private RAM and commit readings before sampling the DOM at roughly 8, 22 and 34 seconds. At 27 seconds it requests one garbage collection. This can briefly pause playback. Check for the completion line before interpreting the final reading. Navigation or switching tabs can interrupt measurement. Add `ASTRA_X_ALLOCATIONS_ONCE=1` for an allocator dump at each reading. Tracing adds overhead. The trial takes precedence over the single reading and never runs in private windows.
 
 For a single local diagnostic, launch Astra with redirected standard output and the process environment variable `ASTRA_X_MEMORY_ONCE=1`. Around eight seconds after startup, Astra samples a visible regular X timeline once. This does not open or activate any tabs. Compatibility mode skips these diagnostics.
 
@@ -283,7 +285,7 @@ Use Windows 11 x64 with the [WebView2 Evergreen Runtime](https://developer.micro
 
 - Run **astra.exe** to use regular storage in `%LOCALAPPDATA%\Astra`. A first-run dialog offers import or a fresh start.
 - For portable use, extract the entire ZIP to a writable directory and open **Launch Astra Portable.cmd**. This launcher keeps the data root in the adjacent `profile` folder. Opening the EXE directly uses regular local storage. Keep portable profiles private. Website sessions protected by Windows may not transfer between computers.
-- For a per-user installation, run **Astra-Browser-0.1.97-win-x64-Setup.exe**. Remove Astra from Windows **Settings → Apps → Installed apps**. The uninstaller leaves browsing data intact. Setup does not change the default browser.
+- For a per-user installation, run **Astra-Browser-0.1.98-win-x64-Setup.exe**. Remove Astra from Windows **Settings → Apps → Installed apps**. The uninstaller leaves browsing data intact. Setup does not change the default browser.
 
 For an isolated trial from a PowerShell prompt in the extracted folder, run
 

@@ -206,6 +206,8 @@ assert.equal(appendedVideo.getAttribute('preload'), 'auto');
 assert.equal(appendedVideo.hasAttribute('autoplay'), true);
 assert.equal(appendedVideo.getAttribute('loading'), 'eager');
 assert.equal(appendedImage.hasAttribute('loading'), false);
+appendedVideo.setAttribute('src', '/cached.mp4');
+assert.equal(changes.length, 0, 'site-retained detached videos must stop delivering attribute records');
 
 for (const [name, attributes] of [['article', {}], ['div', {role: 'article'}],
     ['div', {'data-testid': 'cellInnerDiv'}], ['div', {'data-testid': 'post'}], ['main', {}]]) {
@@ -310,6 +312,8 @@ const unmounted = streamPlayer();
 detach(unmounted.v);
 flushChanges();
 assert.equal(unmounted.v.hasAttribute('src'), false);
+unmounted.v.setAttribute('muted', '');
+assert.equal(changes.length, 0, 'a held stream must stop delivering attribute records while detached');
 urls.revokeObjectURL(unmounted.src);
 
 const previewDistance = distance;
@@ -331,6 +335,7 @@ previousParent.children.push(returning);
 returning.isConnected = true;
 added(returning);
 assert.ok(smartObserver.nodes.has(returning));
+assert.ok(observer.targets.get(returning).attributeFilter.includes('src'));
 assert.equal(returning.hasAttribute('src'), false);
 assert.equal(stats.held, 1);
 // A burst of wheel events should update the deadline without creating 100 timers.

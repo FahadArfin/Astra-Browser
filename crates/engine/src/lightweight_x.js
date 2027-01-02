@@ -369,6 +369,7 @@
                 collected.unregister(state.reference);
             } else {
                 videos.delete(state.reference);
+                changes.observe(element, inactiveVideoMutations);
                 visible?.unobserve(element);
             }
             if (automatic === element) {
@@ -418,6 +419,7 @@
             collected.unregister(state.reference);
             videos.add(state.reference);
             state.detached = false;
+            changes.observe(video, videoAttributes);
             visible?.observe(video);
         }
         const silent = video.muted || video.volume === 0;
@@ -515,6 +517,7 @@
                 state.detached = true;
                 state.ratio = 0;
                 state.blocked = false;
+                changes.observe(element, inactiveVideoMutations);
                 visible?.unobserve(element);
                 cancelRelease(element, state);
                 videos.delete(state.reference);
@@ -529,12 +532,17 @@
     }
 
     const videoAttributes = {attributeFilter: ['preload', 'autoplay', 'muted', 'src']};
+    // Replacing the registration keeps one shared observer. A video element
+    // never emits characterData mutations, and its children are not observed here.
+    const inactiveVideoMutations = {characterData: true};
     const changes = new MutationObserver(records => {
         let added, updated;
         let removedElements = false;
         for (const record of records) {
             if (record.type === 'attributes') {
-                if (record.target.localName === 'video') (updated ??= new Set()).add(record.target);
+                if (record.target.isConnected && media.has(record.target)) {
+                    (updated ??= new Set()).add(record.target);
+                }
                 continue;
             }
             for (const node of record.addedNodes) {

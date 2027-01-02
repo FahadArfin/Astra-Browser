@@ -902,7 +902,11 @@ impl App {
     fn run(&mut self) -> Result<(), String> {
         let mut m = MSG::default();
         let timer = unsafe { SetTimer(null_mut(), 0, 750, Some(expire_previews)) };
-        let mut x_sample = (!self.profile.private
+        let mut retention = (!self.profile.private
+            && std::env::var("ASTRA_X_RETENTION_TRIAL").as_deref() == Ok("1"))
+        .then(resources::XRetention::new);
+        let mut x_sample = (retention.is_none()
+            && !self.profile.private
             && std::env::var_os("ASTRA_X_MEMORY_ONCE").as_deref()
                 == Some(std::ffi::OsStr::new("1")))
         .then(Instant::now);
@@ -960,6 +964,11 @@ impl App {
                     self.state.settings.gaming_mode && gaming::foreign_fullscreen_is_foreground();
                 self.pump_notices();
                 self.poll_native();
+                if let Some(probe) = retention.as_mut() {
+                    if probe.finished(self) {
+                        retention = None;
+                    }
+                }
                 if x_sample.is_some_and(|start| start.elapsed().as_secs() >= x_delay) {
                     x_sample = None;
                     self.sample_visible_x();

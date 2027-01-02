@@ -15,6 +15,120 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, IsWindow, KillTimer, SetTimer,
 };
 
+// A bounded developer comparison. Pin the first tab, document and unshared
+// renderer. Do not retain a controller or attach a remote debugging endpoint.
+pub(super) struct XRetention {
+    start: Instant,
+    step: usize,
+    target: Option<(u64, engine::DocumentStamp)>,
+    pid: Rc<Cell<Option<u32>>>,
+}
+
+impl XRetention {
+    pub(super) fn new() -> Self {
+        Self {
+            start: Instant::now(),
+            step: 0,
+            target: None,
+            pid: Rc::default(),
+        }
+    }
+
+    pub(super) fn finished(&mut self, app: &App) -> bool {
+        use std::io::Write;
+        use webview2_com::CallDevToolsProtocolMethodCompletedHandler as Done;
+        use windows::core::w;
+        const AT: [u64; 4] = [8, 22, 27, 34];
+        let seconds = self.start.elapsed().as_secs();
+        let due = AT[self.step];
+        if seconds < due {
+            return false;
+        }
+        if app.profile.private || seconds > due + 3 {
+            return true;
+        }
+        let tab = app
+            .state
+            .session
+            .windows
+            .iter()
+            .filter_map(|win| win.active_tab())
+            .find(|tab| {
+                self.target.as_ref().is_none_or(|(id, _)| *id == tab.id)
+                    && model::navigation::web_url(&tab.url)
+                        .as_ref()
+                        .is_some_and(engine::is_x_timeline)
+                    && !app.state.settings.compatibility_mode(&tab.url)
+                    && app.live.get(&tab.id).is_some_and(|live| live.shown)
+            });
+        let Some(tab) = tab else { return true };
+        let view = &app.live[&tab.id].view;
+        let Some(stamp) = view.document_stamp_for_source(&tab.url) else {
+            return true;
+        };
+        if let Some((_, original)) = &self.target {
+            if !original.is_current() || self.pid.get().is_none() {
+                return true;
+            }
+        } else {
+            self.target = Some((tab.id, stamp.clone()));
+        }
+        let core = view.core.clone();
+        let (Some(env), Some(frame)) = (app.env.as_ref(), metrics::attribution::frame_id(&core))
+        else {
+            return true;
+        };
+        let pid = self.pid.clone();
+        self.step += 1;
+        let scheduled = metrics::attribution::sample_main_renderer(&env.raw, frame, move |info| {
+            let Some(info) = info else { return };
+            if info.other_tabs != Some(0)
+                || !stamp.is_current()
+                || pid.get().is_some_and(|v| v != info.pid)
+            {
+                return;
+            }
+            pid.set(Some(info.pid));
+            if due == 27 {
+                let start = Instant::now();
+                let done = Done::create(Box::new(move |status, _| {
+                    let _ = writeln!(
+                        std::io::stdout().lock(),
+                        "X collection    completed={} elapsed_ms={}",
+                        status.is_ok(),
+                        start.elapsed().as_millis()
+                    );
+                    Ok(())
+                }));
+                let _ = unsafe {
+                    core.CallDevToolsProtocolMethod(
+                        w!("HeapProfiler.collectGarbage"),
+                        w!("{}"),
+                        &done,
+                    )
+                };
+                return;
+            }
+            // Read Windows counters before walking the DOM or requesting a dump.
+            let summary = info.memory_report();
+            let trace = std::env::var("ASTRA_X_ALLOCATIONS_ONCE").as_deref() == Ok("1");
+            let probe = core.clone();
+            engine::x_diagnostics::sample(&core, move |body| {
+                if stamp.is_current() {
+                    let _ = writeln!(
+                        std::io::stdout().lock(),
+                        "X retention    t={seconds}s\n{summary}\n{body}"
+                    );
+                    if trace {
+                        let _ = engine::x_allocations::sample(&probe, info.pid);
+                    }
+                }
+            });
+        });
+        scheduled.is_none() || self.step == AT.len()
+    }
+}
+
 pub(super) struct GpuReport {
     pub timer: usize,
     start: Instant,

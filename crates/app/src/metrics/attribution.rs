@@ -41,8 +41,9 @@ impl MainRenderer {
                 || "private RAM unavailable".into(),
                 |sample| {
                     format!(
-                        "{:.2} MiB private RAM",
-                        sample.PrivateWorkingSetSize as f64 / 1048576.0
+                        "{:.2} MiB private RAM · {:.2} MiB private commit",
+                        sample.PrivateWorkingSetSize as f64 / 1048576.0,
+                        sample.PrivateUsage as f64 / 1048576.0
                     )
                 },
             );

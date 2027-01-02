@@ -18,16 +18,57 @@ const PAGE_STATS: &str = r#"(() => {
         return null;
     }
 
-    const videos = document.querySelectorAll('video');
-    const images = document.images;
+    const nodeLimit = 50000;
     const videoLimit = 200;
     const imageLimit = 600;
     const sourceLimit = 4096;
     const rangeLimit = 32;
     const secondsPerVideoLimit = 86400;
     const offscreenDistance = 320;
-    const viewportHeight = window.innerHeight;
-    const viewportWidth = window.innerWidth;
+    const htmlNamespace = 'http://www.w3.org/1999/xhtml';
+    const svgNamespace = 'http://www.w3.org/2000/svg';
+    const connected = {
+        __proto__: null,
+        nodes: 1, elements: 0, textNodes: 0, posts: 0,
+        videos: 0, images: 0, audio: 0, pictures: 0, sources: 0, canvases: 0, svgs: 0,
+        iframes: 0, limited: false,
+    };
+    const videos = [];
+    const images = [];
+    // TreeWalker stays in the top document's light DOM, including the document node.
+    // Cap traversal independently of the number of media elements it encounters.
+    const walker = document.createTreeWalker(document, NodeFilter.SHOW_ALL);
+    let node;
+    while ((node = walker.nextNode())) {
+        if (connected.nodes === nodeLimit) {
+            connected.limited = true;
+            break;
+        }
+        connected.nodes++;
+        if (node.nodeType === Node.TEXT_NODE) connected.textNodes++;
+        if (node.nodeType !== Node.ELEMENT_NODE) continue;
+        connected.elements++;
+        if (node.matches('article, [role="article"], [data-testid="tweet"], [data-testid="post"]')) {
+            connected.posts++;
+        }
+        if (node.namespaceURI === svgNamespace && node.localName === 'svg') connected.svgs++;
+        if (node.namespaceURI !== htmlNamespace) continue;
+        switch (node.localName) {
+            case 'video':
+                connected.videos++;
+                if (videos.length < videoLimit) videos.push(node);
+                break;
+            case 'img':
+                connected.images++;
+                if (images.length < imageLimit) images.push(node);
+                break;
+            case 'audio': connected.audio++; break;
+            case 'picture': connected.pictures++; break;
+            case 'source': connected.sources++; break;
+            case 'canvas': connected.canvases++; break;
+            case 'iframe': connected.iframes++; break;
+        }
+    }
     const emptyAggregate = () => ({__proto__: null, count: 0, buffered: 0, seconds: 0});
     const blob = emptyAggregate();
     const direct = emptyAggregate();
@@ -66,13 +107,14 @@ const PAGE_STATS: &str = r#"(() => {
         aggregate.total += total;
         aggregate.dropped += dropped;
     }
-    let mediaLimited = videos.length > videoLimit;
+    let mediaLimited = connected.limited || connected.videos > videoLimit;
     let bufferedSeconds = 0, noPreload = 0, withFrames = 0;
     let withMediaKeys = 0, withRemotePlayback = 0;
     let width = 0;
     let height = 0;
-    for (let i = 0; i < Math.min(videos.length, videoLimit); i++) {
-        const video = videos[i];
+    const viewportHeight = videos.length > 0 || images.length > 0 ? window.innerHeight : 0;
+    const viewportWidth = images.length > 0 ? window.innerWidth : 0;
+    for (const video of videos) {
         if (video.videoWidth * video.videoHeight > width * height) {
             width = video.videoWidth;
             height = video.videoHeight;
@@ -133,14 +175,13 @@ const PAGE_STATS: &str = r#"(() => {
 
     const emptyImageArea = () => ({__proto__: null, count: 0, pixels: 0});
     const imageArea = {
-        __proto__: null, limited: images.length > imageLimit,
+        __proto__: null, limited: connected.limited || connected.images > imageLimit,
         total: emptyImageArea(), media: emptyImageArea(), avatars: emptyImageArea(),
         posters: emptyImageArea(), other: emptyImageArea(),
         visible: emptyImageArea(), near: emptyImageArea(), far: emptyImageArea(), noBox: emptyImageArea(),
     };
     const uniqueImages = new Map();
-    for (let i = 0; i < Math.min(images.length, imageLimit); i++) {
-        const image = images[i];
+    for (const image of images) {
         const pixels = image.naturalWidth * image.naturalHeight;
         const source = image.currentSrc;
         if (!source || pixels === 0) continue;
@@ -186,9 +227,7 @@ const PAGE_STATS: &str = r#"(() => {
 
     return {
         __proto__: null,
-        posts: document.querySelectorAll('article, [role="article"], [data-testid="tweet"], [data-testid="post"]').length,
-        videos: videos.length,
-        images: images.length,
+        connected,
         imageArea, frames, videoIntervals, playingVideos, pausedVideos,
         bufferedSeconds, noPreload, withFrames,
         width,
@@ -385,10 +424,54 @@ impl ImageArea {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Page {
+struct ConnectedDom {
+    nodes: u32,
+    elements: u32,
+    text_nodes: u32,
     posts: u32,
     videos: u32,
     images: u32,
+    audio: u32,
+    pictures: u32,
+    sources: u32,
+    canvases: u32,
+    svgs: u32,
+    iframes: u32,
+    limited: bool,
+}
+
+impl ConnectedDom {
+    fn report(&self, dom: Option<&Dom>, rows: &mut Vec<String>) {
+        let scope = if self.limited { " (partial walk)" } else { "" };
+        rows.push(format!(
+            "Connected DOM{scope}    {} nodes · {} elements · {} text nodes",
+            self.nodes, self.elements, self.text_nodes,
+        ));
+        if let Some(dom) = dom {
+            let difference = i128::from(dom.nodes) - i128::from(self.nodes);
+            rows.push(format!(
+                "Renderer nodes minus counted connected nodes    {difference:+}",
+            ));
+        }
+        rows.push(format!(
+            "Connected elements{scope}    {} X post elements · {} videos · {} images · {} audio · {} pictures · {} media sources · {} canvases · {} SVGs · {} iframes",
+            self.posts,
+            self.videos,
+            self.images,
+            self.audio,
+            self.pictures,
+            self.sources,
+            self.canvases,
+            self.svgs,
+            self.iframes,
+        ));
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Page {
+    connected: ConnectedDom,
     buffered_seconds: f64,
     no_preload: u32,
     with_frames: u32,
@@ -537,7 +620,7 @@ fn buffered_time(seconds: f64, qualifier: &str) -> String {
 
 impl Snapshot {
     fn report(&self) -> String {
-        let mut rows = Vec::with_capacity(31);
+        let mut rows = Vec::with_capacity(33);
         if let Some(heap) = &self.heap {
             rows.push(format!(
                 "JavaScript heap (V8 isolate)    {} used · {} allocated",
@@ -565,10 +648,7 @@ impl Snapshot {
             rows.push(format!("Renderer DOM    {UNAVAILABLE}"));
         }
         if let Some(page) = &self.page {
-            rows.push(format!(
-                "Connected elements    {} X post elements · {} videos · {} images",
-                page.posts, page.videos, page.images,
-            ));
+            page.connected.report(self.dom.as_ref(), &mut rows);
             rows.push(format!(
                 "Lightweight X active    {}",
                 u8::from(page.lightweight_x_active),
@@ -590,7 +670,7 @@ impl Snapshot {
             if let Some(intervals) = &page.video_intervals {
                 rows.push(intervals.report());
             }
-            if page.videos > 0 {
+            if page.connected.videos > 0 {
                 rows.push(format!(
                     "Video states    {} paused · {} preload disabled · {} with frame history · {} with played ranges",
                     page.paused_videos.media.count, page.no_preload, page.with_frames,
@@ -625,10 +705,10 @@ impl Snapshot {
             }
             page.image_area.report(&mut rows);
         } else {
-            rows.push(format!("Connected elements    {UNAVAILABLE}"));
+            rows.push(format!("Connected DOM    {UNAVAILABLE}"));
         }
         rows.push(String::new());
-        rows.push("One-time readings from separate browser calls. The heap can include other contexts in the same V8 isolate. Element counts cover the top-level document. Buffered time measures playback duration. Frames grouped by pause state reflect each video's history through the sample. Video intervals count frames observed by Lightweight X during this page visit. Image area uses intrinsic dimensions already available on image elements, including poster thumbnails, and assigns each source to its nearest occurrence. Browser RAM, decoded media memory, GPU memory, and memory leaks require separate measurements.".into());
+        rows.push("One-time readings from separate browser calls. The heap can include other contexts in the same V8 isolate. The connected walk counts up to 50,000 nodes in the top document, including the document itself, and skips shadow trees, iframe documents and detached nodes. The renderer difference reflects the different scopes and sample times and cannot isolate detached nodes. Buffered time measures playback duration. Frames grouped by pause state reflect each video's history through the sample. Video intervals count frames observed by Lightweight X during this page visit. Image area uses intrinsic dimensions already available on image elements, including poster thumbnails, and assigns each source to its nearest occurrence. Browser RAM, decoded media memory, GPU memory, and memory leaks require separate measurements.".into());
         rows.join("\n")
     }
 }
@@ -653,10 +733,13 @@ mod tests {
             heap: parse(
                 r#"{"usedSize":1048576,"totalSize":2097152,"extra":"https://example.org"}"#,
             ),
-            dom: None,
+            dom: parse(r#"{"documents":2,"nodes":1150,"jsEventListeners":42}"#),
             page: parse(
                 r#"{
-                    "posts":5,"videos":2,"images":7,"noPreload":1,
+                    "connected":{"nodes":1000,"elements":579,"textNodes":400,"posts":5,
+                        "videos":2,"images":7,"audio":1,"pictures":2,"sources":3,
+                        "canvases":4,"svgs":15,"iframes":1,"limited":false},
+                    "noPreload":1,
                     "withFrames":2,"withMediaKeys":1,"withRemotePlayback":0,
                     "bufferedSeconds":5.125,"width":640,"height":360,"mediaLimited":true,
                     "lightweightXActive":true,"smartAutoplay":true,"released":4,"deferred":8,"held":1,"resumed":6,"assignments":9,"holds":7,
@@ -681,8 +764,13 @@ mod tests {
         }
         .report();
         assert!(text.contains("1.0 MiB used · 2.0 MiB allocated"));
-        assert!(text.contains("Renderer DOM    unavailable"));
+        assert!(text
+            .contains("Renderer DOM    2 documents · 1150 nodes · 42 JavaScript event listeners"));
+        assert!(text.contains("Connected DOM    1000 nodes · 579 elements · 400 text nodes"));
+        assert!(text.contains("Renderer nodes minus counted connected nodes    +150"));
         assert!(text.contains("5 X post elements · 2 videos · 7 images"));
+        assert!(text
+            .contains("1 audio · 2 pictures · 3 media sources · 4 canvases · 15 SVGs · 1 iframes"));
         assert!(text.contains("Smart Autoplay    on"));
         assert!(text.contains("Lightweight X active    1"));
         assert!(text.contains(
@@ -712,6 +800,31 @@ mod tests {
         assert!(text.contains("Image media    1 unique source · 96000 px²"));
         assert!(text.contains("Image more than 320 px from viewport    1 unique source · 8000 px²"));
         assert!(!text.contains("https://example.org"));
+    }
+
+    #[test]
+    fn reports_a_partial_walk_and_a_signed_difference_from_renderer_nodes() {
+        let connected = parse::<ConnectedDom>(
+            r#"{"nodes":50000,"elements":49999,"textNodes":0,"posts":0,"videos":0,"images":0,
+                "audio":0,"pictures":0,"sources":0,"canvases":0,"svgs":0,"iframes":0,"limited":true}"#,
+        )
+        .unwrap();
+        let mut rows = Vec::new();
+        connected.report(None, &mut rows);
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].contains("Connected DOM (partial walk)    50000 nodes · 49999 elements"));
+        assert!(rows[1].contains("Connected elements (partial walk)"));
+        let dom = Dom {
+            documents: 1,
+            nodes: 49800,
+            js_event_listeners: 0,
+        };
+        rows.clear();
+        connected.report(Some(&dom), &mut rows);
+        assert_eq!(
+            rows[1],
+            "Renderer nodes minus counted connected nodes    -200"
+        );
     }
 
     #[test]
@@ -748,19 +861,50 @@ mod tests {
             }, {...video, buffered: {length: 1, start: () => 0, end: () => 4},
                 getVideoPlaybackQuality: () => ({totalVideoFrames: 20, droppedVideoFrames: 1}),
             }, video];
-            function run(images, videos, frameStats) {
-                const window = {innerWidth: 800, innerHeight: 600};
+            const element = (localName, properties = {}) => Object.defineProperties({
+                nodeType: 1, localName, namespaceURI: 'http://www.w3.org/1999/xhtml',
+                matches: () => false,
+            }, Object.getOwnPropertyDescriptors(properties));
+            function run(images, videos, frameStats, extra = []) {
+                const window = {
+                    get innerWidth() { assert.ok(images.length); return 800; },
+                    get innerHeight() { assert.ok(images.length || videos.length); return 600; },
+                };
                 window.top = window;
                 const location = {protocol: 'https:', port: '', hostname: 'x.com'};
-                const document = {images, querySelectorAll: query => query === 'video' ? videos : []};
+                const NodeFilter = {SHOW_ALL: 0xffffffff};
+                const Node = {ELEMENT_NODE: 1, TEXT_NODE: 3};
+                const nodes = [
+                    ...videos.map(video => element('video', video)),
+                    ...images.map(image => Object.assign(Object.create(image), element('img'))),
+                    ...extra,
+                ];
+                const document = {createTreeWalker(root, whatToShow) {
+                    assert.equal(root, document);
+                    assert.equal(whatToShow, NodeFilter.SHOW_ALL);
+                    const iterator = nodes.values();
+                    return {nextNode: () => iterator.next().value ?? null};
+                }};
                 if (frameStats) document[Symbol.for('astra.lightweightX')] = Object.assign(() => {}, {frameStats});
-                const serialized = JSON.stringify(vm.runInNewContext(script, {window, location, document}));
+                const serialized = JSON.stringify(vm.runInNewContext(script,
+                    {window, location, document, NodeFilter, Node}));
                 assert.doesNotMatch(serialized, /sensitive|https:|blob:/);
                 return JSON.parse(serialized);
             }
             const report = run(images, videos, {startFrames: 2, startDrops: 1,
                 steadyFrames: 8, steadyDrops: 0, scrollFrames: 10, scrollDrops: -2,
-                stalls: 2, source: 'https://example.test/sensitive-interval'});
+                stalls: 2, source: 'https://example.test/sensitive-interval'}, [
+                    element('article', {matches: () => true}),
+                    element('audio'), element('picture'), element('source'), element('canvas'),
+                    element('svg', {namespaceURI: 'http://www.w3.org/2000/svg'}),
+                    element('iframe', {get contentDocument() { assert.fail('walked iframe document'); }}),
+                    element('div', {get shadowRoot() { assert.fail('walked shadow tree'); }}),
+                    {nodeType: 3}, {nodeType: 8},
+                ]);
+            assert.deepEqual(report.connected, {
+                nodes: 21, elements: 18, textNodes: 1, posts: 1, videos: 3, images: 7,
+                audio: 1, pictures: 1, sources: 1, canvases: 1, svgs: 1, iframes: 1, limited: false,
+            });
             const aggregate = (count, pixels) => ({count, pixels});
             assert.deepEqual(report.frames, {qualityVideos: 2, decodeVideos: 1, total: 30, dropped: 3, decoded: 11});
             assert.deepEqual(report.playingVideos, {media: {count: 1, buffered: 1, seconds: 3},
@@ -778,11 +922,20 @@ mod tests {
             });
             const unused = {get currentSrc() { assert.fail('read past image limit'); }};
             const bounded = run([...Array(600).fill(images[0]), unused], []);
-            assert.equal(bounded.images, 601);
+            assert.equal(bounded.connected.images, 601);
             assert.equal(bounded.imageArea.limited, true);
             assert.deepEqual(bounded.imageArea.total, aggregate(1, 4000));
             assert.equal(bounded.frames.decodeVideos, 0);
             assert.equal(bounded.videoIntervals, null);
+            const exact = Array(49999).fill({nodeType: 3});
+            assert.equal(run([], [], null, exact).connected.limited, false);
+            const lookahead = {get nodeType() { assert.fail('counted past node cap'); }};
+            const capped = run([], [], null, [...exact, lookahead]);
+            assert.equal(capped.connected.nodes, 50000);
+            assert.equal(capped.connected.textNodes, 49999);
+            assert.equal(capped.connected.limited, true);
+            assert.equal(capped.mediaLimited, true);
+            assert.equal(capped.imageArea.limited, true);
         "#;
         let output = std::process::Command::new("node")
             .args(["-e", fixture, PAGE_STATS])
