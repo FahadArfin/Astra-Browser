@@ -5,21 +5,24 @@ mod runtime;
 #[path = "servo_process.rs"]
 mod servo_process;
 
-use super::{Engine, ServoChild};
+use super::{Engine, PlayerWindow, ServoChild};
 use crate::hash::sha256;
 use std::{
     env,
+    ffi::OsStr,
     fs::{File, OpenOptions},
-    io,
+    io::{self, Write},
     os::windows::{
         fs::{MetadataExt, OpenOptionsExt},
+        io::OwnedHandle,
         process::CommandExt,
     },
     path::Path,
     process::{Child, Command, ExitStatus, Stdio},
-    sync::mpsc,
+    sync::{mpsc, Arc, Mutex, Weak},
     thread,
 };
+use url::Url;
 use windows_sys::Win32::{
     Storage::FileSystem::{
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
@@ -105,7 +108,315 @@ pub(super) fn launch(engine: Engine, url: &str, muted: bool) -> Result<HostProce
     launch_host(engine, url, muted)
 }
 
-pub(super) fn launch_tab(url: &str) -> Result<ServoChild, String> {
+const SHARED_TAB_LIMIT: usize = 8;
+const LAST_SHARED_SLOT: u64 = 256;
+const MAX_CONTROL_FRAME: usize = 8192;
+
+pub(super) enum TabOwner {
+    Isolated { _job: OwnedHandle },
+    Shared(SharedTab),
+}
+
+pub(super) struct SharedTab {
+    slot: u64,
+    host: Arc<SharedHost>,
+}
+
+impl SharedTab {
+    pub(super) fn slot(&self) -> u64 {
+        self.slot
+    }
+}
+
+impl Drop for SharedTab {
+    fn drop(&mut self) {
+        let mut state = self
+            .host
+            .state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        state.slots.active -= 1;
+        let last = state.slots.active == 0;
+        let close_failed = !last
+            && state.job.is_some()
+            && self
+                .host
+                .commands
+                .send(format!("CLOSE {}\n", self.slot))
+                .is_err();
+        if last || close_failed {
+            // The last tab owns the job shutdown. The cleanup worker keeps the
+            // stage and profile alive until Windows reports process exit.
+            drop(state.job.take());
+        }
+    }
+}
+
+struct Slots {
+    active: usize,
+    next: u64,
+}
+
+impl Slots {
+    fn new() -> Self {
+        Self { active: 1, next: 2 }
+    }
+
+    fn reserve(&mut self) -> Option<u64> {
+        if self.active == SHARED_TAB_LIMIT || self.next > LAST_SHARED_SLOT {
+            return None;
+        }
+        let slot = self.next;
+        self.next += 1;
+        self.active += 1;
+        Some(slot)
+    }
+}
+
+struct SharedState {
+    slots: Slots,
+    job: Option<OwnedHandle>,
+}
+
+struct SharedHost {
+    window: Arc<PlayerWindow>,
+    commands: mpsc::Sender<String>,
+    state: Mutex<SharedState>,
+}
+
+enum Reuse {
+    Opened(ServoChild),
+    Full,
+    Ended,
+}
+
+impl SharedHost {
+    fn tab(self: &Arc<Self>, slot: u64) -> ServoChild {
+        ServoChild {
+            owner: TabOwner::Shared(SharedTab {
+                slot,
+                host: Arc::clone(self),
+            }),
+            window: Arc::clone(&self.window),
+        }
+    }
+
+    fn open(self: &Arc<Self>, url: &Url) -> Reuse {
+        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        if state.job.is_none() || !self.window.running() {
+            return Reuse::Ended;
+        }
+        let Some(slot) = state.slots.reserve() else {
+            return Reuse::Full;
+        };
+        // Close and open enter the same queue under this lock. The host sees a
+        // close before any new open that relies on the released capacity.
+        if self.commands.send(format!("OPEN {slot} {url}\n")).is_err() {
+            state.slots.active -= 1;
+            drop(state.job.take());
+            return Reuse::Ended;
+        }
+        Reuse::Opened(self.tab(slot))
+    }
+}
+
+fn shared_target(url: &Url) -> bool {
+    // The caller has already applied the general credential and public URL
+    // policy. Pool only request paths for signed-out X browsing.
+    if url.scheme() != "https"
+        || url.host_str() != Some("x.com")
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !url.as_str().bytes().all(|byte| byte.is_ascii_graphic())
+        || url.as_str().len() + "OPEN 256 \n".len() > MAX_CONTROL_FRAME
+    {
+        return false;
+    }
+    let path = url.path();
+    if matches!(path, "/" | "/home" | "/explore" | "/search") {
+        return true;
+    }
+    let Some(path) = path.strip_prefix('/') else {
+        return false;
+    };
+    let mut parts = path.strip_suffix('/').unwrap_or(path).split('/');
+    let name = parts.next().unwrap_or_default();
+    let route = parts.next();
+    const RESERVED: &[&str] = &[
+        "about",
+        "account",
+        "auth",
+        "bookmarks",
+        "compose",
+        "download",
+        "explore",
+        "hashtag",
+        "help",
+        "home",
+        "i",
+        "intent",
+        "login",
+        "logout",
+        "messages",
+        "notifications",
+        "oauth",
+        "password",
+        "privacy",
+        "search",
+        "settings",
+        "share",
+        "signup",
+        "tos",
+    ];
+    let profile = (1..=15).contains(&name.len())
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        && !RESERVED
+            .iter()
+            .any(|section| name.eq_ignore_ascii_case(section));
+    match route {
+        None | Some("media" | "with_replies") => profile && parts.next().is_none(),
+        Some("status") if profile || name == "i" => {
+            let numbered = |value: &str| {
+                (1..=20).contains(&value.len()) && value.bytes().all(|byte| byte.is_ascii_digit())
+            };
+            parts.next().is_some_and(numbered)
+                && match parts.next() {
+                    None => true,
+                    Some("photo" | "video") => {
+                        parts.next().is_some_and(numbered) && parts.next().is_none()
+                    }
+                    _ => false,
+                }
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn launch_tab(url: &Url) -> Result<ServoChild, String> {
+    let result = if shared_target(url)
+        && env::var_os("ASTRA_SERVO_ISOLATE").as_deref() != Some(OsStr::new("1"))
+    {
+        launch_shared(url)
+    } else {
+        launch_docked(url, false).map(DockedProcess::isolated)
+    };
+    result.map_err(|error| format!("Could not launch Servo tab. {error}"))
+}
+
+fn launch_shared(url: &Url) -> io::Result<ServoChild> {
+    // Astra creates one App and opens one browser profile per process. The
+    // pool keeps no strong reference so the tabs control the host's lifetime.
+    static CURRENT_HOST: Mutex<Weak<SharedHost>> = Mutex::new(Weak::new());
+    let mut current = CURRENT_HOST
+        .lock()
+        .map_err(|_| io::Error::other("The shared Servo host could not be locked"))?;
+    if let Some(host) = current.upgrade() {
+        match host.open(url) {
+            Reuse::Opened(child) => return Ok(child),
+            Reuse::Full => {
+                drop(current);
+                return launch_docked(url, false).map(DockedProcess::isolated);
+            }
+            Reuse::Ended => {}
+        }
+    }
+
+    let mut docked = launch_docked(url, true)?;
+    let Some(mut pipe) = docked.controls.take() else {
+        return Ok(docked.isolated());
+    };
+    let (commands, work) = mpsc::channel::<String>();
+    let host = Arc::new(SharedHost {
+        commands,
+        window: docked.window,
+        state: Mutex::new(SharedState {
+            slots: Slots::new(),
+            job: Some(docked.job),
+        }),
+    });
+    let weak = Arc::downgrade(&host);
+    let pending = crate::servo_tabs::Lease::new();
+    thread::Builder::new()
+        .name("Servo tab controls".into())
+        .spawn(move || {
+            let _pending = pending;
+            for frame in work {
+                if pipe.write_all(frame.as_bytes()).is_err() {
+                    if let Some(host) = weak.upgrade() {
+                        let mut state = host.state.lock().unwrap_or_else(|err| err.into_inner());
+                        drop(state.job.take());
+                    }
+                    break;
+                }
+            }
+        })?;
+    *current = Arc::downgrade(&host);
+    Ok(host.tab(1))
+}
+
+// The full-page runtime is optional. An installed but unverified runtime
+// must fail closed. Never redirect a failed tab to a standalone process.
+// WebRust2 0.1.15, cf9ac15, Windows x64 ANGLE build 53265407157.
+const PREVIOUS_TAB_SHA256: Option<[u8; 32]> = Some([
+    0x14, 0xe4, 0x6c, 0x81, 0xd8, 0xb6, 0xde, 0x94, 0x97, 0xa8, 0x92, 0x14, 0x5e, 0xf6, 0x6b, 0x18,
+    0xc1, 0x95, 0x7f, 0x70, 0x49, 0x0b, 0xb7, 0xfb, 0x74, 0x65, 0x95, 0xa2, 0xec, 0xb2, 0xa0, 0xbe,
+]);
+
+// Only the multi-view host understands the inherited read endpoint.
+// WebRust2 0.1.16, bf8f01b, Windows x64 ANGLE build 53269236193.
+const TAB_SHA256: Option<[u8; 32]> = Some([
+    0x12, 0x81, 0x88, 0x13, 0xf4, 0xd4, 0x93, 0x02, 0xe4, 0xc2, 0x3e, 0xfb, 0xb4, 0x3e, 0x21, 0x2d,
+    0xd0, 0x0f, 0xa6, 0xa3, 0x5f, 0xbb, 0x32, 0x6e, 0x39, 0xdd, 0xfc, 0x64, 0x55, 0xd6, 0x4b, 0x92,
+]);
+
+fn prepare_tab_stage(stage: &Path) -> io::Result<(Vec<File>, [u8; 32])> {
+    let astra = env::current_exe()?.canonicalize()?;
+    let install = astra
+        .parent()
+        .ok_or_else(|| io::Error::other("Missing Astra folder"))?;
+    let mut source = runtime::lock_installation(install)?;
+    let root = install.join("WebRust2");
+    source.push(open_locked(&root, true)?);
+    let optional = root.join("tabs").try_exists()?;
+    let folder = root.join(if optional { "tabs" } else { "mse" });
+    let inventory = MSE_RUNTIME.ok_or_else(|| io::Error::other("Missing Servo inventory"))?;
+    source.push(open_locked(&folder, true)?);
+    let executable = "webrust2-mse.exe";
+    let mut binary = open_locked(&folder.join(executable), false)?;
+    let pin = sha256(&mut binary)?;
+    let approved = if optional {
+        [TAB_SHA256, PREVIOUS_TAB_SHA256].contains(&Some(pin))
+    } else {
+        MSE_SHA256 == Some(pin)
+    };
+    if !approved {
+        return Err(io::Error::other("Unexpected Servo tab host checksum"));
+    }
+    let locks = runtime::stage_docked(&folder, executable, &mut binary, pin, inventory, stage)?;
+    Ok((locks, pin))
+}
+
+struct DockedProcess {
+    job: OwnedHandle,
+    window: Arc<PlayerWindow>,
+    controls: Option<File>,
+}
+
+impl DockedProcess {
+    fn isolated(self) -> ServoChild {
+        ServoChild {
+            owner: TabOwner::Isolated { _job: self.job },
+            window: self.window,
+        }
+    }
+}
+
+fn launch_docked(url: &Url, share: bool) -> io::Result<DockedProcess> {
     // Keep stage cleanup and process waiting off the browser's UI thread.
     let (reap, work) = mpsc::sync_channel::<HostProcess>(1);
     let pending = crate::servo_tabs::Lease::new();
@@ -116,62 +427,11 @@ pub(super) fn launch_tab(url: &str) -> Result<ServoChild, String> {
             if let Ok(host) = work.recv() {
                 let _ = host.wait();
             }
-        })
-        .map_err(|error| format!("Could not start Servo tab cleanup. {error}"))?;
+        })?;
 
-    let mut host = launch_docked(url).map_err(|e| format!("Could not launch Servo tab. {e}"))?;
-    let window = host.window();
-    let child = match &mut host.child {
-        Player::Servo(process) => process
-            .take_job()
-            .zip(window)
-            .map(|(_job, window)| ServoChild { _job, window }),
-        Player::Gecko(_) => None,
-    };
-    if let Err(error) = reap.send(host) {
-        drop(child);
-        let _ = error.0.wait();
-        return Err("Could not schedule Servo tab cleanup.".into());
-    }
-    child.ok_or_else(|| "Could not track the verified Servo tab process.".into())
-}
-
-// The full-page runtime is optional. An installed but unverified runtime
-// must fail closed. Never redirect a failed tab to a standalone process.
-// WebRust2 0.1.15, cf9ac15, Windows x64 ANGLE build 53265407157.
-const TAB_SHA256: Option<[u8; 32]> = Some([
-    0x14, 0xe4, 0x6c, 0x81, 0xd8, 0xb6, 0xde, 0x94, 0x97, 0xa8, 0x92, 0x14, 0x5e, 0xf6, 0x6b, 0x18,
-    0xc1, 0x95, 0x7f, 0x70, 0x49, 0x0b, 0xb7, 0xfb, 0x74, 0x65, 0x95, 0xa2, 0xec, 0xb2, 0xa0, 0xbe,
-]);
-
-fn prepare_tab_stage(stage: &Path) -> io::Result<Vec<File>> {
-    let astra = env::current_exe()?.canonicalize()?;
-    let install = astra
-        .parent()
-        .ok_or_else(|| io::Error::other("Missing Astra folder"))?;
-    let mut source = runtime::lock_installation(install)?;
-    let root = install.join("WebRust2");
-    source.push(open_locked(&root, true)?);
-    let (folder, pin) = if root.join("tabs").try_exists()? {
-        (root.join("tabs"), TAB_SHA256)
-    } else {
-        (root.join("mse"), MSE_SHA256)
-    };
-    let pin = pin.ok_or_else(|| io::Error::other("Missing Servo tab pin"))?;
-    let inventory = MSE_RUNTIME.ok_or_else(|| io::Error::other("Missing Servo inventory"))?;
-    source.push(open_locked(&folder, true)?);
-    let executable = "webrust2-mse.exe";
-    let mut binary = open_locked(&folder.join(executable), false)?;
-    if sha256(&mut binary)? != pin {
-        return Err(io::Error::other("Unexpected Servo tab host checksum"));
-    }
-    runtime::stage_docked(&folder, executable, &mut binary, pin, inventory, stage)
-}
-
-fn launch_docked(url: &str) -> io::Result<HostProcess> {
     let sandbox = app_container::Session::create_docked()?;
     let stage = sandbox.stage();
-    sandbox.initialize_stage(|| prepare_tab_stage(stage))?;
+    let host_pin = sandbox.initialize_stage(|| prepare_tab_stage(stage))?;
     let mut command = Command::new(stage.join("webrust2-mse.exe"));
     runtime::configure_command(&mut command, stage)?;
     sandbox.configure(&mut command);
@@ -181,15 +441,36 @@ fn launch_docked(url: &str) -> io::Result<HostProcess> {
         .env("WEBRUST2_COMPACT_MEDIA_CACHE", "1")
         .env("WEBRUST2_D3D11_INTEROP", "1")
         .env("WEBRUST2_COMPACT_JS", "1")
-        .arg(url);
-    let process = servo_process::Process::spawn(&command, Some(&sandbox), true)?;
-    Ok(HostProcess {
+        .arg(url.as_str());
+    // The reviewed MSE fallback predates the shared window protocol.
+    let (mut process, controls) = if share && Some(host_pin) == TAB_SHA256 {
+        let (process, controls) = servo_process::Process::spawn_shared(&mut command, &sandbox)?;
+        (process, Some(controls))
+    } else {
+        (
+            servo_process::Process::spawn(&command, Some(&sandbox), true)?,
+            None,
+        )
+    };
+    let job = process.take_job();
+    let host = HostProcess {
         _metrics: process.lease(),
         child: Player::Servo(process),
         // The shared stage owns the locks until the last tab exits.
         runtime_locks: Vec::new(),
         sandbox: Some(sandbox),
-    })
+    };
+    let child = job.zip(host.window()).map(|(job, window)| DockedProcess {
+        job,
+        window: Arc::new(window),
+        controls,
+    });
+    if let Err(error) = reap.send(host) {
+        drop(child);
+        let _ = error.0.wait();
+        return Err(io::Error::other("Could not schedule Servo tab cleanup."));
+    }
+    child.ok_or_else(|| io::Error::other("Could not track the verified Servo tab process."))
 }
 
 fn launch_host(engine: Engine, url: &str, muted: bool) -> Result<HostProcess, String> {
@@ -354,8 +635,65 @@ fn open_locked(path: &Path, directory: bool) -> io::Result<File> {
 
 #[cfg(test)]
 mod tests {
-    use super::sha256;
+    use super::{sha256, shared_target, Slots, LAST_SHARED_SLOT, SHARED_TAB_LIMIT};
     use std::io::Read;
+
+    #[test]
+    fn shared_tabs_use_public_x_paths_on_the_exact_https_origin() {
+        let eligible = |raw| {
+            super::super::policy::approved_tab_url(raw)
+                .as_ref()
+                .is_some_and(shared_target)
+        };
+        for url in [
+            "https://x.com/",
+            "https://x.com/home",
+            "https://x.com:443/explore",
+            "https://x.com/search",
+            "https://x.com/NASA",
+            "https://x.com/NASA/media",
+            "https://x.com/NASA/status/123456/photo/1",
+            "https://x.com/i/status/12345",
+        ] {
+            assert!(eligible(url), "{url}");
+        }
+        for url in [
+            "http://x.com/home",
+            "https://x.com:444/home",
+            "https://x.com./home",
+            "https://www.x.com/home",
+            "https://twitter.com/home",
+            "https://x.com.example.com/home",
+            "https://user:password@x.com/home",
+            "https://x.com/home?token=secret",
+            "https://x.com/home#private",
+            "https://x.com/home\nCLOSE%201",
+            "https://x.com/i/flow/login",
+            "https://x.com/SETTINGS",
+            "https://x.com/messages",
+            "https://x.com/i/bookmarks",
+            "https://x.com/i/lists/123",
+            "https://x.com/NASA/private",
+            "https://x.com/NASA/status/%0A12345",
+        ] {
+            assert!(!eligible(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn shared_slots_limit_live_tabs_and_never_reuse_closed_numbers() {
+        let mut slots = Slots::new();
+        for expected in 2..=SHARED_TAB_LIMIT as u64 {
+            assert_eq!(slots.reserve(), Some(expected));
+        }
+        assert_eq!(slots.reserve(), None);
+        for expected in SHARED_TAB_LIMIT as u64 + 1..=LAST_SHARED_SLOT {
+            slots.active -= 1;
+            assert_eq!(slots.reserve(), Some(expected));
+        }
+        slots.active = 1;
+        assert_eq!(slots.reserve(), None);
+    }
 
     #[test]
     fn hashes_input_across_multiple_reads() {

@@ -59,12 +59,17 @@ impl EnginePreference {
             _ => None,
         };
         if let Some(fallback) = fallback {
+            let sharing = if host == "x.com" {
+                "Eligible X tabs may share one Servo process and temporary site data. Links to other sites can be blocked.\n\n"
+            } else {
+                ""
+            };
             let prompt = format!(
                 "Save this preference for {host} and reopen the tab in experimental Servo?\n\n\
                  Use Servo for public pages only. Avoid private links, sign-ins, and passwords. \
                  Local processes can see the URL Astra sends to Servo. Astra cannot track the \
                  address or verify the connection inside Servo.\n\n\
-                 If Servo fails to start, {fallback}"
+                 {sharing}If Servo fails to start, {fallback}"
             );
             if !confirm(hwnd, TITLE, &prompt) {
                 return;

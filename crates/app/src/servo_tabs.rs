@@ -151,7 +151,7 @@ impl Session {
             return true;
         }
         if dock.is_none() {
-            match Dock::attach(child.pid(), self.parent) {
+            match Dock::attach(child.pid(), child.slot(), self.parent) {
                 Ok(Some(d)) => {
                     *dock = Some(d);
                     return true;
@@ -171,7 +171,11 @@ impl Session {
         }
         if !self.ready && d.ready() {
             self.ready = true;
-            diagnostic(format_args!("docked pid={}", child.pid()));
+            diagnostic(format_args!(
+                "docked pid={} slot={}",
+                child.pid(),
+                child.slot()
+            ));
             return true;
         }
         false

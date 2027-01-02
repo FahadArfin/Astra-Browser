@@ -72,7 +72,7 @@ dependencies = [
 
 [[package]]
 name = "astra"
-version = "0.1.102"
+version = "0.1.103"
 dependencies = [
  "age",
  "embed-resource",

@@ -86,11 +86,10 @@ pub(super) struct PlayerWindow {
     process: std::os::windows::io::OwnedHandle,
 }
 
-/// The tab owns the sole job handle. Closing it signals termination while the
-/// launch worker retains the verified runtime and AppContainer until exit.
+/// Owns either a private Servo process or one window in the shared X host.
 pub(super) struct ServoChild {
-    _job: std::os::windows::io::OwnedHandle,
-    window: PlayerWindow,
+    owner: host::TabOwner,
+    window: std::sync::Arc<PlayerWindow>,
 }
 
 impl ServoChild {
@@ -100,6 +99,13 @@ impl ServoChild {
 
     pub(super) fn running(&self) -> bool {
         self.window.running()
+    }
+
+    pub(super) fn slot(&self) -> u64 {
+        match &self.owner {
+            host::TabOwner::Isolated { .. } => 0,
+            host::TabOwner::Shared(tab) => tab.slot(),
+        }
     }
 }
 
@@ -111,7 +117,7 @@ pub(super) fn launch_tab(raw: &str) -> Result<ServoChild, String> {
     let url = policy::approved_tab_url(raw).ok_or(
         "Use a public HTTPS address without sign-in information, a query or a fragment, or a direct public media link.",
     )?;
-    host::launch_tab(url.as_str())
+    host::launch_tab(&url)
 }
 
 impl PlayerWindow {

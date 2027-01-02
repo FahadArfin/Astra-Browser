@@ -2,6 +2,7 @@
 use super::app_container;
 use std::{
     ffi::{OsStr, OsString},
+    fs::File,
     io,
     os::windows::{
         ffi::OsStrExt,
@@ -10,9 +11,12 @@ use std::{
     },
     process::{Command, ExitStatus},
     ptr::{from_ref, null, null_mut},
+    sync::Mutex,
 };
 use windows_sys::Win32::{
-    Foundation::{HANDLE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT},
+    Foundation::{
+        SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    },
     Security::SECURITY_CAPABILITIES,
     System::JobObjects::{
         CreateJobObjectW, IsProcessInJob, JobObjectExtendedLimitInformation,
@@ -20,6 +24,7 @@ use windows_sys::Win32::{
         JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
     },
+    System::Pipes::CreatePipe,
     System::StationsAndDesktops::{
         GetProcessWindowStation, GetThreadDesktop, GetUserObjectInformationW, UOI_NAME,
     },
@@ -30,9 +35,9 @@ use windows_sys::Win32::{
         UpdateProcThreadAttribute, WaitForSingleObject, CREATE_SUSPENDED,
         CREATE_UNICODE_ENVIRONMENT, DETACHED_PROCESS, EXTENDED_STARTUPINFO_PRESENT, INFINITE,
         LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROCESS_MITIGATION_POLICY,
-        PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, PROC_THREAD_ATTRIBUTE_JOB_LIST,
-        PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
-        STARTF_USESHOWWINDOW, STARTUPINFOEXW,
+        PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+        PROC_THREAD_ATTRIBUTE_JOB_LIST, PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY,
+        PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, STARTF_USESHOWWINDOW, STARTUPINFOEXW,
     },
     UI::WindowsAndMessaging::SW_HIDE,
 };
@@ -52,6 +57,8 @@ const NO_CHILD_PROCESS_CREATION: u32 = 0b001;
 const ALLOW_SECURE_PROCESS_CREATION: u32 = 0b100;
 const JOB_LIMITS: u32 = JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
 const JOB_BREAKAWAY: u32 = JOB_OBJECT_LIMIT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
+const TAB_PIPE_ENV: &str = "WEBRUST2_TAB_PIPE";
+static TAB_PIPE_LAUNCH: Mutex<()> = Mutex::new(());
 
 pub(super) struct Process {
     handle: OwnedHandle,
@@ -70,6 +77,36 @@ impl Process {
         sandbox: Option<&app_container::Session>,
         docked: bool,
     ) -> io::Result<Self> {
+        Self::spawn_with_pipe(command, sandbox, docked, None)
+    }
+
+    /// Start a docked AppContainer host with a read-only tab command pipe.
+    pub(super) fn spawn_shared(
+        command: &mut Command,
+        sandbox: &app_container::Session,
+    ) -> io::Result<(Self, File)> {
+        let mut read = null_mut();
+        let mut write = null_mut();
+        // SAFETY: both output slots are writable. Null security attributes
+        // create two non-inheritable handles with the default security descriptor.
+        if unsafe { CreatePipe(&mut read, &mut write, null(), 0) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: success returned a distinct owned handle for each endpoint.
+        let reader = unsafe { OwnedHandle::from_raw_handle(read) };
+        let writer = unsafe { File::from_raw_handle(write) };
+        command.env(TAB_PIPE_ENV, (read as usize).to_string());
+        let result = Self::spawn_with_pipe(command, Some(sandbox), true, Some(reader));
+        command.env_remove(TAB_PIPE_ENV);
+        result.map(|process| (process, writer))
+    }
+
+    fn spawn_with_pipe(
+        command: &Command,
+        sandbox: Option<&app_container::Session>,
+        docked: bool,
+        pipe_reader: Option<OwnedHandle>,
+    ) -> io::Result<Self> {
         let program = wide_z(command.get_program())?;
         let mut args = command_line(command)?;
         let environment = environment_block(command)?;
@@ -86,7 +123,8 @@ impl Process {
         let capabilities = sandbox
             .zip(internet.as_mut())
             .map(|(session, internet)| session.security_capabilities(internet));
-        let mut attrs = Attributes::new(&job_list, capabilities.as_ref())?;
+        let pipe_list = pipe_reader.as_ref().map(|reader| [reader.as_raw_handle()]);
+        let mut attrs = Attributes::new(&job_list, capabilities.as_ref(), pipe_list.is_some())?;
         let mut startup = STARTUPINFOEXW::default();
         startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
         startup.StartupInfo.lpDesktop = desktop.as_mut_ptr();
@@ -96,17 +134,37 @@ impl Process {
         }
         startup.lpAttributeList = attrs.as_mut_ptr();
         let mut result = PROCESS_INFORMATION::default();
+        // Serialize shared launches and keep the read endpoint inheritable only
+        // across the attribute update and process creation. Unrelated launchers
+        // that broadly inherit handles do not participate in this lock.
+        let inheritance = pipe_list
+            .as_ref()
+            .map(|_| TAB_PIPE_LAUNCH.lock())
+            .transpose()
+            .map_err(|_| io::Error::other("Servo tab pipe launch lock was poisoned"))?;
+        // Drop the reader before releasing the lock, including on early returns.
+        let pipe_reader = pipe_reader;
+        if let Some(handles) = pipe_list.as_ref() {
+            // SAFETY: the owned reader remains open through process creation.
+            if unsafe { SetHandleInformation(handles[0], HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) }
+                == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            attrs.set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles)?;
+        }
         // SAFETY: the Win32 inputs are initialized and remain in scope, including
         // the mutable command line and the double-NUL-terminated environment.
         // The job list assigns the player before CreateProcessW returns.
-        // The explicit image avoids search, and bInheritHandles is false.
-        unsafe {
-            if CreateProcessW(
+        // The explicit image avoids search. Only a shared launch enables handle
+        // inheritance, and Windows limits it to the listed pipe read handle.
+        let created = unsafe {
+            CreateProcessW(
                 program.as_ptr(),
                 args.as_mut_ptr(),
                 null(),
                 null(),
-                0,
+                i32::from(pipe_list.is_some()),
                 EXTENDED_STARTUPINFO_PRESENT
                     | CREATE_SUSPENDED
                     // Avoid a console host process even for console-subsystem
@@ -117,10 +175,13 @@ impl Process {
                 directory.as_ptr(),
                 &startup.StartupInfo,
                 &mut result,
-            ) == 0
-            {
-                return Err(io::Error::last_os_error());
-            }
+            )
+        };
+        let launch_error = (created == 0).then(io::Error::last_os_error);
+        drop(pipe_reader);
+        drop(inheritance);
+        if let Some(error) = launch_error {
+            return Err(error);
         }
         // SAFETY: successful creation returned unique owned kernel handles.
         let process = unsafe { OwnedHandle::from_raw_handle(result.hProcess) };
@@ -306,8 +367,9 @@ impl<'a> Attributes<'a> {
     fn new(
         job_list: &'a [HANDLE; 1],
         capabilities: Option<&'a SECURITY_CAPABILITIES>,
+        inherit_pipe: bool,
     ) -> io::Result<Self> {
-        let count = 3 + u32::from(capabilities.is_some());
+        let count = 3 + u32::from(capabilities.is_some()) + u32::from(inherit_pipe);
         let mut bytes = 0;
         // SAFETY: a null list asks Windows for required storage only.
         unsafe { InitializeProcThreadAttributeList(null_mut(), count, 0, &mut bytes) };

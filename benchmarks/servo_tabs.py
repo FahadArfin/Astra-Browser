@@ -1,6 +1,7 @@
 """Compare signed-out Astra Servo and WebView2 tabs on a private Win32 desktop.
 
     python benchmarks/servo_tabs.py --exe path/to/astra.exe --out eight.json
+    python benchmarks/servo_tabs.py --exe path/to/astra.exe --workload x-public --mode servo-shared --out shared.json
     python benchmarks/servo_tabs.py --exe path/to/astra.exe --out home.json --workload x-home --profile-memory
 
 The JSON report contains aggregate metrics, process IDs and image basenames.
@@ -34,26 +35,26 @@ import servo_memory
 
 X_ORIGIN = "https://x.com"
 X_HOME = X_ORIGIN + "/home"
+X_PROFILES = ("/NASA", "/SpaceX", "/Microsoft", "/github")
 X_EIGHT = tuple(
     X_ORIGIN + path
-    for path in (
-        "/home",
-        "/explore",
-        "/search",
-        "/i/flow/login",
-        "/NASA",
-        "/SpaceX",
-        "/Microsoft",
-        "/github",
-    )
+    for path in ("/home", "/explore", "/search", "/i/flow/login", *X_PROFILES)
 )
+X_PUBLIC = tuple(
+    X_ORIGIN + path
+    for path in ("/home", "/explore", "/RustLang", "/mozilla", *X_PROFILES)
+)
+WORKLOADS = {"x-eight": X_EIGHT, "x-public": X_PUBLIC, "x-home": (X_HOME,)}
 DESKTOP_ACCESS = 0x00C7  # Read/write objects, enumerate, create windows and menus.
 WM_CLOSE = 0x0010
+WM_GETTEXT = 0x000D
 FRAME_CLASS = "AstraBrowserFrame"
 WEBVIEW_WRAPPER = "Chrome_WidgetWin_0"
 WEBVIEW_CONTROLLER = "Chrome_WidgetWin_1"
 WEBVIEW_WIDGET = "Chrome_RenderWidgetHostHWND"
-WINDOW_CLASSES = {FRAME_CLASS, WEBVIEW_WRAPPER, WEBVIEW_CONTROLLER, WEBVIEW_WIDGET}
+WEBVIEW_CLASSES = {FRAME_CLASS, WEBVIEW_WRAPPER, WEBVIEW_CONTROLLER, WEBVIEW_WIDGET}
+SERVO_CONTAINER = "static"
+SERVO_PLAYER = "Window Class"
 SERVO_IMAGE = "webrust2-mse.exe"
 WEBVIEW_IMAGE = "msedgewebview2.exe"
 IMAGE_NAMES = {"astra.exe", SERVO_IMAGE, WEBVIEW_IMAGE}
@@ -64,7 +65,10 @@ UNSUPPORTED = re.compile(
     re.IGNORECASE,
 )
 X_TITLE = re.compile(r"(?:^|\s(?:/|on)\s)X(?:\s+(?:—|-)\s+Astra)?$", re.IGNORECASE)
-SERVO_DOCKED = re.compile(r"Servo tab (?:docked|ready) pid=(\d{1,10})")
+SERVO_DOCKED = re.compile(
+    r"Servo tab (?:docked|ready) pid=(\d{1,10})(?: slot=(\d{1,20}))?"
+)
+SERVO_SLOT_TITLE = re.compile(r"WebRust2 Tab ([1-9]\d{0,19})")
 SERVO_FAILURE = re.compile(
     r"Servo tab failed stage=(launch|attach|exit|timeout|policy)"
 )
@@ -170,7 +174,10 @@ def private_desktop_worker(test):
 
 def diagnostic_event(line):
     if match := SERVO_DOCKED.fullmatch(line):
-        return {"event": "servo_docked", "pid": int(match[1])}
+        event = {"event": "servo_docked", "pid": int(match[1])}
+        if match[2] is not None:
+            event["slot"] = int(match[2])
+        return event
     if match := SERVO_FAILURE.fullmatch(line):
         return {"event": "servo_failed", "stage": match[1]}
     if match := X_RENDERER.fullmatch(line):
@@ -329,8 +336,10 @@ def child_environment(mode, options):
         for key, value in os.environ.items()
         if not key.upper().startswith(("WEBVIEW2_", "WEBRUST2_", "ASTRA_"))
     }
-    environment["ASTRA_X_TAB_TRIAL"] = mode
-    if options.workload == "x-eight":
+    environment["ASTRA_X_TAB_TRIAL"] = "servo" if mode == "servo-shared" else mode
+    if mode == "servo":
+        environment["ASTRA_SERVO_ISOLATE"] = "1"
+    if len(options.urls) > 1:
         environment["ASTRA_SERVO_BENCH_ALL"] = "1"
     elif options.profile_memory and mode == "webview2":
         environment["ASTRA_X_MEMORY_ONCE"] = "1"
@@ -435,7 +444,21 @@ def sample_summary(samples):
     return summary
 
 
-def snapshot_windows(job, pids):
+def servo_slot(api, hwnd, title):
+    match = SERVO_SLOT_TITLE.fullmatch(title)
+    if match is None:
+        # Docking removes WS_CAPTION, so GetWindowTextW may return nothing
+        # for this cross-process child. Use a bounded WM_GETTEXT fallback.
+        buffer = ctypes.create_unicode_buffer(64)
+        flags = 0x22  # SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT
+        if api.send(
+            hwnd, WM_GETTEXT, len(buffer), ctypes.addressof(buffer), flags, 100, None
+        ):
+            match = SERVO_SLOT_TITLE.fullmatch(buffer.value)
+    return int(match[1]) if match else None
+
+
+def snapshot_windows(job, pids, servo_pids=None):
     """Read relevant owned window classes. Handles and title markers stay in memory."""
     api = job.api
     user = ctypes.WinDLL("user32", use_last_error=True)
@@ -445,6 +468,9 @@ def snapshot_windows(job, pids):
     ancestor = runner.define(
         user, "GetAncestor", [wintypes.HWND, wintypes.UINT], wintypes.HWND
     )
+    get_prop = runner.define(
+        user, "GetPropW", [wintypes.HWND, wintypes.LPCWSTR], wintypes.HANDLE
+    )
     rows = []
 
     def record(hwnd, pid, window_class, parent):
@@ -452,28 +478,37 @@ def snapshot_windows(job, pids):
         if bounds is None:
             return
         title = api.title(hwnd)
-        rows.append(
-            {
-                "hwnd": hwnd,
-                "pid": pid,
-                "class": window_class,
-                "parent": parent,
-                "visible_style": bool(api.visible(hwnd)),
-                "width": bounds[2],
-                "height": bounds[3],
-                "unsupported_marker": bool(UNSUPPORTED.search(title)),
-                "x_title_marker": bool(X_TITLE.search(title))
-                or title.casefold() == "x",
-            }
-        )
+        row = {
+            "hwnd": hwnd,
+            "pid": pid,
+            "class": window_class,
+            "parent": parent,
+            "visible_style": bool(api.visible(hwnd)),
+            "width": bounds[2],
+            "height": bounds[3],
+            "unsupported_marker": bool(UNSUPPORTED.search(title)),
+            "x_title_marker": bool(X_TITLE.search(title)) or title.casefold() == "x",
+        }
+        if window_class == SERVO_PLAYER:
+            row["servo_slot"] = servo_slot(api, hwnd, title)
+            row["x_load_complete"] = bool(get_prop(hwnd, "WebRust2.XLoadComplete"))
+        rows.append(row)
 
     @api.callback
     def child(hwnd, _):
         pid = api.pid(hwnd)
         if pid in pids:
             window_class = api.class_name(hwnd)
-            if window_class in WINDOW_CLASSES:
+            if servo_pids is None and window_class in WEBVIEW_CLASSES:
                 record(hwnd, pid, window_class, ancestor(hwnd, 1))
+            elif servo_pids is not None:
+                if pid in servo_pids and window_class == SERVO_PLAYER:
+                    record(hwnd, pid, window_class, ancestor(hwnd, 1))
+                elif (
+                    pid == job.process.pid
+                    and window_class.casefold() == SERVO_CONTAINER
+                ):
+                    record(hwnd, pid, SERVO_CONTAINER, ancestor(hwnd, 1))
         return True
 
     @api.callback
@@ -547,21 +582,29 @@ def webview_widget_evidence(root_pid, sample, windows, expected_tabs):
     }
 
 
-def webview_navigation_history(profile, launch_urls):
-    """Count successful requested pages in the closed disposable profile."""
+def read_session_rows(profile, kinds):
     database = profile / "data" / "profiles" / "Default" / "session.sqlite3"
     if not database.is_file():
-        return {"status": "unavailable"}
+        return None
+    placeholders = ", ".join("?" for _ in kinds)
+    with closing(
+        sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)
+    ) as connection:
+        return [
+            (kind, json.loads(payload))
+            for kind, payload in connection.execute(
+                f"SELECT kind, payload FROM session_rows WHERE kind IN ({placeholders})",
+                kinds,
+            )
+        ]
+
+
+def webview_navigation_history(profile, launch_urls):
+    """Count successful requested pages in the closed disposable profile."""
     try:
-        with closing(
-            sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)
-        ) as connection:
-            records = [
-                (kind, json.loads(payload))
-                for kind, payload in connection.execute(
-                    "SELECT kind, payload FROM session_rows WHERE kind IN (4, 11)"
-                )
-            ]
+        records = read_session_rows(profile, (4, 11))
+        if records is None:
+            return {"status": "unavailable"}
         successful = {
             record["url"]
             for kind, record in records
@@ -615,6 +658,89 @@ def docked_servo_pids(events, pids):
     )
 
 
+def shared_servo_evidence(root_pid, sample, windows, events, servo_pids, expected_tabs):
+    frame_handles = {
+        row["hwnd"]
+        for row in windows
+        if row["pid"] == root_pid
+        and row["class"] == FRAME_CLASS
+        and row["parent"] is None
+        and row["visible_style"]
+    }
+    containers = {
+        row["hwnd"]
+        for row in windows
+        if row["pid"] == root_pid
+        and row["class"] == SERVO_CONTAINER
+        and row["parent"] in frame_handles
+    }
+    players = {
+        row["hwnd"]: row
+        for row in windows
+        if row["pid"] in servo_pids
+        and row["class"] == SERVO_PLAYER
+        and row["parent"] in containers
+        and row["width"] > 0
+        and row["height"] > 0
+    }
+    live_docks = {
+        (row["pid"], row["servo_slot"])
+        for row in players.values()
+        if row["servo_slot"] is not None
+    }
+    reported_docks = {
+        (event["pid"], event["slot"])
+        for event in events
+        if event["event"] == "servo_docked" and event.get("slot", 0) > 0
+    }
+    occupied_containers = {row["parent"] for row in players.values()}
+    visible_count = sum(row["visible_style"] for row in players.values())
+    identity = {
+        (row["pid"], row["servo_slot"], hwnd, row["parent"])
+        for hwnd, row in players.items()
+    }
+    return {
+        "elapsed_seconds": sample["elapsed_seconds"],
+        "servo_job_pids": sorted(servo_pids),
+        "servo_attached_job_pids": sorted({pid for pid, _ in live_docks}),
+        "servo_docked_slots": sorted(slot for _, slot in live_docks),
+        "completed_x_loads": sum(
+            row.get("x_load_complete", False) for row in players.values()
+        ),
+        "docked_window_count": len(players),
+        "occupied_container_count": len(occupied_containers),
+        "visible_docked_window_count": visible_count,
+        "docks_match_diagnostics": live_docks == reported_docks,
+        "ready": (
+            len(frame_handles) == len(servo_pids) == visible_count == 1
+            and len(players)
+            == len(occupied_containers)
+            == len(live_docks)
+            == expected_tabs
+            and live_docks == reported_docks
+        ),
+    }, identity
+
+
+def servo_tab_persistence(profile, launch_urls):
+    try:
+        records = read_session_rows(profile, (4,))
+        if records is None:
+            return {"status": "unavailable"}
+        ids = {record["id"] for _, record in records}
+        urls = {record["url"] for _, record in records}
+    except (sqlite3.Error, ValueError, OSError, TypeError, KeyError) as error:
+        return {"status": "unavailable", "error_type": type(error).__name__}
+    return {
+        "status": "observed",
+        "persisted_tab_count": len(records),
+        "persisted_distinct_tab_count": len(ids),
+        "persisted_requested_url_count": len(urls.intersection(launch_urls)),
+        "ready": len(records) == len(ids) == len(launch_urls)
+        and urls == set(launch_urls),
+    }
+
+
 def read_memory_profile(job, metrics, pid):
     handle = job.api.open_process(
         0x1000, False, pid
@@ -666,6 +792,7 @@ def collect_samples(options, mode, job, metrics, output, report):
     evidence = report["widget_samples" if mode == "webview2" else "servo_samples"] = []
     deadline = job.started + options.settle
     previous_cpu = None
+    initial_docks = None
     expected_tabs = len(options.urls)
     for _ in range(1 + int(options.seconds / options.interval)):
         time.sleep(max(0, deadline - time.perf_counter()))
@@ -680,6 +807,23 @@ def collect_samples(options, mode, job, metrics, output, report):
             evidence.append(
                 webview_widget_evidence(job.process.pid, sample, windows, expected_tabs)
             )
+        elif mode == "servo-shared":
+            servo_pids = {
+                row["pid"] for row in sample["processes"] if row["image"] == SERVO_IMAGE
+            }
+            windows = snapshot_windows(job, pids, servo_pids)
+            docks, identity = shared_servo_evidence(
+                job.process.pid,
+                sample,
+                windows,
+                output.events,
+                servo_pids,
+                expected_tabs,
+            )
+            if initial_docks is None:
+                initial_docks = identity
+            docks["matches_initial_docks"] = identity == initial_docks
+            evidence.append(docks)
         else:
             live = docked_servo_pids(output.events, pids)
             evidence.append(
@@ -715,7 +859,7 @@ def run_mode(options, mode, desktop, report):
             report["root_pid"] = job.process.pid
             report["diagnostics"] = output.events
             collect_samples(options, mode, job, metrics, output, report)
-            if mode == "servo" and options.workload == "x-eight":
+            if mode != "webview2" and len(options.urls) > 1:
                 pids = docked_servo_pids(output.events, set(job.pids()))
                 report["servo_executable_images"] = servo_executable_images(
                     job, metrics, pids
@@ -759,6 +903,27 @@ def run_mode(options, mode, desktop, report):
                 report["widget_samples"],
                 expected_tabs,
             )
+        elif mode == "servo-shared":
+            persistence = (
+                servo_tab_persistence(profile, options.urls)
+                if report["graceful_close"]
+                else {"status": "unavailable"}
+            )
+            report["servo_tab_persistence"] = persistence
+            evidence = report["servo_samples"]
+            live_docks_ready = len(evidence) >= 2 and all(
+                sample["ready"] and sample["matches_initial_docks"]
+                for sample in evidence
+            )
+            report["workload_validation"] = {
+                "ready": live_docks_ready and persistence.get("ready", False),
+                "method": "stable_shared_servo_windows_and_persisted_tabs",
+                "live_docks_ready": live_docks_ready,
+                "persistence_ready": persistence.get("ready", False),
+                "all_reported_x_load_complete": live_docks_ready
+                and evidence[-1]["completed_x_loads"] == expected_tabs,
+                "document_completion_verified": False,
+            }
         else:
             evidence = report["servo_samples"]
             report["workload_validation"] = {
@@ -785,10 +950,10 @@ def parse_options():
     parser.add_argument(
         "--mode",
         action="append",
-        choices=("servo", "webview2"),
-        help="Engine to measure. Both run by default.",
+        choices=("servo", "servo-shared", "webview2"),
+        help="Engine to measure. Defaults to isolated Servo and WebView2.",
     )
-    parser.add_argument("--workload", choices=("x-eight", "x-home"), default="x-eight")
+    parser.add_argument("--workload", choices=WORKLOADS, default="x-eight")
     parser.add_argument(
         "--profile-memory",
         action="store_true",
@@ -803,13 +968,15 @@ def parse_options():
     parser.add_argument("--seconds", type=float, default=4)
     parser.add_argument("--interval", type=float, default=1)
     options = parser.parse_args()
-    options.urls = X_EIGHT if options.workload == "x-eight" else (X_HOME,)
+    options.urls = WORKLOADS[options.workload]
     if options.settle is None:
-        options.settle = 21 if options.workload == "x-eight" else 12
+        options.settle = 12 if options.workload == "x-home" else 21
         if options.x_diagnostic_delay:
             options.settle = 26 if options.x_diagnostic_delay == "1" else 74
     if options.workload != "x-home" and options.profile_memory:
         parser.error("--profile-memory requires --workload x-home")
+    if "servo-shared" in (options.mode or ()) and options.workload != "x-public":
+        parser.error("--mode servo-shared requires --workload x-public")
     if options.x_diagnostic_delay and not options.profile_memory:
         parser.error("--x-diagnostic-delay requires --profile-memory")
     if sys.platform != "win32" or ctypes.sizeof(wintypes.HANDLE) != 8:
@@ -855,7 +1022,8 @@ def main():
             "Dedicated and shared GPU memory may have only a lower bound when allocations are shared.",
             "WebView2 validation combines successful launch history after close with live owned tab widgets.",
             "A WebView2 widget owner is a window host; it does not identify the Chromium script renderer.",
-            "Servo attachment establishes a live docked runtime. Page completion is unverified.",
+            "Servo attachment establishes a live docked runtime. X load markers record Servo LoadStatus::Complete with an X URL, which can include error pages or login prompts.",
+            "Shared Servo requires stable docked windows in one verified process and all requested tabs persisted at close.",
         ],
         "runs": [],
     }

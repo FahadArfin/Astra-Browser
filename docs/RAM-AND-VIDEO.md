@@ -1,8 +1,28 @@
 # Where the memory goes
 
+## One Servo engine for eight public X tabs in 0.1.103
+
+| Runtime | Median private RAM | Largest dedicated GPU counter | Sum of dedicated GPU counters |
+| --- | ---: | ---: | ---: |
+| WebView2 | 1,139.3 MiB | 199.2 MiB | 228.0 MiB |
+| WebRust2 0.1.16, separate engines | 2,401.3 MiB | 166.5 MiB | 800.0 MiB |
+| WebRust2 0.1.16, shared engine | 1,808.7 MiB | 717.0 MiB | 738.4 MiB |
+
+One shared engine used 592.6 MiB less private resident memory (24.7%) than eight isolated Servo engines. WebView2 still used 669.4 MiB less than shared Servo. Windows can attribute the same GPU allocation to several processes. The largest per-process value is a lower bound, and adding counters can overstate unique VRAM use. A change in process count affects both measures.
+
+These are three short runs on the RX 9070 XT using the same Astra executable, a fresh profile per run, a hidden Windows desktop at 1280 × 800 and five samples from 21 to 25 seconds. Each measurement covers Astra and its job descendants. The x-public workload opens Home, Explore, RustLang, mozilla, NASA, SpaceX, Microsoft and github on x.com. It replaces the earlier login and search routes, so compare rows within this table. Run the following with a verified 0.1.16 tab host installed alongside Astra.
+
+```powershell
+python -B benchmarks/servo_tabs.py --exe .\astra.exe --workload x-public --mode servo-shared --mode webview2 --mode servo --out public-tabs.json
+```
+
+The shared run kept eight distinct views in a single host, with stable slots and window handles across samples, and persisted eight requested addresses at shutdown. All eight views reported a completed X load. Eight separate hosts stayed docked in the isolated run. WebView2 showed eight live widgets and eight successful requested navigations with six distinct final addresses. Redirects, sign-in prompts and different rendered content remain possible. These checks do not establish equivalent feeds, playback or signed-in performance.
+
+A single engine shares its disposable AppContainer, process, storage and crash boundary across eligible X views. Each view has separate input and rendering state. Astra limits entry by URL and profile context. The [host](https://github.com/FahadArfin/WebRust2/commit/bf8f01b81cbdae5b2da00a8f454434f077f2e728) limits document navigations including redirects. Keep sensitive browsing in WebView2. Launch Astra with `ASTRA_SERVO_ISOLATE=1` for separate Servo processes.
+
 ## Eight X tabs in 0.1.102
 
-Astra and WebRust2 now share one read-only copy of the verified executable, ANGLE libraries and GStreamer runtime across up to 16 tab launches. Each tab keeps a separate AppContainer identity, process, JavaScript heap and writable data. The verified 0.1.15 build reduces the staged bundle from 285.5 MiB to 176.0 MiB by excluding 76 DLLs outside the observed and imported dependency set. All 47 media plugins remain. The change saves disk space and permits shared code pages. Private RAM is measured separately.
+In 0.1.102, Astra and WebRust2 share one read-only copy of the verified executable, ANGLE libraries and GStreamer runtime across up to 16 tab launches. Each tab keeps a separate AppContainer identity, process, JavaScript heap and writable data. The verified 0.1.15 build reduces the staged bundle from 285.5 MiB to 176.0 MiB by excluding 76 DLLs outside the observed and imported dependency set. All 47 media plugins remain. The change saves disk space and permits shared code pages. Private RAM is measured separately.
 
 | Eight signed-out X tabs | Median private RAM | Dedicated GPU lower bound | Sum of dedicated GPU counters |
 | --- | ---: | ---: | ---: |

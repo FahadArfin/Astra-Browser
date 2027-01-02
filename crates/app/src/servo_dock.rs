@@ -33,12 +33,12 @@ pub(super) struct Dock {
 impl Dock {
     // Some means the player HWND has been found. The caller can leave its
     // previous content on screen until ready() confirms the docking step.
-    pub(super) fn attach(pid: u32, parent: HWND) -> Result<Option<Self>, String> {
+    pub(super) fn attach(pid: u32, slot: u64, parent: HWND) -> Result<Option<Self>, String> {
         check_parent(parent)?;
         if pid == 0 || pid == unsafe { GetCurrentProcessId() } {
             return Err("The Servo process ID is invalid.".into());
         }
-        let Some(player) = PlayerWindow::find(pid)? else {
+        let Some(player) = PlayerWindow::find(pid, slot)? else {
             return Ok(None);
         };
 
@@ -165,8 +165,8 @@ impl Dock {
 
 impl Drop for Dock {
     fn drop(&mut self) {
-        // The process owner closes its job independently. Do not wait for a
-        // window procedure in that process while the UI tears down this tab.
+        // A shared host can still have other live tabs. Signal only this
+        // window's docking worker while the UI tears down the tab.
         self.mailbox.stop(None);
     }
 }
@@ -187,9 +187,10 @@ struct PlayerWindow {
 }
 
 impl PlayerWindow {
-    fn find(pid: u32) -> Result<Option<Self>, String> {
+    fn find(pid: u32, slot: u64) -> Result<Option<Self>, String> {
         struct Search {
             pid: u32,
+            title: String,
             found: Option<PlayerWindow>,
         }
 
@@ -201,9 +202,8 @@ impl PlayerWindow {
                 return 1;
             }
 
-            // The verified winit player starts with these values. A generic
-            // window from the same process, including its event receiver,
-            // cannot be mistaken for the UI. Startup may deliberately hide it.
+            // Match the expected winit class and exact slot caption to find
+            // the requested tab, even while its startup window is hidden.
             let mut class = [0_u16; 32];
             let mut title = [0_u16; 128];
             let class_len = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) };
@@ -215,7 +215,7 @@ impl PlayerWindow {
                 && title[..title_len.max(0) as usize]
                     .iter()
                     .copied()
-                    .eq(PLAYER_TITLE.encode_utf16())
+                    .eq(search.title.encode_utf16())
             {
                 search.found = Some(PlayerWindow {
                     handle: hwnd as usize,
@@ -227,7 +227,16 @@ impl PlayerWindow {
             1
         }
 
-        let mut search = Search { pid, found: None };
+        let title = if slot == 0 {
+            PLAYER_TITLE.to_owned()
+        } else {
+            format!("WebRust2 Tab {slot}")
+        };
+        let mut search = Search {
+            pid,
+            title,
+            found: None,
+        };
         unsafe { SetLastError(0) };
         if unsafe { EnumWindows(Some(visit), &mut search as *mut Search as LPARAM) } == 0
             && search.found.is_none()
@@ -323,8 +332,8 @@ fn dock_worker(player: PlayerWindow, container: HWND, mailbox: &Mailbox) {
     let result = run_dock(player, container, mailbox);
     mailbox.stop(result.err());
 
-    // The process owner reaps the player. If its window still exists, detach
-    // it on this worker before asking Astra to destroy the local container.
+    // The tab's host handle manages its lifetime. Detach only the window
+    // that belongs to this container before Astra destroys the container.
     if player.exists() && player.is_child_of(container) {
         unsafe { ShowWindow(player.hwnd(), SW_HIDE) };
         if player.exists() && player.is_child_of(container) {

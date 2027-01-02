@@ -124,8 +124,8 @@ impl Session {
 
     pub(super) fn initialize_stage(
         &self,
-        init: impl FnOnce() -> io::Result<Vec<File>>,
-    ) -> io::Result<()> {
+        init: impl FnOnce() -> io::Result<(Vec<File>, [u8; 32])>,
+    ) -> io::Result<[u8; 32]> {
         let SessionStage::Docked(stage) = &self.stage else {
             return Err(io::Error::other(
                 "Servo stage initialization requires a docked session",
@@ -304,7 +304,10 @@ struct DockedStageState {
 
 enum StageInitialization {
     Pending,
-    Ready { _locks: Vec<File> },
+    Ready {
+        _locks: Vec<File>,
+        host_pin: [u8; 32],
+    },
     Failed(String),
 }
 
@@ -357,20 +360,26 @@ impl DockedStage {
         Ok((stage, identity))
     }
 
-    fn initialize(&self, init: impl FnOnce() -> io::Result<Vec<File>>) -> io::Result<()> {
+    fn initialize(
+        &self,
+        init: impl FnOnce() -> io::Result<(Vec<File>, [u8; 32])>,
+    ) -> io::Result<[u8; 32]> {
         let mut state = self
             .state
             .lock()
             .map_err(|_| io::Error::other("The Servo runtime stage could not be locked"))?;
         match &state.initialization {
             StageInitialization::Pending => {}
-            StageInitialization::Ready { .. } => return Ok(()),
+            StageInitialization::Ready { host_pin, .. } => return Ok(*host_pin),
             StageInitialization::Failed(message) => return Err(io::Error::other(message.clone())),
         }
         match init() {
-            Ok(locks) => {
-                state.initialization = StageInitialization::Ready { _locks: locks };
-                Ok(())
+            Ok((locks, host_pin)) => {
+                state.initialization = StageInitialization::Ready {
+                    _locks: locks,
+                    host_pin,
+                };
+                Ok(host_pin)
             }
             Err(error) => {
                 state.available.clear();
@@ -707,13 +716,14 @@ mod tests {
         leases[0]
             .initialize(|| {
                 fs::write(&file, b"test")?;
-                Ok(vec![super::super::open_locked(&file, false)?])
+                Ok((vec![super::super::open_locked(&file, false)?], [42; 32]))
             })
             .unwrap();
         leases.truncate(1);
-        leases[0]
+        let pin = leases[0]
             .initialize(|| panic!("repeated verification"))
             .unwrap();
+        assert_eq!(pin, [42; 32]);
         assert!(fs::write(&file, b"overwritten").is_err());
         drop(leases);
         assert!(!path.exists());
